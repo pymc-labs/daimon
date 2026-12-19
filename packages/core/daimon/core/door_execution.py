@@ -1,0 +1,708 @@
+"""Identify and hold the database facts of a receiver's running execution."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import (
+    AbstractAsyncContextManager,
+    AsyncExitStack,
+    asynccontextmanager,
+    contextmanager,
+)
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Literal, cast
+from uuid import UUID
+
+import structlog
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_auth import DoorAuthority, DoorTokenFacts
+from daimon.core.mcp_identity import parse_door_binding
+from daimon.core.mux_backend import resource_scope
+from daimon.core.session_fence_retry import FenceUnavailable, retry_fences
+from daimon.core.session_preparation_gate import pool_headroom
+from daimon.core.stores import UnflushedReadState, mux_state
+from daimon.core.stores.access_policy import lock_policy_writes_shared
+from daimon.core.stores.domain import ThreadSessionRow, TurnOriginRow
+from daimon.core.stores.identity import lock_platform_principal
+from daimon.core.stores.mux_erasure import fence_writers
+from daimon.core.stores.thread_sessions import lock_execution_tenant, read_execution_mapping
+from daimon.core.stores.turn_origins import lock_origin_grant, read_execution_origin
+from mux.contracts.ids import ChannelRef, ThreadRef
+from mux.contracts.resources import ProviderBinding
+from mux.errors import ScopeViolation
+from mux.profiles.anthropic import MANAGED_AGENTS
+from mux.state.lease import Lease, Slot
+from pydantic import ValidationError
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError, MultipleResultsFound, NoResultFound, SQLAlchemyError
+from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
+    AsyncEngine,
+    AsyncSession,
+    AsyncSessionTransaction,
+    AsyncTransaction,
+    async_sessionmaker,
+)
+from sqlalchemy.pool import PoolProxiedConnection, StaticPool
+
+type Sessions = async_sessionmaker[AsyncSession]
+type Phase = Literal["dispatch", "release"]
+type RefusalReason = Literal[
+    "invocation", "changed", "cancelled", "expired", "invalid", "unavailable"
+]
+
+
+_LEASE_MARGIN = timedelta(seconds=30)
+
+
+@dataclass(frozen=True)
+class ExecutionPin:
+    tenant_id: UUID
+    account_id: UUID
+    agent_id: UUID
+    agent_name: str
+    mapping_id: UUID
+    ma_session_id: str
+    ma_agent_id: str
+    grant: str
+    origin_id: UUID
+    message_id: str
+    parent_id: str
+    thread_id: str
+    slot: Slot
+    binding_id: str
+    generation: int
+    holder: str
+    fence: int
+    turn_id: str
+
+
+@dataclass(frozen=True)
+class ExecutionFacts:
+    pin: ExecutionPin
+    origin: TurnOriginRow
+    mapping: ThreadSessionRow
+    lease: Lease
+    checked_at: datetime
+    sampled_at: float
+
+
+class ExecutionRefused(Exception):
+    reason: RefusalReason
+
+    def __init__(self, reason: RefusalReason) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
+@dataclass(frozen=True)
+class LockedExecution:
+    outer: AsyncSession
+    facts: ExecutionFacts
+    snapshot: Callable[[], AbstractAsyncContextManager[AsyncSession]]
+    recheck: Callable[[], Awaitable[ExecutionFacts]]
+
+
+@contextmanager
+def _execution_errors() -> Iterator[None]:
+    try:
+        yield
+    except (UnflushedReadState, ValidationError, MultipleResultsFound, ScopeViolation):
+        raise ExecutionRefused("invalid") from None
+    except (FenceUnavailable, SQLAlchemyError, TimeoutError):
+        raise ExecutionRefused("unavailable") from None
+
+
+async def _read_acquisition(
+    session: AsyncSession, slot: Slot, *, session_id: str, pin: ExecutionPin | None, lock: bool
+) -> tuple[ProviderBinding, Lease]:
+    binding = await mux_state.read_execution_binding(session, slot, lock=lock)
+    if binding == "missing":
+        raise ExecutionRefused("changed")
+    if binding == "invalid":
+        raise ExecutionRefused("invalid")
+    if (
+        binding.provider != MANAGED_AGENTS.provider
+        or binding.profile != MANAGED_AGENTS.profile_id
+        or binding.native_refs.get("session") != session_id
+        or (
+            pin is not None and (binding.id, binding.generation) != (pin.binding_id, pin.generation)
+        )
+    ):
+        raise ExecutionRefused("changed")
+
+    current = await mux_state.current_lease(session, slot, lock=lock)
+    if current == "missing":
+        raise ExecutionRefused("changed")
+    if isinstance(current, str):
+        raise ExecutionRefused(current)
+    active, _ = current
+    if pin is not None and (active.slot, active.holder, active.fence, active.turn_id) != (
+        pin.slot,
+        pin.holder,
+        pin.fence,
+        pin.turn_id,
+    ):
+        raise ExecutionRefused("changed")
+    return binding, active
+
+
+async def _compare_execution(
+    session: AsyncSession, identity: DoorAuthority | ExecutionPin, *, lock: Phase | None = None
+) -> ExecutionFacts:
+    tenant_id, account_id, agent_id = identity.tenant_id, identity.account_id, identity.agent_id
+    pin = identity if isinstance(identity, ExecutionPin) else None
+    acquisition = None
+    if isinstance(identity, ExecutionPin):
+        grant, mapping_id, agent_name = identity.grant, identity.mapping_id, identity.agent_name
+        with _execution_errors():
+            acquisition = await _read_acquisition(
+                session,
+                identity.slot,
+                session_id=identity.ma_session_id,
+                pin=identity,
+                lock=lock is not None,
+            )
+        if lock is not None:
+            await lock_origin_grant(session, grant=grant)
+    else:
+        relay = identity.relay
+        try:
+            if parse_door_binding(relay.claim()) != relay:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise ExecutionRefused("invalid") from None
+        grant, mapping_id, agent_name = relay.grant, relay.session_key, relay.agent_name
+        if grant is None or mapping_id is None or not agent_name.strip():
+            raise ExecutionRefused("invalid")
+
+    with _execution_errors(), session.no_autoflush:
+        origin = await read_execution_origin(
+            session,
+            tenant_id=tenant_id,
+            account_id=account_id,
+            grant=grant,
+            lock="none" if lock is None else "share" if lock == "dispatch" else "update",
+        )
+        if origin == "missing":
+            raise ExecutionRefused("invocation" if pin is None else "changed")
+        if isinstance(origin, str):
+            raise ExecutionRefused(origin)
+        if pin is not None and (
+            origin.id,
+            origin.platform_message_id,
+            origin.parent_channel_id,
+            origin.thread_id,
+            origin.tenant_id,
+            origin.account_id,
+            origin.chat_session_id,
+        ) != (
+            pin.origin_id,
+            pin.message_id,
+            pin.parent_id,
+            pin.thread_id,
+            tenant_id,
+            account_id,
+            grant,
+        ):
+            raise ExecutionRefused("changed")
+        message_id, parent_id, thread_id = (
+            origin.platform_message_id,
+            origin.parent_channel_id,
+            origin.thread_id,
+        )
+        if not message_id or origin.direct_mention_message_id is None:
+            raise ExecutionRefused("invocation")
+        if (
+            origin.direct_mention_message_id != message_id
+            or not message_id.strip()
+            or not parent_id.strip()
+            or not thread_id.strip()
+            or parent_id == thread_id
+        ):
+            raise ExecutionRefused("invalid")
+        holder, fence = origin.lease_holder, origin.lease_fence
+        if holder is None and fence is None:
+            raise ExecutionRefused("invocation")
+        if holder is None or not holder.strip() or fence is None or fence <= 0:
+            raise ExecutionRefused("invalid")
+        if pin is not None and (holder, fence) != (pin.holder, pin.fence):
+            raise ExecutionRefused("changed")
+
+        mapping = await read_execution_mapping(
+            session,
+            tenant_id=tenant_id,
+            account_id=account_id,
+            thread_id=thread_id,
+            lock=lock is not None,
+        )
+        if mapping == "invalid":
+            raise ExecutionRefused("invalid")
+        if isinstance(mapping, str) or (
+            mapping.id,
+            mapping.tenant_id,
+            mapping.account_id,
+            mapping.platform,
+            mapping.thread_id,
+        ) != (mapping_id, tenant_id, account_id, "discord", thread_id):
+            raise ExecutionRefused("changed")
+        snapshot = mapping.effective_config
+        ma_agent_id = mapping.ma_agent_id
+        if (
+            snapshot is None
+            or not mapping.ma_session_id.strip()
+            or ma_agent_id is None
+            or not ma_agent_id.strip()
+            or not origin.responder_name.strip()
+            or ma_agent_id != snapshot.ma_agent_id
+            or ma_agent_id != origin.responder_ma_agent_id
+        ):
+            raise ExecutionRefused("invalid")
+        if (
+            not (snapshot.chat_session_id == origin.chat_session_id == grant)
+            or derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=ma_agent_id) != agent_id
+            or origin.responder_name != agent_name
+        ):
+            raise ExecutionRefused("changed")
+
+        slot = Slot(
+            thread=ThreadRef(
+                channel=ChannelRef(
+                    tenant_id=str(tenant_id),
+                    platform="discord",
+                    channel_id=mapping.channel_id or "",
+                ),
+                thread_id=thread_id,
+            ),
+            account_id=str(account_id),
+        )
+        if pin is not None and slot != pin.slot:
+            raise ExecutionRefused("changed")
+        binding, active = acquisition or await _read_acquisition(
+            session, slot, session_id=mapping.ma_session_id, pin=None, lock=False
+        )
+        if (active.holder, active.fence) != (holder, fence):
+            raise ExecutionRefused("changed")
+        current_pin = ExecutionPin(
+            tenant_id=tenant_id,
+            account_id=account_id,
+            agent_id=agent_id,
+            agent_name=agent_name,
+            mapping_id=mapping_id,
+            ma_session_id=mapping.ma_session_id,
+            ma_agent_id=ma_agent_id,
+            grant=grant,
+            origin_id=origin.id,
+            message_id=message_id,
+            parent_id=parent_id,
+            thread_id=thread_id,
+            slot=slot,
+            binding_id=binding.id,
+            generation=binding.generation,
+            holder=holder,
+            fence=fence,
+            turn_id=active.turn_id,
+        )
+        if pin is not None and current_pin != pin:
+            raise ExecutionRefused("changed")
+
+        await _require_not_cancelled(session, pin=current_pin)
+        sampled_at = asyncio.get_running_loop().time()
+        checked_at = await mux_state.database_clock(session)
+        if not (origin.expires_at > checked_at and active.expires_at > checked_at + _LEASE_MARGIN):
+            raise ExecutionRefused("expired")
+        return ExecutionFacts(current_pin, origin, mapping, active, checked_at, sampled_at)
+
+
+async def identify_execution(session: AsyncSession, *, facts: DoorTokenFacts) -> ExecutionFacts:
+    return await _compare_execution(session, facts.authority)
+
+
+async def _require_not_cancelled(session: AsyncSession, *, pin: ExecutionPin) -> None:
+    with _execution_errors():
+        scope = resource_scope(
+            tenant_id=str(pin.tenant_id),
+            account_id=str(pin.account_id),
+            authorization_id="admitted-turn",
+        )
+        key = f"{pin.turn_id}:cancel:0"
+        record = await mux_state.read_execution_cancel(session, scope, key)
+        if record == "missing":
+            return
+        if record == "invalid" or record.operation.key != key or record.slot != pin.slot:
+            raise ExecutionRefused("invalid")
+        raise ExecutionRefused("cancelled")
+
+
+@dataclass(frozen=True)
+class _OwnedTransaction:
+    db: AsyncSession
+    conn: AsyncConnection
+    session_tx: AsyncSessionTransaction
+    connection_tx: AsyncTransaction
+
+    def check(self) -> None:
+        if (
+            self.conn.closed
+            or self.conn.invalidated
+            or self.db.bind is not self.conn
+            or self.db.sync_session.bind is not self.conn.sync_connection
+            or self.db.get_transaction() is not self.session_tx
+            or self.conn.get_transaction() is not self.connection_tx
+            or not self.session_tx.is_active
+            or not self.connection_tx.is_active
+            or self.db.in_nested_transaction()
+            or self.conn.in_nested_transaction()
+        ):
+            raise ExecutionRefused("invalid")
+
+
+async def _begin(db: AsyncSession, conn: AsyncConnection, statement: str) -> _OwnedTransaction:
+    tx = await db.begin()
+    await db.execute(text(statement))
+    root = conn.get_transaction()
+    if root is None:
+        raise ExecutionRefused("unavailable")
+    owned = _OwnedTransaction(db, conn, tx, root)
+    owned.check()
+    return owned
+
+
+@dataclass
+class _SnapshotControl:
+    state: Literal["unused", "entered", "closed", "failed", "retired"] = "unused"
+
+
+@dataclass
+class _Side:
+    conn: AsyncConnection
+    proxy: PoolProxiedConnection | None = None
+    db: AsyncSession | None = None
+    ending: asyncio.Task[None] | None = None
+
+    async def close_session(self) -> None:
+        if self.db is not None:
+            await self.db.close()
+
+    def end(self) -> asyncio.Task[None]:
+        if self.ending is None:
+            self.ending = asyncio.create_task(self.close_session())
+        return self.ending
+
+    def returned(self) -> bool:
+        return bool(
+            (self.conn.closed or self.conn.invalidated)
+            and (self.proxy is None or not self.proxy.is_valid)
+        )
+
+    async def discard(self) -> None:
+        if not self.conn.closed and not self.conn.invalidated:
+            await self.conn.invalidate()
+        if not self.conn.closed:
+            await self.conn.close()
+
+    async def dispose(self, deadline: float) -> bool:
+        try:
+            await self.end()
+        except (Exception, asyncio.CancelledError):
+            await self.discard()
+            return False
+        if asyncio.get_running_loop().time() >= deadline:
+            await self.discard()
+            return False
+        try:
+            await self.conn.close()
+        except (Exception, asyncio.CancelledError):
+            if not self.returned():
+                await self.discard()
+            return False
+        return self.returned()
+
+
+@dataclass
+class _Attempt:
+    deadline: float
+    permit: AsyncExitStack = field(default_factory=AsyncExitStack)
+    sides: list[_Side] = field(default_factory=list[_Side])
+    released: bool = False
+
+    async def checkout(self, engine: AsyncEngine) -> _Side:
+        side = _Side(await engine.connect())
+        self.sides.append(side)
+        side.proxy = await side.conn.get_raw_connection()
+        adapter = side.proxy.dbapi_connection
+        if (
+            adapter is None
+            or side.conn.in_transaction()
+            or engine.dialect.detect_autocommit_setting(adapter)
+        ):
+            raise ExecutionRefused("unavailable")
+        return side
+
+    async def wait_for_end(self, side: _Side) -> None:
+        task = side.end()
+        loop = asyncio.get_running_loop()
+        left = self.deadline - loop.time()
+        if left <= 0 or not (await asyncio.wait({task}, timeout=left))[0]:
+            raise ExecutionRefused("unavailable")
+        if task.cancelled() or task.exception() is not None or loop.time() >= self.deadline:
+            raise ExecutionRefused("unavailable")
+
+    async def dispose(self) -> bool:
+        results = await asyncio.gather(
+            *(side.dispose(self.deadline) for side in self.sides),
+            return_exceptions=True,
+        )
+        if not all(side.returned() for side in self.sides):
+            return False
+        await self.permit.aclose()
+        self.released = True
+        return all(result is True for result in results)
+
+
+_disposals: dict[asyncio.Future[bool], _Attempt] = {}
+_log = structlog.get_logger(__name__)
+
+
+def _settled(task: asyncio.Future[bool]) -> None:
+    attempt = _disposals[task]
+    ok = not task.cancelled() and task.exception() is None and task.result()
+    if attempt.released:
+        del _disposals[task]
+    if not ok:
+        _log.error("door_execution.cleanup_failed", released=attempt.released)
+
+
+async def _finish(attempt: _Attempt, original: BaseException | None = None) -> None:
+    task = asyncio.create_task(attempt.dispose())
+    _disposals[task] = attempt
+    task.add_done_callback(_settled)
+    loop = asyncio.get_running_loop()
+    cancelled: asyncio.CancelledError | None = None
+    while not task.done():
+        left = attempt.deadline - loop.time()
+        if left <= 0:
+            break
+        try:
+            if not (await asyncio.wait({task}, timeout=left))[0]:
+                break
+        except asyncio.CancelledError as error:
+            cancelled = error
+    if cancelled is not None:
+        raise cancelled
+    if original is not None and not isinstance(original, FenceUnavailable):
+        return
+    if (
+        loop.time() >= attempt.deadline
+        or not task.done()
+        or task.cancelled()
+        or task.exception() is not None
+        or not task.result()
+    ):
+        raise ExecutionRefused("unavailable")
+
+
+@asynccontextmanager
+async def locked_execution(
+    sessions: Sessions, *, pin: ExecutionPin, principal_id: UUID, phase: Phase, deadline: float
+) -> AsyncIterator[LockedExecution]:
+    if phase not in ("dispatch", "release") or not math.isfinite(deadline):
+        raise ExecutionRefused("invalid")
+
+    loop = asyncio.get_running_loop()
+    timeout = asyncio.timeout_at(deadline)
+
+    async def acquire() -> tuple[_Attempt, LockedExecution, _SnapshotControl, _OwnedTransaction]:
+        attempt = _Attempt(deadline)
+        try:
+            with _execution_errors():
+                engine = sessions.kw.get("bind")
+                if (
+                    not isinstance(engine, AsyncEngine)
+                    or engine.dialect.name != "postgresql"
+                    or engine.dialect.driver != "asyncpg"
+                    or isinstance(engine.pool, StaticPool)
+                    or sessions.class_ is not AsyncSession
+                    or sessions.kw.get("binds") is not None
+                    or set(sessions.kw) - {"bind", "binds", "expire_on_commit", "autoflush", "info"}
+                ):
+                    raise ExecutionRefused("unavailable")
+                information = cast("dict[str, object] | None", sessions.kw.get("info"))
+                try:
+                    await attempt.permit.enter_async_context(pool_headroom(sessions))
+                    a = await attempt.checkout(engine)
+                    b = await attempt.checkout(engine)
+                    if (
+                        a.proxy is None
+                        or b.proxy is None
+                        or a.proxy.dbapi_connection is None
+                        or b.proxy.dbapi_connection is None
+                        or a.proxy.dbapi_connection is b.proxy.dbapi_connection
+                    ):
+                        raise ExecutionRefused("unavailable")
+                    outer = AsyncSession(
+                        a.conn,
+                        expire_on_commit=False,
+                        autoflush=False,
+                        close_resets_only=False,
+                        info=dict(information or {}),
+                    )
+                    a.db = outer
+                    inner = AsyncSession(
+                        b.conn,
+                        expire_on_commit=False,
+                        autoflush=False,
+                        close_resets_only=False,
+                        info=dict(information or {}),
+                    )
+                    b.db = inner
+                except ExecutionRefused:
+                    raise
+                except Exception:
+                    raise ExecutionRefused("unavailable") from None
+                original = await _begin(
+                    outer, a.conn, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE"
+                )
+                try:
+                    await fence_writers(
+                        outer, str(pin.account_id), principal_ids=(str(principal_id),)
+                    )
+                except ScopeViolation:
+                    raise ExecutionRefused("changed") from None
+
+            await lock_policy_writes_shared(outer, tenant_id=pin.tenant_id)
+            with _execution_errors():
+                try:
+                    await lock_execution_tenant(outer, tenant_id=pin.tenant_id)
+                except NoResultFound:
+                    raise ExecutionRefused("changed") from None
+                principal = await lock_platform_principal(outer, principal_id=principal_id)
+                if principal is None or (
+                    principal.id,
+                    principal.tenant_id,
+                    principal.platform,
+                    principal.account_id,
+                    principal.foreign_home_id,
+                ) != (principal_id, pin.tenant_id, "discord", pin.account_id, None):
+                    raise ExecutionRefused("changed")
+
+            facts = await _compare_execution(outer, pin, lock=phase)
+            owner = asyncio.current_task()
+            control = _SnapshotControl()
+
+            async def recheck() -> ExecutionFacts:
+                if asyncio.current_task() is not owner or control.state in ("failed", "retired"):
+                    raise ExecutionRefused("invalid")
+                original.check()
+                with _execution_errors():
+                    fresh = await _compare_execution(outer, pin)
+                original.check()
+                return fresh
+
+            @asynccontextmanager
+            async def snapshot() -> AsyncIterator[AsyncSession]:
+                if asyncio.current_task() is not owner or control.state != "unused":
+                    if control.state != "retired":
+                        control.state = "failed"
+                    raise ExecutionRefused("invalid")
+                control.state = "entered"
+                try:
+                    original.check()
+                    with _execution_errors():
+                        tx = await _begin(
+                            inner,
+                            b.conn,
+                            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+                        )
+                    yield inner
+                    # The outer context can retire a snapshot while it is yielded.
+                    if control.state == "retired":  # pyright: ignore[reportUnnecessaryComparison]
+                        return
+                    tx.check()
+                    with _execution_errors():
+                        try:
+                            await inner.execute(text("SELECT 1"))
+                        except DBAPIError as error:
+                            if getattr(error.orig, "sqlstate", None) == "25P02":
+                                raise ExecutionRefused("invalid") from None
+                            raise ExecutionRefused("unavailable") from None
+                    tx.check()
+                    await attempt.wait_for_end(b)
+                    if b.conn.in_transaction() or control.state != "entered":
+                        raise ExecutionRefused("invalid")
+                    control.state = "closed"
+                except BaseException:
+                    if control.state != "retired":  # pyright: ignore[reportUnnecessaryComparison]
+                        control.state = "failed"
+                        b.end()
+                    raise
+
+            return attempt, LockedExecution(outer, facts, snapshot, recheck), control, original
+        except BaseException as error:
+            if not isinstance(error, FenceUnavailable) and not timeout.expired():
+                timeout.reschedule(None)
+            await _finish(attempt, error)
+            if isinstance(error, FenceUnavailable):
+                raise FenceUnavailable(min(error.deadline, deadline), error.reason) from None
+            raise
+
+    try:
+        async with timeout:
+            if loop.time() >= deadline:
+                raise ExecutionRefused("unavailable")
+            with _execution_errors():
+                attempt, locked, control, original = await retry_fences(
+                    acquire,
+                    busy_error=lambda: ExecutionRefused("unavailable"),
+                    label="door_execution",
+                )
+            try:
+                yield locked
+                if control.state != "closed":
+                    raise ExecutionRefused("invalid")
+                with _execution_errors():
+                    final = await locked.recheck()
+                    execution_deadline = final.sampled_at + min(
+                        (final.origin.expires_at - final.checked_at).total_seconds(),
+                        (final.lease.expires_at - final.checked_at).total_seconds()
+                        - _LEASE_MARGIN.total_seconds(),
+                    )
+                    if loop.time() >= deadline:
+                        raise ExecutionRefused("unavailable")
+                    if loop.time() >= execution_deadline:
+                        raise ExecutionRefused("expired")
+                    original.check()
+                    try:
+                        await locked.outer.commit()
+                    except ExecutionRefused:
+                        raise
+                    except Exception:
+                        raise ExecutionRefused("unavailable") from None
+                    if phase == "release":
+                        await locked.outer.begin()
+                        await locked.outer.execute(
+                            text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                        )
+                        await _require_not_cancelled(locked.outer, pin=pin)
+            except BaseException as error:
+                control.state = "retired"
+                if not timeout.expired():
+                    timeout.reschedule(None)
+                await _finish(attempt, error)
+                raise
+            else:
+                control.state = "retired"
+                if not timeout.expired():
+                    timeout.reschedule(None)
+                await _finish(attempt)
+            if loop.time() >= deadline:
+                raise ExecutionRefused("unavailable")
+            if loop.time() >= execution_deadline:
+                raise ExecutionRefused("expired")
+    except TimeoutError:
+        if timeout.expired():
+            raise ExecutionRefused("unavailable") from None
+        raise

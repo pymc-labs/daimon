@@ -9,9 +9,11 @@ Each test inlines its `create_thread_session(...)` call per guideline:testing.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime
 
+import pytest
 import pytest_asyncio
 from daimon.core._models import ThreadSession
 from daimon.core.github_app_session import AppSessionAccess, AppToken, token_scopes_for_tokens
@@ -23,6 +25,7 @@ from daimon.core.session_compat import (
     decide_session_compatibility,
 )
 from daimon.core.session_snapshot import SessionSnapshot, fingerprint_identity
+from daimon.core.stores import thread_sessions
 from daimon.core.stores.domain import SessionPlace, ThreadSessionRow
 from daimon.core.stores.thread_session_lineage import (
     clear_fresh_start,
@@ -51,8 +54,10 @@ from daimon.core.stores.thread_sessions import (
 )
 from daimon.testing.builders import new_thread_session
 from daimon.testing.factories import make_tenant
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from ..conftest import wait_for_origin_lock
 
 
 @pytest_asyncio.fixture
@@ -87,39 +92,81 @@ async def test_create_then_get_live_returns_row(
     assert fetched.status == "live", "created row must default to status='live'"
 
 
+@pytest.mark.parametrize("during_lock", [False, True])
 async def test_get_live_newest_row_wins(
-    db_session: AsyncSession,
-    tenant_id: uuid.UUID,
+    committing_sessionmaker, db_nullpool_engine, during_lock
 ) -> None:
-    account_id = uuid.uuid4()
-    await new_thread_session(
-        db_session,
-        tenant_id=tenant_id,
-        thread_id="111",
-        account_id=account_id,
-        ma_session_id="sess_old",
-        created_at=datetime(2026, 1, 1, tzinfo=UTC),
-    )
-    await new_thread_session(
-        db_session,
-        tenant_id=tenant_id,
-        thread_id="111",
-        account_id=account_id,
-        ma_session_id="sess_new",
-        created_at=datetime(2026, 1, 2, tzinfo=UTC),
-    )
+    sessions = committing_sessionmaker
+    async with sessions.begin() as db:
+        tenant = await make_tenant(db)
+        scope = {"tenant_id": tenant.id, "thread_id": "111", "account_id": uuid.uuid4()}
+        for day in (1, 2):
+            await new_thread_session(
+                db,
+                **scope,
+                ma_session_id=f"session-{day}",
+                created_at=datetime(2026, 1, day, tzinfo=UTC),
+            )
+        fetched = await get_live_thread_session(db, **scope, platform="discord")
+        assert fetched is not None and fetched.ma_session_id == "session-2"
+        for day, state in ((2, {"account_id": None}), (3, {"status": "dead"})):
+            excluded = await new_thread_session(
+                db,
+                **scope,
+                ma_session_id=f"excluded-{day}",
+                created_at=datetime(2026, 1, day, tzinfo=UTC),
+            )
+            await db.execute(
+                update(ThreadSession).where(ThreadSession.id == excluded.id).values(**state)
+            )
 
-    fetched = await get_live_thread_session(
-        db_session,
-        tenant_id=tenant_id,
-        platform="discord",
-        thread_id="111",
-        account_id=account_id,
-    )
-    assert fetched is not None, "get_live_thread_session must return a row when two exist"
-    assert fetched.ma_session_id == "sess_new", (
-        "newest-row-wins: get_live must return the row with the latest created_at"
-    )
+    async with sessions() as reader, asyncio.TaskGroup() as group:
+        cached = await reader.get(ThreadSession, fetched.id)
+        assert cached is not None and cached.ma_session_id == "session-2"
+        await thread_sessions.lock_execution_tenant(reader, tenant_id=tenant.id)
+        if during_lock:
+            async with sessions.begin() as writer:
+                blocker = await writer.scalar(select(func.pg_backend_pid()))
+                waiter = await reader.scalar(select(func.pg_backend_pid()))
+                await writer.execute(
+                    update(ThreadSession)
+                    .where(ThreadSession.id == fetched.id)
+                    .values(status="dead")
+                )
+                read = group.create_task(
+                    thread_sessions.read_execution_mapping(reader, **scope, lock=True)
+                )
+                await wait_for_origin_lock(
+                    async_sessionmaker(db_nullpool_engine), blocker=blocker, waiter=waiter
+                )
+            assert await read == "changed", "a lost row cannot fall back to an older mapping"
+        else:
+            async with sessions.begin() as writer:
+                await writer.execute(
+                    update(ThreadSession)
+                    .where(ThreadSession.id == fetched.id)
+                    .values(ma_session_id="session-3")
+                )
+            for lock in (False, True):
+                found = await thread_sessions.read_execution_mapping(reader, **scope, lock=lock)
+                assert isinstance(found, ThreadSessionRow) and found.ma_session_id == "session-3"
+            await reader.rollback()
+            async with sessions.begin() as writer:
+                await new_thread_session(
+                    writer,
+                    **scope,
+                    ma_session_id="tied-session",
+                    created_at=fetched.created_at,
+                )
+            assert (
+                await thread_sessions.read_execution_mapping(reader, **scope, lock=False)
+                == "invalid"
+            )
+            await thread_sessions.lock_execution_tenant(reader, tenant_id=tenant.id)
+            assert (
+                await thread_sessions.read_execution_mapping(reader, **scope, lock=True)
+                == "invalid"
+            )
 
 
 async def test_mark_dead_excludes_from_live_but_keeps_row(

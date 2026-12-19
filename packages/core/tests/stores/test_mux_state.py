@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 import pytest_asyncio
 from daimon.core._models import ProviderBinding as BindingRow
+from daimon.core._models import ThreadLease
 from daimon.core.stores import mux_state
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.testing.factories import make_tenant
@@ -19,12 +20,15 @@ from mux.contracts.ids import ChannelRef, ResourceRef, Scope, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.contracts.usage import UsageObservation
 from mux.errors import ScopeViolation
+from mux.profiles.anthropic import MANAGED_AGENTS
 from mux.state.journal import JournalEntry
 from mux.state.lease import Lease, Slot, StaleFence
 from mux.state.operations import recovery
 from mux.state.suite import CHECKS, TENANTS, StoreMaker
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from ..conftest import OriginClockFactory, wait_for_origin_lock
 
 
 @pytest_asyncio.fixture
@@ -328,3 +332,123 @@ async def test_usage_and_outbox_boundaries(factory: async_sessionmaker[AsyncSess
     assert [r.key for r in await store.pending_outbox()] == [row.key]
     assert await store.mark_outbox_applied(row)
     assert await PostgresStateStore(factory).pending_outbox() == []
+
+
+@pytest.mark.parametrize("advance", [False, True])
+async def test_current_lease_reads_stored_expiry_after_share_lock(
+    origin_clock: OriginClockFactory, advance: bool
+) -> None:
+    async with origin_clock(NOW) as clock:
+        async with clock.sessions.begin() as writer:
+            await make_tenant(writer, id=uuid.UUID(TENANTS[0]), workspace_id="1")
+            assert await mux_state.current_lease(writer, _slot(), lock=False) == "missing"
+            stored = await mux_state.acquire_lease(
+                writer,
+                _slot(),
+                holder="worker-1",
+                turn_id="turn-1",
+                clock=clock.read,
+                ttl=timedelta(seconds=40),
+            )
+        async with clock.sessions() as reader, asyncio.TaskGroup() as group:
+            async with clock.sessions.begin() as writer:
+                blocker = await writer.scalar(select(func.pg_backend_pid()))
+                waiter = await reader.scalar(select(func.pg_backend_pid()))
+                renewed = await mux_state.renew_lease(
+                    writer, stored, clock=clock.read, ttl=timedelta(seconds=45)
+                )
+                read = group.create_task(mux_state.current_lease(reader, _slot(), lock=True))
+                await wait_for_origin_lock(clock.sessions, blocker=blocker, waiter=waiter)
+                await clock.set(NOW + timedelta(seconds=45 if advance else 42))
+                assert not read.done(), "the lease reader must wait for the renewed row"
+            assert await read == ("expired" if advance else (renewed, clock.now()))
+
+
+@pytest.mark.parametrize(
+    ("changes", "highest", "expected"),
+    [
+        (None, 1, "missing"),
+        ({"slot": _slot(TENANTS[1]).model_dump(mode="json")}, 1, "invalid"),
+        ({}, 2, "invalid"),
+        ({"fence": 0}, 1, "invalid"),
+        ({"holder": " "}, 1, "invalid"),
+        ({"turn_id": " "}, 1, "invalid"),
+        ({"acquired_at": "2026-01-01T00:00:00"}, 1, "invalid"),
+        ({"expires_at": "bad"}, 1, "invalid"),
+    ],
+)
+async def test_current_lease_rejects_inconsistent_acquisition(
+    factory: async_sessionmaker[AsyncSession], changes, highest, expected
+) -> None:
+    async with factory.begin() as db:
+        with pytest.raises(ValueError):
+            await mux_state._lease_state(db, _slot(), lock="unknown")
+        assert not db.new and not db.dirty
+        lease = await mux_state.acquire_lease(
+            db,
+            _slot(),
+            holder="worker-1",
+            turn_id="turn-1",
+            clock=mux_state.database_clock,
+            ttl=timedelta(minutes=2),
+        )
+        body = None if changes is None else lease.model_dump(mode="json") | changes
+        await db.execute(update(ThreadLease).values(active=body, last_fence=highest))
+        assert await mux_state.current_lease(db, _slot(), lock=False) == expected
+
+
+async def test_execution_binding_refuses_release_and_tracks_generation(
+    factory: async_sessionmaker[AsyncSession],
+    db_nullpool_engine: AsyncEngine,
+) -> None:
+    first = ProviderBinding(
+        id="item-a",
+        thread=_slot().thread,
+        provider=MANAGED_AGENTS.provider,
+        profile=MANAGED_AGENTS.profile_id,
+        native_refs={"session": "session-1", "agent": "agent-0"},
+        generation=1,
+        config_revision=1,
+        legacy_account_id="a1",
+    )
+    second = first.model_copy(
+        update={"generation": 2, "native_refs": {"session": "session-2", "agent": "agent-0"}}
+    )
+    async with factory.begin() as writer:
+        assert await mux_state.read_execution_binding(writer, _slot(), lock=False) == "missing"
+        await mux_state.put_binding(writer, first, expected_generation=0)
+
+    at_replacement = asyncio.Event()
+    waiter = None
+
+    async def replace_binding():
+        nonlocal waiter
+        async with factory.begin() as writer:
+            waiter = await writer.scalar(select(func.pg_backend_pid()))
+            at_replacement.set()
+            return await mux_state.put_binding(writer, second, expected_generation=1)
+
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group, factory.begin() as reader:
+        blocker = await reader.scalar(select(func.pg_backend_pid()))
+        assert await mux_state.read_execution_binding(reader, _slot(), lock=True) == first
+        replacing = group.create_task(replace_binding())
+        await at_replacement.wait()
+        await wait_for_origin_lock(
+            async_sessionmaker(db_nullpool_engine), blocker=blocker, waiter=waiter
+        )
+        assert not replacing.done()
+    assert replacing.result() == second
+    async with factory.begin() as db:
+        assert await mux_state.read_execution_binding(db, _slot(), lock=False) == second
+        for body, expected in [
+            (second.model_dump(mode="json") | {"generation": 1}, "invalid"),
+            (second.model_dump(mode="json") | {"id": "item-b"}, "invalid"),
+            (second.model_dump(mode="json") | {"native_refs": {"released": "1"}}, "missing"),
+        ]:
+            await db.execute(
+                update(BindingRow).where(BindingRow.generation == 2).values(binding=body)
+            )
+            assert await mux_state.read_execution_binding(db, _slot(), lock=True) == expected
+        await db.delete(await db.get(BindingRow, ("item-a", 2)))
+        await db.flush()
+        assert await mux_state.read_execution_binding(db, _slot(), lock=False) == "invalid"
