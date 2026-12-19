@@ -17,6 +17,7 @@ the verifier. Chat workers and CLI commands use registered mint functions.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 import os
@@ -487,6 +488,41 @@ async def read_door_token_row(
     await check_door_authority(session, settings=settings, authority=authority)
     row = await get_mcp_token(session, jti=jti)
     return _door_token_facts(row, authority=authority, jti=jti, now=now)
+
+
+def _monotonic() -> float:
+    return asyncio.get_running_loop().time()
+
+
+async def confirm_door_token_in(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    facts: DoorTokenFacts,
+) -> float | None:
+    from daimon.core.stores import mux_state
+    from daimon.core.stores.mcp_tokens import read_locked_door_token
+
+    try:
+        with session.no_autoflush:
+            row = await read_locked_door_token(session, jti=facts.jti)
+            if row is None:
+                return None
+
+            await check_door_authority(session, settings=settings, authority=facts.authority)
+
+            sampled_at = _monotonic()
+            checked_at = await mux_state.database_clock(session)
+            current = _door_token_facts(
+                row, authority=facts.authority, jti=facts.jti, now=checked_at
+            )
+            if current != facts or row.renewal_root is not None or checked_at >= facts.expires_at:
+                return None
+
+            deadline = sampled_at + (facts.expires_at - checked_at).total_seconds()
+            return deadline if _monotonic() < deadline else None
+    except _InvalidDoorCredential:
+        return None
 
 
 async def mint_door_mcp_token(
