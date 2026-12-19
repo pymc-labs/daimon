@@ -81,6 +81,7 @@ async def _open(
     chat_personal: bool | None = None,
     record: str = "ma_agent",
     keyed: bool = True,
+    step: bool = False,
 ) -> HostMemoryPlace:
     tenant, account = uuid.uuid4(), uuid.uuid4()
     auth: AuthIdentity = auth_identity(
@@ -91,6 +92,7 @@ async def _open(
         chat_agent_id=derive_agent_uuid(tenant_id=tenant, ma_agent_id=record),
         no_confirmation_surface=not selfhosted,
         anthropic_disabled=selfhosted,
+        **({"workflow_run_id": uuid.uuid4(), "execution_id": uuid.uuid4()} if step else {}),
     )
     runtime = cast(
         "McpRuntime",
@@ -125,6 +127,9 @@ async def _open(
         # An agent chat turn: unattended, its conversation opened with or without it.
         chat = SimpleNamespace(account_id=account, personal_memory=chat_personal)
         monkeypatch.setattr(tools.conversations, "get", AsyncMock(return_value=chat))
+    if step:
+        found = AsyncMock(return_value=SimpleNamespace(personal=False, subject=None))
+        monkeypatch.setattr(tools, "bound_step", found)
     monkeypatch.setattr(tools, "resolve_features", AsyncMock(return_value=SimpleNamespace(on=on)))
     memory = await tools.open_host_memory(
         runtime, auth, origin_context_id="origin", personal=personal
@@ -264,3 +269,21 @@ async def test_an_agent_chat_reads_personal_memory_only_when_opened_with_it(
             chat_personal=False,
             record="sh_agent_1",
         )
+
+
+async def test_a_workflow_step_can_not_create_edit_or_delete_memory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A step with read built-ins is offered the memory tools; the server makes them read-only."""
+    place = await _open(
+        monkeypatch, mode="off", thread=ROOM, selfhosted=True, record="sh_agent_1", step=True
+    )
+    assert place.read_only, "a step reads memory as a Claude step mounts it"
+    memory = host_memory.HostMemory(cast("Any", None), cast("Any", _Session), place, "shared")
+    for refused in (
+        memory.create("a.md", "x"),
+        memory.str_replace("a.md", "x", "y"),
+        memory.delete("a.md"),
+    ):
+        with pytest.raises(host_memory.HostMemoryError, match="read-only"):
+            await refused
