@@ -264,8 +264,8 @@ async def test_sdk_request_refused_or_never_sent_bills_nothing_else_its_estimate
 
     context = TurnContext(TurnRequest.model_validate(turn()), tmp_path, collect)
     task = asyncio.create_task(AzureModelAdapter().run(context, []))
-    await asyncio.wait_for(started.wait(), 5)
     if failure == "cancelled":
+        await asyncio.wait_for(started.wait(), 30)  # the first run loads the SDK
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
