@@ -327,8 +327,15 @@ class SelfHostedEvents:
         return value
 
     async def replay(
-        self, scope: Scope, ref: ResourceRef, *, deadline: datetime | None = None
+        self,
+        scope: Scope,
+        ref: ResourceRef,
+        *,
+        deadline: datetime | None = None,
+        since: int | None = None,
     ) -> tuple[tuple[Event, ...], bool]:
+        """The session's events, from the end of the turn before the cursor or from `since`,
+        the seq a reader resumes after (an invocation recovered from its own baseline)."""
         binding = self._c.binding(scope, ref)
         spec = await self._sessions.spec(scope, ref)
         if spec.environment is None:
@@ -340,6 +347,12 @@ class SelfHostedEvents:
             raise ContinuityLost(binding.id, ("environment changed since session creation",))
         self._c.check_environment(environment)
         after = await self.cursor(ref)
+        if since is not None and since < self._floor.get(ref, 0):
+            # Read again as a fresh driver would: the events past `since` were skipped.
+            for state in (self._floor, self._history, self._normalized, self._observed):
+                state.pop(ref, None)
+            self._metered.pop(ref, None)
+            self.unresolved_turns.pop(ref, None)
         if ref in self._floor:
             start = next(reversed(self._history.get(ref, {})), self._floor[ref])
             response = await self._read(ref, after, start, deadline)
@@ -349,12 +362,15 @@ class SelfHostedEvents:
             window = REPLAY_WINDOW
             while True:
                 start = max(0, after - window)
+                if since is not None:
+                    start = min(start, since)
                 response = await self._read(ref, after, start, deadline)
                 ends = [e.seq for e in response.events if e.type == "turn_ended" and e.seq <= after]
                 if ends or start == 0:
                     break
                 window *= 4
-            self._floor[ref] = max(ends, default=0)
+            floor = max(ends, default=0)
+            self._floor[ref] = floor if since is None else min(floor, since)
         result: list[Event] = []
         last = -1
         for event in response.events:
@@ -948,7 +964,10 @@ class SelfHostedEvents:
         # Each HTTP request is bounded by the transport. An idle reader may
         # wait for a later turn, whose execution and cleanup have their own limits.
         initial, complete = await self.replay(
-            scope, session, deadline=datetime.now(UTC) + timedelta(seconds=30)
+            scope,
+            session,
+            deadline=datetime.now(UTC) + timedelta(seconds=30),
+            since=None if after is None else cursor,
         )
         if after is None:
             cursor = self._stream_cursors.get(session, 0)
@@ -1011,8 +1030,10 @@ class SelfHostedEvents:
                 await close()
 
     async def list(self, scope: Scope, session: ResourceRef, *, page: PageRequest) -> Page[Event]:
-        values, _ = await self.replay(scope, session)
         after = int(page.cursor or "0")
+        values, _ = await self.replay(
+            scope, session, since=after if page.order != "desc" and page.cursor else None
+        )
         if page.order == "desc":
             selected = tuple(
                 e for e in reversed(values) if page.cursor is None or e.sequence < after

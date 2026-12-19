@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from typing import cast
@@ -461,6 +462,43 @@ async def test_a_fresh_driver_reads_back_only_to_the_turn_open_at_the_persisted_
             assert snapshot.active_root_turn == "open", "the open turn stays active"
         else:
             assert events[-1].payload["outcome"] == "completed", "its usage is still seen"
+
+
+@pytest.mark.parametrize("reader", ["stream", "list"])
+async def test_a_fresh_driver_reads_a_recovered_turn_from_its_own_baseline(reader):
+    """A turn recovered from its saved baseline, below a persisted cursor its own end
+    already passed, still reads its events, even after a read up to that cursor."""
+    fake = Harness()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
+        _, session = await setup(client, fake)
+        for turn_id in ("old", "recovered"):
+            fake.request = {"session_id": session.ref.id, "turn_id": turn_id}
+            fake.emit("status_running", {})
+            usage = dict(input_tokens=1, cached_input_tokens=0, output_tokens=1)
+            fake.emit("usage", dict(request_id=turn_id, model="m", reasoning_tokens=0, **usage))
+            fake.finish()
+            if turn_id == "old":
+                baseline = len(fake.events)
+        cursor = len(fake.events)
+
+        async def high_water(ref):
+            return cursor
+
+        driver, _ = await setup(client, fake, high_water=high_water)
+        newest = await driver.events.list(SCOPE, session.ref, page=PageRequest(order="desc"))
+        assert newest.data == (), "up to the cursor everything was persisted"
+        if reader == "list":
+            page = await driver.events.list(
+                SCOPE, session.ref, page=PageRequest(cursor=str(baseline))
+            )
+            events = list(page.data)
+        else:
+            source = await driver.events.open_stream(SCOPE, session.ref, after=str(baseline))
+            async with asyncio.timeout(5):
+                events = [event async for event in source]
+        assert {event.turn_id for event in events} == {"recovered"}
+        assert events[-1].type == "session.turn_ended"
+        assert events[-1].payload["outcome"] == "completed", "its usage is still seen"
 
 
 async def test_unmetered_completion_is_retained_unresolved_and_next_turn_works():
