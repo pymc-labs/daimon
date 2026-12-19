@@ -120,9 +120,7 @@ daimon agents convert <name> [--to openai|gemini|selfhosted|anthropic] [--yes]
 
 An admin runs it. Without `--to` it picks the first keyed provider. A move to
 OpenAI, Gemini or the default self-hosted model keeps the agent's name, owner,
-channels and rules. Custom skills are copied (into the team library when no
-person runs the move, as from this command) and the office skills (docx, pptx,
-xlsx, pdf) stay; any other skill is left off and named. `--to
+channels and rules. Custom and office skills come along; others are named. `--to
 anthropic` makes it a Claude agent again with the same owner, threads,
 routines, settings and grants. Memory moves only to or from self-hosted; the
 receipt names it. Both are safe to re-run, and refused while the agent has
