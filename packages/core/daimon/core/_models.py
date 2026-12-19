@@ -6558,6 +6558,42 @@ class DiscordChannelAudience(Base):
     computed_at: Mapped[datetime]
 
 
+class DiscordSignedEvidence(Base):
+    """The latest certification or withdrawal for one Discord workspace."""
+
+    __tablename__ = "discord_signed_evidence"
+    __table_args__ = (
+        CheckConstraint(
+            """confirmed_at IS NULL OR (
+                generation IS NOT NULL AND generation > 0
+                AND holder_owner_key IS NOT NULL
+                AND bot_user_id IS NOT NULL AND bot_user_id COLLATE "C" ~ '^[1-9][0-9]*$'
+                AND contents_sha256 IS NOT NULL AND octet_length(contents_sha256) = 32
+                AND categories IS NOT NULL AND jsonb_typeof(categories) = 'object'
+                AND scan_started_at IS NOT NULL AND scan_started_at <= confirmed_at
+            )""",
+            name="ck_discord_signed_evidence_positive",
+        ),
+        CheckConstraint(
+            """confirmed_at IS NOT NULL OR (
+                generation IS NULL AND holder_owner_key IS NULL AND bot_user_id IS NULL
+                AND contents_sha256 IS NULL AND categories IS NULL AND scan_started_at IS NULL
+            )""",
+            name="ck_discord_signed_evidence_tombstone",
+        ),
+    )
+
+    tenant_id: Mapped[TenantPk]
+    certification: Mapped[int] = mapped_column(BigInteger, Identity(always=False))
+    generation: Mapped[int | None] = mapped_column(BigInteger)
+    holder_owner_key: Mapped[int | None] = mapped_column(BigInteger)
+    bot_user_id: Mapped[str | None]
+    contents_sha256: Mapped[bytes | None]
+    categories: Mapped[dict[str, str] | None] = mapped_column(JSONB(none_as_null=True))
+    scan_started_at: Mapped[datetime | None]
+    confirmed_at: Mapped[datetime | None]
+
+
 class DiscordGuildFacts(Base):
     """A Discord server as Discord states it, and the `DiscordAudienceState` generation its raw
     facts (this table and the four below) were written with. Raw facts of another generation
