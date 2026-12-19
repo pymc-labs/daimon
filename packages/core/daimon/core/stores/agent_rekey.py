@@ -34,6 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
     {
         ("agent_channel_memory_store", "agent_id"),
+        ("agent_chat_conversation", "agent_id"),
         ("agent_co_owners", "agent_id"),
         ("agent_creation_channels", "ma_agent_id"),
         ("agent_daimon_tool_allowlists", "agent_id"),
@@ -116,6 +117,10 @@ REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
 
 KEPT: Final[dict[tuple[str, str], str]] = {
     ("agent_helpers", "agent_id"): "nothing reads the old helper lists",
+    ("agent_chat_conversation", "agent_revision"): (
+        "what a conversation started on; a continue after the move answers that it changed"
+    ),
+    ("agent_chat_bundle", "agent_id"): "its handle names the old agent, refused as on Claude",
     ("agent_helpers", "helper_agent_id"): "nothing reads the old helper lists",
     ("agent_backend_revision", "agent_id"): "the new record states its own provider",
     ("agent_versions", "agent_id"): "the old record's provider versions",

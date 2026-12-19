@@ -140,6 +140,42 @@ async def test_rekey_moves_only_this_agent_and_is_repeatable(
     assert owner == account.id, "owner follows"
 
 
+async def test_an_agent_chat_follows_the_agent_on_what_it_started(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """A conversation follows the moved agent, keeping the revision it started on, so a
+    continue answers that the agent changed."""
+    from daimon.core.stores import agent_chat_conversations as conversations
+
+    account = await make_account(db_session)
+    await db_session.commit()
+    async with db_session_factory.begin() as session:
+        row = await conversations.create(
+            session,
+            conversation_id=uuid.uuid4(),
+            tenant_id=account.tenant_id,
+            account_id=account.id,
+            external_user_id="ann",
+            agent_id="agent_old",
+            agent_name="helper",
+            platform="discord",
+            channel_id="c",
+            surface="agent_chat",
+            personal_memory=False,
+            billing_exempt=None,
+            agent_revision="gemini.inline_reuse|agent_old|1|d",
+            title=None,
+            now=datetime.now(UTC),
+        )
+        await rekey_agent(session, tenant_id=account.tenant_id, old_id="agent_old", new_id="dm_x")
+    async with db_session_factory() as session:
+        moved = await conversations.get(
+            session, tenant_id=account.tenant_id, conversation_id=row.id
+        )
+    assert moved is not None and moved.agent_id == "dm_x", "the new key lists it"
+    assert moved.agent_revision == row.agent_revision, "what it started on"
+
+
 async def test_a_resolved_issue_of_the_agent_stays_resolved_after_the_move(
     db_session_factory: async_sessionmaker[AsyncSession], db_session: AsyncSession
 ) -> None:
