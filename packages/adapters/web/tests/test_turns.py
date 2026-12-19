@@ -41,7 +41,6 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.shared_channels import is_channel_shared
 from daimon.core.turn.state import TextBlock, TurnState
 from daimon.core.turn.termination import TerminationReason
-from daimon.core.turn_origin import current_origin_id
 from daimon.core.web_identity import place_of, principal_of, thread_key
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.turn_router import AGENT_ID, AGENT_TEXT, ENV_ID, build_turn_router
@@ -278,6 +277,8 @@ async def test_a_web_turns_tool_calls_spend_against_its_place_and_agent(
     credential_session: str,
     expected: str,
 ) -> None:
+    from daimon.testing.turn_fakes import read_running_origin
+
     ws = await funded_workspace(db_session_factory)
     seen: list[OriginSpend] = []
     # The Daimon MCP credential a tool call presents, as the server reads it.
@@ -290,14 +291,20 @@ async def test_a_web_turns_tool_calls_spend_against_its_place_and_agent(
         chat_session_id=credential_session,
     )
 
+    async def spend() -> OriginSpend:
+        origin = await read_running_origin(db_session_factory, ws.tenant_id, "web")
+        assert (
+            origin.direct_mention_message_id,
+            origin.lease_holder,
+            origin.door_release_revision,
+        ) == (None, None, None), "a web message supplies no Discord gateway evidence"
+        return await origin_spend(db_session_factory, auth, str(origin.id))
+
     def stream(_request: Any, _match: Any) -> httpx.Response:
-        origin_id = current_origin_id.get()
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
-            stream=_SpendAtToolCall(
-                lambda: origin_spend(db_session_factory, auth, str(origin_id)), seen
-            ),
+            stream=_SpendAtToolCall(spend, seen),
         )
 
     router = MARouter()

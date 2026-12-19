@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import uuid
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, get_args
@@ -1292,12 +1293,21 @@ async def test_a_turn_reads_its_role_once_for_admission_and_its_origin(
     """Two reads could disagree (the cache expiring between them): admit as one, prompt as other."""
     teams = _app(db_session_factory, FakeSender())
     role = AsyncMock(side_effect=[Role.ADMIN, Role.USER])
-    origins: list[Role] = []
+    origins: list[tuple[Role, str | None, str | None, int | None]] = []
     real_origin = app_module.turn_origin
 
-    def recording_origin(*args: Any, **kwargs: Any) -> Any:
-        origins.append(kwargs["role"])
-        return real_origin(*args, **kwargs)
+    @asynccontextmanager
+    async def recording_origin(*args: Any, **kwargs: Any):
+        async with real_origin(*args, **kwargs) as row:
+            origins.append(
+                (
+                    row.role,
+                    row.direct_mention_message_id,
+                    row.lease_holder,
+                    row.door_release_revision,
+                )
+            )
+            yield row
 
     with (
         patched_turns("done"),
@@ -1306,7 +1316,7 @@ async def test_a_turn_reads_its_role_once_for_admission_and_its_origin(
     ):
         await teams._run_turn(make_inbound(), TENANT)
     assert role.await_count == 1, "one role read per turn"
-    assert origins == [Role.ADMIN], "the origin carries the role admission recorded"
+    assert origins == [(Role.ADMIN, None, None, None)], "a Teams message carries its role"
 
 
 @pytest.mark.usefixtures("provisioned_tenant")

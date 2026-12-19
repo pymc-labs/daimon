@@ -101,6 +101,7 @@ from daimon.core.tool_safety import daimon_endpoint, trusted_servers_for
 from daimon.core.turn.admission import (
     Admission,
     decide_before_send,
+    is_direct_mention_admission,
     reauthorize,
     refresh_approval_gate,
     require_current_spend,
@@ -127,6 +128,7 @@ from daimon.core.turn.ceiling import (
 )
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.driver import (
+    CLEANUP_BUDGET_S,
     SEND_ATTEMPTED,
     SEND_CLAIM,
     SendClaim,
@@ -213,6 +215,7 @@ from mux.profiles import MANAGED_AGENTS, get_profile
 from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
 from mux.state.lease import Lease
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 _JOB_ALLOWLIST = frozenset({ServerTool("daimon-mcp", "get_long_job")})
 
@@ -1342,6 +1345,8 @@ async def run_prepared_turn(
     request_text: str | None = None,
     request_ref: str | None = None,
     continues: TaskContinuationRow | None = None,
+    direct_mention_message_id: str | None = None,
+    mention_check: Callable[[], bool] | None = None,
 ) -> RunOutcome:
     """Drive an admitted turn, including unattended wakes.
 
@@ -1494,6 +1499,8 @@ async def run_prepared_turn(
                     watch_row=watch_row,
                     job_row=job_row,
                     request_text=request_text,
+                    direct_mention_message_id=direct_mention_message_id,
+                    mention_check=mention_check,
                 )
     except BaseException as exc:
         observation.finish(error=exc)
@@ -1712,6 +1719,8 @@ async def run_prepared_turn_impl(
     watch_row: TaskContinuationRow | None = None,
     job_row: TaskContinuationRow | None = None,
     request_text: str | None = None,
+    direct_mention_message_id: str | None = None,
+    mention_check: Callable[[], bool] | None = None,
 ) -> RunOutcome:
     """Run one turn against `prepared`'s session; on a dead-session (404)
     signature, recover exactly once: mark the stale mapping dead, create a
@@ -1967,6 +1976,7 @@ async def run_prepared_turn_impl(
         session_ref: ResourceRef | None = None,
         *,
         attempt_cancel: asyncio.Event = cancel,
+        allow_read_stamp: bool = True,
         confirmation: ToolConfirmation,
         backend: ManagedAgents | None = None,
         scope: Scope | None = None,
@@ -1987,8 +1997,36 @@ async def run_prepared_turn_impl(
                 if origin_id is None:
                     yield
                     return
-                try:
+                stamped_binding: tuple[str, str, int] | None = None
+                cleanup_started = False
+
+                async def clear_binding(db: AsyncSession) -> None:
+                    assert origin_id is not None
+                    await bind_origin_session(
+                        db,
+                        origin_id=origin_id,
+                        chat_session_id=None,
+                        expected_binding=stamped_binding,
+                    )
+
+                async def unbind() -> None:
                     async with deps.sessionmaker.begin() as db:
+                        await clear_binding(db)
+
+                async def finalize_stamped_binding(
+                    operation: Coroutine[object, object, None],
+                ) -> None:
+                    pending = asyncio.create_task(operation, name="turn.read_binding_clear")
+                    _PENDING_FINALIZERS.add(pending)
+                    pending.add_done_callback(_finalizer_done)
+                    done, _ = await asyncio.wait({pending}, timeout=CLEANUP_BUDGET_S / 3)
+                    if not done:
+                        pending.cancel()
+                        log.error("turn.read_binding_cleanup_timed_out")
+
+                try:
+                    async with contextlib.AsyncExitStack() as transaction:
+                        db = await transaction.enter_async_context(deps.sessionmaker.begin())
                         mapping = (
                             await get_thread_session_by_id(db, id=mapping_id)
                             if mapping_id is not None
@@ -2012,7 +2050,24 @@ async def run_prepared_turn_impl(
                             and prepared.session_ref.account_id == str(admission.account_id)
                         ):
                             grant = prepared.native_chat_session_id
-                        await bind_origin_session(
+                        human = admission.grant is not None and admission.grant.human_invocation
+                        expected_message_id = (
+                            direct_mention_message_id
+                            if direct_mention_message_id is not None
+                            and allow_read_stamp
+                            and not unattended
+                            and mapping is not None
+                            and mapping.status == "live"
+                            and mapping.platform == "discord"
+                            and mapping.thread_id == thread_id
+                            and lease is not None
+                            and lease.slot.thread.channel.channel_id == (mapping.channel_id or "")
+                            and not attempt_cancel.is_set()
+                            and not cancel.is_set()
+                            and is_direct_mention_admission(admission, thread_id=thread_id)
+                            else None
+                        )
+                        stamped_binding = await bind_origin_session(
                             db,
                             origin_id=origin_id,
                             chat_session_id=grant,
@@ -2020,20 +2075,31 @@ async def run_prepared_turn_impl(
                                 admission.memory_read_only or admission.source_sealed
                             ),
                             attended=not unattended,
-                            human_invocation=admission.grant is not None
-                            and admission.grant.human_invocation,
-                            lease=lease,
+                            human_invocation=human,
+                            lease=lease if grant is not None else None,
+                            direct_mention_message_id=expected_message_id,
+                            mention_check=mention_check,
                         )
+                        if stamped_binding is not None and (
+                            attempt_cancel.is_set() or cancel.is_set()
+                        ):
+                            # The bounded task owns the transaction through commit or rollback.
+                            stopping_transaction = transaction.pop_all()
+
+                            async def clear_before_commit() -> None:
+                                async with stopping_transaction:
+                                    await clear_binding(db)
+
+                            cleanup_started = True
+                            await complete(finalize_stamped_binding(clear_before_commit()))
                     yield
                 finally:
-                    # Clear only this origin. If its lease was lost and a successor
-                    # already bound the grant, never revoke the successor's authority.
-                    async def unbind() -> None:
-                        assert origin_id is not None
-                        async with deps.sessionmaker.begin() as db:
-                            await bind_origin_session(db, origin_id=origin_id, chat_session_id=None)
-
-                    await complete(unbind())
+                    if not cleanup_started:
+                        await complete(
+                            unbind()
+                            if stamped_binding is None
+                            else finalize_stamped_binding(unbind())
+                        )
 
         # Preparation/queueing cannot borrow an ambient parent execution.
         with execution_origin(None):
@@ -2714,11 +2780,19 @@ async def run_prepared_turn_impl(
                 _mirror_cancel(cancel, fresh_cancel), name="turn.cancel_mirror"
             )
             try:
+                sent = SEND_ATTEMPTED.get()
                 async with persisted(
                     recovery.admission or prepared.admission,
                     new_session_id,
                     new_mapping_id,
                     attempt_cancel=fresh_cancel,
+                    allow_read_stamp=(
+                        superseded is not None
+                        and recovery.adopted
+                        and recovery.admission is not None
+                        and sent is not None
+                        and not sent
+                    ),
                     confirmation=tool_confirmation,
                 ) as recovery_confirmation:
                     reseeded_message = _frame_user_message(

@@ -16,6 +16,7 @@ import subprocess
 import sys
 import types
 import uuid
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, NoReturn, cast
@@ -55,6 +56,7 @@ from daimon.testing.builders import plain_turn_deps
 from daimon.testing.db import build_test_engine
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.turn_fakes import RecordingLifecycle, run_prepared
+from daimon.testing.turn_router import turn_events
 from mux.contracts.ids import Scope
 from mux.errors import UnsupportedCapability
 from mux.testing.drivers.anthropic.ma import (
@@ -67,10 +69,11 @@ from mux.testing.drivers.anthropic.ma import (
     sse_response,
 )
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import NullPool
 
+from ..conftest import OriginClock, OriginClockFactory, wait_for_origin_lock
 from .conftest import make_status_idle
 
 from daimon.testing.factories import (  # isort: skip
@@ -120,6 +123,8 @@ def with_invocation(
             thread_id=thread_id,
             is_dm=False,
             human_invocation=human,
+            platform="discord",
+            public_thread=True,
         ),
     )
 
@@ -2756,8 +2761,7 @@ async def _run_turn_behind_a_busy_lease(
     *,
     thread_id: str,
     cancel: asyncio.Event,
-    ceiling_after_s: float | None,
-    stop_after_s: float | None = None,
+    expire_while_queued: bool,
 ) -> _QueuedTurn:
     """Run user B's mux turn on a thread whose lease user A's turn always holds.
 
@@ -2797,7 +2801,30 @@ async def _run_turn_behind_a_busy_lease(
     )
     requests: list[str] = []
 
+    queued = asyncio.Event()
+    invocation_now = datetime.now(UTC)
+    ceiling_after_s = 120.0
+    wait_for = asyncio.wait_for
+
+    async def expire_at_queue(awaitable, timeout):
+        if timeout != ceiling_after_s:
+            return await wait_for(awaitable, timeout)
+        async with asyncio.timeout(None) as ceiling, asyncio.TaskGroup() as group:
+
+            async def expire() -> None:
+                await queued.wait()
+                ceiling.reschedule(asyncio.get_running_loop().time())
+
+            group.create_task(expire())
+            return await awaitable
+
+    if expire_while_queued:
+        monkeypatch.setattr(asyncio, "wait_for", expire_at_queue)
+
     async def busy(self: object, slot: Any, **_: object) -> NoReturn:
+        queued.set()
+        if not expire_while_queued:
+            asyncio.get_running_loop().call_soon(cancel.set)
         raise LeaseBusy(slot.describe(), "another-turn")
 
     monkeypatch.setattr(PostgresStateStore, "acquire_lease", busy)
@@ -2834,8 +2861,6 @@ async def _run_turn_behind_a_busy_lease(
             mapping_id=row.id,
             session_account_id=account.id,
         )
-        if stop_after_s is not None:
-            asyncio.get_running_loop().call_later(stop_after_s, cancel.set)
         outcome = await run_prepared_turn(
             deps,
             prepared,
@@ -2849,12 +2874,10 @@ async def _run_turn_behind_a_busy_lease(
             reseed_user_message=_reseed,
             recovery_lifecycle=_recovery_lifecycle,
             render_interval_s=0.001,
-            # Fixture setup must not consume the lease-wait deadline.
             deadline=(
-                datetime.now(UTC) + timedelta(seconds=ceiling_after_s)
-                if ceiling_after_s is not None
-                else None
+                invocation_now + timedelta(seconds=ceiling_after_s) if expire_while_queued else None
             ),
+            now=lambda: invocation_now,
         )
         async with sessionmaker() as s:
             rows = list(
@@ -2914,21 +2937,18 @@ async def test_a_turn_queued_behind_a_lease_ends_at_the_ceiling_without_retiring
     most until its own ceiling, then ends through the ordinary ceiling outcome. It
     never ran on the mapping, whose holder is using it, so the mapping stays live."""
     abandons = _record_native_abandons(monkeypatch)
-    started = asyncio.get_running_loop().time()
     queued = await _run_turn_behind_a_busy_lease(
         db_session,
         db_schema,
         monkeypatch,
         thread_id="thread-queued-ceiling",
         cancel=asyncio.Event(),
-        ceiling_after_s=2.0,
+        expire_while_queued=True,
     )
-    waited = asyncio.get_running_loop().time() - started
     outcome, rows, requests = queued.outcome, queued.rows, queued.requests
 
     assert outcome.state.error is not None and outcome.state.error.kind == "ceiling"
     assert outcome.state.termination == TerminationReason.CEILING
-    assert 0.4 <= waited < 5, "the wait is bounded by the turn's ceiling"
     assert [(r.ma_session_id, r.status) for r in rows] == [("sess_live", "live")]
     assert not [r for r in requests if r.startswith("POST")], "a queued turn sends nothing"
     assert not [r for r in requests if r == "GET /v1/sessions/sess_live/events"], (
@@ -2950,8 +2970,7 @@ async def test_a_turn_stopped_while_queued_behind_a_lease_ends_as_an_interrupt(
         monkeypatch,
         thread_id="thread-queued-stop",
         cancel=asyncio.Event(),
-        ceiling_after_s=None,
-        stop_after_s=0.2,
+        expire_while_queued=False,
     )
 
     outcome, rows, requests = queued.outcome, queued.rows, queued.requests
@@ -3554,7 +3573,6 @@ async def test_a_trusted_identity_relay_server_is_read_upstream_with_the_operato
     turn's session mounts. Trusted, a `readOnlyHint` read runs without a card; untrusted,
     it is never listed and asks. A deployment with no signing secret can mint no twin, so
     it reads neither the session nor the server."""
-    from collections.abc import AsyncIterator
 
     from daimon.core import mcp_tool_annotations
     from daimon.core.config import DatabaseSettings, McpIdentitySettings, McpSettings, Settings
@@ -4210,58 +4228,234 @@ async def test_prepared_runtime_without_session_reads_refuses_before_the_message
     assert not [r for r in requests if r.startswith("POST")], requests
 
 
-@pytest.mark.parametrize("cancel_during_cleanup", [False, True])
 @pytest.mark.parametrize(
-    "kind,origin_attended,caller_attended",
+    "case",
     [
-        ("chat", True, True),
-        ("chat", True, False),
-        ("chat", False, True),
-        ("github_access_ready", True, True),
-        ("private_input_applied", True, True),
+        "personal",
+        "managed-profile",
+        "non-client-hold",
+        "native-profile",
+        "helper",
+        "nonhuman",
+        "private-thread",
+        "other-thread",
+        "other-platform",
+        "dm",
+        "client",
+        "foreign",
+        "shared-channel",
+        "shared-owner",
+        "setup",
+        "handoff",
+        "no-grant",
+    ],
+)
+def test_direct_mention_admission_requires_a_personal_human_managed_agents_turn(case: str) -> None:
+    from daimon.core.turn.admission import is_direct_mention_admission
+    from daimon.core.turn_hold import TurnHold
+    from mux.contracts.config import ConfigRevision
+    from mux.contracts.ids import ChannelRef
+    from mux.profiles import backend_selection
+
+    tenant_id = uuid.uuid4()
+    admission = with_invocation(
+        _admission(account_id=uuid.uuid4(), agent=ma_agent(), env=ma_environment()),
+        tenant_id,
+        human=True,
+        external_user_id="user-1",
+    )
+    grant = admission.grant
+    assert grant is not None
+    match case:
+        case "managed-profile" | "native-profile":
+            revision = ConfigRevision.create(
+                ChannelRef(tenant_id=str(tenant_id), platform="discord", channel_id="C1"),
+                1,
+                backend_selection("anthropic" if case == "managed-profile" else "openai"),
+            )
+            admission = dataclasses.replace(
+                admission, backend_revision=revision, backend_revision_origin="channel"
+            )
+        case "helper":
+            admission = dataclasses.replace(
+                admission, grant=dataclasses.replace(grant, asked_by="ag_2")
+            )
+        case "nonhuman":
+            admission = dataclasses.replace(
+                admission, grant=dataclasses.replace(grant, human_invocation=False)
+            )
+        case "private-thread":
+            admission = dataclasses.replace(
+                admission, grant=dataclasses.replace(grant, public_thread=False)
+            )
+        case "other-thread":
+            admission = dataclasses.replace(
+                admission, grant=dataclasses.replace(grant, thread_id="thread-2")
+            )
+        case "other-platform":
+            admission = dataclasses.replace(
+                admission, grant=dataclasses.replace(grant, platform="slack")
+            )
+        case "dm":
+            admission = dataclasses.replace(admission, grant=dataclasses.replace(grant, is_dm=True))
+        case "client" | "non-client-hold":
+            admission = dataclasses.replace(
+                admission, hold=TurnHold("discord", "C1", client=case == "client")
+            )
+        case "foreign":
+            admission = dataclasses.replace(
+                admission,
+                grant=dataclasses.replace(
+                    grant, subject=dataclasses.replace(grant.subject, client=True)
+                ),
+            )
+        case "shared-channel":
+            admission = dataclasses.replace(admission, shared_channel=True)
+        case "shared-owner":
+            admission = dataclasses.replace(admission, shared_owner=uuid.uuid4())
+        case "setup" | "handoff":
+            admission = dataclasses.replace(
+                admission, config=admission.config.model_copy(update={"thread_binding_kind": case})
+            )
+        case "no-grant":
+            admission = dataclasses.replace(admission, grant=None)
+    assert is_direct_mention_admission(admission, thread_id="thread-1") is (
+        case in ("personal", "managed-profile", "non-client-hold")
+    )
+
+
+_BINDING_CLOCK_CASES = (
+    "renewal-during-binding",
+    "ordinary-renewal-during-binding",
+    "lease-expires-during-binding",
+    "ordinary-lease-expires-during-binding",
+)
+
+
+@pytest.fixture
+async def binding_clock(
+    origin_clock: OriginClockFactory, kind: str
+) -> AsyncIterator[OriginClock | None]:
+    if kind in _BINDING_CLOCK_CASES:
+        async with origin_clock(datetime.now(UTC)) as clock:
+            yield clock
+    else:
+        yield None
+
+
+@pytest.mark.parametrize(
+    "kind,origin_attended,caller_attended,cancel_during_cleanup",
+    [
+        pytest.param(
+            kind,
+            origin_attended,
+            caller_attended,
+            during_cleanup,
+            id=f"{kind}-{origin_attended}-{caller_attended}-{during_cleanup}",
+        )
+        for kind, origin_attended, caller_attended in (
+            ("chat", True, True),
+            ("chat", True, False),
+            ("chat", False, True),
+            ("github_access_ready", True, True),
+            ("private_input_applied", True, True),
+        )
+        for during_cleanup in (False, True)
+    ]
+    + [
+        pytest.param("nested-no-evidence", True, True, False, id="nested-no-evidence"),
+        pytest.param("pre-cancelled", True, True, False, id="pre-cancelled"),
+        pytest.param("cancel-during-binding", True, True, False, id="cancel-during-binding"),
+        pytest.param("recovery", True, True, False, id="recovery"),
+        pytest.param("resend-adopted", True, True, False, id="resend-adopted"),
+        pytest.param("stream-404-adopted", True, True, False, id="stream-404-adopted"),
+        pytest.param("recovery-after-send", True, True, False, id="recovery-after-send"),
+        pytest.param("final-clear-failed", True, True, False, id="final-clear-failed"),
+        pytest.param("final-clear-hangs", True, True, False, id="final-clear-hangs"),
+        *[
+            pytest.param(kind, True, True, False, id=kind)
+            for kind in (
+                "superseded",
+                "superseded-after-lease-queue",
+                "superseded-replacement-queued",
+                "superseded-preparation-retry",
+                "renewal-failed",
+                "renewal-failed-during-cleanup",
+                "cancel-during-binding-timeout",
+                "cancel-during-binding-hangs",
+                "failed-evidence-check",
+                "no-grant-no-lease-check",
+                *_BINDING_CLOCK_CASES,
+            )
+        ],
+        pytest.param("superseded-shared-owner", True, True, False, id="superseded-shared-owner"),
+        pytest.param(
+            "superseded-shared-channel", True, True, False, id="superseded-shared-channel"
+        ),
+        pytest.param("superseded-client-hold", True, True, False, id="superseded-client-hold"),
+        pytest.param("stop", True, True, False, id="stop"),
+        pytest.param("ordinary-stop", True, True, False, id="ordinary-stop"),
     ],
 )
 async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
     db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
+    binding_clock: OriginClock | None,
+    db_committing_engine: AsyncEngine,
     cancel_during_cleanup: bool,
     monkeypatch: pytest.MonkeyPatch,
     kind: str,
     origin_attended: bool,
     caller_attended: bool,
 ) -> None:
+    from daimon.core._models import ThreadLease, TurnOrigin
     from daimon.core.session_snapshot import (
         fingerprint_identity,
         fingerprint_mutable,
         snapshot_from_created_session,
     )
+    from daimon.core.stores import mux_state, turn_origins
     from daimon.core.stores.domain import Role
-    from daimon.core.stores.thread_sessions import record_snapshot
+    from daimon.core.stores.mux_state import PostgresStateStore
+    from daimon.core.stores.thread_sessions import create_thread_session, mark_dead, record_snapshot
     from daimon.core.stores.turn_origins import create_origin, get_active_origin
     from daimon.core.turn import persistence as persistence_module
+    from daimon.core.turn_hold import TurnHold
     from daimon.core.turn_origin import current_execution_origin_id, turn_origin
+    from mux.contracts.config import ConfigRevision, ResolvedBackend
+    from mux.state.lease import Lease, Slot, StaleFence
     from mux.testing.drivers.anthropic.ma_models import ma_session
+    from sqlalchemy import Update, update
 
+    committing_sessionmaker = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
-    grant = str(uuid.uuid4())
+    grant = "initial-grant"
+    session_id = "session-initial"
     row = await make_thread_session(
         db_session,
         tenant=tenant,
         account=account,
         platform="discord",
         thread_id="thread-1",
-        ma_session_id="sess_1",
+        ma_session_id=session_id,
+        channel_id="mapping-channel",
     )
     agent = ma_agent(id="ag_1", tenant_id=tenant.id)
-    snapshot = snapshot_from_created_session(
-        ma_session(id="sess_1", agent=agent, metadata={"daimon_chat_session_id": grant}),
-        env_sha256=None,
-        env_file_id=None,
-        repo_token_issued_at=None,
-        vault_id="vlt_own",
-        sent_skills=(),
-    )
+
+    def session_snapshot(session: str, chat_grant: str):
+        return snapshot_from_created_session(
+            ma_session(id=session, agent=agent, metadata={"daimon_chat_session_id": chat_grant}),
+            env_sha256=None,
+            env_file_id=None,
+            repo_token_issued_at=None,
+            vault_id="vlt_own",
+            sent_skills=(),
+        )
+
+    no_grant = kind == "no-grant-no-lease-check"
+    snapshot = session_snapshot(session_id, grant)
+    if no_grant:
+        snapshot = snapshot.model_copy(update={"chat_session_id": None})
     await record_snapshot(
         db_session,
         id=row.id,
@@ -4289,19 +4483,472 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
         shared_channel=False,
     )
     await db_session.commit()
-    router = _router(session_bodies=[], dead_session_ids=set())
+    attempts: list[str] = []
+    sent_batches: list[tuple[str, list[dict[str, object]]]] = []
+    router = MARouter()
     router.add(
-        "GET",
-        r"/v1/sessions/sess_1",
+        "POST",
+        r"/v1/sessions",
         lambda _r, _m: httpx.Response(
-            200, json=ma_session(id="sess_1", agent=agent).model_dump(mode="json")
+            200,
+            json=ma_session(
+                id="session-recovered",
+                agent=agent,
+                metadata={"daimon_chat_session_id": "recovery-grant"},
+            ).model_dump(mode="json"),
         ),
     )
-    deps = _deps(sessionmaker=db_session_factory, router=router)
+    router.add_session(ma_session(id=session_id, agent=agent))
+    opening_404 = kind in ("recovery", "stream-404-adopted")
+    router.routes.extend(
+        _router(
+            session_bodies=[],
+            dead_session_ids={session_id} if opening_404 else set(),
+            archived_session_ids={session_id} if kind == "resend-adopted" else set(),
+            sent_batches=sent_batches,
+        ).routes
+    )
+    deps = _deps(sessionmaker=committing_sessionmaker, router=router)
+    consume_started, interrupt_started, release_interrupt = (
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+    )
+    stopping = kind.startswith("stop") or kind == "ordinary-stop"
+    superseded = kind.startswith("superseded")
+    shared_owner = kind == "superseded-shared-owner"
+    revocations = interrupts = 0
+
+    async def publish_replacement() -> None:
+        async with committing_sessionmaker.begin() as db:
+            await mark_dead(db, id=row.id)
+            await create_thread_session(
+                db,
+                tenant_id=tenant.id,
+                platform="discord",
+                thread_id="thread-1",
+                account_id=account.id,
+                ma_session_id="session-recovered",
+                ma_agent_id=agent.id,
+                channel_id="mapping-channel",
+                effective_config=session_snapshot("session-recovered", "recovery-grant"),
+            )
+
+    acquire = PostgresStateStore.acquire_lease
+    release = PostgresStateStore.release_lease
+    replacement_lease: Lease | None = None
+    blocked_on: str | None = None
+    blocking: Lease | None = None
+    waits: list[str] = []
+    authorization: list[str] = []
+    renewal_may_fail = asyncio.Event()
+    renewal_case = kind.startswith("renewal-failed")
+
+    async def publish_adoption(store: PostgresStateStore, slot: Slot) -> None:
+        binding = await store.get_binding(slot)
+        assert binding is not None, "preparation published the original slot"
+        await publish_replacement()
+        if shared_owner:
+            await store.put_binding(
+                binding.model_copy(
+                    update={
+                        "id": str(account.id),
+                        "legacy_account_id": None,
+                        "generation": 1,
+                        "native_refs": {**binding.native_refs, "session": "session-recovered"},
+                    }
+                ),
+                expected_generation=0,
+            )
+        await store.put_binding(
+            binding.model_copy(
+                update={
+                    "generation": binding.generation + 1,
+                    "native_refs": {
+                        **binding.native_refs,
+                        "session": session_id if shared_owner else "session-recovered",
+                    },
+                }
+            ),
+            expected_generation=binding.generation,
+        )
+
+    if superseded:
+
+        async def supersede(store: PostgresStateStore, slot: Slot, **kwargs: Any) -> Lease:
+            from mux.state.lease import LeaseBusy
+
+            nonlocal blocking, blocked_on, replacement_lease
+            binding = await store.get_binding(slot)
+            assert binding is not None, "preparation published the slot"
+            session = binding.native_refs["session"]
+            if not waits and (
+                (kind == "superseded-after-lease-queue" and session == session_id)
+                or (kind == "superseded-replacement-queued" and session != session_id)
+            ):
+                blocking = await acquire(
+                    store, slot, **{**kwargs, "holder": "another-worker", "turn_id": "ahead"}
+                )
+                with pytest.raises(LeaseBusy):
+                    await acquire(store, slot, **kwargs)
+                blocked_on = session
+                raise LeaseBusy(slot.describe(), blocking.holder)
+            lease = await acquire(store, slot, **kwargs)
+            if session == session_id:
+                await publish_adoption(store, slot)
+            else:
+                replacement_lease = lease
+            return lease
+
+        async def wait_on_actual_blocker(_delay: float, _cancel: asyncio.Event | None) -> None:
+            assert blocking is not None and blocked_on is not None
+            store = PostgresStateStore(committing_sessionmaker)
+            waits.append(blocked_on)
+            if blocked_on == session_id:
+                original = await read_origin()
+                assert original is not None and (
+                    original.direct_mention_message_id,
+                    original.chat_session_id,
+                    original.lease_holder,
+                    original.lease_fence,
+                ) == ("trigger", None, None, None)
+                await publish_adoption(store, blocking.slot)
+            await release(store, blocking)
+
+        monkeypatch.setattr(PostgresStateStore, "acquire_lease", supersede)
+        if kind in ("superseded-after-lease-queue", "superseded-replacement-queued"):
+            monkeypatch.setattr(
+                persistence_module.TurnPersistence,
+                "_sleep_or_cancel",
+                staticmethod(wait_on_actual_blocker),
+            )
+
+    if superseded:
+        from daimon.core import session_fence_retry
+
+        lock_preparation = run_module.lock_preparation
+        preparation_attempts = 0
+
+        async def observe_preparation_lock(db: AsyncSession, **kwargs: Any) -> None:
+            nonlocal preparation_attempts
+            preparation_attempts += 1
+            if kind == "superseded-preparation-retry" and preparation_attempts == 1:
+                raise session_fence_retry.FenceUnavailable(asyncio.get_running_loop().time() + 1)
+            await lock_preparation(db, **kwargs)
+            authorization.append("locked")
+
+        monkeypatch.setattr(run_module, "lock_preparation", observe_preparation_lock)
+        monkeypatch.setattr(session_fence_retry.random, "uniform", lambda _low, _high: 0.0)
+
+    if renewal_case:
+        renew = PostgresStateStore.renew_lease
+        renew_loop = persistence_module.TurnPersistence._renew
+        background: asyncio.Task[Any] | None = None
+
+        async def observe_renew_loop(persistence: persistence_module.TurnPersistence) -> None:
+            nonlocal background
+            background = asyncio.current_task()
+            await renew_loop(persistence)
+
+        async def fail_renewal(store: PostgresStateStore, lease: Lease, **kwargs: Any) -> Lease:
+            if asyncio.current_task() is background:
+                await renewal_may_fail.wait()
+                raise StaleFence(lease.slot.describe(), lease.fence)
+            return await renew(store, lease, **kwargs)
+
+        monkeypatch.setattr(persistence_module.TurnPersistence, "_renew", observe_renew_loop)
+
+        async def release_after_clear(store: PostgresStateStore, lease: Lease) -> None:
+            visible = await read_origin()
+            assert visible is not None
+            assert (
+                visible.direct_mention_message_id,
+                visible.chat_session_id,
+                visible.lease_holder,
+                visible.lease_fence,
+                visible.door_release_revision,
+            ) == ("trigger", None, None, None, 7)
+            await release(store, lease)
+
+        init_persistence = persistence_module.TurnPersistence.__init__
+
+        def init_with_immediate_renewal(self, *args: Any, **kwargs: Any) -> None:
+            init_persistence(self, *args, **{**kwargs, "renew_interval_s": 0.001})
+
+        monkeypatch.setattr(
+            persistence_module.TurnPersistence, "__init__", init_with_immediate_renewal
+        )
+        monkeypatch.setattr(PostgresStateStore, "renew_lease", fail_renewal)
+        monkeypatch.setattr(PostgresStateStore, "release_lease", release_after_clear)
+
+    expires_while_binding = "lease-expires-during-binding" in kind
+    controlled_binding = binding_clock is not None
+    ordinary = kind.startswith("ordinary-")
+    evidence_failure = kind == "failed-evidence-check"
+    acquisition_attempts: list[Slot] = []
+    acquisitions: list[Lease] = []
+    releases: list[Lease] = []
+    binding_pid: int | None = None
+    renewal_pid: int | None = None
+    displacement_done, allow_displacement = asyncio.Event(), asyncio.Event()
+    renewal_sleeping, renewal_due = asyncio.Event(), asyncio.Event()
+    renewal_entered, renewal_waiting, renewal_finished = (
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+    )
+    stream_opening, allow_stream = asyncio.Event(), asyncio.Event()
+    binding_visible, allow_execution = asyncio.Event(), asyncio.Event()
+    renewal_errors: list[StaleFence] = []
+    renewed: list[Lease] = []
+    background: asyncio.Task[Any] | None = None
+
+    if controlled_binding or evidence_failure:
+
+        async def record_acquisition(store: PostgresStateStore, slot: Slot, **kwargs: Any) -> Lease:
+            acquisition_attempts.append(slot)
+            acquired = await acquire(store, slot, **kwargs)
+            acquisitions.append(acquired)
+            return acquired
+
+        async def record_release(store: PostgresStateStore, lease: Lease) -> None:
+            releases.append(lease)
+            await release(store, lease)
+
+        monkeypatch.setattr(PostgresStateStore, "acquire_lease", record_acquisition)
+        monkeypatch.setattr(PostgresStateStore, "release_lease", record_release)
+
+    if binding_clock is not None:
+        clock = binding_clock
+        init_persistence = persistence_module.TurnPersistence.__init__
+        renew_loop = persistence_module.TurnPersistence._renew
+        sleep = asyncio.sleep
+        renew_store = PostgresStateStore.renew_lease
+        renew_row = mux_state.renew_lease
+        execute = AsyncSession.execute
+
+        @contextlib.asynccontextmanager
+        async def observe_committed_binding(context) -> AsyncIterator[None]:
+            async with context:
+                bound = await read_origin()
+                assert bound is not None
+                assert (
+                    bound.chat_session_id,
+                    bound.lease_holder,
+                    bound.lease_fence,
+                    bound.door_release_revision,
+                ) == (grant, None, None, 7)
+                binding_visible.set()
+                await allow_execution.wait()
+                yield
+
+        def init_with_clock(self, *args: Any, **kwargs: Any) -> None:
+            if expires_while_binding:
+                execution_context = kwargs["execution_context"]
+                kwargs["execution_context"] = lambda lease: observe_committed_binding(
+                    execution_context(lease)
+                )
+            init_persistence(self, *args, **{**kwargs, "now": clock.now})
+
+        async def observe_renew_loop(persistence: persistence_module.TurnPersistence) -> None:
+            nonlocal background
+            background = asyncio.current_task()
+            await renew_loop(persistence)
+
+        async def control_renew_sleep(delay: float, result: Any = None) -> Any:
+            if (
+                asyncio.current_task() is background
+                and delay == persistence_module.LEASE_RENEW_INTERVAL_S
+            ):
+                if not renewal_sleeping.is_set():
+                    renewal_sleeping.set()
+                    await renewal_due.wait()
+                else:
+                    await asyncio.Event().wait()
+                return result
+            return await sleep(delay, result)
+
+        async def observe_renew_store(
+            store: PostgresStateStore, lease: Lease, **kwargs: Any
+        ) -> Lease:
+            if asyncio.current_task() is not background:
+                return await renew_store(store, lease, **kwargs)
+            renewal_entered.set()
+            try:
+                result = await renew_store(store, lease, **kwargs)
+                renewed.append(result)
+                return result
+            except StaleFence as error:
+                renewal_errors.append(error)
+                await binding_visible.wait()
+                raise
+            finally:
+                renewal_finished.set()
+
+        async def observe_renew_row(db: AsyncSession, lease: Lease, **kwargs: Any) -> Lease:
+            nonlocal renewal_pid
+            if asyncio.current_task() is background:
+                renewal_pid = await db.scalar(select(func.pg_backend_pid()))
+                renewal_waiting.set()
+            return await renew_row(db, lease, **kwargs)
+
+        async def hold_displacement(db, statement, *args, **kwargs):
+            nonlocal binding_pid
+            result = await execute(db, statement, *args, **kwargs)
+            if (
+                asyncio.current_task() is executing
+                and isinstance(statement, Update)
+                and statement.table.name == "turn_origins"
+                and not displacement_done.is_set()
+            ):
+                binding_pid = await db.scalar(select(func.pg_backend_pid()))
+                displacement_done.set()
+                await allow_displacement.wait()
+            return result
+
+        monkeypatch.setattr(persistence_module.TurnPersistence, "__init__", init_with_clock)
+        monkeypatch.setattr(persistence_module.TurnPersistence, "_renew", observe_renew_loop)
+        monkeypatch.setattr(asyncio, "sleep", control_renew_sleep)
+        monkeypatch.setattr(PostgresStateStore, "renew_lease", observe_renew_store)
+        monkeypatch.setattr(mux_state, "renew_lease", observe_renew_row)
+        monkeypatch.setattr(AsyncSession, "execute", hold_displacement)
+
+    origin_lease_checks: list[Lease] = []
+    if no_grant:
+        require_lease = turn_origins.require_lease
+
+        async def count_origin_lease_checks(db: AsyncSession, lease: Lease) -> None:
+            origin_lease_checks.append(lease)
+            await require_lease(db, lease)
+
+        monkeypatch.setattr(turn_origins, "require_lease", count_origin_lease_checks)
+
+    def check_mention_at_binding() -> bool:
+        if evidence_failure:
+            raise TimeoutError("evidence")
+        return True
+
+    if superseded:
+        reauthorize = run_module.reauthorize
+
+        async def restrict_adoption(deps: TurnDeps, admission: Admission) -> Admission:
+            current = await reauthorize(deps, admission)
+            authorization.append("authorized")
+            match kind:
+                case "superseded-shared-owner":
+                    from daimon.core.channel_backend import channel_ref
+
+                    revision = ConfigRevision.create(
+                        channel_ref(tenant.id, "discord", "mapping-channel"),
+                        0,
+                        ResolvedBackend(
+                            backend="anthropic",
+                            profile="anthropic.managed_agents",
+                            model=None,
+                            thread_mode="shared",
+                        ),
+                    )
+                    return dataclasses.replace(
+                        current,
+                        shared_owner=account.id,
+                        backend_revision=revision,
+                        backend_revision_origin="channel",
+                    )
+                case "superseded-shared-channel":
+                    return dataclasses.replace(current, shared_channel=True)
+                case "superseded-client-hold":
+                    return dataclasses.replace(current, hold=TurnHold("discord", "C1", client=True))
+                case _:
+                    return current
+
+        monkeypatch.setattr(run_module, "reauthorize", restrict_adoption)
+
+    class OpenStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            consume_started.set()
+            await asyncio.Event().wait()
+            yield b""
+
+    async def observe_binding() -> None:
+        async with committing_sessionmaker() as db:
+            bound = await get_active_origin(
+                db,
+                origin_id=origin.id,
+                tenant_id=tenant.id,
+                account_id=account.id,
+                platform="discord",
+                now=datetime.now(UTC),
+            )
+            assert bound is not None
+            lease = await db.scalar(
+                select(ThreadLease.active).where(
+                    ThreadLease.tenant_id == tenant.id,
+                    ThreadLease.platform == "discord",
+                    ThreadLease.channel_id
+                    == (
+                        ""
+                        if kind in ("recovery", "recovery-after-send")
+                        and bound.chat_session_id == "recovery-grant"
+                        else "mapping-channel"
+                    ),
+                    ThreadLease.thread_id == "thread-1",
+                    ThreadLease.account_id == (None if shared_owner else str(account.id)),
+                )
+            )
+        assert lease is not None, "the acquired lease is visible from another transaction"
+        assert bound.direct_mention_message_id == origin.direct_mention_message_id
+        assert bound.door_release_revision == 7
+        assert (bound.lease_holder, bound.lease_fence) in (
+            (lease["holder"], lease["fence"]),
+            (None, None),
+        )
+        observed.append((bound.chat_session_id, bound.lease_fence))
+
+    async def provider(request: httpx.Request) -> httpx.Response:
+        nonlocal interrupts
+        path = request.url.path
+        if controlled_binding and path.endswith("/events/stream"):
+            stream_opening.set()
+            await allow_stream.wait()
+            return sse_response(turn_events(agent_text="Ordinary answer.", usage_event_id=None))
+        if opening_404 and path.endswith(f"/{session_id}/events/stream"):
+            await observe_binding()
+            if kind == "stream-404-adopted":
+                await publish_replacement()
+        if stopping and path.endswith("/events/stream") and not consume_started.is_set():
+            return httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, stream=OpenStream()
+            )
+        if request.method == "POST" and path.endswith("/events"):
+            [first, *_] = json.loads(request.content)["events"]
+            if first["type"] == "user.interrupt":
+                interrupts += 1
+                interrupt_started.set()
+                await release_interrupt.wait()
+            else:
+                await observe_binding()
+                attempts.append(path.split("/")[-2])
+                if path == f"/v1/sessions/{session_id}/events":
+                    if kind == "resend-adopted":
+                        await publish_replacement()
+                    if kind == "recovery-after-send":
+                        return not_found_response("session gone")
+        return router.dispatch(request)
+
+    deps = dataclasses.replace(
+        deps,
+        anthropic=anthropic.AsyncAnthropic(
+            api_key="test",
+            http_client=httpx.AsyncClient(
+                transport=httpx.MockTransport(provider), base_url="https://provider.invalid"
+            ),
+            max_retries=0,
+        ),
+    )
     admission = with_invocation(
         _admission(account_id=account.id, agent=agent, env=ma_environment()),
         tenant.id,
-        human=kind == "chat" and caller_attended,
+        human=kind not in ("github_access_ready", "private_input_applied"),
         external_user_id="user-1",
     )
     prepared = _prepared_turn(
@@ -4313,19 +4960,85 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
         mapping_id=row.id,
         session_account_id=account.id,
     )
-    seen = []
-    entered, cleaning, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    original_bind = run_module.bind_origin_session
+    seen: list[uuid.UUID] = []
+    observed: list[tuple[str | None, int | None]] = []
+    recovery_case = superseded or opening_404 or kind in ("resend-adopted", "recovery-after-send")
+    failed_clear = kind in ("final-clear-failed", "final-clear-hangs")
+    cancelled_during_binding = kind.startswith("cancel-during-binding")
+    clear_hangs = kind.endswith("-hangs")
+    clear_started = asyncio.Event()
+    clear_cancelled = asyncio.Event()
+    if clear_hangs:
+        wait = asyncio.wait
 
-    async def bind(db: AsyncSession, **kwargs: Any) -> None:
-        if cancel_during_cleanup and kwargs["chat_session_id"] is None:
+        async def expire_cleanup(tasks, **kwargs):
+            if any(task.get_name() == "turn.read_binding_clear" for task in tasks):
+                assert kwargs["timeout"] == run_module.CLEANUP_BUDGET_S / 3
+                await clear_started.wait()
+                return set(), tasks
+            return await wait(tasks, **kwargs)
+
+        monkeypatch.setattr(asyncio, "wait", expire_cleanup)
+    cancelled_before_send = kind == "pre-cancelled" or cancelled_during_binding
+    record_holder = (
+        origin_attended
+        and kind
+        not in (
+            "github_access_ready",
+            "private_input_applied",
+            "ordinary-stop",
+        )
+        and not ordinary
+    )
+    expect_initial_holder = (
+        record_holder
+        and caller_attended
+        and not cancelled_before_send
+        and kind != "nested-no-evidence"
+        and not (expires_while_binding or evidence_failure or no_grant)
+    )
+    cancel = asyncio.Event()
+    if kind == "pre-cancelled":
+        cancel.set()
+    entered, cleaning, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    executing: asyncio.Task[Any] | None = None
+    original_bind = run_module.bind_origin_session
+    binding_session: AsyncSession | None = None
+    binding_clears: list[tuple[str, str, int]] = []
+
+    async def bind(db: AsyncSession, **kwargs: Any) -> tuple[str, str, int] | None:
+        nonlocal binding_session, revocations, executing
+        clearing = kwargs["chat_session_id"] is None
+        if not clearing:
+            executing = asyncio.current_task()
+        if (cancel_during_cleanup or kind == "renewal-failed-during-cleanup") and clearing:
             cleaning.set()
             await finish.wait()
-        await original_bind(db, **kwargs)
+        if clearing and (expected := kwargs.get("expected_binding")) is not None:
+            if stopping:
+                revocations += 1
+            if cancelled_during_binding:
+                assert db is binding_session, "Stop clears in the binding transaction"
+                binding_clears.append(expected)
+        stamped = await original_bind(db, **kwargs)
+        if clearing:
+            if kind in ("final-clear-failed", "cancel-during-binding-timeout"):
+                raise TimeoutError("database deadline")
+            if clear_hangs:
+                try:
+                    clear_started.set()
+                    await finish.wait()
+                except asyncio.CancelledError:
+                    clear_cancelled.set()
+                    raise
+        if cancelled_during_binding and not clearing:
+            binding_session = db
+            cancel.set()
+        return stamped
 
     monkeypatch.setattr(run_module, "bind_origin_session", bind)
     async with turn_origin(
-        db_session_factory,
+        committing_sessionmaker,
         tenant_id=tenant.id,
         account_id=account.id,
         platform="discord",
@@ -4337,10 +5050,18 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
         attended=origin_attended,
         sender_foreign=False,
         shared_channel=False,
+        public_thread=True,
+        platform_message_id="trigger",
+        direct_mention_message_id="trigger" if record_holder else None,
+        mention_check=lambda: True,
     ) as origin:
+        async with committing_sessionmaker.begin() as db:
+            await db.execute(
+                update(TurnOrigin).where(TurnOrigin.id == origin.id).values(door_release_revision=7)
+            )
 
         async def read_origin():
-            async with db_session_factory() as session:
+            async with committing_sessionmaker() as session:
                 return await get_active_origin(
                     session,
                     origin_id=origin.id,
@@ -4353,15 +5074,21 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
         async def before_send() -> None:
             bound = await read_origin()
             assert bound is not None
-            assert bound.chat_session_id == (None if kind == "worker" else grant)
-            assert bound.attended is (
-                origin_attended if kind == "worker" else origin_attended and caller_attended
-            )
+            assert bound.chat_session_id == (None if no_grant else grant)
+            assert bound.lease_fence == (1 if expect_initial_holder else None)
+            if controlled_binding or evidence_failure or no_grant:
+                pair = (
+                    (acquisitions[0].holder, acquisitions[0].fence)
+                    if expect_initial_holder
+                    else (None, None)
+                )
+                assert (bound.lease_holder, bound.lease_fence) == pair
+            assert bound.attended is (origin_attended and caller_attended)
             if kind in ("github_access_ready", "private_input_applied"):
                 assert bound.attended is True
                 assert bound.human_invocation is False
-            assert current_execution_origin_id.get() == (None if kind == "worker" else origin.id)
-            async with db_session_factory() as db:
+            assert current_execution_origin_id.get() == origin.id
+            async with committing_sessionmaker() as db:
                 previous = await get_active_origin(
                     db,
                     origin_id=stale.id,
@@ -4371,12 +5098,13 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                     now=datetime.now(UTC),
                 )
             assert previous is not None
-            assert previous.chat_session_id == (grant if kind == "worker" else None)
+            assert previous.chat_session_id == (grant if no_grant else None)
             seen.append(bound.id)
-            if cancel_during_cleanup:
+            if cancel_during_cleanup or kind == "renewal-failed":
                 entered.set()
                 await asyncio.Event().wait()
 
+        lifecycle = RecordingLifecycle()
         invocation = run_prepared_turn(
             deps,
             prepared,
@@ -4385,25 +5113,98 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
             thread_id="thread-1",
             external_user_id="user-1",
             user_message="hello",
-            lifecycle=RecordingLifecycle(),
-            cancel=asyncio.Event(),
+            lifecycle=lifecycle,
+            cancel=cancel,
             reseed_user_message=_reseed,
             recovery_lifecycle=_recovery_lifecycle,
             attended=caller_attended,
             # Continuation reasons decide the grant; their rendering context stays chat.
-            origin="worker" if kind == "worker" else "chat",
+            direct_mention_message_id=(
+                None
+                if ordinary
+                or kind
+                in (
+                    "ordinary-stop",
+                    "github_access_ready",
+                    "private_input_applied",
+                    "nested-no-evidence",
+                )
+                else "trigger"
+            ),
+            mention_check=check_mention_at_binding,
+            now=binding_clock.now if binding_clock is not None else lambda: datetime.now(UTC),
             render_interval_s=0.001,
-            before_send=before_send,
+            before_send=None if recovery_case else before_send,
         )
-        if cancel_during_cleanup:
+        if binding_clock is not None:
+            task = asyncio.create_task(invocation)
+            try:
+                await displacement_done.wait()
+                (acquired,) = acquisitions
+                assert acquired.expires_at == acquired.acquired_at + timedelta(seconds=150)
+                # The pump has already yielded on database work since the renewal task was scheduled.
+                assert renewal_sleeping.is_set(), "renewal starts before binding can finish"
+                await renewal_sleeping.wait()
+                await binding_clock.set(acquired.acquired_at + timedelta(seconds=30))
+                renewal_due.set()
+                await renewal_entered.wait()
+                await renewal_waiting.wait()
+                assert binding_pid is not None and renewal_pid is not None
+                await wait_for_origin_lock(
+                    committing_sessionmaker, blocker=binding_pid, waiter=renewal_pid
+                )
+                await binding_clock.set(
+                    acquired.expires_at
+                    if expires_while_binding
+                    else acquired.acquired_at + timedelta(seconds=145)
+                )
+                allow_displacement.set()
+                if expires_while_binding:
+                    await binding_visible.wait()
+                    await renewal_finished.wait()
+                    with pytest.raises(StaleFence) as lost:
+                        await task
+                    assert renewal_errors == [lost.value]
+                    assert renewed == []
+                    assert attempts == [] and sent_batches == []
+                else:
+                    await renewal_finished.wait()
+                    await stream_opening.wait()
+                    (extension,) = renewed
+                    assert (extension.holder, extension.fence) == (acquired.holder, acquired.fence)
+                    await binding_clock.set(acquired.acquired_at + timedelta(seconds=151))
+                    allow_stream.set()
+                    outcome = await task
+                    assert outcome.termination is TerminationReason.COMPLETED
+                    assert attempts == [session_id]
+                    assert len(lifecycle.terminal_success) == 1
+                    assert [
+                        block.text
+                        for block in outcome.state.content
+                        if isinstance(block, TextBlock)
+                    ] == ["Ordinary answer."]
+            finally:
+                allow_displacement.set()
+                renewal_due.set()
+                allow_stream.set()
+                binding_visible.set()
+                allow_execution.set()
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                await asyncio.gather(
+                    *tuple(persistence_module._PENDING_FINALIZERS),
+                    *tuple(run_module._PENDING_FINALIZERS),
+                    return_exceptions=True,
+                )
+        elif cancel_during_cleanup:
             task = asyncio.create_task(invocation)
             try:
                 async with asyncio.timeout(5):
                     await entered.wait()
                     task.cancel()
-                    if kind != "worker":
-                        await cleaning.wait()
-                        task.cancel()
+                    await cleaning.wait()
+                    task.cancel()
                     finish.set()
                     with pytest.raises(asyncio.CancelledError):
                         await task
@@ -4413,12 +5214,160 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                 await asyncio.gather(task, return_exceptions=True)
                 # A second cancel releases the caller before persistence cleanup finishes.
                 await asyncio.gather(*tuple(persistence_module._PENDING_FINALIZERS))
+        elif renewal_case:
+            task = asyncio.create_task(invocation)
+            try:
+                barrier = entered if kind == "renewal-failed" else cleaning
+                async with asyncio.timeout(5):
+                    await barrier.wait()
+                    stamped = await read_origin()
+                    assert stamped is not None and stamped.chat_session_id == grant
+                    assert stamped.lease_holder is not None and stamped.lease_fence == 1
+                    renewal_may_fail.set()
+                    if kind == "renewal-failed-during-cleanup":
+                        assert executing is not None
+                        while not executing.cancelling():
+                            await asyncio.sleep(0)
+                        finish.set()
+                    with pytest.raises(StaleFence):
+                        await task
+            finally:
+                finish.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        elif stopping:
+            task = asyncio.create_task(invocation)
+            interrupt = asyncio.create_task(interrupt_started.wait())
+            try:
+                async with asyncio.timeout(3):
+                    await consume_started.wait()
+                    cancel.set()
+                    await asyncio.wait({task, interrupt}, return_when=asyncio.FIRST_COMPLETED)
+                    assert interrupt_started.is_set(), "the executing turn sends Stop"
+                    bound = await read_origin()
+                    assert bound is not None and not task.done(), (
+                        "the provider interrupt is blocked"
+                    )
+                    assert (bound.chat_session_id, bound.lease_fence) == (
+                        grant,
+                        None if kind == "ordinary-stop" else 1,
+                    ), "Stop holds the execution binding until the provider returns"
+                    assert revocations == 0
+                    release_interrupt.set()
+                    outcome = await task
+                    assert outcome.termination is TerminationReason.INTERRUPTED
+                    assert interrupts == 1, "Stop attempts one provider interrupt"
+            finally:
+                release_interrupt.set()
+                if not task.done():
+                    task.cancel()
+                interrupt.cancel()
+                await asyncio.gather(task, interrupt, return_exceptions=True)
         else:
-            outcome = await invocation
-            assert outcome.state.error is None
+            with structlog.testing.capture_logs() as logs:
+                async with asyncio.timeout(5 if clear_hangs else None):
+                    outcome = await invocation
+                    if clear_hangs:
+                        await clear_cancelled.wait()
+                        await asyncio.gather(
+                            *tuple(run_module._PENDING_FINALIZERS), return_exceptions=True
+                        )
+            if cancelled_before_send:
+                assert outcome.termination is TerminationReason.INTERRUPTED
+            else:
+                assert outcome.state.error is None
+            assert outcome.recovered is recovery_case
+            if clear_hangs:
+                assert any(
+                    entry["event"] == "turn.read_binding_cleanup_timed_out" for entry in logs
+                ), "a stuck clear is reported"
+            if kind in ("final-clear-failed", "cancel-during-binding-timeout"):
+                assert any(
+                    entry["event"] == "turn.finalize_failed" and entry["error"] == "TimeoutError"
+                    for entry in logs
+                ), "a database deadline is reported separately"
         released = await read_origin()
-        assert released is not None and released.chat_session_id is None
-    assert seen == [origin.id]
+        assert released is not None
+        assert released.direct_mention_message_id == origin.direct_mention_message_id
+        assert (
+            released.chat_session_id,
+            released.lease_holder,
+            released.lease_fence,
+            released.door_release_revision,
+        ) == ((grant, released.lease_holder, 1, 7) if failed_clear else (None, None, None, 7))
+        if failed_clear:
+            assert released.lease_holder is not None
+    if controlled_binding or evidence_failure or no_grant:
+        async with committing_sessionmaker() as db:
+            mapping = await get_thread_session_by_id(db, id=row.id)
+            assert mapping is not None and mapping.status == "live"
+            if controlled_binding or evidence_failure:
+                (acquired,) = acquisitions
+                assert acquisition_attempts == [acquired.slot]
+                (released_lease,) = releases
+                assert (released_lease.holder, released_lease.fence) == (
+                    acquired.holder,
+                    acquired.fence,
+                )
+                lease_row = await db.scalar(
+                    select(ThreadLease).where(ThreadLease.tenant_id == tenant.id)
+                )
+                assert lease_row is not None and lease_row.active is None
+                assert lease_row.last_fence == acquired.fence
+        if evidence_failure or no_grant:
+            assert outcome.termination is TerminationReason.COMPLETED
+            assert attempts == [session_id]
+        if no_grant:
+            assert origin_lease_checks == []
+    initial = (None if no_grant else grant, 1 if expect_initial_holder else None)
+    if superseded:
+        if kind in (
+            "superseded-shared-owner",
+            "superseded-shared-channel",
+            "superseded-client-hold",
+        ):
+            assert observed == [("recovery-grant", None)]
+        else:
+            assert replacement_lease is not None
+            assert observed == [("recovery-grant", replacement_lease.fence)]
+        locked = authorization.index("locked")
+        assert "authorized" in authorization[:locked], "authorization precedes the lock"
+        assert "authorized" in authorization[locked + 1 :], "adoption reauthorizes under the lock"
+        assert attempts == ["session-recovered"]
+        if kind == "superseded-after-lease-queue":
+            assert waits == [session_id]
+        if kind == "superseded-replacement-queued":
+            assert waits == ["session-recovered"]
+        if kind == "superseded-preparation-retry":
+            assert preparation_attempts == 2
+    elif kind == "resend-adopted":
+        assert observed == [initial, ("recovery-grant", None)]
+        assert attempts == ["session-initial", "session-recovered"]
+        assert [session for session, _ in sent_batches] == ["session-recovered"]
+    elif opening_404 or kind == "recovery-after-send":
+        assert observed == [initial, ("recovery-grant", None)]
+        assert attempts == (
+            [session_id, "session-recovered"]
+            if kind == "recovery-after-send"
+            else ["session-recovered"]
+        )
+    elif cancelled_during_binding:
+        assert len(binding_clears) == 1, "the stamp is cleared inside binding only"
+        assert attempts == [], "Stop arrived while binding, before the provider send"
+        assert not sent_batches, "Stop sends no provider input"
+        async with committing_sessionmaker() as db:
+            mapping = await get_thread_session_by_id(db, id=row.id)
+        assert mapping is not None and mapping.status == "live", "Stop keeps the mapping live"
+    elif (
+        not (cancelled_before_send or cancel_during_cleanup or expires_while_binding)
+        and kind != "renewal-failed"
+    ):
+        assert observed == [initial]
+    else:
+        assert observed == []
+    assert seen == (
+        [] if cancelled_before_send or recovery_case or expires_while_binding else [origin.id]
+    )
 
 
 @pytest.mark.parametrize(("origin", "entry_point"), [("chat", "wake")])
@@ -4718,7 +5667,7 @@ async def test_a_card_posted_inside_the_turn_never_shows_a_time_past_its_deadlin
     assert current_turn_deadline.get() is None
 
 
-@pytest.mark.parametrize("waiter_end", ["acquire", "stop", "cancel"])
+@pytest.mark.parametrize("waiter_end", ["free", "acquire", "stop", "cancel"])
 async def test_queued_attended_turn_cannot_borrow_or_revoke_unattended_holders_grant(
     db_committing_engine: AsyncEngine,
     db_clean: None,
@@ -4796,11 +5745,14 @@ async def test_queued_attended_turn_cannot_borrow_or_revoke_unattended_holders_g
     real_acquire = mux_state.PostgresStateStore.acquire_lease
     real_release = mux_state.PostgresStateStore.release_lease
     released: list[uuid.UUID] = []
+    leases = {}
 
     async def observe_acquire(self: Any, slot: Any, **kwargs: Any) -> Any:
         assert current_execution_origin_id.get() is None
         try:
-            return await real_acquire(self, slot, **kwargs)
+            lease = await real_acquire(self, slot, **kwargs)
+            leases[lease.turn_id.rsplit(":", 1)[-1]] = lease
+            return lease
         except LeaseBusy:
             queued.set()
             raise
@@ -4818,7 +5770,13 @@ async def test_queued_attended_turn_cannot_borrow_or_revoke_unattended_holders_g
                 platform="discord",
                 now=datetime.now(UTC),
             )
-        assert origin is not None and origin.chat_session_id is None
+        assert origin is not None
+        assert (origin.chat_session_id, origin.lease_holder, origin.lease_fence) == (
+            None,
+            None,
+            None,
+        )
+        assert origin.direct_mention_message_id == ("waiter-message" if name == "waiter" else None)
         released.append(origin.id)
         await real_release(self, lease)
 
@@ -4852,10 +5810,22 @@ async def test_queued_attended_turn_cannot_borrow_or_revoke_unattended_holders_g
                     platform="discord",
                     now=datetime.now(UTC),
                 )
-                assert waiter is None or waiter.chat_session_id is None
+                if waiter is not None:
+                    assert (
+                        waiter.direct_mention_message_id,
+                        waiter.chat_session_id,
+                        waiter.lease_holder,
+                        waiter.lease_fence,
+                    ) == ("waiter-message", None, None, None)
         assert own is not None and own.chat_session_id == grant
         assert active is not None and active.id == ids[name]
         assert active.attended is (name == "waiter")
+        if name == "waiter":
+            assert (own.direct_mention_message_id, own.lease_holder, own.lease_fence) == (
+                "waiter-message",
+                leases[name].holder,
+                leases[name].fence,
+            )
 
     async def run(name: str) -> RunOutcome:
         async with turn_origin(
@@ -4871,6 +5841,10 @@ async def test_queued_attended_turn_cannot_borrow_or_revoke_unattended_holders_g
             attended=name == "waiter",
             sender_foreign=False,
             shared_channel=False,
+            public_thread=True,
+            platform_message_id="waiter-message" if name == "waiter" else None,
+            direct_mention_message_id="waiter-message" if name == "waiter" else None,
+            mention_check=lambda: True,
         ) as origin:
             ids[name] = origin.id
 
@@ -4893,8 +5867,16 @@ async def test_queued_attended_turn_cannot_borrow_or_revoke_unattended_holders_g
                 attended=name == "waiter",
                 origin="chat",
                 operation_key=name,
+                direct_mention_message_id=origin.direct_mention_message_id,
+                mention_check=lambda: True,
                 before_send=before_send,
             )
+
+    if waiter_end == "free":
+        finish["waiter"].set()
+        assert (await run("waiter")).state.error is None
+        assert released == [ids["waiter"]]
+        return
 
     tasks = [asyncio.create_task(run("holder"))]
     try:

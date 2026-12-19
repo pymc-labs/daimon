@@ -668,6 +668,8 @@ async def test_start_turn_then_poll_get_session_and_read_transcript(
     to avoid its own real-DB writes — the transport-level fake MA handles all
     HTTP interactions.
     """
+    from daimon.core.turn_origin import current_origin_id
+
     call_count: dict[str, int] = {"retrieve": 0}
 
     def on_session_retrieve(req: httpx.Request, m: re.Match[str]) -> httpx.Response:
@@ -703,10 +705,10 @@ async def test_start_turn_then_poll_get_session_and_read_transcript(
         lambda _r, _m: list_response([env_payload]),
     )
     router.add("GET", r"/v1/sessions/([^/]+)", on_session_retrieve)
-    router.add(
-        "POST",
-        r"/v1/sessions/([^/]+)/events",
-        lambda _r, _m: send_events_response(
+
+    def send(_request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
+        assert current_origin_id.get() is None, "agent chat sends without a platform origin"
+        return send_events_response(
             data=[
                 BetaManagedAgentsUserMessageEvent(
                     id="sevt_start_boundary",
@@ -715,8 +717,9 @@ async def test_start_turn_then_poll_get_session_and_read_transcript(
                     processed_at=dt.datetime(2026, 6, 23, 0, 0, tzinfo=dt.UTC),
                 ).model_dump(mode="json")
             ]
-        ),
-    )
+        )
+
+    router.add("POST", r"/v1/sessions/([^/]+)/events", send)
     router.add(
         "GET",
         r"/v1/sessions/([^/]+)/events",
