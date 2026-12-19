@@ -104,10 +104,7 @@ keeps a list unless you add `--drop-selfhosted-models`.
    list, or a price older than the catalog allows, is refused before any
    harness call. The price and listed abilities are frozen when the turn is
    admitted, so a later change never reprices it. A turn omits an effort or
-   search the model lacks, and the agent is told it has no search. Where the
-   models are listed to pick from (the agent editor, the model pickers and the
-   `list_models` tool), a model that can search the web says "with web search"
-   after its price.
+   search the model lacks, and the agent is told it has no search.
 
 Daimon's MCP public URL and JWT secret must be set. Each turn passes the
 harness a caller-bound MCP token that is revoked when the turn ends. Daimon
