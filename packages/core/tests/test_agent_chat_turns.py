@@ -545,9 +545,7 @@ async def test_a_stale_turn_of_an_archived_or_stopped_conversation_is_ended_not_
             else:
                 await conversations.request_cancel(db, **key, now=stale)
             if row is rows[2]:
-                await conversations.queue_next(
-                    db, **key, turn_id="t2", message="queued", now=stale
-                )
+                await conversations.queue_next(db, **key, turn_id="t2", message="queued", now=stale)
             await conversations.heartbeat(db, **key, turn_id=row.turn_id, now=stale)
     harness = Harness()
     harness.release.set()

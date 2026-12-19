@@ -6,13 +6,13 @@ import hashlib
 from collections import deque
 
 import httpx
-from daimon.core.memory_carry import (  # pyright: ignore[reportPrivateUsage]
-    CarriedMemory,
-    _copy_store,
-)
+from daimon.core import memory_carry
+from daimon.core.memory_carry import CarriedMemory
 from daimon.core.memory_store import AnthropicMemoryStore, MemoryRecord
 from daimon.core.mux_backend import resource_scope
 from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
+
+_copy_store = memory_carry._copy_store  # pyright: ignore[reportPrivateUsage]
 
 
 class Store:
