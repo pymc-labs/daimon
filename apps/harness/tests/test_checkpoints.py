@@ -616,7 +616,9 @@ async def test_real_driver_resumes_beyond_published_cursor_after_sandbox_loss(tm
                 assert remaining[0].authority == "gap"
                 assert remaining[0].payload["after"] == "2"
                 assert remaining[-1].type == "session.turn_ended"
-                assert remaining[-1].payload["outcome"] == "interrupted"
+                # A turn cut off by a lost volume failed; it was not stopped.
+                assert remaining[-1].payload["outcome"] == "errored"
+                assert remaining[-1].payload["native_reason"] == "sandbox_lost"
                 assert all(event.sequence > cursor for event in remaining)
                 assert not {event.id for event in seen} & {event.id for event in remaining}
                 snapshot = await driver.events.reconcile(SCOPE, session.ref)
