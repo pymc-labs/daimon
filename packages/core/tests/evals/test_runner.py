@@ -32,7 +32,7 @@ from daimon.core.evals.chat.cards import EvalCardNotice, pending_cards, press_ev
 from daimon.core.evals.chat.events import ChatLog
 from daimon.core.evals.chat.script import ScriptPlayer
 from daimon.core.evals.chat.surface import EvalSurfaceLifecycle
-from daimon.core.evals.eval_tenant import eval_tenant
+from daimon.core.evals.eval_tenant import EVAL_TENANT_ID, eval_tenant
 from daimon.core.evals.format import (
     Arm,
     JsonObject,
@@ -82,6 +82,7 @@ from daimon.testing.eval_world import eval_case
 from daimon.testing.factories import make_ledger_entry, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.settings_mock import bare_settings
+from daimon.testing.turn_fakes import read_running_origin
 from mux.drivers.gemini.flash import FLASH_PRIMARY
 from mux.profiles.openai import LUNA_MODEL
 from mux.testing.drivers.anthropic.ma import (
@@ -96,6 +97,7 @@ from mux.testing.drivers.anthropic.ma_models import DEFAULT_MODEL_ID, ma_session
 from mux.testing.drivers.gemini.fake import FakeTransport as GeminiFake
 from mux.testing.fake_model_server import FakeModelServer
 from mux.testing.fake_model_server.script import call_tool, say
+from mux.testing.isolated_sdk import build_async_anthropic
 from pydantic_core import to_jsonable_python
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -450,11 +452,38 @@ def _mcp_service(world: FakeWorld) -> McpService:
 
 
 async def test_production_port_when_item_runs_then_fork_pod_turn_and_files_reach_the_chat(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+    db_committing_engine: AsyncEngine, db_clean: None, tmp_path: Path
 ) -> None:
-    runs, alex, run_id, _ = await _start(db_session, db_session_factory, repeats=1)
+    db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with db_session_factory() as db_session:
+        runs, alex, run_id, _ = await _start(db_session, db_session_factory, repeats=1, commit=True)
     created: list[dict[str, Any]] = []
-    anthropic = build_fake_anthropic(_provider(alex.tenant_id, created).dispatch)
+    observed: list[tuple[str | None, str | None, int | None]] = []
+    provider = _provider(alex.tenant_id, created)
+
+    async def transport(request: httpx.Request) -> httpx.Response:
+        if (
+            request.method == "POST"
+            and request.url.path.endswith("/events")
+            and any(
+                event["type"] == "user.message" for event in json.loads(request.content)["events"]
+            )
+        ):
+            origin = await read_running_origin(db_session_factory, EVAL_TENANT_ID, "web")
+            observed.append(
+                (
+                    origin.direct_mention_message_id,
+                    origin.lease_holder,
+                    origin.door_release_revision,
+                )
+            )
+        return provider.dispatch(request)
+
+    anthropic = build_async_anthropic(
+        api_key="offline",
+        base_url="https://provider.invalid",
+        transport=httpx.MockTransport(transport),
+    )
     turn_deps = plain_turn_deps(anthropic, db_session_factory, defaults_root=tmp_path)
     world, pods = FakeWorld(db_session_factory, None, tmp_path), FakePods()
     settings = PodSettings(runtime=pods, image="sandbox@sha256:0", ca=fixture_ca(),
@@ -465,6 +494,7 @@ async def test_production_port_when_item_runs_then_fork_pod_turn_and_files_reach
     item = await run_next(deps)
     assert item and not isinstance(item, bool), "the queued item runs"
     assert item.status == "done", item.error
+    assert observed == [(None, None, None)], "a simulated conversation carries no gateway evidence"
     eval_id = str(await eval_tenant(db_session_factory))
     fork, tag = (next(c for c in created if c["kind"] == k) for k in ("agents", "update"))
     assert fork["metadata"]["daimon_tenant"] == eval_id, "the fork lives in the eval tenant"

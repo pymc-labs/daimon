@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import pytest
 from daimon.testing.db import db_clean as db_clean
+from daimon.testing.db import db_committing_engine as db_committing_engine
+from daimon.testing.db import db_committing_pool as db_committing_pool
 from daimon.testing.db import db_engine as db_engine
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.db import db_schema as db_schema

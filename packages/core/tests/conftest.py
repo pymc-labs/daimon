@@ -14,20 +14,35 @@ DB fixtures and MA fakes are provided by daimon.testing. Strategy (see
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import asyncio
+import re
+import uuid
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from datetime import datetime
+from typing import Any
 
 import pytest
 from daimon.testing.db import (  # noqa: F401
     committing_sessionmaker,
-    db_clean,
-    db_committing_engine,
     db_committing_pool,
     db_engine,
     db_nullpool_engine,
-    db_schema,
     db_session,
     db_session_factory,
 )
+from daimon.testing.db import (
+    db_clean as db_clean,
+)
+from daimon.testing.db import (
+    db_committing_engine as db_committing_engine,
+)
+from daimon.testing.db import (
+    db_schema as db_schema,
+)
+from sqlalchemy import DateTime, literal_column, text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.sql.elements import ColumnElement
 
 from .turn_io_support import headless_identity, turn_io_used  # noqa: F401
 
@@ -43,3 +58,128 @@ def isolate_skill_reads() -> Iterator[None]:
     yield
     cancel_pending_measures()
     LATEST_VERSIONS.clear()
+
+
+class OriginClock:
+    def __init__(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        table_sql: str,
+        clock_sql: str,
+        initial: datetime,
+    ) -> None:
+        self.sessions = sessions
+        self.table_sql = table_sql
+        self.clock_sql = clock_sql
+        self.instant = initial
+
+    def now(self) -> datetime:
+        return self.instant
+
+    async def set(self, instant: datetime) -> None:
+        assert instant.utcoffset() is not None and instant >= self.instant
+        async with self.sessions.begin() as db:
+            returned = (
+                await db.execute(
+                    text(
+                        f"UPDATE {self.table_sql} SET instant = :instant WHERE singleton RETURNING instant"
+                    ),
+                    {"instant": instant},
+                )
+            ).scalar_one()
+            assert returned == instant
+        self.instant = instant
+
+    async def read(self, db: AsyncSession) -> datetime:
+        instant = await db.scalar(text(f"SELECT {self.clock_sql}"))
+        assert isinstance(instant, datetime) and instant.utcoffset() is not None
+        return instant
+
+
+OriginClockFactory = Callable[[datetime], AbstractAsyncContextManager[OriginClock]]
+
+
+@pytest.fixture
+def origin_clock(
+    db_committing_engine: AsyncEngine,
+    db_clean: None,
+    db_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> OriginClockFactory:
+    from daimon.core.stores import mux_state, turn_origins
+
+    @asynccontextmanager
+    async def install(initial: datetime) -> AsyncIterator[OriginClock]:
+        assert initial.utcoffset() is not None
+        suffix = uuid.uuid4().hex
+        table_name = f"origin_clock_{suffix}"
+        function_name = f"read_origin_clock_{suffix}"
+        for name in (db_schema, table_name, function_name):
+            assert re.fullmatch(r"[a-z_][a-z0-9_]*", name), name
+        table_sql = f'"{db_schema}"."{table_name}"'
+        clock_sql = f'"{db_schema}"."{function_name}"()'
+        sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+        clock = OriginClock(sessions, table_sql, clock_sql, initial)
+        real_func = turn_origins.func
+
+        class OriginFunctions:
+            def clock_timestamp(self) -> ColumnElement[datetime]:
+                return literal_column(clock_sql, type_=DateTime(timezone=True))
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(real_func, name)
+
+        installed = False
+        try:
+            async with sessions.begin() as db:
+                await db.execute(
+                    text(f"""
+                    CREATE TABLE {table_sql} (
+                        singleton boolean PRIMARY KEY CHECK (singleton),
+                        instant timestamptz NOT NULL
+                    )
+                """)
+                )
+                await db.execute(
+                    text(f"INSERT INTO {table_sql} (singleton, instant) VALUES (TRUE, :instant)"),
+                    {"instant": initial},
+                )
+                await db.execute(
+                    text(f"""
+                    CREATE FUNCTION {clock_sql}
+                    RETURNS timestamptz
+                    LANGUAGE plpgsql
+                    VOLATILE
+                    AS $origin_clock$
+                    DECLARE
+                        sampled timestamptz;
+                    BEGIN
+                        SELECT instant INTO STRICT sampled
+                        FROM {table_sql}
+                        WHERE singleton;
+                        RETURN sampled;
+                    END
+                    $origin_clock$
+                """)
+                )
+            installed = True
+            with monkeypatch.context() as patch:
+                patch.setattr(turn_origins, "func", OriginFunctions())
+                patch.setattr(mux_state, "database_clock", clock.read)
+                yield clock
+        finally:
+            if installed:
+                async with sessions.begin() as db:
+                    await db.execute(text(f"DROP FUNCTION IF EXISTS {clock_sql}"))
+                    await db.execute(text(f"DROP TABLE IF EXISTS {table_sql}"))
+
+    return install
+
+
+async def wait_for_origin_lock(
+    sessions: async_sessionmaker[AsyncSession], *, blocker: int, waiter: int
+) -> None:
+    statement = text("SELECT :blocker = ANY(pg_blocking_pids(:waiter))")
+    async with sessions() as db, asyncio.timeout(2):
+        while not await db.scalar(statement, {"blocker": blocker, "waiter": waiter}):
+            await asyncio.sleep(0)

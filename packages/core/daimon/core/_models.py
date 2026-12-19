@@ -3148,6 +3148,9 @@ class TurnOrigin(Base):
     tenant_id: Mapped[TenantFK]
     account_id: Mapped[AccountFK]
     chat_session_id: Mapped[str | None]
+    lease_holder: Mapped[str | None]
+    lease_fence: Mapped[int | None]
+    door_release_revision: Mapped[int | None]
     human_invocation: Mapped[bool | None]
     memory_read_only: Mapped[bool | None]
     attended: Mapped[FalseFlag]
@@ -3172,6 +3175,7 @@ class TurnOrigin(Base):
     # The platform's ids for the turn's message: where it can be read, and the message.
     platform_channel_id: Mapped[str | None]
     platform_message_id: Mapped[str | None]
+    direct_mention_message_id: Mapped[str | None]
     # Set on a helper's turn: the origin of the turn that asked it. A helper asks no
     # helpers and changes nothing about the conversation it works for.
     helper_of: Mapped[uuid.UUID | None]

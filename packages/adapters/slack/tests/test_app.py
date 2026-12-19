@@ -4055,6 +4055,7 @@ async def test_run_thread_turn_passes_one_shared_deadline_to_bind_and_run(
     """
     from daimon.core.turn.prepare import bind_session as real_bind_session
     from daimon.core.turn.run import run_prepared_turn as real_run_prepared_turn
+    from daimon.testing.turn_fakes import read_running_origin
 
     team_id = "T_ORCH_SHARED_DEADLINE"
     channel = "C_TEST"
@@ -4081,6 +4082,12 @@ async def test_run_thread_turn_passes_one_shared_deadline_to_bind_and_run(
     )
 
     async def _fake_run_turn(*, lifecycle: Any, **kwargs: Any) -> TurnState:
+        row = await read_running_origin(db_session_factory, tenant_id, "slack")
+        assert (row.direct_mention_message_id, row.lease_holder, row.door_release_revision) == (
+            None,
+            None,
+            None,
+        ), "a Slack app mention supplies no Discord gateway evidence"
         state = TurnState(content=[TextBlock(kind="text", text="Hello!")])
         await lifecycle.on_terminal_success(state)
         return state

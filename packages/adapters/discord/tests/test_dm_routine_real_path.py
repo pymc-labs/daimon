@@ -1845,13 +1845,13 @@ async def test_routine_origin_cannot_promote_handoffs_to_attended(harness: Harne
                 now=datetime.now(UTC),
             )
         assert origin is not None
-        observed.append(origin.attended)
+        observed.append((origin.attended, origin.direct_mention_message_id, origin.lease_holder))
         async for chunk in answer("unattended parent")(upstream, sid):
             yield chunk
 
     harness.upstream.scripts = [inspect]
     result = await harness.routine()
-    assert result.text == "unattended parent" and observed == [False]
+    assert result.text == "unattended parent" and observed == [(False, None, None)]
 
 
 async def test_routine_origin_holds_own_dm_reach_and_has_read_nothing_through_it(

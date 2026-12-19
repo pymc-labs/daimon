@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any, cast
 
@@ -10,8 +11,15 @@ from daimon.core._models import TurnOrigin
 from daimon.core.stores.domain import Role, TurnOriginRow
 from daimon.core.stores.mux_state import require_lease
 from mux.state.lease import Lease
-from sqlalchemy import CursorResult, delete, select, text, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import CursorResult, and_, case, delete, func, select, text, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+
+def _confirmed(check: Callable[[], bool] | None) -> bool:
+    try:
+        return check is not None and check() is True
+    except Exception:
+        return False
 
 
 async def create_origin(
@@ -36,6 +44,8 @@ async def create_origin(
     chat_session_id: str | None = None,
     platform_channel_id: str | None = None,
     platform_message_id: str | None = None,
+    direct_mention_message_id: str | None = None,
+    mention_check: Callable[[], bool] | None = None,
     helper_of: uuid.UUID | None = None,
     helper_key: str | None = None,
     own_dm_reach: bool = False,
@@ -44,6 +54,8 @@ async def create_origin(
 ) -> TurnOriginRow:
     """``origin_id`` is given only for a wake's turn (`daimon.core.turn_origin.wake_turn`)."""
     await session.execute(delete(TurnOrigin).where(TurnOrigin.expires_at <= now))
+    if attended and direct_mention_message_id is not None and not _confirmed(mention_check):
+        direct_mention_message_id = None
     origin = TurnOrigin(
         id=origin_id or uuid.uuid4(),
         is_setup=is_setup,
@@ -65,6 +77,7 @@ async def create_origin(
         expires_at=expires_at,
         platform_channel_id=platform_channel_id,
         platform_message_id=platform_message_id,
+        direct_mention_message_id=direct_mention_message_id if attended else None,
         helper_of=helper_of,
         helper_key=helper_key,
         own_dm_reach=own_dm_reach,
@@ -219,6 +232,51 @@ async def mark_serving_helpers(
     )
 
 
+async def committed_read_stamp(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    origin_id: uuid.UUID,
+    grant: str,
+    lease: Lease,
+) -> tuple[str, str, int] | None:
+    """Prove commit under this acquisition. This alone never authorizes a read."""
+    if lease.slot.account_id is None or lease.slot.thread.channel.platform != "discord":
+        return None
+    try:
+        async with sessions() as db:
+            await require_lease(db, lease)
+            found = await db.scalar(
+                select(TurnOrigin.id)
+                .where(
+                    TurnOrigin.id == origin_id,
+                    TurnOrigin.chat_session_id == grant,
+                    TurnOrigin.lease_holder == lease.holder,
+                    TurnOrigin.lease_fence == lease.fence,
+                    TurnOrigin.tenant_id == uuid.UUID(lease.slot.tenant_id),
+                    TurnOrigin.account_id == uuid.UUID(lease.slot.account_id),
+                    TurnOrigin.platform == lease.slot.thread.channel.platform,
+                    TurnOrigin.thread_id == lease.slot.thread.thread_id,
+                    TurnOrigin.direct_mention_message_id == TurnOrigin.platform_message_id,
+                    TurnOrigin.attended,
+                    TurnOrigin.human_invocation.is_(True),
+                    TurnOrigin.public_thread,
+                    ~TurnOrigin.shared_channel,
+                    ~TurnOrigin.sender_foreign,
+                    ~TurnOrigin.is_setup,
+                    TurnOrigin.helper_of.is_(None),
+                    TurnOrigin.helper_key.is_(None),
+                    TurnOrigin.expires_at > func.clock_timestamp(),
+                )
+                .with_for_update(read=True)
+            )
+            if found is None:
+                return None
+            await require_lease(db, lease)
+            return grant, lease.holder, lease.fence
+    except Exception:
+        return None
+
+
 async def bind_origin_session(
     session: AsyncSession,
     *,
@@ -228,33 +286,113 @@ async def bind_origin_session(
     memory_read_only: bool | None = None,
     attended: bool | None = None,
     lease: Lease | None = None,
-) -> None:
-    """Bind the live execution to its server-prepared session's signed grant."""
+    direct_mention_message_id: str | None = None,
+    mention_check: Callable[[], bool] | None = None,
+    expected_binding: tuple[str, str, int] | None = None,
+) -> tuple[str, str, int] | None:
+    """Return a provisional cleanup key. Only committed_read_stamp proves publication."""
+    if lease is not None:
+        await require_lease(session, lease)
     if chat_session_id is not None:
-        if lease is not None:
-            await require_lease(session, lease)
-        # Session reuse after a crashed turn must not retain its attended origin.
-        # Serialize binders for the grant so two origins cannot both gain it.
         await session.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
             {"key": f"turn-origin-session:{chat_session_id}"},
         )
-        await session.execute(
-            update(TurnOrigin)
-            .where(TurnOrigin.chat_session_id == chat_session_id, TurnOrigin.id != origin_id)
-            .values(chat_session_id=None)
-        )
-    values: dict[str, Any] = {
-        "chat_session_id": chat_session_id,
-    }
-    # Native runtimes rebind the signed grant without changing its admission stamp.
+    values: dict[str, Any] = {"chat_session_id": chat_session_id}
     if chat_session_id is None or memory_read_only is not None:
         values["memory_read_only"] = memory_read_only if chat_session_id is not None else None
     if attended is not None:
         values["attended"] = TurnOrigin.attended & attended
     if human_invocation is not None:
         values["human_invocation"] = human_invocation
-    await session.execute(update(TurnOrigin).where(TurnOrigin.id == origin_id).values(**values))
+    target = update(TurnOrigin).where(TurnOrigin.id == origin_id)
+    displaced = (
+        update(TurnOrigin)
+        .where(TurnOrigin.chat_session_id == chat_session_id, TurnOrigin.id != origin_id)
+        .values(chat_session_id=None, lease_holder=None, lease_fence=None)
+    )
+    if lease is not None:
+        if chat_session_id is not None:
+            await session.execute(displaced)
+        slot = lease.slot
+        values.update(lease_holder=None, lease_fence=None)
+        if (
+            chat_session_id is not None
+            and direct_mention_message_id is not None
+            and attended
+            and human_invocation
+            and slot.account_id is not None
+            and slot.thread.channel.platform == "discord"
+            and _confirmed(mention_check)
+        ):
+            locked = (
+                select(TurnOrigin.id)
+                .where(TurnOrigin.id == origin_id)
+                .with_for_update(key_share=True)
+                .cte("locked")
+                .prefix_with("MATERIALIZED")
+            )
+            decision = (
+                select(locked.c.id, (func.clock_timestamp() < lease.expires_at).label("live"))
+                .cte("decision")
+                .prefix_with("MATERIALIZED")
+            )
+            target = target.where(TurnOrigin.id == decision.c.id)
+            stamp = and_(
+                decision.c.live,
+                TurnOrigin.attended,
+                TurnOrigin.direct_mention_message_id == direct_mention_message_id,
+                TurnOrigin.platform_message_id == direct_mention_message_id,
+                TurnOrigin.tenant_id == uuid.UUID(slot.tenant_id),
+                TurnOrigin.account_id == uuid.UUID(slot.account_id),
+                TurnOrigin.platform == "discord",
+                TurnOrigin.thread_id == slot.thread.thread_id,
+                TurnOrigin.public_thread,
+                ~TurnOrigin.shared_channel,
+                ~TurnOrigin.sender_foreign,
+                ~TurnOrigin.is_setup,
+                TurnOrigin.helper_of.is_(None),
+                TurnOrigin.helper_key.is_(None),
+            )
+            values["lease_holder"] = case((stamp, lease.holder))
+            values["lease_fence"] = case((stamp, lease.fence))
+        else:
+            await session.execute(target.values(**values))
+            return None
+    elif chat_session_id is not None:
+        # A native rebind cannot move a stamped origin onto another grant.
+        target = target.where(
+            TurnOrigin.lease_holder.is_(None) | (TurnOrigin.chat_session_id == chat_session_id)
+        )
+    elif expected_binding is not None:
+        expected_grant, expected_holder, expected_fence = expected_binding
+        target = target.where(
+            TurnOrigin.chat_session_id == expected_grant,
+            TurnOrigin.lease_holder == expected_holder,
+            TurnOrigin.lease_fence == expected_fence,
+        )
+        values["lease_holder"] = None
+        values["lease_fence"] = None
+    else:
+        target = target.where(TurnOrigin.lease_holder.is_(None))
+    if chat_session_id is None:
+        await session.execute(target.values(**values))
+        return None
+
+    bound = (
+        await session.execute(
+            target.values(**values).returning(TurnOrigin.lease_holder, TurnOrigin.lease_fence)
+        )
+    ).one_or_none()
+    if bound is None:
+        return None
+    if lease is None:
+        await session.execute(displaced)
+        return None
+    holder, fence = bound
+    if holder is None or fence is None:
+        return None
+    return chat_session_id, holder, fence
 
 
 async def mark_reach_read(session: AsyncSession, *, origin_id: uuid.UUID) -> bool:

@@ -18,9 +18,10 @@ raises.
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import AsyncIterator, Generator
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,6 +37,8 @@ from anthropic.types.beta.beta_managed_agents_session_agent import BetaManagedAg
 from daimon.core.config import McpSettings, TurnSettings
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import DeploymentDefault
+from daimon.core.stores.domain import TurnOriginRow
+from daimon.core.stores.turn_origins import get_live_origin
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn import run_turn
 from daimon.core.turn.deps import TurnDeps
@@ -44,9 +47,29 @@ from daimon.core.turn.posture import BillingExempt
 from daimon.core.turn.prepare import PreparedTurn
 from daimon.core.turn.run import RunOutcome, run_prepared_turn
 from daimon.core.turn.state import TurnState
+from daimon.core.turn_origin import current_origin_id
 from daimon.testing.turn_leg import LEG_SCOPE, MUX_LEG, turn_leg
 from mux.testing.drivers.anthropic.ma_models import EMPTY_SESSION_STATS, EMPTY_SESSION_USAGE
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+
+async def read_running_origin(
+    sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, platform: str
+) -> TurnOriginRow:
+    """Read the origin committed by a real entry point while its provider is running."""
+    origin_id = current_origin_id.get()
+    assert origin_id is not None, "the running turn has an origin id"
+    async with sessions() as session:
+        row = await get_live_origin(
+            session,
+            origin_id=origin_id,
+            tenant_id=tenant_id,
+            platform=platform,
+            now=datetime.now(UTC),
+        )
+    assert row is not None, "the running origin is visible from a separate session"
+    return row
+
 
 # --- Stream scripts --------------------------------------------------------
 

@@ -667,6 +667,28 @@ class Admission:
             raise AdmissionDenied(reason="backend_unsupported")
 
 
+def is_direct_mention_admission(admission: Admission, *, thread_id: str) -> bool:
+    grant = admission.grant
+    return (
+        grant is not None
+        and grant.platform == "discord"
+        and grant.thread_id == thread_id
+        and grant.human_invocation
+        and grant.public_thread
+        and not grant.is_dm
+        and grant.asked_by is None
+        and not grant.subject.client
+        and admission.shared_owner is None
+        and not admission.shared_channel
+        and not (admission.hold and admission.hold.client)
+        and admission.config.thread_binding_kind is None
+        and (
+            admission.backend_revision is None
+            or admission.backend_revision.profile == MANAGED_AGENTS.profile_id
+        )
+    )
+
+
 async def counterpart_pin(
     deps: TurnDeps,
     admission: Admission,

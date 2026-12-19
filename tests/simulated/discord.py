@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from discord.types.guild import Guild as GuildPayload
     from discord.types.user import User as UserPayload
 
-GUILD, CHANNEL, PERSON, BOT, DM = 4100, 4101, 4103, 4104, 4199
+GUILD, CHANNEL, PERSON, BOT, DM = 4100, 4101, 4103, 154000000000000104, 4199
 
 
 class _HTTP(IngressHTTP):
@@ -155,6 +155,7 @@ class Discord:
             data = json.loads(made.response_json)
             guild._add_thread(discord.Thread(guild=guild, state=state, data=data))  # pyright: ignore[reportPrivateUsage]
         self.http.connection_state, self.http.guild_id, self.http.bot_user_id = state, GUILD, BOT
+        self.bot.dispatch("connect")
         return guild
 
     async def say(self, text: str, *, thread: int | None = None) -> list[str]:

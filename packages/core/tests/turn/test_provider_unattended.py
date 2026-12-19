@@ -138,6 +138,11 @@ async def test_unattended_provider_origin_is_unattended_and_removed_after(
         db_session_factory, admission, tenant_id=tenant.id, platform="discord", thread_id="t"
     ) as origin:
         assert not origin.attended, "the MCP gate must read this turn as unattended"
+        assert (
+            origin.direct_mention_message_id,
+            origin.lease_holder,
+            origin.door_release_revision,
+        ) == (None, None, None), "an unattended provider execution has no gateway evidence"
         assert origin.responder_ma_agent_id == "agent"
         assert origin.parent_channel_id == "parent"
     async with db_session_factory() as session:

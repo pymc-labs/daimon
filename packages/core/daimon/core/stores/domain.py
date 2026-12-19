@@ -1395,6 +1395,9 @@ class TurnOriginRow(BaseModel):
     tenant_id: uuid.UUID
     account_id: uuid.UUID
     chat_session_id: str | None = None
+    lease_holder: str | None = None
+    lease_fence: int | None = None
+    door_release_revision: int | None = None
     human_invocation: bool | None = None
     memory_read_only: bool | None = None
     attended: bool = False
@@ -1413,6 +1416,7 @@ class TurnOriginRow(BaseModel):
     shared_channel: bool = False
     platform_channel_id: str | None = None
     platform_message_id: str | None = None
+    direct_mention_message_id: str | None = None
     helper_of: uuid.UUID | None = None
     serves_helpers: bool = False
     self_helpers: bool = False
