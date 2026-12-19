@@ -414,10 +414,10 @@ async def test_only_the_current_exact_receiver_can_sign(
 
     if reason == "registration_conflict":
         signer = identity_signer(_settings(*declarations, key=key).mcp_identity)
-        assert erasure_destination(current, work=pending) == (original, TARGET)
+        expected_destination = (original, TARGET)
     else:
         signer = identity_signer(current.mcp_identity)
-        assert erasure_destination(current, work=pending) == reason
+        expected_destination = reason
     assert signer is not None
     encoded = _watch_encoding(monkeypatch)
     try:
@@ -428,6 +428,7 @@ async def test_only_the_current_exact_receiver_can_sign(
         signing_refusal = None
     assert encoded == [], "a mismatched declaration must be refused before encoding"
     assert signing_refusal == reason
+    assert erasure_destination(current, work=pending) == expected_destination
     with capture_logs() as logs:
         assert not await _dispatch(sessions, current, signer=signer)
     _assert_warning(logs, pending, reason)
@@ -670,29 +671,8 @@ async def test_signed_preview_then_erase_commits_one_step_each(
     )
     records = _ReceiverRecords()
     answer = _receiver(_door(key), records)
-    wire.replies.extend((answer, answer))
-    with capture_logs() as logs:
-        assert await _dispatch(sessions, settings, signer=signer)
-        assert await _pending(sessions) == replace(live_work, op="erase")
-        assert len(wire.requests) == 1
-        assert records.answers == {} and records.deletions == []
 
-        assert await _dispatch(sessions, settings, signer=signer)
-        assert await _pending(sessions) == "missing"
-        assert not await _dispatch(sessions, settings, signer=signer)
-    assert logs == []
-    assert len(wire.requests) == 2, "one request per invocation and none for removed work"
-    assert records.answers == {str(REQUEST): ERASE}
-    assert records.deletions == [str(ACCOUNT)]
-    async with sessions() as session:
-        assert await accounts.get_account(session, OTHER_ACCOUNT) is not None
-        assert await erasure_work.for_account(session, account_id=OTHER_ACCOUNT) == (untouched,)
-        assert await erasure_work.for_account(session, account_id=ACCOUNT) == (other,)
-
-    token_ids = []
-    for request, body, op in zip(
-        wire.requests, (PREVIEW_BODY, ERASE_BODY), ("preview", "erase"), strict=True
-    ):
+    def check_request(request: httpx.Request, body: bytes, op: str, logs: list) -> str:
         assert request.method == "POST"
         assert request.url.path == "/daimon/v1/erasure"
         assert request.url.port is None, "the default HTTPS port needs no wire suffix"
@@ -724,7 +704,6 @@ async def test_signed_preview_then_erase_commits_one_step_each(
         )
         token_id = claims.pop("jti")
         assert UUID(hex=token_id).version == 4
-        token_ids.append(token_id)
         assert claims == {
             "iss": "daimon",
             "aud": "records",
@@ -733,8 +712,33 @@ async def test_signed_preview_then_erase_commits_one_step_each(
             "purpose": "erasure",
             "op": op,
             "body_sha": digest(body.decode("utf-8")),
-        }
-    assert token_ids[0] != token_ids[1]
+        }, f"wrong signed claims, exchange events: {logs}"
+        return token_id
+
+    wire.replies.extend((answer, answer))
+    with capture_logs() as logs:
+        preview_committed = await _dispatch(sessions, settings, signer=signer)
+        assert len(wire.requests) == 1
+        preview_token_id = check_request(wire.requests[0], PREVIEW_BODY, "preview", logs)
+        assert preview_committed
+        assert await _pending(sessions) == replace(live_work, op="erase")
+        assert records.answers == {} and records.deletions == []
+
+        assert await _dispatch(sessions, settings, signer=signer)
+        assert len(wire.requests) == 2
+        erase_token_id = check_request(wire.requests[1], ERASE_BODY, "erase", logs)
+        assert await _pending(sessions) == "missing"
+        assert not await _dispatch(sessions, settings, signer=signer)
+    assert logs == []
+    assert len(wire.requests) == 2, "a removed request cannot be sent again"
+    assert records.answers == {str(REQUEST): ERASE}
+    assert records.deletions == [str(ACCOUNT)]
+    async with sessions() as session:
+        assert await accounts.get_account(session, OTHER_ACCOUNT) is not None
+        assert await erasure_work.for_account(session, account_id=OTHER_ACCOUNT) == (untouched,)
+        assert await erasure_work.for_account(session, account_id=ACCOUNT) == (other,)
+
+    assert preview_token_id != erase_token_id
     assert wire.queries == [("records.example", 443), ("records.example", 443)]
 
 
