@@ -399,6 +399,32 @@ def test_init_on_a_keyless_tenant_runs_its_agent_on_the_harness_and_seeds_once(c
     assert _records(cli_db, tenant) == ["default"]
 
 
+def test_init_seeds_the_defaults_with_the_reserved_door_names(cli_db, harness, monkeypatch):
+    """Seeding refuses a default connection under a reserved door name, as `defaults apply`."""
+    door = {
+        "name": "receiver-a",
+        "audience": "receiver-a",
+        "issuer": "example",
+        "url": "https://receiver.example/mcp",
+        "agents": ["example-agent"],
+        "workspaces": ["discord:example"],
+        "door": {"tools": [["summary", "read"]]},
+    }
+    monkeypatch.setenv("DAIMON_MCP_IDENTITY__SERVERS", json.dumps([door]))
+    seen: list[frozenset[str]] = []
+    real = selfhosted.reconcile_tenant_defaults
+
+    async def spy(*args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs["door_names"])
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(selfhosted, "reconcile_tenant_defaults", spy)
+    _seed_tenants(cli_db, 1)
+    result = CliRunner().invoke(app, _args("--default-model", FLASH))
+    assert result.exit_code == 0, result.output
+    assert seen == [frozenset({"receiver-a"})]
+
+
 def test_init_on_a_keyed_tenant_seeds_nothing_and_says_what_is_left(cli_db, harness, keyed_install):
     (tenant,) = _seed_tenants(cli_db, 1)
     result = CliRunner().invoke(app, _args("--default-model", FLASH))
