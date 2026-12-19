@@ -73,17 +73,27 @@ def setup_note(request: TurnRequest | None, saved: list[str], failed: list[str])
     return "\n".join(["~ is your home directory; file tools take these paths without ~/.", *lines])
 
 
+def keep_json(path: Path, payload: object) -> None:
+    """Write `payload` where only the service reads it, whole or not at all: a crash in
+    the write leaves the old file."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary = path.with_name(f"{path.name}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+    with os.fdopen(os.open(temporary, flags, 0o600), "w") as output:
+        json.dump(payload, output)
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(temporary, path)
+
+
 def keep_tokens(context: TurnContext, tokens: dict[str, str]) -> None:
     """Keep the tokens where only the service reads them; no tokens remove the file."""
     assert context.state_dir is not None
-    context.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = context.state_dir / TOKENS_FILE
     if not tokens:
         path.unlink(missing_ok=True)
         return
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
-    with os.fdopen(os.open(path, flags, 0o600), "w") as output:
-        json.dump(tokens, output)
+    keep_json(path, tokens)
 
 
 def kept_tokens(context: TurnContext) -> dict[str, str]:
@@ -105,22 +115,21 @@ def keep_clips(state_dir: Path, turn_id: str, videos: Mapping[str, Video]) -> No
     if not videos:
         path.unlink(missing_ok=True)
         return
-    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
-    with os.fdopen(os.open(path, flags, 0o600), "w") as output:
-        clips = {marker: asdict(video) for marker, video in videos.items()}
-        json.dump({"turn_id": turn_id, "videos": clips}, output)
+    clips = {marker: asdict(video) for marker, video in videos.items()}
+    keep_json(path, {"turn_id": turn_id, "videos": clips})
 
 
 def kept_clips(state_dir: Path, turn_id: str) -> dict[str, Video]:
+    """The clips `keep_clips` kept for `turn_id`; none when the file is missing, left by a
+    turn that ended in a crash, or damaged (the continuation then runs without them)."""
     try:
         with os.fdopen(os.open(state_dir / CLIPS_FILE, os.O_RDONLY | os.O_NOFOLLOW)) as source:
             kept = json.load(source)
-    except FileNotFoundError:
+        if kept["turn_id"] != turn_id:
+            return {}
+        return {marker: Video(**video) for marker, video in kept["videos"].items()}
+    except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError):
         return {}
-    if kept["turn_id"] != turn_id:  # left by a turn that ended in a crash
-        return {}
-    return {marker: Video(**video) for marker, video in kept["videos"].items()}
 
 
 async def prepare_workspace(context: TurnContext, forwarder: RepositoryForwarder) -> TurnRequest:

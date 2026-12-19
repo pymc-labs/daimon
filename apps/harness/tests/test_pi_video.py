@@ -9,14 +9,17 @@ import json
 import re
 from pathlib import Path
 
+import pytest
+from daimon_harness import service
 from daimon_harness.relay import MAX_VIDEO_BYTES, MAX_VIDEOS
-from daimon_harness.runtime import TurnContext, discard_event
-from daimon_harness.workspace_setup import watched
+from daimon_harness.runtime import TurnContext, Video, discard_event
+from daimon_harness.service import Supervisor
+from daimon_harness.workspace_setup import keep_clips, kept_clips, watched
 from mux.drivers.selfhosted.wire import FilePart, TextPart, TurnRequest
 from mux.testing.fake_model_server import RecordedRequest, say
 from pydantic import JsonValue
 
-from .conftest import turn
+from .conftest import FakeModelAdapter, turn
 from .test_pi_approvals import CALL, asked, ended
 from .test_pi_turns import SETTLED, of, pending_action, pi_loop, pi_turn, reply
 from .test_service import stream_events
@@ -108,6 +111,41 @@ async def test_a_turn_parked_on_an_approval_shows_its_clip_again_after_a_restart
     assert videos(server.requests[0]) == [f"data:video/mp4;base64,{B64}"], "shown again"
     assert of(events, "turn_ended") == [{"outcome": "completed"}]
     assert_saved_and_never_journaled(tmp_path / "home", [e.data for e in events])
+
+
+@pytest.mark.parametrize("parked", [True, False])
+async def test_recovery_removes_the_clips_of_a_turn_it_ends(tmp_path, monkeypatch, parked):
+    supervisor = Supervisor(tmp_path, FakeModelAdapter())
+    request = TurnRequest.model_validate(turn())
+    await supervisor.io(supervisor.journal.claim, request)
+    state_dir = supervisor.state_dir(request.session_id)
+    keep_clips(state_dir, request.turn_id, {"[video a #1]": Video("video/mp4", B64, len(CLIP))})
+    if parked:  # waiting on an approval whose deadline passed while the service was down
+        monkeypatch.setattr(Supervisor, "resumable", lambda *_: object())
+        monkeypatch.setattr(service, "remaining", lambda *_: 0.0)
+    supervisor.recover()
+    assert supervisor.journal.ended(request.turn_id)
+    assert kept_clips(state_dir, request.turn_id) == {}
+    assert not (state_dir / "clips.json").exists(), "the person's clip goes with the turn"
+    await supervisor.close()
+
+
+def test_a_clips_file_is_written_whole_and_a_damaged_one_is_no_clips(tmp_path, monkeypatch):
+    clip = {"[video a #1]": Video("video/mp4", B64, len(CLIP))}
+    keep_clips(tmp_path, "t1", clip)
+    assert kept_clips(tmp_path, "t1") == clip and kept_clips(tmp_path, "t2") == {}
+
+    def cut(payload: object, output: object) -> None:
+        output.write('{"turn_id": "t1", "vid')  # type: ignore[attr-defined]
+        raise OSError("killed")
+
+    monkeypatch.setattr("daimon_harness.workspace_setup.json.dump", cut)
+    with pytest.raises(OSError):
+        keep_clips(tmp_path, "t1", {"[video b #2]": clip["[video a #1]"]})
+    assert kept_clips(tmp_path, "t1") == clip, "a write that died leaves the file it replaced"
+    for damaged in ('{"turn_id": "t1", "vid', "{}", '{"turn_id": "t1", "videos": {"m": 1}}'):
+        (tmp_path / "clips.json").write_text(damaged)
+        assert kept_clips(tmp_path, "t1") == {}, damaged
 
 
 async def test_a_model_without_video_gets_no_clip_but_the_saved_file(tmp_path, monkeypatch):

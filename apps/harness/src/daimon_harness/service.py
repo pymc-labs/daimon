@@ -947,6 +947,7 @@ class Supervisor:
                             "reason": "deadline",
                         }
                         self.journal.append(request, "turn_ended", data)
+                        keep_clips(self.state_dir(request.session_id), request.turn_id, {})
                     continue
                 if not any(
                     event.turn_id == request.turn_id
@@ -966,6 +967,7 @@ class Supervisor:
                 # A request whose generation is known is looked up, as a cut one is.
                 self.close_unseen(request, "Restart left model usage uncertain", later=True)
                 self.reported.discard(request.session_id)
+                keep_clips(self.state_dir(request.session_id), request.turn_id, {})
                 self.journal.append(
                     request,
                     "turn_ended",
