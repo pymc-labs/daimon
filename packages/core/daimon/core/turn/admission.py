@@ -3388,6 +3388,7 @@ async def _capture_backend_source(
                     deps.anthropic,
                     tenant_id=context.tenant_id,
                     name=config.environment_name,
+                    agent_id=source.source.ref.id,
                     records=deps.sessionmaker,
                 ),
             )

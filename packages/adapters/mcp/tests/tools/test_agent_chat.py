@@ -1481,7 +1481,7 @@ async def test_deliver_turn_charts_is_not_annotated_read_only() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _start_client() -> AsyncAnthropic:
+def _start_client(tenant_id: uuid.UUID = _TENANT_ID) -> AsyncAnthropic:
     """A fake MA that holds the tenant's agent and environment and takes the first message."""
     env_payload = {
         "id": _ENV_ID,
@@ -1490,7 +1490,7 @@ def _start_client() -> AsyncAnthropic:
         "config": EMPTY_CLOUD_CONFIG.model_dump(mode="json"),
         "description": "",
         "metadata": {
-            "daimon_tenant": str(_TENANT_ID),
+            "daimon_tenant": str(tenant_id),
             "daimon_name": _ENV_NAME,
         },
         "created_at": "2026-06-23T00:00:00Z",
@@ -1502,7 +1502,7 @@ def _start_client() -> AsyncAnthropic:
         "GET",
         r"/v1/agents",
         lambda _r, _m: list_response(
-            [ma_agent_payload(id=_MA_AGENT_ID, name="test-agent", tenant_id=_TENANT_ID)]
+            [ma_agent_payload(id=_MA_AGENT_ID, name="test-agent", tenant_id=tenant_id)]
         ),
     )
     router.add(
@@ -1558,6 +1558,61 @@ async def test_start_turn_resolves_env_from_deployment_default_when_no_tenant_ro
         "start_turn should resolve the deployment-default environment and create a "
         "session instead of raising 'environment not found'"
     )
+
+
+async def test_start_turn_keeps_its_anthropic_environment_after_selfhosted_init(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """`daimon selfhosted init` names a record after the team's environment, newer than it: a
+    chat with an agent kept at Anthropic still opens its session in the Anthropic one."""
+    from anthropic.types.beta import BetaEnvironment
+    from daimon.core.mux_compat import create_owned_environment
+    from mux.contracts.extensions import ExtensionConfig
+    from mux.contracts.resources import EnvironmentSpec
+
+    async with db_session_factory.begin() as session:
+        account = await make_account(session)
+    await create_owned_environment(
+        None,
+        EnvironmentSpec(
+            name=_ENV_NAME,
+            execution="self_hosted",
+            native_config=ExtensionConfig(
+                namespace="selfhosted.environment",
+                version=1,
+                value={
+                    "harness_url": "https://harness.example",
+                    "auth_mode": "bearer_env",
+                    "auth_ref": "HARNESS_TOKEN",
+                },
+            ),
+        ),
+        scope=resource_scope(tenant_id=str(account.tenant_id), account_id=str(account.id)),
+        records=db_session_factory,
+    )
+
+    async def create(*_args: object, environment: BetaEnvironment, **_kw: object) -> object:
+        assert not environment.id.startswith("sh_env_"), "Anthropic rejects a record's id"
+        return ma_session(
+            id="ses_init", agent_id=_MA_AGENT_ID, environment_id=environment.id, status="running"
+        )
+
+    runtime = _runtime(
+        _start_client(account.tenant_id),
+        session_factory=db_session_factory,
+        environment_name=_ENV_NAME,
+    )
+    auth = auth_identity(
+        account.id,
+        account.tenant_id,
+        role=Role.USER,
+        agent_id=derive_agent_uuid(tenant_id=account.tenant_id, ma_agent_id=_MA_AGENT_ID),
+    )
+    spy = AsyncMock(side_effect=create)
+    with patch("daimon.adapters.mcp.tools.agent_chat.create_session", new=spy):
+        await _start_turn_impl(runtime, auth, "Say hello")
+
+    assert spy.await_args is not None and spy.await_args.kwargs["environment"].id == _ENV_ID
 
 
 async def test_start_turn_without_the_servers_notebook_host_leaves_out_the_notebook_tools(

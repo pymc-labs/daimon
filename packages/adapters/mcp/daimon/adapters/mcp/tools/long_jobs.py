@@ -138,6 +138,7 @@ def register_long_job_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 runtime.client,
                 tenant_id=auth.tenant_id,
                 name=config.environment_name or "default",
+                agent_id=record.agent_id,
                 records=runtime.session_factory,
             )
             environment_id = environment.id if environment is not None else None

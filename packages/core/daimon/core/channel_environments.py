@@ -32,7 +32,7 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.answering_map import AnsweringMap
 from daimon.core.authz import Action, Decision, Place, Subject, authorize, holds_limited_readers
 from daimon.core.defaults.ma_index import (
-    find_environment_by_daimon_tag,
+    find_environments_by_daimon_tag,
     list_environments_by_tenant,
 )
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
@@ -478,12 +478,12 @@ async def authorize_environment_pick(
         return EnvironmentPick(decision=gate)
     sealed = channel_id is not None and holds_limited_readers(policy, channel_id, place)
     if environment_name is not None:
-        environment = await find_environment_by_daimon_tag(
+        named = await find_environments_by_daimon_tag(
             client, tenant_id=tenant_id, name=environment_name, records=records
         )
-        if environment is None:
+        if not named:
             return EnvironmentPick(decision=gate, missing=True)
-        open_network = has_open_network(environment)
+        environment, open_network = named[0], any(map(has_open_network, named))
         decision = decide(open_network=open_network)
         if channel_id is None and decision and open_network:
             sealed = bool(
@@ -511,13 +511,9 @@ async def authorize_environment_pick(
     fallback = await resolve(
         session, context=ScopeContext(tenant_id=tenant_id, channel_id=None), default=default
     )
-    environment = await find_environment_by_daimon_tag(
-        client,
-        tenant_id=tenant_id,
-        name=fallback.environment_name or "default",
-        records=records,
+    open_network = await _any_open(
+        client, tenant_id=tenant_id, names=[fallback.environment_name or "default"], records=records
     )
-    open_network = environment is None or has_open_network(environment)
     decision = decide(open_network=open_network)
     return EnvironmentPick(decision=decision, needs_confirm=bool(decision) and open_network)
 
@@ -635,12 +631,16 @@ async def _any_open(
     names: Iterable[str],
     records: async_sessionmaker[AsyncSession] | None,
 ) -> bool:
-    """Whether any of `names` has an open network; a missing one counts as open."""
+    """Whether any of `names` has an open network; a missing one counts as open.
+
+    A name serves Claude's agents in its Anthropic environment and Daimon's own in a
+    record of the same name, so it is open when either is.
+    """
     for name in names:
-        environment = await find_environment_by_daimon_tag(
+        named = await find_environments_by_daimon_tag(
             client, tenant_id=tenant_id, name=name, records=records
         )
-        if environment is None or has_open_network(environment):
+        if not named or any(map(has_open_network, named)):
             return True
     return False
 
@@ -806,12 +806,12 @@ async def limited_readers_network_warning(
     if resolved.environment_name_tier != "channel" or resolved.environment_name is None:
         return None
     try:
-        environment = await find_environment_by_daimon_tag(
+        named = await find_environments_by_daimon_tag(
             client, tenant_id=tenant_id, name=resolved.environment_name, records=records
         )
     except anthropic.APIError:  # the seal is saved already; a lookup must not undo its reply
         return LIMITED_NETWORK_UNCHECKED_WARNING
-    if environment is None or not has_open_network(environment):
+    if not any(map(has_open_network, named)):
         return None
     return LIMITED_OPEN_NETWORK_WARNING
 

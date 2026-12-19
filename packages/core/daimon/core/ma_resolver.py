@@ -26,10 +26,10 @@ from anthropic import APIStatusError, AsyncAnthropic
 from anthropic.types.beta import BetaEnvironment, BetaManagedAgentsAgent
 from anthropic.types.beta.skill_list_response import SkillListResponse
 from cachetools import TTLCache
-from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.defaults.builtin_agent import route_builtin_agent
 from daimon.core.defaults.ma_index import (
+    environment_records,
     list_agents_by_tenant,
     list_environments_by_tenant,
     list_skills_lenient,
@@ -538,14 +538,7 @@ async def resolve_environment(
     records: async_sessionmaker[AsyncSession] | None = None,
     agent_id: str | None = None,
 ) -> str:
-    """`agent_id` is the agent the environment serves: one kept at Anthropic runs in an
-    Anthropic environment, never in a record that shares its name."""
-    if (
-        agent_id is not None
-        and not agent_id.startswith(DAIMON_ID_PREFIXES)
-        and anthropic_configured(client)
-    ):
-        records = None
+    """`agent_id` is the agent the environment serves (`environment_records`)."""
     return await _resolve(
         kind="environment",
         client=client,
@@ -555,7 +548,7 @@ async def resolve_environment(
         apply_callable=apply_callable,
         cache=cache,
         liveness=_is_live_environment,
-        records=records,
+        records=environment_records(client, records, agent_id),
     )
 
 

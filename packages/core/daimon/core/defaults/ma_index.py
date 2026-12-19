@@ -23,6 +23,7 @@ from anthropic.types.beta import (
     BetaManagedAgentsSkillParams,
     SkillListResponse,
 )
+from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.defaults.metadata import (
     LEGACY_BUILTIN_AGENT_NAME,
@@ -222,17 +223,45 @@ async def find_environments_by_daimon_tag(
     return matches
 
 
+def environment_records(
+    client: AsyncAnthropic | None,
+    records: async_sessionmaker[AsyncSession] | None,
+    agent_id: str | None,
+) -> async_sessionmaker[AsyncSession] | None:
+    """The records an environment lookup for `agent_id` may take: none for an agent kept at
+    Anthropic on a keyed install, which runs only in an Anthropic environment, never in a
+    record that shares its name (as `daimon selfhosted init` makes one)."""
+    if (
+        agent_id is not None
+        and not agent_id.startswith(DAIMON_ID_PREFIXES)
+        and anthropic_configured(client)
+    ):
+        return None
+    return records
+
+
 async def find_environment_by_daimon_tag(
     client: AsyncAnthropic | None,
     *,
     tenant_id: uuid.UUID,
     name: str,
+    agent_id: str | None,
     records: async_sessionmaker[AsyncSession] | None = None,
 ) -> BetaEnvironment | None:
-    """Read-only adapter for the resolver: canonical match only, no side effects."""
+    """The environment `name` names for `agent_id` (`environment_records`), read-only.
+
+    One of Daimon's own agents takes the record first, as `ma_resolver` does. With no
+    agent (a person naming an environment), a keyed install takes Anthropic's first:
+    a record sharing its name is `daimon selfhosted init`'s, kept by that command.
+    """
     matches = await find_environments_by_daimon_tag(
-        client, tenant_id=tenant_id, name=name, records=records
+        client,
+        tenant_id=tenant_id,
+        name=name,
+        records=environment_records(client, records, agent_id),
     )
+    record_first = agent_id is not None or not anthropic_configured(client)
+    matches.sort(key=lambda m: m.id.startswith(DAIMON_ID_PREFIXES) != record_first)
     return matches[0] if matches else None
 
 
