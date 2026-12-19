@@ -1568,19 +1568,29 @@ async def test_refusal_translation_is_closed(
                     monkeypatch.setattr(mux_state, "read_execution_binding", unexpected_reread)
                     await locked.recheck()
                     pytest.fail("the replacement transaction was allowed to recheck")
+            elif case == "timeout":
+                loop = asyncio.get_running_loop()
+                time = loop.time
+                deadline = time() + 30
+                with monkeypatch.context() as patch:
+
+                    async def expire(*args, **kwargs):
+                        patch.setattr(loop, "time", lambda: time() + 31)
+                        await asyncio.Event().wait()
+
+                    patch.setattr(api, "fence_writers", expire)
+                    await _decision(run, api, pin, deadline=deadline)
             else:
                 if case == "tenant":
                     pin = replace(pin, tenant_id=uuid4())
                 if case == "foreign":
                     async with run.sessions.begin() as db:
                         await db.execute(update(PlatformPrincipal).values(foreign_home_id="2"))
-                if case in {"erasure-scope", "operation-scope", "timeout", "sql"}:
+                if case in {"erasure-scope", "operation-scope", "sql"}:
 
                     async def fail(*args, **kwargs):
                         if case.endswith("scope"):
                             raise ScopeViolation("fixture", "fixture")
-                        if case == "timeout":
-                            await asyncio.Event().wait()
                         raise OperationalError("fixture", {}, RuntimeError("fixture"))
 
                     module, attr = (
@@ -1595,13 +1605,7 @@ async def test_refusal_translation_is_closed(
                     pin,
                     phase="unknown" if case == "phase" else "dispatch",
                     principal_id=uuid4() if case == "principal" else None,
-                    deadline=(
-                        float("inf")
-                        if case == "deadline"
-                        else asyncio.get_running_loop().time() + 0.05
-                        if case == "timeout"
-                        else None
-                    ),
+                    deadline=float("inf") if case == "deadline" else None,
                 )
         assert error.value.reason == reason and error.value.args == (reason,)
 
@@ -1955,6 +1959,8 @@ async def _stalled_disposal(
     }.get(where, ())
     invalidations = []
     closes = []
+    completed_invalidations = []
+    completed_closes = []
     retries = []
     unrecovered = where == "unrecovered"
     armed = True
@@ -1990,6 +1996,8 @@ async def _stalled_disposal(
             if unrecovered and armed:
                 raise OperationalError("close", {}, RuntimeError("fixture"))
         await close(conn)
+        if conn is connections.get("b"):
+            completed_closes.append(conn)
 
     async def invalidate_connection(conn, *args, **kwargs):
         if conn is connections.get("b"):
@@ -2001,6 +2009,8 @@ async def _stalled_disposal(
             if unrecovered and armed:
                 raise OperationalError("invalidate", {}, RuntimeError("fixture"))
         await invalidate(conn, *args, **kwargs)
+        if conn is connections.get("b"):
+            completed_invalidations.append(conn)
 
     async def final_comparison(db, scope, key):
         if db is outer and where == "a-rollback":
@@ -2173,17 +2183,22 @@ async def _stalled_disposal(
                         await close(connections["b"])
                     if writer is not None:
                         await asyncio.gather(writer, return_exceptions=True)
-                    if capacity is not None and not capacity.done() and active:
-                        capacity.cancel()
                     if capacity is not None:
-                        await asyncio.gather(capacity, return_exceptions=True)
+                        try:
+                            await wait(capacity)
+                        finally:
+                            if not capacity.done():
+                                capacity.cancel()
+                                await asyncio.gather(capacity, return_exceptions=True)
             assert not active and engine.pool.checkedout() == 0
             assert not (set(registry) - previous)
             assert gate_entered.is_set()
             if where == "close":
                 assert closing.completed.is_set() and not invalidations and len(closes) == 1
+                assert completed_closes == [connections["b"]]
             if where == "invalidation":
                 assert invalidating.completed.is_set() and len(closes) == 1
+                assert completed_invalidations == completed_closes == [connections["b"]]
             if not unrecovered and logs:
                 assert logs == [
                     {
