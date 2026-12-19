@@ -125,7 +125,9 @@ and uncommitted workspace files, and history supplies the new turn's context.
 
 An agent-chat conversation started from an uploaded bundle runs the agent's own
 definition alone, for its whole life: no vault, keys, connector or MCP server,
-memory, repository, helper agent or platform, feature or channel skill. A bundle
+memory, repository, helper agent or platform, feature or channel skill.
+
+A bundle
 needs an isolated agent; one started without a bundle is an ordinary
 conversation, but an isolated agent has no Daimon tools in any conversation, on
 every provider, apart from its own memory. On a provider other than Claude, Daimon keeps the bundle and the
