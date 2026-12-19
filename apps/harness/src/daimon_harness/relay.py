@@ -370,6 +370,11 @@ def error_body(raw: bytes) -> bytes:
     return json.dumps({"error": upstream_error(error)}).encode()
 
 
+# The pool manager's mark on its 502 for a request it sent before the connection broke: the
+# usage is unknown, not zero, so the container bills an estimate as a direct relay would.
+USAGE_UNKNOWN = "x-harness-usage-unknown"
+
+
 def failed(event: Mapping[str, object]) -> bool:
     """A stream event that reports an upstream failure in place of the answer."""
     return event.get("type") in {"error", "response.failed"} or isinstance(event.get("error"), dict)
@@ -388,6 +393,11 @@ class Reply:
         self.named = named
         self.status = upstream.status_code
         self.refused = self.status >= 400
+        self.unknown = (  # trusted from the pool manager only
+            self.refused
+            and bool(os.environ.get("HARNESS_POOL_SOCKET"))
+            and upstream.headers.get(USAGE_UNKNOWN) == "1"
+        )
         self.content_type = (
             "application/json"
             if self.refused
@@ -462,7 +472,7 @@ class Reply:
 
     def usage(self) -> Usage | None:
         if self.refused:
-            return REFUSED
+            return None if self.unknown else REFUSED
         usage = self.meter.result()
         if usage is None or self.generation_id is None:
             return usage
@@ -881,8 +891,8 @@ async def forward(
     generation id as soon as the answer names it, so a restart can still look it up; with no
     usage lookup at the provider no record can come, so none is kept and no estimate names one.
     `web_search` adds the provider's search tool to the body (see `with_extras`); a refused
-    search raises before anything is recorded. On exit exactly one usage outcome is emitted: a request that
-    never connected is a zero `usage`, and one that ended without usage is
+    search raises before anything is recorded. On exit exactly one usage outcome is emitted: a
+    request that never connected is a zero `usage`, and one that ended without usage is
     `usage_unavailable`, followed by its usage from `report`. Transport failures raise
     `HarnessError` with a fixed message, so no URL or upstream text travels on.
     """

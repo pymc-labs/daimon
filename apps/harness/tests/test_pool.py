@@ -44,7 +44,7 @@ from daimon_harness.pool import (
 from daimon_harness.pool_keys import derive, load_secret
 from daimon_harness.pool_runtime import CONV_TARGET, FakeRuntime, Limits, PoolRuntimeError
 from daimon_harness.providers import ProviderRegistry, load_registry
-from daimon_harness.relay import MAX_BODY_BYTES, VIDEO_BODY_BYTES, provider_auth
+from daimon_harness.relay import MAX_BODY_BYTES, USAGE_UNKNOWN, VIDEO_BODY_BYTES, provider_auth
 from daimon_harness.service import capabilities, create_app
 from fastapi import HTTPException
 from mux.drivers.selfhosted.transport import sandbox_id
@@ -642,6 +642,27 @@ async def test_the_pass_through_streams_unchanged_and_logs_one_line_without_secr
     for line in lines:
         for secret in ("private", "account-77", "upstream.test", setup.token(KEY, "pool")):
             assert secret not in line
+
+
+@pytest.mark.parametrize(
+    ("error", "unknown"), [(httpx.ConnectError, False), (httpx.RemoteProtocolError, True)]
+)
+async def test_a_request_broken_after_it_was_sent_is_marked_unknown_not_refused(
+    setup: Setup, error: type[httpx.TransportError], unknown: bool
+) -> None:
+    """The container bills a request the manager never sent at zero, and one sent before the
+    connection broke at its estimate, as a direct relay does."""
+    await name_model(setup, "local/tiny")
+    route = f"/p/{KEY}/local/upstream.test/v1/chat/completions"
+    own = {"Authorization": f"Bearer {setup.token(KEY, 'pool')}"}
+
+    def broken(request: httpx.Request) -> httpx.Response:
+        raise error("broken")
+
+    setup.upstream.answer = broken
+    reply = await setup.conversations.post(route, json={"model": "tiny"}, headers=own)
+    assert reply.status_code == 502
+    assert reply.headers.get(USAGE_UNKNOWN) == ("1" if unknown else None)
 
 
 async def test_a_container_asks_only_for_what_its_conversations_requests_named(

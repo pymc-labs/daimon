@@ -17,6 +17,7 @@ from daimon_harness.errors import HarnessError
 from daimon_harness.providers import ApiStyle, PriceSource, Provider, ProviderRegistry
 from daimon_harness.relay import (
     REFUSED,
+    USAGE_UNKNOWN,
     ModelRelay,
     Usage,
     forward,
@@ -793,6 +794,33 @@ async def test_the_generation_is_kept_as_soon_as_the_answer_names_it(
             async for _ in reply.chunks():
                 assert named == [("r1", "gen-1")], "named before the loop reads on"
     assert named == [("r1", "gen-1")], "with no lookup at the provider no record can come"
+
+
+@pytest.mark.parametrize("pooled", [True, False])
+async def test_a_pool_502_for_a_request_sent_is_billed_its_estimate(
+    monkeypatch: pytest.MonkeyPatch, pooled: bool
+) -> None:
+    """The pool manager marks its 502 for a request it sent before the connection broke: the
+    container bills the estimate, as a direct relay does. Only the manager is trusted to mark."""
+    if pooled:
+        monkeypatch.setenv("HARNESS_POOL_SOCKET", "/unused")
+    monkeypatch.setattr(relay_module, "LOOKUP_DELAYS_S", ())
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(502, json={"detail": "x"}, headers={USAGE_UNKNOWN: "1"})
+    )
+    events: list[tuple[str, dict[str, JsonValue]]] = []
+
+    async def emit(kind: str, data: dict[str, JsonValue]) -> None:
+        events.append((kind, data))
+
+    async with (
+        httpx.AsyncClient(transport=transport) as client,
+        forward(client, provider("chat_completions"), {}, "fake/m", b"{}", emit) as reply,
+    ):
+        _ = [chunk async for chunk in reply.chunks()]
+    await asyncio.gather(*relay_module.lookups.values())
+    usage = [data for kind, data in events if kind == "usage"]
+    assert [each.get("estimated", False) for each in usage] == [pooled]
 
 
 GATEWAY_MESSAGES = (Path(__file__).parent / "fixtures" / "gateway_messages.sse").read_bytes()
