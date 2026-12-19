@@ -74,6 +74,15 @@ async def test_unknown_revoked_or_outside_requests_are_refused() -> None:
         assert forwarder.rewrite(head(path + "/info/refs"), ("10.0.0.5", 1)) is None
         assert forwarder.rewrite(head("/" + "0" * 32 + "/info/refs"), LOOPBACK) is None
         assert forwarder.rewrite(head(path[:-1] + "/info/refs"), LOOPBACK) is None
+        # A bare LF in a kept header would end the head at an upstream that accepts it, and the
+        # token added after it would go with a second request to a path that is not git's.
+        smuggled = head(path + "/info/refs").replace(
+            b"Host: 127.0.0.1\r\n", b"X: a\n\nGET /owner/other HTTP/1.1\nX: b\r\n"
+        )
+        assert forwarder.rewrite(smuggled, LOOPBACK) is None, "a bare LF is refused"
+        for byte in (b"\r", b"\n", b"\t", b"\x00", b"\x7f", b"\xe9"):
+            bad = head(path + "/info/refs").replace(b"Basic own", b"Basic own" + byte)
+            assert forwarder.rewrite(bad, LOOPBACK) is None, f"{byte!r} in a header is refused"
         forwarder.revoke("turn-1")
         assert forwarder.rewrite(head(path + "/info/refs"), LOOPBACK) is None
     finally:

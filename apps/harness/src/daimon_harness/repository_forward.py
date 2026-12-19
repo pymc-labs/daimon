@@ -26,6 +26,9 @@ GIT_PATH = re.compile(
     r"|objects(?:/[0-9A-Za-z][0-9A-Za-z._-]*)+)"
 )
 DROPPED = {b"host", b"connection", b"keep-alive", b"proxy-connection", b"proxy-authorization"}
+# A head line holds printable ASCII only: a bare LF or CR could start a second request upstream
+# that carries the token added after it.
+LINE = re.compile(rb"[\x20-\x7e]*")
 
 
 def answer(status: str) -> bytes:
@@ -90,7 +93,9 @@ class RepositoryForwarder:
 
         The token is added only for git's own paths under the granted repository, so another
         repository whose URL starts with the same text is reached without it."""
-        line, *fields = head.removesuffix(b"\r\n\r\n").split(b"\r\n")
+        line, *fields = lines = head.removesuffix(b"\r\n\r\n").split(b"\r\n")
+        if not all(LINE.fullmatch(each) for each in lines):
+            return None
         method, target, version = line.split(b" ")
         path, _, query = target.decode("ascii").partition("?")
         grant = self.grants.get(path[1 : CAPABILITY + 1]) if path[:1] == "/" else None
