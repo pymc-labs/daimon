@@ -1955,13 +1955,9 @@ class McpToken(Base):
     channel_id: Mapped[str | None]
     # `provider_turn`: a chat-execution credential with no confirmation surface.
     surface: Mapped[str | None]
-    # What an agent-kind credential was made for. 'coding': a key a person made from
-    # the agent's "coding tools" button; 'report': a published report's seam token;
-    # 'internal': a short-lived in-session or provider-turn credential. Not a secret
-    # and not in the JWT: the verifier reads it from the row to hold a coding key to
-    # its holder's current role or ownership on every request. NULL for operator and
-    # CLI tokens, and for an agent row an older process wrote (read as 'coding' unless
-    # it is plainly internal; see the verifier).
+    # Agent purposes distinguish coding, report and internal execution credentials.
+    # A CLI row with purpose 'internal' registers a personal company-data key.
+    # Ordinary CLI and operator credentials have no purpose.
     purpose: Mapped[str | None]
     # Which coding tool a coding key was made for ('claude-code', 'codex', ..., or
     # 'token' for a key shown once on screen). Display only; NULL for older keys and

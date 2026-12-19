@@ -56,7 +56,7 @@ from daimon.core.mcp_identity import DOOR_CLAIM
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.stores.accounts import get_account_with_tenant
-from daimon.core.stores.domain import AccountIdentityRow, McpTokenRow, Role
+from daimon.core.stores.domain import AccountIdentityRow, McpTokenRow, Role, is_personal_read_row
 from daimon.core.stores.mcp_tokens import get_mcp_token
 from daimon.core.stores.security_audit import append_event
 from daimon.core.stores.workspace_move import matches_workspace_move
@@ -171,6 +171,8 @@ def token_row_refusal(
     pin check keys on (a token without one would read as the deployment's
     own unbilled operator path).
     """
+    if is_personal_read_row(row) or claims.get("kind") == "personal_read":
+        return "personal_read_credential"
     if row.label == door_token_label(row.jti) or DOOR_CLAIM in claims:
         return "receiver_credential"
     if row.revoked_at is not None:
@@ -349,6 +351,8 @@ class DaimonJWTVerifier(JWTVerifier):
         access = await super().verify_token(token)
         if access is None:
             return _reject_token("signature_or_expiry", {})
+        if access.claims.get("kind") == "personal_read":
+            return _reject_token("personal_read_credential", access.claims)
         # The hold claim is read once, then dropped with the other reserved keys:
         # it reaches the identity only through the row-checked copy set below.
         hold_claim = access.claims.pop(HOLD_CLAIM, None)

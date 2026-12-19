@@ -1617,3 +1617,95 @@ def test_legal_links_hide_terms_until_the_operator_sets_one() -> None:
         "https://example.com/privacy",
         "https://example.com/terms",
     ), "both links come from the operator's settings"
+
+
+async def test_account_erasure_counts_and_removes_live_revoked_and_expired_personal_keys(
+    db_session,
+    db_session_factory,
+):
+    from datetime import UTC, datetime, timedelta
+
+    from daimon.core.stores import mcp_tokens, security_audit, web_audit
+
+    tenant = await make_tenant(db_session, workspace_id="123")
+    account = await make_account(db_session, tenant=tenant)
+    other_tenant = await make_tenant(db_session, workspace_id="456")
+    other = await make_account(db_session, tenant=other_tenant)
+    await db_session.commit()
+    baseline = await collect_purge_preview(sm=db_session_factory, account_id=account.id)
+    now = datetime.now(UTC).replace(microsecond=0)
+    ids = [uuid.uuid4() for _ in range(4)]
+    for jti, actor, home, issued in (
+        (ids[0], account, tenant, now),
+        (ids[1], account, tenant, now),
+        (ids[2], account, tenant, now - timedelta(days=31)),
+        (ids[3], other, other_tenant, now),
+    ):
+        await mcp_tokens.create_mcp_token_row(
+            db_session,
+            jti=jti,
+            account_id=actor.id,
+            tenant_id=home.id,
+            agent_id=None,
+            kind="cli",
+            purpose="internal",
+            label="company-data-read",
+            created_at=issued,
+            expires_at=issued + timedelta(days=30),
+        )
+    await mcp_tokens.revoke_account_personal_key(
+        db_session,
+        tenant_id=tenant.id,
+        account_id=account.id,
+        jti=ids[1],
+    )
+    await security_audit.append_event(
+        db_session,
+        tenant_id=tenant.id,
+        account_id=account.id,
+        agent_id=None,
+        platform="discord",
+        platform_user_id="1001",
+        tool_name="auth/verify",
+        operation=None,
+        outcome="denied",
+        reason="personal_read_credential",
+        token_jti=ids[0],
+        token_kind="cli",
+        content_hmac="content-digest",
+    )
+    await web_audit.record(
+        db_session,
+        tenant_id=tenant.id,
+        actor_account_id=account.id,
+        at=now,
+        action="Created a company-data key",
+        target="Profile",
+    )
+    await db_session.commit()
+    inventory = await collect_purge_preview(sm=db_session_factory, account_id=account.id)
+    assert inventory.mcp_tokens.count == baseline.mcp_tokens.count + 3
+    deleted = await purge_account(sm=db_session_factory, account_id=account.id)
+    assert deleted.db.mcp_tokens == baseline.mcp_tokens.count + 3
+    async with db_session_factory() as db:
+        assert all([await mcp_tokens.get_mcp_token(db, jti=jti) is None for jti in ids[:3]])
+        assert await mcp_tokens.get_mcp_token(db, jti=ids[3]) is not None
+        [security] = [
+            row
+            for row in await security_audit.list_events(db, tenant_id=tenant.id)
+            if row.token_jti == ids[0]
+        ]
+        assert (
+            security.account_id,
+            security.platform_user_id,
+            security.content_hmac,
+            security.token_kind,
+            security.token_jti,
+        ) == (None, None, None, "cli", ids[0])
+        [entry] = await web_audit.list_recent(db, tenant_id=tenant.id)
+        assert (entry.actor_account_id, entry.action, entry.target, entry.detail) == (
+            None,
+            "Created a company-data key",
+            "Profile",
+            None,
+        )

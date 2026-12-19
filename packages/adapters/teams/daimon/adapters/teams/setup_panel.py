@@ -108,6 +108,7 @@ from daimon.core.roster import Roster, RosterAgent, load_roster, paginate
 from daimon.core.rule_views import load_rule_viewer
 from daimon.core.skills.ingest import SkillIngestError, bundle_from_markdown
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
+from daimon.core.stores.domain import is_personal_read_row
 from daimon.core.stores.mcp_tokens import get_mcp_token, revoke_mcp_token
 from daimon.core.stores.platform_names import get_channel_names
 from daimon.core.stores.teams_installations import list_teams_installations
@@ -1047,9 +1048,10 @@ class SetupPanel:
         account_id = await get_or_create_account(self._runtime, actor)
         async with self._runtime.sessionmaker.begin() as session:
             row = await get_mcp_token(session, jti=jti)
-            mine = row is not None and (row.tenant_id, row.account_id) == (
-                actor.tenant_id,
-                account_id,
+            mine = (
+                row is not None
+                and not is_personal_read_row(row)
+                and (row.tenant_id, row.account_id) == (actor.tenant_id, account_id)
             )
             revoked = (
                 await revoke_mcp_token(session, jti=jti, now=datetime.now(UTC)) if mine else None

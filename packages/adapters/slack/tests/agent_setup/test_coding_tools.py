@@ -387,6 +387,59 @@ async def test_revoke_by_someone_other_than_the_minter_is_refused(
     ], "the refused revoke is audited"
 
 
+async def test_coding_button_refuses_the_same_owners_personal_key(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from datetime import timedelta
+
+    from daimon.core.stores.mcp_tokens import create_mcp_token_row
+
+    tenant = await make_tenant(db_session, platform="slack", workspace_id=_TEAM_ID)
+    await db_session.commit()
+    jti = uuid.uuid4()
+    now = datetime.now(UTC)
+    async with db_session_factory.begin() as db:
+        principal = await get_or_create_platform_principal(
+            db, platform="slack", external_id=_USER_ID, tenant_id=tenant.id
+        )
+        await create_mcp_token_row(
+            db,
+            jti=jti,
+            account_id=principal.account_id,
+            tenant_id=tenant.id,
+            agent_id=None,
+            kind="cli",
+            purpose="internal",
+            label="company-data-read",
+            created_at=now,
+            expires_at=now + timedelta(days=30),
+        )
+    http_client = _RecordingHttpClient()
+    runtime = _build_runtime(db_session_factory, tenant_id=tenant.id, http_client=http_client)
+
+    await handle_revoke_token_click(
+        runtime,
+        WorkspaceWebClient(token="xoxb-test").bind_workspace(runtime, _TEAM_ID),
+        tenant_id=tenant.id,
+        jti=jti,
+        user_id=_USER_ID,
+        response_url=_RESPONSE_URL,
+    )
+
+    assert len(http_client.posts) == 1, "the refused click is answered"
+    _url, body = http_client.posts[0]
+    assert body["replace_original"] is False, "someone else's message is not replaced"
+    assert "Only the person who minted this token can revoke it." in shown_text(body)
+    assert body["attachments"][0]["color"] == ERROR_COLOR, "a refusal is a red card"
+    async with db_session_factory() as session:
+        row = await get_mcp_token(session, jti=jti)
+    assert row is not None and row.revoked_at is None, "the token is still live"
+    assert await _audited(db_session_factory, tenant.id) == [
+        ("panel:coding_token_revoke", "denied")
+    ], "the refused revoke is audited"
+
+
 @pytest.mark.parametrize(
     ("policy", "bound"),
     [
