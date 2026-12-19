@@ -525,7 +525,7 @@ def create_mcp_app(
     mcp.add_transform(Visibility(False, tags={"slack"}))
     mcp.add_transform(Visibility(False, tags={"teams"}))
     mcp.add_transform(Visibility(False, tags={"web"}))
-    # Memory for backends without their own stores: provider turns only.
+    # Memory and page fetch for backends without their own: provider turns and harnesses.
     mcp.add_transform(Visibility(False, tags={HOST_MEMORY_TAG}))
     mcp.add_transform(Visibility(False, tags={HOST_WEB_FETCH_TAG}))
     mcp.add_transform(Visibility(False, tags={EVAL_WORLD_TAG}))  # eval callers only

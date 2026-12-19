@@ -1484,10 +1484,10 @@ def _make_host_memory_app(
         ({"no_confirmation_surface": True}, True, True),
         ({}, False, False),
         ({"no_confirmation_surface": True, "anthropic_disabled": True}, True, True),
-        ({"anthropic_disabled": True}, True, False),
+        ({"anthropic_disabled": True}, True, True),
     ],
 )
-async def test_host_tool_visibility_when_credential_varies_then_provider_turns_only(
+async def test_host_tool_visibility_when_credential_varies_then_provider_and_selfhosted_turns_only(
     sessionmaker: async_sessionmaker[AsyncSession],
     extra: dict[str, object],
     memory: bool,
