@@ -26,6 +26,7 @@ from daimon.core.config import Settings, WebSettings
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.server_skills.anthropic import ManagedAgentsTarget
 from daimon.core.server_skills.node import SkillsNode
+from daimon.core.server_skills.selfhosted import SelfHostedTarget
 from daimon.core.stores.domain import BackendAgent, SourceRepresentation
 from daimon.core.turn.runtime_manifest import preview_source_drops, source_preservation_pin
 from mux.contracts.ids import ModelRef, ResourceRef, Revision, Scope, SkillRef
@@ -100,8 +101,9 @@ def _source() -> BackendAgent:
     )
 
 
-async def test_the_managed_agents_record_is_the_one_target_with_no_consent() -> None:
-    """Every follower is repinned on its record; nothing asks its owner first."""
+async def test_the_managed_agents_target_holds_no_consent_beside_the_self_hosted_one() -> None:
+    """Every follower is repinned on its record, Claude's or a self-hosted agent's; nothing asks
+    its owner first."""
     async with httpx.AsyncClient() as http:
         runtime = WebRuntime(
             settings=Settings(_env_file=None, database={"url": "postgresql+asyncpg://u:p@h/db"}),  # pyright: ignore[reportCallIssue, reportArgumentType]
@@ -113,7 +115,7 @@ async def test_the_managed_agents_record_is_the_one_target_with_no_consent() -> 
         )
         node = SimpleNamespace(server=SimpleNamespace(name="data"))
         deps = sync_deps(runtime, cast(SkillsNode, node))
-    assert [type(t) for t in deps.targets] == [ManagedAgentsTarget]
+    assert [type(t) for t in deps.targets] == [ManagedAgentsTarget, SelfHostedTarget]
     target = cast(ManagedAgentsTarget, deps.targets[0])
     fields = [field.name for field in dataclasses.fields(target)]
     assert fields == ["client"], "the target holds no consent keeper"
