@@ -53,7 +53,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Iterator, Sequence, 
 from contextlib import AbstractAsyncContextManager
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 import anthropic as _anthropic
 import httpx
@@ -78,6 +78,7 @@ from daimon.core.errors import TurnError
 from daimon.core.ma import REPLAY_TIMEOUT_S, SessionEvent, terminal_stop_reason
 from daimon.core.media.video import MediaBlockParam
 from daimon.core.mux_backend import TurnBackendRequest
+from daimon.core.stores.gemini_runtime_state import complete
 from daimon.core.tool_safety import ToolCall
 from daimon.core.turn.approvals import (
     build_confirmation_events,
@@ -103,7 +104,11 @@ from daimon.core.turn.mutation_gate import (
     unattended_gate,
 )
 from daimon.core.turn.outcomes import current_outcome
-from daimon.core.turn.persistence import LeaseWaitCancelled, current_persistence
+from daimon.core.turn.persistence import (
+    LeaseWaitCancelled,
+    _CancelledBeforeSend,  # pyright: ignore[reportPrivateUsage]
+    current_persistence,
+)
 from daimon.core.turn.posture import (
     AutoApprove,
     Billed,
@@ -134,6 +139,9 @@ from mux.contracts.usage import UsageObservation
 from mux.drivers.anthropic import single_attempt_mutation
 from mux.errors import ProviderError
 from tenacity import AsyncRetrying, RetryCallState, retry_if_exception_type
+
+if TYPE_CHECKING:
+    from daimon.core.turn.run import ReadBindingRevocation
 
 log = structlog.get_logger(__name__)
 
@@ -343,6 +351,61 @@ async def _refuse_blocked(
         await io.send(refusals)
 
 
+def _read_binding(cancel: asyncio.Event | None) -> ReadBindingRevocation | None:
+    persistence = current_persistence.get()
+    owner = persistence.read_binding if persistence is not None else None
+    return owner if owner is not None and owner.cancel is cancel else None
+
+
+async def _cleanup_stamped_confirmation(
+    owner: ReadBindingRevocation,
+    callbacks: Callable[[], Sequence[Callable[[], Awaitable[None]]]],
+    *,
+    session_id: str,
+    children: Sequence[asyncio.Task[object]] = (),
+    refuse: Callable[[], Coroutine[object, object, None]] | None = None,
+) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + CLEANUP_BUDGET_S
+    initial = callbacks()
+    for child in children:
+        if not child.done() and not child.cancelling():
+            child.cancel()
+
+    async def retire() -> None:
+        first = asyncio.create_task(_retire_unsent(initial, session_id=session_id))
+        await asyncio.gather(*children, return_exceptions=True)
+        await _retire_unsent(callbacks()[len(initial) :], session_id=session_id)
+        await first
+
+    async def join(task: asyncio.Task[None]) -> None:
+        await asyncio.wait({task}, timeout=max(0, deadline - loop.time()))
+
+    retirement = asyncio.create_task(retire(), name="turn.retire_unsent_confirmations")
+    owner.supervise(retirement)
+    try:
+        await join(retirement)
+        if (
+            refuse is not None
+            and await owner.wait(until=deadline) == "confirmed"
+            and loop.time() < deadline
+            and not owner.aborted()
+        ):
+            refusal = asyncio.create_task(refuse(), name="turn.refuse_blocked")
+            owner.refusal = (refusal, deadline)
+            owner.supervise(refusal)
+            try:
+                await join(refusal)
+            finally:
+                owner.refusal = None
+                if not refusal.done():
+                    refusal.cancel()
+                    await complete(join(refusal))
+    except asyncio.CancelledError:
+        await complete(join(retirement))
+        raise
+
+
 async def _decide_or_refuse_on_cancel(
     tool_confirmation: AutoApprove | PolicyApproval,
     state: TurnState,
@@ -358,22 +421,51 @@ async def _decide_or_refuse_on_cancel(
     replay/eventless path alike. A cancel — before the decision, or landing
     in the same tick as it — leaves unattended calls paused (or refuses attended
     calls) and raises `_InterruptInConsume` for the normal interrupt path:
-    a stop request never
-    lets an `allow` out.
-
-    This function owns the decide task and its cancel waiter. Whatever ends
-    the wait — a decision, a cancel, or this coroutine itself being cancelled
-    by the turn ceiling or a caller — cleanup cancels and joins both, so
-    a card hook never outlives the turn; the hooks retire their cards on that
-    cancellation. An outside cancellation also cleans up pending ids: unattended
-    calls stay paused and the session is interrupted; attended calls are refused.
-    Cleanup is shielded before cancellation propagates.
+    Stop retires unsent approvals. The decision task and event waiter belong
+    to this function. Stamped cleanup keeps retirement running within its deadline
+    when outside cancellation ends the wait.
     """
     answered: dict[str, ToolConfirmationResult] = {}
     decide_task = asyncio.create_task(
         _decide_blocked(tool_confirmation, state, fresh, answered), name="turn.decide_blocked"
     )
     cancel_task = asyncio.create_task(cancel.wait(), name="turn.decide_cancel_waiter")
+
+    def approved() -> tuple[Callable[[], Awaitable[None]], ...]:
+        return tuple(
+            result.retire_unsent
+            for result in answered.values()
+            if result.allow and result.retire_unsent is not None
+        )
+
+    if (owner := _read_binding(cancel)) is not None:
+        children = (decide_task, cancel_task)
+        try:
+            await asyncio.wait(children, return_when=asyncio.FIRST_COMPLETED)
+            owner.observe()
+            if decide_task.done() and not cancel.is_set():
+                batch = _DecisionBatch(decide_task.result(), approved())
+                cancel_task.cancel()
+                await asyncio.gather(cancel_task, return_exceptions=True)
+                return batch
+        except BaseException:
+            await complete(
+                _cleanup_stamped_confirmation(
+                    owner, approved, session_id=session_id, children=children
+                )
+            )
+            raise
+        await _cleanup_stamped_confirmation(
+            owner,
+            approved,
+            session_id=session_id,
+            children=children,
+            refuse=lambda: _refuse_blocked(
+                io, session_id, fresh, message="The user stopped this reply; the call did not run."
+            ),
+        )
+        raise _InterruptInConsume()
+
     retire_task: asyncio.Task[None] | None = None
 
     async def join_children() -> None:
@@ -390,14 +482,7 @@ async def _decide_or_refuse_on_cancel(
         # _bounded leaves its child alive until the budget expires.
         if retire_task is None:
             retire_task = asyncio.create_task(
-                _retire_unsent(
-                    tuple(
-                        result.retire_unsent
-                        for result in answered.values()
-                        if result.allow and result.retire_unsent is not None
-                    ),
-                    session_id=session_id,
-                ),
+                _retire_unsent(approved(), session_id=session_id),
                 name="turn.retire_unsent_confirmations",
             )
         await _bounded(retire_task, what="retire_unsent_confirmations", session_id=session_id)
@@ -423,15 +508,7 @@ async def _decide_or_refuse_on_cancel(
     try:
         await asyncio.wait({decide_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED)
         if decide_task.done() and not cancel.is_set():
-            events = decide_task.result()
-            batch = _DecisionBatch(
-                events,
-                tuple(
-                    result.retire_unsent
-                    for result in answered.values()
-                    if result.allow and result.retire_unsent is not None
-                ),
-            )
+            batch = _DecisionBatch(decide_task.result(), approved())
             await join_children()
             return batch
         await join_children()
@@ -492,6 +569,9 @@ async def _send_decision_batch(
     session_id: str,
 ) -> None:
     """Send decisions, retiring approved cards if no allow is sent."""
+    owner = _read_binding(cancel)
+    if owner is not None:
+        owner.observe()
     try:
         if cancel.is_set():
             raise _InterruptInConsume()
@@ -515,6 +595,20 @@ async def _send_decision_batch(
                 raise _InterruptInConsume()
         await io.send(batch.events)
     except BaseException as err:
+        message = "The reply ended before the call was approved; it did not run."
+        if owner is not None:
+            cleanup = _cleanup_stamped_confirmation(
+                owner,
+                lambda: batch.retire_unsent,
+                session_id=session_id,
+                refuse=(lambda: _refuse_blocked(io, session_id, fresh, message=message))
+                if isinstance(err, _InterruptInConsume)
+                else None,
+            )
+            await (cleanup if isinstance(err, _InterruptInConsume) else complete(cleanup))
+            if isinstance(err, _CancelledBeforeSend):
+                raise _InterruptInConsume() from None
+            raise
         await _bounded(
             asyncio.create_task(
                 _retire_unsent(batch.retire_unsent, session_id=session_id),
@@ -534,7 +628,7 @@ async def _send_decision_batch(
                         io,
                         session_id,
                         fresh,
-                        message="The reply ended before the call was approved; it did not run.",
+                        message=message,
                         interrupt_unattended=not isinstance(err, _InterruptInConsume),
                     ),
                     name="turn.refuse_blocked",
@@ -814,7 +908,10 @@ async def _await_or_cancel[T](
             with _suppress_task_exc():
                 await work_task
         raise _InterruptedDuringRecovery(phase=phase)
-    return work_task.result()
+    try:
+        return work_task.result()
+    except _CancelledBeforeSend:
+        raise _InterruptedDuringRecovery(phase=phase) from None
 
 
 async def run_turn(
@@ -1188,7 +1285,13 @@ async def _interrupt_and_settle(
     waits on confirmations.
     """
 
+    owner = _read_binding(cancel)
+    if owner is not None:
+        await owner.join_stop()
+
     async def _recover() -> bool:
+        if owner is not None:
+            await owner.join_stop()
         await io.request_interrupt()
         while True:
             status = await io.status()
@@ -1210,7 +1313,9 @@ async def _interrupt_and_settle(
                 task.cancel()
                 with contextlib.suppress(BaseException):
                     await task
-    if stop in done:
+    if stop in done or (
+        recovery in done and isinstance(recovery.exception(), _CancelledBeforeSend)
+    ):
         log.info("turn.session_unwedge_cancelled", session_id=session_id)
         return "cancelled"
     if recovery not in done:
@@ -1571,10 +1676,11 @@ async def _pump(
                 phase=err.phase,
                 renders_failed=renders_failed_cell[0],
             )
-        except _InterruptInConsume:
+        except (_InterruptInConsume, _CancelledBeforeSend):
             await _cancel_render()
             return await _handle_interrupt_in_consume(
                 io=io,
+                cancel=cancel,
                 session_id=session_id,
                 state_cell=state_cell,
                 lifecycle=lifecycle,
@@ -2056,15 +2162,7 @@ async def _consume_with_reconnect(
             async def _send_initial() -> None:
                 await send_initial()
 
-            try:
-                await _await_or_cancel(
-                    _send_initial(), cancel_task=cancel_task, phase="send-initial"
-                )
-            except _InterruptedDuringRecovery:
-                # The stream (opened above, on the WINNING side of that
-                # race) is now abandoned -- the `finally` below closes it
-                # unconditionally, so this cancel doesn't leak the connection.
-                raise
+            await _await_or_cancel(_send_initial(), cancel_task=cancel_task, phase="send-initial")
 
         # Race each next-event fetch against the same `cancel_task` so the
         # inner loop is reactive to the interrupt signal even while the
@@ -2605,6 +2703,7 @@ async def _finalize_interrupted(
 async def _handle_interrupt_in_consume(
     *,
     io: TurnIO,
+    cancel: asyncio.Event | None = None,
     session_id: str,
     state_cell: list[TurnState],
     lifecycle: TurnLifecycle,
@@ -2615,6 +2714,10 @@ async def _handle_interrupt_in_consume(
     """Normal-flow interrupt: post user.interrupt, wait for terminal idle,
     route to on_terminal_success on ack or on_terminal_failure on timeout.
     """
+    if (owner := _read_binding(cancel)) is not None:
+        await owner.join_stop()
+        if owner.aborted():
+            raise asyncio.CancelledError
     try:
         stop = await io.interrupt(timeout_s=interrupt_timeout_s)
     except TurnError as err:
