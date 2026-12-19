@@ -38,7 +38,7 @@ import os
 import sys
 import tempfile
 import uuid
-from collections.abc import Mapping
+from collections.abc import Hashable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -116,6 +116,10 @@ _FULL = typer.Option(
     "--full", help="List every change, room and person, not only the first few of each."
 )
 _OUTPUT = typer.Option("--output", "-o", help="Write the file here instead of printing it.")
+_CONVERSION_FILE = typer.Argument(metavar="PATH", help="The Spaces file (YAML).")
+_CONVERSION_OUTPUT = typer.Option(
+    "--output", "-o", metavar="PATH", help="Write the file here instead of printing it."
+)
 _SERVER = typer.Option(
     "--server", metavar="NAME", help="The signed receiver that will hold the old settings."
 )
@@ -174,6 +178,9 @@ async def _tenant(
 
 # ---- Reading the file ------------------------------------------------------------------------
 
+_YAML_MERGE: Final = "tag:yaml.org,2002:merge"
+_YAML_VALUE: Final = "tag:yaml.org,2002:value"
+
 
 class _Repeated(yaml.YAMLError):
     """A key named twice in one YAML mapping."""
@@ -184,37 +191,48 @@ class _Repeated(yaml.YAMLError):
 
 
 class _EachKeyOnce(yaml.SafeLoader):
-    """`yaml.safe_load`'s loader, refusing a key named twice in one mapping at any depth:
-    PyYAML keeps the last one and drops the others unseen, so a repeated Space, or a second
-    `spaces:` block, would silently lose settings."""
+    """Refuse repeated keys within a mapping while preserving YAML merge precedence."""
 
+    def __init__(self, stream: str | bytes) -> None:
+        super().__init__(stream)
+        self._checked_mappings: set[yaml.MappingNode] = set()
 
-def _mapping_once(loader: yaml.SafeLoader, node: yaml.MappingNode) -> dict[Any, Any]:
-    seen: set[object] = set()
-    for key_node, _ in node.value:
-        if key_node.tag == "tag:yaml.org,2002:merge":
-            continue  # `<<: *anchor` may be overridden by the mapping's own keys
-        key = cast("object", loader.construct_object(key_node, deep=True))  # pyright: ignore[reportUnknownMemberType]
-        try:
-            repeated = key in seen
-        except TypeError:
-            continue  # an unhashable key: `construct_mapping` refuses it below
-        if repeated:
-            raise _Repeated(key, key_node.start_mark.line + 1)
-        seen.add(key)
-    return loader.construct_mapping(node)
+    def flatten_mapping(self, node: yaml.MappingNode) -> None:
+        # PyYAML recurses into each merge source here and mutates nodes shared by aliases.
+        has_merge = False
+        if node not in self._checked_mappings:
+            has_merge = self._check_mapping_keys(node, merged=False)
+            self._checked_mappings.add(node)
+        super().flatten_mapping(node)  # pyright: ignore[reportUnknownMemberType]
+        if has_merge:
+            self._check_mapping_keys(node, merged=True)
 
-
-_EachKeyOnce.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping_once)
+    def _check_mapping_keys(self, node: yaml.MappingNode, *, merged: bool) -> bool:
+        seen: dict[Hashable, type[object]] = {}
+        has_merge = False
+        for key_node, _ in node.value:
+            if key_node.tag == _YAML_MERGE:
+                has_merge = True
+                continue
+            # The flattener treats the YAML value indicator (`=`) as a string key.
+            if key_node.tag == _YAML_VALUE:
+                key = cast("object", key_node.value)
+            else:
+                key = cast("object", self.construct_object(key_node, deep=True))  # pyright: ignore[reportUnknownMemberType]
+            if not isinstance(key, Hashable):
+                continue  # PyYAML refuses unhashable keys when constructing the mapping.
+            # Same-type keys can override across merge sources. Python also equates
+            # different YAML keys, such as true and 1, which cannot override each other.
+            previous_type = seen.get(key)
+            if previous_type is not None and (not merged or previous_type is not type(key)):
+                raise _Repeated(key, key_node.start_mark.line + 1)
+            seen[key] = type(key)
+        return has_merge
 
 
 def _read(path: Path, *, encoding: str | None = None) -> Mapping[str, object]:
     try:
-        loader = _EachKeyOnce(path.read_text(encoding=encoding))
-        try:
-            doc: object = loader.get_single_data()
-        finally:
-            loader.dispose()  # pyright: ignore[reportUnknownMemberType]
+        doc: object = yaml.load(path.read_text(encoding=encoding), Loader=_EachKeyOnce)
     except OSError as err:
         raise SpacesRefused(f"Cannot read {path}: {err.strerror}. Nothing was changed.") from err
     except _Repeated as err:
@@ -1418,9 +1436,9 @@ def _publish_conversion(output: Path, data: bytes) -> None:
 @spaces_app.command("convert")
 def spaces_convert_command(
     ctx: typer.Context,
-    path: Annotated[Path, _FILE],
+    path: Annotated[str, _CONVERSION_FILE],
     server: Annotated[list[str], _SERVER],
-    output: Annotated[Path | None, _OUTPUT] = None,
+    output: Annotated[str | None, _CONVERSION_OUTPUT] = None,
 ) -> None:
     """Move old Space settings to one signed receiver. Changes no policy."""
     if len(server) != 1 or not server[0].strip():
@@ -1438,21 +1456,31 @@ def spaces_convert_command(
             "Cannot load the server settings. Check the configuration. Nothing was written.", 1
         )
     _conversion_server(settings, name)
+    source = Path(path)
     try:
-        doc = _read(path, encoding="utf-8")
+        doc = _read(source, encoding="utf-8")
     except SpacesRefused as err:
         _conversion_error(str(err), 1 if isinstance(err.__cause__, OSError) else 3)
     except UnicodeDecodeError:
         _conversion_error(
-            f"Cannot read {path}: the file is not valid UTF-8. Nothing was changed.", 1
+            f"Cannot read {source}: the file is not valid UTF-8. Nothing was changed.", 1
         )
     converted, old_count, moved_count, added_count = _convert_document(doc, name)
     try:
         data = yaml.safe_dump(converted, sort_keys=False, allow_unicode=False).encode("utf-8")
     except (yaml.YAMLError, UnicodeError):
         _conversion_error("Cannot write the converted Spaces file. Nothing was written.", 1)
+    try:
+        yaml.load(data, Loader=_EachKeyOnce)
+    except yaml.YAMLError:
+        _conversion_error(
+            "The Spaces file has a problem: the converted YAML could not be read back. "
+            "Nothing was written.",
+            3,
+        )
 
-    if output is None:
+    destination = None if output is None else Path(output)
+    if destination is None:
         stdout = sys.stdout.buffer
         try:
             stdout.write(data)
@@ -1464,9 +1492,11 @@ def spaces_convert_command(
             _conversion_error("Cannot write the converted Spaces file to stdout.", 1)
     else:
         try:
-            _publish_conversion(output, data)
+            _publish_conversion(destination, data)
         except OSError as err:
-            _conversion_error(f"Cannot write {output}: {err.strerror}. Nothing was written.", 1)
+            _conversion_error(
+                f"Cannot write {destination}: {err.strerror}. Nothing was written.", 1
+            )
 
     if moved_count:
         spaces = "Space" if moved_count == 1 else "Spaces"
@@ -1477,16 +1507,16 @@ def spaces_convert_command(
         status = "Removed empty old settings. No server was added. No policy was changed."
     else:
         status = "No old settings were found. No policy was changed."
-    if output is not None:
-        status = f"Wrote {output}. {status}"
-    typer.echo(status, err=output is None)
+    if destination is not None:
+        status = f"Wrote {destination}. {status}"
+    typer.echo(status, err=destination is None)
     if added_count:
         spaces = "Space" if added_count == 1 else "Spaces"
-        check_path = "FILE" if output is None else str(output)
+        check_path = "FILE" if destination is None else str(destination)
         typer.echo(
             f'Added "{name}" to {added_count} {spaces}. '
             f"Review these attachments with `daimon spaces check {check_path}`.",
-            err=output is None,
+            err=destination is None,
         )
 
 

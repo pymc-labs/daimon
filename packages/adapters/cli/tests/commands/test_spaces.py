@@ -191,8 +191,8 @@ async def _invoke_spaces(*args: str, env: Mapping[str, str] | None = None) -> Re
 
 
 @pytest.fixture
-def spaces_cli(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Awaitable[bytes]]:
-    async def run(w: World, *args: str) -> bytes:
+def spaces_cli_result(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Awaitable[Result]]:
+    async def run(w: World, *args: str) -> Result:
         @asynccontextmanager
         async def runtime(_settings: object):
             yield SimpleNamespace(
@@ -201,15 +201,25 @@ def spaces_cli(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Awaitable[bytes
             )
 
         monkeypatch.setattr(spaces_cmd, "build_runtime", runtime)
-        result = await _invoke_spaces(*args, "--tenant", str(w.tenant), env={"COLUMNS": "80"})
-        assert result.exit_code == 0, (result.output, result.exception)
-        return result.stdout_bytes
+        return await _invoke_spaces(*args, "--tenant", str(w.tenant), env={"COLUMNS": "80"})
 
     monkeypatch.setattr(
         spaces_cmd,
         "load_settings",
         lambda: SimpleNamespace(cli=SimpleNamespace(local_user="operator")),
     )
+    return run
+
+
+@pytest.fixture
+def spaces_cli(
+    spaces_cli_result: Callable[..., Awaitable[Result]],
+) -> Callable[..., Awaitable[bytes]]:
+    async def run(w: World, *args: str) -> bytes:
+        result = await spaces_cli_result(w, *args)
+        assert result.exit_code == 0, (result.output, result.exception)
+        return result.stdout_bytes
+
     return run
 
 
@@ -1712,6 +1722,52 @@ async def test_convert_reports_configuration_failure_before_reading_input(
             "{path} names 'folders' twice in one place (line 3). Keep one and merge what the other said. Nothing was changed.",
             id="duplicate-nested",
         ),
+        pytest.param(
+            f'spaces:\n  north:\n    member_roles: ["{NORTH_ROLE}"]\n'
+            '    drive: {<<: {folders: [a], folders: [b]}}\n'.encode(),
+            3,
+            "{path} names 'folders' twice in one place (line 4). Keep one and merge what the other said. Nothing was changed.",
+            id="duplicate-merge",
+        ),
+        pytest.param(
+            f'spaces:\n  north:\n    member_roles: ["{NORTH_ROLE}"]\n'
+            '    drive: {<<: [{shared: false}, {<<: {folders: [a], folders: [b]}}]}\n'.encode(),
+            3,
+            "{path} names 'folders' twice in one place (line 4). Keep one and merge what the other said. Nothing was changed.",
+            id="duplicate-nested-merge-list",
+        ),
+        pytest.param(
+            f'spaces:\n  north:\n    member_roles: ["{NORTH_ROLE}"]\n'
+            '    drive: {<<: [&settings {<<: {folders: [a], folders: [b]}}, *settings]}\n'.encode(),
+            3,
+            "{path} names 'folders' twice in one place (line 4). Keep one and merge what the other said. Nothing was changed.",
+            id="duplicate-reused-anchor",
+        ),
+        pytest.param(
+            f'spaces: {{<<: {{1: {{member_roles: ["{NORTH_ROLE}"]}}, true: {{member_roles: ["{SOUTH_ROLE}"]}}}}}}'.encode(),
+            3,
+            "{path} names True twice in one place (line 1). Keep one and merge what the other said. Nothing was changed.",
+            id="duplicate-python-equality",
+        ),
+        pytest.param(
+            f'spaces: {{<<: {{1: {{member_roles: ["{NORTH_ROLE}"]}}}}, true: {{member_roles: ["{SOUTH_ROLE}"]}}}}'.encode(),
+            3,
+            "{path} names True twice in one place (line 1). Keep one and merge what the other said. Nothing was changed.",
+            id="duplicate-python-equality-across-merge",
+        ),
+        pytest.param(
+            f'spaces: {{<<: {{1: {{member_roles: ["{NORTH_ROLE}"]}}}}, "1": {{member_roles: ["{SOUTH_ROLE}"]}}}}'.encode(),
+            3,
+            "The Spaces file has a problem: space '1' is named twice. Nothing was written.",
+            id="number-and-text-space-names",
+        ),
+        pytest.param(
+            f'spaces:\n  north:\n    member_roles: ["{NORTH_ROLE}"]\n'
+            '    drive: {<<: {"é": a, "\\u00e9": b}}\n'.encode(),
+            3,
+            "{path} names 'é' twice in one place (line 4). Keep one and merge what the other said. Nothing was changed.",
+            id="duplicate-escaped-unicode",
+        ),
         pytest.param(b"spaces: [", 3, "{path} is not valid YAML. Nothing was changed.", id="invalid-yaml"),
         pytest.param(b"[north]", 3, "{path} must be a YAML mapping. Nothing was changed.", id="nonmapping"),
     ],
@@ -1730,13 +1786,82 @@ async def test_convert_preserves_reader_errors_and_leaves_files_alone(
 
 
 @pytest.mark.parametrize(
+    ("kind", "problem"),
+    [
+        ("unreadable", "Permission denied"),
+        ("directory", "Is a directory"),
+        ("dangling-symlink", "No such file or directory"),
+    ],
+)
+async def test_convert_source_path_errors_are_read_failures(
+    conversion_settings: Settings, tmp_path: Path, kind: str, problem: str
+) -> None:
+    source, output = tmp_path / "source.yaml", tmp_path / "output.yaml"
+    missing = tmp_path / "missing.yaml"
+    match kind:
+        case "unreadable":
+            source.write_bytes(b"spaces: {}\n")
+            source.chmod(0)
+            if os.access(source, os.R_OK):
+                pytest.skip("This process bypasses file permissions")
+        case "directory":
+            source.mkdir()
+        case "dangling-symlink":
+            source.symlink_to(missing)
+    try:
+        result = await _invoke_spaces(
+            "convert", str(source), "--server", "records", "-o", str(output)
+        )
+        _conversion_error_is(result, 1, f"Cannot read {source}: {problem}. Nothing was changed.")
+        assert list(tmp_path.iterdir()) == [source], result.output
+    finally:
+        if kind == "unreadable":
+            assert stat.S_IMODE(source.stat().st_mode) == 0, "permissions must be preserved"
+            source.chmod(0o600)
+    match kind:
+        case "unreadable":
+            assert source.read_bytes() == b"spaces: {}\n", "the source must stay intact"
+        case "directory":
+            assert source.is_dir() and not list(source.iterdir()), "the directory must stay empty"
+        case "dangling-symlink":
+            assert source.readlink() == missing, "the dangling link must survive"
+
+
+async def test_check_and_apply_report_a_duplicate_inside_a_merge(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    spaces_cli_result: Callable[..., Awaitable[Result]],
+) -> None:
+    w = await _world(schema_sessionmaker)
+    content = (
+        f'spaces:\n  north:\n    member_roles: ["{NORTH_ROLE}"]\n'
+        "    drive: {<<: {folders: [a], folders: [b]}}\n"
+    )
+    source = _file(tmp_path, content)
+    for args in [
+        ("check",),
+        ("apply", "--base", "0:0000000000000000:0000000000000000", "--stage-only"),
+    ]:
+        result = await spaces_cli_result(w, *args, str(source))
+        assert result.exit_code == 1, (result.output, result.exception)
+        assert result.stdout == (
+            f"✗ {source} names 'folders' twice in one place (line 4). "
+            "Keep one and merge what the other said. Nothing was changed.\n"
+        ), result.stdout
+        assert result.stderr == "", result.stderr
+    assert source.read_text() == content, "the file must stay intact"
+    assert await _revision(w) == 0, "neither command may write a policy"
+
+
+@pytest.mark.parametrize(
     ("extra", "problem"),
     [
         ("    mcp_servers: {archive: {v: 1.5}}\n", "space 'north' mcp_servers['archive'] must use integers for numbers"),
         ("    rooms: [invalid-room]\n", "space 'north' rooms holds 'invalid-room', which is not a numeric id"),
         ("resolved_repo_ids: {example-org/north-tools: invalid-id}\n", "resolved_repo_ids maps 'example-org/north-tools' to 'invalid-id', not a repository id"),
+        ("    mcp_servers: [{records: {drive: {folders: [private-sentinel]}}}]\n", "space 'north' mcp_servers holds an entry that is not an id or a name"),
     ],
-    ids=["unrelated-block", "room-id", "repo-resolution"],
+    ids=["unrelated-block", "room-id", "repo-resolution", "compound-entry"],
 )  # fmt: skip
 async def test_convert_compiles_the_original_before_moving_settings(
     conversion_settings: Settings, tmp_path: Path, extra: str, problem: str
@@ -1846,15 +1971,21 @@ async def test_convert_validates_the_complete_result_before_rendering_or_publish
     assert source.read_bytes() == before, "a refusal must leave the input intact"
 
 
-@pytest.mark.parametrize("kind", ["file", "same-path", "directory", "symlink", "dangling-symlink"])
+@pytest.mark.parametrize(
+    "kind", ["file", "unreadable", "same-path", "directory", "symlink", "dangling-symlink"]
+)
 async def test_convert_never_replaces_an_existing_destination(
     conversion_settings: Settings, tmp_path: Path, kind: str
 ) -> None:
     source = _file(tmp_path, "spaces: {}\n")
     output = tmp_path / "output.yaml"
     match kind:
-        case "file":
+        case "file" | "unreadable":
             output.write_bytes(b"keep this file")
+            if kind == "unreadable":
+                output.chmod(0)
+                if os.access(output, os.R_OK):
+                    pytest.skip("This process bypasses file permissions")
         case "same-path":
             output = source
         case "directory":
@@ -1871,7 +2002,10 @@ async def test_convert_never_replaces_an_existing_destination(
     assert set(tmp_path.iterdir()) == before, "the destination and directory entries must survive"
     assert source.read_bytes() == b"spaces: {}\n", "the source must survive unchanged"
     match kind:
-        case "file":
+        case "file" | "unreadable":
+            if kind == "unreadable":
+                assert stat.S_IMODE(output.stat().st_mode) == 0, "permissions must be preserved"
+                output.chmod(0o600)
             assert output.read_bytes() == b"keep this file", "the output bytes must survive"
         case "directory":
             assert output.is_dir() and not list(output.iterdir()), "the directory must stay empty"
@@ -2159,11 +2293,16 @@ spaces:
     member_roles: ["{NORTH_ROLE}"]
     repos_read: &repos [example-org/north-tools]
     repos_write: *repos
-    drive: {{folders: [{{shared: false}}, ["a\\u0085b", null, 0]]}}
+    drive:
+      <<:
+        - &drive {{folders: [{{shared: false}}, ["a\\u0085b", null, 0]], "é": a}}
+        - *drive
+        - {{folders: [discarded]}}
+      <<: {{"e\\u0301": b}}
     mcp_servers:
       archive: {{}}
       records:
-        drive: {{folders: [{{shared: false}}, ["a\\u0085b", null, 0]]}}
+        drive: {{folders: [{{shared: false}}, ["a\\u0085b", null, 0]], "é": a, "e\\u0301": b}}
         "a\\u0085b": "a\\u0085b"
   east:
     <<: *north
@@ -2200,7 +2339,7 @@ spaces:
     assert document["approved_by"] == "Example admin", document
     assert list(document["spaces"]) == [" north ", "east", "west", "south"], document
     north, east, west, south = document["spaces"].values()
-    block = {"folders": [{"shared": False}, ["a\u0085b", None, 0]]}
+    block = {"folders": [{"shared": False}, ["a\u0085b", None, 0]], "é": "a", "e\u0301": "b"}
     assert list(north["mcp_servers"]) == ["archive", "records"], north
     assert north["mcp_servers"] == {
         "archive": {},
@@ -2233,3 +2372,24 @@ spaces:
     assert set(directory.iterdir()) == {tmp_path / output, tmp_path / second}, (
         "no temporary file remains"
     )
+
+
+@pytest.mark.parametrize("mode", ["file", "stdout"])
+async def test_convert_refuses_if_rendered_yaml_cannot_be_read_back(
+    conversion_settings: Settings, tmp_path: Path, mode: str
+) -> None:
+    key = "🌎" * 110
+    content = (
+        f'spaces:\n  north:\n    member_roles: ["{NORTH_ROLE}"]\n'
+        f'    drive:\n      ? "{key}"\n      : value\n'
+    )
+    source = _file(tmp_path, content)
+    output_args = ["-o", str(tmp_path / "output.yaml")] if mode == "file" else []
+    result = await _invoke_spaces("convert", str(source), "--server", "records", *output_args)
+    _conversion_error_is(
+        result,
+        3,
+        "The Spaces file has a problem: the converted YAML could not be read back. Nothing was written.",
+    )
+    assert list(tmp_path.iterdir()) == [source], result.output
+    assert source.read_text() == content, "a refusal must leave the input intact"
