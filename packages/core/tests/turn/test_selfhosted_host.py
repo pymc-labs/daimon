@@ -13,7 +13,6 @@ from typing import cast
 import httpx
 import pytest
 from anthropic import AsyncAnthropic
-from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.mux_backend import owner_turn_scope
 from daimon.core.pricing import ProviderPrice
 from daimon.core.shared_threads import shared_owner
@@ -32,21 +31,17 @@ from mux.drivers.selfhosted.transport import DirectTransport
 from mux.errors import ScopeViolation
 from mux.state.lease import Slot
 from mux.state.memory import MemoryStateStore
-from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 
 from .conformance_support import ACCOUNT, TENANT, admission
 from .test_provider_dispatch import SCOPE
 
 
-def _keyless_anthropic() -> AsyncAnthropic:
-    """A keyless install's client: any request to Anthropic fails the test."""
-
-    def refuse(request: httpx.Request) -> httpx.Response:
-        raise AssertionError(f"Anthropic access during a self-hosted turn: {request.url}")
-
-    client = build_fake_anthropic(refuse)
-    client.api_key = ANTHROPIC_UNCONFIGURED_PLACEHOLDER
-    return client
+def _records_only_anthropic() -> AsyncAnthropic:
+    """An install with a key whose Managed Agents serve an empty agent list and nothing else."""
+    records = MARouter()
+    records.add_agent_list()
+    return build_fake_anthropic(records.dispatch)
 
 
 PROFILE = "selfhosted.loop"
@@ -1112,9 +1107,9 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                         _env_file=None,
                     ),
                     sessionmaker=request.deps.sessionmaker,
-                    anthropic=_keyless_anthropic(),
+                    anthropic=_records_only_anthropic(),
                 )
-                # On a keyless install, agent listings serve Daimon's own records.
+                # Agent and skill listings read records, never a model.
                 listed = await mcp_session(
                     app,
                     token=token,
@@ -1127,7 +1122,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 assert listed["result"].get("isError", False) is False, (
                     "a self-hosted turn lists Daimon-owned agents without Managed Agents"
                 )
-                refused = await mcp_session(
+                skills = await mcp_session(
                     app,
                     token=token,
                     method="tools/call",
@@ -1136,11 +1131,8 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                         "arguments": {"name": "list_skills", "arguments": {}},
                     },
                 )
-                assert refused["result"]["isError"] is True, (
-                    "a Managed Agents read stays refused during a self-hosted turn"
-                )
-                assert "unavailable during a self-hosted turn" in json.dumps(refused), (
-                    "the refusal names the self-hosted turn"
+                assert skills["result"].get("isError", False) is False, (
+                    "a self-hosted turn lists Daimon's skill catalog; the fake serves no skills"
                 )
                 neutral = await mcp_session(
                     app,
