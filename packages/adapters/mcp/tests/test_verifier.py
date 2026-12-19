@@ -1501,9 +1501,10 @@ async def test_ordinary_cli_claims_over_a_personal_row_are_refused_and_audited(
         "kind": "cli",
     }
     verifier = DaimonJWTVerifier(secret=SECRET, sessionmaker=sessionmaker)
-    assert await verifier.verify_token(pyjwt.encode(claims, SECRET, algorithm="HS256")) is None, (
-        "ordinary claims must never authenticate the reserved row"
+    admitted = (
+        await verifier.verify_token(pyjwt.encode(claims, SECRET, algorithm="HS256")) is not None
     )
+    assert not admitted, "ordinary claims must never authenticate the reserved row"
     assert token_row_refusal(row, claims=claims, identity=identity, now=now) == (
         "personal_read_credential"
     )
