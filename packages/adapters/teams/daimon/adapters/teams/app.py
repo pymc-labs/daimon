@@ -1436,8 +1436,9 @@ class TeamsApp:
         )
 
     def _load(self, inbound: TeamsInbound) -> Load | None:
-        """Read a steered message's files as a new reply's are; a channel's are on Graph."""
-        if not inbound.files and inbound.kind == "dm":
+        """Read a steered message's files as a new reply's are; a channel's are on Graph.
+        A message with none has nothing to read, so a steered text never waits on Graph."""
+        if not inbound.files:
             return None
 
         async def load() -> Attached:

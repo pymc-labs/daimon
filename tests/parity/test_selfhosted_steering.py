@@ -138,7 +138,9 @@ async def _teams() -> Attached:
         service_url=None,
     )
     load = app._load(cast(Any, inbound))
-    assert load is not None and app._load(cast(Any, SimpleNamespace(files=[], kind="dm"))) is None
+    assert load is not None
+    for kind in ("dm", "channel"):  # a text alone needs no read, Graph's included
+        assert app._load(cast(Any, SimpleNamespace(files=[], kind=kind))) is None
     return await load()
 
 
@@ -154,7 +156,7 @@ async def test_each_loader_reads_a_message_as_a_new_reply_does(
         "teams": _teams,
     }[surface]()
     assert loaded.text.endswith("see this")
-    assert surface == "slack dm" or "notes.txt" in loaded.text, "the file's line, as a reply's"
+    assert "notes.txt" in loaded.text, "the file's line, as a reply's"
     assert [file.name for file in loaded.files] == ["notes.txt"], "its bytes for the workspace"
 
 
