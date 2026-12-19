@@ -1939,7 +1939,7 @@ def _guild(node: _Node, projection: CertifiedProjection | None) -> Decision:
     data = node.data
     if data.get("unavailable") is True:
         return "unknown"
-    listed = _inventory_ids(data["members"], member=True) if "members" in data else set()
+    listed: set[str] = _inventory_ids(data["members"], member=True) if "members" in data else set()
     for field in ("channels", "threads"):
         if field in data:
             _inventory_ids(data[field])
