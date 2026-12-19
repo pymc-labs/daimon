@@ -450,7 +450,7 @@ async def erase(
     )
 
 
-def _idle(cutoff: datetime) -> ColumnElement[bool]:
+def slot_idle(cutoff: datetime) -> ColumnElement[bool]:
     """A slot with no append, no new generation and no running turn since the cutoff,
     and no work still aimed at its thread (the same rule that keeps its mapping)."""
     from daimon.core.stores.retention import still_targeted
@@ -489,7 +489,7 @@ async def delete_idle_slots(
     """
     if idle_before.utcoffset() is None:
         raise ValueError("idle_before must include a timezone")
-    idle = and_(ProviderBindingSlot.tenant_id == tenant_id, _idle(idle_before))
+    idle = and_(ProviderBindingSlot.tenant_id == tenant_id, slot_idle(idle_before))
     candidates = list(
         await session.scalars(
             select(ProviderBindingSlot.binding_id)

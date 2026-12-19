@@ -72,7 +72,7 @@ RESTARTED = "The service restarted during this turn. Use continue_turn to go on.
 AGENT_CHANGED = "This agent changed since this conversation started. Start a new one."
 HEARTBEAT_S = 10.0
 STALE_AFTER = timedelta(seconds=60)
-_SCOPE = f"{CHANNEL_SCOPE_PREFIX}agent-chat:"
+_SCOPE = conversations.SCOPE_PREFIX
 _CENTS = Decimal("0.000001")
 
 type Refusal = Literal["not_found", "archived", "agent_changed"]

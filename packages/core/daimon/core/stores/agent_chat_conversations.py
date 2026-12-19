@@ -16,10 +16,14 @@ from decimal import Decimal
 from typing import Any, Literal
 
 from daimon.core._models import AgentChatBundle, AgentChatConversation
+from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from sqlalchemy import ColumnElement, Update, cast, delete, literal, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
+
+#: The prefix of the one thread each conversation's turns bind (`agent_chat_scope`).
+SCOPE_PREFIX = f"{CHANNEL_SCOPE_PREFIX}agent-chat:"
 
 ConversationStatus = Literal["running", "idle", "failed"]
 
