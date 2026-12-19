@@ -2183,8 +2183,8 @@ async def _start_chat(
     personal_memory: bool,
     bundle_id: uuid.UUID | None,
 ) -> dict[str, str]:
-    """Open a conversation on the key's own agent (not whatever record shares its name), kept under the key's channel seal and
-    carrying the report bundle Daimon keeps for it, if any."""
+    """Open a conversation on the key's own agent (not a record that shares its name), kept
+    under the key's channel seal and carrying the report bundle Daimon keeps for it, if any."""
     if recheck is not None:
         await recheck()
     chat_caller = _provider_chat.caller(auth)
