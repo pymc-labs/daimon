@@ -8450,6 +8450,28 @@ _THREAD_CASES = [
     ("sync-6", SYNC, {"threads": [], "members": [], "channel_ids": ["6"]}, Y),
     ("sync-7", SYNC, {"threads": [], "members": [], "channel_ids": ["7"]}, N),
     ("sync-all", SYNC, {"threads": [], "members": []}, Y),
+    ("sync-unknown-parent", SYNC, {"threads": [], "members": [], "channel_ids": ["99"]}, U),
+    (
+        "sync-mixed-parent",
+        SYNC,
+        {"threads": [T10], "members": [], "channel_ids": ["6", "99"]},
+        U,
+    ),
+    (
+        "sync-mixed-parent-omission",
+        SYNC,
+        {"threads": [], "members": [], "channel_ids": ["6", "99"]},
+        U,
+    ),
+    ("sync-category-parent", SYNC, {"threads": [], "members": [], "channel_ids": ["8"]}, U),
+    ("sync-thread-parent", SYNC, {"threads": [], "members": [], "channel_ids": ["10"]}, U),
+    ("sync-news-parent", SYNC, {"threads": [], "members": [], "channel_ids": ["9"]}, N),
+    (
+        "sync-mixed-known",
+        SYNC,
+        {"threads": [T10], "members": [], "channel_ids": ["6", "7"]},
+        N,
+    ),
     (
         "sync-duplicate-parent",
         SYNC,

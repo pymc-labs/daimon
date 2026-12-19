@@ -1983,6 +1983,10 @@ def _thread_list(data: _Object, projection: CertifiedProjection | None) -> Decis
     if projection is None:
         return "unknown"
     parents = _ids(data["channel_ids"]) if "channel_ids" in data else None
+    if parents is not None:
+        for parent_id in parents:
+            parent_kind = projection.channels[parent_id][0]
+            _require(any(parent_kind in allowed for allowed in _THREAD_PARENTS.values()))
     present = _inventory_ids(data["threads"])
     if parents is not None:
         _require(all(_id(_object(row)["parent_id"]) in parents for row in _array(data["threads"])))
