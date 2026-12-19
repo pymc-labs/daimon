@@ -404,6 +404,61 @@ async def test_committed_room_is_independently_consumable(
     assert result.policy.automatic_unknown_narrow and not result.policy.automatic_facts_missing
 
 
+@pytest.mark.parametrize("rule", ["ask", "deny"])
+async def test_confirmed_room_cannot_release_a_restricted_tool_from_other_tool_evidence(
+    certified_room: CertifiedRoom, monkeypatch: pytest.MonkeyPatch, rule: str
+) -> None:
+    from daimon.core.door_registration import DoorRegistration
+    from daimon.core.door_release import release_for_read, release_still_matches
+    from daimon_door import digest
+
+    room = certified_room
+    monkeypatch.setattr(signed_evidence, "_monotonic", lambda: 100.0)
+    monkeypatch.setattr(discord_signed_evidence, "_monotonic", lambda: 101.0)
+    registration = DoorRegistration(
+        name="tools",
+        digest=digest("registration"),
+        local_url=OPERATION.server_url,
+        upstream_url="https://receiver.example/mcp",
+    )
+    op_a = replace(OPERATION, tool="read_a")
+    op_b = replace(OPERATION, tool="read_b")
+
+    candidate_b = await room.read(operation=op_b)
+    assert isinstance(candidate_b, EvidenceCandidate)
+    async with room.outer(5) as outer:
+        original = await confirm_signed_evidence(outer, candidate=candidate_b)
+    assert isinstance(original, SignedEvidence)
+    released_b = release_for_read(original, registration=registration, operation=op_b)
+
+    await _set_tool(room, "tools/read_b", rule)
+    candidate_a = await room.read(operation=op_a)
+    assert isinstance(candidate_a, EvidenceCandidate)
+    async with room.outer(5) as outer:
+        current = await confirm_signed_evidence(outer, candidate=candidate_a)
+    assert isinstance(current, SignedEvidence)
+    assert (current.policy_rev, current.policy_digest) == (
+        original.policy_rev,
+        original.policy_digest,
+    )
+    assert Restriction("tools/read_b", rule, "chat") in current.restrictions
+    released_a = release_for_read(current, registration=registration, operation=op_a)
+    assert released_a[1].receivers[0].tool_key == "tools/read_a"
+    with pytest.raises(ValueError, match="^invalid receiver release$"):
+        release_for_read(current, registration=registration, operation=op_b)
+    assert (
+        release_still_matches(
+            released_b,
+            receiver=released_b[1].receivers[0],
+            evidence=current,
+            registration=registration,
+            operation=op_b,
+        )
+        is False
+    )
+    assert await room.read(operation=op_b) == EvidenceRefused("policy_denied")
+
+
 @pytest.mark.parametrize(
     ("asker", "role_bits", "overwrite_bits", "expected"),
     [
