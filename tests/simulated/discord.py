@@ -12,6 +12,7 @@ from daimon.adapters.discord.confirm_click import (
     _ClickAdapter,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.discord.tool_confirmation import confirmation_requester
+from daimon.adapters.discord.views import CancelView
 from daimon.testing.discord_builders import discord_runtime
 from daimon.testing.discord_ingress import IngressHTTP
 from daimon.testing.discord_surface import OfflineDiscordGateway
@@ -203,7 +204,7 @@ class Discord:
         return [_text(p) for p in self.http.posts[start:]]
 
     async def press(self, label: str) -> list[str]:
-        """Click a live Confirm card's button through the gateway's interaction parser."""
+        """Click a live card's button through the gateway's interaction parser."""
         state = self.bot._connection  # pyright: ignore[reportPrivateUsage]
         found = self._card(label)
         assert found is not None, f"no live card with a {label!r} button: {self.texts()}"
@@ -251,7 +252,19 @@ class Discord:
         views = self.bot._connection._view_store._views  # pyright: ignore[reportPrivateUsage]
         for message_id, items in views.items():
             for (_, custom_id), item in items.items():
-                if getattr(item, "label", None) == label and confirmation_requester(item.view):
+                if getattr(item, "label", None) != label:
+                    continue
+                if (
+                    label == "Stop"
+                    and isinstance(item.view, CancelView)
+                    and any(
+                        message.message_id == str(message_id) and "Stop" in message.component_labels
+                        for surface in self.http.surfaces.values()
+                        for message in surface.surviving_messages()
+                    )
+                ):
+                    return cast(int, message_id), custom_id
+                if label != "Stop" and confirmation_requester(item.view):
                     return cast(int, message_id), custom_id
         return None
 

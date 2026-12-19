@@ -19,6 +19,7 @@ import discord
 import httpx
 import pytest
 from daimon.adapters.discord import bot as discord_bot
+from daimon.adapters.discord import tool_confirmation
 from daimon.adapters.discord.button_message import ButtonMessage
 from daimon.core import session_fence_retry
 from daimon.core.audience_facts import RoomFacts
@@ -39,6 +40,7 @@ from daimon.core.stores.domain import FeatureTarget, ThreadSessionRow, TurnOrigi
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.tenants import set_turn_cap
+from daimon.core.turn import run as turn_run
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import SessionBusyError
@@ -54,6 +56,7 @@ from daimon.testing.turn_fakes import read_running_origin
 from mux.contracts.config import BackendConfig
 from mux.contracts.ids import ChannelRef, Provider, ThreadRef
 from mux.state.lease import Lease, LeaseBusy, Slot
+from mux.testing.drivers.anthropic.ma import sse_response
 from pydantic import HttpUrl, SecretStr
 from sqlalchemy import Delete, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -96,6 +99,7 @@ SEARCH = Tool("discord_search_messages", {"query": "launch notes"}, server="daim
         "unchanged-through-prune",
         "edit-registration-bound",
         "edit-registration-exit",
+        "stop-pending-confirmation",
     ],
 )
 async def test_gateway_records_evidence_for_a_direct_mention_only(
@@ -179,6 +183,9 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
         monkeypatch.setattr(PostgresStateStore, "acquire_lease", acquire_lease)
         provider = w.openai.handle if entrance_group == "native-rebind" else w.api.handle
         sending, release_send, capacity_wait = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        stopping = entrance_group == "stop-pending-confirmation"
+        clicking_stop = False
+        posted_events: list[str] = []
 
         def assert_evidence(*expected: tuple[str, str | None]) -> None:
             assert [row.platform_message_id for row, _ in observed] == [
@@ -200,7 +207,18 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
                     assert fields == (mention, lease.holder, lease.fence, None)
 
         async def observe_send(request: httpx.Request) -> httpx.Response:
+            if clicking_stop and request.url.path.endswith("/events/stream"):
+                return sse_response(
+                    [w.api._event("session.status_idle", stop_reason={"type": "end_turn"})]
+                )
             if request.method == "POST" and request.url.path.endswith("/events"):
+                events = json.loads(request.content)["events"]
+                if stopping:
+                    posted_events.extend(event["type"] for event in events)
+                input_types = {"user.message", "agent.session.input.message"}
+                event = next((event for event in events if event["type"] in input_types), None)
+                if event is None:
+                    return await provider(request)
                 row = await read_running_origin(sessions, d.tenant_id, "discord")
                 lease = leases.get(row.thread_id)
                 observed.append((row, lease))
@@ -230,7 +248,6 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
                         account_id=str(row.account_id),
                     )
                 if row.platform_message_id == "5056":
-                    event, *_ = json.loads(request.content)["events"]
                     content = event["content"][0]["text"]
                     query = re.search(r"<user_query\b[^>]*>(.*?)</user_query>", content, re.S)
                     assert query is not None, content
@@ -273,7 +290,7 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
             await asyncio.gather(*d.bot.tasks)
 
         with monkeypatch.context() as opening:
-            if mention_case:
+            if mention_case or stopping:
                 opening.setattr(d, "settle", drain_callbacks)
             first = await d.say("Open a thread.")
         answer = answer_of(first)
@@ -285,6 +302,50 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
         native_grant = observed[0][0].chat_session_id
         first_origin = observed[0][0]
         observed.clear()
+
+        if stopping:
+            card_posted = asyncio.Event()
+            wait_confirmation = tool_confirmation.wait_local_confirmation
+
+            async def observe_card(*args, **kwargs):
+                card_posted.set()
+                return await wait_confirmation(*args, **kwargs)
+
+            async def drain_click() -> None:
+                await asyncio.gather(
+                    *d.bot.tasks,
+                    *(
+                        task
+                        for task in asyncio.all_tasks()
+                        if task.get_name().startswith("discord-ui-view-dispatch-")
+                    ),
+                )
+                await asyncio.gather(*d.bot._output_sweeps.values(), *turn_run._PENDING_FINALIZERS)
+
+            monkeypatch.setattr(tool_confirmation, "wait_local_confirmation", observe_card)
+            watch = Tool(
+                "create_watch", {"source": "https://feeds.example.com/news"}, server="daimon-mcp"
+            )
+            w.script.add(Turn("Watching the feed now.", watch))
+            posted_events.clear()
+            async with asyncio.timeout(3):
+                monkeypatch.setattr(d, "settle", card_posted.wait)
+                asked = await d.say("Watch the news feed.", thread=thread)
+                assert asked[-1].endswith("Approve\nDeny\nDetails"), asked
+                assert_evidence(("5002", "5002"))
+                clicking_stop = True
+                monkeypatch.setattr(d, "settle", drain_click)
+                await d.press("Stop")
+            assert posted_events == ["user.message", "user.interrupt"]
+            shown = d.http.surface(thread).surviving_messages()
+            assert not any(
+                {"Approve", "Stop"}.intersection(post.component_labels) for post in shown
+            )
+            assert any("Stopped." in text for text in d.texts()), d.texts()
+            assert all("Watching the feed now." not in text for text in d.texts())
+            assert not d.bot.errors
+            w.network.assert_clean()
+            return
 
         if mention_case:
             initial, edited = {
