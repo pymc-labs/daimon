@@ -238,15 +238,43 @@ def test_a_database_failure_is_named_by_class_and_sqlstate_and_busy_only_when_tr
     sqlstate, busy
 ):
     from daimon.core.channel_backend import backend_refusal_causes, transient_failure
+    from daimon.core.turn.run import _retry_read_binding_clear
     from sqlalchemy.exc import DBAPIError
 
     private = "PRIVATE row value"
     driver = type("DriverError", (Exception,), {"sqlstate": sqlstate})(private)
-    error = DBAPIError(f"UPDATE ... {private}", None, driver)
+    error = DBAPIError(f"UPDATE ... {private}", None, driver, connection_invalidated=True)
     (cause,) = backend_refusal_causes(error)
     assert cause == {"type": "unlisted", "class": "sqlalchemy.exc.DBAPIError", "sqlstate": sqlstate}
     assert transient_failure(error) is busy
+    assert _retry_read_binding_clear(error) is busy, "SQLSTATE takes precedence over invalidation"
     assert private not in json.dumps(cause)
+
+
+def test_read_binding_clear_retries_database_failures_at_its_own_boundary():
+    from daimon.core.channel_backend import transient_failure
+    from daimon.core.turn.run import _retry_read_binding_clear
+    from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError, SQLAlchemyError
+    from sqlalchemy.exc import TimeoutError as PoolTimeout
+
+    driver_failure = RuntimeError("unavailable")
+    cases = (
+        (ConnectionRefusedError(), True, False),
+        (ConnectionResetError(), True, False),
+        (TimeoutError(), True, True),
+        (PoolTimeout(), True, True),
+        (OperationalError(None, None, driver_failure), True, True),
+        (InterfaceError(None, None, driver_failure, connection_invalidated=True), True, True),
+        (InterfaceError(None, None, driver_failure), False, True),
+        (SQLAlchemyError(), False, False),
+        (PermissionError(), False, False),
+    )
+    for error, retry, busy in cases:
+        assert _retry_read_binding_clear(error) is retry, type(error).__name__
+        assert transient_failure(error) is busy, type(error).__name__
+    assert _retry_read_binding_clear(
+        DBAPIError(None, None, driver_failure, connection_invalidated=True)
+    )
 
 
 class _Status(Exception):

@@ -61,6 +61,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from .discord import (
     BOT,
     CHANNEL,
+    GUILD,
     PERSON,
     Discord,
     _channel,  # pyright: ignore[reportPrivateUsage]  # reuse simulator gateway payloads
@@ -71,6 +72,251 @@ from .discord import (
 from .world import World, enable_backend, set_agent_backend, world
 
 SEARCH = Tool("discord_search_messages", {"query": "launch notes"}, server="daimon-mcp")
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "ordinary-stop",
+        "stamped-stop-failed-clear",
+        "thread-loss-stop-pending",
+        "thread-loss-before-observer",
+        "thread-loss-during-final-clear",
+    ],
+)
+async def test_gateway_stop_settles_revocation_before_interrupting(
+    db_committing_engine: AsyncEngine,
+    db_clean: None,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    from daimon.adapters.discord.views import CancelView
+    from daimon.core.ops_events import drain_ops_events
+    from daimon.core.stores.turn_origins import committed_read_stamp
+    from daimon.core.turn import persistence
+    from daimon.core.turn import run as turn_run
+    from daimon.testing.turn_router import turn_events
+    from mux.testing.drivers.anthropic.ma import sse_response
+
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    mcp = McpSettings(
+        public_url=HttpUrl("https://daimon.example.com/mcp"), jwt_secret=SecretStr("test" * 8)
+    )
+    async with world(sessions, mcp=mcp) as w:
+        d = Discord(w)
+        await d.install()
+        ordinary = kind == "ordinary-stop"
+        thread = None
+        if not ordinary:
+            w.script.add(Turn("Ready."))
+            await d.say("Open a thread.")
+            thread = d.thread_of_last_reply()
+        acquire = PostgresStateStore.acquire_lease
+        bind = turn_run.bind_origin_session
+        provider = w.api.handle
+        acquired: list[Lease] = []
+        origins: list[TurnOriginRow] = []
+        history: list[str] = []
+        consuming = asyncio.Event()
+        clear_started, release_clear, finish_stream = (asyncio.Event() for _ in range(3))
+        shield_started, joining_clear = asyncio.Event(), asyncio.Event()
+        interrupting = asyncio.Event()
+        thread_lost = kind.startswith("thread-loss")
+        wait, wait_for = asyncio.wait, asyncio.wait_for
+        original_run = discord_bot.run_prepared_turn
+        run_cancelled = asyncio.Event()
+
+        async def watch_run(*args, **kwargs):
+            try:
+                return await original_run(*args, **kwargs)
+            except asyncio.CancelledError:
+                run_cancelled.set()
+                raise
+
+        class HeldStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                consuming.set()
+                await finish_stream.wait()
+                response = sse_response(turn_events(agent_text="Done.", usage_event_id=None))
+                yield response.content
+
+        async def hold_watcher(_owner, _event):
+            await asyncio.Event().wait()
+
+        async def watch_shield(awaitable, timeout):
+            if timeout == persistence._CLEANUP_TIMEOUT_S:
+                shield_started.set()
+            return await wait_for(awaitable, timeout)
+
+        async def watch_join(tasks, **kwargs):
+            task = asyncio.current_task()
+            if (
+                task is not None
+                and getattr(task.get_coro(), "__qualname__", "")
+                == "ReadBindingRevocation.join_stop"
+                and any(
+                    isinstance(child, asyncio.Task)
+                    and child.get_name() == "turn.read_binding_revocation"
+                    for child in tasks
+                )
+            ):
+                joining_clear.set()
+            return await wait(tasks, **kwargs)
+
+        async def record_acquisition(store, slot, **kwargs):
+            lease = await acquire(store, slot, **kwargs)
+            acquired.append(lease)
+            return lease
+
+        async def fail_clear(db, **kwargs):
+            if kwargs.get("expected_binding") is not None:
+                clear_started.set()
+                if thread_lost:
+                    await release_clear.wait()
+                    history.append("clear")
+                    return await bind(db, **kwargs)
+                history.append("clear")
+                raise PermissionError("test database failure")
+            return await bind(db, **kwargs)
+
+        async def observe_provider(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/events/stream"):
+                if consuming.is_set():
+                    return sse_response(turn_events(agent_text="", usage_event_id=None))
+                return httpx.Response(
+                    200, headers={"content-type": "text/event-stream"}, stream=HeldStream()
+                )
+            if request.method == "POST" and request.url.path.endswith("/events"):
+                event, *_ = json.loads(request.content)["events"]
+                if event["type"] == "user.interrupt":
+                    history.append("interrupt")
+                    interrupting.set()
+                else:
+                    origins.append(await read_running_origin(sessions, d.tenant_id, "discord"))
+            return await provider(request)
+
+        async def return_at_gateway_dispatch() -> None:
+            pass
+
+        async def press_working_stop() -> int:
+            (card,) = [
+                post.message
+                for post in d.http.posts[first_card:]
+                if "Stop" in post.message.component_labels
+            ]
+            message_id = int(card.message_id)
+            state = d.bot._connection  # pyright: ignore[reportPrivateUsage]
+            views = state._view_store._views  # pyright: ignore[reportPrivateUsage]
+            (button,) = [
+                item for item in views[message_id].values() if isinstance(item.view, CancelView)
+            ]
+            assert button.custom_id in card.payload_json
+            with monkeypatch.context() as click:
+                # The simulator's picker only searches confirmation views.
+                click.setattr(d, "_card", lambda _label: (message_id, button.custom_id))
+                await d.press("Stop")
+            return message_id
+
+        monkeypatch.setattr(PostgresStateStore, "acquire_lease", record_acquisition)
+        monkeypatch.setattr(turn_run, "bind_origin_session", fail_clear)
+        monkeypatch.setattr(w.api, "handle", observe_provider)
+        monkeypatch.setattr(d, "settle", return_at_gateway_dispatch)
+        if thread_lost:
+            monkeypatch.setattr(discord_bot, "run_prepared_turn", watch_run)
+            monkeypatch.setattr(asyncio, "wait", watch_join)
+            monkeypatch.setattr(asyncio, "wait_for", watch_shield)
+            if kind == "thread-loss-before-observer":
+                monkeypatch.setattr(turn_run.ReadBindingRevocation, "watch", hold_watcher)
+        first_card = len(d.http.posts)
+        w.script.add(Turn("This reply was stopped."))
+        await d.say("Start a reply.", thread=thread)
+        try:
+            async with asyncio.timeout(5):
+                await consuming.wait()
+                (row,) = origins
+                (lease,) = acquired
+                if ordinary:
+                    assert row.platform_message_id == "5001"
+                    assert row.lease_holder is None and row.direct_mention_message_id is None
+                else:
+                    assert row.direct_mention_message_id == row.platform_message_id == "5002"
+                    assert row.chat_session_id is not None
+                    assert await committed_read_stamp(
+                        sessions, origin_id=row.id, grant=row.chat_session_id, lease=lease
+                    ) == (row.chat_session_id, lease.holder, lease.fence)
+                if thread_lost:
+                    (handler,) = [
+                        task
+                        for task in d.bot.tasks
+                        if task.get_name().endswith("on_message") and not task.done()
+                    ]
+                    if kind == "thread-loss-during-final-clear":
+                        finish_stream.set()
+                        await clear_started.wait()
+                    if kind == "thread-loss-stop-pending":
+                        await press_working_stop()
+                        await clear_started.wait()
+                    stops = d.bot._thread_stops  # pyright: ignore[reportPrivateUsage]
+                    signal = stops.signal
+
+                    def stop_then_cancel(*args, **kwargs):
+                        signal(*args, **kwargs)
+                        handler.cancel()
+
+                    monkeypatch.setattr(stops, "signal", stop_then_cancel)
+                    gateway = d.bot._connection  # pyright: ignore[reportPrivateUsage]
+                    gateway.parse_thread_delete(
+                        {
+                            "id": str(thread),
+                            "guild_id": str(GUILD),
+                            "parent_id": str(CHANNEL),
+                            "type": 11,
+                        }
+                    )
+                    await shield_started.wait()
+                    handler.cancel()
+                    checkpoints = (
+                        asyncio.create_task(joining_clear.wait()),
+                        asyncio.create_task(interrupting.wait()),
+                    )
+                    try:
+                        await wait({*checkpoints, handler}, return_when=asyncio.FIRST_COMPLETED)
+                        assert joining_clear.is_set() and not interrupting.is_set(), (
+                            "the fallback must wait for the already selected clear"
+                        )
+                    finally:
+                        for checkpoint in checkpoints:
+                            checkpoint.cancel()
+                        await asyncio.gather(*checkpoints, return_exceptions=True)
+                    await clear_started.wait()
+                    assert history == [], "the thread-loss fallback waits for the selected clear"
+                    release_clear.set()
+                    await handler
+                    assert run_cancelled.is_set()
+                    assert history == ["clear", "interrupt"]
+                    assert not d.bot.errors
+                    return
+                card_id = await press_working_stop()
+                await asyncio.gather(*tuple(d.bot.tasks))
+        finally:
+            release_clear.set()
+            finish_stream.set()
+            for task in tuple(d.bot.tasks):
+                task.cancel()
+            await asyncio.gather(*tuple(d.bot.tasks), return_exceptions=True)
+            await drain_ops_events()
+        assert history == (["interrupt"] if ordinary else ["clear", "interrupt", "clear"])
+        live_card = [
+            post for post in d.http.posts[first_card:] if post.message.message_id == str(card_id)
+        ]
+        assert live_card[-1].operation == "delete"
+        terminal = [line for line in d.texts(first_card) if "**Stopped.**" in line]
+        assert len(terminal) == 1, "the stopped reply posts one terminal notice"
+        assert "**Stopped.**\nSend a message to start again." in terminal[0]
+        assert [post for post in d.http.posts[first_card:] if post.operation == "send"][
+            -1
+        ].message.component_labels == ()
+        assert not d.bot.errors
 
 
 @pytest.mark.parametrize(
