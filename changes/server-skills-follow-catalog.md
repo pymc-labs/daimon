@@ -1,4 +1,3 @@
-- **A skill a connected server serves follows OpenAI and Gemini agents through
-  Daimon's own catalog.** Their agents are kept by Daimon, so the skill is
-  deployed to the catalog, as for a self-hosted agent, and no longer to
-  Anthropic.
+- **Server skills follow OpenAI and Gemini agents through Daimon's catalog.**
+  A skill a connected server serves is deployed to Daimon's own catalog for
+  these agents, as for a self-hosted one, and no longer to Anthropic.
