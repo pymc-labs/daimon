@@ -6,7 +6,9 @@ import uuid
 from dataclasses import replace
 
 import pytest
+from daimon.adapters.mcp.hub.claims import decode_personal_claims
 from daimon.adapters.mcp.hub.identity import HubIdentity
+from daimon.adapters.mcp.hub.personal import personal_resource, select_workspace
 from daimon.core.hub_identity import HubTenant
 from hypothesis import given
 from hypothesis import strategies as st
@@ -56,8 +58,6 @@ CLAIMS = {
 def test_personal_resource_refuses_another_platform_or_ambiguous_workspace(
     right_platform, shape, unrelated, reverse
 ):
-    from daimon.adapters.mcp.hub.personal import personal_resource, select_workspace
-
     entries = {
         "valid": [SELECTED],
         "missing": [],
@@ -83,8 +83,6 @@ def test_personal_resource_refuses_another_platform_or_ambiguous_workspace(
 
 
 def test_personal_address_preserves_the_public_prefix_and_external_id():
-    from daimon.adapters.mcp.hub.personal import personal_resource
-
     resource = personal_resource(ROOT, "discord", "19", "records")
     assert resource == personal_resource(ROOT + "/", "discord", "19", "records")
     assert resource.mcp_path == "/mcp-identity/19/records"
@@ -99,8 +97,6 @@ def test_personal_address_preserves_the_public_prefix_and_external_id():
 
 @pytest.mark.parametrize("segment", ["", "/", "\\", "%2F", "..", " ", "name\n"])
 def test_personal_address_rejects_unsafe_segments(segment):
-    from daimon.adapters.mcp.hub.personal import personal_resource
-
     for parts in ((segment, "records"), ("19", segment)):
         with pytest.raises(ValueError, match="^invalid personal resource$"):
             personal_resource(ROOT, "discord", *parts)
@@ -122,16 +118,12 @@ def test_personal_address_rejects_unsafe_segments(segment):
     ],
 )
 def test_personal_address_rejects_unsafe_roots(root):
-    from daimon.adapters.mcp.hub.personal import personal_resource
-
     with pytest.raises(ValueError, match="^invalid personal resource$"):
         personal_resource(root, "discord", "19", "records")
 
 
 @pytest.mark.parametrize("server", ["Records", "a" * 64])
 def test_personal_address_rejects_invalid_server_names(server):
-    from daimon.adapters.mcp.hub.personal import personal_resource
-
     with pytest.raises(ValueError, match="^invalid personal resource$"):
         personal_resource(ROOT, "discord", "19", server)
 
@@ -154,8 +146,6 @@ def test_personal_address_rejects_invalid_server_names(server):
     ],
 )
 def test_personal_claims_reject_malformed_identity(field, value):
-    from daimon.adapters.mcp.hub.claims import decode_personal_claims
-
     assert decode_personal_claims({"upstream_claims": {**CLAIMS, field: value}}) is None
 
 
@@ -172,15 +162,11 @@ def test_personal_claims_reject_malformed_identity(field, value):
     ],
 )
 def test_personal_claims_reject_malformed_workspace(field, value):
-    from daimon.adapters.mcp.hub.claims import decode_personal_claims
-
     tenant = {**CLAIMS["tenants"][0], field: value}
     assert decode_personal_claims({"upstream_claims": {**CLAIMS, "tenants": [tenant]}}) is None
 
 
 def test_personal_claims_ignore_unrelated_outer_values():
-    from daimon.adapters.mcp.hub.claims import decode_personal_claims
-
     assert decode_personal_claims({}) is None
     assert decode_personal_claims({"upstream_claims": CLAIMS, "extra": []}) == HubIdentity(
         platform="discord",
