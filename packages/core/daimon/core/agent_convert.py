@@ -101,7 +101,7 @@ async def convert_agent_to_daimon(
     """Move the MA agent `name` to a Daimon record on `provider` (default: first keyed).
 
     Custom skills are copied into the records catalog as `account_id`'s, as if that
-    person had added them; with no person they are only listed.
+    person had added them; with no person (the CLI) into the team library.
     """
     if not subject.is_admin:
         raise UserFacingError("Only an admin can convert an agent.")

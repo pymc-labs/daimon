@@ -5243,7 +5243,7 @@ class NeutralSkillVersion(Base):
     display_title: Mapped[str]
     preview: Mapped[dict[str, Any]]
     zip_bytes: Mapped[bytes]
-    # Stamped by the catalog on insert, so a version stored before 0279 stays null (unknown).
+    # Stamped by the catalog on insert, so a version stored before 0282 stays null (unknown).
     created_at: Mapped[datetime | None] = mapped_column(default=func.now())
 
 

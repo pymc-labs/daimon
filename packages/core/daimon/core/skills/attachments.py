@@ -233,7 +233,9 @@ async def _detach_agents(
     Each agent is re-read before its update (`update_agent_with_version_retry`),
     and keeps its other skills at the versions it pins. A self-hosted agent's record
     is written as the account that owns it, or as the operator when no one does. Every
-    agent is checked before the first is changed.
+    agent's team is checked before the first is changed; a later failure (an owner
+    erased, a version conflict) leaves the agents before it detached, and a rerun
+    finishes the rest.
     """
     # Skills are workspace-wide, so a detach crosses tenants by design: the
     # agents come from an org-wide reference read, not the caller's tenant.
