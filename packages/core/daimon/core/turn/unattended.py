@@ -104,19 +104,21 @@ def is_provider_turn(admission: Admission) -> bool:
 
 
 @asynccontextmanager
-async def unattended_provider_origin(
+async def provider_origin(
     sessionmaker: async_sessionmaker[AsyncSession],
     admission: Admission,
     *,
     tenant_id: uuid.UUID,
     platform: str,
     thread_id: str,
+    attended: bool,
 ) -> AsyncIterator[TurnOriginRow]:
-    """An `attended=False` origin for a provider turn nobody watches, for its lifetime.
+    """An origin for a provider turn its caller registered none for, for its lifetime.
 
-    The MCP server judges each gated call by its origin (`origin.attended`), so
-    the call reaches the unattended verdict at once. Managed Agents turns keep
-    no origin: their session gate already decides.
+    The MCP server judges each gated call by its origin (`origin.attended`), so a
+    turn nobody watches reaches the unattended verdict at once, and a sealed or
+    read-only turn's credential binds to it. Managed Agents turns keep no origin:
+    their session gate already decides.
     """
     from daimon.core.stores.domain import Role
     from daimon.core.turn_origin import turn_origin
@@ -133,7 +135,7 @@ async def unattended_provider_origin(
         role=Role.USER,
         sender_foreign=admission.hold is not None,
         shared_channel=admission.shared_channel,
-        attended=False,
+        attended=attended,
     ) as origin:
         yield origin
 

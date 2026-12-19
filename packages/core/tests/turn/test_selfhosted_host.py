@@ -3038,6 +3038,63 @@ async def test_a_routine_runs_unattended_with_builtins_only_on_its_opt_in(
 
 
 @pytest.mark.parametrize("composed", ["memory"], indirect=True)
+async def test_a_sealed_reply_its_caller_gave_no_origin_runs_under_an_attended_one(
+    composed, monkeypatch
+):
+    """A person's sealed reply no adapter registered an origin for (a Discord wizard's
+    submit) runs under an attended origin of its own, which its read-only credential needs."""
+    from daimon.core.stores.tenants import get_tenant
+    from daimon.core.turn import run
+    from daimon.core.turn.outcomes import drain_outcomes
+    from daimon.core.turn_origin import current_execution_origin_id
+    from daimon.testing.factories import make_account
+
+    request, wire, _, _ = composed
+    async with request.deps.sessionmaker() as db, db.begin():
+        await make_account(db, tenant=await get_tenant(db, TENANT), id=ACCOUNT)
+    prepared = await prepare_selfhosted(
+        replace(request, admission=replace(request.admission, source_sealed=True))
+    )
+    made, origins = [], []
+    real = run.provider_origin
+
+    def recorded(*args, **kwargs):
+        made.append(kwargs["attended"])
+        return real(*args, **kwargs)
+
+    def scripted(call):
+        if call.method == "POST" and call.url.path == "/v0/turns":
+            origins.append(current_execution_origin_id.get())
+        return None
+
+    monkeypatch.setattr(run, "provider_origin", recorded)
+    wire.intercept = scripted
+
+    async def reseed():
+        return "hello"
+
+    outcome = await run_prepared_turn(
+        request.deps,
+        prepared,
+        tenant_id=TENANT,
+        platform="slack",
+        thread_id="thread",
+        external_user_id="caller",
+        user_message="hello",
+        lifecycle=RecordingLifecycle(),
+        cancel=asyncio.Event(),
+        reseed_user_message=reseed,
+        recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+        render_interval_s=0.01,
+        operation_key="no-caller-origin",
+    )
+    await drain_outcomes()
+    assert outcome.state.error is None, outcome.state.error
+    assert made == [True], "the origin is attended, as the reply is"
+    assert origins[0] is not None, "the reply runs under it"
+
+
+@pytest.mark.parametrize("composed", ["memory"], indirect=True)
 async def test_a_job_wake_runs_with_the_wake_policy_without_builtins(composed):
     """The job-finished wake takes Managed Agents' `wake` policy, not the job worker's."""
     from daimon.core.stores.domain import TaskContinuationRow

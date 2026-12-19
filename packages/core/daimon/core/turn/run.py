@@ -181,6 +181,7 @@ from daimon.core.turn.provider_actions import (
     ProviderActionRequester,
 )
 from daimon.core.turn.state import TurnState, extract_final_response
+from daimon.core.turn.template_mcp import origin_read_only
 from daimon.core.turn.termination import TerminationReason, termination_reason
 from daimon.core.turn.unattended import (
     dm_routine_sandbox,
@@ -188,10 +189,10 @@ from daimon.core.turn.unattended import (
     grant_owner_check,
     is_provider_turn,
     native_owner_gate,
+    provider_origin,
     refuse_ungated_confirmation,
     require_native_unattended_capabilities,
     session_gate,
-    unattended_provider_origin,
 )
 from daimon.core.turn.unattended_capabilities import (
     ServerTool,
@@ -2270,17 +2271,23 @@ async def run_prepared_turn_impl(
         with execution_origin(None):
             posture = confirmation
             async with contextlib.AsyncExitStack() as stack:
-                if origin_id is None and unattended and is_provider_turn(admission):
-                    # MCP reads `origin.attended` for every gated call: give this
-                    # provider turn an unattended origin of its own.
+                if (
+                    origin_id is None
+                    and (unattended or origin_read_only(admission))
+                    and is_provider_turn(admission)
+                ):
+                    # MCP reads `origin.attended` for every gated call, and a sealed or
+                    # read-only turn's credential binds to its origin: give such a provider
+                    # turn its caller registered none for (a wizard's submit) one of its own.
                     origin_id = (
                         await stack.enter_async_context(
-                            unattended_provider_origin(
+                            provider_origin(
                                 deps.sessionmaker,
                                 admission,
                                 tenant_id=tenant_id,
                                 platform=platform,
                                 thread_id=thread_id,
+                                attended=not unattended,
                             )
                         )
                     ).id

@@ -846,8 +846,9 @@ async def test_a_closed_environment_that_shares_the_setups_name_is_refused_too(
         ("open", "unrestricted", SELFHOSTED, True),
         ("e2e", None, SELFHOSTED, True),
         ("e2e", None, ModelRef(provider="openai", id="gpt-5"), True),
+        ("e2e", None, SELFHOSTED, False),
     ],
-    ids=["another open", "own", "own, dm_agent_"],
+    ids=["another open", "own", "own, dm_agent_", "own, no caller origin"],
 )
 async def test_a_sealed_channel_on_an_open_environment_replies(
     e2e: E2E,
@@ -858,7 +859,8 @@ async def test_a_sealed_channel_on_an_open_environment_replies(
     origin: bool,
 ) -> None:
     """Another environment the seal's rule confirmed open, or the setup's own, lets the reply
-    run to the end, its credential bound to the turn's origin."""
+    run to the end, its credential bound to the turn's origin; a reply its caller registered
+    no origin for (a Discord wizard's submit) runs under one of its own."""
     await _seal_channel_on(e2e, monkeypatch, name=name, network=network, model=model)
     e2e.pi.script(replying("Hi"))
     e2e.gateway.script([say("Hi")])

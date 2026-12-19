@@ -10,8 +10,8 @@ import pytest
 from daimon.core.stores.turn_origins import get_active_origin
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.unattended import (
+    provider_origin,
     require_native_unattended_capabilities,
-    unattended_provider_origin,
 )
 from daimon.core.turn.unattended_capabilities import UnattendedEntryPoint, capability_policy
 from daimon.testing.factories import make_account, make_tenant
@@ -135,8 +135,13 @@ async def test_unattended_provider_origin_is_unattended_and_removed_after(
             shared_channel=False,
         ),
     )
-    async with unattended_provider_origin(
-        db_session_factory, admission, tenant_id=tenant.id, platform="discord", thread_id="t"
+    async with provider_origin(
+        db_session_factory,
+        admission,
+        tenant_id=tenant.id,
+        platform="discord",
+        thread_id="t",
+        attended=False,
     ) as origin:
         assert not origin.attended, "the MCP gate must read this turn as unattended"
         assert (
