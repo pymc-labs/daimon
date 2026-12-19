@@ -549,7 +549,8 @@ async def test_real_pi_compacts_a_long_conversation_through_the_relay(tmp_path, 
     extras = '[[provider.model]]\nid = "up-model"\ncontext_window = 65536\n'
     full = Usage(input_tokens=60_000)  # past the window less what pi reserves
     async with pi_loop(tmp_path, monkeypatch, binary=binary, extras=extras) as (client, server, _):
-        long = say("word " * 20_000, usage=full)  # more than pi keeps unsummarized
+        # More than pi keeps unsummarized, in few stream chunks: each is a durable event.
+        long = say(("word" * 250 + " ") * 100, usage=full)
         server.script([long, say("summary-5e1f"), say("Done")])
         first = stream_events(await client.post("/v0/turns", json=pi_turn("start")))
         body = {**pi_turn("go on"), "turn_id": "turn-2", "idempotency_key": "key-2"}
