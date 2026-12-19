@@ -118,10 +118,10 @@ tool's file access counts them before a command, then each second of command
 time. A file grows only to the limit; over it, commands run with no room to write
 and file writes are refused until files are deleted, and a command still writing
 is stopped. Free space, read each second, sees what the count cannot (deleted files a
-command holds open): under 1 GiB free, a command whose disk keeps filling is stopped,
-whichever conversation filled it. Workspace setup (uploads, clones) runs under the
-same watch and fails with a setup error when stopped; at or over the limit, a message's
-files are refused, so uploads add at most one message's files past it. Output
+command holds open): under 1 GiB free, a command stops when it writes, or when a
+background process of its conversation does; a command that only reads runs on.
+Workspace setup (uploads, clones) runs under the same watch and fails with a setup
+error when stopped; at or over the limit, a message's files are refused, so uploads add at most one message's files past it. Output
 is bounded to 256 KiB with a truncation marker. Every command exit kills its process
 group, and turn cleanup kills any remaining processes of that session UID.
 
