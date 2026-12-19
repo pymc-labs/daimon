@@ -8,8 +8,6 @@ from urllib.parse import SplitResult, parse_qsl, unquote, urlencode, urlsplit, u
 
 import httpx
 
-import httpx
-
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
 #: GitHub's hosted MCP server, the URL an agent's `github` server is attached at.
