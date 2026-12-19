@@ -1661,6 +1661,30 @@ async def test_personal_key_confirmation_carries_the_database_deadline(
     assert confirmed.checked_at == checked_at
     assert confirmed.expires_monotonic == 101.5
     assert confirmed.sampled_at == 100.0
+    assert confirmed.expires_monotonic > 101.499999
+    assert not confirmed.expires_monotonic > 101.5
+
+    checked_at = dt.datetime(2026, 1, 30, 23, 59, 59, tzinfo=dt.UTC)
+    second = await mcp_auth.confirm_personal_read_key(
+        db_session,
+        settings=settings,
+        token=issued.token,
+        expected=issued.facts,
+    )
+    assert second is not None
+    assert second.facts == confirmed.facts and second.checked_at != confirmed.checked_at
+
+    from dataclasses import replace
+
+    assert (
+        await mcp_auth.confirm_personal_read_key(
+            db_session,
+            settings=settings,
+            token=issued.token,
+            expected=replace(issued.facts, jti=uuid.uuid4()),
+        )
+        is None
+    )
 
 
 async def test_personal_key_authenticates_bindings_before_reporting_eligibility(
@@ -1797,3 +1821,62 @@ async def test_personal_key_reports_signing_setup_separately(
             token=issued.token,
             expected=issued.facts,
         )
+
+
+async def test_personal_credential_cannot_be_used_for_an_agent_or_execution(
+    issued_personal_key,
+    db_session_factory,
+    monkeypatch,
+):
+    from daimon.core.mcp_auth import (
+        bind_execution_session,
+        personal_key_configuration,
+        validate_agent_mcp_token,
+    )
+    from daimon.core.turn_origin import current_execution_origin_id
+    from mux.contracts.ids import Scope
+
+    issued, settings = issued_personal_key
+    secret, _ = personal_key_configuration(settings)
+    owner = issued.facts.owner
+    scope = Scope(
+        tenant_id=str(owner.tenant_id),
+        account_id=str(owner.account_id),
+        principal_id=str(owner.principal_id),
+        authorization_id="example",
+    )
+    agent_id = uuid.uuid4()
+
+    def unexpected_transaction():
+        pytest.fail("the personal key reached execution lookup")
+
+    monkeypatch.setattr(db_session_factory, "begin", unexpected_transaction)
+    for chat_execution in (False, True):
+        with pytest.raises(ValueError, match="^invalid scoped agent token$"):
+            await validate_agent_mcp_token(
+                db_session_factory,
+                token=issued.token,
+                secret=secret,
+                scope=scope,
+                agent_id=agent_id,
+                now=issued.facts.created_at,
+                chat_execution=chat_execution,
+            )
+
+    async def bind():
+        return await bind_execution_session(
+            db_session_factory,
+            token=issued.token,
+            secret=secret,
+            scope=scope,
+            agent_id=agent_id,
+            now=issued.facts.created_at,
+        )
+
+    assert await bind() == issued.token
+    execution = current_execution_origin_id.set(uuid.uuid4())
+    try:
+        with pytest.raises(pyjwt.InvalidAudienceError):
+            await bind()
+    finally:
+        current_execution_origin_id.reset(execution)
