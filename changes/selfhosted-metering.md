@@ -1,7 +1,8 @@
-- **Self-hosted requests are billed when cut, failed or on your own key.** A
-  request cut off before it reported usage bills the gateway's record of it, or
-  an estimate from what it sent and received, even across a harness restart.
-  A request the gateway refused or never received bills nothing.
-  Side calls are billed the same way, an own-key request includes the
-  provider's charge, and a title on a model that thinks by default still comes
-  back.
+- **Self-hosted requests are billed when cut, failed, on your own key or as side calls.**
+  A request cut off by a stop, a reply limit, the deadline or a harness restart
+  bills the gateway's record of it, read for up to a minute, or else an estimate
+  from what was sent and received, marked as one. A slower record replaces the
+  estimate if it appears within a day. A request the gateway refused or never
+  received bills nothing. A side call whose answer is lost on the way back is
+  read again by its id, so its request is billed once and never sent twice. An
+  own-key request includes the provider's charge.
