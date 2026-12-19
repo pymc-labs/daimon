@@ -29,6 +29,7 @@ from daimon.adapters.discord.timer_delivery import ChannelAccess
 from daimon.adapters.scheduler.main import _build_fire  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.slack import direct_messages as slack_dms
 from daimon.adapters.slack.runtime import SlackRuntime
+from daimon.adapters.teams.runtime import TeamsRuntime
 from daimon.adapters.web.app import create_app
 from daimon.adapters.web.cookies import new_session_token, token_sha256
 from daimon.adapters.web.runtime import WebRuntime
@@ -58,6 +59,7 @@ from .drivers.slack_driver import (
     _extract_posted_texts,  # pyright: ignore[reportPrivateUsage]
     _register_slack_defaults,  # pyright: ignore[reportPrivateUsage]
 )
+from .drivers.teams_driver import TeamsDriver
 from .selfhosted_e2e import (
     CHANNEL,
     E2E,
@@ -180,6 +182,61 @@ async def test_a_slack_private_message_gets_a_self_hosted_reply(e2e: E2E) -> Non
 
     assert any("Hello in private" in text for text in posted), posted
     await billed_once(e2e, 100, 20)
+
+
+# Teams names its organisations and people by Entra id.
+ENTRA_TENANT, ENTRA_PERSON = str(uuid.UUID(int=1)), str(uuid.UUID(int=2))
+TEAMS_CHANNEL = "19:e2e@thread.tacv2"
+
+
+@pytest.fixture
+async def teams_e2e(
+    db_committing_engine: AsyncEngine,
+    db_clean: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[E2E]:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with selfhosted_e2e(
+        sm, tmp_path, monkeypatch, platform="teams", workspace_id=ENTRA_TENANT, person=ENTRA_PERSON
+    ) as kit:
+        yield kit
+
+
+@dataclass
+class SelfHostedTeams(TeamsDriver):
+    """The Teams service over the kit's turn parts; the Bot Framework API is faked."""
+
+    e2e: Any = None
+
+    def _runtime(self, *args: Any, **kwargs: Any) -> TeamsRuntime:
+        runtime = super()._runtime(*args, **kwargs)
+        deps = self.e2e.deps
+        runtime.settings.mcp = deps.mcp
+        return replace(runtime, turn_deps=deps, anthropic=deps.anthropic)
+
+    async def mention(self, text: str) -> list[str]:
+        return await self.dispatch_turn(
+            sessionmaker=self.e2e.sessionmaker,
+            router=MARouter(),
+            tenant_id=self.e2e.tenant_id,
+            workspace_id=ENTRA_TENANT,
+            channel_id=TEAMS_CHANNEL,
+            user_id=ENTRA_PERSON,
+            text=text,
+        )
+
+
+async def test_a_teams_channel_mention_gets_a_self_hosted_reply(teams_e2e: E2E) -> None:
+    teams_e2e.pi.script(replying("Hello on Teams"))
+    teams_e2e.gateway.script(
+        [say("Hello on Teams", usage=Usage(input_tokens=100, output_tokens=20))]
+    )
+
+    posted = await SelfHostedTeams(e2e=teams_e2e).mention("Say hello")
+
+    assert any("Hello on Teams" in text for text in posted), posted
+    await billed_once(teams_e2e, 100, 20)
 
 
 WEB_URL = "https://web.example.com"

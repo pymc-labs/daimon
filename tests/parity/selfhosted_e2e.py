@@ -296,9 +296,11 @@ async def selfhosted_e2e(
     *,
     platform: Platform = PLATFORM,
     workspace_id: str = WORKSPACE,
+    person: str = PERSON,
 ) -> AsyncIterator[E2E]:
     """The gateway, Daimon's MCP server and the harness on loopback, and a team on `platform`
-    set up as `daimon selfhosted init` leaves it, its catalog read from the harness."""
+    set up as `daimon selfhosted init` leaves it, its catalog read from the harness. `person`
+    is the member's id on `platform`."""
     database_url = os.environ["DAIMON_DATABASE__TEST_URL"]
     mcp_port, harness_port = _free_port(), _free_port()
     mcp = McpSettings.model_validate(
@@ -326,7 +328,7 @@ async def selfhosted_e2e(
         tenant = await make_tenant(db, platform=platform, workspace_id=workspace_id)
         account = await make_account(db, tenant=tenant)
         await make_platform_principal(
-            db, tenant=tenant, account=account, platform=platform, external_id=PERSON
+            db, tenant=tenant, account=account, platform=platform, external_id=person
         )
         await make_tenant_config(db, tenant=tenant, agent_name="e2e", environment_name="e2e")
         await set_funding_mode(db, tenant_id=tenant.id, funding_mode="prepaid")
