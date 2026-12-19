@@ -527,8 +527,9 @@ async def _selfhosted_template_models(
 
     revision = request.admission.backend_revision
     if not capability_preview:
-        on_loop = revision is not None and revision.profile == LOOP.profile_id
-        return (revision.model,) if on_loop and revision.model is not None else ()
+        if revision is None or revision.profile != LOOP.profile_id or revision.model is None:
+            return ()
+        return (revision.model,)
     async with request.deps.sessionmaker() as session:
         offer = await load_model_offer(
             session, request.tenant_id, settings=request.deps.settings, now=request.now()
