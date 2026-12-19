@@ -563,11 +563,17 @@ async def _resolve(
 ) -> str:
     key: _CacheKey = (tenant_id, kind, daimon_tag)
 
-    # 0. a name a Daimon record holds means the record.
+    # 0. a name a Daimon record holds means the record. With no Anthropic key there is
+    # nothing else: the defaults are seeded as records, then read again (as admission does).
     if records is not None:
         scope = resource_scope(tenant_id=str(tenant_id))
         if record := await named_record(records, scope, kind, daimon_tag):
             return record.ref.id
+        if not anthropic_configured(client):
+            await apply_callable()
+            if record := await named_record(records, scope, kind, daimon_tag):
+                return record.ref.id
+            raise MAResolverMissError(kind=kind, tenant_id=tenant_id, daimon_tag=daimon_tag)
 
     # 1. cached_id liveness probe
     if cached_id is not None:
