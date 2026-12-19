@@ -1345,6 +1345,20 @@ async def test_mention_check_at_creation_and_binding(
         )
 
 
+@pytest.fixture
+async def execution_origin_binding(origin_binding: _OriginBinding) -> _OriginBinding:
+    # The grant lock spans schemas, so workers racing these readers need separate grants.
+    grant = str(uuid.uuid4())
+    async with origin_binding.clock.sessions.begin() as db:
+        await db.execute(
+            update(TurnOrigin)
+            .where(TurnOrigin.id == origin_binding.predecessor.id)
+            .values(chat_session_id=grant)
+        )
+    origin_binding.grant = grant
+    return origin_binding
+
+
 async def _read_execution_origin(db, fixture, lock="none"):
     return await turn_origins.read_execution_origin(
         db,
@@ -1356,8 +1370,10 @@ async def _read_execution_origin(db, fixture, lock="none"):
 
 
 @pytest.mark.parametrize("lock", ["none", "share", "update"])
-async def test_execution_origin_counts_duplicates_before_eligibility(origin_binding, lock) -> None:
-    fixture = origin_binding
+async def test_execution_origin_counts_duplicates_before_eligibility(
+    execution_origin_binding, lock
+) -> None:
+    fixture = execution_origin_binding
     async with fixture.clock.sessions.begin() as db:
         await db.execute(
             update(TurnOrigin)
@@ -1393,10 +1409,10 @@ async def test_execution_origin_counts_duplicates_before_eligibility(origin_bind
 
 
 @pytest.mark.parametrize("order", ["reader-first", "writer-commit", "writer-rollback"])
-async def test_execution_grant_serializes_displacement(origin_binding, order) -> None:
+async def test_execution_grant_serializes_displacement(execution_origin_binding, order) -> None:
     from daimon.core.session_fence_retry import FenceUnavailable
 
-    fixture = origin_binding
+    fixture = execution_origin_binding
     sessions = fixture.clock.sessions
     async with asyncio.TaskGroup() as group, sessions() as reader, sessions.begin() as writer:
         if order == "reader-first":
@@ -1409,7 +1425,7 @@ async def test_execution_grant_serializes_displacement(origin_binding, order) ->
                 found = await _read_execution_origin(reader, fixture, "share")
                 assert isinstance(found, TurnOriginRow) and found.id == fixture.predecessor.id
             finally:
-                await reader.rollback()
+                await reader.commit()
             assert await bind == fixture.stamp
         else:
             assert await fixture.bind(writer) == fixture.stamp
@@ -1428,9 +1444,9 @@ async def test_execution_grant_serializes_displacement(origin_binding, order) ->
 
 @pytest.mark.parametrize("withdraw_mention", [True, False])
 async def test_execution_origin_refreshes_after_cached_read(
-    origin_binding, withdraw_mention
+    execution_origin_binding, withdraw_mention
 ) -> None:
-    fixture = origin_binding
+    fixture = execution_origin_binding
     async with fixture.clock.sessions() as reader:
         cached = await reader.get(TurnOrigin, fixture.predecessor.id)
         assert cached is not None and cached.direct_mention_message_id == "message-2"

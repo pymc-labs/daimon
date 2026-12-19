@@ -488,11 +488,37 @@ async def test_successor_cannot_spend_a_pinned_execution(
                     )
                 )
             if change == "displaced":
-                await db.execute(
-                    update(TurnOrigin).values(
-                        chat_session_id=None, lease_holder=None, lease_fence=None
-                    )
+                newer = await turn_origins.create_origin(
+                    db,
+                    tenant_id=pin.tenant_id,
+                    account_id=pin.account_id,
+                    platform="discord",
+                    parent_channel_id="11",
+                    thread_id="12",
+                    responder_ma_agent_id="agent-1",
+                    responder_name="agent-a",
+                    configuration_target_ma_agent_id=None,
+                    configuration_target_name=None,
+                    role=Role.USER,
+                    now=run.clock.now(),
+                    expires_at=run.clock.now() + timedelta(minutes=3),
+                    sender_foreign=False,
+                    shared_channel=False,
+                    public_thread=True,
+                    platform_message_id="14",
+                    direct_mention_message_id="14",
+                    mention_check=lambda: True,
                 )
+                assert await turn_origins.bind_origin_session(
+                    db,
+                    origin_id=newer.id,
+                    chat_session_id=pin.grant,
+                    attended=True,
+                    human_invocation=True,
+                    lease=run.lease,
+                    direct_mention_message_id="14",
+                    mention_check=lambda: True,
+                ) == (pin.grant, "worker-1", 1)
             if change in {"adopted", "resent"}:
                 await turn_origins.bind_origin_session(
                     db,
@@ -1159,6 +1185,7 @@ async def test_stop_revocation_refuses_with_live_execution(
     api = execution_api
     async with running_execution() as run:
         pin = (await run.identify(api)).pin
+        await run.set_origin(door_release_revision=7)
         async with run.sessions() as reader:
             cached = await reader.get(TurnOrigin, run.origin_id)
             before = (
@@ -1169,6 +1196,7 @@ async def test_stop_revocation_refuses_with_live_execution(
                 cached.platform_message_id,
                 cached.door_release_revision,
             )
+            assert before[-1] == 7
             await run.set_origin(direct_mention_message_id=None)
             with pytest.raises(api.ExecutionRefused, match="^invocation$"):
                 await api.identify_execution(reader, facts=run.credential)
