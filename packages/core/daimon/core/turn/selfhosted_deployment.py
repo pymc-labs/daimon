@@ -17,7 +17,7 @@ from daimon.core.turn.host_spend_cap import SpendGuard, spend_cap_notifier
 from daimon.core.turn.hosted_codec import SELFHOSTED
 from daimon.core.turn.isolated_chat import isolated_chat
 from daimon.core.turn.prepare import ProviderPreparationRequest
-from daimon.core.turn.selfhosted_host import HOST, SelfHostedHostRuntime
+from daimon.core.turn.selfhosted_host import HOST, SelfHostedHostRuntime, persisted_cursor
 from daimon.core.turn.web_search_sources import claude_searches, selfhosted_searches
 from mux.contracts.config import ConfigRevision
 from mux.contracts.ids import ResourceRef, Revision, Scope, SkillRef
@@ -677,9 +677,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             from daimon.core.stores.mux_state import PostgresStateStore
 
             store = request.deps.state_store or PostgresStateStore(request.deps.sessionmaker)
-            projection = await store.projection(session_id)
-            cursor = projection.cursor if projection is not None else ""
-            floor = int(cursor) if cursor.isdecimal() else 0
+            floor = await persisted_cursor(store, session_id)
             if active is not None:
                 baseline = await active.store.get_operation(
                     active.scope, active.operation_key + ":baseline:0"

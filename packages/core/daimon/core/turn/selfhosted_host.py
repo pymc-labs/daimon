@@ -186,6 +186,25 @@ def _left_out(losses: tuple[str, ...]) -> tuple[str, ...]:
     return (f"these files from before, because {reason}: {listed}",)
 
 
+async def persisted_cursor(store: StateStore, session_id: str) -> int:
+    """The highest harness sequence the session's record holds."""
+    projection = await store.projection(session_id)
+    if projection is None:
+        return 0
+    if projection.cursor.isdecimal():
+        return int(projection.cursor)
+    # A host notice can own the projection cursor; its local commit sequence
+    # is separate from the harness's native ordering domain.
+    after, highest = -1, 0
+    while events := await store.read_events(session_id, after=after):
+        for event in events:
+            cursor = event.native.cursor
+            if event.native.provider == "selfhosted" and cursor is not None and cursor.isdecimal():
+                highest = max(highest, int(cursor))
+        after = events[-1].sequence
+    return highest
+
+
 def driver(
     runtime: SelfHostedHostRuntime,
     revision: ConfigRevision,
@@ -212,25 +231,7 @@ def driver(
             or target.account_id != scope.account_id
         ):
             raise ScopeViolation(target.id, "persisted cursor requires the bound session")
-        projection = await store.projection(target.id)
-        if projection is None:
-            return 0
-        if projection.cursor.isdecimal():
-            return int(projection.cursor)
-        # A host notice can own the projection cursor; its local commit sequence
-        # is separate from the harness's native ordering domain.
-        after, highest = -1, 0
-        while events := await store.read_events(target.id, after=after):
-            for event in events:
-                cursor = event.native.cursor
-                if (
-                    event.native.provider == "selfhosted"
-                    and cursor is not None
-                    and cursor.isdecimal()
-                ):
-                    highest = max(highest, int(cursor))
-            after = events[-1].sequence
-        return highest
+        return await persisted_cursor(store, target.id)
 
     return SelfHostedDriver(
         cast(Transport, runtime.transport_factory(revision, scope)),
@@ -299,7 +300,9 @@ def _codec(request: TurnCodecRequest) -> TurnIO:
         spend_guard=runtime.spend_guard,
         message_key=active.operation_key,
         explicit_ask=runtime.explicit_ask,
-        history_cursor=runtime.history_cursor,
+        # Without its own cursor a reply starts past what the record holds, never at 0.
+        history_cursor=runtime.history_cursor
+        or (lambda ref: persisted_cursor(active.store, ref.id)),
         notice_loader=lambda session: skipped_skill_notice(
             session, runtime.skipped_notice() if runtime.skipped_notice is not None else ""
         ),

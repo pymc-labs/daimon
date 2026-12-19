@@ -694,6 +694,7 @@ async def test_turn_finalizer_runs_when_the_turn_raises(composed, monkeypatch, f
         (False, False, "routine_sandbox_unattended"),
         (False, False, "inspection_safety_off_unattended"),
         (False, False, "long_history"),
+        (False, False, "long_history_notice"),
         (False, False, "receipt_restart"),
         (False, False, "retained_skills"),
     ],
@@ -1462,7 +1463,9 @@ async def test_production_shell_admits_before_http_records_and_revokes(
     else:
         assert not pending.rows
 
-    async def persist_projection_cursor(cursor):
+    async def persist_projection_cursor(cursor, *events):
+        from mux.state.journal import JournalEntry
+
         store = mux_state.PostgresStateStore(request.deps.sessionmaker)
         slot = Slot(
             thread=ThreadRef(channel=REVISION.channel, thread_id=request.thread_id),
@@ -1472,8 +1475,9 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             slot, holder="fixture", turn_id="fixture", now=request.now(), ttl=timedelta(seconds=30)
         )
         try:
+            entries = tuple(JournalEntry(source_key=event.id, event=event) for event in events)
             await store.append_events(
-                prepared.session_ref, (), fence=lease, cursor=str(cursor), now=request.now()
+                prepared.session_ref, entries, fence=lease, cursor=str(cursor), now=request.now()
             )
         finally:
             await store.release_lease(lease)
@@ -1520,8 +1524,12 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         assert page.data[-1].type == "session.turn_ended"
         assert wire.posts == 1
 
-    if scenario == "long_history":
+    if scenario in ("long_history", "long_history_notice"):
         import time
+
+        from daimon.core.turn.selfhosted_state import message_event
+        from mux.contracts.actions import UserMessage
+        from mux.contracts.events import Event, NativeProvenance, TextPart
 
         # This checkpoint represents receipts already durably accounted for by
         # preceding invocations, including 1,000 separate model requests.
@@ -1546,7 +1554,26 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 )
         floor = len(wire.events)
         # Prior invocations saved their answers as well as accounting receipts.
-        await persist_projection_cursor(floor)
+        if scenario == "long_history":
+            await persist_projection_cursor(floor)
+        else:
+            # A host notice written last owns the projection cursor; the harness
+            # sequence stays on the record before it.
+            said = UserMessage(content=(TextPart(text="earlier"),))
+            await persist_projection_cursor(
+                floor, message_event(prepared.session_ref, said, "earlier", cursor=str(floor))
+            )
+            notice = Event(
+                id="host-notice",
+                session_id=prepared.session_ref.id,
+                sequence=0,
+                type="agent.message",
+                observed_at=request.now(),
+                authority="record",
+                payload={"item_id": "host-notice", "content": [], "complete": True},
+                native=NativeProvenance(provider="selfhosted", api_revision="host-notice"),
+            )
+            await persist_projection_cursor("host-notice", notice)
         async with request.deps.sessionmaker() as db, db.begin():
             await contexts.advance_replay_cursor(
                 db, tenant_id=TENANT, binding_id=binding.id, seq=floor
@@ -1589,6 +1616,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             call for call in requests if call.method == "GET" and call.url.path != "/v0/healthz"
         ]
         assert gets and all(int(call.url.params["after_seq"]) >= floor for call in gets)
+        assert all(int(call.url.params.get("replay_after_seq", floor)) >= floor for call in gets)
 
         # Recover the same invocation after a fresh runtime has already loaded
         # the later accounting checkpoint. Its saved baseline must still win.
