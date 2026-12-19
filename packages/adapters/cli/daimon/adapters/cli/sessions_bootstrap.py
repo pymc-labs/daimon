@@ -150,6 +150,7 @@ async def resolve_agent_and_environment(
                 door_names=door_names,
             ),
             cache=cache,
+            records=session_factory,
         )
     except MAResolverMissError as err:
         raise SessionBootstrapError(
@@ -171,6 +172,7 @@ async def resolve_agent_and_environment(
                 door_names=door_names,
             ),
             cache=cache,
+            records=session_factory,
         )
     except MAResolverMissError as err:
         raise SessionBootstrapError(

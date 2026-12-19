@@ -41,6 +41,7 @@ from mux.testing.drivers.anthropic.ma import (
     not_found_response,
     skill_response,
 )
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 # ---------------------------------------------------------------------------
 # Local helpers (inline construction per guideline:testing)
@@ -1078,6 +1079,42 @@ async def test_resolve_environment_finds_the_record_selfhosted_init_made_on_a_ke
     )
 
     assert out == made.ref.id
+
+
+async def test_resolve_agent_takes_the_record_a_name_holds_over_a_live_managed_agent(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    resolver_cache: ResolverCache,
+) -> None:
+    from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+    from daimon.testing.factories import make_account, make_tenant
+
+    from .stores.test_selfhosted_resources import agent_spec, scope
+
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    made = await SelfHostedAgents(db_session_factory).create(
+        scope(str(tenant.id), str(account.id)), agent_spec("aria"), key="convert"
+    )
+
+    def managed_agents(_r: httpx.Request, _m: re.Match[str]) -> httpx.Response:
+        raise AssertionError("a name a record holds never goes to Anthropic")
+
+    router = MARouter()
+    router.add("GET", r"/v1/agents", managed_agents)
+
+    out = await resolve_agent(
+        build_fake_anthropic(router.dispatch),
+        tenant_id=tenant.id,
+        daimon_tag="aria",
+        cached_id="ag_copy",  # a routine saved the Managed Agents copy's id before a convert
+        apply_callable=_noop_apply,
+        cache=resolver_cache,
+        records=db_session_factory,
+    )
+
+    assert out == made.ref.id, "the record, not the cached Managed Agents id"
 
 
 async def test_resolve_environment_archived_falls_through_to_tag_lookup(

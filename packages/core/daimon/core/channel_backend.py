@@ -87,7 +87,7 @@ from mux.contracts.config import (
 from mux.contracts.ids import PROVIDERS, ChannelRef, ModelRef, Provider, ThreadRef
 from mux.contracts.profile import SUPPORTED, Capability, Effort, Profile
 from mux.contracts.resources import AgentSpec
-from mux.errors import InvalidConfig, ProviderError, ScopeViolation, UnsupportedCapability
+from mux.errors import InvalidConfig, ScopeViolation, UnsupportedCapability
 from mux.profiles import (
     INLINE_REUSE,
     MANAGED_AGENTS,
@@ -261,7 +261,8 @@ async def answering_agent(
     """The agent that answers here, read locally as admission picks it: the thread's
     private copy or responder, else a Daimon record the name holds, else the name's own
     backend revision. None when no agent or no revision is found."""
-    from daimon.core.defaults.owned import owned_scope, resolve_owned_agent
+    from daimon.core.defaults.owned import owned_scope
+    from daimon.core.ma_resolver import named_record
     from daimon.core.scope import ScopeContext
     from daimon.core.stores.scoped_config_read import resolve
     from daimon.core.stores.thread_agent_bindings import get_binding
@@ -300,13 +301,10 @@ async def answering_agent(
         named = await agent_backends.current_by_name(
             session, tenant_id=tenant_id, agent_name=config.agent_name
         )
-    try:
-        record = await resolve_owned_agent(
-            sessionmaker, owned_scope(tenant_id, None), config.agent_name
-        )
-    except ProviderError as miss:
-        if miss.category != "not_found":
-            raise
+    record = await named_record(
+        sessionmaker, owned_scope(tenant_id, None), "agent", config.agent_name
+    )
+    if record is None:
         return AnsweringAgent(named.agent_id, daimon_record=False) if named else None
     return AnsweringAgent.of(tenant_id, record.ref.id)
 

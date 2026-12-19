@@ -604,6 +604,7 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
             door_names=settings.mcp_identity.door_names,
         ),
         cache=deps.resolver_cache,
+        records=sm,
     )
     async with sm() as scope_s:
         scoped = await resolve(
@@ -628,6 +629,7 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
             door_names=settings.mcp_identity.door_names,
         ),
         cache=deps.resolver_cache,
+        records=sm,
     )
     # The pin and channel isolation are checked again on the agent that
     # will actually run, by every name a pin can be keyed by, after

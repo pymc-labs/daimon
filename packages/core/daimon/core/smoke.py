@@ -161,6 +161,7 @@ async def run_smoke_check(
         cached_id=None,
         apply_callable=_apply,
         cache=resolver_cache,
+        records=session_factory,
     )
     on_stage(f"resolving environment tag={environment_tag!r}")
     resolved_environment_id = await resolve_environment(
@@ -170,6 +171,7 @@ async def run_smoke_check(
         cached_id=None,
         apply_callable=_apply,
         cache=resolver_cache,
+        records=session_factory,
     )
     on_stage(f"resolved agent_id={resolved_agent_id} environment_id={resolved_environment_id}")
 

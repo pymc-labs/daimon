@@ -19,12 +19,20 @@ from daimon.testing.factories import make_tenant, make_tenant_config
 from daimon.testing.workflows import make_settings
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ModelRef
-from mux.contracts.resources import AgentSpec, EnvironmentSpec
+from mux.contracts.resources import Agent, AgentSpec, Environment, EnvironmentSpec
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
-async def no_record(*_a: object) -> None:
-    return None
+async def make_records(
+    sm: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, agent: str, environment: str
+) -> tuple[Agent, Environment]:
+    scope = owned_scope(tenant_id, None)
+    model = ModelRef(provider="selfhosted", id="m")
+    made = await SelfHostedAgents(sm).create(scope, AgentSpec(name=agent, model=model), key="a")
+    native = {"harness_url": "https://harness.example/", "auth_ref": "HARNESS_TOKEN"}
+    config = ExtensionConfig(namespace="selfhosted.environment", version=1, value=native)
+    spec = EnvironmentSpec(name=environment, execution="self_hosted", native_config=config)
+    return made, await SelfHostedEnvironments(sm).create(scope, spec, key="e")
 
 
 @pytest.mark.parametrize(("agent", "healed"), [("aria", False), (None, True), ("default", True)])
@@ -44,7 +52,6 @@ async def test_agent_id_when_agent_is_missing_then_applies_defaults_only_for_the
 
     monkeypatch.setattr(lane_turn, "reconcile_tenant_defaults", reconcile)
     monkeypatch.setattr(lane_turn, "resolve_agent", resolve_agent)
-    monkeypatch.setattr(HeadlessLaneTurn, "_record_id", no_record)
     turn = HeadlessLaneTurn(
         SimpleNamespace(),  # type: ignore[arg-type]
         SimpleNamespace(),  # type: ignore[arg-type]
@@ -101,14 +108,7 @@ async def test_a_step_finds_the_daimon_records_its_names_hold_without_managed_ag
     await make_tenant_config(db_session, tenant=tenant, environment_name="box")
     await db_session.commit()
     sm = async_sessionmaker(bind=db_session.bind, expire_on_commit=False)
-    scope = owned_scope(tenant.id, None)
-    model = ModelRef(provider="selfhosted", id="m")
-    agent = await SelfHostedAgents(sm).create(scope, AgentSpec(name="aria", model=model), key="a")
-    native = {"harness_url": "https://harness.example/", "auth_ref": "HARNESS_TOKEN"}
-    config = ExtensionConfig(namespace="selfhosted.environment", version=1, value=native)
-    environment = await SelfHostedEnvironments(sm).create(
-        scope, EnvironmentSpec(name="box", execution="self_hosted", native_config=config), key="e"
-    )
+    agent, environment = await make_records(sm, tenant.id, "aria", "box")
     spec = parse_spec(
         {
             "schema": "daimon.workflow/v1",

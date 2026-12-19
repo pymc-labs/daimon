@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Final, Literal
+from typing import Final
 
 import structlog
 from anthropic import AsyncAnthropic
@@ -21,7 +21,6 @@ from daimon.core.authz import build_agent_ref
 from daimon.core.channel_changes import ChannelChangeRefused
 from daimon.core.config import Settings, get_repo_memory_settings
 from daimon.core.defaults.metadata import BUILTIN_AGENT_NAME
-from daimon.core.defaults.owned import resolve_owned_agent
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.discord_membership import open_discord_dm
 from daimon.core.dispatch_timeout import DispatchTimeoutSettings
@@ -60,7 +59,6 @@ from daimon.core.stores.domain import SandboxPin, pin_json
 from daimon.core.stores.file_uploads import workflow_output_title
 from daimon.core.stores.lead_intake import workflow_execution
 from daimon.core.stores.scoped_config_read import resolve
-from daimon.core.stores.selfhosted_resources import SelfHostedEnvironments
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.admission import Admission, AdmissionDenied
 from daimon.core.turn.deps import TurnDeps
@@ -91,7 +89,6 @@ from daimon.core.workflows.step_errors import Restart, classify_step_error
 from daimon.core.workflows.waits import step_title
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Scope
-from mux.errors import ProviderError
 from pydantic import TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -505,8 +502,6 @@ class HeadlessLaneTurn:
                     door_names=self.settings.mcp_identity.door_names,
                 )
 
-        if (record := await self._record_id(tenant_id, "agent", agent or default)) is not None:
-            return record
         return await resolve_agent(
             self.client,
             tenant_id=tenant_id,
@@ -514,6 +509,7 @@ class HeadlessLaneTurn:
             cached_id=None,
             apply_callable=apply,
             cache=self.resolver_cache,
+            records=self.sm,
         )
 
     async def targets(self, work: StepWork) -> tuple[str, str]:
@@ -541,30 +537,13 @@ class HeadlessLaneTurn:
                 default=self.deployment_default,
             )
         environment = node.environment if isinstance(node, CodeNode) else None
-        name = environment or scoped.environment_name or "default"
-        if (record := await self._record_id(run.tenant_id, "environment", name)) is not None:
-            return agent_id, record
         environment_id = await resolve_environment(
             self.client,
             tenant_id=run.tenant_id,
-            daimon_tag=name,
+            daimon_tag=environment or scoped.environment_name or "default",
             cached_id=None,
             apply_callable=heal,
             cache=self.resolver_cache,
+            records=self.sm,
         )
         return agent_id, environment_id
-
-    async def _record_id(
-        self, tenant_id: uuid.UUID, kind: Literal["agent", "environment"], name: str
-    ) -> str | None:
-        """The Daimon record `name` names, which Managed Agents never lists; None for none. A
-        name a record holds means the record, as a turn's admission reads it."""
-        scope = resource_scope(tenant_id=str(tenant_id))
-        try:
-            if kind == "agent":
-                return (await resolve_owned_agent(self.sm, scope, name)).ref.id
-            return (await SelfHostedEnvironments(self.sm).resolve(scope, name)).ref.id
-        except ProviderError as miss:
-            if miss.category != "not_found":
-                raise
-            return None

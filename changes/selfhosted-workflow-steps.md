@@ -1,4 +1,4 @@
-- **Workflow steps run on the team's own agents.** A workflow step whose agent is one
-  Daimon keeps itself, such as a self-hosted agent, runs on it with its environment. The
-  step used to fail looking for that agent at Anthropic, and on an install with no
-  Anthropic key every agent step failed that way.
+- **Workflow steps, routines and the CLI run on the team's own agents.** A name that
+  one of Daimon's own agents or environments holds, such as a self-hosted one, means that
+  one on every path: a workflow step, a routine, `daimon sessions` and `daimon smoke`.
+  These used to look for it at Anthropic and fail, or run an older copy kept there.
