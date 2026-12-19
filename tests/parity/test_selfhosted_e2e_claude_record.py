@@ -16,8 +16,12 @@ from daimon.core.authz import Place, Subject
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.config import load_settings
 from daimon.core.mcp_oauth import discovery
+from daimon.core.model_switch import SwitchRefusal
 from daimon.core.scope import ChannelScopeRef, ScopeContext
 from daimon.core.stores import scoped_config_write
+from daimon.core.thread_model_flow import build_thread_pick
+from daimon.core.thread_model_switch import pick_thread
+from daimon.core.thread_models import conversation_key
 from daimon.core.turn.admission import capture_backend_source
 from daimon.testing.builders import skill_listed
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -35,6 +39,7 @@ from .selfhosted_e2e import (
     PERSON,
     PLATFORM,
     PROMPT,
+    THREAD,
     replying,
     selfhosted_e2e,
 )
@@ -185,4 +190,29 @@ async def test_a_claude_agent_in_a_channel_pinned_to_a_self_hosted_model_replies
             channel_ref(e2e.tenant_id, PLATFORM, CHANNEL),
             BackendConfig(backend="selfhosted", profile="selfhosted.loop", model=MODEL),
         )
+    await _replies_with_its_tools(e2e)
+
+
+async def test_a_claude_agent_whose_thread_is_switched_to_a_self_hosted_model_replies_with_its_tools(
+    e2e: E2E,
+) -> None:
+    thread = conversation_key(channel_id=CHANNEL, thread_id=THREAD, is_dm=False)
+    assert thread is not None
+    settings = e2e.deps.settings or load_settings()
+    pick = await build_thread_pick(
+        turn_deps=e2e.deps,
+        sessionmaker=e2e.sessionmaker,
+        anthropic=e2e.deps.anthropic,
+        settings=settings,
+        default=e2e.deps.deployment_default,
+        tenant_id=e2e.tenant_id,
+        platform=PLATFORM,
+        user_id=PERSON,
+        admin=True,
+        channel_id=CHANNEL,
+        conversation_id=thread,
+    )
+    assert pick is not None
+    done = await pick_thread(pick, f"selfhosted:{MODEL}", thread_id=thread, admin=True)
+    assert not isinstance(done, SwitchRefusal), done
     await _replies_with_its_tools(e2e)
