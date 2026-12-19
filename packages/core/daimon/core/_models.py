@@ -1682,6 +1682,41 @@ class PrivacySessionDelete(Base):
     created_at: Mapped[TsNow]
 
 
+class ErasureWork(Base):
+    """Receiver work and unconfirmed closures survive account and tenant deletion."""
+
+    __tablename__ = "erasure_work"
+    __table_args__ = (
+        CheckConstraint(
+            "op IN ('preview', 'erase')",
+            name="ck_erasure_work_op",
+        ),
+        CheckConstraint(
+            """(
+                account_id IS NOT NULL
+                AND acknowledged_by IS NULL
+                AND acknowledged_at IS NULL
+            ) OR (
+                account_id IS NULL
+                AND acknowledged_by IS NOT NULL
+                AND btrim(acknowledged_by) <> ''
+                AND acknowledged_at IS NOT NULL
+            )""",
+            name="ck_erasure_work_acknowledgement",
+        ),
+    )
+
+    request_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    account_id: Mapped[uuid.UUID | None]
+    workspace: Mapped[str]
+    server: Mapped[str]
+    issuer: Mapped[str]
+    origin: Mapped[str]
+    op: Mapped[str]
+    acknowledged_by: Mapped[str | None]
+    acknowledged_at: Mapped[datetime | None]
+
+
 class RetentionRun(Base):
     """When a retention rule last started and last finished, so a restart does not rerun it."""
 
