@@ -5,7 +5,8 @@
   bills that bound, logs a warning and counts under `capped_calls` in
   `daimon usage turns`. A free model bills only the infrastructure
   cost. With no cost reported, the frozen price bills: cache writes with no
-  listed rate at the input rate, and a search with no listed rate stays pending.
+  listed rate at the input rate; a search with no listed rate stays pending, or
+  bills 0.05 USD in an estimate.
   A request the gateway never reports bills the harness's estimate at the
   frozen price, marked as an estimate wherever a cost is shown (the footer, the
   billing panel, the credits page, agent and channel lists, allowances, credit
