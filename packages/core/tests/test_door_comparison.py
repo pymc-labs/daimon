@@ -79,12 +79,12 @@ def settings():
     return _settings(additional=(_SIBLING, _ORDINARY_RELAY))
 
 
-def _slot(registration, *, sibling=False, scoped=False):
+def _slot(registration, *, sibling=False):
     return DoorSlot(
         name=registration.name,
         digest=registration.digest,
         local_url=registration.local_url,
-        channel_scoped=scoped,
+        channel_scoped=False,
         credential_id="credential-2" if sibling else "credential-1",
         first_jti=str(_SIBLING_JTI if sibling else _FIRST_JTI),
     )
@@ -792,22 +792,16 @@ def test_relay_scope_clear_proves_each_effective_exclusion(settings, snapshot, c
     scoped_snapshot = paired.model_copy(
         update={
             "door_mount": mount.model_copy(
-                update={"slots": (*mount.slots, _slot(scoped_sibling, sibling=True, scoped=True))}
+                update={"slots": (*mount.slots, _slot(scoped_sibling, sibling=True))}
             )
         }
     )
     cases.append((scoped_settings, scoped_snapshot, saved, effective, False))
 
     for config, recorded, template, returned, expected in cases:
-        arrays = (
-            template.mcp_servers,
-            template.tools,
-            returned.agent.mcp_servers,
-            returned.agent.tools,
-        )
-        before = tuple(tuple(entries or ()) for entries in arrays)
+        before = (template.model_dump(warnings=False), returned.model_dump(warnings=False))
         assert relay_scope_clear(config, recorded, template, returned) is expected
-        assert tuple(tuple(entries or ()) for entries in arrays) == before
+        assert (template.model_dump(warnings=False), returned.model_dump(warnings=False)) == before
 
     absent_target = _with_pairs(sibling)
     assert relay_scope_clear(settings, paired, saved, absent_target) is True
@@ -821,23 +815,12 @@ def test_relay_scope_clear_proves_each_effective_exclusion(settings, snapshot, c
         is False
     )
     assert relay_scope_clear(settings, paired, saved, effective) is True
+    no_connections = DoorConnections(frozenset(), frozenset())
+    assert ordinary_connections_clear(effective, saved, target, "summary", no_connections) is True
+    overlapping = replace(target.registration, upstream_url=sibling.registration.local_url)
     assert (
         ordinary_connections_clear(
-            effective,
-            saved,
-            target,
-            "summary",
-            DoorConnections(frozenset(), frozenset({sibling.registration.local_url})),
-        )
-        is True
-    )
-    assert (
-        ordinary_connections_clear(
-            effective,
-            saved,
-            sibling,
-            "breakdown",
-            DoorConnections(frozenset(), frozenset({sibling.registration.local_url})),
+            effective, saved, DoorChoice(overlapping, target.reads), "summary", no_connections
         )
         is False
     )
