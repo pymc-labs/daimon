@@ -16,7 +16,7 @@ The cost of an agent chat conversation, a web chat reply, a long job, a workflow
 
 Thread titles, reply checks and owner notices run on the setup's side-call model; each is checked against the balance and limits first and billed as one request. See [the self-hosted harness](self-hosted-harness.md#know-the-limits).
 
-A request the harness never reports bills its estimate, marked, once the scheduler stops reading it. Without an estimate it stays pending, never recorded as zero. A gateway that keeps records, such as OpenRouter, settles an estimate to the recorded cost if that record appears within a day; any other estimate is final. Use `daimon usage pending <tenant-uuid> --limit 1000 --json` to review usage that still needs reconciliation. Add `--cursor <next-cursor>` to read another page. The command is read-only.
+A request the harness never reports bills its estimate, marked, once the scheduler stops reading it. Without an estimate it stays pending, never recorded as zero. A gateway that keeps records, such as OpenRouter, settles an estimate to the recorded cost if the harness named its generation and that record appears within a day; any other estimate is final. Use `daimon usage pending <tenant-uuid> --limit 1000 --json` to review usage that still needs reconciliation. Add `--cursor <next-cursor>` to read another page. The command is read-only.
 
 ## The gates
 

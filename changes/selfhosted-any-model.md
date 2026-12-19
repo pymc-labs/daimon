@@ -10,7 +10,8 @@
   gateway never reports bills the harness's estimate at the frozen price, marked
   as an estimate wherever a cost is shown (the footer, the billing panel, the
   credits page, agent and channel lists, allowances, credit reports, `daimon
-  usage turns`), replaced by the exact report if it appears within a day. Usage
+  usage turns`), replaced by the gateway's record if the harness named its generation and the
+  record appears within a day. Usage
   reported after its reply ended bills that reply's person, and the scheduler
   reads every request, even one run after the reply's last read failed or in a
   reply nobody pays for, when nobody writes again; the cost of an agent chat
