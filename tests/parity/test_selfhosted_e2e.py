@@ -793,10 +793,10 @@ async def _seal_channel_on(
         "networking": {"type": network},
         "packages": {tool: [] for tool in ("apt", "cargo", "gem", "go", "npm", "pip")},
     }
-    if network == "limited":
+    if network in ("limited", "limited to hosts"):
         config["networking"] = {
             "type": "limited",
-            "allowed_hosts": [],
+            "allowed_hosts": ["example.com"] if network == "limited to hosts" else [],
             "allow_mcp_servers": False,
             "allow_package_managers": False,
         }
@@ -819,6 +819,19 @@ async def test_a_sealed_channel_on_a_closed_environment_refuses_a_pinned_agent(
     sealed channel whose own environment is closed never confirmed that network, so the reply
     is refused."""
     await _seal_channel_on(e2e, monkeypatch, name="locked", network="limited")
+
+    with pytest.raises(AdmissionDenied) as refused:
+        await e2e.reply("Hello")
+
+    assert refused.value.cause == "network_limits"
+    assert not e2e.gateway.requests
+
+
+async def test_a_sealed_channel_on_an_environment_limited_to_hosts_is_refused(
+    e2e: E2E, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Allowed hosts are not the host's whole network, which the reply runs on."""
+    await _seal_channel_on(e2e, monkeypatch, name="locked", network="limited to hosts")
 
     with pytest.raises(AdmissionDenied) as refused:
         await e2e.reply("Hello")
