@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import hashlib
+from collections import deque
 
+import httpx
 from daimon.core.memory_carry import (  # pyright: ignore[reportPrivateUsage]
     CarriedMemory,
     _copy_store,
 )
-from daimon.core.memory_store import MemoryRecord
+from daimon.core.memory_store import AnthropicMemoryStore, MemoryRecord
+from daimon.core.mux_backend import resource_scope
+from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
 
 
 class Store:
@@ -76,3 +80,13 @@ async def test_the_second_pass_replaces_its_own_unedited_copy() -> None:
 
     await _copy_store(source, target, "shared", CarriedMemory(), retire)
     assert target.files == {"/a.md": "two"}
+
+
+async def test_a_create_that_loses_the_race_for_a_path_on_anthropic_says_so() -> None:
+    taken = httpx.Response(409, json={"type": "error", "error": {"type": "conflict_error"}})
+    transport = ScriptedTransport(
+        deque([ScriptedReply("POST", "/v1/memory_stores/store/memories", taken)] * 3)
+    )
+    async with transport.client() as client:
+        store = AnthropicMemoryStore(client, "store", resource_scope(tenant_id="1"))
+        assert await store.create("/a.md", "one") is False

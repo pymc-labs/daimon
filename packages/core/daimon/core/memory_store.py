@@ -106,7 +106,10 @@ class AnthropicMemoryStore:
         return memory.content or ""
 
     async def create(self, path: str, content: str) -> bool:
-        await create_memory(self._client, self.id, path, content, scope=self._scope)
+        try:
+            await create_memory(self._client, self.id, path, content, scope=self._scope)
+        except anthropic_errors.ConflictError:
+            return False  # the path was taken in the meantime
         return True
 
     async def update(self, record: MemoryRecord, content: str) -> bool:
