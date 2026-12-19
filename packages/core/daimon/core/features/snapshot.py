@@ -104,9 +104,11 @@ def _memory_store_set_up(settings: Settings, agent_id: str | None) -> bool:
     """One memory per agent, whatever model replies: a self-hosted agent's is in Daimon's own
     database, any other agent's with Anthropic, so it needs the Anthropic key. With no agent
     named, every agent the install can reach has one: without the key, only self-hosted ones."""
-    return (
-        agent_id is None or keeps_daimon_memory(agent_id) or settings.anthropic.api_key is not None
-    )
+    if settings.anthropic.api_key is not None:
+        return True
+    if agent_id is None:
+        return deployment_on(settings, "selfhosted_harness", "*")
+    return keeps_daimon_memory(agent_id)
 
 
 _SETUP: Final[Mapping[Requirement, Callable[[Settings], bool]]] = {
