@@ -20,18 +20,31 @@ refresh).
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Callable, Mapping
+from typing import Any, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
-from daimon.adapters.mcp.hub.claims import encode_hub_claims
+from daimon.adapters.mcp.hub.claims import (
+    encode_hub_claims,
+    valid_platform_user_id,
+    valid_workspace_id,
+)
+from daimon.adapters.mcp.hub.personal import (
+    BindableHubOAuthProxy,
+    PersonalBinding,
+    personal_identity_response,
+    personal_login_for_grant,
+    previous_refresh_identity,
+)
 from daimon.core.hub_identity import resolve_hub_tenants
 from daimon.core.platform_sign_in import SLACK_TOKEN_URL, exchange_slack_user_code
 from daimon.core.slack_oauth import SLACK_USER_SCOPES
 from fastmcp.server.auth import AccessToken, TokenVerifier
-from fastmcp.server.auth.oauth_proxy import OAuthProxy
 from key_value.aio.protocols import AsyncKeyValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from mcp.server.auth.provider import TokenError
 
 SLACK_AUTHORIZE_URL = "https://slack.com/oauth/v2/authorize"
 SLACK_AUTH_TEST_URL = "https://slack.com/api/auth.test"
@@ -39,26 +52,62 @@ SLACK_AUTH_TEST_URL = "https://slack.com/api/auth.test"
 _FALLBACK_EXPIRY_S = 30 * 24 * 60 * 60
 
 
+async def _slack_auth_test(http: httpx.AsyncClient, token: str) -> httpx.Response:
+    return await http.post(SLACK_AUTH_TEST_URL, headers={"Authorization": f"Bearer {token}"})
+
+
+async def _personal_slack_proof(
+    http: httpx.AsyncClient, *, access_token: str
+) -> tuple[str, str, object] | None:
+    def read_proof(body: object) -> tuple[str, str, object]:
+        proof = cast("Mapping[str, object]", body)
+        user_id, team_id = proof.get("user_id"), proof.get("team_id")
+        if not valid_platform_user_id(user_id) or not valid_workspace_id(team_id):
+            raise ValueError
+        return user_id, team_id, proof.get("team")
+
+    return await personal_identity_response(
+        "slack",
+        http.post(
+            SLACK_AUTH_TEST_URL,
+            headers={"Authorization": f"Bearer {access_token}"},
+            follow_redirects=False,
+        ),
+        read_proof,
+    )
+
+
 class SlackTokenVerifier(TokenVerifier):
-    def __init__(self, *, http_client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        http_client: httpx.AsyncClient | None = None,
+        binding: Callable[[], PersonalBinding | None] | None = None,
+    ) -> None:
         super().__init__()
         self._http = http_client or httpx.AsyncClient(timeout=10.0)
+        self._binding = binding
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        response = await self._http.post(
-            SLACK_AUTH_TEST_URL, headers={"Authorization": f"Bearer {token}"}
-        )
-        if response.status_code != 200:
-            return None
-        body = response.json()
-        if not body.get("ok"):
-            return None
+        if self._binding is not None and self._binding() is not None:
+            proof = await _personal_slack_proof(self._http, access_token=token)
+            if proof is None:
+                return None
+            user_id, team_id, _ = proof
+        else:
+            response = await _slack_auth_test(self._http, token)
+            if response.status_code != 200:
+                return None
+            body = response.json()
+            if not body.get("ok"):
+                return None
+            user_id, team_id = str(body["user_id"]), str(body["team_id"])
         return AccessToken(
             token=token,
             client_id="slack",
             scopes=[],
             expires_at=None,
-            claims={"sub": str(body["user_id"]), "team_id": str(body["team_id"])},
+            claims={"sub": user_id, "team_id": team_id},
         )
 
 
@@ -96,7 +145,7 @@ class _SlackTokenClient:
         return lifted
 
 
-class SlackHubProvider(OAuthProxy):
+class SlackHubProvider(BindableHubOAuthProxy):
     def __init__(
         self,
         *,
@@ -115,7 +164,9 @@ class SlackHubProvider(OAuthProxy):
             upstream_token_endpoint=SLACK_TOKEN_URL,
             upstream_client_id=client_id,
             upstream_client_secret=client_secret,
-            token_verifier=SlackTokenVerifier(http_client=self._http),
+            token_verifier=SlackTokenVerifier(
+                http_client=self._http, binding=lambda: self.personal_binding
+            ),
             base_url=base_url,
             forward_pkce=False,
             client_storage=client_storage,
@@ -141,6 +192,47 @@ class SlackHubProvider(OAuthProxy):
         )
 
     async def _extract_upstream_claims(self, idp_tokens: dict[str, Any]) -> dict[str, Any] | None:
+        binding = self.personal_binding
+        previous = previous_refresh_identity()
+        if binding is not None and previous is not None:
+            access_token = idp_tokens.get("access_token")
+            if not isinstance(access_token, str) or not access_token:
+                raise TokenError("invalid_grant", "Sign in to Daimon again.")
+            proof = await _personal_slack_proof(self._http, access_token=access_token)
+            if proof is None:
+                raise TokenError("invalid_grant", "Sign in to Daimon again.")
+            user_id, team_id, name = proof
+        elif binding is not None:
+            team = idp_tokens.get("team")
+            authed_user = idp_tokens.get("authed_user")
+            if not isinstance(team, Mapping) or not isinstance(authed_user, Mapping):
+                raise TokenError("invalid_grant", "Sign in to Daimon again.")
+            raw_team, raw_user = (
+                cast("Mapping[str, object]", team),
+                cast("Mapping[str, object]", authed_user),
+            )
+            team_id, user_id = raw_team.get("id"), raw_user.get("id")
+            if not valid_platform_user_id(team_id) or not valid_platform_user_id(user_id):
+                raise TokenError("invalid_grant", "Sign in to Daimon again.")
+            name = raw_team.get("name")
+        else:
+            return await self._ordinary_claims(idp_tokens)
+        identity = await personal_login_for_grant(
+            binding.sessions,
+            binding.resource,
+            platform_user_id=user_id,
+            workspaces=[(team_id, name)],
+            previous=previous,
+        )
+        if identity is None:
+            raise TokenError("invalid_grant", "Sign in to Daimon again.")
+        return encode_hub_claims(
+            platform=identity.platform,
+            platform_user_id=identity.platform_user_id,
+            tenants=identity.tenants,
+        )
+
+    async def _ordinary_claims(self, idp_tokens: dict[str, Any]) -> dict[str, Any]:
         team: dict[str, Any] = idp_tokens.get("team") or {}
         authed_user: dict[str, Any] = idp_tokens.get("authed_user") or {}
         team_id = str(team["id"])
