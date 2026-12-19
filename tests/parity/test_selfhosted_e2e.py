@@ -189,7 +189,11 @@ def steered(e2e: E2E) -> list[str]:
 async def test_a_message_sent_while_a_reply_runs_reaches_the_loop_once(
     e2e: E2E, with_file: bool
 ) -> None:
-    e2e.pi.script([PROMPT, ASK, {"expect": "steer"}, *replying("Both")[2:]])
+    """pi takes the message into the running reply, which answers both and ends as any
+    finished reply does: no Stopped notice, one bill, and the next reply leaves it be."""
+    took = {"role": "user", "content": [{"type": "text", "text": "{prompt}"}]}
+    started = {"emit": {"type": "message_start", "message": took}}
+    e2e.pi.script([PROMPT, ASK, {"expect": "steer"}, started, *replying("Both")[2:]])
     e2e.gateway.script([say("Working")])
     notes = WorkspaceFile("notes.txt", 5, kept(b"notes"), "text/plain")
 
@@ -205,11 +209,14 @@ async def test_a_message_sent_while_a_reply_runs_reaches_the_loop_once(
 
     assert reply.outcome.state.error is None
     assert [state.termination for state in reply.lifecycle.terminal_success] == [
-        TerminationReason.INTERRUPTED
+        TerminationReason.COMPLETED
     ]
+    assert "Both" in reply.text
     [message] = steered(e2e)
     assert "Also this" in message
     assert bool(list(e2e.home.rglob("notes.txt"))) is with_file
+    assert await steering.took("m2")
+    assert len(e2e.gateway.requests) == len(await e2e.ledger()) == 1
 
 
 async def test_a_file_goes_in_and_an_output_file_comes_back(e2e: E2E) -> None:

@@ -940,6 +940,8 @@ class SelfHostedTurnIO(HostedTurnIO):
         #: A worker's approval as the reply shows it, to its thread and own call id.
         self._worker_calls: dict[str, tuple[str, str]] = {}
         self._after = 0
+        #: Steered messages journaled; asking again after the turn ended writes nothing.
+        self._steers_recorded: set[str] = set()
 
     async def _history(self) -> list[Event]:
         # A single model turn can exceed thousands of journal records. Advance
@@ -1000,8 +1002,9 @@ class SelfHostedTurnIO(HostedTurnIO):
         receipt = await self._backend.events.send(
             self._scope, self._session, (message,), key=key, expected_turn=self._root
         )
-        if receipt.status in ("queued", "processed"):
+        if receipt.status in ("queued", "processed") and key not in self._steers_recorded:
             await self._record_message(message, "steer:" + key)
+            self._steers_recorded.add(key)
         return receipt.status
 
     async def _record_message(self, message: UserMessage, key: str) -> None:

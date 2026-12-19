@@ -329,6 +329,51 @@ async def test_a_selfhosted_reply_steers_into_its_own_turn_only(monkeypatch):
     assert cancels == ["root"], "a turn its own Stop ended is not cancelled again"
 
 
+async def test_a_steer_the_loop_took_is_taken_though_its_turn_ended_first(monkeypatch):
+    """Settling asks again after the turn ended and gave up its journal: the message is
+    journaled once, while queued, and reads as taken, so the next reply leaves it be."""
+    recorded: list[str | None] = []
+    answers = ["queued", "processed"]
+
+    class Journal:
+        async def record(self, session, event, *, source_key=None):
+            if recorded:
+                raise RuntimeError("the turn no longer holds its journal")
+            recorded.append(source_key)
+
+    class Events:
+        async def send(self, scope, session, events, *, key, expected_turn=None):
+            status = answers.pop(0) if len(answers) > 1 else answers[0]
+            return SendReceipt(operation_id=key, status=status, input_ids=(key,))
+
+    async def accepted(self, *args, **kwargs):
+        pass
+
+    monkeypatch.setattr(HostedTurnIO, "send", accepted)
+    session = ResourceRef(
+        id="s",
+        kind="session",
+        provider="selfhosted",
+        account_scope_id="t",
+        tenant_id="t",
+        account_id="a",
+    )
+    backend = SimpleNamespace(
+        events=Events(), capabilities=lambda: SimpleNamespace(profile_id="selfhosted.loop")
+    )
+    scope = Scope(tenant_id="t", account_id="a", principal_id="p", authorization_id="z")
+    io = SelfHostedTurnIO(
+        cast(Any, backend), scope, session, persistence=cast(Any, Journal()), root_turn_id="r"
+    )
+    reply = steering.begin()
+    steering.bind("ann", "s", profile="selfhosted.loop")
+    await io.send([])
+    assert await steering.offer(reply, "ann", "also this", "m1")
+    io._terminal = "completed"
+    await steering.settle(reply)
+    assert await steering.took("m1") and recorded == ["selfhosted:message:steer:m1"]
+
+
 async def test_settling_cuts_a_slow_offer_without_cancelling_its_caller(monkeypatch):
     """A reply that settles while a steered message's files still load leaves that message to
     the next reply; the chat handler that offered it runs on, uncancelled."""
