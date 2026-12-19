@@ -21,7 +21,7 @@ from daimon.core.host_memory import (
     choose_store,
     replace_once,
 )
-from daimon.core.memory_store import selfhosted_store
+from daimon.core.memory_store import SelfHostedMemoryStore, selfhosted_store
 from daimon.core.stores import selfhosted_memory
 from daimon.core.stores.agent_memory_stores import (
     get_channel_memory_store_id,
@@ -251,6 +251,40 @@ async def test_host_memory_when_daimon_store_full_or_nul_then_refused(
     with pytest.raises(HostMemoryError, match="at most 10 bytes"):
         await memory.str_replace("/a.md", "5", "567890!")
     assert await memory.str_replace("/a.md", "5", "0") == "Updated /a.md.", "a write within caps"
+
+
+async def test_host_memory_over_its_caps_takes_writes_that_do_not_grow_it_until_archived(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A store a convert carried over its caps keeps working; once a convert archives it,
+    nothing more is written to it."""
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    place = _place(tenant.id, daimon_memory=True)
+    memory = HostMemory(None, db_session_factory, place, "shared")
+    await memory.create("/a.md", "12345")
+    await memory.create("/b.md", "678")
+    monkeypatch.setattr(selfhosted_memory, "MAX_STORE_MEMORIES", 1)
+    monkeypatch.setattr(selfhosted_memory, "MAX_STORE_BYTES", 5)
+    with pytest.raises(HostMemoryError, match="at most 1 files"):
+        await memory.create("/c.md", "x")
+    with pytest.raises(HostMemoryError, match="at most 5 bytes"):
+        await memory.str_replace("/b.md", "8", "89")
+    assert await memory.str_replace("/b.md", "8", "") == "Updated /b.md.", "it shrinks"
+    assert await memory.delete("/b.md") == "Deleted /b.md."
+    async with db_session_factory.begin() as session:
+        store_id = await selfhosted_memory.get_store_id(
+            session, tenant_id=tenant.id, agent_id=place.agent_id, scope=SHARED_SCOPE
+        )
+        assert store_id is not None
+        await selfhosted_memory.archive_store(session, tenant_id=tenant.id, store_id=store_id)
+    store = SelfHostedMemoryStore(db_session_factory, tenant.id, store_id)
+    with pytest.raises(selfhosted_memory.MemoryWriteRefused, match="moved with its agent"):
+        await store.create("/c.md", "x")
+    with pytest.raises(selfhosted_memory.MemoryWriteRefused, match="moved with its agent"):
+        await store.delete((await store.records())[0])
 
 
 async def test_host_memory_when_personal_then_unreachable_from_other_people_and_channels(

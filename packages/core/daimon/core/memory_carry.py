@@ -7,17 +7,21 @@ move to or from self-hosted changes where the memory is kept, so `carry_memory` 
 store, shared, personal and channel, into the same kind of store on the new side, reads
 what it wrote back, and only then retires the old one: an Anthropic shared or channel store
 is archived, a personal one deleted, and a Daimon store stamped archived (a person's is still
-erased with them). A failure part-way retires nothing not yet copied, and a rerun finishes
+erased with them). A store is retired only while a listing taken as it retires shows nothing
+left to copy; a Daimon store is listed under its archive's row lock, after which no write
+lands (`check_room`). A failure part-way retires nothing not yet copied, and a rerun finishes
 it. The new record may write between runs: a path the new store already holds with the same
-content is kept as is; with other content both are kept, the old one beside it.
+content is kept as is; with other content both are kept, the old one beside it. The copy is
+not capped: a store over the new side's caps still takes writes that do not grow it.
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass, field
+from functools import partial
 from itertools import count
 from pathlib import PurePosixPath
 
@@ -49,10 +53,14 @@ from daimon.core.mux_compat import (
 from daimon.core.stores import agent_memory_stores as bindings
 from daimon.core.stores import mux_erasure, selfhosted_memory
 from daimon.core.stores.selfhosted_memory import SHARED_SCOPE, channel_scope, personal_scope
+from mux.contracts.ids import Scope
 from mux.errors import ScopeViolation
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 type _Clear = Callable[[AsyncSession], Awaitable[None]]
+type _Retire = Callable[[dict[str, str]], Awaitable[bool]]
+"""Retire the source unless it holds what the copy has not `seen` (path to hash); whether
+it did."""
 
 
 @dataclass
@@ -142,20 +150,36 @@ async def _place(
     raise AssertionError("unreachable")
 
 
+def _unseen(seen: dict[str, str], listed: Iterable[tuple[str, str]]) -> bool:
+    """Whether a listing of `(path, hash)` holds anything the copy has not seen."""
+    return any(seen.get(path) != sha for path, sha in listed)
+
+
+async def _listing(source: MemoryStore) -> list[MemoryRecord]:
+    try:
+        return await source.records()
+    except anthropic_errors.NotFoundError:
+        return []  # already gone: nothing to copy
+
+
 async def _copy_store(
-    source: MemoryStore, target: MemoryStore, scope: str, carried: CarriedMemory, nul: str = ""
+    source: MemoryStore,
+    target: MemoryStore,
+    scope: str,
+    carried: CarriedMemory,
+    retire: _Retire,
+    nul: str = "",
 ) -> None:
-    """Copy `source` into `target` until a fresh listing of `source` shows nothing new, then
-    read back what this run wrote. `nul`, when set, replaces NUL, which Daimon can't store."""
+    """Copy `source` into `target`, read back what this run wrote, and `retire` the source;
+    while it holds more, copy that too. `nul`, when set, replaces NUL, which Daimon can't
+    store."""
     seen: dict[str, str] = {}
     files: set[str] = set()
     wrote: dict[str, str] = {}
-    try:
-        listed = await source.records()
-    except anthropic_errors.NotFoundError:
-        listed = []  # already gone: nothing to copy
-    while changed := [r for r in listed if seen.get(r.path) != r.content_sha256]:
-        held = {record.path: record for record in await target.records()}
+    listed = await _listing(source)
+    while True:
+        changed = [r for r in listed if seen.get(r.path) != r.content_sha256]
+        held = {record.path: record for record in await target.records()} if changed else {}
         for record in changed:
             seen[record.path] = record.content_sha256
             content = await source.read(record)
@@ -167,10 +191,13 @@ async def _copy_store(
             )
             if at != record.path and (record.path, at) not in carried.beside:
                 carried.beside.append((record.path, at))
-    kept = {record.path: record for record in await target.records()}
-    for path, content in wrote.items():
-        if path not in kept or await target.read(kept[path]) != content:
-            raise _not_copied(scope)
+        kept = {record.path: record for record in await target.records()}
+        for path, content in wrote.items():
+            if path not in kept or await target.read(kept[path]) != content:
+                raise _not_copied(scope)
+        if await retire(seen):
+            break
+        listed = await _listing(source)
     carried.add(scope, len(files))
 
 
@@ -228,30 +255,74 @@ async def _to_daimon(
     backend_scope = resource_scope(tenant_id=str(tenant_id))
     carried = CarriedMemory()
     for scope, account_id, store_id, clear in sources:
+        source = AnthropicMemoryStore(anthropic, store_id, backend_scope)
         try:
             async with sessionmaker() as session, session.begin():
                 target = await selfhosted_memory.ensure_store(
                     session, scope=scope, account_id=account_id, **keys
                 )
             await _copy_store(
-                AnthropicMemoryStore(anthropic, store_id, backend_scope),
+                source,
                 SelfHostedMemoryStore(sessionmaker, tenant_id, target, account_id, capped=False),
                 scope,
                 carried,
+                partial(
+                    _retire_anthropic,
+                    anthropic,
+                    source,
+                    backend_scope,
+                    personal=account_id is not None,
+                ),
                 nul="\ufffd",
             )
         except ScopeViolation:
             continue  # the person was erased; their erasure deletes this store
-        with suppress(anthropic_errors.NotFoundError):
-            if account_id is not None:
-                await delete_memory_store(anthropic, store_id, scope=backend_scope)
-            elif (
-                await retrieve_memory_store(anthropic, store_id, scope=backend_scope)
-            ).archived_at is None:
-                await archive_memory_store(anthropic, store_id, scope=backend_scope)
         async with sessionmaker() as session, session.begin():
             await clear(session)
     return carried
+
+
+async def _retire_anthropic(
+    anthropic: AsyncAnthropic,
+    source: AnthropicMemoryStore,
+    backend_scope: Scope,
+    seen: dict[str, str],
+    *,
+    personal: bool,
+) -> bool:
+    """Delete a personal store, archive another. Anthropic holds no lock Daimon can take: a
+    write between this listing and the archive would stay in the archived store."""
+    if _unseen(seen, ((r.path, r.content_sha256) for r in await _listing(source))):
+        return False
+    store_id = source.id
+    with suppress(anthropic_errors.NotFoundError):
+        if personal:
+            await delete_memory_store(anthropic, store_id, scope=backend_scope)
+        elif (
+            await retrieve_memory_store(anthropic, store_id, scope=backend_scope)
+        ).archived_at is None:
+            await archive_memory_store(anthropic, store_id, scope=backend_scope)
+    return True
+
+
+async def _retire_daimon(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    store_id: uuid.UUID,
+    seen: dict[str, str],
+) -> bool:
+    """Archive the store unless it holds more: listed under the archive's row lock, which
+    every writer takes first (`check_room`), so no write lands after."""
+    async with sessionmaker() as session:
+        await selfhosted_memory.archive_store(session, tenant_id=tenant_id, store_id=store_id)
+        rows = await selfhosted_memory.list_memories(
+            session, tenant_id=tenant_id, store_id=store_id
+        )
+        if _unseen(seen, ((path, sha) for _, path, sha in rows)):
+            await session.rollback()
+            return False
+        await session.commit()
+    return True
 
 
 async def _to_anthropic(
@@ -289,9 +360,8 @@ async def _to_anthropic(
             AnthropicMemoryStore(anthropic, mount["memory_store_id"], backend_scope),
             scope,
             carried,
+            partial(_retire_daimon, sessionmaker, tenant_id, store_id),
         )
-        async with sessionmaker() as session, session.begin():
-            await selfhosted_memory.archive_store(session, tenant_id=tenant_id, store_id=store_id)
     return carried
 
 

@@ -144,8 +144,9 @@ class AnthropicMemoryStore:
 class SelfHostedMemoryStore:
     """A Daimon-owned memory store (`stores.selfhosted_memory`); never calls Anthropic.
 
-    A write is refused past the store's caps, and for a personal store (`account_id`) once
-    its person is erased; it holds off an erasure until it commits.
+    A write is refused once a convert archives the store, past the store's caps
+    (`check_room`), and for a personal store (`account_id`) once its person is erased; it
+    holds off an erasure until it commits.
     """
 
     def __init__(
@@ -168,14 +169,13 @@ class SelfHostedMemoryStore:
     async def _room(self, session: AsyncSession, content: str, replacing: str | None) -> None:
         if self._account_id is not None:
             await mux_erasure.fence_writers(session, str(self._account_id))
-        if not self._capped:
-            return
         await selfhosted_memory.check_room(
             session,
             tenant_id=self._tenant_id,
             store_id=self._store_id,
             content=content,
             replacing=None if replacing is None else uuid.UUID(replacing),
+            capped=self._capped,
         )
 
     async def records(self) -> list[MemoryRecord]:
@@ -219,6 +219,7 @@ class SelfHostedMemoryStore:
 
     async def delete(self, record: MemoryRecord) -> bool:
         async with self._session_factory() as session, session.begin():
+            await self._room(session, "", record.id)
             return await selfhosted_memory.delete_memory(
                 session,
                 tenant_id=self._tenant_id,

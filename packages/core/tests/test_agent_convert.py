@@ -1078,3 +1078,92 @@ async def test_a_rerun_back_to_claude_after_the_new_agent_wrote_memory_finishes(
             session, tenant_id=tenant.id, agent_id=claude
         ), "Daimon's stores are retired"
     assert held(room) == {"/c.md": "three"}
+
+
+async def test_a_write_to_a_daimon_store_just_before_it_is_retired_is_carried(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """To Claude: a late write lands before the store's archive takes its lock, so the carry
+    copies it; after the archive, the store takes no write."""
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    client = build_fake_anthropic(make_fake_memory_store_handler(state := FakeMemoryStoreState()))
+    claude = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_ma2")
+    old = await selfhosted_store(
+        db_session_factory, tenant_id=tenant.id, agent_id=claude, scope=SHARED_SCOPE, create=True
+    )
+    assert old is not None
+    await old.create("/a.md", "one")
+    real_archive = selfhosted_memory.archive_store
+    late: list[str] = []
+
+    async def write_first(session: AsyncSession, **kwargs: Any) -> None:
+        if not late:
+            late.append("/late.md")
+            assert await old.create("/late.md", "late")
+        await real_archive(session, **kwargs)
+
+    monkeypatch.setattr(selfhosted_memory, "archive_store", write_first)
+    carried = await memory_carry.carry_memory(
+        client,
+        db_session_factory,
+        tenant_id=tenant.id,
+        old_ma_agent_id="sh_agent_1",
+        ma_agent_id="agent_ma2",
+        agent_name="analyst",
+    )
+
+    assert carried is not None and carried.shared == 2, carried
+    async with db_session_factory() as session:
+        shared = await bindings.get_memory_store_id(session, tenant_id=tenant.id, agent_id=claude)
+    assert shared is not None
+    assert {m["path"]: m["content"] for m in state.memories[shared]} == {
+        "/a.md": "one",
+        "/late.md": "late",
+    }
+    with pytest.raises(selfhosted_memory.MemoryWriteRefused):
+        await old.create("/after.md", "lost")
+
+
+async def test_a_write_to_an_anthropic_store_during_the_copy_is_carried(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """To self-hosted: a file written to the old store after it was listed is copied too."""
+    tenant_id, person = await _selfhosted_tenant(db_session)
+    client, _, seeded = await _memory_on_anthropic(
+        db_session, MARouter(), tenant_id, person, agent="sh_agent_1"
+    )  # its rows already moved to the new record, as a convert moves them first
+    real_create = memory_store.SelfHostedMemoryStore.create
+    late: list[str] = []
+
+    async def write_first(
+        self: memory_store.SelfHostedMemoryStore, path: str, content: str
+    ) -> bool:
+        if not late:
+            late.append(path)
+            await client.beta.memory_stores.memories.create(
+                seeded[SHARED_SCOPE], path="/late.md", content="late"
+            )
+        return await real_create(self, path, content)
+
+    monkeypatch.setattr(memory_store.SelfHostedMemoryStore, "create", write_first)
+    carried = await memory_carry.carry_memory(
+        client,
+        db_session_factory,
+        tenant_id=tenant_id,
+        old_ma_agent_id="agent_ma1",
+        ma_agent_id="sh_agent_1",
+        agent_name="analyst",
+    )
+
+    assert carried is not None
+    new = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="sh_agent_1")
+    store = await selfhosted_store(
+        db_session_factory, tenant_id=tenant_id, agent_id=new, scope=SHARED_SCOPE
+    )
+    assert store is not None
+    assert "/late.md" in await _contents(store), "the late file came along"

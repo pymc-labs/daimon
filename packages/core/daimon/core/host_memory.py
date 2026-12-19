@@ -36,7 +36,7 @@ from daimon.core.memory_store import (
 from daimon.core.mux_backend import resource_scope
 from daimon.core.stores.selfhosted_memory import (
     SHARED_SCOPE,
-    MemoryStoreFull,
+    MemoryWriteRefused,
     channel_scope,
     personal_scope,
 )
@@ -278,7 +278,7 @@ class HostMemory:
                     path, content
                 ):
                     raise HostMemoryError(f"A memory already exists at {path}.")
-            except MemoryStoreFull as exc:
+            except MemoryWriteRefused as exc:
                 raise HostMemoryError(str(exc)) from exc
         return f"Saved {path}."
 
@@ -294,7 +294,7 @@ class HostMemory:
             try:
                 if not await store.update(record, content):
                     raise HostMemoryError(changed)
-            except MemoryStoreFull as exc:
+            except MemoryWriteRefused as exc:
                 raise HostMemoryError(str(exc)) from exc
         return f"Updated {path}."
 
@@ -302,6 +302,10 @@ class HostMemory:
         self._writable()
         with self._on_store():
             path, store = check_path(path), await self._store()
-            if not await store.delete(await self._record(store, path)):
+            try:
+                deleted = await store.delete(await self._record(store, path))
+            except MemoryWriteRefused as exc:
+                raise HostMemoryError(str(exc)) from exc
+            if not deleted:
                 raise HostMemoryError(f"The memory at {path} changed meanwhile; view it and retry.")
         return f"Deleted {path}."

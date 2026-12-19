@@ -3,7 +3,8 @@
 A store is one per live (tenant, agent, scope); `scope` is `shared`,
 `personal:<account id>` or `channel:<platform>:<channel id>`. Writes and deletes
 compare the content hash the caller listed, so a memory changed meanwhile is kept.
-An agent's writes stay within `MAX_STORE_MEMORIES` and `MAX_STORE_BYTES` (`check_room`).
+A write may not grow a store past `MAX_STORE_MEMORIES` or `MAX_STORE_BYTES`, nor change an
+archived store (`check_room`).
 """
 
 from __future__ import annotations
@@ -31,8 +32,12 @@ MAX_STORE_MEMORIES: Final = 1000
 MAX_STORE_BYTES: Final = 10_000_000
 
 
-class MemoryStoreFull(ValueError):
-    """A write that would take a store past its caps; the message is safe to show."""
+class MemoryWriteRefused(ValueError):
+    """A write the store refuses; the message is safe to show."""
+
+
+class MemoryStoreFull(MemoryWriteRefused):
+    """A write that would grow a store past its caps."""
 
 
 def personal_scope(account_id: uuid.UUID) -> str:
@@ -98,32 +103,40 @@ async def check_room(
     store_id: uuid.UUID,
     content: str,
     replacing: uuid.UUID | None = None,
+    capped: bool = True,
 ) -> None:
-    """Refuse a write of `content` (in place of memory `replacing`) past the store's caps.
+    """Refuse a write of `content` (in place of memory `replacing`) to an archived store, or,
+    when `capped`, one that grows the store past a cap: a store a convert carried over its caps
+    (`memory_carry`) still takes edits and deletes that do not grow it.
 
-    Locks the store's row until commit, so concurrent writers are counted one at a time.
+    Locks the store's row until commit, so concurrent writers are counted one at a time and
+    none writes once a convert archives the store.
     """
-    await session.execute(
-        select(SelfHostedMemoryStore.id)
+    archived = await session.scalar(
+        select(SelfHostedMemoryStore.archived_at)
         .where(SelfHostedMemoryStore.id == store_id)
         .with_for_update()
     )
-    others = [*_in_store(tenant_id, store_id)]
-    if replacing is not None:
-        others.append(SelfHostedMemory.id != replacing)
-    count, size = (
+    if archived is not None:
+        raise MemoryWriteRefused("This memory moved with its agent; view it again and retry.")
+    if not capped:
+        return
+    length = func.octet_length(SelfHostedMemory.content)
+    count, size, old = (
         await session.execute(
             select(
                 func.count(),
-                func.coalesce(func.sum(func.octet_length(SelfHostedMemory.content)), 0),
-            ).where(*others)
+                func.coalesce(func.sum(length), 0),
+                func.coalesce(func.sum(length).filter(SelfHostedMemory.id == replacing), 0),
+            ).where(*_in_store(tenant_id, store_id))
         )
     ).one()
-    if count >= MAX_STORE_MEMORIES:
+    if replacing is None and count >= MAX_STORE_MEMORIES:
         raise MemoryStoreFull(
             f"This memory holds at most {MAX_STORE_MEMORIES} files; delete some first."
         )
-    if size + len(content.encode()) > MAX_STORE_BYTES:
+    grown = size - old + len(content.encode())
+    if grown > MAX_STORE_BYTES and grown > size:
         raise MemoryStoreFull(
             f"This memory holds at most {MAX_STORE_BYTES} bytes; delete or shorten some first."
         )
