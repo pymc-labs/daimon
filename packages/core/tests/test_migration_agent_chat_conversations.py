@@ -16,7 +16,7 @@ TABLES = ("agent_chat_conversation", "agent_chat_bundle")
 
 @pytest.mark.fresh_schema
 async def test_agent_chat_migration_down_up_matches_the_model(db_session: AsyncSession) -> None:
-    path = Path(__file__).parents[1] / "alembic/versions/0281_agent_chat_conversations.py"
+    path = Path(__file__).parents[1] / "alembic/versions/0282_agent_chat_conversations.py"
     spec = importlib.util.spec_from_file_location("agent_chat_conversations_migration", path)
     assert spec is not None and spec.loader is not None, "the migration loads"
     module = importlib.util.module_from_spec(spec)
