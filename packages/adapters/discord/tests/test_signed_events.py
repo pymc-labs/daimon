@@ -611,6 +611,16 @@ def test_classify_frame_covers_the_closed_inventory(data, guild_id, decision):
         ("THREAD_UPDATE", {**_THREAD, "id": "14"}, "no"),
         ("THREAD_UPDATE", {**_THREAD, "parent_id": "7"}, "unknown"),
         ("THREAD_DELETE", {"id": "10", "type": 11, "parent_id": "6"}, "yes"),
+        ("THREAD_DELETE", {"id": "14", "type": 11, "parent_id": "8"}, "unknown"),
+        (
+            "THREAD_MEMBERS_UPDATE",
+            {
+                "id": "10",
+                "member_count": 1,
+                "added_members": [{"id": "10", "user_id": "3", "member": {"roles": ["4"]}}],
+            },
+            "no",
+        ),
         ("THREAD_LIST_SYNC", {"threads": [], "members": [], "channel_ids": ["7"]}, "no"),
         ("THREAD_LIST_SYNC", {"threads": [], "members": [], "channel_ids": ["6"]}, "yes"),
         ("THREAD_LIST_SYNC", {"threads": [], "members": []}, "yes"),

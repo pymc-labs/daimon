@@ -603,12 +603,17 @@ def validate_rest_payloads(
         _canonical_id(guild_id)
         _canonical_id(bot_user_id)
         body = _dict(guild, "guild")
+        actual_guild = _canonical_id(_snowflake(body.get("id"), "guild_id"))
+        if actual_guild != guild_id:
+            raise ReadFailed("guild_id_mismatch")
+        _canonical_id(_snowflake(body.get("owner_id"), "owner_id"))
         roles = [_dict(role, "role") for role in _list(body.get("roles"), "roles")]
         channel_rows = [_dict(row, "channel") for row in _list(channels, "channels")]
         thread_body = _dict(threads, "threads")
         thread_rows = [_dict(row, "thread") for row in _list(thread_body.get("threads"), "threads")]
         # Preflight the values whose ordinary conversion can raise outside ReadFailed.
         for role in roles:
+            _canonical_id(_snowflake(role.get("id"), "role_id"))
             _signed_permission(role.get("permissions"), "role_permissions")
         for channel in channel_rows:
             for value in _list(channel.get("permission_overwrites"), "overwrites"):
@@ -647,10 +652,8 @@ def validate_rest_payloads(
             member_pages=member_pages,
             now=now,
         )
-        _canonical_id(snapshot.owner_id)
         _nested_guild(body, guild_id)
         for role in roles:
-            _canonical_id(role["id"])
             _nested_guild(role, guild_id)
         for row in member_rows:
             _nested_guild(row, guild_id)

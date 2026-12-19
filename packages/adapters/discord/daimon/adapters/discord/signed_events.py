@@ -364,6 +364,7 @@ def _member(
     projection: CertifiedProjection | None,
     *,
     user: Mapping[str, object] | None = None,
+    user_id: str | None = None,
     compare: bool,
 ) -> Decision:
     if "user" in payload:
@@ -373,10 +374,9 @@ def _member(
             if "bot" in user and "bot" in embedded:
                 _require(_boolean(user["bot"]) == _boolean(embedded["bot"]))
         user = embedded
-    if user is None:
-        raise ValueError("member without identity")
-    member_id = _id(user["id"])
-    bot = _boolean(user.get("bot", False))
+    member_id = _id(user["id"]) if user is not None else _id(user_id)
+    _require(user_id is None or user_id == member_id)
+    bot = _boolean(user.get("bot", False)) if user is not None else None
     _timestamp(payload.get("communication_disabled_until"))
     roles = (
         tuple(sorted({_id(role) for role in _array(payload["roles"])}))
@@ -389,12 +389,9 @@ def _member(
         return "no"
     if projection is None or roles is None or member_id not in projection.members:
         return "unknown"
-    return (
-        "yes"
-        if (bot, tuple(r for r in roles if r != projection.guild_id))
-        != projection.members[member_id]
-        else "no"
-    )
+    old_bot, old_roles = projection.members[member_id]
+    roles_changed = tuple(role for role in roles if role != projection.guild_id) != old_roles
+    return "yes" if roles_changed or (bot is not None and bot != old_bot) else "no"
 
 
 def _role(
@@ -500,13 +497,15 @@ def _thread(
     old = projection.channels.get(thread_id) if projection else None
     if old is not None:
         _require((kind, parent_id) == old[:2])
+    parent = projection.channels.get(parent_id) if projection is not None else None
+    if parent is not None:
+        _require(parent[0] in _THREAD_PARENTS[kind])
     if event == "THREAD_DELETE":
         if "thread_metadata" in payload:
             _boolean(_object(payload["thread_metadata"])["archived"])
         return "yes"
-    if projection is None or parent_id not in projection.channels:
+    if parent is None:
         return "unknown"
-    _require(projection.channels[parent_id][0] in _THREAD_PARENTS[kind])
     archived = _boolean(_object(payload["thread_metadata"])["archived"])
     if "archived" in payload:
         _require(_boolean(payload["archived"]) == archived)
@@ -534,7 +533,7 @@ def _thread_members(
             _guild_matches(member, guild_id)
             decision = _combine(
                 decision,
-                _member(member, projection, user={"id": user_id}, compare=True),
+                _member(member, projection, user_id=user_id, compare=True),
             )
     return decision
 
@@ -688,12 +687,17 @@ def _embedded(
         _require(_id(guild["id"]) == guild_id)
         effects.append(_embedded(guild, guild_id, projection, owner=True))
     if "member" in payload:
-        user = (
-            users[0] if users else {"id": _id(payload["user_id"])} if "user_id" in payload else None
-        )
         row = _object(payload["member"])
         _guild_matches(row, guild_id)
-        effects.append(_member(row, projection, user=user, compare=True))
+        effects.append(
+            _member(
+                row,
+                projection,
+                user=users[0] if users else None,
+                user_id=_id(payload["user_id"]) if "user_id" in payload else None,
+                compare=True,
+            )
+        )
     if "members" in payload and not member:
         for value in _array(payload["members"]):
             row = _object(value)
@@ -818,7 +822,7 @@ def _audit(
         elif action is AuditLogAction.channel_update and field == "name":
             old_name = _string(change["old_value"])
             new_name = _string(change["new_value"])
-            if projection is None or target not in projection.channels:
+            if projection is None or target is None or target not in projection.channels:
                 decision = "unknown"
             elif projection.channels[target][0] in _ROOM_TYPES and (
                 is_client_name(old_name) != is_client_name(new_name)

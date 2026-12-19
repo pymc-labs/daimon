@@ -378,6 +378,8 @@ def test_signed_validation_refuses_unsafe_ordinary_success(change, reason) -> No
         (lambda p: p["channels"][0]["permission_overwrites"][0].update(type=3), "overwrite_type"),
         (lambda p: p["member_pages"][0][0].update(communication_disabled_until="bad"), "timeout"),
         (lambda p: p["channels"][0].update(id="01"), "invalid_id"),
+        (lambda p: p["guild"].update(id="0" + str(fake.GUILD)), "invalid_id"),
+        (lambda p: p["guild"].update(owner_id="010"), "invalid_id"),
         (lambda p: p["member_pages"][0][0]["user"].update(id="²"), "invalid_id"),
         (lambda p: p["channels"][0].update(guild_id="9"), "guild_id_mismatch"),
         (lambda p: p["guild"]["roles"][0].update(permissions="١"), "permission_bits"),
