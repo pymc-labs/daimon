@@ -2738,8 +2738,8 @@ def register_agent_chat_tools(
         "event_count": <int>}``, with ``"estimated": true`` when part of it
         is an estimate of a request not measured yet. ``cost_usd`` is
         ``None`` when the session's model has no pricing row (never zero —
-        zero would falsely claim the turn was free). This figure is NOT expected to equal the tenant
-        ledger's debit for the same turn: the ledger applies
+        zero would falsely claim the turn was free). This figure is NOT expected
+        to equal the team ledger's debit for the same turn: the ledger applies
         ``settings.billing.markup`` on top of it.
         """
         return await _get_turn_cost_impl(

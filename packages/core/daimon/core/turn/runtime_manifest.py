@@ -201,7 +201,7 @@ def _warn_selfhosted_rows() -> None:
     log.warning(
         "settings.selfhosted_runtime_rows_ignored",
         hint="Self-hosted rows in the runtime file are ignored. Run `daimon selfhosted init` "
-        "for each tenant, then delete them.",
+        "for each team, then delete them.",
     )
 
 

@@ -160,7 +160,7 @@ def test_init_stores_setup_and_catalog_and_prints_the_summary(cli_db, harness):
     assert str(setup.infrastructure_usd) == "0.002000"
     assert [m.model_id for m in models] == [FLASH, ASTRA], "the first catalog is stored with it"
     lines = result.stdout.splitlines()
-    assert lines[0] == f"tenant: {tenant}"
+    assert lines[0] == f"team: {tenant}"
     assert lines[1:3] == [f"environment: {setup.environment_id}", f"agent: {setup.agent_id}"]
     assert lines[3:5] == ["models: 2", f"default model: {FLASH}"]
     assert lines[5:] == ["default agents: seeded"], "a keyless tenant needs nothing more"

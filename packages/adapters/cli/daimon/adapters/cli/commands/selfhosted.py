@@ -1,4 +1,4 @@
-"""Set up a tenant's self-hosted harness: its records, setup row and first model catalog."""
+"""Set up a team's self-hosted harness: its records, setup row and first model catalog."""
 
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ from pydantic import ValidationError
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-selfhosted_app = typer.Typer(help="Manage tenant-owned self-hosted agents and environments.")
+selfhosted_app = typer.Typer(help="Connect a team to its self-hosted harness.")
 
 _SCOPE = Scope(
     tenant_id="",
@@ -157,7 +157,7 @@ async def _only_tenant(session: AsyncSession) -> UUID:
                 param_hint="--tenant-id",
             )
         raise typer.BadParameter(
-            "Pass --tenant-id; several tenants exist: " + ", ".join(map(str, ids)) + ".",
+            "Pass --tenant-id; several teams exist: " + ", ".join(map(str, ids)) + ".",
             param_hint="--tenant-id",
         )
     return ids[0]
@@ -310,7 +310,7 @@ def selfhosted_init_command(
     ],
     tenant_id: Annotated[
         UUID | None,
-        typer.Option("--tenant-id", help="Tenant UUID; the only tenant when there is one."),
+        typer.Option("--tenant-id", help="Team UUID; the only team when there is one."),
     ] = None,
     default_model: Annotated[
         str | None,
@@ -329,7 +329,7 @@ def selfhosted_init_command(
     ] = None,
     reply_limit_usd: Annotated[
         str | None,
-        typer.Option("--reply-limit-usd", help="Most one reply may spend; 0.50 if unset."),
+        typer.Option("--reply-limit-usd", help="Most one reply may spend; 0.50 the first time."),
     ] = None,
     agent: Annotated[
         list[str] | None,
@@ -349,10 +349,10 @@ def selfhosted_init_command(
         Path | None, typer.Option("--system-file", exists=True, dir_okay=False)
     ] = None,
 ) -> None:
-    """Connect a tenant to its harness: records, setup row and the harness's model list.
+    """Connect a team to its harness: records, setup row and the harness's model list.
 
     Run it again to update in place. The harness token is read from the variable named by
-    `--auth-ref` and is never printed or stored. A tenant with no provider key also gets its
+    `--auth-ref` and is never printed or stored. A team with no provider key also gets its
     default agents; `--agent` moves existing agents to the harness's default model.
     """
     configure_admin_logging()
@@ -486,7 +486,7 @@ def selfhosted_init_command(
             outcome = _Outcome(tenant, environment_id, agent_id, len(rows), chosen)
             if policy.explicit and LOOP.provider not in policy.enabled_backends:
                 outcome.todo.append(
-                    "An admin must add selfhosted to this tenant's provider list "
+                    "An admin must add selfhosted to this team's provider list "
                     "before anyone can pick these models."
                 )
             keyless = _keyless(settings)
@@ -531,7 +531,7 @@ def selfhosted_init_command(
         raise typer.BadParameter(
             "Initialization failed; check database access, migrations and the system file."
         ) from None
-    typer.echo(f"tenant: {outcome.tenant}")
+    typer.echo(f"team: {outcome.tenant}")
     typer.echo(f"environment: {outcome.environment_id}")
     typer.echo(f"agent: {outcome.agent_id}")
     typer.echo(f"models: {outcome.models}")
