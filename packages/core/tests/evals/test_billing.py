@@ -3,7 +3,6 @@ stop, and no item starts once the workspace's credits are used up."""
 
 from __future__ import annotations
 
-import asyncio
 import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -23,7 +22,7 @@ from daimon.core.stores import eval_runs, tenant_ledger, tenants, usage_events
 from daimon.testing.factories import make_ledger_entry, make_usage_event
 from mux.testing.fake_model_server import FakeModelServer
 from sqlalchemy import update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .test_runner import ModelTurns, _start
 
@@ -85,24 +84,28 @@ class CancelledTurns:
     async def turn(self, request: TurnRequest) -> None:
         await _debit(self._sessions, request.item_id, f"turn:{request.item_id}")
         await self._runs.cancel(self._actor, self._run_id)
-        await asyncio.wait_for(request.cancel.wait(), 10)
+        await request.cancel.wait()
 
     async def close(self, item_id: uuid.UUID) -> None:
         return None
 
 
 async def test_cancel_when_an_item_has_spent_then_its_workspace_pays_the_partial_spend(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+    db_committing_engine: AsyncEngine, db_clean: None, tmp_path: Path
 ) -> None:
-    runs, alex, run_id, _ = await _start(db_session, db_session_factory, repeats=1)
-    await eval_tenant(db_session_factory)
-    turns = CancelledTurns(db_session_factory, runs, alex, run_id)
-    world = FakeWorld(db_session_factory, None, tmp_path)
-    await run_next(ItemDeps(db_session_factory, turns, world, poll_s=0.01))
-    run = await runs.status(alex, run_id)
+    # The worker may cancel its watcher with a transaction still open.
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions() as session:
+        runs, actor, run_id, _ = await _start(session, sessions, repeats=1, commit=True)
+    await eval_tenant(sessions)
+    turns = CancelledTurns(sessions, runs, actor, run_id)
+    world = FakeWorld(sessions, None, tmp_path)
+    await run_next(ItemDeps(sessions, turns, world, poll_s=0))
+    run = await runs.status(actor, run_id)
     assert isinstance(run, Run) and run.status == "cancelled", run.status
-    assert list((await _rows(db_session, alex.tenant_id)).values()) == [Decimal("-0.25")]
-    assert await tenant_ledger.unsettled_channels(db_session, tenant_id=EVAL_TENANT_ID) == []
+    async with sessions() as session:
+        assert list((await _rows(session, actor.tenant_id)).values()) == [Decimal("-0.25")]
+        assert await tenant_ledger.unsettled_channels(session, tenant_id=EVAL_TENANT_ID) == []
 
 
 async def test_hold_when_the_workspace_runs_out_of_credits_then_the_run_ends_partial(
