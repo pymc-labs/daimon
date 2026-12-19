@@ -34,16 +34,18 @@ from daimon.adapters.web.app import create_app
 from daimon.adapters.web.cookies import new_session_token, token_sha256
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.adapters.web.turns import WebTurns
+from daimon.core._models import WatchFiring
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.config import Settings, WebSettings
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.continuity.wakes import enqueue_wake, poll_wakes_once
+from daimon.core.continuity.watch_reports import poll_watch_reports_once
 from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scheduler import run_one_tick
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores import selfhosted_catalog, web_logins, web_people, web_sessions
+from daimon.core.stores import selfhosted_catalog, watches, web_logins, web_people, web_sessions
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.routines import create_routine, get_routine
@@ -384,7 +386,8 @@ async def test_a_reply_at_its_time_limit_shows_what_a_claude_reply_shows(e2e: E2
     assert not any("AI service failed" in text for text in posted), posted
 
 
-GUILD, ROOM = "710000099", "4241"
+# Discord names its servers, rooms and people by snowflake.
+GUILD, ROOM, MEMBER = "710000099", "4241", "555000111"
 
 
 @pytest.fixture
@@ -396,7 +399,7 @@ async def discord_e2e(
 ) -> AsyncIterator[E2E]:
     sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     async with selfhosted_e2e(
-        sm, tmp_path, monkeypatch, platform="discord", workspace_id=GUILD
+        sm, tmp_path, monkeypatch, platform="discord", workspace_id=GUILD, person=MEMBER
     ) as kit:
         yield kit
 
@@ -416,7 +419,7 @@ class SelfHostedDiscord(DiscordDriver):
     def _make_bot(self, runtime: DiscordRuntime) -> DaimonBot:
         bot = super()._make_bot(runtime)
         # A member of the server.
-        bot.membership_resolver = FixtureMembershipResolver(PERSON)  # type: ignore[assignment]
+        bot.membership_resolver = FixtureMembershipResolver(MEMBER)  # type: ignore[assignment]
         deps = replace(bot.runtime.turn_deps, membership_resolver=bot.membership_resolver)
         bot.runtime = replace(bot.runtime, turn_deps=deps)
         return bot
@@ -432,7 +435,7 @@ class SelfHostedDiscord(DiscordDriver):
             parent_channel_id=ROOM,
             thread_id=f"{CHANNEL_SCOPE_PREFIX}{uuid.uuid4()}",
             requester_account_id=e2e.account_id,
-            requester_external_user_id=PERSON,
+            requester_external_user_id=MEMBER,
             target_ma_agent_id=e2e.agent_id,
             target_name="e2e",
             requested_work=work,
@@ -443,7 +446,7 @@ class SelfHostedDiscord(DiscordDriver):
             e2e.sessionmaker, request, available_at=datetime.now(UTC) - timedelta(seconds=1)
         )
         member = MagicMock(spec=discord.Member)
-        member.id, member.roles = PERSON, []
+        member.id, member.roles = MEMBER, []
         member.guild = MagicMock(owner_id=1)
         member.guild_permissions = discord.Permissions.none()
         monkeypatch.setattr(
@@ -464,6 +467,89 @@ class SelfHostedDiscord(DiscordDriver):
             await task
         return "".join(call.kwargs["content"] for call in channel.send.await_args_list)
 
+    async def mention(self, text: str) -> list[str]:
+        """`text` in thread 4242 of the room; what the bot posted there."""
+        e2e = self.e2e
+        return await self.dispatch_turn(
+            sessionmaker=e2e.sessionmaker,
+            router=MARouter(),
+            tenant_id=e2e.tenant_id,
+            workspace_id=GUILD,
+            channel_id=str(int(ROOM) + 1),
+            user_id=MEMBER,
+            text=text,
+        )
+
+    async def watch_reports_by_dm(self, monkeypatch: pytest.MonkeyPatch, event: str) -> str:
+        """A watch the member made in thread 4242 to report in their DM, fired by a post to its
+        secret link; what the bot sent to that DM. The post is stored as the link's database
+        port stores it (the sidecar's own tests prove the port)."""
+        e2e, now = self.e2e, datetime.now(UTC)
+        monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+        made_in = ContinuationRequest(
+            tenant_id=e2e.tenant_id,
+            platform="discord",
+            parent_channel_id=ROOM,
+            thread_id=str(int(ROOM) + 1),
+            requester_account_id=e2e.account_id,
+            requester_external_user_id=MEMBER,
+            target_ma_agent_id=e2e.agent_id,
+            target_name="e2e",
+            requested_work=None,
+            reason="watch_fired",
+            idempotency_key=uuid.uuid4(),
+        )
+        fired = made_in.model_copy(
+            update={"reason": "watch_report", "idempotency_key": uuid.uuid4()}
+        )
+        async with e2e.sessionmaker.begin() as db:
+            await watches.set_watch_control(db, scope="global", enabled=True)
+            await set_feature_value(
+                db,
+                tenant_id=e2e.tenant_id,
+                target=FeatureTarget("workspace"),
+                key="direct_messages",
+                value="on",
+                set_by=None,
+                surface="cli",
+            )
+            watch, _token = await watches.register_callback_watch(
+                db,
+                made_in,
+                instructions="Summarize the posted event.",
+                lifetime=timedelta(days=1),
+                now=now,
+                delivery="dm",
+            )
+            await enqueue_wake(db, fired, available_at=now - timedelta(seconds=1))
+            db.add(
+                WatchFiring(
+                    wake_key=fired.idempotency_key,
+                    watch_id=watch.id,
+                    revision=watch.revision,
+                    generation=1,
+                    events=[{"body": event}],
+                )
+            )
+        runtime = self._make_runtime(e2e.sessionmaker, MARouter())
+        runtime.settings.mcp_identity.needs_signing_key = False
+        runtime.settings.direct_message_policies = {}
+        bot = self._make_bot(runtime)
+        dm = MagicMock(send=AsyncMock())
+        member = MagicMock(bot=False, create_dm=AsyncMock(return_value=dm))
+        guild = MagicMock(get_member=MagicMock(return_value=member))
+        guild.fetch_member = AsyncMock(return_value=member)
+        bot.get_guild = MagicMock(return_value=guild)  # pyright: ignore[reportAttributeAccessIssue]
+        await poll_watch_reports_once(
+            e2e.sessionmaker,
+            platform="discord",
+            open_report=bot._open_watch_report,  # pyright: ignore[reportPrivateUsage]
+            now=datetime.now(UTC),
+        )
+        for task in list(bot._bg_tasks):  # pyright: ignore[reportPrivateUsage]
+            await task
+        return "".join(call.kwargs["content"] for call in dm.send.await_args_list)
+
 
 async def test_a_timer_the_agent_set_gets_a_self_hosted_reply_when_due(
     discord_e2e: E2E, monkeypatch: pytest.MonkeyPatch
@@ -479,3 +565,33 @@ async def test_a_timer_the_agent_set_gets_a_self_hosted_reply_when_due(
 
     assert "Time to stretch" in posted, posted
     await billed_once(discord_e2e, 100, 20)
+
+
+async def test_a_watch_reports_a_self_hosted_reply_in_its_owners_dm(
+    discord_e2e: E2E, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The report runs read-only: pi is given no built-in, where the thread's reply had one."""
+    # The report is a conversation of its own, beside the thread's, on one harness.
+    monkeypatch.setenv("HARNESS_SESSION_MODE", "multi")
+    await discord_e2e.start_harness()
+    discord = SelfHostedDiscord(e2e=discord_e2e)
+    discord_e2e.pi.script(replying("I will watch the deploy"))
+    discord_e2e.gateway.script(
+        [say("I will watch the deploy", usage=Usage(input_tokens=100, output_tokens=20))]
+    )
+    assert any("I will watch the deploy" in text for text in await discord.mention("Watch it"))
+    discord_e2e.pi.script(replying("The deploy finished"))
+    discord_e2e.gateway.script(
+        [say("The deploy finished", usage=Usage(input_tokens=200, output_tokens=40))]
+    )
+
+    sent = await discord.watch_reports_by_dm(monkeypatch, "deploy finished")
+
+    assert "The deploy finished" in sent, sent
+    debits = sorted(-row.delta_usd for row in await discord_e2e.ledger())
+    assert debits == [cost(100, 20) * MARKUP, cost(200, 40) * MARKUP], debits
+    replied, reported = (
+        {tool["name"] for tool in json.loads(start["bridge"])["tools"]}
+        for start in discord_e2e.pi.records("start")
+    )
+    assert "write" in replied and "write" not in reported, reported
