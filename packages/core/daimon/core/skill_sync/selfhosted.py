@@ -16,7 +16,7 @@ from daimon.core.defaults.metadata import tenant_scoped_display_title
 from daimon.core.errors import DaimonError, DefaultsError
 from daimon.core.mux_backend import resource_scope
 from daimon.core.skills.ingest import SkillIngestError, bundle_from_upload
-from daimon.core.skills.selfhosted import SelfHostedSkillHost
+from daimon.core.skills.selfhosted import SelfHostedSkillHost, stored_version
 from daimon.core.stores.domain import UserSkillRow
 from mux.contracts.ids import SkillRef
 from mux.errors import ProviderError
@@ -60,13 +60,13 @@ class SelfHostedSkillSync:
         )
 
     async def holds(self, row: UserSkillRow | None) -> bool:
-        """Whether the writer's catalog still has the version the ledger row names."""
+        """Whether the writer's catalog, or the team library, still has the row's version."""
         return (
             row is not None
             and row.anthropic_id is not None
             and row.anthropic_latest_version is not None
-            and await self.host.catalog.get_skill(
-                self.host.scope, row.anthropic_id, row.anthropic_latest_version
+            and await stored_version(
+                self.host.catalog, self.host.scope, row.anthropic_id, row.anthropic_latest_version
             )
             is not None
         )
@@ -85,8 +85,21 @@ class SelfHostedSkillSync:
         else:
             uploaded = await self.host.publish_skill(skill_id, bundle)
         assert uploaded.version is not None
-        await self.host.catalog.put_skill(
-            self.host.scope,
+        catalog, scope = self.host.catalog, self.host.scope
+        if (
+            existing is not None
+            and skill_id is not None
+            and await catalog.get_library_skill(
+                scope, skill_id, existing.anthropic_latest_version or ""
+            )
+        ):
+            # A team library copy (a convert with no person made it) stays the library's.
+            await catalog.put_library_skill(
+                scope, skill_id=skill_id, bundle=bundle, version=uploaded.version
+            )
+            return uploaded.id, uploaded.version, False
+        await catalog.put_skill(
+            scope,
             skill_id=uploaded.id,
             version=uploaded.version,
             agent_name=self.agent_name,
