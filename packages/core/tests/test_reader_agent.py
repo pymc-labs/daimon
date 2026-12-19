@@ -787,6 +787,7 @@ _UNCHECKED: dict[str, str] = {
     "daimon.core.reader_agent.ensure_reader_variant": "It makes the reader, under its name.",
     "daimon.core.agent_convert.convert_agent_to_daimon": _SAME_NAME,
     "daimon.core.agent_convert.convert_agent_to_anthropic": _SAME_NAME,
+    "daimon.core.skill_sync.selfhosted.SelfHostedSkillSync.pin": _SAME_NAME,
     "daimon.core.agent_rename._move_back": "An undo gives the agent back its old name.",
     "daimon.core.defaults._reconcile._reconcile_core": _DEFAULTS,
     "daimon.core.defaults._reconcile._reconcile_owned": _DEFAULTS,
