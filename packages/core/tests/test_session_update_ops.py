@@ -8,6 +8,7 @@ request goes through the real SDK's parameter validation and response parsing
 from __future__ import annotations
 
 import io
+import json
 import re
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -41,6 +42,8 @@ from daimon.core.session_compat import (
     decide_session_compatibility,
 )
 from daimon.core.session_snapshot import (
+    DoorMount,
+    DoorSlot,
     SessionSnapshot,
     hash_env_bytes,
     hash_mcp_servers,
@@ -56,10 +59,11 @@ from daimon.core.session_update_ops import (
 from daimon.core.stores import credential_requests as requests_store
 from daimon.core.stores import mcp_oauth_flows as flows_store
 from daimon.core.stores.agent_files import list_agent_files
+from daimon.core.stores.mcp_tokens import list_mcp_tokens
 from daimon.core.stores.pending_file_deletes import list_due_pending_file_deletes
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.testing.builders import new_agent_file
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
 from mux.testing.drivers.anthropic.ma import (
@@ -69,7 +73,9 @@ from mux.testing.drivers.anthropic.ma import (
     combine_handlers,
     make_fake_ma_handler,
 )
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from mux.testing.drivers.anthropic.ma_models import ma_session
+from pydantic import SecretStr
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 _NOW = datetime(2026, 9, 13, 12, 0, tzinfo=UTC)
 _AGENT_ID = "ag_update_ops"
@@ -964,3 +970,151 @@ async def test_the_vault_mirror_runs_only_for_a_vault_and_an_external_connector(
     )
 
     assert ("sync" in calls) is synced
+
+
+@pytest.mark.usefixtures("db_clean")
+@pytest.mark.parametrize(
+    ("mounted", "address"),
+    [
+        pytest.param(True, "https://example.test/mcp-identity/receiver", id="withdrawn"),
+        pytest.param(True, "https://EXAMPLE.test:443/mcp-identity/receiver", id="alias"),
+        pytest.param(False, "https://example.test/mcp-identity/receiver", id="ordinary"),
+    ],
+)
+async def test_remirror_excludes_original_receiver_addresses(
+    db_committing_engine: AsyncEngine,
+    mounted: bool,
+    address: str,
+) -> None:
+    sessionmaker = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessionmaker.begin() as db:
+        tenant = await make_tenant(db, workspace_id="workspace-1", id=uuid.UUID(int=4))
+        account = await make_account(db, tenant=tenant, id=uuid.UUID(int=5))
+    agent_id = uuid.UUID(int=1)
+    grant = str(uuid.UUID(int=2))
+    receiver = "https://example.test/mcp-identity/receiver"
+    ordinary = "https://example.test/mcp-identity/ordinary"
+    session = ma_session(
+        id="sess_example",
+        metadata={"daimon_chat_session_id": grant},
+        vault_ids=["vlt_relay", "vlt_caller"],
+    )
+    recorded = snapshot_from_created_session(
+        session,
+        env_sha256=None,
+        env_file_id=None,
+        repo_token_issued_at=None,
+        vault_id="vlt_caller",
+        sent_skills=(),
+    )
+    if mounted:
+        recorded = SessionSnapshot.model_validate(
+            {
+                **recorded.model_dump(),
+                "door_mount": DoorMount(
+                    relay_vault_id="vlt_relay",
+                    slots=(
+                        DoorSlot(
+                            name="receiver",
+                            digest="digest-example",
+                            local_url=receiver,
+                            channel_scoped=False,
+                            credential_id="vcrd_receiver",
+                            first_jti=str(uuid.UUID(int=3)),
+                        ),
+                    ),
+                ),
+            }
+        )
+
+    ordinary_slot = {
+        "id": "vcrd_ordinary",
+        "type": "vault_credential",
+        "display_name": None,
+        "vault_id": "vlt_relay",
+        "auth": {"type": "static_bearer", "mcp_server_url": ordinary},
+        "metadata": {
+            "daimon_chat_identity": str(agent_id),
+            "daimon_chat_relay": "true",
+            "daimon_relay_agent_name": "agent-1",
+            "daimon_chat_expires_at": "2026-09-13T11:00:00+00:00",
+        },
+    }
+    receiver_slot = {
+        "id": "vcrd_receiver",
+        "type": "vault_credential",
+        "display_name": None,
+        "vault_id": "vlt_relay",
+        "auth": {"type": "static_bearer", "mcp_server_url": address},
+        "metadata": {},
+    }
+    calls: list[tuple[str, str]] = []
+    created_urls: list[str] = []
+    relay_path = "/v1/vaults/vlt_relay/credentials"
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        calls.append((request.method, path))
+        match request.method, path:
+            case "GET", "/v1/sessions/sess_example":
+                return httpx.Response(200, json=session.model_dump(mode="json"))
+            case "GET", "/v1/vaults/vlt_caller/credentials":
+                return httpx.Response(200, json={"data": [], "next_page": None})
+            case "GET", "/v1/vaults/vlt_relay/credentials":
+                return httpx.Response(
+                    200, json={"data": [ordinary_slot, receiver_slot], "next_page": None}
+                )
+            case "POST", "/v1/vaults/vlt_relay/credentials/vcrd_ordinary":
+                return httpx.Response(200, json=ordinary_slot)
+            case "POST", "/v1/vaults/vlt_relay/credentials":
+                created_urls.append(json.loads(request.content)["auth"]["mcp_server_url"])
+                return httpx.Response(200, json={"id": "vcrd_new"})
+        raise AssertionError(f"unexpected request: {request.method} {path}")
+
+    agent = _agent(
+        mcp_servers=[
+            BetaManagedAgentsMCPServerURLDefinition(name="ordinary", type="url", url=ordinary),
+            BetaManagedAgentsMCPServerURLDefinition(name="receiver", type="url", url=address),
+        ],
+    )
+    async with build_fake_anthropic(reply) as client:
+        result = await apply_update_ops(
+            client,
+            sessionmaker,
+            ops=(),
+            session_id=session.id,
+            recorded=recorded,
+            agent=agent,
+            tenant_id=tenant.id,
+            agent_uuid=agent_id,
+            account_id=account.id,
+            mcp=McpSettings(public_url="https://example.test/mcp", jwt_secret=SecretStr("s" * 32)),
+            tool_safety=OPEN_TOOL_SAFETY,
+            fernet=None,
+            github_fallback_pat=None,
+            github_app_id=None,
+            github_app_private_key=None,
+            now=_NOW,
+        )
+
+    assert created_urls == ([] if mounted else [receiver]), (
+        "only ordinary refresh may add the address"
+    )
+    expected_calls = [
+        ("GET", "/v1/sessions/sess_example"),
+        ("GET", relay_path),
+        ("GET", relay_path),
+        ("POST", f"{relay_path}/vcrd_ordinary"),
+        ("GET", "/v1/vaults/vlt_caller/credentials"),
+        ("GET", "/v1/vaults/vlt_caller/credentials"),
+    ]
+    if not mounted:
+        expected_calls.insert(4, ("POST", relay_path))
+    assert calls == expected_calls, "renew the ordinary sibling and retrieve the session once"
+    assert isinstance(result, AppliedOps), "refresh should succeed"
+    assert result.snapshot == recorded, "refresh should preserve the recorded snapshot"
+    async with sessionmaker() as db:
+        rows = await list_mcp_tokens(db, now=_NOW, tenant_id=tenant.id, include_inactive=True)
+    assert len(rows) == 1 and rows[0].label == f"vault-chat:{rows[0].jti}", (
+        "only the ordinary sibling issues a credential"
+    )

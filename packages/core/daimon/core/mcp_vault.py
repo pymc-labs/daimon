@@ -179,6 +179,12 @@ async def _lock_vault_namespace(
     )
 
 
+async def lock_agent_vault(
+    session: AsyncSession, *, account_id: uuid.UUID, agent_id: uuid.UUID
+) -> None:
+    await _lock_vault_namespace(session, account_id=account_id, agent_id=agent_id)
+
+
 @asynccontextmanager
 async def hold_agent_vault_lock(
     session_factory: async_sessionmaker[AsyncSession],
@@ -754,7 +760,12 @@ async def read_door_vault(
     ):
         raise ValueError("receiver vault does not match the live owner")
     credentials = tuple(
-        [credential async for credential in list_credentials(client, vault_id, scope=scope)]
+        [
+            credential
+            async for credential in list_credentials(
+                client, vault_id, scope=scope, require_complete=True
+            )
+        ]
     )
     return DoorVaultView(vault_id, credentials)
 

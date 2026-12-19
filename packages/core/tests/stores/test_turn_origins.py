@@ -18,6 +18,7 @@ from daimon.core.stores.turn_origins import (
     get_active_origin,
     get_session_origin,
     list_active_origins,
+    revoke_origin_read_stamp,
 )
 from daimon.testing.factories import make_account, make_tenant
 from mux.contracts.ids import ChannelRef, ThreadRef
@@ -386,6 +387,9 @@ async def _check_stale_acquisition(clock: OriginClock, monkeypatch: pytest.Monke
         async with sessions.begin() as db:
             await bind_origin_session(db, origin_id=origins[0].id, chat_session_id=None, lease=old)
     async with sessions.begin() as db:
+        await revoke_origin_read_stamp(
+            db, origin_id=origins[0].id, expected_binding=(grant, "worker", 1)
+        )
         await bind_origin_session(
             db, origin_id=origins[0].id, chat_session_id=None, expected_binding=(grant, "worker", 1)
         )
@@ -399,6 +403,21 @@ async def _check_stale_acquisition(clock: OriginClock, monkeypatch: pytest.Monke
         "worker",
         2,
     ), "delayed cleanup leaves the successor on the same origin"
+    assert successor.direct_mention_message_id == "message-1", "a stale fence cannot revoke reads"
+    assert await committed_read_stamp(
+        sessions, origin_id=successor.id, grant=grant, lease=current
+    ) == (grant, "worker", 2)
+
+    for wrong_origin_id, wrong_binding in (
+        (origins[0].id, ("old-grant", "worker", 2)),
+        (origins[0].id, (grant, "other", 2)),
+        (origins[1].id, (grant, "worker", 2)),
+    ):
+        async with sessions.begin() as db:
+            await revoke_origin_read_stamp(
+                db, origin_id=wrong_origin_id, expected_binding=wrong_binding
+            )
+        assert await read_bound() == successor, "every part of the revocation identity must match"
 
     async with sessions.begin() as db:
         await bind_origin_session(db, origin_id=origins[0].id, chat_session_id=grant)
@@ -454,12 +473,19 @@ async def _check_stale_acquisition(clock: OriginClock, monkeypatch: pytest.Monke
         await bind_origin_session(
             db, origin_id=origins[0].id, chat_session_id=None, expected_binding=(grant, "worker", 2)
         )
+        await revoke_origin_read_stamp(
+            db, origin_id=origins[0].id, expected_binding=(grant, "worker", 2)
+        )
     active = await read_bound()
     assert active is not None and (active.id, active.lease_holder, active.lease_fence) == (
         origins[1].id,
         "worker",
         2,
     ), "cleanup also matches the origin when the grant, holder and fence match"
+    assert active.direct_mention_message_id == "message-1"
+    assert await committed_read_stamp(
+        sessions, origin_id=active.id, grant=grant, lease=current
+    ) == (grant, "worker", 2)
     async with sessions.begin() as db:
         await bind_origin_session(db, origin_id=origins[1].id, chat_session_id=None, lease=current)
         cleared = await get_active_origin(
@@ -537,6 +563,43 @@ async def _check_stale_acquisition(clock: OriginClock, monkeypatch: pytest.Monke
         assert cleared is not None
         assert _evidence(cleared) == ("message-1", None, None, None, None)
     await store.release_lease(current)
+
+    owner = await store.acquire_lease(
+        slot, holder="worker", turn_id="owner", now=clock.now(), ttl=timedelta(minutes=5)
+    )
+    try:
+        owner_binding = (grant, owner.holder, owner.fence)
+        async with sessions.begin() as db:
+            assert (
+                await bind_origin_session(
+                    db,
+                    origin_id=origins[1].id,
+                    chat_session_id=grant,
+                    lease=owner,
+                    direct_mention_message_id="message-1",
+                    attended=True,
+                    human_invocation=True,
+                    mention_check=lambda: True,
+                )
+                == owner_binding
+            )
+        async with sessions.begin() as db:
+            await revoke_origin_read_stamp(
+                db, origin_id=origins[1].id, expected_binding=owner_binding
+            )
+        revoked = await read_bound()
+        assert revoked is not None and _evidence(revoked) == (None, *owner_binding, None)
+        async with sessions.begin() as db:
+            await bind_origin_session(
+                db, origin_id=revoked.id, chat_session_id=None, expected_binding=owner_binding
+            )
+        assert await read_bound() is None, "the current owner's final cleanup clears its grant"
+        async with sessions() as db:
+            cleared = await db.get(TurnOrigin, revoked.id)
+            assert cleared is not None
+            assert _evidence(cleared) == (None, None, None, None, None)
+    finally:
+        await store.release_lease(owner)
 
 
 @pytest.mark.parametrize(
@@ -731,7 +794,11 @@ class _OriginBinding:
         return self.grant, self.lease.holder, self.lease.fence
 
     async def bind(
-        self, db: AsyncSession, *, mention_check: Callable[[], bool] | None = lambda: True
+        self,
+        db: AsyncSession,
+        *,
+        mention_check: Callable[[], bool] | None = lambda: True,
+        memory_read_only: bool = False,
     ) -> tuple[str, str, int] | None:
         return await bind_origin_session(
             db,
@@ -742,6 +809,7 @@ class _OriginBinding:
             attended=True,
             human_invocation=True,
             mention_check=mention_check,
+            memory_read_only=memory_read_only,
         )
 
     async def confirm(self) -> tuple[str, str, int] | None:
@@ -1021,6 +1089,137 @@ async def test_binding_commit_before_expiry_proves_the_acquisition(
     try:
         assert successor.fence > renewed.fence
         assert await fixture.confirm() is None
+    finally:
+        await fixture.store.release_lease(successor)
+
+
+async def test_read_revocation_preserves_the_execution_grant_until_final_cleanup(
+    origin_binding: _OriginBinding,
+) -> None:
+    fixture = origin_binding
+    sessions = fixture.clock.sessions
+    origin_id = fixture.target.id
+
+    async def session_origin() -> TurnOriginRow | None:
+        async with sessions() as db:
+            return await get_session_origin(
+                db,
+                tenant_id=fixture.target.tenant_id,
+                account_id=fixture.target.account_id,
+                platform="discord",
+                chat_session_id=fixture.grant,
+                now=fixture.clock.now(),
+            )
+
+    async with sessions.begin() as db:
+        assert await fixture.bind(db, memory_read_only=True) == fixture.stamp
+    assert await fixture.confirm() == fixture.stamp
+    async with sessions.begin() as db:
+        await revoke_origin_read_stamp(db, origin_id=origin_id, expected_binding=fixture.stamp)
+
+    assert await fixture.confirm() is None, "a live acquisition cannot confirm withdrawn evidence"
+    revoked = await session_origin()
+    assert revoked is not None and revoked.id == origin_id
+    assert fixture.lease.fence > 0
+    assert _evidence(revoked) == (None, *fixture.stamp, 7)
+    assert revoked.memory_read_only is True
+    assert revoked.platform_message_id == "message-1"
+    assert revoked.attended is True and revoked.human_invocation is True
+
+    async with sessions.begin() as db:
+        await revoke_origin_read_stamp(db, origin_id=origin_id, expected_binding=fixture.stamp)
+    assert await session_origin() == revoked, "a second revoke leaves the origin unchanged"
+    async with sessions.begin() as db:
+        await bind_origin_session(db, origin_id=origin_id, chat_session_id="native-grant")
+        await bind_origin_session(db, origin_id=origin_id, chat_session_id=None)
+    assert await session_origin() == revoked, "ordinary operations cannot move or clear its grant"
+
+    async with sessions.begin() as db:
+        await bind_origin_session(
+            db, origin_id=origin_id, chat_session_id=None, expected_binding=fixture.stamp
+        )
+    assert await session_origin() is None
+    cleared = TurnOriginRow.model_validate(await fixture.read(origin_id))
+    assert _evidence(cleared) == (None, None, None, None, 7)
+    assert cleared.memory_read_only is None
+    async with sessions.begin() as db:
+        await revoke_origin_read_stamp(db, origin_id=origin_id, expected_binding=fixture.stamp)
+    assert TurnOriginRow.model_validate(await fixture.read(origin_id)) == cleared
+
+    async with sessions.begin() as db:
+        assert await fixture.bind(db) is None, "a stale message ID cannot stamp a revoked origin"
+    rebound = await session_origin()
+    assert rebound is not None and rebound.id == origin_id
+    assert _evidence(rebound) == (None, fixture.grant, None, None, 7)
+    assert await fixture.confirm() is None
+
+    await fixture.release()
+    successor = await fixture.store.acquire_lease(
+        fixture.lease.slot,
+        holder=fixture.lease.holder,
+        turn_id="successor",
+        now=fixture.clock.now(),
+        ttl=timedelta(seconds=150),
+    )
+    try:
+        assert successor.fence > fixture.lease.fence
+        async with sessions.begin() as db:
+            assert (
+                await bind_origin_session(
+                    db,
+                    origin_id=origin_id,
+                    chat_session_id=fixture.grant,
+                    lease=successor,
+                    direct_mention_message_id="message-1",
+                    attended=True,
+                    human_invocation=True,
+                    mention_check=lambda: True,
+                )
+                is None
+            ), "reacquisition also requires stored mention evidence"
+        assert (
+            await committed_read_stamp(
+                sessions, origin_id=origin_id, grant=fixture.grant, lease=successor
+            )
+            is None
+        )
+
+        async with sessions.begin() as db:
+            fresh = await _origin(
+                db,
+                tenant_id=fixture.target.tenant_id,
+                account_id=fixture.target.account_id,
+                platform="discord",
+                parent_channel_id="parent",
+                thread_id="thread",
+                configuration_target_ma_agent_id=None,
+                configuration_target_name=None,
+                platform_message_id="message-3",
+                direct_mention_message_id="message-3",
+                public_thread=True,
+                now=fixture.clock.now(),
+                expires_at=fixture.clock.now() + timedelta(hours=1),
+            )
+            successor_binding = (fixture.grant, successor.holder, successor.fence)
+            assert (
+                await bind_origin_session(
+                    db,
+                    origin_id=fresh.id,
+                    chat_session_id=fixture.grant,
+                    lease=successor,
+                    direct_mention_message_id="message-3",
+                    attended=True,
+                    human_invocation=True,
+                    mention_check=lambda: True,
+                )
+                == successor_binding
+            )
+        assert (
+            await committed_read_stamp(
+                sessions, origin_id=fresh.id, grant=fixture.grant, lease=successor
+            )
+            == successor_binding
+        )
     finally:
         await fixture.store.release_lease(successor)
 

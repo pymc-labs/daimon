@@ -298,6 +298,31 @@ async def committed_read_stamp(
         return None
 
 
+async def revoke_origin_read_stamp(
+    session: AsyncSession,
+    *,
+    origin_id: uuid.UUID,
+    expected_binding: tuple[str, str, int],
+) -> None:
+    """Withdraw signed-read evidence without changing execution ownership.
+
+    The platform message and any release record survive Stop.
+    This origin cannot acquire another read stamp.
+    """
+    grant, holder, fence = expected_binding
+    await session.execute(
+        update(TurnOrigin)
+        .where(
+            TurnOrigin.id == origin_id,
+            TurnOrigin.chat_session_id == grant,
+            TurnOrigin.lease_holder == holder,
+            TurnOrigin.lease_fence == fence,
+            TurnOrigin.direct_mention_message_id.is_not(None),
+        )
+        .values(direct_mention_message_id=None)
+    )
+
+
 async def bind_origin_session(
     session: AsyncSession,
     *,

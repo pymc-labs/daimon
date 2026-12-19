@@ -255,9 +255,45 @@ async def test_a_room_turn_is_placed_with_every_field_read_in_one_snapshot(
     async with committing_sessionmaker() as s:
         rev = await policy_revision(s, tenant_id=world.tenant_id)
 
-    found = await _decide(committing_sessionmaker, world.turn)
+    engine = cast("AsyncEngine", committing_sessionmaker.kw["bind"])
+    with statements(engine) as baseline_sql:
+        found = await _decide(committing_sessionmaker, world.turn)
 
-    assert snapshot_seen == [("repeatable read", "on")]
+    evidence_tables = (
+        "discord_signed_evidence",
+        "discord_gateway_lease",
+        "pg_locks",
+        "workspace_members",
+        "workspace_member_syncs",
+    )
+    assert not any(table in sql for sql in baseline_sql for table in evidence_tables)
+
+    async with committing_sessionmaker.begin() as writer:
+        await writer.execute(
+            text("""
+            INSERT INTO discord_signed_evidence
+                (tenant_id, certification, generation, holder_owner_key, bot_user_id,
+                 contents_sha256, categories, scan_started_at, confirmed_at)
+            VALUES (:tenant, 1, 1, 2, '3', :digest, '{"10": 20}', :now, :now)
+            """),
+            {"tenant": world.tenant_id, "digest": bytes(32), "now": NOW},
+        )
+    with statements(engine) as malformed_sql:
+        assert await _decide(committing_sessionmaker, world.turn) == found
+    async with committing_sessionmaker.begin() as writer:
+        await writer.execute(
+            text("""
+            UPDATE discord_signed_evidence
+            SET categories = '{}', scan_started_at = :prior, confirmed_at = :prior
+            WHERE tenant_id = :tenant
+            """),
+            {"tenant": world.tenant_id, "prior": NOW - timedelta(minutes=10)},
+        )
+    with statements(engine) as expired_sql:
+        assert await _decide(committing_sessionmaker, world.turn) == found
+    assert malformed_sql == baseline_sql and expired_sql == baseline_sql
+
+    assert snapshot_seen == [("repeatable read", "on")] * 3
     assert isinstance(found, Placed), found
     assert (found.classification, found.room_claim) == ("space", "team")
     assert [s.name for s in found.spaces] == [WORKSPACE]
@@ -938,6 +974,71 @@ async def test_a_decision_is_an_ordinary_frozen_value_holding_nothing_to_resolve
         Operation(AGENT, "tools", TOOLS, "delete", listing=True)
 
 
+async def _receiver_place(
+    world: World,
+    committing_sessionmaker: Sessions,
+    case: str,
+    *,
+    attached: tuple[str, ...] = ("tools",),
+) -> CallPlace:
+    team, other = "710000000000000001", "710000000000000004"
+    thread_id = "720000000000000004"
+    roles = {**FACTS.roles, other: 0}
+    members, channels = FACTS.members, FACTS.channels[:-1]
+    if case != "missing_thread":
+        channels = (*channels, raw_facts.Channel(thread_id, 11, GENERAL))
+    if case == "outsider":
+        roles[FACTS.guild_id] = 1024
+        members = (*members, raw_facts.Member("730000000000000008", ()))
+    if case == "non_internal_viewer":
+        roles[other] = 1024
+        members = (*members, raw_facts.Member("730000000000000008", (other,)))
+    if case == "empty":
+        members = ()
+    facts = dataclasses.replace(FACTS, roles=roles, channels=channels, members=members)
+    north = {"member_roles": [team], "rooms": [GENERAL], "mcp_servers": list(attached)}
+    if case == "guest":
+        north.update(member_roles=[other], guest_roles=[team])
+    if case == "non_internal_viewer":
+        north["guest_roles"] = [other]
+    if case in ("unpinned_space", "multiple"):
+        north["rooms"] = []
+    policy = {
+        **from_yaml_spaces(
+            {
+                "north": north,
+                "south": {"member_roles": [other if case == "unpinned_space" else team]},
+            }
+        ),
+        "internal_role_ids": [team],
+    }
+    async with committing_sessionmaker.begin() as s:
+        await _switch(s, world.tenant_id, "off" if case == "disabled" else "on")
+        if case == "unreadable":
+            s.add(TenantAccessPolicyRecord(tenant_id=world.tenant_id, policy={"spaces": "bad"}))
+        else:
+            await set_access_policy(
+                s, tenant_id=world.tenant_id, policy=TenantAccessPolicy.model_validate(policy)
+            )
+        await put_named_spaces(
+            s, tenant_id=world.tenant_id, rooms={"north": tuple(north["rooms"]), "south": ()}
+        )
+        generation = await audience_facts.publish_facts(
+            s, tenant_id=world.tenant_id, rooms={}, now=NOW, fresh_until=NOW + timedelta(minutes=3)
+        )
+        await raw_facts.replace_raw_facts(
+            s, tenant_id=world.tenant_id, facts=facts, generation=generation, now=NOW
+        )
+    in_thread = case != "ordinary_room"
+    return dataclasses.replace(
+        world.turn,
+        room_id=SMALL if case == "wrong_parent" else GENERAL,
+        thread_id=thread_id if in_thread else None,
+        public_thread=in_thread,
+        held=None if case == "wrong_parent" else GENERAL,
+    )
+
+
 @pytest.mark.parametrize(
     ("case", "standing", "internal"),
     [
@@ -955,61 +1056,9 @@ async def test_a_decision_is_an_ordinary_frozen_value_holding_nothing_to_resolve
 async def test_public_thread_receiver_requires_positive_space_evidence(
     world: World, committing_sessionmaker: Sessions, case: str, standing: str | None, internal: bool
 ) -> None:
-    team, other = "710000000000000001", "710000000000000004"
-    thread_id = "720000000000000004"
-    roles = {**FACTS.roles, other: 0}
-    members, channels = FACTS.members, FACTS.channels[:-1]
-    if case != "missing_thread":
-        channels = (*channels, raw_facts.Channel(thread_id, 11, GENERAL))
-    if case == "outsider":
-        roles[FACTS.guild_id] = 1024
-        members = (*members, raw_facts.Member("730000000000000008", ()))
-    if case == "non_internal_viewer":
-        roles[other] = 1024
-        members = (*members, raw_facts.Member("730000000000000008", (other,)))
-    if case == "empty":
-        members = ()
-    facts = dataclasses.replace(FACTS, roles=roles, channels=channels, members=members)
-    north = {"member_roles": [team], "rooms": [GENERAL], "mcp_servers": ["tools"]}
-    if case == "guest":
-        north.update(member_roles=[other], guest_roles=[team])
-    if case == "non_internal_viewer":
-        north["guest_roles"] = [other]
-    if case == "unpinned_space":
-        north["rooms"] = []
-    policy = {
-        **from_yaml_spaces(
-            {
-                "north": north,
-                "south": {"member_roles": [other if case == "unpinned_space" else team]},
-            }
-        ),
-        "internal_role_ids": [team],
-    }
-    async with committing_sessionmaker.begin() as s:
-        await _switch(s, world.tenant_id, "on")
-        await set_access_policy(
-            s, tenant_id=world.tenant_id, policy=TenantAccessPolicy.model_validate(policy)
-        )
-        await put_named_spaces(
-            s, tenant_id=world.tenant_id, rooms={"north": tuple(north["rooms"]), "south": ()}
-        )
-        generation = await audience_facts.publish_facts(
-            s, tenant_id=world.tenant_id, rooms={}, now=NOW, fresh_until=NOW + timedelta(minutes=3)
-        )
-        await raw_facts.replace_raw_facts(
-            s, tenant_id=world.tenant_id, facts=facts, generation=generation, now=NOW
-        )
-    in_thread = case != "ordinary_room"
+    caller = await _receiver_place(world, committing_sessionmaker, case)
     found = await _decide(
-        committing_sessionmaker,
-        dataclasses.replace(
-            world.turn,
-            thread_id=thread_id if in_thread else None,
-            public_thread=in_thread,
-            held=GENERAL,
-        ),
-        at=NOW + timedelta(minutes=4) if case == "stale" else NOW,
+        committing_sessionmaker, caller, at=NOW + timedelta(minutes=4) if case == "stale" else NOW
     )
     if case == "stale":
         assert type(found) is Unplaced, found
@@ -1026,3 +1075,161 @@ async def test_public_thread_receiver_requires_positive_space_evidence(
     else:
         assert (found.classification, found.reason) == ("space", spaces.IN_SPACE)
         assert [(space.name, space.servers) for space in found.spaces] == [("north", ("tools",))]
+
+
+def _receiver_settings(*, second: bool = False, scoped: bool = False):
+    from daimon.core.config import Settings
+
+    def declaration(name: str) -> dict[str, object]:
+        return {
+            "name": name,
+            "url": f"https://service.example/{name}",
+            "issuer": "example",
+            "audience": name,
+            "agents": ["reader"],
+            "workspaces": [f"discord:{FACTS.guild_id}"],
+            "channel_scoped": scoped,
+            "door": {
+                "tools": [
+                    ["summary", "read"],
+                    ["totals", "read"],
+                    ["submit", "write"],
+                    ["review", "needs_a_person"],
+                    ["item-a", "read"],
+                    ["item-b", "read"],
+                    ["item-c", "read"],
+                ]
+            },
+        }
+
+    return Settings.model_validate(
+        {
+            "database": {"url": "postgresql+asyncpg://example.invalid/example"},
+            "mcp": {"public_url": "https://host.example/mcp"},
+            "mcp_identity": {
+                "servers": [declaration("reports"), declaration("totals")]
+                if second
+                else [declaration("reports")]
+            },
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "member",
+        "missing_thread",
+        "wrong_parent",
+        "ordinary_room",
+        "stale",
+        "guest",
+        "outsider",
+        "empty",
+        "unpinned_space",
+        "unattached",
+        "multiple",
+        "disabled",
+        "unreadable",
+        "non_internal_viewer",
+        "wrong_agent",
+        "scoped",
+        "stale_registration",
+        "wrong_address",
+        "local_agent",
+        "signed_sibling",
+        "no_explicit_choice",
+    ],
+)
+async def test_receiver_selection_requires_attached_member_space(
+    world: World, committing_sessionmaker: Sessions, case: str
+) -> None:
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.door_selection import DoorRequest, placed_doors
+    from daimon.core.tool_safety import ToolSafetyPolicy
+    from daimon.testing.ma_models import ma_agent
+
+    attached = ("reports", "totals") if case != "unattached" else ()
+    caller = await _receiver_place(world, committing_sessionmaker, case, attached=attached)
+    settings = _receiver_settings(second=True, scoped=case == "scoped")
+    reports, totals = eligible_door_registrations(settings)
+    candidates = (totals, reports, totals)
+    if case == "stale_registration":
+        candidates = (dataclasses.replace(reports, digest="stale"),)
+    if case == "wrong_address":
+        candidates = (dataclasses.replace(reports, upstream_url="https://service.example/other"),)
+    if case == "no_explicit_choice":
+        candidates = ()
+    agent = ma_agent(
+        id="dm_agent_a" if case == "local_agent" else AGENT,
+        name="other" if case == "wrong_agent" else "reader",
+        mcp_servers=[
+            {
+                "name": "other",
+                "type": "url",
+                "url": "https://host.example/mcp-identity/other",
+            }
+        ]
+        if case == "signed_sibling"
+        else [],
+    )
+    found = await placed_doors(
+        committing_sessionmaker,
+        DoorRequest(settings, candidates, caller),
+        agent=agent,
+        policy=ToolSafetyPolicy(),
+        clock=_clock(NOW + timedelta(minutes=4) if case == "stale" else NOW),
+    )
+    assert tuple(choice.registration.name for choice in found) == (
+        ("reports", "totals") if case == "member" else ()
+    ), f"selection needs an attached Space and internal readers ({case})"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("wildcard", [None, "ask", "deny"])
+async def test_receiver_selection_keeps_only_permitted_declared_reads(
+    world: World, committing_sessionmaker: Sessions, enabled: bool, wildcard: str | None
+) -> None:
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.door_selection import DoorRequest, placed_doors
+    from daimon.core.tool_safety import ToolSafetyPolicy
+    from daimon.testing.ma_models import ma_agent
+
+    caller = await _receiver_place(world, committing_sessionmaker, "member", attached=("reports",))
+    settings = _receiver_settings()
+    (reports,) = eligible_door_registrations(settings)
+    space = named_space_id(world.tenant_id, "north")
+    async with committing_sessionmaker.begin() as s:
+        for tool, rule in [
+            ("summary", "allow"),
+            ("totals", "allow"),
+            ("item-a", "ask"),
+            ("item-b", "deny"),
+            ("submit", "allow"),
+            ("review", "allow"),
+            ("*", wildcard),
+        ]:
+            s.add(_rule(world.tenant_id, space, f"reports/{tool}", rule, url=reports.local_url))
+    policy = ToolSafetyPolicy(
+        enabled=enabled,
+        denied=("reports/item-c",),
+        effects={
+            "reports": "write",
+            "reports/summary": "read",
+            "reports/item-a": "read",
+            "reports/item-b": "read",
+            "reports/item-c": "read",
+            "reports/submit": "read",
+            "reports/review": "read",
+        },
+    )
+    found = await placed_doors(
+        committing_sessionmaker,
+        DoorRequest(settings, (reports,), caller),
+        agent=ma_agent(name="reader"),
+        policy=policy,
+        clock=_clock(),
+    )
+    assert tuple(choice.reads for choice in found) == (
+        (("summary",),) if wildcard is None else ()
+    ), "declared reads still obey explicit operator effects and Space restrictions"

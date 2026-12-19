@@ -19,12 +19,18 @@ import discord
 import httpx
 import pytest
 from daimon.adapters.discord import bot as discord_bot
+from daimon.adapters.discord import tool_confirmation
 from daimon.adapters.discord.button_message import ButtonMessage
+from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools.schedules import ScheduleList, _schedules_impl
 from daimon.core import session_fence_retry
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.config import McpSettings, TurnSettings
+from daimon.core.continuity.timers import schedule_timer
 from daimon.core.evals import eval_tenant
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.session_preparation_gate import PreparationGate, pool_headroom
 from daimon.core.stores import (
     access_policy,
@@ -35,10 +41,13 @@ from daimon.core.stores import (
     usage_events,
 )
 from daimon.core.stores.discord_message_admissions import claim_message
-from daimon.core.stores.domain import FeatureTarget, ThreadSessionRow, TurnOriginRow
+from daimon.core.stores.domain import FeatureTarget, Role, ThreadSessionRow, TurnOriginRow
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.mux_state import PostgresStateStore
+from daimon.core.stores.routines import create_routine
 from daimon.core.stores.tenants import set_turn_cap
+from daimon.core.stores.turn_origins import get_live_origin
+from daimon.core.turn import run as turn_run
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import SessionBusyError
@@ -51,9 +60,11 @@ from daimon.core.turn_queue import TurnTicket
 from daimon.testing.discord_surface import OfflineDiscordGateway
 from daimon.testing.sim.script import Tool, Turn
 from daimon.testing.turn_fakes import read_running_origin
+from fastmcp.exceptions import ToolError
 from mux.contracts.config import BackendConfig
 from mux.contracts.ids import ChannelRef, Provider, ThreadRef
 from mux.state.lease import Lease, LeaseBusy, Slot
+from mux.testing.drivers.anthropic.ma import sse_response
 from pydantic import HttpUrl, SecretStr
 from sqlalchemy import Delete, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -61,6 +72,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from .discord import (
     BOT,
     CHANNEL,
+    GUILD,
     PERSON,
     Discord,
     _channel,  # pyright: ignore[reportPrivateUsage]  # reuse simulator gateway payloads
@@ -96,6 +108,7 @@ SEARCH = Tool("discord_search_messages", {"query": "launch notes"}, server="daim
         "unchanged-through-prune",
         "edit-registration-bound",
         "edit-registration-exit",
+        "stop-pending-confirmation",
     ],
 )
 async def test_gateway_records_evidence_for_a_direct_mention_only(
@@ -179,6 +192,10 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
         monkeypatch.setattr(PostgresStateStore, "acquire_lease", acquire_lease)
         provider = w.openai.handle if entrance_group == "native-rebind" else w.api.handle
         sending, release_send, capacity_wait = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        stopping = entrance_group == "stop-pending-confirmation"
+        clicking_stop = False
+        posted_events: list[str] = []
+        interrupt_subscribed, release_interrupt = asyncio.Event(), asyncio.Event()
 
         def assert_evidence(*expected: tuple[str, str | None]) -> None:
             assert [row.platform_message_id for row, _ in observed] == [
@@ -200,7 +217,20 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
                     assert fields == (mention, lease.holder, lease.fence, None)
 
         async def observe_send(request: httpx.Request) -> httpx.Response:
+            if clicking_stop and request.url.path.endswith("/events/stream"):
+                interrupt_subscribed.set()
+                await release_interrupt.wait()
+                return sse_response(
+                    [w.api._event("session.status_idle", stop_reason={"type": "end_turn"})]
+                )
             if request.method == "POST" and request.url.path.endswith("/events"):
+                events = json.loads(request.content)["events"]
+                if stopping:
+                    posted_events.extend(event["type"] for event in events)
+                input_types = {"user.message", "agent.session.input.message"}
+                event = next((event for event in events if event["type"] in input_types), None)
+                if event is None:
+                    return await provider(request)
                 row = await read_running_origin(sessions, d.tenant_id, "discord")
                 lease = leases.get(row.thread_id)
                 observed.append((row, lease))
@@ -230,7 +260,6 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
                         account_id=str(row.account_id),
                     )
                 if row.platform_message_id == "5056":
-                    event, *_ = json.loads(request.content)["events"]
                     content = event["content"][0]["text"]
                     query = re.search(r"<user_query\b[^>]*>(.*?)</user_query>", content, re.S)
                     assert query is not None, content
@@ -273,7 +302,7 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
             await asyncio.gather(*d.bot.tasks)
 
         with monkeypatch.context() as opening:
-            if mention_case:
+            if mention_case or stopping:
                 opening.setattr(d, "settle", drain_callbacks)
             first = await d.say("Open a thread.")
         answer = answer_of(first)
@@ -285,6 +314,163 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
         native_grant = observed[0][0].chat_session_id
         first_origin = observed[0][0]
         observed.clear()
+
+        if stopping:
+            card_posted = asyncio.Event()
+            wait_confirmation = tool_confirmation.wait_local_confirmation
+            create_task = asyncio.create_task
+            revoke_started = asyncio.Event()
+            revoke_tasks: list[asyncio.Task[Any]] = []
+
+            def track_task(coro, *, name=None, **options):
+                task = create_task(coro, name=name, **options)
+                if name == "turn.read_binding_stop":
+                    revoke_tasks.append(task)
+                    revoke_started.set()
+                return task
+
+            async def observe_card(*args, **kwargs):
+                card_posted.set()
+                return await wait_confirmation(*args, **kwargs)
+
+            async def drain_click() -> None:
+                await asyncio.gather(
+                    *d.bot.tasks,
+                    *(
+                        task
+                        for task in asyncio.all_tasks()
+                        if task.get_name().startswith("discord-ui-view-dispatch-")
+                    ),
+                )
+                await asyncio.gather(*d.bot._output_sweeps.values(), *turn_run._PENDING_FINALIZERS)
+
+            monkeypatch.setattr(tool_confirmation, "wait_local_confirmation", observe_card)
+            watch = Tool(
+                "create_watch", {"source": "https://feeds.example.com/news"}, server="daimon-mcp"
+            )
+            w.script.add(Turn("Watching the feed now.", watch))
+            posted_events.clear()
+            async with asyncio.timeout(3):
+                monkeypatch.setattr(d, "settle", card_posted.wait)
+                asked = await d.say("Watch the news feed.", thread=thread)
+                assert asked[-1].endswith("Approve\nDeny\nDetails"), asked
+                assert_evidence(("5002", "5002"))
+                ((origin, _),) = observed
+                assert origin.chat_session_id is not None, "the stamped reply has a grant"
+                assert origin.lease_holder is not None, "the stamped reply has a holder"
+                assert origin.lease_fence is not None and origin.lease_fence > 0
+                due = datetime.now(UTC) + timedelta(days=1)
+                async with sessions.begin() as db:
+                    routine = await create_routine(
+                        db,
+                        tenant_id=origin.tenant_id,
+                        created_by_user_id=str(PERSON),
+                        agent_id=origin.responder_ma_agent_id,
+                        agent_name=origin.responder_name,
+                        cron_expr="0 9 * * *",
+                        timezone_="UTC",
+                        trigger_message="Post the digest.",
+                        next_fire_at=due,
+                    )
+                timer_id = await schedule_timer(
+                    sessions,
+                    tenant_id=origin.tenant_id,
+                    platform="discord",
+                    parent_channel_id=origin.parent_channel_id,
+                    thread_id=origin.thread_id,
+                    requester_account_id=origin.account_id,
+                    requester_external_user_id=str(PERSON),
+                    target_ma_agent_id=origin.responder_ma_agent_id,
+                    target_name=origin.responder_name,
+                    note="Check the digest.",
+                    fire_at=due,
+                )
+                runtime = McpRuntime(w.sessions, w.anthropic, w.settings, w.deps.deployment_default)
+                auth = AuthIdentity(
+                    tenant_id=origin.tenant_id,
+                    account_id=origin.account_id,
+                    role=Role.USER,
+                    platform="discord",
+                    external_id=str(GUILD),
+                    platform_user_id=str(PERSON),
+                    chat_session_id=origin.chat_session_id,
+                    chat_agent_id=derive_agent_uuid(
+                        tenant_id=origin.tenant_id, ma_agent_id=origin.responder_ma_agent_id
+                    ),
+                    is_chat_execution=True,
+                )
+                listed = await _schedules_impl(runtime, auth, action="list")
+                assert isinstance(listed, ScheduleList)
+                assert {(item.kind, item.id) for item in listed.items} == {
+                    ("reminder", str(timer_id)),
+                    ("routine", str(routine.id)),
+                }
+                listed = await _schedules_impl(runtime, auth, action="list", kind="routine")
+                assert isinstance(listed, ScheduleList)
+                assert [(item.kind, item.id) for item in listed.items] == [
+                    ("routine", str(routine.id))
+                ]
+                async with sessions.begin() as db:
+                    await set_feature_value(
+                        db,
+                        tenant_id=origin.tenant_id,
+                        target=FeatureTarget("channel", channel_id=origin.parent_channel_id),
+                        key="routines",
+                        value="off",
+                        set_by=None,
+                        surface="chat",
+                    )
+
+                async def assert_channel_schedules() -> None:
+                    listed = await _schedules_impl(runtime, auth, action="list")
+                    assert isinstance(listed, ScheduleList)
+                    assert [(item.kind, item.id) for item in listed.items] == [
+                        ("reminder", str(timer_id))
+                    ], "only the reminder is visible with channel routines turned off"
+                    assert any("turned off" in note for note in listed.notes)
+                    with pytest.raises(ToolError, match="turned off"):
+                        await _schedules_impl(runtime, auth, action="list", kind="routine")
+
+                await assert_channel_schedules()
+                clicking_stop = True
+                monkeypatch.setattr(asyncio, "create_task", track_task)
+                monkeypatch.setattr(d, "settle", drain_click)
+                click = asyncio.create_task(d.press("Stop"))
+                try:
+                    await interrupt_subscribed.wait()
+                    await revoke_started.wait()
+                    (revoke,) = revoke_tasks
+                    await revoke
+                    assert posted_events == ["user.message"]
+                    await assert_channel_schedules()
+                    async with sessions() as db:
+                        revoked = await get_live_origin(
+                            db,
+                            origin_id=origin.id,
+                            tenant_id=origin.tenant_id,
+                            platform="discord",
+                            now=datetime.now(UTC),
+                        )
+                    assert revoked is not None, "the running origin survives the early revoke"
+                    assert revoked.chat_session_id == origin.chat_session_id
+                    assert revoked.lease_holder == origin.lease_holder
+                    assert revoked.lease_fence == origin.lease_fence
+                    assert revoked.memory_read_only == origin.memory_read_only
+                    assert revoked.platform_message_id == "5002"
+                    assert revoked.direct_mention_message_id is None
+                finally:
+                    release_interrupt.set()
+                    await click
+            assert posted_events == ["user.message", "user.interrupt"]
+            shown = d.http.surface(thread).surviving_messages()
+            assert not any(
+                {"Approve", "Stop"}.intersection(post.component_labels) for post in shown
+            )
+            assert any("Stopped." in text for text in d.texts()), d.texts()
+            assert all("Watching the feed now." not in text for text in d.texts())
+            assert not d.bot.errors
+            w.network.assert_clean()
+            return
 
         if mention_case:
             initial, edited = {

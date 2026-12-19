@@ -38,6 +38,7 @@ from daimon.core.stores.thread_sessions import (
     get_latest_thread_session,
     get_live_thread_session,
     get_thread_session_by_id,
+    invalidate_session_tools,
     list_orphaned_turns,
     mark_dead,
     mark_turn_active,
@@ -816,6 +817,96 @@ async def test_created_row_returns_the_snapshot_it_was_given(
     )
     assert row.identity_fingerprint == "ident-1", "the identity fingerprint must persist"
     assert row.mutable_fingerprint == "mut-1", "the mutable fingerprint must persist"
+
+
+async def test_every_snapshot_writer_preserves_the_original_door_mount(
+    db_session: AsyncSession, tenant_id: uuid.UUID
+) -> None:
+    grant = str(uuid.UUID(int=1))
+    mount = {
+        "relay_vault_id": "vault-2",
+        "execution_vault_id": "vault-3",
+        "slots": [
+            {
+                "name": "item-a",
+                "digest": "digest-1",
+                "local_url": "https://example.org/item-a",
+                "channel_scoped": False,
+                "credential_id": "cred-1",
+                "first_jti": str(uuid.UUID(int=2)),
+            },
+        ],
+    }
+    snapshot = SessionSnapshot.model_validate(
+        {
+            **_snapshot(model_id="model-1").model_dump(mode="json"),
+            "vault_id": "vault-1",
+            "chat_session_id": grant,
+            "door_mount": mount,
+            "github_mode": "app",
+            "token_repo_urls": ["https://example.org/repo-1"],
+        }
+    )
+    identity = fingerprint_identity(snapshot)
+    row = await new_thread_session(
+        db_session,
+        tenant_id=tenant_id,
+        thread_id="thread-1",
+        ma_session_id="session-1",
+        effective_config=snapshot,
+        identity_fingerprint=identity,
+        mutable_fingerprint="mutable-1",
+    )
+    assert row.effective_config == snapshot, "insertion returns the recorded snapshot"
+
+    async def assert_stored(**ordinary_changes: object) -> None:
+        raw = await db_session.scalar(
+            select(ThreadSession.effective_config).where(ThreadSession.id == row.id)
+        )
+        assert raw is not None, "the snapshot remains stored"
+        assert raw.get("door_mount") == mount, "the writer retains the complete mount"
+        assert (raw["vault_id"], raw["chat_session_id"]) == ("vault-1", grant), "retain both IDs"
+        assert {field: raw[field] for field in ordinary_changes} == ordinary_changes, (
+            "the writer also records its ordinary changes"
+        )
+
+    await assert_stored(env_sha256="env")
+    snapshot = snapshot.model_copy(update={"env_sha256": "env-2"})
+    await record_snapshot(
+        db_session,
+        id=row.id,
+        snapshot=snapshot,
+        identity_fingerprint=identity,
+        mutable_fingerprint="mutable-2",
+    )
+    await assert_stored(env_sha256="env-2")
+    snapshot = snapshot.model_copy(update={"tools_sha256": "tools-2"})
+    await update_mutable_fingerprint(
+        db_session, id=row.id, snapshot=snapshot, mutable_fingerprint="mutable-3"
+    )
+    await assert_stored(tools_sha256="tools-2")
+    await record_app_token_refresh(db_session, ma_session_id="session-1", issued_at=100)
+    await assert_stored(repo_token_issued_at=100)
+    await record_app_token_refresh(
+        db_session,
+        ma_session_id="session-1",
+        issued_at=200,
+        access=AppSessionAccess((), (), None),
+        now=datetime(2026, 12, 19, tzinfo=UTC),
+    )
+    await assert_stored(repo_token_issued_at=200, token_repo_urls=[])
+    await invalidate_session_tools(db_session, ma_session_id="session-1")
+    await assert_stored(tools_sha256="", mcp_servers_sha256="")
+    reread = await get_thread_session_by_id(db_session, id=row.id)
+    assert reread is not None and reread.effective_config is not None, (
+        "the same row remains readable"
+    )
+    assert reread.effective_config.model_dump(mode="json")["door_mount"] == mount, (
+        "retain typed facts"
+    )
+    assert (reread.identity_fingerprint, reread.mutable_fingerprint) == (identity, None), (
+        "invalidation clears only the mutable fingerprint"
+    )
 
 
 async def test_record_snapshot_backfills_a_row_that_had_none(
