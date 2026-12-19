@@ -76,7 +76,7 @@ export function Skills() {
                 </TableCell>
                 <TableCell className="text-muted-foreground max-md:hidden">{sourceLabel(s)}</TableCell>
                 <TableCell><UsedBy skill={s} /></TableCell>
-                <TableCell className="pr-4 text-right text-muted-foreground lg:pr-6"><Ago iso={s.updated_at} /></TableCell>
+                <TableCell className="pr-4 text-right text-muted-foreground lg:pr-6">{s.updated_at && <Ago iso={s.updated_at} />}</TableCell>
               </TableRow>
             ))}
           </TableBody>
