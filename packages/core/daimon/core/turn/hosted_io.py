@@ -28,6 +28,7 @@ from daimon.core.errors import TurnError
 from daimon.core.ma import REPLAY_TIMEOUT_S
 from daimon.core.media.video import MediaBlockParam
 from daimon.core.turn import openai_state, selfhosted_state, steering
+from daimon.core.turn.ceiling import ceiling_error
 from daimon.core.turn.host_spend_cap import SpendGuard
 from daimon.core.turn.hosted_codec import (
     OPENAI,
@@ -323,7 +324,7 @@ class HostedTurnIO:
     def _journal_source(self, event: Event) -> str:
         raise NotImplementedError
 
-    def _root_error(self, native_reason: str | None) -> ProviderError:
+    def _root_error(self, native_reason: str | None) -> ProviderError | TurnError:
         return ProviderError("upstream", retryable=False, native_code="host_root_failed")
 
     async def _after_record(self, event: Event) -> None:
@@ -969,8 +970,9 @@ class SelfHostedTurnIO(HostedTurnIO):
     def _journal_source(self, event: Event) -> str:
         return selfhosted_state.journal_source(event)
 
-    def _root_error(self, native_reason: str | None) -> ProviderError:
-        return root_failed(native_reason)
+    def _root_error(self, native_reason: str | None) -> ProviderError | TurnError:
+        # Stopped by the harness at the reply's time limit: what a Claude reply shows there.
+        return ceiling_error() if native_reason == "deadline" else root_failed(native_reason)
 
     async def send(self, events: Sequence[BetaManagedAgentsEventParams]) -> None:
         await super().send(events)

@@ -263,10 +263,15 @@ class SelfHostedEvents:
         history[raw.seq] = raw
         if raw.type == "turn_ended" and raw.turn_id not in self._metered.get(ref, set()):
             self.unresolved_turns.setdefault(ref, set()).add(raw.turn_id)
+            stopped = raw.data.get("outcome") == "interrupted"
+            reason = raw.data.get("reason")
             payload = TurnEndedPayload(
                 root_turn_id=raw.turn_id,
-                outcome="interrupted" if raw.data.get("outcome") == "interrupted" else "errored",
-                native_reason="turn_usage_required",
+                outcome="interrupted" if stopped else "errored",
+                # A stopped turn keeps why it stopped, such as its time limit.
+                native_reason=reason
+                if stopped and isinstance(reason, str)
+                else "turn_usage_required",
             )
             normalized = normalized.model_copy(update={"payload": payload.model_dump(mode="json")})
         if raw.type == "requires_action":
