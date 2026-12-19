@@ -4,9 +4,12 @@ from pydantic import JsonValue
 
 
 class HarnessError(Exception):
-    def __init__(self, kind: str, message: str) -> None:
+    """`sent` is True only on a model request failure after the request may have left."""
+
+    def __init__(self, kind: str, message: str, *, sent: bool = False) -> None:
         super().__init__(message)
         self.kind = kind
+        self.sent = sent
 
 
 class ToolErrorResult(Exception):

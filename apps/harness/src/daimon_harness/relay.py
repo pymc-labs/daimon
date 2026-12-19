@@ -921,7 +921,7 @@ async def forward(
             yield reply
     except httpx.HTTPError as exc:
         unsent = reply is None and isinstance(exc, httpx.ConnectError | httpx.ConnectTimeout)
-        raise HarnessError("model_failed", "Model request failed") from None
+        raise HarnessError("model_failed", "Model request failed", sent=not unsent) from None
     finally:
         usage = REFUSED if unsent else reply.usage() if reply is not None else None
         if usage is None:

@@ -823,6 +823,38 @@ async def test_a_pool_502_for_a_request_sent_is_billed_its_estimate(
     assert [each.get("estimated", False) for each in usage] == [pooled]
 
 
+@pytest.mark.parametrize(
+    ("body", "search", "error", "sent"),
+    [
+        (b"{}", False, httpx.ConnectError("refused"), False),
+        (b"{}", False, httpx.RemoteProtocolError("broken"), True),
+        (b"[]", True, None, False),  # refused before anything was sent or emitted
+    ],
+)
+async def test_a_failed_forward_says_whether_the_request_was_sent(
+    body: bytes, search: bool, error: Exception | None, sent: bool
+) -> None:
+    """The pool bills a 502 from this flag, not from what was emitted."""
+    events: list[str] = []
+
+    async def emit(kind: str, data: dict[str, JsonValue]) -> None:
+        events.append(kind)
+
+    def fail(_: httpx.Request) -> httpx.Response:
+        assert error is not None
+        raise error
+
+    web = replace(provider("chat_completions"), web_search_tool=SEARCH)
+    with pytest.raises(HarnessError) as raised:
+        async with (
+            httpx.AsyncClient(transport=httpx.MockTransport(fail)) as client,
+            forward(client, web, {}, "fake/m", body, emit, web_search=search),
+        ):
+            pass
+    assert raised.value.sent is sent
+    assert (events == []) is (error is None)
+
+
 GATEWAY_MESSAGES = (Path(__file__).parent / "fixtures" / "gateway_messages.sse").read_bytes()
 
 

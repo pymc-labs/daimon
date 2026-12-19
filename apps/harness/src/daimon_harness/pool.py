@@ -852,12 +852,11 @@ class Pool:
             conversation.model_requests -= 1
             if not isinstance(exc, HarnessError):
                 raise
-            sent = not usage  # a request never sent is billed zero at once (`forward`)
             await audit(502)
             raise HTTPException(
                 status_code=502,
                 detail="upstream_unavailable",
-                headers={USAGE_UNKNOWN: "1"} if sent else None,
+                headers={USAGE_UNKNOWN: "1"} if exc.sent else None,
             ) from None
         self.name(conversation, generations=[reply.generation_id])
         closed = False
