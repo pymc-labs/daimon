@@ -5750,8 +5750,6 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                             release_provider.set()
                         else:
                             cancel.set()
-                        if batch_stop:
-                            release_provider.set()
                     await asyncio.wait(
                         {task, clear, finalizing}, return_when=asyncio.FIRST_COMPLETED
                     )
@@ -5913,6 +5911,8 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                             confirmation_cancel.set()
                         else:
                             cancel.set()
+                        if batch_stop:
+                            release_provider.set()
                         if kind == "stop-twice":
                             cancel.set()
                         if ceiling_stop or renewal_stop:

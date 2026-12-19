@@ -79,6 +79,7 @@ SEARCH = Tool("discord_search_messages", {"query": "launch notes"}, server="daim
     [
         "ordinary-stop",
         "stamped-stop-failed-clear",
+        "adopted-stop-failed-clear",
         "thread-loss-stop-pending",
         "thread-loss-before-observer",
         "thread-loss-during-final-clear",
@@ -95,6 +96,7 @@ async def test_gateway_stop_settles_revocation_before_interrupting(
     from daimon.core.stores.turn_origins import committed_read_stamp
     from daimon.core.turn import persistence
     from daimon.core.turn import run as turn_run
+    from daimon.core.turn.termination import TerminationReason
     from daimon.testing.turn_router import turn_events
     from mux.testing.drivers.anthropic.ma import sse_response
 
@@ -106,6 +108,7 @@ async def test_gateway_stop_settles_revocation_before_interrupting(
         d = Discord(w)
         await d.install()
         ordinary = kind == "ordinary-stop"
+        adopted = kind == "adopted-stop-failed-clear"
         thread = None
         if not ordinary:
             w.script.add(Turn("Ready."))
@@ -125,6 +128,24 @@ async def test_gateway_stop_settles_revocation_before_interrupting(
         wait, wait_for = asyncio.wait, asyncio.wait_for
         original_run = discord_bot.run_prepared_turn
         run_cancelled = asyncio.Event()
+        settle = turn_run._settle
+        settled: list[str] = []
+        retired: list[uuid.UUID] = []
+        scheduled: list[RunOutcome] = []
+        schedule_output = d.bot._schedule_output_sweep  # pyright: ignore[reportPrivateUsage]
+        retire_terminal = discord_bot.retire_terminal_turn_card
+
+        async def watch_settlement(*args, **kwargs):
+            settled.append(kwargs["session_id"])
+            await settle(*args, **kwargs)
+
+        def watch_output(outcome, **kwargs):
+            scheduled.append(outcome)
+            schedule_output(outcome, **kwargs)
+
+        async def watch_retirement(*args, **kwargs):
+            retired.append(kwargs["intent_id"])
+            await retire_terminal(*args, **kwargs)
 
         async def watch_run(*args, **kwargs):
             try:
@@ -166,6 +187,46 @@ async def test_gateway_stop_settles_revocation_before_interrupting(
         async def record_acquisition(store, slot, **kwargs):
             lease = await acquire(store, slot, **kwargs)
             acquired.append(lease)
+            if adopted and len(acquired) == 1:
+                binding = await store.get_binding(slot)
+                assert binding is not None and slot.account_id is not None
+                session_id = binding.native_refs["session"]
+                replacement = "replacement-session"
+                w.api.sessions.sessions[replacement] = w.api.sessions.sessions[
+                    session_id
+                ].model_copy(update={"id": replacement})
+                async with sessions.begin() as db:
+                    prior = await thread_sessions.get_live_thread_session(
+                        db,
+                        tenant_id=d.tenant_id,
+                        platform="discord",
+                        thread_id=slot.thread.thread_id,
+                        account_id=uuid.UUID(slot.account_id),
+                    )
+                    assert prior is not None and prior.effective_config is not None
+                    await thread_sessions.mark_dead(db, id=prior.id)
+                    await thread_sessions.create_thread_session(
+                        db,
+                        tenant_id=d.tenant_id,
+                        platform="discord",
+                        thread_id=prior.thread_id,
+                        account_id=prior.account_id,
+                        channel_id=prior.channel_id,
+                        ma_session_id=replacement,
+                        ma_agent_id=prior.ma_agent_id,
+                        effective_config=prior.effective_config.model_copy(
+                            update={"chat_session_id": "replacement-grant"}
+                        ),
+                    )
+                await store.put_binding(
+                    binding.model_copy(
+                        update={
+                            "generation": binding.generation + 1,
+                            "native_refs": {**binding.native_refs, "session": replacement},
+                        }
+                    ),
+                    expected_generation=binding.generation,
+                )
             return lease
 
         async def fail_clear(db, **kwargs):
@@ -198,12 +259,12 @@ async def test_gateway_stop_settles_revocation_before_interrupting(
         async def return_at_gateway_dispatch() -> None:
             pass
 
-        async def press_working_stop() -> int:
-            (card,) = [
+        async def press_working_stop() -> tuple[int, uuid.UUID]:
+            card = next(
                 post.message
-                for post in d.http.posts[first_card:]
+                for post in reversed(d.http.posts[first_card:])
                 if "Stop" in post.message.component_labels
-            ]
+            )
             message_id = int(card.message_id)
             state = d.bot._connection  # pyright: ignore[reportPrivateUsage]
             views = state._view_store._views  # pyright: ignore[reportPrivateUsage]
@@ -215,10 +276,13 @@ async def test_gateway_stop_settles_revocation_before_interrupting(
                 # The simulator's picker only searches confirmation views.
                 click.setattr(d, "_card", lambda _label: (message_id, button.custom_id))
                 await d.press("Stop")
-            return message_id
+            return message_id, uuid.UUID(button.custom_id.rsplit(":", 1)[1])
 
         monkeypatch.setattr(PostgresStateStore, "acquire_lease", record_acquisition)
         monkeypatch.setattr(turn_run, "bind_origin_session", fail_clear)
+        monkeypatch.setattr(turn_run, "_settle", watch_settlement)
+        monkeypatch.setattr(d.bot, "_schedule_output_sweep", watch_output)
+        monkeypatch.setattr(discord_bot, "retire_terminal_turn_card", watch_retirement)
         monkeypatch.setattr(w.api, "handle", observe_provider)
         monkeypatch.setattr(d, "settle", return_at_gateway_dispatch)
         if thread_lost:
@@ -234,7 +298,10 @@ async def test_gateway_stop_settles_revocation_before_interrupting(
             async with asyncio.timeout(5):
                 await consuming.wait()
                 (row,) = origins
-                (lease,) = acquired
+                lease = acquired[-1]
+                if adopted:
+                    assert [item.fence for item in acquired] == [2, 3]
+                    assert row.chat_session_id == "replacement-grant"
                 if ordinary:
                     assert row.platform_message_id == "5001"
                     assert row.lease_holder is None and row.direct_mention_message_id is None
@@ -296,7 +363,7 @@ async def test_gateway_stop_settles_revocation_before_interrupting(
                     assert history == ["clear", "interrupt"]
                     assert not d.bot.errors
                     return
-                card_id = await press_working_stop()
+                card_id, intent_id = await press_working_stop()
                 await asyncio.gather(*tuple(d.bot.tasks))
         finally:
             release_clear.set()
@@ -316,6 +383,13 @@ async def test_gateway_stop_settles_revocation_before_interrupting(
         assert [post for post in d.http.posts[first_card:] if post.operation == "send"][
             -1
         ].message.component_labels == ()
+        (outcome,) = scheduled
+        assert outcome.termination is TerminationReason.INTERRUPTED
+        assert settled == [outcome.ma_session_id]
+        assert retired == [intent_id]
+        async with sessions() as db:
+            mapping = await thread_sessions.get_thread_session_by_id(db, id=outcome.mapping_id)
+            assert mapping is not None and mapping.active_turn_message_id is None
         assert not d.bot.errors
 
 
