@@ -194,8 +194,8 @@ web_search_price = "0.01"
   priced by report) plus infrastructure; a free model bills only
   infrastructure. A report above ten times what the listed rates allow bills
   that bound. Unreported requests bill an
-  estimate, replaced by a gateway record within a day when the harness named its generation; own keys add provider charges.
-  [Billing](billing.md#what-is-metered) has the rest.
+  estimate; own keys add provider charges.
+  [Billing](billing.md#what-is-metered) says when a gateway record replaces one.
 - **Commands.** A command stops after 300 seconds, or its turn's limit, and at
   the turn's deadline. Its processes, background ones included, are killed when
   it ends.
