@@ -553,10 +553,11 @@ async def test_a_record_that_appears_after_the_quick_lookups_settles_the_estimat
 
 
 @pytest.mark.parametrize("bundle", [False, True])
-async def test_an_operators_agent_chat_answers_isolated_only_when_started_with_a_bundle(
+async def test_an_operators_agent_chat_with_an_isolated_agent_has_no_daimon_tools(
     e2e: E2E, bundle: bool
 ) -> None:
-    """`daimon sessions create` then `daimon run`, twice, as the CLI drives them."""
+    """`daimon sessions create` then `daimon run`, twice, as the CLI drives them: an agent
+    marked isolated has no Daimon tools with or without a bundle, as on Claude."""
     agents, scope = SelfHostedAgents(e2e.sessionmaker), owned_scope(e2e.tenant_id, None)
     agent = await agents.resolve(scope, "e2e")
     marked = AgentPatch(metadata={MA_METADATA_KEY_ISOLATED: "true"})
@@ -597,7 +598,8 @@ async def test_an_operators_agent_chat_answers_isolated_only_when_started_with_a
     assert len(starts) == 2
     for start in starts:
         tools = {tool["name"] for tool in json.loads(start["bridge"])["tools"]}
-        assert any(name.startswith("daimon") for name in tools) is not bundle, tools
+        assert not any(name.startswith("daimon") for name in tools), tools
+    assert row.isolated is bundle, "only a bundle makes the conversation isolated"
     assert await e2e.ledger() == [], "an operator's run bills nobody"
 
 
