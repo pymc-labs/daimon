@@ -6,10 +6,12 @@ import asyncio
 import base64
 import hashlib
 import os
+import threading
 from pathlib import Path
 
 import httpx
 import pytest
+from daimon_harness import service
 from mux.drivers.selfhosted.wire import WORKSPACE_TOO_LARGE, WorkspaceArchive
 
 from .conftest import FakeModelAdapter, serve_harness, turn
@@ -113,3 +115,36 @@ async def test_a_changed_archive_is_refused(tmp_path: Path) -> None:
         bad = {**wrong, "sha256": hashlib.sha256(data).hexdigest()}
         reply = await client.post(path("session-1"), json=bad)
         assert (reply.status_code, reply.json()["detail"]) == (422, "invalid_workspace")
+
+
+async def test_no_turn_starts_while_the_files_are_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A turn posted during an export starts only once the export is done."""
+    reading, go = threading.Event(), threading.Event()
+    real = service.export_workspace
+
+    def held(home: Path, sandbox: tuple[Path, int] | None) -> WorkspaceArchive:
+        reading.set()
+        go.wait(10)
+        return real(home, sandbox)
+
+    monkeypatch.setattr(service, "export_workspace", held)
+    async with serve_harness(tmp_path, FakeModelAdapter()) as (client, model, home):
+        go.set()
+        await used_session(client, home)
+        await archive(client)  # the first turn has ended
+        go.clear()
+        reading.clear()
+        exported = asyncio.create_task(archive(client))
+        await asyncio.to_thread(reading.wait, 10)
+        model.started.clear()
+        second = turn(turn_id="turn-2", key="key-2")
+        accept = {"Accept": "application/json"}
+        posted = asyncio.create_task(client.post("/v0/turns", json=second, headers=accept))
+        with pytest.raises(TimeoutError):  # the turn waits for the export
+            await asyncio.wait_for(model.started.wait(), 2)
+        go.set()
+        await exported
+        assert (await posted).status_code == 202
+        await asyncio.wait_for(model.started.wait(), 5)

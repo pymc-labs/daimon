@@ -1976,12 +1976,13 @@ def create_app(
         """The session's working files, from its volume (restored from its newest checkpoint
         when the volume is gone), for a new session that continues its conversation."""
         sandbox = await output_sandbox(session_id, context_session_id, after_seq)
-        if await supervisor.io(unfinished, session_id):
-            raise HTTPException(status_code=409, detail="turn_running")
-        try:
-            return await asyncio.to_thread(export_workspace, supervisor.home, sandbox)
-        except OverLimit:
-            raise HTTPException(status_code=413, detail=WORKSPACE_TOO_LARGE) from None
+        async with supervisor.submissions:  # no turn starts while the files are read
+            if await supervisor.io(unfinished, session_id):
+                raise HTTPException(status_code=409, detail="turn_running")
+            try:
+                return await asyncio.to_thread(export_workspace, supervisor.home, sandbox)
+            except OverLimit:
+                raise HTTPException(status_code=413, detail=WORKSPACE_TOO_LARGE) from None
 
     async def restore_workspace(
         session_id: str,
