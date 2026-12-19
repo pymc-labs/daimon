@@ -2165,10 +2165,11 @@ async def read_preparation_counterpart(
         return replace(selected, counterpart=counterpart, verified_counterpart=counterpart)
     except AdmissionDenied as error:
         # A refusal that names its own cause (e.g. GPT still being set up for this
-        # tenant) reaches the person as itself; anything else stays "unsupported".
+        # tenant, or a self-hosted model the team no longer offers) reaches the
+        # person as itself; anything else stays "unsupported".
         if error.reason != "backend_unsupported":
             raise
-        if error.cause == "channel_row_missing":
+        if error.cause in ("channel_row_missing", "model_unavailable", "provider_not_configured"):
             raise
         log_backend_unsupported("preparation_counterpart", error)
         raise AdmissionDenied(reason="backend_unsupported") from error
