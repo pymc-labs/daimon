@@ -137,7 +137,10 @@ async def _place(
         if at in wrote:
             if at not in held:
                 continue  # copied in this pass for another path
-            if wrote[at] == content or await target.update(held[at], content):
+            if wrote[at] == content:
+                return at
+            # Only this run's own copy is replaced: a later edit stays, the old version beside it.
+            if await target.read(held[at]) == wrote[at] and await target.update(held[at], content):
                 wrote[at] = content
                 return at
             del wrote[at]  # the new record changed this run's copy: its version stays
