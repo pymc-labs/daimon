@@ -90,6 +90,7 @@ from daimon.adapters.discord.provider_actions import (
 from daimon.adapters.discord.reactions import QUEUED, WORKING
 from daimon.adapters.discord.routine_delivery import make_discord_poster
 from daimon.adapters.discord.runtime import DiscordRuntime
+from daimon.adapters.discord.signed_events import guard_observation, install_signed_observer
 from daimon.adapters.discord.startup_replay import completed_orphan_text
 from daimon.adapters.discord.thread_gone import ThreadStops, TurnThreadWatch, stop_reason_of
 from daimon.adapters.discord.thread_naming import generate_thread_name
@@ -939,6 +940,11 @@ class DaimonBot(commands.Bot):
         watch_gateway(self._connection.parsers, self._audience_event)  # pyright: ignore[reportPrivateUsage]
         self._audience_renewal: asyncio.Task[None] | None = None
         self._member_sync = MemberSync(self.runtime.sessionmaker, audience=self._audience_sync)
+        signed_observer = self.runtime.signed_observer
+        if signed_observer is not None:
+            guard_observation(
+                signed_observer, lambda: install_signed_observer(self, signed_observer)
+            )
         self._member_reload: asyncio.Task[None] | None = None
         self._orphan_sweep_lock = asyncio.Lock()
         self._orphan_retry_rows: list[ThreadSessionRow] = []
