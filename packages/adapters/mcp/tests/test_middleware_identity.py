@@ -1253,17 +1253,25 @@ async def test_selfhosted_mcp_dispatch_blocks_legacy_helpers_and_preserves_neutr
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.scope import DeploymentDefault
     from daimon.core.stores.access_policy import set_access_policy
+    from daimon.core.stores.agent_avatars import generate_default_png, replace_avatar
     from daimon.core.stores.file_uploads import create_upload, store_upload_content
     from daimon.core.stores.selfhosted_resources import SelfHostedAgents
     from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
     from daimon.testing.factories import make_account, make_tenant
     from mux.contracts.ids import ModelRef, Scope
     from mux.contracts.resources import AgentSpec
-    from pydantic import PostgresDsn, SecretStr
+    from pydantic import HttpUrl, PostgresDsn, SecretStr
     from yarl import URL
 
     tenant_row = await make_tenant(db_session, platform="slack", workspace_id="T_TEST")
     account_row = await make_account(db_session, tenant=tenant_row)
+    avatar = await replace_avatar(
+        db_session,
+        tenant_id=tenant_row.id,
+        agent_name="local-agent",
+        png=generate_default_png("local-agent"),
+        source="upload",
+    )
     from daimon.testing.factories import make_platform_principal
 
     await make_platform_principal(
@@ -1324,6 +1332,7 @@ async def test_selfhosted_mcp_dispatch_blocks_legacy_helpers_and_preserves_neutr
         deployment_default=DeploymentDefault(),
         fernet=fernet,
     )
+    runtime.settings.mcp.public_url = HttpUrl("https://daimon.example/mcp")
     token = AccessToken(
         token="t",
         client_id="c",
@@ -1440,6 +1449,9 @@ async def test_selfhosted_mcp_dispatch_blocks_legacy_helpers_and_preserves_neutr
                 assert post.kwargs["json"]["username"] == "local-agent", (  # pyright: ignore[reportUnknownMemberType]
                     "a self-hosted agent's post carries its name, as on every model"
                 )
+                assert post.kwargs["json"]["icon_url"] == (  # pyright: ignore[reportUnknownMemberType]
+                    f"https://daimon.example/avatars/{avatar.token}/{avatar.sha256[:12]}.png"
+                ), "and its picture"
                 if with_file:
                     uploaded = http.requests[("POST", URL("https://files.slack.com/upload/test"))][
                         0
