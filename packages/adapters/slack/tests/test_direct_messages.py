@@ -24,6 +24,7 @@ from daimon.core.errors import TurnError
 from daimon.core.stores.domain import Role
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.testing.factories import make_account, make_dm_conversation, make_tenant
+from pydantic import SecretStr
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -690,6 +691,8 @@ async def test_a_dm_turn_takes_the_files_sent_and_delivers_the_files_saved(
     runtime = MagicMock()
     runtime.dm_bursts = new_dm_bursts()
     runtime.sessionmaker = db_session_factory
+    runtime.settings.mcp.app_root_url = "https://mcp.example"
+    runtime.settings.mcp.jwt_secret = SecretStr("secret")
     attached = {
         "id": "F9",
         "name": "notes.txt",
@@ -714,6 +717,9 @@ async def test_a_dm_turn_takes_the_files_sent_and_delivers_the_files_saved(
     sent = reply.await_args.kwargs
     assert [f.name for f in sent["workspace_files"]] == ["notes.txt"], "the file goes in"
     assert sent["history_notes"] == ["[attachment: notes.txt]"]
+    assert "[attachment] `notes.txt`" in sent["prefix"], "any provider's model is handed a link"
+    assert "https://mcp.example/slack/file/" in sent["prefix"]
+    assert await sent["reseed_prefix"]() == sent["prefix"]
     check.assert_awaited()
     if revoked:
         client.files_upload_v2.assert_not_awaited()
@@ -723,3 +729,28 @@ async def test_a_dm_turn_takes_the_files_sent_and_delivers_the_files_saved(
         assert (upload["channel"], upload["thread_ts"]) == ("D_FILES", None), "in the chat"
         assert (upload["filename"], upload["content"]) == ("report.csv", b"a,b")
         assert saved.deleted == ["out_1"], "posted once, then cleared"
+
+
+async def test_a_steered_message_with_a_file_carries_its_link(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A message taken by a running reply keeps its link line, as a new reply's would."""
+    client = MagicMock()
+    client.token = "xoxb-test"
+    monkeypatch.setattr(dm_module, "resolve_web_client", AsyncMock(return_value=client))
+    runtime = MagicMock()
+    runtime.settings.mcp.app_root_url = "https://mcp.example"
+    runtime.settings.mcp.jwt_secret = SecretStr("secret")
+    attached = {
+        "id": "F9",
+        "name": "notes.txt",
+        "mimetype": "text/plain",
+        "size": 4,
+        "url_private": "https://files.slack.example/notes.txt",
+    }
+    taken = await dm_module._attached(  # pyright: ignore[reportPrivateUsage]
+        runtime, {"text": "see this", "files": [attached]}, _TEAM
+    )
+    assert taken.text.endswith("see this")
+    assert "https://mcp.example/slack/file/" in taken.text
+    assert [f.name for f in taken.files] == ["notes.txt"]

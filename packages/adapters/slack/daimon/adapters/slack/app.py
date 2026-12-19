@@ -24,7 +24,6 @@ from typing import Any, Literal, cast
 import aiohttp
 import anthropic
 import structlog
-from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
 from cryptography.fernet import InvalidToken
 from daimon.adapters.slack import workflow_asks, workflow_cards
 from daimon.adapters.slack.admin import WorkspaceWebClient, resolve_requester
@@ -58,12 +57,7 @@ from daimon.adapters.slack.agent_setup.submit import (
     evaluate_new_agent_submission,
     run_new_agent_submission,
 )
-from daimon.adapters.slack.attachments import (
-    ProxyUrlContext,
-    build_attachment_url_prefix,
-    build_image_url_prefix,
-    build_skipped_image_prefix,
-)
+from daimon.adapters.slack.attachments import attachments_for_turn, proxy_context
 from daimon.adapters.slack.billing_panel.actions import (
     handle_billing_command,
     handle_panel_action,
@@ -160,7 +154,7 @@ from daimon.adapters.slack.names import (
     remember_event_channel,
     remember_payload_names,
 )
-from daimon.adapters.slack.output_delivery import NoticeKeys, deliver_session_outputs
+from daimon.adapters.slack.output_delivery import deliver_session_outputs
 from daimon.adapters.slack.own_cards import handle_own_card_click, is_own_card_action
 from daimon.adapters.slack.privacy_panel.actions import (
     handle_privacy_block_action,
@@ -248,8 +242,6 @@ from daimon.adapters.slack.tool_confirmation import (
 )
 from daimon.adapters.slack.vision import (
     SlackFile,
-    download_as_image_blocks,
-    is_vision_image,
     workspace_files,
 )
 from daimon.adapters.slack.watch_access import require_watch_post_access
@@ -304,7 +296,6 @@ from daimon.core.mux_compat import retrieve_agent
 from daimon.core.observability import capture_exception_with_scope
 from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.outbound.opt_out import untag_opted_out
-from daimon.core.output_delivery import NoticedFiles
 from daimon.core.output_runtime import OutputRuntime
 from daimon.core.platform_words import words_for
 from daimon.core.routine_delivery import run_delivery_poller
@@ -580,10 +571,6 @@ class SlackApp:
         # cancel registry above).
         self._confirmations = SlackConfirmationCards()
         self._provider_actions = SlackProviderActions()
-        # Output-delivery notice dedup per thread and warning log dedup per workspace.
-        self._delivery_notice_keys = NoticeKeys()
-        # Oversize outputs stay listed; each is announced once, not every sweep.
-        self._noticed_output_files = NoticedFiles()
         # Chains output sweeps per MA session so two never overlap.
         self._output_sweeps: dict[str, asyncio.Task[None]] = {}
         # Drain flag — set on SIGTERM; blocks new mention handling.
@@ -1165,9 +1152,9 @@ class SlackApp:
                 web_client,
                 channel_id=channel_id,
                 thread_ts=thread_ts,
-                notice_keys=self._delivery_notice_keys,
+                notice_keys=self.runtime.notice_keys,
                 team_id=team_id,
-                noticed_files=self._noticed_output_files,
+                noticed_files=self.runtime.noticed_files,
                 requester_user_id=requester_user_id,
                 requester_label=requester_label,
                 sessions=self.runtime.sessionmaker,
@@ -2087,49 +2074,18 @@ class SlackApp:
         )
         return slack_settings.history_page_limit
 
-    def _proxy(self, team_id: str) -> ProxyUrlContext | None:
-        """Signed file links for `team_id`; None when the proxy is unconfigured, with no
-        signing secret to mint URLs with."""
-        mcp = self.runtime.settings.mcp
-        if mcp.app_root_url is None or mcp.jwt_secret is None:
-            return None
-        return ProxyUrlContext(
-            public_url=mcp.app_root_url,
-            secret=mcp.jwt_secret.get_secret_value(),
-            team_id=team_id,
-            now=int(time.time()),
-        )
-
-    async def _attachments(
-        self, files: list[SlackFile], web_client: AsyncWebClient, proxy: ProxyUrlContext | None
-    ) -> tuple[str, list[BetaManagedAgentsImageBlockParam]]:
-        """A message's files as a turn takes them: a line per file, and its inlined images."""
-        trigger_images = [f for f in files if is_vision_image(f)]
-        image_blocks, images_skipped = await download_as_image_blocks(
-            trigger_images, token=web_client.token or "", http_client=self.runtime.http_client
-        )
-        if proxy is None:
-            return "", image_blocks
-        skipped_ids = {f["id"] for f, _ in images_skipped}
-        inlined = [f for f in trigger_images if f["id"] not in skipped_ids]
-        prefix = "\n".join(
-            part
-            for part in (
-                build_attachment_url_prefix([f for f in files if not is_vision_image(f)], proxy),
-                build_image_url_prefix(inlined, proxy),
-                build_skipped_image_prefix(images_skipped, proxy),
-            )
-            if part
-        )
-        return prefix, image_blocks
-
     async def _attached(
         self, event: dict[str, Any], team_id: str, web_client: AsyncWebClient
     ) -> Attached:
         """A message with files as a new reply takes it, for a running reply to take instead."""
         files = _collect_files([event])
-        prefix, images = await self._attachments(files, web_client, self._proxy(team_id))
         token, http = web_client.token or "", self.runtime.http_client
+        prefix, images = await attachments_for_turn(
+            files,
+            token=token,
+            http_client=http,
+            proxy=proxy_context(self.runtime.settings, team_id),
+        )
         return Attached(
             "\n".join(part for part in (prefix, str(event.get("text") or "")) if part),
             images,
@@ -3101,7 +3057,7 @@ class SlackApp:
                 )
 
             # --- Build user message ---
-            proxy_ctx = self._proxy(team_id)
+            proxy_ctx = proxy_context(self.runtime.settings, team_id)
 
             user_text = (
                 content_override if content_override is not None else str(event.get("text") or "")
@@ -3172,7 +3128,12 @@ class SlackApp:
 
             # --- Attachments & vision ---
             files = files or []
-            synthetic_prefix, image_blocks = await self._attachments(files, web_client, proxy_ctx)
+            synthetic_prefix, image_blocks = await attachments_for_turn(
+                files,
+                token=web_client.token or "",
+                http_client=self.runtime.http_client,
+                proxy=proxy_ctx,
+            )
             if synthetic_prefix:
                 user_message = synthetic_prefix + "\n" + user_message
 

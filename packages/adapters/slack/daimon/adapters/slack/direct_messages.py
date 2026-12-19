@@ -16,17 +16,16 @@ import structlog
 from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
 from cryptography.fernet import InvalidToken
 from daimon.adapters.slack.agent_post import post_as_agent
+from daimon.adapters.slack.attachments import attachments_for_turn, proxy_context
 from daimon.adapters.slack.blockkit import notice_fields
 from daimon.adapters.slack.errors import bound_request_id, render_error
 from daimon.adapters.slack.gating import is_slack_connect_external
 from daimon.adapters.slack.interactions import resolve_web_client
-from daimon.adapters.slack.output_delivery import NoticeKeys, deliver_session_outputs
+from daimon.adapters.slack.output_delivery import deliver_session_outputs
 from daimon.adapters.slack.runtime import SlackRuntime, admission_refusal_message
 from daimon.adapters.slack.user_groups import user_group_lookup
 from daimon.adapters.slack.vision import (
     SlackFile,
-    download_as_image_blocks,
-    is_vision_image,
     workspace_files,
 )
 from daimon.adapters.slack.workflow_asks import claim_event
@@ -459,21 +458,28 @@ async def handle_direct_message(
 
 
 async def _media(
-    runtime: SlackRuntime, token: str, files: list[SlackFile]
-) -> tuple[list[BetaManagedAgentsImageBlockParam], tuple[WorkspaceFile, ...]]:
-    """A private chat's files as a turn takes them: its inlined images, and every file."""
-    images, _ = await download_as_image_blocks(
-        [f for f in files if is_vision_image(f)], token=token, http_client=runtime.http_client
+    runtime: SlackRuntime, token: str, files: list[SlackFile], team_id: str
+) -> tuple[str, list[BetaManagedAgentsImageBlockParam], tuple[WorkspaceFile, ...]]:
+    """A private chat's files as a turn takes them: the signed link lines, the inlined
+    images, and every file as a working file."""
+    prefix, images = await attachments_for_turn(
+        files,
+        token=token,
+        http_client=runtime.http_client,
+        proxy=proxy_context(runtime.settings, team_id),
     )
-    return images, workspace_files(files, token=token, http_client=runtime.http_client)
+    return prefix, images, workspace_files(files, token=token, http_client=runtime.http_client)
 
 
 async def _attached(runtime: SlackRuntime, event: dict[str, Any], team_id: str) -> Attached:
     """A message with files as a new reply takes it, for a running reply to take instead."""
     client = await resolve_web_client(runtime, team_id=team_id)
     files = [cast("SlackFile", f) for f in event.get("files") or ()]
-    images, saved = await _media(runtime, (client.token if client else None) or "", files)
-    return Attached(str(event.get("text") or ""), images, files=saved)
+    prefix, images, saved = await _media(
+        runtime, (client.token if client else None) or "", files, team_id
+    )
+    text = "\n".join(part for part in (prefix, str(event.get("text") or "")) if part)
+    return Attached(text, images, files=saved)
 
 
 async def _answer_burst(
@@ -615,7 +621,11 @@ def _answerer(
         try:
             # Read per group: one queued behind a running turn must not run on a stale role.
             role = await _live_role(client, user_id=user_id, team_id=team_id)
-            images, saved = await _media(runtime, client.token or "", files)
+            prefix, images, saved = await _media(runtime, client.token or "", files, team_id)
+
+            async def reseed_prefix() -> str:
+                return prefix
+
             reply = await reply_to_dm_result(
                 runtime.turn_deps,
                 platform="slack",
@@ -626,6 +636,8 @@ def _answerer(
                 platform_channel_id=channel_id,
                 expected_scope_id=conversation.scope_id,
                 text=content,
+                prefix=prefix,
+                reseed_prefix=reseed_prefix,
                 role=role,
                 on_agent=on_agent,
                 groups=groups,
@@ -695,7 +707,8 @@ async def _deliver_files(
             client,
             channel_id=channel_id,
             thread_ts=thread.get("thread_ts"),
-            notice_keys=NoticeKeys(),
+            notice_keys=runtime.notice_keys,
+            noticed_files=runtime.noticed_files,
             team_id=team_id,
             sessions=runtime.sessionmaker,
             may_post=may_post,

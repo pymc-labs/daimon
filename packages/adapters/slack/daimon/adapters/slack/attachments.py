@@ -16,9 +16,13 @@ a prompt injection, and injection-aware models refuse it.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 
-from daimon.adapters.slack.vision import SlackFile
+import httpx
+from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
+from daimon.adapters.slack.vision import SlackFile, download_as_image_blocks, is_vision_image
+from daimon.core.config import Settings
 from daimon.core.media.vision import resized_for_vision
 from daimon.core.slack_file_token import mint_file_token
 
@@ -82,3 +86,45 @@ def build_attachment_url_prefix(files: list[SlackFile], ctx: ProxyUrlContext) ->
         f"disk, then read it."
         for f in files
     )
+
+
+def proxy_context(settings: Settings, team_id: str) -> ProxyUrlContext | None:
+    """Signed file links for `team_id`; None when the proxy is unconfigured, with no
+    signing secret to mint URLs with."""
+    mcp = settings.mcp
+    if mcp.app_root_url is None or mcp.jwt_secret is None:
+        return None
+    return ProxyUrlContext(
+        public_url=mcp.app_root_url,
+        secret=mcp.jwt_secret.get_secret_value(),
+        team_id=team_id,
+        now=int(time.time()),
+    )
+
+
+async def attachments_for_turn(
+    files: list[SlackFile],
+    *,
+    token: str,
+    http_client: httpx.AsyncClient,
+    proxy: ProxyUrlContext | None,
+) -> tuple[str, list[BetaManagedAgentsImageBlockParam]]:
+    """A message's files as a turn takes them: a line per file, and its inlined images."""
+    trigger_images = [f for f in files if is_vision_image(f)]
+    image_blocks, images_skipped = await download_as_image_blocks(
+        trigger_images, token=token, http_client=http_client
+    )
+    if proxy is None:
+        return "", image_blocks
+    skipped_ids = {f["id"] for f, _ in images_skipped}
+    inlined = [f for f in trigger_images if f["id"] not in skipped_ids]
+    prefix = "\n".join(
+        part
+        for part in (
+            build_attachment_url_prefix([f for f in files if not is_vision_image(f)], proxy),
+            build_image_url_prefix(inlined, proxy),
+            build_skipped_image_prefix(images_skipped, proxy),
+        )
+        if part
+    )
+    return prefix, image_blocks
