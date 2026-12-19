@@ -369,8 +369,9 @@ async def confirm_proof_in(
 ) -> ProofConfirmation | ProofReadRefusal:
     if not await _observe_owner(session, proof.holder_owner_key):
         return ProofReadRefusal.OWNER
-    statement = text(f"""
-        {_CLOCK}
+    statement = text(
+        """
+        {clock}
         SELECT db_time.checked_at,
                current_state.fresh_until,
                EXISTS (
@@ -386,12 +387,20 @@ async def confirm_proof_in(
                      AND p.scan_started_at = :scan_started_at
                      AND p.confirmed_at = :confirmed_at
                ) AS same_proof,
-               {_LEASE_CURRENT} AS same_acquisition,
-               {_GENERATION_CURRENT} AS current_generation,
-               ({_POSITIVE_DEADLINES}) AS current_time_ok
+               {lease_current} AS same_acquisition,
+               {generation_current} AS current_generation,
+               ({positive_deadlines}) AS current_time_ok
         FROM db_time
         LEFT JOIN discord_audience_state AS current_state ON current_state.tenant_id = :tenant
-    """).bindparams(bindparam("categories", type_=JSONB()))
+    """.format_map(
+            {
+                "clock": _CLOCK,
+                "lease_current": _LEASE_CURRENT,
+                "generation_current": _GENERATION_CURRENT,
+                "positive_deadlines": _POSITIVE_DEADLINES,
+            }
+        )
+    ).bindparams(bindparam("categories", type_=JSONB()))
     params = {
         "tenant": proof.tenant_id,
         "certification": proof.certification,
