@@ -391,7 +391,7 @@ async def test_an_estimate_bills_at_the_listed_price_until_the_report_replaces_i
     sessions, changes, debit
 ):
     """The harness's estimate of a request the gateway never reported bills, never waits,
-    and its usage row says so until the report replaces it."""
+    and its usage row says so; a report read later replaces it."""
     from daimon.core._models import UsageEvent
     from sqlalchemy import select
 

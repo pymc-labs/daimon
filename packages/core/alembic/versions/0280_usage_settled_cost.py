@@ -3,13 +3,13 @@
 `usage_events.settled_usd` is a self-hosted request's cost before markup, priced from the
 tariff admitted with its turn, which lives only in its receipt. Spend caps and summaries
 count it as is; NULL rows are priced from the tables as before. `usage_events.estimated`
-marks a row billed at an estimate until its exact report arrives, and `usage_events.capped`
-one billed at its bound because its gateway reported more. A cost stored from that usage
-keeps its mark beside it: `long_job.cost_estimated`, and `estimates` on workflow runs and
-attempts, the requests in their cost still billed at an estimate. `web_messages.usage_refs`
-names a web reply's requests, which price its cost again when read. Columns with no backfill;
-the previous release ignores them. Downgrading drops them, so spend reads count self-hosted
-requests as zero again.
+marks a row billed at an estimate, cleared when the gateway's record of the request is read
+later, and `usage_events.capped` one billed at its bound because its gateway reported more.
+A cost stored from that usage keeps its mark beside it: `long_job.cost_estimated`, and
+`estimates` on workflow runs and attempts, the requests in their cost still billed at an
+estimate. `web_messages.usage_refs` names a web reply's requests, which price its cost again
+when read. Columns with no backfill; the previous release ignores them. Downgrading drops
+them, so spend reads count self-hosted requests as zero again.
 
 downgrade: destructive
 schema: expand
