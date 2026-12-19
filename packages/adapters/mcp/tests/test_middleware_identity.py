@@ -1449,8 +1449,11 @@ async def test_selfhosted_mcp_dispatch_blocks_legacy_helpers_and_preserves_neutr
                 assert post.kwargs["json"]["username"] == "local-agent", (  # pyright: ignore[reportUnknownMemberType]
                     "a self-hosted agent's post carries its name, as on every model"
                 )
-                assert post.kwargs["json"]["icon_url"] == (  # pyright: ignore[reportUnknownMemberType]
-                    f"https://daimon.example/avatars/{avatar.token}/{avatar.sha256[:12]}.png"
+                assert (
+                    post.kwargs["json"]["icon_url"]
+                    == (  # pyright: ignore[reportUnknownMemberType]
+                        f"https://daimon.example/avatars/{avatar.token}/{avatar.sha256[:12]}.png"
+                    )
                 ), "and its picture"
                 if with_file:
                     uploaded = http.requests[("POST", URL("https://files.slack.com/upload/test"))][
