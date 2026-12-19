@@ -963,6 +963,9 @@ async def _start_turn_impl(
 
     if bundle is not None:
         claims = _bundle_claims(runtime, auth, bundle)
+        # One Daimon keeps for another provider is no Files API object.
+        if claims.file_id.startswith(bundle_handle.HELD_PREFIX):
+            raise ToolError("bundle expired; re-upload")
         try:
             await retrieve_file_metadata(runtime.client, claims.file_id, scope=mcp_scope(auth))
         except anthropic.NotFoundError as err:

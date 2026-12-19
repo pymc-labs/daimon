@@ -2514,6 +2514,32 @@ async def test_start_turn_with_bundle_whose_file_is_gone_is_refused_as_expired(
     assert create_calls == [], "a gone bundle object must never reach session creation"
 
 
+async def test_start_turn_with_a_kept_bundle_handle_never_reaches_the_files_api(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A handle for a bundle Daimon keeps (the agent was on another provider) is expired."""
+    calls: list[str] = []
+    router = _isolated_agent_and_env_router()
+    router.add(
+        "POST", r"/v1/sessions", lambda r, _m: (calls.append("create"), httpx.Response(200))[1]
+    )
+    router.add(
+        "GET", r"/v1/files/([^/]+)", lambda r, _m: (calls.append("files"), httpx.Response(200))[1]
+    )
+    runtime = _runtime(
+        build_fake_anthropic(router.dispatch),
+        session_factory=db_session_factory,
+        environment_name=_ENV_NAME,
+    )
+    runtime.settings.mcp.jwt_secret = SecretStr(_BUNDLE_SECRET)
+    handle = _mint_bundle(file_id=f"held_{uuid.uuid4()}")
+
+    with pytest.raises(ToolError, match="bundle expired; re-upload"):
+        await _start_turn_impl(runtime, _auth(), "hi", handle)
+
+    assert calls == [], "a kept bundle never reaches the Files API or session creation"
+
+
 async def test_start_turn_with_bundle_on_non_isolated_agent_is_refused_before_verifying_handle(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
