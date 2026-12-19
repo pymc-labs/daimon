@@ -31,6 +31,7 @@ from typing import Literal, cast, get_args
 import structlog
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX
 from daimon.core.authz import Surface
+from daimon.core.errors import TurnError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.media.files import WorkspaceFile, kept
@@ -70,6 +71,7 @@ HANDLE_PREFIX = "chat_"
 BUNDLE_EXPIRED = "The report bundle expired. Upload it again and start a new conversation."
 RESTARTED = "The service restarted during this turn. Use continue_turn to go on."
 AGENT_CHANGED = "This agent changed since this conversation started. Start a new one."
+FAILED = "Something went wrong. Send your message again."
 HEARTBEAT_S = 10.0
 STALE_AFTER = timedelta(seconds=60)
 _SCOPE = conversations.SCOPE_PREFIX
@@ -384,10 +386,13 @@ def _exempt(value: str | None) -> ExemptReason | None:
 
 
 def _described(error: BaseException) -> str:
+    """What the conversation shows of a failure: plain words for a lost file or a stale
+    approval, a turn's own renderable message, else a fixed line (the detail is logged)."""
     if (lost := lost_files_copy(error) or stale_approval_copy(error)) is not None:
         return " ".join(lost)
-    message = getattr(error, "message", None)
-    return message if isinstance(message, str) and message else str(error) or type(error).__name__
+    if isinstance(error, TurnError) and error.message:
+        return error.message
+    return FAILED
 
 
 class AgentChats:

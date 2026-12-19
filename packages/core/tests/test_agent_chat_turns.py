@@ -579,7 +579,7 @@ async def test_an_admission_error_that_is_no_refusal_ends_the_follow_up_with_a_p
     await agent_chats.wait()
     done = await agent_chats.get(row.tenant_id, row.id)
     assert done is not None
-    assert (done.status, done.error) == ("failed", "the environment is gone"), "never running"
+    assert (done.status, done.error) == ("failed", chats.FAILED), "never running"
 
 
 async def test_a_chart_or_a_bundle_that_fails_costs_only_itself(world, monkeypatch) -> None:
@@ -606,7 +606,7 @@ async def test_a_chart_or_a_bundle_that_fails_costs_only_itself(world, monkeypat
     row = await agent_chats.continue_(
         row.tenant_id, row.id, account_id=world.account.id, message="more", wait=True
     )
-    assert (row.status, row.error) == ("failed", "the database failed"), "never left running"
+    assert (row.status, row.error) == ("failed", chats.FAILED), "never left running"
 
 
 async def test_an_expired_bundle_ends_only_a_conversation_that_never_got_it(world) -> None:
@@ -757,3 +757,14 @@ async def test_a_message_queued_in_another_process_is_admitted_for_its_sender(
     assert person_asked(request.admission), "a signed-in sender's message runs workers"
     stopped.release.set()
     await gone.wait()
+
+
+def test_a_failure_shows_a_fixed_line_and_a_turns_own_message() -> None:
+    """A raw exception (a query, a URL) never reaches the conversation; a turn's own message
+    does."""
+    from daimon.core.errors import TurnError
+
+    raw = RuntimeError("connection to postgres://user:secret@db/daimon failed")
+    assert chats._described(raw) == chats.FAILED  # pyright: ignore[reportPrivateUsage]
+    refused = TurnError(kind="refused", message="the model refused the request (policy)")
+    assert chats._described(refused) == refused.message  # pyright: ignore[reportPrivateUsage]
