@@ -889,3 +889,53 @@ async def test_a_provider_turn_resolves_only_a_provider_turn_credential(
             await resolve("provider_turn")
         # Callers that require no surface are unchanged.
         assert await resolve(None) == token
+
+
+@pytest.mark.parametrize("platform", ["cli", "web"])
+async def test_a_turn_started_off_the_teams_chat_app_binds_its_own_origin(
+    db_session_factory, platform
+):
+    """An operator's CLI run or a web app turn has an origin on its own platform, not the
+    team's chat app; the credential its provider turn mints names that origin."""
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.mcp_auth import bind_execution_session
+    from daimon.core.stores.domain import Role
+    from daimon.core.turn_origin import execution_origin, turn_origin
+    from daimon.testing.factories import make_account, make_tenant
+    from mux.contracts.ids import Scope
+
+    now = dt.datetime.now(dt.UTC)
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db, platform="slack")
+        account = await make_account(db, tenant=tenant)
+    token = mint_jwt(account_id=account.id, secret=b"s" * 32, now=now)
+    scope = Scope(
+        tenant_id=str(tenant.id),
+        account_id=str(account.id),
+        principal_id="operator",
+        authorization_id="turn",
+    )
+    async with turn_origin(
+        db_session_factory,
+        tenant_id=tenant.id,
+        account_id=account.id,
+        platform=platform,
+        parent_channel_id="chat",
+        thread_id="chat",
+        responder_ma_agent_id="sh_agent_own",
+        responder_name="own",
+        role=Role.USER,
+        sender_foreign=False,
+        shared_channel=False,
+    ) as origin:
+        with execution_origin(origin.id):
+            bound = await bind_execution_session(
+                db_session_factory,
+                token=token,
+                secret=b"s" * 32,
+                scope=scope,
+                agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="sh_agent_own"),
+                now=now,
+            )
+    claims = pyjwt.decode(bound, b"s" * 32, algorithms=["HS256"], options={"verify_exp": False})
+    assert claims["chat_session_id"] == str(origin.id)

@@ -176,8 +176,7 @@ async def bind_execution_session(
     `requester_account_id` marks a shared thread's turn (signed only with the grant).
     """
     from daimon.core.ma_identity import derive_agent_uuid
-    from daimon.core.stores.accounts import get_account_with_tenant
-    from daimon.core.stores.turn_origins import bind_origin_session, get_active_origin
+    from daimon.core.stores.turn_origins import bind_origin_session, get_executing_origin
     from daimon.core.turn_origin import current_execution_origin_id
 
     origin_id = current_execution_origin_id.get()
@@ -188,18 +187,12 @@ async def bind_execution_session(
         # Derive a grant from that trusted context, keeping the SAME registry
         # owner, expiry and revocation as the validated source credential.
         async with sessionmaker.begin() as db:
-            identity = await get_account_with_tenant(db, account_id=uuid.UUID(scope.account_id))
-            origin = (
-                None
-                if identity is None
-                else await get_active_origin(
-                    db,
-                    origin_id=origin_id,
-                    tenant_id=uuid.UUID(scope.tenant_id),
-                    account_id=uuid.UUID(scope.account_id),
-                    platform=identity.platform,
-                    now=now,
-                )
+            origin = await get_executing_origin(
+                db,
+                origin_id=origin_id,
+                tenant_id=uuid.UUID(scope.tenant_id),
+                account_id=uuid.UUID(scope.account_id),
+                now=now,
             )
             if (
                 origin is None
