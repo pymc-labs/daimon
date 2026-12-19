@@ -48,11 +48,13 @@ from daimon.core.stores import thread_models
 from daimon.core.stores.agent_rekey import open_agent_work, rekey_agent
 from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+from daimon.core.turn.session_skills import OPEN_SKILLS
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.errors import MuxError
 from mux.contracts.ids import Provider, Scope, SkillRef
 from mux.contracts.resources import Agent, AgentPatch
 from mux.errors import ProviderError
+from mux.profiles.anthropic import BUILTIN_SKILL_SOURCE, is_builtin_skill
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger(__name__)
@@ -291,43 +293,52 @@ async def _copy_skills_to_record(
 ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     """Copy `source`'s custom skills into the catalog and pin them: (copied, kept, dropped).
 
-    A skill the record already pins with a stored copy (an earlier run's) is kept as is.
+    They become the person's copies, or with no person (the CLI) the team library's.
+    Anthropic's office skills stay pinned: a Daimon turn serves their open copies. A
+    skill the record already pins with a stored copy (an earlier run's) is kept as is.
     """
     dropped: list[str] = []
     custom: list[tuple[str, str]] = []
+    built_in: list[SkillRef] = []
     for skill in source.skills or ():
-        if skill.type != "custom":
-            dropped.append(f"{skill.skill_id} (built in)")
-        elif account_id is None:
-            dropped.append(f"{skill.skill_id} ({_NO_PERSON})")
-        else:
+        if skill.type == "custom":
             custom.append((skill.skill_id, skill.version))
-    if account_id is None or not custom:
-        return (), (), tuple(dropped)
-    person = resource_scope(tenant_id=str(tenant_id), account_id=str(account_id))
+        elif skill.skill_id in OPEN_SKILLS:
+            built_in.append(
+                SkillRef(id=skill.skill_id, version=skill.version, source=BUILTIN_SKILL_SOURCE)
+            )
+        else:
+            dropped.append(f"{skill.skill_id} (built in)")
+    writer = owned_scope(tenant_id, account_id)
     catalog = PostgresNeutralCatalog(
         sessionmaker, provider="selfhosted", account_scope_id=str(tenant_id)
     )
     records = SelfHostedAgents(sessionmaker)
-    record = await records.retrieve(person, records.record_ref(person, record_id))
+    record = await records.retrieve(writer, records.record_ref(writer, record_id))
     copied: dict[str, SkillRef] = {}
     kept: list[str] = []
     for skill_id, version in custom:
-        held = await _held_copy(catalog, person, record, skill_id)
+        held = None if account_id is None else await _held_copy(catalog, writer, record, skill_id)
         if held is not None:
             kept.append(held)
             continue
         outcome = await _copy_one_to_catalog(
-            anthropic, catalog, person, name=name, skill_id=skill_id, version=version
+            anthropic,
+            catalog,
+            writer,
+            name=name,
+            skill_id=skill_id,
+            version=version,
+            library=account_id is None,
         )
         if isinstance(outcome, str):
             dropped.append(f"{skill_id} ({outcome})")
         else:
             copied[outcome[0]] = outcome[1]
-    if not copied:
+    if not copied and all(pin in (record.spec.skills or ()) for pin in built_in):
         return (), tuple(kept), tuple(dropped)
     try:
-        await _pin_record_skills(sessionmaker, person, record_id, tuple(copied.values()))
+        await _pin_record_skills(sessionmaker, writer, record_id, (*copied.values(), *built_in))
     except _SKILL_ERRORS as error:
         _log.warning(
             "agent.convert_skills_unpinned",
@@ -369,8 +380,9 @@ async def _copy_one_to_catalog(
     name: str,
     skill_id: str,
     version: str,
+    library: bool,
 ) -> tuple[str, SkillRef] | str:
-    """Copy one MA skill as `person`'s: (skill name, pin), or why it was left off."""
+    """Copy one MA skill as `person`'s, or the library's: (skill name, pin), or why not."""
     try:
         version, bundle = await download_version(
             anthropic, tenant_id=person.tenant_id, skill_id=skill_id, version=version
@@ -387,16 +399,23 @@ async def _copy_one_to_catalog(
         )
         return "couldn't be downloaded"
     try:
-        await catalog.put_skill(
-            person,
-            skill_id=skill_id,
-            version=version,
-            agent_name=name,
-            display_title=tenant_scoped_display_title(
-                tenant_id=uuid.UUID(person.tenant_id), name=bundle.preview.name, agent_name=name
-            ),
-            bundle=bundle,
-        )
+        if library:
+            await catalog.put_library_skill(
+                person, skill_id=skill_id, bundle=bundle, version=version
+            )
+        else:
+            await catalog.put_skill(
+                person,
+                skill_id=skill_id,
+                version=version,
+                agent_name=name,
+                display_title=tenant_scoped_display_title(
+                    tenant_id=uuid.UUID(person.tenant_id),
+                    name=bundle.preview.name,
+                    agent_name=name,
+                ),
+                bundle=bundle,
+            )
     except _SKILL_ERRORS as error:
         _log.warning(
             "agent.convert_skill_skipped",
@@ -468,6 +487,8 @@ async def _copy_skills_to_claude(
     )
     service = resource_scope(tenant_id=str(tenant_id))
     for ref in record.spec.skills or ():
+        if is_builtin_skill(ref) and ref.id in OPEN_SKILLS:
+            continue
         if ref.version is None:
             dropped.append(f"{ref.id} (built in)")
             continue
@@ -518,7 +539,14 @@ def _anthropic_payload(record: Agent, *, public_url: str | None) -> dict[str, ob
         {"type": "url", "name": server.name, "url": server.url}
         for server in record.spec.mcp_servers or ()
     ]
-    return {
+    # Anthropic's own office skills go back as they are; custom ones are copied after.
+    built_in = [
+        {"type": "anthropic", "skill_id": ref.id}
+        | ({"version": ref.version} if ref.version else {})
+        for ref in record.spec.skills or ()
+        if is_builtin_skill(ref) and ref.id in OPEN_SKILLS
+    ]
+    payload: dict[str, object] = {
         "name": record.spec.name,
         "description": record.spec.description,
         "system": record.spec.system,
@@ -529,6 +557,7 @@ def _anthropic_payload(record: Agent, *, public_url: str | None) -> dict[str, ob
         "metadata": dict(record.spec.metadata or {})
         | {MA_METADATA_KEY_CONVERTED_FROM: record.ref.id},
     }
+    return payload | ({"skills": built_in} if built_in else {})
 
 
 def _refuse_a_reader(name: str, metadata: Mapping[str, str]) -> None:

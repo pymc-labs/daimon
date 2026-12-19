@@ -1438,7 +1438,7 @@ async def agents_convert(
             provider=to,
         )
     console.print(f"[green]✓ converted agent {name!r} ({converted.agent.id})[/green]")
-    # Run as the operator: no person owns copied skills, so they are only listed.
+    # Run as the operator: copies go to the team library, and a move to Claude lists them.
     for line in move_receipt(converted):
         console.print(f"[yellow]{line}[/yellow]")
 

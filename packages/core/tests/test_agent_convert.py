@@ -40,7 +40,7 @@ from daimon.core.skills.add import SkillAddResult
 from daimon.core.stores import agent_memory_stores as bindings
 from daimon.core.stores import selfhosted_catalog
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
-from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
+from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog, library_owner
 from daimon.core.stores.selfhosted_memory import SHARED_SCOPE, channel_scope, personal_scope
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.stores.tenants import get_tenant
@@ -304,9 +304,7 @@ async def test_convert_copies_custom_skills_as_the_person_and_survives_a_rerun(
     assert converted.copied_skills == ("skill-a-v1", "skill-b-v2"), (
         f"both custom skills are copied: {converted.copied_skills}"
     )
-    assert converted.dropped_skills == ("xlsx (built in)",), (
-        f"the built-in one is named: {converted.dropped_skills}"
-    )
+    assert converted.dropped_skills == (), f"nothing is left off: {converted.dropped_skills}"
     assert await _catalog_rows(db_session) == [
         ("skill_a", "1", person.id),
         ("skill_b", "2", person.id),
@@ -316,7 +314,8 @@ async def test_convert_copies_custom_skills_as_the_person_and_survives_a_rerun(
     assert record.spec.skills == (
         SkillRef(id="skill_a", version="1", source="custom"),
         SkillRef(id="skill_b", version="2", source="custom"),
-    ), f"the record pins each skill once: {record.spec.skills}"
+        SkillRef(id="xlsx", version="latest", source="anthropic"),
+    ), f"the record pins each skill once, and keeps the office one: {record.spec.skills}"
     catalog = PostgresNeutralCatalog(
         db_session_factory, provider="selfhosted", account_scope_id=str(tenant.id)
     )
@@ -341,10 +340,9 @@ async def test_convert_lists_a_skill_it_could_not_download(
 
     assert converted.agent.id.startswith("dm_agent_"), "the move finishes"
     assert converted.copied_skills == ("skill-a-v1",), f"the other copies: {converted}"
-    assert converted.dropped_skills == (
-        "xlsx (built in)",
-        "skill_b (couldn't be downloaded)",
-    ), f"the refused one is named in plain words: {converted.dropped_skills}"
+    assert converted.dropped_skills == ("skill_b (couldn't be downloaded)",), (
+        f"the refused one is named in plain words: {converted.dropped_skills}"
+    )
 
 
 async def test_convert_to_a_self_hosted_model_carries_skills_as_to_openai(
@@ -381,31 +379,42 @@ async def test_convert_to_a_self_hosted_model_carries_skills_as_to_openai(
     assert agent_convert.move_receipt(converted) == (
         "No memory to copy.",
         "Skills copied: skill-a-v1, skill-b-v2.",
-        "Skills left off: xlsx (built in).",
-    ), "the receipt names what came along and what did not"
+    ), "the receipt names what came along"
 
 
-async def test_convert_without_a_person_only_lists_the_skills(
+async def test_convert_without_a_person_copies_the_skills_to_the_team_library(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Run as the operator, no one would own a copy: the skills are listed, not copied."""
+    """Run as the operator, no one would own a copy: the team library holds it instead."""
     tenant = await make_tenant(db_session)
+    reader = await make_account(db_session, tenant=tenant)
     await db_session.commit()
     _downloads(monkeypatch, refuse="skill_a")
 
     converted = await _to_daimon(db_session_factory, _skill_router(tenant.id), tenant.id, None)
 
-    assert converted.copied_skills == (), "nothing is copied"
-    assert converted.dropped_skills == (
-        "skill_a (not copied: no person ran the move)",
-        "skill_b (not copied: no person ran the move)",
-        "xlsx (built in)",
-    ), f"each skill is listed with why: {converted.dropped_skills}"
-    assert await _catalog_rows(db_session) == [], "no catalog copy without an owner"
-    assert agent_convert.move_receipt(converted)[-1].startswith("Skills left off: skill_a"), (
-        "the receipt names them"
+    assert converted.copied_skills == ("skill-b-v2",), f"the readable one is copied: {converted}"
+    assert converted.dropped_skills == ("skill_a (couldn't be downloaded)",), (
+        f"the other is listed with why: {converted.dropped_skills}"
+    )
+    assert await _catalog_rows(db_session) == [("skill_b", "2", library_owner(tenant.id))], (
+        "the copy is the team library's"
+    )
+    record = await SelfHostedAgents(db_session_factory).resolve(
+        resource_scope(tenant_id=str(tenant.id)), "analyst"
+    )
+    pin = SkillRef(id="skill_b", version="2", source="custom")
+    assert record.spec.skills == (pin, SkillRef(id="xlsx", version="latest", source="anthropic")), (
+        record.spec.skills
+    )
+    catalog = PostgresNeutralCatalog(
+        db_session_factory, provider="selfhosted", account_scope_id=str(tenant.id)
+    )
+    reader_scope = resource_scope(tenant_id=str(tenant.id), account_id=str(reader.id))
+    assert await catalog.get_agent_skill(reader_scope, record, pin) is not None, (
+        "the pin is attached, so the record's turns load the skill"
     )
 
 
@@ -422,11 +431,13 @@ async def test_convert_back_adds_the_records_skills_to_claude_as_the_person(
     await _to_daimon(db_session_factory, _skill_router(tenant.id), tenant.id, person.id)
     created = ma_agent(id="agent_ma2", name="analyst", tenant_id=tenant.id)
     added: list[tuple[str, str, uuid.UUID | None]] = []
+    payloads: list[Any] = []
 
     async def no_tagged(*_a: object, **_k: object) -> list[object]:
         return []
 
-    async def create(*_a: object, **_k: object) -> object:
+    async def create(_client: object, payload: Any, **_k: object) -> object:
+        payloads.append(payload)
         return created
 
     async def retrieve(*_a: object, **_k: object) -> object:
@@ -460,6 +471,9 @@ async def test_convert_back_adds_the_records_skills_to_claude_as_the_person(
 
     assert added == [("agent_ma2", "skill-a-v1", person.id)], f"added as the person: {added}"
     assert converted.copied_skills == ("skill-a-v1",), f"the receipt names it: {converted}"
+    assert payloads[0]["skills"] == [
+        {"type": "anthropic", "skill_id": "xlsx", "version": "latest"}
+    ], "Anthropic's office skill goes back as it is"
 
 
 async def test_a_rerun_by_another_admin_keeps_the_first_copy(
@@ -488,14 +502,11 @@ async def test_a_rerun_by_another_admin_keeps_the_first_copy(
     )
 
     assert (copied, kept) == ((), ("skill-a-v1", "skill-b-v2")), "nothing is copied twice"
-    assert dropped == ("xlsx (built in)",)
+    assert dropped == ()
     receipt = agent_convert.move_receipt(
         agent_convert.ConvertedAgent(converted.agent, dropped, copied, kept)
     )
-    assert receipt == (
-        "Skills already copied: skill-a-v1, skill-b-v2.",
-        "Skills left off: xlsx (built in).",
-    ), receipt
+    assert receipt == ("Skills already copied: skill-a-v1, skill-b-v2.",), receipt
     assert await _catalog_rows(db_session) == [
         ("skill_a", "1", first.id),
         ("skill_b", "2", first.id),
@@ -523,9 +534,11 @@ async def test_pinning_a_skill_again_replaces_its_other_version(
     record = await SelfHostedAgents(db_session_factory).resolve(
         resource_scope(tenant_id=str(tenant.id)), "analyst"
     )
-    assert record.spec.skills == (SkillRef(id="skill_b", version="2", source="custom"), newer), (
-        f"skill_a is pinned once, at the new version: {record.spec.skills}"
-    )
+    assert record.spec.skills == (
+        SkillRef(id="skill_b", version="2", source="custom"),
+        SkillRef(id="xlsx", version="latest", source="anthropic"),
+        newer,
+    ), f"skill_a is pinned once, at the new version: {record.spec.skills}"
 
 
 async def test_a_rerun_after_the_first_admin_is_deleted_attaches_the_copy_to_the_new_one(
@@ -566,12 +579,13 @@ async def test_a_rerun_after_the_first_admin_is_deleted_attaches_the_copy_to_the
     assert record.spec.skills == (
         SkillRef(id="skill_a", version="1", source="custom"),
         SkillRef(id="skill_b", version="2", source="custom"),
+        SkillRef(id="xlsx", version="latest", source="anthropic"),
     ), f"the pins are unchanged: {record.spec.skills}"
     catalog = PostgresNeutralCatalog(
         db_session_factory, provider="selfhosted", account_scope_id=str(tenant.id)
     )
     person_scope = resource_scope(tenant_id=str(tenant.id), account_id=str(second.id))
-    for pin in record.spec.skills or ():
+    for pin in (record.spec.skills or ())[:2]:
         assert await catalog.get_agent_skill(person_scope, record, pin) is not None, (
             f"{pin.id} loads again through the new admin"
         )
