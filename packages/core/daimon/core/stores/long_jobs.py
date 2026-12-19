@@ -418,18 +418,18 @@ async def session_cost(session: AsyncSession, job: LongJob) -> Decimal:
     return (await _priced(session, job.tenant_id, job.worker_session_id))[0]
 
 
-async def settle_cost(session: AsyncSession, *, tenant_id: uuid.UUID, session_id: str) -> None:
-    """Re-price the job whose worker is `session_id` from its usage, under the job's row lock:
-    a request read late, by whichever process, corrects its stored cost and estimate mark."""
+async def settle_cost(session: AsyncSession, *, tenant_id: uuid.UUID, job_id: uuid.UUID) -> None:
+    """Re-price job `job_id` from its worker's usage, under the job's row lock: a request read
+    late, by whichever process, corrects its stored cost and estimate mark."""
     await scope(session, tenant_id)
-    job_id = await session.scalar(
-        select(LongJobRecord.id)
-        .where(LongJobRecord.tenant_id == tenant_id, LongJobRecord.worker_session_id == session_id)
+    worker = await session.scalar(
+        select(LongJobRecord.worker_session_id)
+        .where(LongJobRecord.tenant_id == tenant_id, LongJobRecord.id == job_id)
         .with_for_update()
     )
-    if job_id is None:
+    if worker is None:
         return
-    cost, estimated = await _priced(session, tenant_id, session_id)
+    cost, estimated = await _priced(session, tenant_id, worker)
     await session.execute(
         update(LongJobRecord)
         .where(LongJobRecord.id == job_id)
@@ -460,8 +460,7 @@ async def finish(
     )
     if row is None:
         return False
-    if job.worker_session_id is not None:
-        await settle_cost(session, tenant_id=job.tenant_id, session_id=job.worker_session_id)
+    await settle_cost(session, tenant_id=job.tenant_id, job_id=job.id)
     await record_continuation(
         session,
         tenant_id=job.tenant_id,

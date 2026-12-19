@@ -155,7 +155,7 @@ async def test_each_request_is_billed_once_to_the_jobs_owner(
     turn = harness_turn_id(SESSION, f"long_job:{job.id}")
     assert admitted["admission_key"] == "selfhosted:turn:" + turn
     assert admitted["charged_to"] == mod.ChargedTo(
-        platform_user_id="user", channel_id="channel", agent_id="sh_agent_1"
+        platform_user_id="user", channel_id="channel", agent_id="sh_agent_1", long_job_id=job.id
     )
     record.assert_awaited_once()
     billed = record.await_args.kwargs

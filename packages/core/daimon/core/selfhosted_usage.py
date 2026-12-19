@@ -307,6 +307,8 @@ class ChargedTo(BaseModel):
     agent_id: str | None
     #: No person pays for the turn (`Admission.billing_exempt`): its usage is priced, never charged.
     exempt: bool = False
+    #: The long job the turn runs, whose stored cost follows its usage (`long_jobs.settle_cost`).
+    long_job_id: uuid.UUID | None = None
 
 
 class SelfhostedTariffAdmission(_SelfhostedBillingIdentity):
@@ -432,7 +434,7 @@ async def record_selfhosted_usage(
     price: ProviderPrice | None = None
     reason: str | None = None
     bound: Decimal | None = None
-    exempt = False
+    exempt, long_job = False, None
     async with sessionmaker() as db, db.begin():
         await contexts.check_session(
             db, tenant_id=tenant_id, binding_id=binding_id, native=observation.session
@@ -525,6 +527,7 @@ async def record_selfhosted_usage(
                     # Usage of an earlier turn, read now, bills whom that turn billed.
                     platform_user_id, channel_id = charged.platform_user_id, charged.channel_id
                     agent_id, exempt = charged.agent_id, charged.exempt
+                    long_job = charged.long_job_id
                 if not same_session or not _is_admitted(stored_model, frozen):
                     reason = "tariff_context_invalid"
                 elif frozen.admitted_at > observation.observed_at + _CLOCK_SKEW:
@@ -598,8 +601,9 @@ async def record_selfhosted_usage(
             await usage_events.mark_capped(
                 db, tenant_id=tenant_id, event_id=observation.id, capped=bound is not None
             )
-            # A long job's stored cost follows its worker's usage, read late or not.
-            await long_jobs.settle_cost(db, tenant_id=tenant_id, session_id=observation.session.id)
+            if long_job is not None:
+                # A long job's stored cost follows its worker's usage, read late or not.
+                await long_jobs.settle_cost(db, tenant_id=tenant_id, job_id=long_job)
             if bound is not None:
                 capped_report(observation, bound, tenant_id=str(tenant_id))
         if exempt and (

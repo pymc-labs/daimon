@@ -8,6 +8,7 @@ from decimal import Decimal
 import pytest
 import pytest_asyncio
 from daimon.core.selfhosted_usage import (
+    ChargedTo,
     SelfhostedTariff,
     SelfhostedTariffAdmission,
     admit_selfhosted_usage,
@@ -134,7 +135,7 @@ async def sessions(db_engine, db_clean):
     return sm
 
 
-async def admit(sessions, *, tariff=TARIFF, key="turn-admission-1"):
+async def admit(sessions, *, tariff=TARIFF, key="turn-admission-1", charged_to=None):
     return await admit_selfhosted_usage(
         sessionmaker=sessions,
         tenant_id=TENANT,
@@ -142,6 +143,7 @@ async def admit(sessions, *, tariff=TARIFF, key="turn-admission-1"):
         session_ref=observation().session,
         admission_key=key,
         tariff=tariff,
+        charged_to=charged_to,
     )
 
 
@@ -412,7 +414,8 @@ async def test_an_estimate_bills_at_the_listed_price_until_the_report_replaces_i
 
 async def test_a_long_jobs_stored_cost_is_marked_until_its_report_is_read(sessions):
     """A long job's stored cost follows its worker's requests: an estimate marks it, and
-    the report, read by whichever process, makes it exact and unmarked."""
+    the report, read by whichever process, makes it exact and unmarked. Usage its admission
+    does not name the job by never re-prices it."""
     from daimon.core._models import LongJobRecord, Tenant
     from daimon.core.stores import long_jobs
     from daimon.testing.factories import make_account
@@ -449,13 +452,19 @@ async def test_a_long_jobs_stored_cost_is_marked_until_its_report_is_read(sessio
         assert row is not None
         return row.cost_usd, row.cost_estimated
 
-    await admit(sessions, tariff=REPORTED, key="estimate")
+    charged = ChargedTo(
+        platform_user_id="user", channel_id="channel", agent_id="agent", long_job_id=job.id
+    )
+    await admit(sessions, tariff=REPORTED, key="estimate", charged_to=charged)
     estimate = observation(revision=2, estimated=True)
     assert await record(sessions, estimate, admission_key="estimate")
     usd, marked = await cost()
     assert marked and usd > 0
     exact = observation(revision=3, reported_cost_usd=Decimal("0.001"))
     assert await record(sessions, exact, admission_key="estimate")
+    assert await cost() == (Decimal("0.001"), False)
+    other = observation(id="selfhosted:request:request-2", native_meter={"request_id": "2"})
+    assert await record(sessions, other)
     assert await cost() == (Decimal("0.001"), False)
 
 

@@ -352,6 +352,7 @@ class SelfHostedLongJobPort:
                     platform_user_id=job.owner_external_user_id,
                     channel_id=job.parent_channel_id,
                     agent_id=job.agent_id,
+                    long_job_id=job.id,
                 ),
             )
             message = UserMessage(content=(TextPart(text=worker_prompt(job)),))
