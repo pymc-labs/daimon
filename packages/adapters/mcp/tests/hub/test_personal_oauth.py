@@ -889,7 +889,7 @@ async def test_personal_authentication_rechecks_the_stored_identity(
         )
     else:
         assert response.status_code == 403
-        assert response.body.decode() == "You don’t have access to company data in this workspace."
+        assert response.body.decode() == "You don’t have access to company data in this team."
     assert upstream.requests[before:] == [("/api/oauth2/@me", "Bearer user-one")]
     assert await identity_counts(committing_sessionmaker) == counts
 

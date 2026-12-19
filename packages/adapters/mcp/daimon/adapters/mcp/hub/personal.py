@@ -64,7 +64,7 @@ _TRANSACTION_ERROR = (
 )
 _LOGIN_ERROR = "Sign in to Daimon again."
 _BEARER_ERROR = "Sign in to Daimon again, or reconnect with your personal key."
-_WORKSPACE_ERROR = "You don’t have access to company data in this workspace."
+_WORKSPACE_ERROR = "You don’t have access to company data in this team."
 _OPERATION_ERROR = "Daimon can’t check your access right now. Try again later."
 _ASSEMBLY_ERROR = "personal OAuth assembly mismatch"
 _OPERATION_ERRORS = (SQLAlchemyError, asyncpg.PostgresError, asyncpg.InterfaceError, OSError)
