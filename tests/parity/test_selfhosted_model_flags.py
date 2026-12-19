@@ -143,7 +143,8 @@ def _cells(label: str) -> list[str]:
 def test_the_provider_guide_says_a_self_hosted_model_lists_its_effort_and_search() -> None:
     assert _cells("Reasoning effort")[4] == "Low, medium, high, if the model lists it"
     assert _cells("Web search")[4] == (
-        "If the model lists it with a search price; unattended, only in routines with sandbox tools"
+        "Where the model's gateway has a search tool, which the model lists show; Daimon runs "
+        "none of its own; unattended, only in routines with sandbox tools"
     )
 
 

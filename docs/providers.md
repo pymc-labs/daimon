@@ -17,9 +17,10 @@ in one conversation.
 | The agent's own connectors | Yes | Through Daimon | Through Daimon | Through Daimon |
 | Sealed channels and Slack DM context | Yes | Yes | Yes | Yes |
 | Multi-agent delegation | Yes | Copies of itself | Copies of itself | Copies of itself, as workers of the reply |
-| Memory across replies | Yes | Through Daimon, needs an Anthropic key | Through Daimon, needs an Anthropic key | Through Daimon, kept in its database |
+| Memory across replies | Yes | Through Daimon, needs an Anthropic key | Through Daimon, needs an Anthropic key | Through Daimon, in Daimon's own database |
+| Memory and web fetch with nobody in the conversation | Only where the routine's sandbox tools are on | Same | Same | Same |
 | Web fetch | Yes | Through Daimon | Through Daimon | Through Daimon |
-| Web search | Yes | Yes | Yes, through Google Search | If the model lists it with a search price, and the model lists say so; unattended, only in routines with sandbox tools |
+| Web search | Yes | Yes | Yes, through Google Search | Where the model's gateway has a search tool, which the model lists show; Daimon runs none of its own; unattended, only in routines with sandbox tools |
 | Output files | Yes | Yes | Yes | Yes, from harness 0.2.0 |
 | Watches a shared video | No, it gets the link | No, it gets the link | Yes, up to 14 MB a message, from Discord, Slack, Teams, the web chat and from another agent | If the model lists video, as on Gemini |
 | [Eval sandboxes](evals.md#sandboxes) | Yes | Yes | Yes | Yes |
@@ -38,13 +39,15 @@ On OpenAI, Gemini and self-hosted agents an agent that has them gets short open 
 (`defaults/skills/open-*`, built on python-docx, python-pptx, openpyxl and
 pypdf) instead.
 
-### What is not supported yet
+### What a provider does not carry
 
+- **Self-hosted:** web search on a model whose gateway has no search tool, and
+  video on a model that lists none.
 - **OpenAI and Gemini:** watch reports. OpenAI's hosted shell cannot be left
   out, so its routines need
   [sandbox tools](unattended.md#opt-a-routine-into-sandbox-tools) and its timers
-  cannot run. A channel's own deployment where a channel or thread turns a
-  built-in off. Workspace export and import.
+  cannot run. A channel's own runtime file row is refused where a channel or
+  thread turns a built-in off. Workspace export and import.
   Switching off one of bash, read, edit, write, grep or glob removes all six,
   since the provider has one execution tool. A connector that
   OpenAI's size limit cannot hold, or whose tool names clash with Gemini's own,
@@ -78,7 +81,7 @@ Existing threads keep their model.
 
 A refused reply names the cause in chat: the channel's pin, a tenant allowlist
 that does not enable the provider ([enable it](#enable-providers-for-a-tenant)), or an agent whose provider cannot serve the
-channel yet. Backend selection is on by default
+channel. Backend selection is on by default
 ([`DAIMON_TURN__CHANNEL_BACKENDS`](configuration.md#daimon_turn__channel_backends)).
 Setting it to `false` sends every reply back to Anthropic, as an emergency
 stop.
@@ -88,12 +91,12 @@ stop.
 Picking a model on another provider is the switch. `/model` on Discord, the
 Model shortcut on Slack, the `model` command on Teams and the agent panels all
 list your workspace's models with prices, and search a long list. A pick applies
-at once. What the new provider can't carry is off there and named after the pick, until you switch
-back. Earlier messages carry over, and so do saved files where the new provider
+at once. What the new provider can't carry is off there, named after the pick,
+until you switch back. Earlier messages carry over, and so do saved files where the new provider
 keeps a workspace. A refusal names its cause and changes nothing.
 
 <!-- knowledge: web -->
-The web app's model editor, create form and chat header list the same models, grouped by provider (self-hosted models under "Self-hosted: <their provider>"), with a search box.
+The web app's model editor, create form and chat header list them grouped by provider, with search.
 <!-- /knowledge -->
 
 Asking an agent in chat to move itself or the conversation to another provider
@@ -130,16 +133,17 @@ queued wakes, pending approvals or running jobs.
 
 Set only an OpenAI or Gemini key. `init` seeds the default agents on the first
 keyed provider at its default model, and agents you create later live there
-too, and `daimon selfhosted init` does the same on a harness. Each is pinned and replies with no Anthropic request. Thread titles and
+too; `daimon selfhosted init` does the same on a harness. Each is pinned and
+replies with no Anthropic request. Thread titles and
 participation checks use a small model from that provider. An agent still on Anthropic gets a card offering a copy on
 another provider, or asking whoever runs Daimon to add the Anthropic key.
 OpenAI and Gemini memory shows as needing setup.
 
-## What Daimon adds on OpenAI and Gemini
+## What Daimon adds on other providers
 
 - **Memory.** Daimon's own tools read and write the agent's shared, personal
   and channel memory, under the same rules as on Claude. The stores live on
-  Anthropic.
+  Anthropic, but a self-hosted agent's live in Daimon's own database.
 - **Web fetch.** Daimon opens public https pages for the agent, checks every
   redirect and cuts long text. The place's Open web pages setting decides. Self-hosted
   agents get it too.
@@ -148,8 +152,7 @@ OpenAI and Gemini memory shows as needing setup.
   agent's permission. Sign-ins and pasted tokens keep working after a switch,
   except one made before this release for an agent on Claude, which needs one
   last Reconnect. `github` reaches the agent's repositories with App tokens for
-  that reply. Self-hosted agents get them too, and their harness asks before an
-  `ask` tool.
+  that reply. Self-hosted agents get them too.
   The provider receives what the connectors return, their briefing included;
   the `mcp_connector_relay` feature off keeps both out, self-hosted too.
 - **Keys.** The agent's saved keys go with it as a `.env` file in the provider's
@@ -163,12 +166,11 @@ OpenAI and Gemini memory shows as needing setup.
   or thread switches off leaves the reply. Turn the card off with the
   `host_call_gate` feature; an `ask` rule then refuses the call.
 - **Copies of itself.** `ask_helper` with `self` starts a copy per ask; a
-  self-hosted reply runs them as its workers. [Helpers](helpers.md#run-helpers-in-parallel)
-  lists their limits.
+  self-hosted reply runs them as its [workers](helpers.md#run-helpers-in-parallel).
 - **Effort.** OpenAI takes low, medium or high, kept with the model or set for one
   conversation; Gemini takes none. Fast stays on Claude.
 - **Spend limit.** The host prices a reply's usage while it runs, as the runtime
-  file section below describes. A self-hosted reply stops at its setup's limit.
+  file section below describes.
 
 <!-- knowledge: web -->
 On the web app, the Approve and Deny card appears in the chat.

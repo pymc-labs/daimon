@@ -2,24 +2,29 @@
 
 A row's `spend_limit_usd_cents` is a per-turn limit. Anthropic enforces it natively;
 OpenAI answers `spend_control` with HTTP 400, so the host stops the turn
-(`daimon.core.turn.host_spend_cap`), as it does a self-hosted reply past its setup's
-per-reply limit (the harness gets no reply limit). A profile that does neither must be listed
-here with the control that bounds it instead, so a new profile cannot ship
-without an answer.
+(`daimon.core.turn.host_spend_cap`), as it does a Gemini reply past its row's limit and a
+self-hosted reply past its setup's per-reply limit (the harness gets no reply limit). A profile
+that does none of these must be listed here with the control that bounds it instead, so a new
+profile cannot ship without an answer.
 """
 
 from __future__ import annotations
 
 import inspect
 
+import daimon.core.turn.gemini_deployment as gemini_deployment
 import daimon.core.turn.openai_deployment as openai_deployment
 import daimon.core.turn.selfhosted_deployment as selfhosted_deployment
 import pytest
 from mux.profiles import PROFILES
 
-_HOST_CAPPED = {"openai": openai_deployment, "selfhosted": selfhosted_deployment}
+_HOST_CAPPED = {
+    "gemini": gemini_deployment,
+    "openai": openai_deployment,
+    "selfhosted": selfhosted_deployment,
+}
 # Without a per-turn cap: the daily model cap (checked as each turn starts) still holds.
-_DAILY_CAP_ONLY = {"gemini"}
+_DAILY_CAP_ONLY: set[str] = set()
 
 
 @pytest.mark.parametrize("profile_id", sorted(PROFILES))

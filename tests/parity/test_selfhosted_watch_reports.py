@@ -49,7 +49,7 @@ def test_every_report_hands_its_row_to_the_one_gated_turn() -> None:
 
 def test_the_provider_guide_refuses_reports_only_on_openai_and_gemini() -> None:
     lines = (REPO_ROOT / "docs" / "providers.md").read_text().splitlines()
-    start = lines.index("### What is not supported yet")
+    start = lines.index("### What a provider does not carry")
     gaps = " ".join(lines[start : start + 20]).split("- **")
     [selfhosted] = [gap for gap in gaps if gap.startswith("Self-hosted:")]
     [native] = [gap for gap in gaps if gap.startswith("OpenAI and Gemini:")]
