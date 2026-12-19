@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+from typing import Any, cast
+
 import httpx
-from daimon.adapters.web.chat_model import model_on
+from daimon.adapters.web.chat_model import model_on, thread_model
 from daimon.adapters.web.refusals import backend_refusal
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores import agent_backends
 from daimon.core.stores import web_chat as chat_store
 from daimon.core.stores.domain import AgentBackendRevision, FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
@@ -137,3 +142,36 @@ async def test_a_chat_keeps_its_own_model_and_a_member_cannot_move_it_off_the_pr
         base = f"/api/chat/sessions/{threads[1].id}"
         put = await client.put(base + "/model", json={"value": luna}, headers=_OWN)
         assert put.status_code == 403, put.text
+
+
+async def test_the_header_shows_the_model_of_the_provider_the_agent_runs_on(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """A chat nobody pinned runs the agent's own backend, so the header shows its model."""
+    _, owner, _ = await _people(db_session)
+    async with db_session_factory.begin() as db:
+        await agent_backends.put_revision(
+            db,
+            tenant_id=owner.tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=owner.tenant_id, ma_agent_id="ag_w"),
+            local=1,
+            backend="openai",
+            model="gpt-6-astra",
+            digest="d",
+            previous_local=None,
+            agent_name="helper",
+            preview_digest="p",
+        )
+        thread = await chat_store.create_thread(
+            db,
+            tenant_id=owner.tenant_id,
+            person_id=owner.id,
+            agent_id="ag_w",
+            agent_name="helper",
+            title="New chat",
+        )
+    runtime = cast(Any, SimpleNamespace(sessionmaker=db_session_factory))
+    shown = await thread_model(
+        runtime, cast(Any, SimpleNamespace(person=owner)), thread, ma_agent(id="ag_w")
+    )
+    assert shown == "gpt-6-astra"
