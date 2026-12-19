@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import httpx
+from daimon.core.ma_metadata_keys import MA_METADATA_KEY_NAME
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.host_spend_cap import SpendGuard, spend_cap_notifier
 from daimon.core.turn.hosted_codec import SELFHOSTED
@@ -255,6 +256,15 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         check(preparation.admission.backend_revision, preparation.scope)
         agent = await agents.retrieve(scope, agent_ref)
         environment = await environments.retrieve(scope, environment_ref)
+        admitted = preparation.admission
+        if admitted.source_sealed and (
+            admitted.environment.metadata.get(MA_METADATA_KEY_NAME) != environment.spec.name
+        ):
+            # Every reply here runs in the setup's environment, whose network is the host's:
+            # a sealed place picked another, so its network rule never confirmed this one.
+            raise AdmissionDenied(
+                reason="backend_unsupported", cause="network_limits", provider=revision.backend
+            )
         extension = environment.spec.native_config
         if (
             agent.lifecycle != "active"

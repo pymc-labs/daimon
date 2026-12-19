@@ -345,6 +345,14 @@ def test_dm_refusal_keeps_the_pinned_agent_separate_from_the_bot_name() -> None:
             ' Anthropic".',
         ),
         (
+            "network_limits",
+            "selfhosted",
+            "This server limits internet access, and a self-hosted model runs in another"
+            " environment.",
+            "Ask an admin to set this server's environment to the self-hosted one, or to clear"
+            " the self-hosted model here.",
+        ),
+        (
             "record_on_claude",
             "anthropic",
             "churn-explorer is one of Daimon's own agents, which Claude can't run.",

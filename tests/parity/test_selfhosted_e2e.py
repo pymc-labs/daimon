@@ -23,6 +23,7 @@ import pytest
 from daimon.adapters.cli import agent_chat as cli_agent_chat
 from daimon.adapters.cli.run import chat as cli_chat
 from daimon.core import context_provider
+from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.agent_chat_turns import AgentChats, conversation_of, personless_caller
 from daimon.core.authz import Subject
 from daimon.core.channel_backend import channel_ref, current_backend, set_channel_backend
@@ -50,7 +51,7 @@ from daimon.core.selfhosted_models import refresh_catalog
 from daimon.core.specs import SkillRef as SeededSkill
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores import scoped_config_write, selfhosted_catalog
-from daimon.core.stores.access_policy import set_selfhosted_models
+from daimon.core.stores.access_policy import set_access_policy, set_selfhosted_models
 from daimon.core.stores.context_providers import set_provider
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
@@ -676,19 +677,9 @@ def _loopback(url: str, **_: object) -> str:
     return url
 
 
-@pytest.mark.parametrize(
-    ("model", "kind"),
-    [
-        (ModelRef(provider="selfhosted", id=MODEL), "sh_agent_"),
-        (ModelRef(provider="openai", id="gpt-5"), "dm_agent_"),
-    ],
-)
-async def test_another_daimon_agent_in_a_channel_pinned_to_a_self_hosted_model_replies_as_itself(
-    e2e: E2E, monkeypatch: pytest.MonkeyPatch, model: ModelRef, kind: str
-) -> None:
-    """Another of the team's own agents answering a pinned channel runs its own instructions,
-    skills, memory and tools on the pinned model, on the setup's harness; approvals and watches
-    find its conversation."""
+async def _pin_scribe(e2e: E2E, monkeypatch: pytest.MonkeyPatch, model: ModelRef) -> Any:
+    """`scribe`, another of the team's own agents on `model`, answering the channel pinned to
+    the self-hosted model."""
     # Daimon's MCP server listens on loopback here; a deployment's is public HTTPS.
     monkeypatch.setattr(discovery, "assert_public_https_url", _loopback)
     scope = owned_scope(e2e.tenant_id, None)
@@ -704,7 +695,6 @@ async def test_another_daimon_agent_in_a_channel_pinned_to_a_self_hosted_model_r
         ),
         key="scribe",
     )
-    assert scribe.ref.id.startswith(kind)
     async with e2e.sessionmaker.begin() as db:
         await scoped_config_write.set_fields(
             db,
@@ -717,6 +707,24 @@ async def test_another_daimon_agent_in_a_channel_pinned_to_a_self_hosted_model_r
             channel_ref(e2e.tenant_id, PLATFORM, CHANNEL),
             BackendConfig(backend="selfhosted", profile="selfhosted.loop", model=MODEL),
         )
+    return scribe
+
+
+@pytest.mark.parametrize(
+    ("model", "kind"),
+    [
+        (ModelRef(provider="selfhosted", id=MODEL), "sh_agent_"),
+        (ModelRef(provider="openai", id="gpt-5"), "dm_agent_"),
+    ],
+)
+async def test_another_daimon_agent_in_a_channel_pinned_to_a_self_hosted_model_replies_as_itself(
+    e2e: E2E, monkeypatch: pytest.MonkeyPatch, model: ModelRef, kind: str
+) -> None:
+    """Another of the team's own agents answering a pinned channel runs its own instructions,
+    skills, memory and tools on the pinned model, on the setup's harness; approvals and watches
+    find its conversation."""
+    scribe = await _pin_scribe(e2e, monkeypatch, model)
+    assert scribe.ref.id.startswith(kind)
     e2e.pi.script(replying("Hi"))
     e2e.gateway.script([say("Hi")])
 
@@ -742,3 +750,33 @@ async def test_another_daimon_agent_in_a_channel_pinned_to_a_self_hosted_model_r
     e2e.gateway.script([say("Again")])
     assert (await e2e.reply("Hello again")).outcome.state.error is None
     await e2e.assert_answered_by(e2e.agent_id)
+
+
+async def test_a_sealed_channel_on_another_environment_refuses_a_pinned_agent(
+    e2e: E2E, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every self-hosted reply runs in the setup's environment: a sealed channel whose own pick
+    is another one never confirmed that network, so the reply is refused."""
+    await _pin_scribe(e2e, monkeypatch, ModelRef(provider="selfhosted", id=MODEL))
+    environments, scope = SelfHostedEnvironments(e2e.sessionmaker), owned_scope(e2e.tenant_id, None)
+    locked = (await environments.resolve(scope, "e2e")).spec.model_copy(update={"name": "locked"})
+    await environments.create(scope, locked, key="locked")
+    channel = ChannelScopeRef(tenant_id=e2e.tenant_id, channel_id=CHANNEL)
+    async with e2e.sessionmaker.begin() as db:
+        await set_access_policy(
+            db,
+            tenant_id=e2e.tenant_id,
+            policy=TenantAccessPolicy(
+                enabled_backends=("anthropic", "selfhosted"),
+                channel_rules={CHANNEL: ChannelRule(readers="inside")},
+            ),
+        )
+        await scoped_config_write.set_fields(
+            db, scope=channel, tenant_id=e2e.tenant_id, environment_name="locked"
+        )
+
+    with pytest.raises(AdmissionDenied) as refused:
+        await e2e.reply("Hello")
+
+    assert refused.value.cause == "network_limits"
+    assert not e2e.gateway.requests

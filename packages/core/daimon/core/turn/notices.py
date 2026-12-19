@@ -321,6 +321,11 @@ _BACKEND_REFUSALS: dict[BackendRefusalCause, _Copy] = {
         "This {scope} limits the agent's tools, and {provider} can't apply that limit.",
         'Ask {who} to turn those tools back on, or to say "switch {agent_mid} to {default}".',
     ),
+    "network_limits": _Copy(
+        "This {scope} limits internet access, and {provider} runs in another environment.",
+        "Ask {who} to set this {scope}'s environment to the self-hosted one, or to clear"
+        " the self-hosted model here.",
+    ),
 }
 _PROVIDER_NAMES = {
     MANAGED_AGENTS.provider: "Anthropic",
