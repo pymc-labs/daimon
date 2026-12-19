@@ -511,6 +511,7 @@ def _selfhosted_record(monkeypatch, journals):
     monkeypatch.setattr(mux_state, "get_binding", AsyncMock(return_value=binding))
     monkeypatch.setattr(mux_state, "config_agent_id", AsyncMock(return_value=None))
     monkeypatch.setattr(mux_state, "read_events", read_events)
+    monkeypatch.setattr(mux_state, "running_turn_start", AsyncMock(return_value=-1))
     refuse = AsyncMock(side_effect=AssertionError("Anthropic was asked"))
     monkeypatch.setattr(_conversation_calls, "retrieve_session", refuse)
     monkeypatch.setattr(_conversation_calls, "turn_io", Mock(side_effect=refuse.side_effect))

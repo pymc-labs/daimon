@@ -143,7 +143,8 @@ async def journal_calls(
 async def _journal_calls(
     db: AsyncSession, auth: AuthIdentity, binding: ProviderBinding
 ) -> ConversationCalls:
-    """The one call still running in a self-hosted conversation that this request is.
+    """The one call still running in a self-hosted conversation that this request is, read
+    from the running turn's events alone.
 
     The harness names the call in the request (`harness_call`); it counts only with the
     tool and arguments on record, so no other call, a worker's or one through the
@@ -153,7 +154,7 @@ async def _journal_calls(
     """
     session_id = binding.native_refs["session"]
     running: dict[str, RecordedCall] = {}
-    after = -1
+    after = await mux_state.running_turn_start(db, session_id)
     while events := await mux_state.read_events(db, session_id, after=after):
         for event in events:
             # A worker's calls are its own: keyed with their thread, as its approvals are.

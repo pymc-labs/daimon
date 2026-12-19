@@ -328,3 +328,37 @@ async def test_usage_and_outbox_boundaries(factory: async_sessionmaker[AsyncSess
     assert [r.key for r in await store.pending_outbox()] == [row.key]
     assert await store.mark_outbox_applied(row)
     assert await PostgresStateStore(factory).pending_outbox() == []
+
+
+async def test_the_running_turn_starts_after_the_last_event_of_an_earlier_one(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    store, lease = await _setup(factory)
+
+    def entry(source: str, turn: str, type_: str = "agent.message") -> JournalEntry:
+        ended = type_ == "session.turn_ended"
+        update: dict[str, object] = {"turn_id": turn, "type": type_}
+        if ended:
+            update["payload"] = {"root_turn_id": turn, "outcome": "completed"}
+        return JournalEntry(source_key=source, event=_entry(source).event.model_copy(update=update))
+
+    entries = [
+        entry("a", "t1"),
+        entry("b", "t1", "session.turn_ended"),
+        entry("c", "t2"),
+        # An earlier turn's end, reconciled while the next one runs, starts nothing.
+        entry("d", "t1", "session.turn_ended"),
+        entry("e", "t2"),
+    ]
+    await store.append_events(SESSION, entries, fence=lease, cursor="c", now=NOW)
+    async with factory() as session:
+        assert await mux_state.running_turn_start(session, SESSION.id) == -1, "none running"
+        await session.execute(
+            text("UPDATE journal_session SET projection = projection || :active ::jsonb"),
+            {"active": '{"active_root_turn": "t2"}'},
+        )
+        start = await mux_state.running_turn_start(session, SESSION.id)
+        read = await mux_state.read_events(session, SESSION.id, after=start)
+    assert [e.id for e in read if e.turn_id == "t2"] == ["ev_c", "ev_e"], "all of its events"
+    assert start >= 0 and all(e.sequence > start for e in read), "and nothing before the turn"
+    assert "ev_a" not in [e.id for e in read], "no earlier turn's event is read"
