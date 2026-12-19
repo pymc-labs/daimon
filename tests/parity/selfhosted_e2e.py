@@ -249,7 +249,7 @@ class E2E:
             thread_id=thread,
             responder_ma_agent_id=admission.agent.id,
             responder_name=admission.config.agent_name or admission.agent.id,
-            role=Role.ADMIN if admission.is_platform_admin else Role.USER,
+            role=Role.USER,  # as the origin a turn without one gets (`provider_origin`)
             sender_foreign=admission.hold is not None and admission.hold.client,
             shared_channel=admission.shared_channel,
             platform_channel_id=CHANNEL,
