@@ -56,7 +56,9 @@ class World:
         )
 
     def deps(self, client: AsyncAnthropic = KEYLESS) -> AgentEditDeps:
-        return AgentEditDeps(client=client, session_factory=self.factory, public_url=None)
+        return AgentEditDeps(
+            door_names=frozenset(), client=client, session_factory=self.factory, public_url=None
+        )
 
     async def agent(self) -> Agent:
         spec = AgentSpec(name="helper", model=ModelRef(provider="selfhosted", id="gpt-6-luna"))

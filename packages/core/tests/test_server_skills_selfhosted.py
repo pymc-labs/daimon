@@ -122,7 +122,9 @@ async def test_a_server_skill_without_an_anthropic_key_reaches_a_self_hosted_age
     """Added, pinned and updated with no Anthropic key: v2 is stored and the follower moves."""
     client, requests = keyless()
     tenant, actor = await _team(db_session_factory)
-    deps = AgentEditDeps(client=client, session_factory=db_session_factory, public_url=None)
+    deps = AgentEditDeps(
+        door_names=frozenset(), client=client, session_factory=db_session_factory, public_url=None
+    )
     upstream = Upstream()
 
     with without_anthropic():
@@ -256,7 +258,9 @@ async def test_following_moves_a_self_hosted_agent_by_its_own_provider(
     record Daimon keeps: the catalog target is the one that lists them."""
     client, requests = keyless()
     tenant, actor = await _team(db_session_factory)
-    deps = AgentEditDeps(client=client, session_factory=db_session_factory, public_url=None)
+    deps = AgentEditDeps(
+        door_names=frozenset(), client=client, session_factory=db_session_factory, public_url=None
+    )
     mirror = await _mirror(db_session_factory, tenant, "sh_skill_1")
     catalog = PostgresNeutralCatalog(
         db_session_factory, provider="selfhosted", account_scope_id=str(tenant)
