@@ -359,10 +359,12 @@ async def _list_tag_ids(
     records: async_sessionmaker[AsyncSession] | None = None,
 ) -> dict[str, str]:
     agents: list[BetaManagedAgentsAgent] | None = None
+    # `records` adds the Daimon-owned ones, such as the environment `selfhosted init` makes.
     if kind == "agent":
-        resources = agents = await list_agents_by_tenant(client, tenant_id=tenant_id)
+        resources = agents = await list_agents_by_tenant(
+            client, tenant_id=tenant_id, records=records
+        )
     else:
-        # `records` adds the Daimon-owned ones, such as the one `selfhosted init` makes.
         resources = await list_environments_by_tenant(client, tenant_id=tenant_id, records=records)
     canonical: dict[str, tuple[str, object, str | None]] = {}
     duplicates: dict[str, list[str | None]] = {}
@@ -462,6 +464,7 @@ async def resolve_agent(
     apply_callable: Callable[[], Awaitable[object]],
     cache: ResolverCache,
     cached_id: str | None = None,
+    records: async_sessionmaker[AsyncSession] | None = None,
 ) -> str:
     return await _resolve(
         kind="agent",
@@ -472,6 +475,7 @@ async def resolve_agent(
         apply_callable=apply_callable,
         cache=cache,
         liveness=_is_live_agent,
+        records=records,
     )
 
 

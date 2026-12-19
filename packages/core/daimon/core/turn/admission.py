@@ -1712,6 +1712,7 @@ async def _admit_gates(
                     cached_id=None,
                     apply_callable=_apply,
                     cache=deps.resolver_cache,
+                    records=deps.sessionmaker,
                 )
             env_id = await resolve_environment(
                 deps.anthropic,
