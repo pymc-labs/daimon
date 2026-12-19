@@ -560,11 +560,6 @@ async def _set_agent_builtin_tool_impl(
     current = [_ma_tool_to_param(t) for t in agent.tools]
     was = _builtin_enabled(current, tool)
     if enabled:
-        if auth.anthropic_disabled:
-            raise ToolError(
-                "This server runs its own model, so built-in tools can't be turned on here. "
-                "Nothing changed."
-            )
         refuse_forbidden_builtins(runtime, current, _with_builtin(current, tool, True))
     if (was or False) == enabled:
         state = "on" if enabled else "off"
