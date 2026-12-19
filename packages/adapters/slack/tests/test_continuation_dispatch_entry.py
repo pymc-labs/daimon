@@ -413,6 +413,13 @@ async def _run_continuation_and_capture_controls(
                 )
             assert origin is not None
             assert origin.attended is kwargs["attended"]
+            assert (
+                origin.direct_mention_message_id,
+                origin.lease_holder,
+                origin.door_release_revision,
+            ) == (None, None, None), (
+                "a continuation has no gateway evidence or lease holder for a read"
+            )
             return run_turn.return_value
 
         run_turn.side_effect = check_origin

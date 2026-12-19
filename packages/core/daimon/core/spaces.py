@@ -601,6 +601,9 @@ class Audience:
     Space's members cannot view while every viewer is a member. Judged on the room the call
     was placed in (`signed_room_of`)."""
 
+    standing: Literal["member", "guest"] | None = field(default=None, compare=False)
+    all_readers_internal: bool = field(default=False, compare=False)
+
     @property
     def own(self) -> bool:
         """A person's own narrower things (one shared with them) may show."""
@@ -1055,8 +1058,27 @@ def _room(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
         narrow = f.meta[channel][0] == _PRIVATE_THREAD or _narrow(f, readers, sp)
         if sp is None:
             return Audience("space", (), chat, readers, OPEN_WORKSPACE, (), closed, through, narrow)
+        confirmed = (
+            call.public_thread
+            and channel == call.channel
+            and f.meta[channel][0] in PUBLIC_THREAD_TYPES
+            and f.meta[channel][1] == call.parent == here
+            and here in sp.rooms
+        )
         return Audience(
-            "space", (sp.name,), chat, readers, IN_SPACE, _shares(sp), closed, through, narrow
+            "space",
+            (sp.name,),
+            chat,
+            readers,
+            IN_SPACE,
+            _shares(sp),
+            closed,
+            through,
+            narrow,
+            standing="member" if _holds(f, asker, sp.members) else "guest",
+            all_readers_internal=confirmed
+            and bool(readers)
+            and _all_viewers_in(f, readers, frozenset(pol.rules.internal_role_ids)),
         )
 
     sp = pol.pinned_at(here)

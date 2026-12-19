@@ -27,6 +27,7 @@ from daimon.adapters.scheduler.workflows import (
 from daimon.core.config import McpSettings
 from daimon.core.headless_runner import StepTurn, run_turn
 from daimon.core.stores import accounts, spend_allowances, tenants
+from daimon.core.turn_origin import current_origin_id
 from daimon.core.workflows import step_tools
 from daimon.core.workflows.agent_step import AgentStepExecutor
 from daimon.testing.factories import make_account, make_platform_principal
@@ -302,7 +303,12 @@ async def test_a_steps_session_signs_in_as_the_person_the_run_runs_as(
         {"id": "evt_2", "type": "session.status_idle", "processed_at": NOW.isoformat(),
          "stop_reason": {"type": "end_turn"}},
     ]))  # fmt: skip
-    router.add("POST", r"/v1/sessions/[^/]+/events", lambda _r, _m: httpx.Response(200, json={}))
+
+    def send(_request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
+        assert current_origin_id.get() is None, "the managed workflow lane has no platform origin"
+        return httpx.Response(200, json={})
+
+    router.add("POST", r"/v1/sessions/[^/]+/events", send)
 
     secret = "x" * 32
 

@@ -20,11 +20,10 @@ from typing import Literal
 import httpx
 import structlog
 from cryptography.fernet import InvalidToken, MultiFernet
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from daimon.core.config import Settings, SignedIdentityServer
+from daimon.core.config import SignedIdentityServer
 from daimon.core.errors import DaimonError
 from daimon.core.github_credentials import decrypt_token, encrypt_token
-from daimon.core.mcp_identity import load_signing_key
+from daimon.core.mcp_identity import IdentitySigner, ReservedAudience
 from daimon.core.stores import tenants as tenants_store
 from daimon.core.stores import web_node_tokens as tokens_store
 from daimon.core.stores import web_people as people_store
@@ -33,7 +32,6 @@ from daimon.core.token_exchange import (
     ExchangeClient,
     TokenExchangeError,
     exchange_subject_token,
-    sign_subject_token,
 )
 from daimon.core.web_identity import chat_identity, linked_identity
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -91,18 +89,9 @@ class NodeExchange:
 
     sessionmaker: async_sessionmaker[AsyncSession]
     fernet: MultiFernet | None
-    identity_key: Ed25519PrivateKey | None
+    identity_signer: IdentitySigner | None
     held: NodeHolds
     now: Callable[[], datetime]
-
-
-def node_identity_key(settings: Settings) -> Ed25519PrivateKey | None:
-    """The caller-identity key, when a connection node exchanges tokens with it."""
-    key = settings.mcp_identity.signing_key
-    web = settings.web
-    if key is None or web is None or not web.nodes.configured():
-        return None
-    return load_signing_key(key.get_secret_value())
 
 
 def tenant_workspace(tenant: TenantRow | None) -> str | None:
@@ -258,8 +247,8 @@ async def node_token(
     client: ExchangeClient,
 ) -> str:
     """The asker's access token at `server`, exchanged when missing or nearly spent."""
-    now, key = exchange.now(), exchange.identity_key
-    if key is None:
+    now, signer = exchange.now(), exchange.identity_signer
+    if signer is None:
         raise NodeAccessError("unconfigured")
     held_key = (asker.key, kind)
     _held(exchange.held, held_key, now)
@@ -282,15 +271,17 @@ async def node_token(
             return decrypt_token(fernet, stored.access_token_enc)
         except InvalidToken:
             log.warning("web.node_token.unreadable", kind=kind)
-    subject = sign_subject_token(
-        key=key,
-        issuer=server.issuer,
-        audience=server.audience,
-        subject=f"{asker.platform}:{asker.user_id}",
-        workspace=workspace,
-        now=now,
-        jti=uuid.uuid4().hex,
-    )
+    try:
+        subject = signer.subject_token(
+            issuer=server.issuer,
+            audience=server.audience,
+            subject=f"{asker.platform}:{asker.user_id}",
+            workspace=workspace,
+            now=now,
+            jti=uuid.uuid4().hex,
+        )
+    except ReservedAudience:
+        raise NodeAccessError("unconfigured") from None
     try:
         got = await exchange_subject_token(
             http, client, subject_token=subject, timeout=NODE_TIMEOUT_S

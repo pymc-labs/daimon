@@ -107,6 +107,7 @@ async def run_smoke_check(
     topup_key: str,
     markup: Decimal,
     tool_safety: ToolSafetyPolicy,
+    door_names: frozenset[str],
     timeout_s: float = SMOKE_TIMEOUT_S,
     on_stage: Callable[[str], None],
 ) -> SmokeResult:
@@ -148,6 +149,7 @@ async def run_smoke_check(
             session_factory,
             defaults_root,
             tenant_id=tenant_id,
+            door_names=door_names,
             public_url=None,
         )
 

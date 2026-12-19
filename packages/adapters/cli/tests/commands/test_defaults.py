@@ -19,7 +19,7 @@ from daimon.adapters.cli.commands.defaults import (
     defaults_apply,
 )
 from daimon.adapters.cli.runtime import CliRuntime
-from daimon.core.config import Settings
+from daimon.core.config import McpIdentitySettings, Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED, MA_METADATA_KEY_NAME
 from daimon.core.defaults.provisioning import archive_tenant
 from daimon.core.defaults.report import Action, ApplyReport, ResourceOutcome
@@ -115,6 +115,8 @@ class _NoAnthropicSettings:
 
     class mcp:
         public_url = None
+
+    mcp_identity = McpIdentitySettings()
 
 
 def _keyless_runtime() -> CliRuntime:
@@ -276,6 +278,8 @@ class _KeyedSettings:
 
     class mcp:
         public_url = None
+
+    mcp_identity = McpIdentitySettings()
 
 
 _CLI_LOCAL = derive_tenant_uuid(platform="cli", workspace_id="local")
@@ -485,6 +489,7 @@ class _McpSettings:
 
 class _FakeSettings:
     mcp = _McpSettings()
+    mcp_identity = McpIdentitySettings()
 
 
 def _install_defaults_runtime(
@@ -529,7 +534,9 @@ def _install_verify_tenant_defaults(
         *,
         tenant_id: uuid.UUID,
         public_url: str | None = None,
+        door_names: frozenset[str],
     ) -> ApplyReport:
+        assert door_names == frozenset()
         calls.append(tenant_id)
         outcome = reports[tenant_id]
         if isinstance(outcome, Exception):

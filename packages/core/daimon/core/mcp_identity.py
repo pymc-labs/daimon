@@ -35,9 +35,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url, same_ascii_mcp_url
 from daimon.core.stores.domain import ContinuationReason, TurnOriginRow
+from daimon.core.token_exchange import SUBJECT_TOKEN_TTL
 from daimon.core.turn_origin import origin_place
+from daimon_door import Document, Read, digest, document_text, key_id
 
 if TYPE_CHECKING:
+    from daimon.core.config import DoorServer, McpIdentitySettings
     from daimon.core.fire.subject import RoutineFacts
     from daimon.core.signed_room import SignedRoom
     from daimon.core.stores.domain import WatchRow
@@ -46,6 +49,7 @@ if TYPE_CHECKING:
 RELAY_PATH: Final = "/mcp-identity"
 #: Signed chat-credential claim binding a relay credential to one session.
 RELAY_CLAIM: Final = "daimon_relay"
+DOOR_CLAIM: Final = "daimon_door"
 #: The longest `routine` claim a server accepts.
 ROUTINE_CLAIM_MAX: Final = 80
 #: Why a call runs without a fresh message, as the `wake` claim says: `turn`, a person's
@@ -375,6 +379,34 @@ def parse_relay_claim(raw: object) -> RelayBinding:
         dm_channel=cast("str | None", dm_channel),
         workflow_run_id=None if run is None else uuid.UUID(cast("str", run)),
     )
+
+
+def door_claim(*, name: str, digest: str) -> dict[str, str]:
+    if (
+        not isinstance(cast("object", name), str)
+        or not name
+        or not isinstance(cast("object", digest), str)
+        or not digest
+    ):
+        raise ValueError("invalid receiver claim")
+    return {name: digest}
+
+
+def parse_door_binding(raw: object) -> RelayBinding:
+    if not isinstance(raw, Mapping):
+        raise ValueError("invalid personal relay binding")
+    claim = cast("Mapping[str, object]", raw)
+    if set(claim) != {"agent_name", "session", "grant"}:
+        raise ValueError("invalid personal relay binding")
+    try:
+        binding = parse_relay_claim(claim)
+        if binding.grant is None or str(uuid.UUID(binding.grant)) != binding.grant:
+            raise ValueError
+    except ValueError:
+        raise ValueError("invalid personal relay binding") from None
+    if binding.session_key is None or binding.claim() != claim:
+        raise ValueError("invalid personal relay binding")
+    return binding
 
 
 def _workflow_run_shape(claim: Mapping[str, object]) -> bool:
@@ -723,34 +755,114 @@ def workflow_revision(
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def sign_identity(
-    claims: IdentityClaims,
-    *,
-    key: Ed25519PrivateKey,
-    now: datetime,
-    ttl: timedelta = TOKEN_TTL,
-    jti: str | None = None,
-) -> str:
-    """Compact JWS, header `{"alg":"EdDSA","typ":"JWT"}`, with a fresh `jti` unless one is given.
-
-    A server may accept each `jti` once, so every relayed request gets its own token: a
-    replayed one is refused there. That stops a replay, not a stale claim."""
-    payload: dict[str, str | int] = {
-        **claims.payload(now=now, ttl=ttl),
-        "jti": jti or uuid.uuid4().hex,
-    }
-    return pyjwt.encode(payload, key, algorithm="EdDSA", headers={"typ": "JWT"})
+class ReservedAudience(ValueError):
+    """The configured identity key cannot issue for this receiver name."""
 
 
 class IdentitySigner:
-    """Signs one token per relayed request (`sign_identity`); nothing is cached or reused."""
+    """Signs ordinary identity and exchange tokens for one validated identity."""
 
-    def __init__(self, key: Ed25519PrivateKey, *, ttl: timedelta = TOKEN_TTL) -> None:
-        self._key = key
+    def __init__(
+        self,
+        key: Ed25519PrivateKey,
+        *,
+        door_names: frozenset[str],
+        doors: tuple[DoorServer, ...] = (),
+        ttl: timedelta = TOKEN_TTL,
+    ) -> None:
+        def encode(payload: dict[str, str | int]) -> str:
+            if payload["aud"] in door_names:
+                raise ReservedAudience("reserved identity audience")
+            return pyjwt.encode(payload, key, algorithm="EdDSA", headers={"typ": "JWT"})
+
+        def encode_door(
+            server: DoorServer, workspace: str, now: datetime, document: Document | None
+        ) -> tuple[str, str | None, str]:
+            """Bind the audience bytes and return only a digest for call correlation."""
+            if (
+                server not in doors
+                or server.workspaces is None
+                or workspace not in server.workspaces
+                or (
+                    document is not None
+                    and (document.server != server.name or not isinstance(document.operation, Read))
+                )
+            ):
+                raise ReservedAudience("receiver registration differs")
+            issued = int(now.timestamp())
+            jti = uuid.uuid4().hex
+            payload: dict[str, str | int] = {
+                "iss": server.issuer,
+                "aud": server.audience,
+                "ws": workspace,
+                "iat": issued,
+                "exp": issued + int(TOKEN_TTL.total_seconds()),
+                "jti": jti,
+            }
+            text = None if document is None else document_text(document)
+            if text is not None:
+                payload["aud_sha"] = digest(text)
+            return (
+                pyjwt.encode(
+                    payload,
+                    key,
+                    algorithm="EdDSA",
+                    headers={"kid": key_id(key.public_key()), "typ": "JWT"},
+                ),
+                text,
+                digest(jti),
+            )
+
+        self.door_token = encode_door
+        self._encode = encode
+        self._door_names = door_names
         self._ttl = ttl
 
-    def token(self, claims: IdentityClaims, *, now: datetime) -> str:
-        return sign_identity(claims, key=self._key, now=now, ttl=self._ttl)
+    @property
+    def door_names(self) -> frozenset[str]:
+        return self._door_names
+
+    def token(self, claims: IdentityClaims, *, now: datetime, jti: str | None = None) -> str:
+        payload: dict[str, str | int] = {
+            **claims.payload(now=now, ttl=self._ttl),
+            "jti": jti or uuid.uuid4().hex,
+        }
+        return self._encode(payload)
+
+    def subject_token(
+        self,
+        *,
+        issuer: str,
+        audience: str,
+        subject: str,
+        workspace: str,
+        now: datetime,
+        jti: str,
+    ) -> str:
+        issued = int(now.timestamp())
+        payload = {
+            "iss": issuer,
+            "aud": audience,
+            "iat": issued,
+            "exp": issued + int(SUBJECT_TOKEN_TTL.total_seconds()),
+            "jti": jti,
+            "sub": subject,
+            "ws": workspace,
+        }
+        return self._encode(payload)
+
+
+def identity_signer(identity: McpIdentitySettings) -> IdentitySigner | None:
+    """The sole issuing signer for a validated identity configuration."""
+    _ = identity.ordinary_servers
+    key = identity.signing_key
+    if key is None:
+        return None
+    return IdentitySigner(
+        load_signing_key(key.get_secret_value()),
+        door_names=identity.door_names,
+        doors=identity.doors,
+    )
 
 
 def matching_turn(

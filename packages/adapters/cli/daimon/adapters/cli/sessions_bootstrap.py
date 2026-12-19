@@ -114,6 +114,7 @@ async def resolve_agent_and_environment(
     defaults_root: Path,
     default: DeploymentDefault,
     cache: ResolverCache,
+    door_names: frozenset[str],
 ) -> tuple[BetaManagedAgentsAgent, BetaEnvironment]:
     """Resolve names via scoped config, then ids via ma_resolver, then re-retrieve
     full SDK objects (downstream callers consume BetaManagedAgentsAgent /
@@ -141,7 +142,12 @@ async def resolve_agent_and_environment(
             daimon_tag=agent_name,
             cached_id=None,
             apply_callable=lambda: reconcile_tenant_defaults(
-                anthropic, session_factory, defaults_root, tenant_id=tenant_id, public_url=None
+                anthropic,
+                session_factory,
+                defaults_root,
+                tenant_id=tenant_id,
+                public_url=None,
+                door_names=door_names,
             ),
             cache=cache,
         )
@@ -157,7 +163,12 @@ async def resolve_agent_and_environment(
             daimon_tag=env_name,
             cached_id=None,
             apply_callable=lambda: reconcile_tenant_defaults(
-                anthropic, session_factory, defaults_root, tenant_id=tenant_id, public_url=None
+                anthropic,
+                session_factory,
+                defaults_root,
+                tenant_id=tenant_id,
+                public_url=None,
+                door_names=door_names,
             ),
             cache=cache,
         )

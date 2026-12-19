@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 import pytest
+from daimon.core import space_access
 from daimon.core._models import (
     AgentGitHubGrant,
     AgentMcpCredential,
@@ -23,6 +24,7 @@ from daimon.core._models import (
     SpaceRoom,
 )
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.authz import Subject
 from daimon.core.key_home import KeyAsk
 from daimon.core.space_access import (
     WORKSPACE_VIEW,
@@ -40,7 +42,9 @@ from daimon.core.space_access import (
     resolve_credentials,
     resolve_place,
     resolve_repo_grants,
+    resolve_server_matches,
     rule_for,
+    server_matches,
     server_rules,
     visible_spaces,
 )
@@ -51,6 +55,7 @@ from daimon.core.stores.spaces import (
     named_space_id,
     put_named_spaces,
     room_set_id,
+    rule_rows,
     space_ids,
     workspace_space_id,
 )
@@ -661,3 +666,41 @@ async def test_a_space_taken_out_of_the_policy_stops_resolving(db_session: Async
     await write({})
     undecided = Place(tenant.id, "discord", Room(pinned), person, known=True)
     assert set((await resolve_place(db_session, undecided)).credentials) == {WIKI}
+
+
+def test_server_matches_keep_the_rows_that_produced_the_room_answer() -> None:
+    place = at("open-room", standing=Standing((WORKSPACE,)))
+    global_row = RuleRow(WS, "find/lookup", FIND, None, "deny")
+    room_row = RuleRow(WS, "alias/lookup", FIND + "/", "open-room", "allow")
+    hidden = RuleRow(SET_A, "find/lookup", FIND, None, "ask")
+    rows = (global_row, room_row, hidden)
+    matches = tuple(server_matches(place, OPEN, rules=rows, server_url=FIND))
+    assert tuple(tool for tool, _ in matches) == ("lookup", "lookup")
+    assert matches[0][1] is global_row and matches[1][1] is room_row
+    expected = {"lookup": ResolvedAgentToolRule(rule="deny")}
+    assert resolve_server_matches(matches) == expected
+    assert server_rules(place, OPEN, rules=rows, server_url=FIND) == expected
+    assert {"server_matches", "resolve_server_matches"} <= set(space_access.__all__)
+
+
+async def test_space_rule_rows_return_only_the_calling_agents_unclaimed_denials(
+    db_session: AsyncSession,
+) -> None:
+    tenant = (await make_tenant(db_session)).id
+    for agent, key in (("agent-one", "find/read"), ("agent-two", "find/list")):
+        await agent_tool_rules.set_rule(
+            db_session,
+            tenant_id=tenant,
+            agent_id=agent,
+            agent_name=agent,
+            tool_key=key,
+            server_url=FIND,
+            rule="deny",
+            set_by="admin",
+            actor=Subject(is_admin=True),
+        )
+    first = await rule_rows(db_session, tenant_id=tenant, spaces=(), agent="agent-one")
+    second = await rule_rows(db_session, tenant_id=tenant, spaces=(), agent="agent-two")
+    assert first == (RuleRow(None, "find/read", FIND, None, "deny"),)
+    assert second == (RuleRow(None, "find/list", FIND, None, "deny"),)
+    assert await rule_rows(db_session, tenant_id=tenant, spaces=()) == ()

@@ -49,7 +49,7 @@ def _ci() -> dict[str, Any]:
         ("tests/golden/turn.json", "golden"),
         ("packages/testing/daimon/testing/asgi.py", "testing"),
         ("packages/testing/daimon/testing/door_fixtures/CONTRACT.md", "door"),
-        ("packages/door/daimon_door/_door.py", "door"),
+        ("packages/door/daimon_door/_door.py", "door-runtime"),
         ("docs/examples/signed_server.py", "door"),
         ("docs/door-package.md", "docs"),
         ("packages/core/daimon/core/x.py", "core"),
@@ -177,14 +177,20 @@ def test_a_migration_runs_the_upgrade_check_and_nothing_else_does() -> None:
     )
 
 
-def test_a_door_change_runs_the_door_and_the_examples_replay() -> None:
-    for path in (
-        "packages/door/daimon_door/_door.py",
-        "packages/testing/daimon/testing/door_fixtures/CONTRACT.md",
-        "docs/examples/fastmcp_server.py",
-    ):
-        suites, _ = _tests([path])
-        assert suites == {"door", "door-standalone", "mcp", "lint"}, path
+_DOOR_SUITES = {"door", "door-standalone", "core", "mcp", "lint"}
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("packages/door/daimon_door/_door.py", _DOOR_SUITES | {"image-daimon"}),
+        ("packages/testing/daimon/testing/door_fixtures/CONTRACT.md", _DOOR_SUITES),
+        ("docs/examples/fastmcp_server.py", _DOOR_SUITES),
+    ],
+)
+def test_a_door_change_runs_the_door_and_its_importers(path: str, expected: set[str]) -> None:
+    suites, _ = _tests([path])
+    assert suites == expected, path
 
 
 def test_a_journey_file_runs_the_journeys() -> None:
@@ -232,7 +238,7 @@ _LEAVES = {
     "notebook-host": "notebook_host",
     "report-host": "report_host",
     "compute-session": "compute_session",
-    "door": "daimon_door",
+    "door-runtime": "daimon_door",
 }
 
 
@@ -489,9 +495,30 @@ def test_deploy_yml_inline_full_plan_matches() -> None:
     assert inline == plan.plan_deploy(None)
 
 
+_NO_DEPLOY = {
+    "daimon_image": "false",
+    "notebook_image": "false",
+    "report_image": "false",
+    "migrate": "false",
+    "mcp": "false",
+    "workers": "",
+    "reconcile": "",
+    "smoke": "false",
+    "notebook_vm": "false",
+}
+
+
 @pytest.mark.parametrize(
     ("paths", "expected"),
     [
+        (["packages/door/daimon_door/_door.py"], {
+            "daimon_image": "true", "notebook_image": "false", "report_image": "false",
+            "migrate": "false", "mcp": "true", "workers": "all", "reconcile": "discord slack teams",
+            "smoke": "true", "notebook_vm": "false",
+        }),
+        (["docs/examples/fastmcp_server.py"], _NO_DEPLOY),
+        (["packages/testing/daimon/testing/door_fixtures/CONTRACT.md"], _NO_DEPLOY),
+        (["packages/door/tests/test_document.py"], _NO_DEPLOY),
         (["docs/x.md", "packages/core/tests/test_x.py", "tests/parity/test_y.py"], {
             "daimon_image": "false", "workers": "", "smoke": "false", "notebook_vm": "false",
         }),

@@ -8,11 +8,13 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from daimon.core import direct_messages
 from daimon.core.authz import AgentRef, Place, Surface, build_subject
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.continuity.wakes import enqueue_wake
+from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_TENANT
 from daimon.core.direct_messages import (
     DirectMessageAccessRevoked,
     owner_dm_turn,
@@ -26,12 +28,19 @@ from daimon.core.stores.domain import ContinuationReason, TenantRow
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.turn.admission import Admission, AdmissionGrant, DmSource
 from daimon.core.turn.errors import SessionBusyError
+from daimon.core.turn.prepare import PreparedTurn, bind_recorder
+from daimon.core.turn.run import RunOutcome
+from daimon.core.turn.state import TurnState
+from daimon.core.turn.termination import TerminationReason
 from daimon.core.turn_hold import RequesterOrg
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
-from daimon.testing.turn_fakes import deps_for
+from daimon.testing.turn_fakes import deps_for, read_running_origin
+from daimon.testing.turn_router import build_turn_router
 from mux.profiles.gemini import INLINE_REUSE_ID
 from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
+from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+from mux.testing.drivers.anthropic.ma_models import ma_session
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 OWNER = "555"
@@ -188,10 +197,14 @@ async def test_a_timer_waits_while_its_owner_has_a_dm_turn_running(
 
 
 @pytest.mark.parametrize(
-    ("entry", "reach"), [("routine", True), ("timer", False), ("watch", False)]
+    ("entry", "expected_origin", "expected_text"),
+    [
+        ("routine", (True, None, None, None), ""),
+        ("watch", (False, None, None, None), "The reply finished without text."),
+    ],
 )
 async def test_only_the_owner_dm_routine_fire_is_given_own_dm_reach(
-    db_session_factory: async_sessionmaker, monkeypatch, entry: str, reach: bool
+    db_session_factory: async_sessionmaker, monkeypatch, entry: str, expected_origin, expected_text
 ):
     """Watches and timers share the routine's DM path but never reach a limited room, and
     only a routine's run may end with no text (its outbox then posts nothing)."""
@@ -199,7 +212,9 @@ async def test_only_the_owner_dm_routine_fire_is_given_own_dm_reach(
         db_session_factory, reason="watch_report" if entry == "watch" else "timer"
     )
     admission = admission_for(tenant, account.id, "ag_target")
+    make_origin = direct_messages._run_admitted_dm_turn
     patch_world(monkeypatch, admission)
+    monkeypatch.setattr(direct_messages, "_run_admitted_dm_turn", make_origin)
     monkeypatch.setattr(
         direct_messages,
         "bind_session",
@@ -207,8 +222,26 @@ async def test_only_the_owner_dm_routine_fire_is_given_own_dm_reach(
             return_value=SimpleNamespace(admission=admission, backend=None, ma_session_id="sesn")
         ),
     )
-    unattended = AsyncMock(return_value=SimpleNamespace(text="done"))
-    monkeypatch.setattr(direct_messages, "_run_unattended_turn", unattended)
+    observed = []
+
+    async def finish(*_args, **_kwargs):
+        row = await read_running_origin(db_session_factory, tenant.id, "discord")
+        observed.append(
+            (
+                row.own_dm_reach,
+                row.direct_mention_message_id,
+                row.lease_holder,
+                row.door_release_revision,
+            )
+        )
+        return RunOutcome(
+            state=TurnState(termination=TerminationReason.COMPLETED),
+            ma_session_id="sesn",
+            mapping_id=None,
+            recovered=False,
+        )
+
+    monkeypatch.setattr(direct_messages, "run_prepared_turn", finish)
     monkeypatch.setattr(
         "daimon.core.stores.watches.record_delivery_session", AsyncMock(return_value=True)
     )
@@ -216,7 +249,7 @@ async def test_only_the_owner_dm_routine_fire_is_given_own_dm_reach(
     source = DmSource(channel_id="4241", thread_id="4242")
 
     if entry == "routine":
-        await run_dm_routine(
+        reply = await run_dm_routine(
             deps,
             tenant_id=tenant.id,
             owner_user_id=OWNER,
@@ -226,15 +259,73 @@ async def test_only_the_owner_dm_routine_fire_is_given_own_dm_reach(
             budget_channel_id=None,
             requester_org=RequesterOrg.HOST,
         )
-    elif entry == "timer":
-        await run_dm_timer(deps, row, prompt="p")
     else:
-        await run_dm_watch(
+        reply = await run_dm_watch(
             deps, row, owner_user_id=OWNER, prompt="p", source=source, budget_channel_id="4241"
         )
 
-    assert unattended.await_args.kwargs["own_dm_reach"] is reach
-    assert unattended.await_args.kwargs["may_end_empty"] is reach
+    assert observed == [expected_origin], "watch and timer origins cannot borrow routine reach"
+    assert reply.text == expected_text, "only a routine can finish silently"
+
+
+async def test_a_dm_timer_has_no_read_evidence_during_provider_execution(
+    db_committing_engine, db_clean, monkeypatch
+):
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    tenant, account, row = await seed(sessions)
+    admission = admission_for(tenant, account.id, "ag_target")
+    router = build_turn_router(
+        str(tenant.id), session_id="sesn", agent_text="", usage_event_id=None
+    )
+    router.add_session(
+        ma_session(
+            id="sesn",
+            agent=admission.agent,
+            metadata={
+                MA_METADATA_KEY_TENANT: str(tenant.id),
+                MA_METADATA_KEY_ACCOUNT: str(account.id),
+            },
+        )
+    )
+    observed = []
+
+    async def provider(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            origin = await read_running_origin(sessions, tenant.id, "discord")
+            observed.append(
+                (
+                    origin.own_dm_reach,
+                    origin.direct_mention_message_id,
+                    origin.lease_holder,
+                    origin.lease_fence,
+                    origin.door_release_revision,
+                )
+            )
+        return router.dispatch(request)
+
+    async with build_fake_anthropic(provider) as client:
+        deps = deps_for(client, sessions)
+        prepared = PreparedTurn(
+            admission=admission,
+            ma_session_id="sesn",
+            mapping_id=None,
+            watermark=None,
+            reused=False,
+            session_account_id=account.id,
+            _record=bind_recorder(
+                deps,
+                tenant_id=tenant.id,
+                external_user_id=OWNER,
+                ma_session_id="sesn",
+                model_id=admission.agent.model.id,
+            ),
+        )
+        monkeypatch.setattr(direct_messages, "admit", AsyncMock(return_value=admission))
+        monkeypatch.setattr(direct_messages, "bind_session", AsyncMock(return_value=prepared))
+        reply = await run_dm_timer(deps, row, prompt="p")
+
+    assert observed == [(False, None, None, None, None)], "a timer runs without read evidence"
+    assert reply.text == "The reply finished without text."
 
 
 @pytest.mark.parametrize("signs", [True, False])

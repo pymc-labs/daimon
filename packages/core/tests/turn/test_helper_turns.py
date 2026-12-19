@@ -34,7 +34,7 @@ from daimon.testing.builders import admit_chat, plain_turn_deps
 from daimon.testing.ma import resolved_agent_env_router
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
-from daimon.testing.turn_fakes import RecordingLifecycle, run_prepared
+from daimon.testing.turn_fakes import RecordingLifecycle, read_running_origin, run_prepared
 from daimon.testing.turn_router import build_turn_router
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.state.lease import Slot
@@ -300,13 +300,26 @@ async def test_helper_answers_an_ask_in_its_own_conversation_and_draws_nothing(
 ) -> None:
     """The asker waits on its ask; the helper's reply lands in it from the helper's own session."""
     seen_by_asker: list[str] = []
+    helper_evidence: list[tuple[str | None, str | None, int | None]] = []
 
     async def ask_and_wait(scene: Scene) -> None:
         await scene.ask()
         seen_by_asker.append((await scene.wait_finished()).status)
 
-    run = await run_asking_turn(db_session_factory, tmp_path, monkeypatch, ask_and_wait)
+    async def see_helper_origin(scene: Scene) -> None:
+        row = await read_running_origin(scene.sessionmaker, scene.tenant.id, "slack")
+        assert row.helper_of == scene.origin_id, "the provider is answering as the helper"
+        helper_evidence.append(
+            (row.direct_mention_message_id, row.lease_holder, row.door_release_revision)
+        )
 
+    run = await run_asking_turn(
+        db_session_factory, tmp_path, monkeypatch, ask_and_wait, on_helper_stream=see_helper_origin
+    )
+
+    assert helper_evidence == [(None, None, None)], (
+        "a helper receives its own origin without evidence"
+    )
     assert seen_by_asker == ["done"], "the asker saw its ask finish while its own turn ran"
     assert run.final_ask.status == "done", "the ask ends done"
     assert run.final_ask.reply == HELPER_TEXT, "its reply is the helper's final message"

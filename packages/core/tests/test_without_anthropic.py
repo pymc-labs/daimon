@@ -103,7 +103,11 @@ async def test_defaults_create_and_edit_without_anthropic(db_session, db_session
     scope = resource_scope(tenant_id=str(tenant.id))
 
     report = await reconcile_tenant_defaults(
-        client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id
+        client,
+        db_session_factory,
+        DEFAULTS_ROOT,
+        tenant_id=tenant.id,
+        door_names=frozenset(),
     )
     actions = {(o.kind, o.name): o.action for o in [*report.environments, *report.agents]}
     assert actions == {
@@ -128,13 +132,19 @@ async def test_defaults_create_and_edit_without_anthropic(db_session, db_session
     )
 
     again = await reconcile_tenant_defaults(
-        client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id
+        client,
+        db_session_factory,
+        DEFAULTS_ROOT,
+        tenant_id=tenant.id,
+        door_names=frozenset(),
     )
     assert {o.action for o in [*again.environments, *again.agents]} == {Action.SKIPPED}, (
         "a rerun changes nothing"
     )
 
-    deps = AgentEditDeps(client=client, session_factory=db_session_factory, public_url=None)
+    deps = AgentEditDeps(
+        door_names=frozenset(), client=client, session_factory=db_session_factory, public_url=None
+    )
     actor = AgentActor(
         tenant_id=tenant.id,
         account_id=editor.id,
@@ -178,7 +188,9 @@ async def test_fork_archive_and_purge_without_anthropic(
     member = await make_account(db_session, tenant=tenant)
     await db_session.commit()
     scope = resource_scope(tenant_id=str(tenant.id))
-    await reconcile_tenant_defaults(client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id)
+    await reconcile_tenant_defaults(
+        client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id, door_names=frozenset()
+    )
 
     copy = await fork_agent(
         client,
@@ -194,7 +206,9 @@ async def test_fork_archive_and_purge_without_anthropic(
     forked = await SelfHostedAgents(db_session_factory).resolve(scope, "helper")
     assert forked.spec.model.provider == only_key, "the fork stays on the keyed provider"
 
-    deps = AgentEditDeps(client=client, session_factory=db_session_factory, public_url=None)
+    deps = AgentEditDeps(
+        door_names=frozenset(), client=client, session_factory=db_session_factory, public_url=None
+    )
     actor = AgentActor(
         tenant_id=tenant.id,
         account_id=member.id,
@@ -320,7 +334,9 @@ async def test_routine_rule_and_roster_on_an_owned_agent(
     tenant = await make_tenant(db_session)
     await make_account(db_session, tenant=tenant, id=derive_guild_account_uuid(tenant.id))
     await db_session.commit()
-    await reconcile_tenant_defaults(client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id)
+    await reconcile_tenant_defaults(
+        client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id, door_names=frozenset()
+    )
     default = DeploymentDefault(agent_name="default")
 
     async def view() -> CallView:

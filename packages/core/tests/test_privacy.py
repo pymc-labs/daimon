@@ -1095,6 +1095,7 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "mux_release_requests": "mux_release_requests",
         "mux_operations": "mux_operations",
         "host_call_cards": "host_call_cards",
+        "write_proofs": "write_proofs",
         "account_external_ids": "account_external_ids",
         "pending_identity_links": "pending_identity_links",
         "access_policy_notes": "access_policy_notes",

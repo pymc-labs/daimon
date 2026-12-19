@@ -30,6 +30,7 @@ async def apply_defaults(
     client: AsyncAnthropic,
     defaults_root: Path,
     *,
+    door_names: frozenset[str],
     dry_run: bool = False,
     public_url: str | None = None,
     run_preflight: bool = True,
@@ -53,4 +54,5 @@ async def apply_defaults(
         dry_run=dry_run,
         run_preflight=run_preflight,
         public_url=public_url,
+        door_names=door_names,
     )

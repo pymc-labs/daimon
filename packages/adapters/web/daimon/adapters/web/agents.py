@@ -31,7 +31,7 @@ from daimon.core import (
 )
 from daimon.core.agent_catalog import CatalogModel
 from daimon.core.agent_changes import AgentChangeDeps, Change, Draft
-from daimon.core.agent_editing import AgentEditError
+from daimon.core.agent_editing import DOOR_CONNECTION_REFUSAL, AgentEditError
 from daimon.core.agent_identity import queue_agent_face
 from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.agent_view import (
@@ -521,6 +521,8 @@ def agents_router(runtime: WebRuntime) -> APIRouter:
             owner_id, url = await server_url(caller, agent_id, key)
         except AgentEditError as exc:
             raise edit_refusal(exc) from exc
+        if key in runtime.settings.mcp_identity.door_names:
+            raise HTTPException(status_code=422, detail=DOOR_CONNECTION_REFUSAL)
         await save_agent_mcp_credential(
             sessionmaker=runtime.sessionmaker,
             fernet=runtime.fernet,

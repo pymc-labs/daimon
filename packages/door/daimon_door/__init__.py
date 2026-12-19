@@ -68,11 +68,13 @@ from daimon_door._door import (
     MemorySpentIds,
     SpentIds,
     ToolKind,
+    digest,
     key_id,
     request_method,
+    validate_tools,
     write_result,
 )
-from daimon_door._json import JsonValue
+from daimon_door._json import JsonValue, strict_json
 from daimon_door._refused import Code, Refused, Stage
 
 __version__ = version("daimon-door")
@@ -117,8 +119,11 @@ __all__ = [
     "Unreadable",
     "__version__",
     "document_text",
+    "digest",
     "key_id",
     "read_document",
     "request_method",
+    "strict_json",
+    "validate_tools",
     "write_result",
 ]

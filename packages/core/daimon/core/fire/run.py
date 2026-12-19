@@ -596,7 +596,12 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
         daimon_tag=agent_tag,
         cached_id=subject.agent_id,
         apply_callable=lambda: deps.reconcile_tenant_defaults(
-            client, sm, settings.defaults_root, tenant_id=subject.tenant_id, public_url=_public_url
+            client,
+            sm,
+            settings.defaults_root,
+            tenant_id=subject.tenant_id,
+            public_url=_public_url,
+            door_names=settings.mcp_identity.door_names,
         ),
         cache=deps.resolver_cache,
     )
@@ -615,7 +620,12 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
         daimon_tag=scoped.environment_name or "default",
         cached_id=None,
         apply_callable=lambda: deps.reconcile_tenant_defaults(
-            client, sm, settings.defaults_root, tenant_id=subject.tenant_id, public_url=_public_url
+            client,
+            sm,
+            settings.defaults_root,
+            tenant_id=subject.tenant_id,
+            public_url=_public_url,
+            door_names=settings.mcp_identity.door_names,
         ),
         cache=deps.resolver_cache,
     )

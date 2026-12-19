@@ -1,0 +1,1 @@
+- **Receiver session credentials.** Add separate credentials and vault slots for signed receivers. Receiver routes remain closed while session mounting is prepared.

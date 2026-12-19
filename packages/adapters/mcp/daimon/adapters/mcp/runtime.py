@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Protocol
 
 from anthropic import AsyncAnthropic
 from cryptography.fernet import MultiFernet
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from daimon.adapters.mcp.slack_http import SlackHttpSession
 from daimon.adapters.mcp.tools.microsoft._access import MicrosoftGraph
 from daimon.adapters.mcp.tools.teams._client import TeamsBotClient
@@ -23,6 +22,7 @@ from daimon.core.compute_provider import ComputeProvider
 from daimon.core.config import DiscordSettings, Settings
 from daimon.core.discord_membership import DiscordRestMembershipResolver
 from daimon.core.ma_resolver import ResolverCache, new_resolver_cache
+from daimon.core.mcp_identity import IdentitySigner
 from daimon.core.membership import MembershipResolver
 from daimon.core.node_exchange import NodeHolds
 from daimon.core.notebooks._rate_limit import RateLimiter
@@ -86,7 +86,7 @@ class McpRuntime:
     membership_resolver: MembershipResolver | None = None
     compute_provider: ComputeProvider | None = None
     # Signs who a chat account is for a connection node's token exchange; None: no node.
-    identity_key: Ed25519PrivateKey | None = None
+    identity_signer: IdentitySigner | None = None
     node_held: NodeHolds = field(default_factory=_no_holds)
     # Answers eval callers' tool calls (`middleware/eval_world.py`); None answers none.
     eval_world: FakeWorld | None = None
@@ -94,6 +94,10 @@ class McpRuntime:
     agent_chats: AgentChats | None = None
 
     def __post_init__(self) -> None:
+        if self.identity_signer is not None and (
+            self.identity_signer.door_names != self.settings.mcp_identity.door_names
+        ):
+            raise ValueError("identity signer belongs to different settings")
         if self.membership_resolver is None and isinstance(self.settings.discord, DiscordSettings):
             object.__setattr__(
                 self,

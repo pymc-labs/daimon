@@ -1,0 +1,1002 @@
+"""Saved restrictions are reviewed against the keys the real writer uses."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import uuid
+from collections.abc import AsyncIterable, AsyncIterator
+from dataclasses import dataclass
+from typing import cast
+
+import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.adapters.cli.commands.cutover.names import parse_table
+from daimon.adapters.cli.commands.cutover.swap_report import (
+    IncompleteSwapRead,
+    Status,
+    SwapReport,
+    WriteTarget,
+    read_swap_report,
+)
+from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.authz import Subject
+from daimon.core.config import DoorServer, DoorSettings, SignedIdentityServer, load_settings
+from daimon.core.mcp_personal_servers import visible_mcp_servers
+from daimon.core.permissions import SEALED_REFUSAL
+from daimon.core.space_access import NoRoom, Place, Room, Spaces, Standing, server_rules
+from daimon.core.spaces import WORKSPACE
+from daimon.core.stores import agent_tool_rules as store
+from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.domain import TenantRow
+from daimon.core.stores.spaces import rule_rows, workspace_space_id
+from daimon.core.tool_safety import (
+    ResolvedAgentToolRule,
+    ToolSafetyPolicy,
+    heal_reserved_server,
+    operator_denied_key,
+)
+from daimon.testing.db import statements
+from daimon.testing.factories import make_tenant
+from daimon.testing.ma_models import tenant_metadata
+from daimon.testing.migrations import load_migration
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
+from mux.testing.drivers.anthropic.ma_models import ma_agent
+from pydantic import ValidationError
+from sqlalchemy import Connection, event, inspect, text
+from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+SOURCE = "https://source.example/mcp"
+PUBLIC = "https://deployment.example/mcp"
+DESTINATION = "https://deployment.example/mcp-identity/destination"
+RECEIVER = "https://receiver.example/mcp"
+OTHER = "https://other.example/mcp"
+ADMIN = Subject(is_admin=True)
+ALLOWANCE_REASON = "Allowance left on the old server. This report carries restrictions only."
+NAMES = parse_table(
+    {
+        "servers": {"source": "Use the destination server."},
+        "renames": {
+            "send_note": "post_note",
+            "push_note": "post_note",
+            "move_note": "save_note",
+            "compute_list_files": "show_files",
+        },
+        "gone": {"erase_note": "Remove notes by hand."},
+        "after_server": [],
+    }
+)
+DECLARATIONS = DoorSettings(
+    tools=(
+        ("look_note", "read"),
+        ("post_note", "write"),
+        ("confirm_note", "needs_a_person"),
+        ("same_note", "write"),
+        ("show_files", "read"),
+    )
+)
+
+
+@dataclass(frozen=True)
+class Saved:
+    key: str
+    rule: store.Rule | None
+    url: str = SOURCE
+    room: str | None = None
+    agent: str = "agent-one"
+    scope: store.Scope = "chat"
+    revision: int = 1
+
+
+@dataclass(frozen=True)
+class World:
+    rows: tuple[Saved, ...]
+    outcomes: tuple[Status, ...]
+    writes: tuple[Saved, ...] = ()
+    existing: tuple[Saved, ...] = ()
+    claim_at: int | None = None
+    blockers: tuple[str, ...] = ()
+
+
+ALLOW_WRITE = World((Saved("source/send_note", "allow"),), ("allowance_left",))
+CLEAR_CURRENT = World(
+    (Saved("daimon-mcp/fly_list_files", "deny"), Saved("daimon-mcp/compute_list_files", None)),
+    ("superseded", "cleared"),
+    claim_at=0,
+)
+SEND_DENY = Saved("source/send_note", "deny")
+SEND_ASK = Saved("source/send_note", "ask")
+OCCUPIED_ALLOW = Saved("destination/post_note", "allow", DESTINATION, revision=2)
+OCCUPIED_ASK = Saved("destination/post_note", "ask", DESTINATION, revision=2)
+OCCUPIED_DENY = Saved("destination/post_note", "deny", DESTINATION)
+OCCUPIED_CLEAR = Saved("destination/post_note", None, DESTINATION, revision=4)
+OTHER_URL = Saved("destination/post_note", "deny", OTHER, revision=2)
+SAVED_SLASH = Saved("destination/post_note", "deny", DESTINATION + "/", revision=3)
+STAND_IN_CLEAR = Saved("destination/post_note", None, DESTINATION, agent="space", revision=2)
+ALIAS_DENY = Saved("destination-alias/post_note", "deny", DESTINATION, revision=3)
+ROOM_TWO = Saved("destination/post_note", "ask", DESTINATION, room="room-two", revision=2)
+STAND_IN_DENY = Saved("source-alias/push_note", "deny", agent="space")
+INDEPENDENT_ASK = Saved("source/same_note", "ask")
+INDEPENDENT_WRITE = Saved("destination/same_note", "ask", DESTINATION)
+OWNER_BLOCKER = "A saved rule at that key has a different owner or placement."
+ADDRESS_BLOCKER = "A saved rule at that key points to a different address."
+PLACEMENT_BLOCKER = "The original owner writes to a different placement."
+COMPETING_BLOCKER = "More than one proposed edit needs the same destination key."
+WORLDS = {
+    "allow_read": World((Saved("source/look_note", "allow"),), ("allowance_left",)),
+    "allow_write": ALLOW_WRITE,
+    "allow_needs_person": World((Saved("source/confirm_note", "allow"),), ("allowance_left",)),
+    "operator_denied_allow": ALLOW_WRITE,
+    "disabled_allow": ALLOW_WRITE,
+    "hidden_allow": ALLOW_WRITE,
+    "redirected_allow": World((Saved("daimon-mcp/send_note", "allow"),), ("allowance_left",)),
+    "detached_deny": World((SEND_DENY,), ("proposed",), (OCCUPIED_DENY,)),
+    "converging_aliases": World(
+        (SEND_ASK, Saved("source-alias/push_note", "deny")),
+        ("proposed", "proposed"),
+        (OCCUPIED_DENY,),
+    ),
+    "occupied_allow": World(
+        (SEND_DENY, OCCUPIED_ALLOW),
+        ("proposed",),
+        (Saved("destination/post_note", "deny", DESTINATION, revision=3),),
+        (OCCUPIED_ALLOW,),
+    ),
+    "occupied_ask": World(
+        (SEND_DENY, OCCUPIED_ASK),
+        ("proposed",),
+        (Saved("destination/post_note", "deny", DESTINATION, revision=3),),
+        (OCCUPIED_ASK,),
+    ),
+    "already_stricter": World(
+        (SEND_ASK, OCCUPIED_DENY), ("already_saved",), existing=(OCCUPIED_DENY,)
+    ),
+    "occupied_clear": World(
+        (SEND_ASK, OCCUPIED_CLEAR),
+        ("proposed",),
+        (Saved("destination/post_note", "ask", DESTINATION, revision=5),),
+        (OCCUPIED_CLEAR,),
+    ),
+    "occupied_other_endpoint": World(
+        (SEND_DENY, OTHER_URL), ("blocked",), existing=(OTHER_URL,), blockers=(ADDRESS_BLOCKER,)
+    ),
+    "saved_destination_has_slash": World(
+        (SEND_DENY, SAVED_SLASH), ("blocked",), existing=(SAVED_SLASH,), blockers=(ADDRESS_BLOCKER,)
+    ),
+    "cleared_current_name": CLEAR_CURRENT,
+    "superseded_allowance": World(
+        (Saved("daimon-mcp/fly_list_files", "allow"), Saved("daimon-mcp/compute_list_files", None)),
+        ("superseded", "cleared"),
+    ),
+    "superseded_clear": World(
+        (Saved("daimon-mcp/fly_list_files", None), Saved("daimon-mcp/compute_list_files", None)),
+        ("superseded", "cleared"),
+    ),
+    "cleared_current_name_at_another_url": World(
+        (
+            Saved("daimon-mcp/fly_list_files", "deny"),
+            Saved("daimon-mcp/compute_list_files", None, OTHER),
+        ),
+        ("superseded",),
+        claim_at=0,
+    ),
+    "split_supersession": World(
+        (
+            Saved("daimon-mcp/fly_list_files", "deny"),
+            Saved("daimon-mcp/compute_list_files", None, OTHER, agent="space"),
+        ),
+        ("blocked",),
+        claim_at=0,
+        blockers=("The agent and Space use different saved names for this rule.",),
+    ),
+    "room_only": World(
+        (Saved("source/send_note", "deny", room="room-one"), ROOM_TWO),
+        ("proposed",),
+        (Saved("destination/post_note", "deny", DESTINATION, room="room-one"),),
+        claim_at=0,
+    ),
+    "space_stand_in_transfer": World(
+        (Saved("source/send_note", "deny", room="room-one", agent="space"),),
+        ("proposed",),
+        (Saved("destination/post_note", "deny", DESTINATION, room="room-one", agent="space"),),
+        claim_at=0,
+    ),
+    "writer_placement_changed": World(
+        (SEND_DENY,), ("blocked",), claim_at=1, blockers=(PLACEMENT_BLOCKER,)
+    ),
+    "unclaimed_source_placed_destination": World(
+        (SEND_DENY, OCCUPIED_DENY),
+        ("blocked",),
+        existing=(OCCUPIED_DENY,),
+        claim_at=1,
+        blockers=(OWNER_BLOCKER,),
+    ),
+    "same_agent_across_placements": World(
+        (SEND_DENY, Saved("source-alias/push_note", "deny")),
+        ("blocked", "proposed"),
+        (OCCUPIED_DENY,),
+        claim_at=1,
+        blockers=(PLACEMENT_BLOCKER,),
+    ),
+    "space_key_held_by_stand_in": World(
+        (SEND_ASK, STAND_IN_CLEAR),
+        ("blocked",),
+        existing=(STAND_IN_CLEAR,),
+        claim_at=0,
+        blockers=(OWNER_BLOCKER,),
+    ),
+    "planned_inserts_share_a_space_key": World(
+        (SEND_DENY, STAND_IN_DENY, INDEPENDENT_ASK),
+        ("blocked", "blocked", "proposed"),
+        (INDEPENDENT_WRITE,),
+        claim_at=0,
+        blockers=(COMPETING_BLOCKER, COMPETING_BLOCKER),
+    ),
+    "occupied_update_with_stand_in": World(
+        (SEND_DENY, STAND_IN_DENY, INDEPENDENT_ASK, OCCUPIED_ALLOW),
+        ("proposed", "blocked", "proposed"),
+        (Saved("destination/post_note", "deny", DESTINATION, revision=3), INDEPENDENT_WRITE),
+        (OCCUPIED_ALLOW, OCCUPIED_ALLOW),
+        claim_at=0,
+        blockers=(OWNER_BLOCKER,),
+    ),
+    "already_saved_with_stand_in": World(
+        (SEND_DENY, STAND_IN_DENY, INDEPENDENT_ASK, OCCUPIED_DENY),
+        ("already_saved", "blocked", "proposed"),
+        (INDEPENDENT_WRITE,),
+        (OCCUPIED_DENY, OCCUPIED_DENY),
+        claim_at=0,
+        blockers=(OWNER_BLOCKER,),
+    ),
+    "occupied_allow_alias_deny": World(
+        (SEND_ASK, OCCUPIED_ALLOW, ALIAS_DENY),
+        ("proposed",),
+        (Saved("destination/post_note", "ask", DESTINATION, revision=3),),
+        (OCCUPIED_ALLOW, ALIAS_DENY),
+        claim_at=0,
+    ),
+    "placed_rule_with_unclaimed_alias": World(
+        (ALIAS_DENY, SEND_ASK),
+        ("proposed",),
+        (Saved("destination/post_note", "ask", DESTINATION),),
+        (ALIAS_DENY,),
+        claim_at=1,
+    ),
+    "attachment_resurrects_allow": World(
+        (Saved("source/erase_note", "ask"), Saved("destination/post_note", "allow", DESTINATION)),
+        ("unmapped",),
+    ),
+}
+
+
+@pytest.fixture
+async def migrated_rules(db_session: AsyncSession) -> None:
+    schema = await db_session.scalar(text("SELECT quote_ident(current_schema())"))
+    connection = await db_session.connection()
+    migration = load_migration("spaces_stage_a")
+
+    def install(sync: Connection) -> None:
+        with Operations.context(MigrationContext.configure(sync)):
+            migration.install_triggers(schema)
+
+    await connection.run_sync(install)
+
+
+def _receiver(tenant: TenantRow, *, external_id: str | None = None) -> DoorServer:
+    return DoorServer(
+        name="destination",
+        url=RECEIVER,
+        issuer="example-issuer",
+        audience="destination",
+        workspaces=frozenset({f"{tenant.platform}:{external_id or tenant.external_id}"}),
+        door=DECLARATIONS,
+    )
+
+
+def _owner(tenant: TenantRow, agent: str) -> str:
+    return f"space:{workspace_space_id(tenant.id)}" if agent == "space" else agent
+
+
+async def _claim(session: AsyncSession, tenant: TenantRow) -> None:
+    await session.execute(
+        text(
+            "INSERT INTO space_agents (tenant_id, agent_uuid, ma_agent_id, agent_name, space_id)"
+            " VALUES (:tenant, :agent, 'agent-one', 'agent-one', :space)"
+        ),
+        {"tenant": tenant.id, "agent": uuid.uuid4(), "space": workspace_space_id(tenant.id)},
+    )
+
+
+async def _save(session: AsyncSession, tenant: TenantRow, row: Saved) -> None:
+    for revision in range(row.revision):
+        await store.set_rule(
+            session,
+            tenant_id=tenant.id,
+            agent_id=_owner(tenant, row.agent),
+            agent_name=row.agent,
+            channel_id=row.room,
+            tool_key=row.key,
+            server_url=row.url,
+            rule=row.rule,
+            scope=row.scope,
+            expected_revision=revision,
+            set_by="admin",
+            actor=ADMIN,
+        )
+
+
+async def _apply(
+    session: AsyncSession, tenant: TenantRow, target: WriteTarget
+) -> store.AgentToolRule:
+    return await store.set_rule(
+        session,
+        tenant_id=tenant.id,
+        agent_id=target.agent_id,
+        agent_name=target.agent_name,
+        channel_id=target.channel_id,
+        tool_key=target.tool_key,
+        server_url=target.server_url,
+        rule=target.rule.rule,
+        scope=target.rule.scope,
+        expected_revision=target.expected_revision,
+        set_by="admin",
+        actor=ADMIN,
+    )
+
+
+async def _agents(
+    tenant: TenantRow, world: str = "", *, destination_binding: str = DESTINATION
+) -> AsyncIterator[BetaManagedAgentsAgent]:
+    bindings = [("source", SOURCE), ("destination", destination_binding)]
+    if world == "detached_deny":
+        bindings = [("destination", DESTINATION)]
+    if world == "attachment_resurrects_allow":
+        bindings = [("source", SOURCE)]
+    if world == "redirected_allow":
+        bindings = [("daimon-mcp", SOURCE), ("destination", DESTINATION)]
+    tools = (
+        [
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": "source",
+                "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+                "configs": [
+                    {
+                        "name": "send_note",
+                        "enabled": False,
+                        "permission_policy": {"type": "always_allow"},
+                    }
+                ],
+            }
+        ]
+        if world == "disabled_allow"
+        else []
+    )
+    agent = ma_agent(
+        id="agent-one",
+        name="agent-one",
+        version=3,
+        metadata=tenant_metadata(tenant.id, "agent-one"),
+        mcp_servers=[{"type": "url", "name": name, "url": url} for name, url in bindings],
+        tools=tools,
+    )
+    if world == "hidden_allow":
+        visible = visible_mcp_servers(agent, frozenset({"source"}))
+        assert [server.name for server in visible] == ["destination"]
+    if world == "redirected_allow":
+        redirected = heal_reserved_server(
+            ToolSafetyPolicy(enabled=True),
+            [server.model_dump(mode="json") for server in agent.mcp_servers],
+            public_url=PUBLIC,
+        )
+        assert redirected is not None and redirected[0]["url"] == PUBLIC
+    yield agent
+    yield ma_agent(
+        id="agent-two",
+        name="agent-two",
+        version=7,
+        metadata=tenant_metadata(tenant.id, "agent-two"),
+    )
+
+
+async def _report(
+    session: AsyncSession,
+    tenant: TenantRow,
+    *,
+    world: str = "",
+    agents: AsyncIterable[BetaManagedAgentsAgent] | None = None,
+    destination: DoorServer | None = None,
+    source_url: str = SOURCE,
+) -> SwapReport:
+    return await read_swap_report(
+        session,
+        tenant_id=tenant.id,
+        agents=_agents(tenant, world) if agents is None else agents,
+        source_url=source_url,
+        destination=_receiver(tenant) if destination is None else destination,
+        public_url=PUBLIC,
+        names=NAMES,
+    )
+
+
+def _edits(report: SwapReport) -> list[WriteTarget]:
+    return [move.target for move in report.moves if move.target is not None]
+
+
+def _saved(row: store.AgentToolRule) -> Saved:
+    owner = "space" if row.agent_id.startswith("space:") else row.agent_id
+    return Saved(
+        row.tool_key, row.rule, row.server_url, row.channel_id, owner, row.scope, row.revision
+    )
+
+
+def assert_read_only(sent: list[str]) -> None:
+    assert all(
+        sql.lstrip().startswith(
+            (
+                "SELECT",
+                "SET TRANSACTION ",
+                "SAVEPOINT ",
+                "RELEASE SAVEPOINT ",
+                "ROLLBACK TO SAVEPOINT ",
+            )
+        )
+        for sql in sent
+    ), sent
+    assert not any(
+        re.search(
+            r"\bFOR\s+(?:(?:NO\s+KEY\s+)?UPDATE|(?:KEY\s+)?SHARE)\b|pg_(?:try_)?advisory", sql, re.I
+        )
+        for sql in sent
+    ), sent
+
+
+async def _space_rules(
+    session: AsyncSession, tenant: TenantRow, url: str, room: str | None
+) -> dict[str, ResolvedAgentToolRule]:
+    space = workspace_space_id(tenant.id)
+    rows = await rule_rows(session, tenant_id=tenant.id, spaces=(space,), agent="agent-one")
+    place = Place(
+        tenant.id,
+        tenant.platform,
+        Room(room) if room else NoRoom("operator"),
+        None,
+        standing=Standing((WORKSPACE,)),
+        known=True,
+    )
+    return server_rules(place, Spaces(workspace=space), rules=rows, server_url=url)
+
+
+@pytest.mark.fresh_schema
+@pytest.mark.parametrize("name", WORLDS)
+async def test_named_swap_worlds(
+    db_session: AsyncSession, migrated_rules: None, name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = WORLDS[name]
+    if name == "operator_denied_allow":
+        monkeypatch.setenv("DAIMON_DATABASE__URL", "postgresql+asyncpg://offline/unused")
+        monkeypatch.setenv("DAIMON_TOOL_SAFETY__DENIED", '["source/send_note"]')
+        policy = load_settings(_env_file=None).tool_safety
+        assert (
+            operator_denied_key(policy, server_name="source", tool_name="send_note")
+            == "source/send_note"
+        )
+    tenant = await make_tenant(db_session)
+    claim_at = len(world.rows) if world.claim_at is None else world.claim_at
+    for row in world.rows[:claim_at]:
+        await _save(db_session, tenant, row)
+    if world.claim_at is not None:
+        await _claim(db_session, tenant)
+    for row in world.rows[claim_at:]:
+        await _save(db_session, tenant, row)
+    await db_session.commit()
+
+    report = await _report(db_session, tenant, world=name)
+    assert tuple(map(_saved, report.saved_rules)) == world.rows
+    assert tuple(row.status for row in report.outcomes) == world.outcomes
+    assert tuple(_saved(row) for move in report.moves for row in move.existing) == world.existing
+    assert tuple(row.reason for row in report.outcomes if row.status == "blocked") == world.blockers
+    for outcome in report.outcomes:
+        if outcome.status == "allowance_left":
+            assert outcome.reason == ALLOWANCE_REASON
+
+    edits = _edits(report)
+    assert [(edit.tool_key, edit.channel_id, edit.expected_revision) for edit in edits] == [
+        (row.key, row.room, row.revision - 1) for row in world.writes
+    ]
+    for edit, expected in zip(edits, world.writes, strict=True):
+        assert edit.agent_id == _owner(tenant, expected.agent)
+        assert edit.space_id == (
+            workspace_space_id(tenant.id) if world.claim_at is not None else None
+        )
+        assert _saved(await _apply(db_session, tenant, edit)) == expected
+    await db_session.commit()
+
+    if name == "converging_aliases":
+        assert tuple(_saved(row) for row in report.moves[0].sources) == (SEND_ASK, world.rows[1])
+    if name in {
+        "cleared_current_name",
+        "cleared_current_name_at_another_url",
+        "split_supersession",
+    }:
+        agent = await store.get_for_call(
+            db_session,
+            tenant_id=tenant.id,
+            agent_id="agent-one",
+            tool_key="daimon-mcp/compute_list_files",
+            server_url=SOURCE,
+        )
+        assert agent == (
+            ResolvedAgentToolRule(rule="deny") if name == "split_supersession" else None
+        )
+        assert await _space_rules(db_session, tenant, SOURCE, None) == {}
+    if name == "room_only":
+        deny = ResolvedAgentToolRule(rule="deny")
+        ask = ResolvedAgentToolRule(rule="ask")
+        for room, expected in ((None, None), ("room-one", deny), ("room-two", ask)):
+            assert (
+                await store.get_for_call(
+                    db_session,
+                    tenant_id=tenant.id,
+                    agent_id="agent-one",
+                    tool_key="destination/post_note",
+                    server_url=DESTINATION,
+                    channel_id=room,
+                )
+                == expected
+            )
+            assert await _space_rules(db_session, tenant, DESTINATION, room) == (
+                {} if expected is None else {"post_note": expected}
+            )
+        assert ROOM_TWO in tuple(
+            map(_saved, await store.list_stored_rules(db_session, tenant_id=tenant.id))
+        )
+    if name in {
+        "space_stand_in_transfer",
+        "occupied_allow_alias_deny",
+        "space_key_held_by_stand_in",
+    }:
+        room = "room-one" if name == "space_stand_in_transfer" else None
+        owner = _owner(tenant, "space") if name == "space_stand_in_transfer" else "agent-one"
+        expected = {
+            "space_stand_in_transfer": ResolvedAgentToolRule(rule="deny"),
+            "occupied_allow_alias_deny": ResolvedAgentToolRule(rule="ask"),
+            "space_key_held_by_stand_in": None,
+        }[name]
+        assert (
+            await store.get_for_call(
+                db_session,
+                tenant_id=tenant.id,
+                agent_id=owner,
+                tool_key="destination/post_note",
+                server_url=DESTINATION,
+                channel_id=room,
+            )
+            == expected
+        )
+        assert await _space_rules(db_session, tenant, DESTINATION, room) == (
+            {}
+            if name == "space_key_held_by_stand_in"
+            else {"post_note": ResolvedAgentToolRule(rule="deny")}
+        )
+
+
+@pytest.mark.fresh_schema
+@settings(suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(
+    scope=st.sampled_from(("chat", "chat_and_routines")),
+    restriction=st.sampled_from(("ask", "deny")),
+    room=st.sampled_from((None, "room-one", "room-two")),
+    placed=st.booleans(),
+    held_revision=st.integers(min_value=1, max_value=5),
+    order=st.permutations(tuple(range(7))),
+)
+async def test_report_edits_round_trip_through_writer(
+    db_session: AsyncSession,
+    migrated_rules: None,
+    scope: store.Scope,
+    restriction: store.Rule,
+    room: str | None,
+    placed: bool,
+    held_revision: int,
+    order: list[int],
+) -> None:
+    """Each edit matches the row saved by the writer, and a second report needs no edits."""
+    tenant = await make_tenant(db_session)
+    try:
+        if placed:
+            await _claim(db_session, tenant)
+        saved = (
+            Saved("source/send_note", restriction, room=room, scope=scope),
+            Saved("source/same_note", "deny", room=room),
+            Saved("destination/same_note", "allow", DESTINATION, room, revision=held_revision),
+            Saved("source/look_note", "ask", room=room),
+            Saved("destination/look_note", "deny", DESTINATION, room),
+            Saved("source/confirm_note", "allow", room=room, scope=scope),
+            Saved("unrelated/same_note", "allow", OTHER, room),
+        )
+        for index in order:
+            await _save(db_session, tenant, saved[index])
+        await db_session.commit()
+        before = await store.list_stored_rules(db_session, tenant_id=tenant.id)
+        connection = await db_session.connection()
+        with statements(connection.engine) as sent:
+            report = await _report(db_session, tenant)
+        assert any("REPEATABLE READ, READ ONLY" in sql for sql in sent)
+        assert_read_only(sent)
+        assert report.saved_rules == tuple(before)
+        assert [outcome.source for outcome in report.outcomes] == [
+            row for row in before if row.server_url == SOURCE
+        ]
+        assert [outcome.status for outcome in report.outcomes].count("already_saved") == 1
+        edits = _edits(report)
+        assert {edit.expected_revision for edit in edits} == {0, held_revision}
+        assert len(edits) == 2
+
+        for edit in edits:
+            assert edit.rule.rule in ("ask", "deny")
+            assert edit.space_id == (workspace_space_id(tenant.id) if placed else None)
+            assert edit.agent_id == "agent-one"
+            assert edit.channel_id == room
+            assert edit.server_url == DESTINATION
+            await _apply(db_session, tenant, edit)
+        await db_session.commit()
+        after = await store.list_stored_rules(db_session, tenant_id=tenant.id)
+        edited = {edit.tool_key for edit in edits}
+        assert [row for row in after if row.tool_key not in edited] == [
+            row for row in before if row.tool_key not in edited
+        ]
+        by_key = {row.tool_key: row for row in after}
+        for edit in edits:
+            row = by_key[edit.tool_key]
+            assert (row.agent_id, row.space_id, row.channel_id, row.server_url) == (
+                edit.agent_id,
+                edit.space_id,
+                edit.channel_id,
+                edit.server_url,
+            )
+            assert (row.rule, row.scope, row.revision) == (
+                edit.rule.rule,
+                edit.rule.scope,
+                edit.expected_revision + 1,
+            )
+        assert by_key["destination/post_note"].scope == scope
+        second = await _report(db_session, tenant)
+        assert not _edits(second)
+        assert [outcome.status for outcome in second.outcomes].count("already_saved") == 3
+        assert [outcome.status for outcome in second.outcomes].count("allowance_left") == 1
+    finally:
+        await db_session.rollback()
+        await db_session.execute(
+            text("DELETE FROM tenants WHERE id = :tenant"), {"tenant": tenant.id}
+        )
+        await db_session.commit()
+
+
+@pytest.mark.fresh_schema
+async def test_report_edit_revision_refuses_a_later_destination_change(
+    db_session: AsyncSession, migrated_rules: None
+) -> None:
+    tenant = await make_tenant(db_session)
+    await _save(db_session, tenant, SEND_DENY)
+    await _save(db_session, tenant, OCCUPIED_ALLOW)
+    await db_session.commit()
+    (edit,) = _edits(await _report(db_session, tenant))
+    assert edit.expected_revision == 2
+    await store.set_rule(
+        db_session,
+        tenant_id=tenant.id,
+        agent_id="agent-one",
+        agent_name="agent-one",
+        tool_key="destination/post_note",
+        server_url=DESTINATION,
+        rule="ask",
+        set_by="admin",
+        actor=ADMIN,
+        expected_revision=2,
+    )
+    await db_session.commit()
+    with pytest.raises(store.StaleAgentToolRule):
+        await _apply(db_session, tenant, edit)
+    current = await store.get_rule(
+        db_session, tenant_id=tenant.id, agent_id="agent-one", tool_key=edit.tool_key
+    )
+    assert current is not None
+    assert (current.rule, current.revision) == ("ask", 3)
+
+
+@pytest.mark.fresh_schema
+async def test_report_uses_writer_validation_for_a_room_sealed_after_saving(
+    db_session: AsyncSession, migrated_rules: None
+) -> None:
+    tenant = await make_tenant(db_session)
+    await _save(db_session, tenant, Saved("source/send_note", "deny", room="sealed"))
+    await set_access_policy(
+        db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(sealed_channel_ids=("sealed",))
+    )
+    await db_session.commit()
+
+    report = await _report(db_session, tenant)
+    assert not _edits(report)
+    (outcome,) = report.outcomes
+    assert (outcome.status, outcome.reason) == ("blocked", SEALED_REFUSAL)
+
+
+@pytest.mark.parametrize("defect", ["ordinary", "other-workspace"])
+async def test_report_requires_a_receiver_for_the_workspace(
+    db_session: AsyncSession, defect: str
+) -> None:
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    if defect == "ordinary":
+        ordinary = SignedIdentityServer(
+            name="destination", url=RECEIVER, issuer="example-issuer", audience="destination"
+        )
+        with pytest.raises(ValueError, match="Choose a configured receiver"):
+            await _report(db_session, tenant, destination=cast(DoorServer, ordinary))
+    else:
+        with pytest.raises(
+            IncompleteSwapRead, match="receiver is not configured for this workspace"
+        ):
+            await _report(db_session, tenant, destination=_receiver(tenant, external_id="other"))
+
+
+@pytest.mark.parametrize(
+    ("defect", "reason"),
+    [
+        ("untagged", "invalid workspace identity"),
+        ("other-workspace", "invalid workspace identity"),
+        ("archived", "invalid workspace identity"),
+        ("missing-id", "invalid workspace identity"),
+        ("duplicate-id", "same agent twice"),
+        ("duplicate-binding", "invalid tool server binding"),
+        ("blank-binding", "invalid tool server binding"),
+    ],
+)
+async def test_report_refuses_an_invalid_agent_inventory(
+    db_session: AsyncSession, defect: str, reason: str
+) -> None:
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+
+    async def invalid_agents() -> AsyncIterator[BetaManagedAgentsAgent]:
+        bindings = {
+            "duplicate-binding": [("source", SOURCE), ("source", OTHER)],
+            "blank-binding": [("source", "")],
+        }
+        agent = ma_agent(
+            id="agent-one",
+            metadata=tenant_metadata(tenant.id, "agent-one"),
+            mcp_servers=[
+                {"type": "url", "name": name, "url": url} for name, url in bindings.get(defect, [])
+            ],
+        )
+        if defect == "duplicate-id":
+            yield agent
+        updates = {
+            "untagged": {"metadata": {}},
+            "other-workspace": {"metadata": tenant_metadata(uuid.uuid4(), "agent-one")},
+            "archived": {"archived_at": agent.created_at},
+            "missing-id": {"id": ""},
+        }
+        yield agent.model_copy(update=updates.get(defect, {}))
+
+    with pytest.raises(IncompleteSwapRead, match=reason):
+        await _report(db_session, tenant, agents=invalid_agents())
+
+
+async def test_report_requires_distinct_server_addresses(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session)
+    with pytest.raises(ValueError, match=r"^Choose two distinct tool server addresses\.$"):
+        await _report(db_session, tenant, source_url=DESTINATION + "/")
+
+
+async def test_failed_final_agent_read_refuses_without_sql(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session)
+    await _save(db_session, tenant, SEND_DENY)
+    await db_session.commit()
+    engine = (await db_session.connection()).engine
+    await db_session.rollback()
+    failure = OSError("the final page could not be read")
+
+    async def broken_pages() -> AsyncIterator[BetaManagedAgentsAgent]:
+        async for agent in _agents(tenant):
+            yield agent
+        raise failure
+
+    with statements(engine) as sent, pytest.raises(IncompleteSwapRead) as caught:
+        await _report(db_session, tenant, agents=broken_pages())
+
+    assert caught.value.__cause__ is failure
+    assert not sent
+
+
+@pytest.mark.fresh_schema
+@pytest.mark.parametrize(
+    ("damage", "cause"),
+    [
+        ("ALTER TABLE agent_tool_rules DROP COLUMN scope", ProgrammingError),
+        (
+            "ALTER TABLE agent_tool_rules DROP CONSTRAINT agent_tool_rules_scope_check",
+            ValidationError,
+        ),
+    ],
+    ids=["database-error", "invalid-row"],
+)
+async def test_failed_rule_read_refuses_without_writing(
+    db_session: AsyncSession, damage: str, cause: type[Exception]
+) -> None:
+    tenant = await make_tenant(db_session)
+    await _save(db_session, tenant, SEND_DENY)
+    await db_session.execute(text(damage))
+    if cause is ValidationError:
+        await db_session.execute(text("UPDATE agent_tool_rules SET scope = 'invalid'"))
+    await db_session.commit()
+
+    engine = (await db_session.connection()).engine
+    with statements(engine) as sent, pytest.raises(IncompleteSwapRead) as caught:
+        await _report(db_session, tenant)
+    assert isinstance(caught.value.__cause__, cause)
+    assert sent
+    assert_read_only(sent)
+
+
+@pytest.mark.fresh_schema
+async def test_report_does_not_flush_pending_edits_in_shadow_mode(
+    db_session: AsyncSession, migrated_rules: None
+) -> None:
+    tenant = await make_tenant(db_session)
+    await _save(db_session, tenant, SEND_ASK)
+    await db_session.execute(
+        text(
+            "INSERT INTO feature_values (tenant_id, tier, key, value, surface)"
+            " VALUES (:tenant, 'workspace', 'audience_hold', 'shadow', 'cli')"
+        ),
+        {"tenant": tenant.id},
+    )
+    await db_session.commit()
+    loaded = []
+    event.listen(
+        db_session.sync_session,
+        "loaded_as_persistent",
+        lambda _, row: loaded.append(row),
+        once=True,
+    )
+    assert (
+        await store.get_rule(
+            db_session,
+            tenant_id=tenant.id,
+            agent_id="agent-one",
+            tool_key=SEND_ASK.key,
+        )
+        is not None
+    )
+    (pending,) = loaded
+    pending.rule = "deny"
+    history = inspect(pending).attrs.rule.history
+    engine = (await db_session.connection()).engine
+
+    with statements(engine) as sent:
+        report = await _report(db_session, tenant)
+
+    assert_read_only(sent)
+    assert any(sql.startswith("SAVEPOINT ") for sql in sent), "exercise the shadow policy read"
+    assert pending in db_session.dirty
+    assert inspect(pending).attrs.rule.history == history
+    assert [row.rule for row in report.saved_rules] == ["ask"]
+
+
+@pytest.mark.fresh_schema
+async def test_unrelated_workspace_can_commit_while_the_report_reads(
+    db_session: AsyncSession, migrated_rules: None
+) -> None:
+    tenant = await make_tenant(db_session)
+    other = await make_tenant(db_session)
+    await _save(db_session, tenant, SEND_ASK)
+    await db_session.commit()
+    engine = (await db_session.connection()).engine
+    await db_session.rollback()
+    committed = False
+
+    async def commit_other_workspace() -> None:
+        async with async_sessionmaker(engine).begin() as writer:
+            await _save(writer, other, SEND_DENY)
+
+    def after_read(connection: Connection, _cursor: object, sql: str, *_: object) -> None:
+        nonlocal committed
+        if not committed and sql.lstrip().startswith("SELECT"):
+            committed = True
+            connection.connection.dbapi_connection.run_async(
+                lambda _: asyncio.wait_for(commit_other_workspace(), timeout=2)
+            )
+
+    event.listen(engine.sync_engine, "after_cursor_execute", after_read)
+    try:
+        report = await _report(db_session, tenant)
+    finally:
+        event.remove(engine.sync_engine, "after_cursor_execute", after_read)
+
+    assert committed
+    assert [(row.tenant_id, row.rule) for row in report.saved_rules] == [(tenant.id, "ask")]
+
+
+@pytest.mark.parametrize(
+    ("binding", "destination_names"),
+    [(OTHER, ()), (DESTINATION + "/", ("destination",))],
+    ids=["different-server", "trailing-slash"],
+)
+async def test_report_repeats_and_accounts_for_left_rows_and_literal_attachments(
+    db_session: AsyncSession, binding: str, destination_names: tuple[str, ...]
+) -> None:
+    tenant = await make_tenant(db_session)
+    rows = (
+        SEND_DENY,
+        Saved("source/erase_note", "allow"),
+        Saved("source/move_note", "ask"),
+        Saved("source/cleared_note", None),
+        Saved("elsewhere/send_note", "allow", OTHER),
+    )
+    for row in rows:
+        await _save(db_session, tenant, row)
+    await db_session.commit()
+    engine = (await db_session.connection()).engine
+    await db_session.rollback()
+
+    async with async_sessionmaker(engine)() as caller:
+        with statements(engine) as sent:
+            first = await _report(
+                caller, tenant, agents=_agents(tenant, destination_binding=binding)
+            )
+            repeated = await _report(
+                caller, tenant, agents=_agents(tenant, destination_binding=binding)
+            )
+        assert first == repeated
+        assert_read_only(sent)
+        assert not caller.in_transaction()
+        await store.set_rule(
+            db_session,
+            tenant_id=tenant.id,
+            agent_id="agent-one",
+            agent_name="agent-one",
+            tool_key="source/send_note",
+            server_url=SOURCE,
+            rule="ask",
+            set_by="admin",
+            actor=ADMIN,
+            expected_revision=1,
+        )
+        await db_session.commit()
+        changed = await _report(caller, tenant, agents=_agents(tenant, destination_binding=binding))
+
+    assert [_saved(item.source) for item in first.outcomes] == list(rows[:4])
+    assert [item.status for item in first.outcomes] == [
+        "proposed",
+        "allowance_left",
+        "unmapped",
+        "cleared",
+    ]
+    assert [item.successor.say for item in first.outcomes[1:3]] == [
+        "Remove notes by hand.",
+        "The new server does not declare this tool.",
+    ]
+    assert first.outcomes[1].reason == ALLOWANCE_REASON
+    assert changed.outcomes[0].source.rule == "ask"
+    assert changed.outcomes[0].source.revision == 2
+    assert [
+        (agent.id, agent.revision, agent.source_names, agent.destination_names)
+        for agent in first.inventory.agents
+    ] == [
+        ("agent-one", 3, ("source",), destination_names),
+        ("agent-two", 7, (), ()),
+    ]
+    (collision,) = first.inventory.attachment_collisions
+    assert (
+        collision.agent_id,
+        collision.server_name,
+        collision.existing_url,
+        collision.requested_url,
+    ) == ("agent-one", "destination", binding, DESTINATION)

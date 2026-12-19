@@ -3,9 +3,7 @@
 `scan` reads each place and lists the old names in it. `install` records every change of a
 run (`stores.prompt_backups`) before its first write, then writes each one through Daimon's
 own path and marks it written in the same transaction, so a run stopped part way carries on
-where it stopped. `undo` puts each written change back, last first, from the record alone,
-and leaves a place someone edited since as they made it (`kept`). `drop` deletes a run's
-record once it may no longer be undone.
+where it stopped. `drop` deletes a run's backups.
 
 What it writes: a routine's prompt, through the operator's reword
 (`stores.routines.operator_reword_routine`: owner, destination and opt-in kept, audited).
@@ -18,8 +16,7 @@ instructions and the tool it checks (Daimon has no operator edit of a watch; its
 makes the change).
 
 A place's text belongs to whoever wrote it. It is read here only to be changed or counted:
-the output names places, old names and counts, never the text, and the record keeps it
-only for the undo.
+the output names places, old names and counts. The journal keeps the text as a backup.
 """
 
 from __future__ import annotations
@@ -49,7 +46,7 @@ from daimon.core.stores.watches import list_tenant_watches
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 REASON: Final = "the switch's rewording step"
-"""The reason the routine's audit row keeps for each change and its undo."""
+"""The reason recorded in the routine audit for each change."""
 WATCH_LIMIT: Final = 500
 """`list_tenant_watches` returns at most this many: a full page is not a complete read."""
 
@@ -154,12 +151,12 @@ def for_a_person(reading: Reading, table: Table) -> list[Hit]:
 
 # ---- Writing ----------------------------------------------------------------------------------
 
-Outcome = Literal["written", "undone", "kept", "skipped"]
+Outcome = Literal["written", "skipped"]
 
 
 @dataclass(frozen=True)
 class Step:
-    """What happened at one place: its outcome, and why when it was skipped or kept."""
+    """What happened at one place: its outcome, and why when it was skipped."""
 
     place: str
     outcome: Outcome
@@ -182,7 +179,7 @@ async def record(
 ) -> uuid.UUID:
     """Record a new run's changes before any is written; the run's id. Each change is the
     table's rewording of the place, so the routine's approvals move with it. Each keeps the
-    table it was planned with, so carrying the run on or undoing it needs no names file."""
+    table it was planned with, so resuming the run needs no names file."""
     names = table.document()
     run_id = uuid.uuid4()
     async with sessions.begin() as session:
@@ -214,10 +211,9 @@ async def _reword_routine(
     to: str,
     operator: str,
     carry: bool,
-    only: list[uuid.UUID] | None = None,
 ) -> list[uuid.UUID]:
     """Change the routine's prompt from `frm` to `to` under its row lock; when `carry`,
-    move its live approvals (`only` those, when given) to the new revision. The ids moved."""
+    move its live approvals to the new revision. Return the IDs that moved."""
     current = await get_routine(session, routine_id, tenant_id=tenant.id)
     if current is None:
         raise StoreError("the routine is gone")
@@ -240,7 +236,6 @@ async def _reword_routine(
         routine_id=routine_id,
         old_revision=routine_revision(current, workspace=workspace),
         new_revision=routine_revision(changed, workspace=workspace),
-        ids=only,
     )
 
 
@@ -287,8 +282,6 @@ async def install(
                     run_id=run_id,
                     place=change.place,
                     status="written",
-                    # Exactly which approvals moved, and to which revision: the undo moves
-                    # back only these, and only while they are still there.
                     undo_facts={
                         **change.undo_facts,
                         "moved": [str(i) for i in moved],
@@ -302,69 +295,4 @@ async def install(
             steps.append(Step(change.place, "skipped", str(exc)))
             continue
         steps.append(Step(change.place, "written", approvals=len(moved)))
-    return steps
-
-
-async def undo(
-    sessions: async_sessionmaker[AsyncSession],
-    tenant_id: uuid.UUID,
-    run_id: uuid.UUID,
-    *,
-    operator: str,
-    dry_run: bool = False,
-) -> list[Step]:
-    """Put back each written change of the run, last first, with the approvals it moved.
-    A place someone changed since is left as they made it and marked `kept`. With
-    `dry_run`, say what it would do and write nothing."""
-    async with sessions() as session:
-        tenant = await _tenant(session, tenant_id)
-        changes = await prompt_backups.load_run(session, tenant_id=tenant_id, run_id=run_id)
-    steps: list[Step] = []
-    for change in reversed(changes):
-        if change.status != "written":
-            continue
-        routine_id = _routine_id(change.place)
-        moved = [uuid.UUID(i) for i in change.undo_facts.get("moved", [])]
-        try:
-            async with sessions.begin() as session:
-                current = await get_routine(session, routine_id, tenant_id=tenant_id)
-                if current is None or current.trigger_message != change.after:
-                    why = "the routine is gone" if current is None else "someone changed it since"
-                    if not dry_run:
-                        await prompt_backups.mark(
-                            session, tenant_id=tenant_id, run_id=run_id, place=change.place,
-                            status="kept",
-                        )  # fmt: skip
-                    steps.append(Step(change.place, "kept", why))
-                    continue
-                if why := reword_blocked_by(current):
-                    raise StoreError(why)
-                # Only the approvals install moved, still at the revision it gave them; one
-                # granted, withdrawn or replaced since is not this run's to move.
-                at = routine_revision(current, workspace=_workspace(tenant))
-                if change.undo_facts.get("moved_to") != at:
-                    moved = []
-                if dry_run:
-                    still = await routine_approvals.live_at(
-                        session, tenant_id=tenant_id, routine_id=routine_id, revision=at, ids=moved
-                    )
-                    steps.append(Step(change.place, "undone", approvals=len(still)))
-                    continue
-                back = await _reword_routine(
-                    session,
-                    tenant,
-                    routine_id,
-                    frm=change.after,
-                    to=change.before,
-                    operator=operator,
-                    carry=bool(moved),
-                    only=moved,
-                )
-                await prompt_backups.mark(
-                    session, tenant_id=tenant_id, run_id=run_id, place=change.place, status="undone"
-                )
-        except StoreError as exc:
-            steps.append(Step(change.place, "skipped", str(exc)))
-            continue
-        steps.append(Step(change.place, "undone", approvals=len(back)))
     return steps

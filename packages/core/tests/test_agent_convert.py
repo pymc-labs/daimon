@@ -12,7 +12,7 @@ import anthropic
 import httpx
 import pytest
 from daimon.core import agent_convert, agent_lifecycle, memory_carry, memory_store
-from daimon.core._models import NeutralSkillVersion
+from daimon.core._models import NeutralSkillVersion, WriteProof
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_convert import convert_agent_to_anthropic, convert_agent_to_daimon
 from daimon.core.authz import Subject
@@ -45,7 +45,7 @@ from daimon.core.stores.selfhosted_memory import SHARED_SCOPE, channel_scope, pe
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn import session_skills
-from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
 from mux.contracts.ids import ModelRef, Provider, SkillRef
 from mux.drivers.selfhosted.wire import ModelEntry
@@ -59,9 +59,10 @@ from mux.testing.drivers.anthropic.ma import (
     combine_handlers,
     make_fake_memory_store_handler,
 )
-from sqlalchemy import select
+from sqlalchemy import insert, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from .factories.write_proofs import proof_values
 from .stores.test_selfhosted_resources import agent_spec
 from .test_selfhosted_models import FLASH, selfhosted_setup
 from .test_selfhosted_models import _entry as entry  # pyright: ignore[reportPrivateUsage]
@@ -1167,3 +1168,65 @@ async def test_a_write_to_an_anthropic_store_during_the_copy_is_carried(
     )
     assert store is not None
     assert "/late.md" in await _contents(store), "the late file came along"
+
+
+@pytest.mark.parametrize("status", ["pending", "approved", "claimed"])
+@pytest.mark.parametrize("to_anthropic", [False, True])
+async def test_conversion_refuses_and_asks_to_retry_with_an_open_signed_approval(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    status: str,
+    to_anthropic: bool,
+) -> None:
+    tenant = await make_tenant(db_session)
+    principal = await make_platform_principal(
+        db_session, tenant=tenant, platform="discord", external_id="requester"
+    )
+    source = ma_agent(id="agent_ma1", name="analyst", tenant_id=tenant.id, system="Analyse.")
+    agent_id = source.id
+    if to_anthropic:
+        await db_session.commit()
+        agent = await SelfHostedAgents(db_session_factory).create(
+            owned_scope(tenant.id, None),
+            agent_spec("analyst"),
+            key="approval-test",
+        )
+        agent_id = agent.ref.id
+    record = proof_values(tenant.id, principal.account_id, principal.id)
+    record.update(
+        status=status, agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_id)
+    )
+    if status != "pending":
+        record.update(
+            card={"posted": True, "message_ids": ["card"]}, answered_at=record["created_at"]
+        )
+    if status == "claimed":
+        record.update(claimed_at=record["answered_at"])
+    await db_session.execute(insert(WriteProof.__table__).values(record))
+    await db_session.commit()
+    router = MARouter()
+    router.add_agent_list(source)
+
+    client = build_fake_anthropic(router.dispatch)
+    with pytest.raises(UserFacingError, match="still working.*Try again"):
+        if to_anthropic:
+            await convert_agent_to_anthropic(
+                client,
+                db_session_factory,
+                tenant_id=tenant.id,
+                name="analyst",
+                subject=Subject(is_admin=True),
+                public_url=None,
+            )
+        else:
+            await convert_agent_to_daimon(
+                client,
+                db_session_factory,
+                tenant_id=tenant.id,
+                name="analyst",
+                subject=Subject(is_admin=True),
+            )
+    assert (
+        await db_session.scalar(select(WriteProof.status).where(WriteProof.id == record["id"]))
+        == status
+    )

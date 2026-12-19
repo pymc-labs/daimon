@@ -124,6 +124,9 @@ def without_removed_server_fields(servers: object) -> object:
         entry: object = raw
         if isinstance(raw, dict):
             fields = cast("dict[str, object]", raw)
+            if "door" in fields:
+                kept.append(entry)
+                continue
             if names := sorted(REMOVED_SERVER_FIELDS.intersection(fields)):
                 found[str(fields.get("name"))] = names
                 entry = {key: v for key, v in fields.items() if key not in REMOVED_SERVER_FIELDS}

@@ -12,9 +12,10 @@ the import-linter ORM contract.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import pytest
@@ -33,8 +34,10 @@ from daimon.core._models import (
     ThreadModelConsent,
     ThreadModelSetting,
     UserConfig,
+    WriteProof,
 )
 from daimon.core.credential_requests import mint_request_token
+from daimon.core.privacy import collect_purge_preview, held_lines
 from daimon.core.purge import (
     AccountPurgeResult,
     PrincipalPurgeResult,
@@ -46,7 +49,9 @@ from daimon.core.purge import (
 from daimon.core.stores import credential_requests as credential_requests_store
 from daimon.core.stores import external_ids as external_ids_store
 from daimon.core.stores import host_call_cards as host_call_cards_store
+from daimon.core.stores import identity as identity_store
 from daimon.core.stores import message_feedback as message_feedback_store
+from daimon.core.stores import mux_erasure as mux_erasure_store
 from daimon.core.stores import routines as routines_store
 from daimon.core.stores import slack_turn_contexts as slack_turn_contexts_store
 from daimon.core.stores import slack_user_tokens as slack_user_tokens_store
@@ -61,8 +66,156 @@ from daimon.testing.factories import (
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from mux.testing.drivers.anthropic.ma_models import ma_session
-from sqlalchemy import func, select
+from sqlalchemy import event, func, insert, select, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from .factories.write_proofs import proof_values
+
+
+@pytest.mark.parametrize("erase", ["principal", "original-account", "current-account"])
+async def test_write_proof_erasure_follows_original_account_and_relinked_principal(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    erase: str,
+) -> None:
+    tenant = await make_tenant(db_session)
+    original = await make_account(db_session, tenant=tenant)
+    current = await make_account(db_session, tenant=tenant)
+    requester = await make_platform_principal(
+        db_session, tenant=tenant, platform="discord", external_id="requester", account=original
+    )
+    neighbor = await make_platform_principal(
+        db_session, tenant=tenant, platform="discord", external_id="neighbor"
+    )
+    elsewhere = await make_platform_principal(
+        db_session, platform="discord", external_id="requester"
+    )
+    table = WriteProof.__table__
+
+    before = proof_values(tenant.id, original.id, requester.id)
+    await db_session.execute(insert(table).values(before))
+    await db_session.execute(
+        update(PlatformPrincipal)
+        .where(PlatformPrincipal.id == requester.id)
+        .values(account_id=current.id)
+    )
+    after = proof_values(tenant.id, current.id, requester.id)
+    same_tenant = proof_values(
+        tenant.id, neighbor.account_id, neighbor.id, platform_user_id=neighbor.external_id
+    )
+    prior_identity = proof_values(
+        tenant.id, neighbor.account_id, uuid.uuid4(), platform_user_id=requester.external_id
+    )
+    other_tenant = proof_values(elsewhere.tenant_id, elsewhere.account_id, elsewhere.id)
+    await db_session.execute(insert(table), [after, same_tenant, prior_identity, other_tenant])
+    await db_session.commit()
+
+    if erase == "principal":
+        result = await purge_principal(
+            sm=db_session_factory, principal_id=requester.id, kind="platform"
+        )
+    else:
+        account_id = original.id if erase == "original-account" else current.id
+        preview = await collect_purge_preview(sm=db_session_factory, account_id=account_id)
+        expected = 1 if erase == "original-account" else 2
+        assert preview.write_proofs.count == expected
+        label = "1 signed approval record" if expected == 1 else "2 signed approval records"
+        assert label in held_lines(preview)
+        result = await purge_account(sm=db_session_factory, account_id=account_id)
+
+    survivors = {same_tenant["id"], prior_identity["id"], other_tenant["id"]}
+    if erase == "original-account":
+        survivors.add(after["id"])
+        assert result.db.write_proofs == 1
+    else:
+        assert result.db.write_proofs == 2
+    assert set(await db_session.scalars(select(WriteProof.id))) == survivors, (
+        "a prior principal's record survives reuse of the same external ID in the same tenant"
+    )
+
+
+async def test_principal_erasure_locks_identity_before_deleting_approval_history(
+    db_session: AsyncSession, db_committing_engine: AsyncEngine
+) -> None:
+    principal = await make_platform_principal(
+        db_session, platform="discord", external_id="requester"
+    )
+    proof = proof_values(principal.tenant_id, principal.account_id, principal.id)
+    await db_session.execute(insert(WriteProof.__table__).values(proof))
+    await db_session.commit()
+
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    deleting_proof = asyncio.Event()
+
+    def deleting(_conn, _cursor, statement, _parameters, _context, _executemany) -> None:
+        if statement.startswith("DELETE FROM write_proofs"):
+            deleting_proof.set()
+
+    event.listen(db_committing_engine.sync_engine, "before_cursor_execute", deleting)
+    try:
+        async with asyncio.TaskGroup() as tasks, sm.begin() as blocker:
+            # Pause the real purge at the proof DELETE while its earlier locks are held.
+            await blocker.execute(select(WriteProof.id).with_for_update())
+            purge = tasks.create_task(
+                purge_principal(sm=sm, principal_id=principal.id, kind="platform")
+            )
+            async with asyncio.timeout(4):
+                await deleting_proof.wait()
+            query = (
+                select(PlatformPrincipal.id)
+                .where(PlatformPrincipal.id == principal.id)
+                .with_for_update(read=True, nowait=True)
+            )
+            with pytest.raises(DBAPIError) as error:
+                async with blocker.begin_nested():
+                    await blocker.execute(query)
+            assert error.value.orig.sqlstate == "55P03"
+    finally:
+        event.remove(db_committing_engine.sync_engine, "before_cursor_execute", deleting)
+    assert purge.result().db.write_proofs == 1
+
+
+async def test_account_erasure_takes_fence_before_locking_account_row(
+    db_session: AsyncSession, db_committing_engine: AsyncEngine
+) -> None:
+    principal = await make_platform_principal(
+        db_session, platform="discord", external_id="requester"
+    )
+    await db_session.commit()
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    reaching_fence = asyncio.Event()
+
+    def locking(_conn, _cursor, statement, parameters, _context, _executemany) -> None:
+        if statement.startswith("SELECT pg_advisory_xact_lock(") and parameters == (
+            f"mux-erasure:{principal.account_id}",
+        ):
+            reaching_fence.set()
+
+    event.listen(db_committing_engine.sync_engine, "before_cursor_execute", locking)
+    try:
+        async with asyncio.TaskGroup() as tasks, sm.begin() as writer:
+            await mux_erasure_store.fence_writers(
+                writer, str(principal.account_id), principal_ids=[str(principal.id)]
+            )
+            assert await identity_store.lock_platform_principal(writer, principal_id=principal.id)
+            purge = tasks.create_task(purge_account(sm=sm, account_id=principal.account_id))
+            async with asyncio.timeout(4):
+                await reaching_fence.wait()
+            # An insert needs this account FK lock while it still holds the erasure fence.
+            await writer.execute(
+                select(Account.id)
+                .where(Account.id == principal.account_id)
+                .with_for_update(read=True, key_share=True, nowait=True)
+            )
+            await writer.execute(
+                insert(WriteProof.__table__).values(
+                    proof_values(principal.tenant_id, principal.account_id, principal.id)
+                )
+            )
+    finally:
+        event.remove(db_committing_engine.sync_engine, "before_cursor_execute", locking)
+    assert purge.result().db.write_proofs == 1
 
 
 async def test_purge_principal_removes_all_principal_scoped_rows(
@@ -1147,16 +1300,24 @@ async def test_purge_principal_discord_skips_slack_user_tokens(
     assert report.db.slack_user_tokens == 0, "discord principals must not touch slack_user_tokens"
 
 
+@pytest.mark.parametrize("concurrent", [None, "cli", "platform"])
 async def test_purge_account_deletes_slack_turn_contexts(
     db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
+    db_committing_engine: AsyncEngine,
+    concurrent: Literal["cli", "platform"] | None,
 ) -> None:
     """purge_account deletes slack_turn_contexts rows keyed by (tenant_id, account_id)."""
-    from datetime import UTC, datetime
-
     tenant = await make_tenant(db_session, platform="slack", workspace_id="T_TURNCTX_01")
     account = await make_account(db_session, tenant=tenant)
-    await make_cli_principal(db_session, os_user="cli-turnctx", tenant=tenant, account=account)
+    principal = (
+        await make_platform_principal(
+            db_session, platform="slack", external_id="U1", tenant=tenant, account=account
+        )
+        if concurrent == "platform"
+        else await make_cli_principal(
+            db_session, os_user="cli-turnctx", tenant=tenant, account=account
+        )
+    )
 
     # Another account's turn context in the same tenant must survive.
     other_account = await make_account(db_session, tenant=tenant)
@@ -1179,9 +1340,39 @@ async def test_purge_account_deletes_slack_turn_contexts(
     )
     await db_session.commit()
 
-    report = await purge_account(sm=db_session_factory, account_id=account.id)
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    reaching_fence = asyncio.Event()
 
-    assert report.db.slack_turn_contexts == 1, "must delete the target account's turn-context row"
+    def locking(_conn, _cursor, statement, parameters, _context, _executemany) -> None:
+        if statement.startswith("SELECT pg_advisory_xact_lock(") and parameters == (
+            f"mux-erasure:{account.id}",
+        ):
+            reaching_fence.set()
+
+    event.listen(db_committing_engine.sync_engine, "before_cursor_execute", locking)
+    try:
+        async with asyncio.TaskGroup() as tasks, db_session.begin():
+            if concurrent is not None:
+                await mux_erasure_store.fence_writers(db_session, str(account.id))
+            purge = tasks.create_task(purge_account(sm=sm, account_id=account.id))
+            if concurrent is not None:
+                async with asyncio.timeout(4):
+                    await reaching_fence.wait()
+                    deleted = await purge_principal(
+                        sm=sm, principal_id=principal.id, kind=concurrent
+                    )
+                assert deleted.db.cli_principals + deleted.db.platform_principals == 1, (
+                    "the competing purge deleted the only identity in the workspace"
+                )
+    finally:
+        event.remove(db_committing_engine.sync_engine, "before_cursor_execute", locking)
+
+    remaining = await slack_turn_contexts_store.count_turn_contexts_for_account(
+        db_session, tenant_id=tenant.id, account_id=account.id
+    )
+    assert (purge.result().db.slack_turn_contexts, remaining) == (1, 0), (
+        "the target account's turn context was deleted"
+    )
 
     surviving = await slack_turn_contexts_store.get_slack_turn_channels(
         db_session,

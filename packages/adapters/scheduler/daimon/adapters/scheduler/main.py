@@ -130,6 +130,7 @@ from daimon.core.session_ports_compat import retrieve_session_record, session_sc
 from daimon.core.skill_sync.resync_queue import drain_github_push_resync_queue
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.slack_event_dedup_sweep import sweep_expired_slack_event_dedup
+from daimon.core.stores import write_proofs
 from daimon.core.stores.direct_messages import dm_enabled
 from daimon.core.stores.domain import RoutineRow, TenantRow, ThreadSessionRow
 from daimon.core.stores.file_uploads import ROUTINE_OUTPUT_TITLE, delete_uploads
@@ -155,6 +156,7 @@ from daimon.core.stores.github_issued_tokens import (
 )
 from daimon.core.stores.github_router_sessions import close_for_ma_session
 from daimon.core.stores.identity import get_or_create_platform_principal
+from daimon.core.stores.mux_state import database_clock
 from daimon.core.stores.routines import (
     record_result,
     update_routine_agent_id,
@@ -574,6 +576,14 @@ async def _sweep_pending_carry_overs(sm: async_sessionmaker[AsyncSession]) -> No
         log.exception("scheduler.pending_carry_over_sweep.failed")
 
 
+async def _sweep_write_proofs(sm: async_sessionmaker[AsyncSession]) -> bool:
+    """Report whether recovery finished so a single-pass run can signal skips."""
+    skipped = await write_proofs.sweep(sm, clock=database_clock)
+    if skipped:
+        log.warning("scheduler.write_proof_sweep_incomplete", skipped=skipped)
+    return skipped == 0
+
+
 @scheduler_step
 async def _sweep_retired_turn_card_intents(
     sm: async_sessionmaker[AsyncSession],
@@ -614,6 +624,7 @@ async def _sweep_mcp_tokens(sm: async_sessionmaker[AsyncSession]) -> None:
     from daimon.core.admin_actions import BILLING_PANEL_TOKEN_LABEL
     from daimon.core.mcp_auth import (
         CHAT_TOKEN_LABEL_PREFIX,
+        DOOR_TOKEN_LABEL_PREFIX,
         EPHEMERAL_TOKEN_RETENTION,
         HELD_CHAT_TOKEN_LABEL_PREFIX,
         INTERNAL_TOKEN_LABEL_PREFIX,
@@ -627,6 +638,7 @@ async def _sweep_mcp_tokens(sm: async_sessionmaker[AsyncSession]) -> None:
                 expires_before=datetime.now(UTC) - EPHEMERAL_TOKEN_RETENTION,
                 chat_label_prefixes=(
                     CHAT_TOKEN_LABEL_PREFIX,
+                    DOOR_TOKEN_LABEL_PREFIX,
                     HELD_CHAT_TOKEN_LABEL_PREFIX,
                     INTERNAL_TOKEN_LABEL_PREFIX,
                 ),
@@ -1799,6 +1811,7 @@ async def run(
             await _sweep_secret_shares(sm)
             await _sweep_slack_event_dedup(sm)
             await _sweep_retired_turn_card_intents(sm)
+            approval_recovery_complete = await _sweep_write_proofs(sm)
             await _sweep_pending_carry_overs(sm)
             await _sweep_hub_oauth_kv(sm)
             await _sweep_mcp_tokens(sm)
@@ -1826,7 +1839,7 @@ async def run(
             )
             await _drain_github_installation_reconciliations(sm=sm, settings=settings)
             await _workflows_once(workflow_engine)
-            return 0
+            return 0 if approval_recovery_complete else 1
 
         async def tick() -> None:
             await _run_one_tick_step(
@@ -1854,6 +1867,7 @@ async def run(
             await _sweep_secret_shares(sm)
             await _sweep_slack_event_dedup(sm)
             await _sweep_retired_turn_card_intents(sm)
+            await _sweep_write_proofs(sm)
             await _sweep_pending_carry_overs(sm)
             await _sweep_hub_oauth_kv(sm)
             await _sweep_mcp_tokens(sm)

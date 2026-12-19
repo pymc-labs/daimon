@@ -1327,3 +1327,95 @@ async def test_a_coding_key_minted_from_the_cli_keeps_working(
     world = _KeyWorld(sessionmaker)
     await world.build()
     assert await world.verifies(await world.mint(world.cli_operator))
+
+
+@pytest.mark.parametrize("restriction", ["both", "label", "claim", "legacy", "coding"])
+async def test_receiver_discriminators_refuse_ordinary_mcp_even_independently(
+    sessionmaker: async_sessionmaker[AsyncSession], restriction: str
+) -> None:
+    from daimon.core.config import Settings
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.mcp_auth import DoorAuthority, mint_door_mcp_token
+    from daimon.core.mcp_identity import DOOR_CLAIM, RelayBinding
+
+    now = dt.datetime.now(dt.UTC)
+    settings = Settings.model_validate(
+        {
+            "database": {"url": "postgresql+asyncpg://example.invalid/example"},
+            "mcp": {"public_url": "https://app.example/mcp"},
+            "mcp_identity": {
+                "servers": [
+                    {
+                        "name": "receiver-a",
+                        "audience": "receiver-a",
+                        "issuer": "example",
+                        "url": "https://first.example/mcp",
+                        "agents": ["example-agent"],
+                        "workspaces": ["discord:example"],
+                        "door": {"tools": [["summary", "read"]]},
+                    }
+                ]
+            },
+        }
+    )
+    (registration,) = eligible_door_registrations(settings)
+    async with sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord", workspace_id="example")
+        account = await make_account(session, tenant=tenant)
+        await set_role(session, account_id=account.id, role=Role.ADMIN)
+        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_example")
+        authority = DoorAuthority(
+            registration,
+            tenant.id,
+            account.id,
+            agent_id,
+            RelayBinding("example-agent", session_key=uuid.uuid4(), grant=str(uuid.uuid4())),
+            None,
+            frozenset(),
+        )
+        issue = await mint_door_mcp_token(
+            session,
+            settings=settings,
+            authority=authority,
+            jti=uuid.uuid4(),
+            secret=SECRET,
+            now=now,
+        )
+        token = issue.token
+        claims: dict[str, object] = {
+            "sub": str(account.id),
+            "agent_id": str(agent_id),
+            "jti": str(issue.facts.jti),
+            "exp": int(issue.facts.expires_at.timestamp()),
+        }
+        if restriction in {"claim", "coding"}:
+            coding_jti = uuid.uuid4()
+            token = await mint_agent_mcp_token(
+                session,
+                account_id=account.id,
+                tenant_id=tenant.id,
+                agent_id=agent_id,
+                secret=SECRET,
+                label="vault-door:example",
+                now=now,
+                jti=coding_jti,
+                purpose="coding",
+            )
+            claims.update(jti=str(coding_jti), exp=int((now + dt.timedelta(days=90)).timestamp()))
+        if restriction in {"claim", "legacy"}:
+            claims[DOOR_CLAIM] = {"receiver-a": registration.digest}
+        if restriction == "legacy":
+            claims.pop("jti")
+            claims["iat"] = 0
+        if restriction in {"label", "claim", "legacy"}:
+            token = pyjwt.encode(claims, SECRET, algorithm="HS256")
+
+    verifier = DaimonJWTVerifier(
+        secret=SECRET,
+        sessionmaker=sessionmaker,
+        legacy_token_cutoff=LEGACY_CUTOFF,
+        allow_legacy_tokens=True,
+    )
+    accepted = await verifier.verify_token(token)
+    allowed = accepted is not None
+    assert allowed is (restriction == "coding")

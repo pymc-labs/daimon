@@ -29,6 +29,7 @@ from daimon.core.mcp_attach import (
     attach_mcp_server_to_agent,
     decide_mcp_connect,
 )
+from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL, DoorConnectionRefused
 from daimon.core.mcp_oauth.connector_tokens import store_connector_grant
 from daimon.core.mcp_oauth.flow import exchange_authorization_code, refresh_scope
 from daimon.core.mcp_oauth.models import ClientRegistration, TokenEndpointAuthMethod
@@ -82,6 +83,7 @@ async def complete_mcp_oauth_flow(
     anthropic: AsyncAnthropic,
     *,
     flow: McpOAuthFlowRow,
+    door_names: frozenset[str],
     code: str,
     fernet: MultiFernet,
     jwt_secret: bytes,
@@ -118,6 +120,8 @@ async def complete_mcp_oauth_flow(
     asked for kept in the refresh scope, so a dynamically registered client's
     stored grant is exactly what the server returned.
     """
+    if flow.server_name in door_names:
+        raise DoorConnectionRefused(DOOR_CONNECTION_REFUSAL)
     client = registered_client(flow, fernet=fernet)
     assert flow.token_endpoint is not None  # narrowed by registered_client
     tokens = await exchange_authorization_code(
@@ -205,13 +209,14 @@ async def complete_mcp_oauth_flow(
                     anthropic,
                     agent.id,
                     server_name=flow.server_name,
+                    door_names=door_names,
                     url=flow.mcp_server_url,
                     replace_allowed=decision.replace_allowed,
                     before_update=still_allowed,
                     scope=grant_scope,
                     records=session_factory,
                 )
-            except (McpOAuthWriteRefusedError, McpServerReplaceRefusedError):
+            except (McpOAuthWriteRefusedError, McpServerReplaceRefusedError, DoorConnectionRefused):
                 await withdraw()
                 raise
     async with session_factory() as session, session.begin():

@@ -251,9 +251,17 @@ def _short(value: object, *, limit: int = 80) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def is_control_or_format(char: str) -> bool:
+    return unicodedata.category(char) in {"Cc", "Cf"}
+
+
 def _plain(text: str) -> str:
     """`text` without control, invisible (such as direction override) or line-break characters."""
-    return "".join(ch for ch in text if unicodedata.category(ch) not in {"Cc", "Cf", "Zl", "Zp"})
+    return "".join(
+        ch
+        for ch in text
+        if not is_control_or_format(ch) and unicodedata.category(ch) not in {"Zl", "Zp"}
+    )
 
 
 def is_plain(text: str) -> bool:
@@ -283,6 +291,43 @@ def _preview(text: str) -> str:
     if len(text) <= _SEND_PREVIEW:
         return text
     return f"{text[:_SEND_PREVIEW]}… (+{len(text) - _SEND_PREVIEW} more characters, see Details)"
+
+
+#: Scalar locator fields safe to preview on a generic card face when a tool
+#: call carries no `title` or `name`. Arbitrary inputs (such as `body`, `sql`,
+#: `api_key` or `authorization`) stay behind Details.
+_GENERIC_PREVIEW_KEYS: Final[tuple[str, ...]] = (
+    "ref",
+    "path",
+    "file",
+    "filename",
+    "channel",
+    "target",
+    "repo",
+    "repository",
+    "project",
+    "slug",
+)
+
+
+def _generic_preview_line(tool_input: Mapping[str, object]) -> str | None:
+    """One safe locator line for a generic card without `title`/`name`, or None."""
+    by_lower = {key.lower(): (key, value) for key, value in tool_input.items()}
+    for wanted in _GENERIC_PREVIEW_KEYS:
+        found = by_lower.get(wanted)
+        if found is None:
+            continue
+        key, value = found
+        if (
+            value is None
+            or not isinstance(value, str | int | float | bool)
+            or (isinstance(value, str) and not value.strip())
+            or (isinstance(value, str) and value.lstrip().startswith(("{", "[")))
+            or (isinstance(value, str) and "://" in value)
+        ):
+            continue
+        return f"{key.replace('_', ' ').capitalize()}: {_one_line(value, limit=80)}"
+    return None
 
 
 def _generic_details(tool_input: dict[str, object]) -> tuple[str, ...]:
@@ -781,13 +826,19 @@ def prompt_for_tool_call(
         consequence = "Reports queued before the change are dropped."
         detail_lines = _watch_edit_lines(data)
     else:
-        verb = call.tool_name.replace("_", " ").capitalize()
-        subject = title_value or name
+        verb = _one_line(call.tool_name.replace("_", " ").capitalize(), limit=60)
+        subject = _one_line(title_value or name, limit=50)
         subject_label = f' "{subject}"' if subject else ""
-        action = f"{verb}{subject_label}"
+        server = (
+            _one_line(call.server_name, limit=30) if call.server_name and not own_server else ""
+        )
+        where = f" on {server}" if server else ""
+        action = f"{verb}{subject_label}{where}"
         title = f"{action}?"
-        denied_action = f"{verb} not completed"
+        denied_action = f"{verb}{where} not completed"
         detail_lines = _generic_details(data)
+        if not subject:
+            consequence = _generic_preview_line(data)
     return ConfirmationPrompt(
         title=title,
         consequence=consequence,

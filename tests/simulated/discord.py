@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from discord.types.guild import Guild as GuildPayload
     from discord.types.user import User as UserPayload
 
-GUILD, CHANNEL, PERSON, BOT, DM = 4100, 4101, 4103, 4104, 4199
+GUILD, CHANNEL, PERSON, BOT, DM = 4100, 4101, 4103, 154000000000000104, 4199
 
 
 class _HTTP(IngressHTTP):
@@ -114,6 +114,8 @@ class Discord:
         self.bot = _Bot(
             runtime=runtime, intents=discord.Intents.none(), http_client=cast(HTTPClient, self.http)
         )
+        # One guild sends no bursts to share a read, and no test waits out the quiet window.
+        self.bot._audience_sync._debounce_s = 0.0  # pyright: ignore[reportPrivateUsage]
 
     async def install(self) -> None:
         """The guild-join path: provision the tenant, then seed its defaults."""
@@ -155,6 +157,7 @@ class Discord:
             data = json.loads(made.response_json)
             guild._add_thread(discord.Thread(guild=guild, state=state, data=data))  # pyright: ignore[reportPrivateUsage]
         self.http.connection_state, self.http.guild_id, self.http.bot_user_id = state, GUILD, BOT
+        self.bot.dispatch("connect")
         return guild
 
     async def say(self, text: str, *, thread: int | None = None) -> list[str]:

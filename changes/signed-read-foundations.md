@@ -1,0 +1,1 @@
+- **Signed MCP read foundations.** Daimon prepares receiver comparison, placement evidence, and request buffering for signed MCP reads. Signed reads remain disabled.

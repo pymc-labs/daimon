@@ -7,8 +7,12 @@ threads the `async_sessionmaker` into stores as an explicit parameter.
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 import structlog
 from daimon.core.config import load_crypto_settings
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -94,3 +98,13 @@ def build_session_factory(
         class_=AsyncSession,
         info={"crypto_keys": crypto_keys, "crypto_allow_plaintext": allow_plaintext},
     )
+
+
+@asynccontextmanager
+async def read_only_snapshot(
+    sessions: async_sessionmaker[AsyncSession],
+) -> AsyncIterator[AsyncSession]:
+    """Read one PostgreSQL snapshot on a fresh transaction that ends on exit."""
+    async with sessions() as session:
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+        yield session

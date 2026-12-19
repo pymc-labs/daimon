@@ -71,9 +71,10 @@ from daimon.testing.factories import (
     make_account,
     make_channel_budget,
     make_ledger_entry,
+    make_platform_principal,
     make_tenant,
 )
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -2695,6 +2696,7 @@ async def test_fire_closure_threads_public_url_from_settings(
         session_factory: object,
         defaults_root: object,
         *,
+        door_names: frozenset[str],
         tenant_id: uuid.UUID,
         public_url: str | None = None,
     ) -> object:
@@ -4060,7 +4062,7 @@ async def test_mcp_token_sweep_prunes_only_past_the_retention_grace(
 ) -> None:
     from daimon.adapters.scheduler.main import _sweep_mcp_tokens
     from daimon.core.mcp_auth import mint_chat_mcp_token
-    from daimon.core.stores.mcp_tokens import get_mcp_token
+    from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token
 
     account = await make_account(db_session)
     old = datetime.now(UTC) - timedelta(days=2)
@@ -4078,11 +4080,32 @@ async def test_mcp_token_sweep_prunes_only_past_the_retention_grace(
         secret=b"a" * 32,
         now=datetime.now(UTC) - timedelta(hours=2),
     )
+    receiver_old, receiver_recent, receiver_live, user_label = (uuid.uuid4() for _ in range(4))
+    now = datetime.now(UTC)
+    for jti, expiry, label in (
+        (receiver_old, old, f"vault-door:{receiver_old}"),
+        (receiver_recent, now - timedelta(minutes=15), f"vault-door:{receiver_recent}"),
+        (receiver_live, now + timedelta(minutes=15), f"vault-door:{receiver_live}"),
+        (user_label, old, "vault-door:example"),
+    ):
+        await create_mcp_token_row(
+            db_session,
+            jti=jti,
+            account_id=account.id,
+            tenant_id=account.tenant_id,
+            agent_id=str(uuid.uuid4()),
+            label=label,
+            expires_at=expiry,
+            created_at=expiry - timedelta(hours=1),
+        )
     await db_session.commit()
     await _sweep_mcp_tokens(db_session_factory)
     async with db_session_factory() as session:
         assert await get_mcp_token(session, jti=expired_jti) is None
         assert await get_mcp_token(session, jti=recent_jti) is not None
+        assert await get_mcp_token(session, jti=receiver_old) is None
+        for surviving in (receiver_recent, receiver_live, user_label):
+            assert await get_mcp_token(session, jti=surviving) is not None
 
 
 @pytest.mark.parametrize("allowed", [True, False])
@@ -5187,3 +5210,248 @@ async def test_a_routine_aimed_at_a_channel_the_bot_cannot_reach_waits_quietly(
     assert (not seen) is wait, "with the setting on the turn never starts"
     assert (after.last_error == "bot_access_unavailable") is wait
     assert after.enabled is True and not rest.sent
+
+
+@pytest.mark.usefixtures("db_clean")
+@pytest.mark.parametrize("once", [True, False], ids=["once", "continuous"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "available",
+        "first-busy",
+        "candidate-refused",
+        "discovery-refused",
+        "discovery-refused-twice",
+    ],
+)
+async def test_pending_expires_without_waiter(
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    once: bool,
+    failure: str,
+) -> None:
+    from daimon.adapters.scheduler import main as scheduler
+    from daimon.core.session_fence_retry import FenceUnavailable
+    from daimon.core.stores import access_policy, write_proofs
+
+    settings = _make_test_settings(monkeypatch)
+    settings.observability.health_interval_s = 0
+    monkeypatch.setattr(scheduler, "load_settings", lambda: settings)
+
+    def configure_logging(_level: str) -> None:
+        pass
+
+    monkeypatch.setattr(scheduler, "configure_logging", configure_logging)
+    monkeypatch.setenv("DAIMON_SCHEDULER__ADVISORY_LOCK_KEY", str(uuid.uuid4().int >> 65))
+    monkeypatch.setenv("DAIMON_SCHEDULER__HEALTH_PORT", "0")
+    now = datetime(2026, 1, 15, 0, 1, tzinfo=UTC)
+    engine = db_committing_engine
+    sm = async_sessionmaker(engine, expire_on_commit=False)
+
+    reject_checkout = None
+    refusals = 0
+    discovery_skips = {"discovery-refused": 1, "discovery-refused-twice": 2}.get(failure, 0)
+    expected_refusals = 1 if failure == "candidate-refused" else discovery_skips
+
+    def checkout(_connection: object, _record: object, _proxy: object) -> None:
+        nonlocal refusals
+        if asyncio.current_task() is reject_checkout and refusals < expected_refusals:
+            refusals += 1
+            raise ConnectionRefusedError("sample database connection refused")
+
+    async def clock(session: AsyncSession) -> datetime:
+        nonlocal reject_checkout
+        if discovery_skips:
+            reject_checkout = asyncio.current_task()
+        if failure == "candidate-refused":
+            # Discovery already owns a connection when the next checkout is refused.
+            await session.connection()
+            reject_checkout = asyncio.current_task()
+        return now
+
+    monkeypatch.setattr(scheduler, "database_clock", clock)
+
+    async with sm.begin() as session:
+        principal = await make_platform_principal(
+            session, platform="discord", external_id="requester"
+        )
+        execution = {
+            "origin_id": str(uuid.uuid4()),
+            "mapping_id": str(uuid.uuid4()),
+            "token_id": str(uuid.uuid4()),
+            "recovery_deadline": "2026-01-15T00:05:00Z",
+            "attempt_digest": "A" * 43,
+        }
+        evidence = json.dumps(
+            {
+                "source": {
+                    "guild_id": "workspace",
+                    "parent_channel_id": "room",
+                    "thread_id": "thread",
+                    "message_id": "source",
+                    "provider_session_id": "session",
+                    "principal_id": str(principal.id),
+                },
+                "execution": execution,
+                "attachment": {
+                    "upstream_url": "https://receiver.example/tools",
+                    "relay_url": "https://service.example/tools",
+                    "registration_digest": "A" * 43,
+                },
+                "authority": {"destination_key": "indistinguishable", "authority_digest": "A" * 43},
+                "declaration": {"kind": "write", "cannot_undo": False},
+            }
+        )
+        await session.execute(
+            text("""
+            INSERT INTO write_proofs
+                (id, tenant_id, account_id, platform_user_id, agent_id, run_id, decision_id, server,
+                 tool, arguments, evidence, card, status, created_at, expires_at, answered_at, claimed_at)
+            SELECT gen_random_uuid(), :tenant, :account, :requester, gen_random_uuid(), runs.id,
+                   sample.decision, 'sample', sample.tool, '{}', CAST(:evidence AS jsonb),
+                   jsonb_build_object('posted', sample.posted, 'message_ids', sample.messages),
+                   sample.status, timestamp with time zone '2026-01-15 00:00:00+00',
+                   CAST(sample.expires AS timestamptz), CAST(sample.answered AS timestamptz),
+                   CAST(sample.claimed AS timestamptz)
+            FROM (VALUES
+                ('expired', 'other', false, ARRAY[]::text[], 'pending',
+                 '2026-01-15 00:00:59+00', NULL, NULL),
+                ('peer', 'change', true, ARRAY['peer'], 'approved',
+                 '2026-01-15 00:01:30+00', '2026-01-15 00:00:02+00', NULL),
+                ('abandoned', 'change', true, ARRAY['first'], 'claimed',
+                 '2026-01-15 00:01:30+00', '2026-01-15 00:00:01+00', '2026-01-15 00:00:30+00'),
+                ('live', 'live', true, ARRAY['latest'], 'claimed',
+                 '2026-01-15 00:01:30+00', '2026-01-15 00:00:01+00', '2026-01-15 00:00:31+00')
+            ) AS sample(decision, tool, posted, messages, status, expires, answered, claimed)
+            CROSS JOIN (SELECT gen_random_uuid() AS id) AS runs
+        """),
+            {
+                "tenant": principal.tenant_id,
+                "account": principal.account_id,
+                "requester": principal.external_id,
+                "evidence": evidence,
+            },
+        )
+
+    async with sm.begin() as session:
+        first = await make_platform_principal(session, platform="discord", external_id="first")
+        await session.execute(
+            text("""
+            INSERT INTO write_proofs
+                (id, tenant_id, account_id, platform_user_id, agent_id, run_id, decision_id, server,
+                 tool, arguments, evidence, card, status, created_at, expires_at)
+            SELECT '00000000-0000-0000-0000-000000000001', :tenant, :account, :requester,
+                   agent_id, gen_random_uuid(), 'first-busy', server, tool, arguments,
+                   jsonb_set(evidence, '{source,principal_id}', to_jsonb(CAST(:principal AS text))),
+                   card, status, created_at, expires_at
+            FROM write_proofs WHERE tenant_id = :other AND decision_id = 'expired'
+            """),
+            {
+                "tenant": first.tenant_id,
+                "account": first.account_id,
+                "requester": first.external_id,
+                "principal": str(first.id),
+                "other": principal.tenant_id,
+            },
+        )
+
+    transport_calls: list[httpx.Request] = []
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        # The once-only mode also runs unrelated vault housekeeping when it is due.
+        if request.method == "GET" and request.url.path == "/v1/vaults":
+            return httpx.Response(200, json={"data": [], "has_more": False})
+        transport_calls.append(request)
+        return httpx.Response(500)
+
+    async def client_for(_settings: Settings) -> AsyncAnthropic:
+        return AsyncAnthropic(
+            api_key="test-key",
+            max_retries=0,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(transport)),
+        )
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", lambda *_args: None)
+    passes = 2 if failure in {"candidate-refused", "discovery-refused-twice"} else 1
+
+    async def run_housekeeping(
+        *, housekeeping: Callable[[], Awaitable[None]], stop_event: asyncio.Event, **_loops: object
+    ) -> None:
+        for _ in range(passes):
+            await housekeeping()
+        stop_event.set()
+
+    async def lock_policy_without_retry(session: AsyncSession, *, tenant_id: uuid.UUID) -> None:
+        try:
+            await access_policy.lock_policy_writes_shared(session, tenant_id=tenant_id)
+        except FenceUnavailable as error:
+            # Exhaust the retry budget after PostgreSQL refuses the try-lock.
+            assert error.reason == "advisory", "the held policy lock must cause the refusal"
+            raise FenceUnavailable(asyncio.get_running_loop().time(), error.reason) from error
+
+    monkeypatch.setattr(scheduler, "_run_loops", run_housekeeping)
+    event.listen(engine.sync_engine, "checkout", checkout)
+    try:
+        async with asyncio.timeout(30), sm.begin() as holder:
+            if failure == "first-busy":
+                await access_policy.lock_policy_writes_exclusive(holder, tenant_id=first.tenant_id)
+                monkeypatch.setattr(
+                    write_proofs, "lock_policy_writes_shared", lock_policy_without_retry
+                )
+            with structlog.testing.capture_logs() as logs:
+                rc = await scheduler.run(
+                    ["--once"] if once else [],
+                    _anthropic_factory=client_for,
+                    _engine_override=engine,
+                )
+    finally:
+        event.remove(engine.sync_engine, "checkout", checkout)
+    assert refusals == expected_refusals
+    assert transport_calls == []
+    async with sm() as session:
+        rows = (
+            await session.execute(
+                text("""
+            SELECT decision_id, status, finished_at, unconfirmed_at, receipt
+            FROM write_proofs
+            ORDER BY decision_id
+        """)
+            )
+        ).all()
+    if once and failure == "discovery-refused-twice":
+        assert rows == [
+            ("abandoned", "claimed", None, None, None),
+            ("expired", "pending", None, None, None),
+            ("first-busy", "pending", None, None, None),
+            ("live", "claimed", None, None, None),
+            ("peer", "approved", None, None, None),
+        ]
+    else:
+        assert rows == [
+            ("abandoned", "unconfirmed", now, now, {"reason": "abandoned"}),
+            ("expired", "expired", now, None, None),
+            ("first-busy", "pending", None, None, None)
+            if failure == "first-busy" or (once and failure == "candidate-refused")
+            else ("first-busy", "expired", now, None, None),
+            ("live", "claimed", None, None, None),
+            ("peer", "retired", now, None, None),
+        ]
+    assert rc == (1 if once and failure != "available" else 0)
+    reports = [
+        entry.get("skipped")
+        for entry in logs
+        if entry.get("event") == "scheduler.write_proof_sweep_incomplete"
+    ]
+    assert reports == ([] if failure == "available" else [discovery_skips or 1])
+    skipped_tenants = [
+        entry.get("tenant_id")
+        for entry in logs
+        if entry.get("event") == "write_proofs.sweep_candidate_skipped"
+    ]
+    assert skipped_tenants == (
+        [str(first.tenant_id)] if failure in {"first-busy", "candidate-refused"} else []
+    )
+    assert (
+        sum(entry.get("event") == "write_proofs.sweep_discovery_skipped" for entry in logs)
+        == discovery_skips
+    )

@@ -1,8 +1,4 @@
-"""Reading the source system's export: the parts the importers share.
-
-The export is one JSON file the source system's operator writes. Each importer reads the
-keys it needs; `identities` is shared: which chat user, or which account elsewhere, each of
-the source's people is:
+"""Read and validate the source system's account-link export.
 
     {"identities": [{"person": "<person id>", "provider": "discord", "workspace": "",
                      "subject": "<the id at the provider>"}]}
@@ -10,9 +6,8 @@ the source's people is:
 `workspace` is the chat server's id, or empty for an id that holds on every server.
 
 A file's content is never printed back. A message about a bad entry names it by its
-position (`identities[3]: subject`). A value is printed only when it has the exact shape of
-its kind, which a secret cannot have: a UUID, a numeric chat id, a tool's name
-(`names.tool_name`). Any other value is named by its row's position.
+position (`identities[3]: subject`). Output identifies chat users by numeric id when
+available and other entries by row position.
 """
 
 from __future__ import annotations
@@ -28,15 +23,10 @@ from daimon.adapters.cli.commands.cutover.names import tool_name
 
 NUMBER: Final = re.compile(r"[1-9][0-9]{0,19}")
 """A numeric id as one writes it: no sign, no leading zero, no space."""
-_UUID: Final = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 def numeric(value: str) -> bool:
     return NUMBER.fullmatch(value) is not None
-
-
-def uuid_text(value: str) -> bool:
-    return _UUID.fullmatch(value) is not None
 
 
 class ExportError(ValueError):
@@ -61,13 +51,6 @@ def rows(doc: object, key: str) -> list[Mapping[str, object]]:
         if not isinstance(row, dict):
             raise ExportError(f"{key}[{i}]: give a JSON object.")
     return cast(list[Mapping[str, object]], found)
-
-
-def text(entry: str, row: Mapping[str, object], key: str) -> str:
-    value = row.get(key)
-    if not isinstance(value, str) or not value.strip():
-        raise ExportError(f"{entry}: {key}: give a non-empty string.")
-    return value.strip()
 
 
 def ident(entry: str, row: Mapping[str, object], key: str, *, empty: bool = False) -> str:
@@ -120,12 +103,3 @@ def identities(doc: object) -> list[Identity]:
         )
         out.setdefault(key, Identity(*key, position=i))
     return list(out.values())
-
-
-def chat_ids(found: list[Identity], person: str, platform: str, workspace: str) -> set[str]:
-    """The person's chat user ids on `platform` that hold in `workspace`."""
-    return {
-        i.subject
-        for i in found
-        if i.person == person and i.provider == platform and i.workspace in ("", workspace)
-    }

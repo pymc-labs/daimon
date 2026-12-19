@@ -778,7 +778,8 @@ async def load_details_view(
                 capture_source=channel_backend.NO_CAPTURE,
                 deployment=runtime.settings,
             ),
-            _edit_deps(runtime),
+            client=runtime.anthropic,
+            session_factory=runtime.sessionmaker,
             tenant_id=tenant_id,
             agent_name=agent_name,
         )
@@ -831,7 +832,8 @@ async def model_suggestions(runtime: SlackRuntime, payload: dict[str, Any]) -> d
                 capture_source=channel_backend.NO_CAPTURE,
                 deployment=runtime.settings,
             ),
-            _edit_deps(runtime),
+            client=runtime.anthropic,
+            session_factory=runtime.sessionmaker,
             tenant_id=derive_tenant_uuid(platform="slack", workspace_id=team_id),
             agent_name=meta.agent_name,
         )

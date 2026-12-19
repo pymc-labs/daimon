@@ -39,6 +39,28 @@ from daimon_door._refused import Refused
 
 ToolKind = Literal["read", "write", "needs_a_person"]
 
+
+def validate_tools(tools: tuple[tuple[str, ToolKind], ...]) -> Mapping[str, ToolKind]:
+    """Check a receiver's declared tools and return a fresh immutable ordered mapping."""
+    if type(tools) is not tuple:
+        raise ValueError("tools takes a plain tuple of name and kind pairs")
+    checked: dict[str, ToolKind] = {}
+    for pair in tools:
+        if type(pair) is not tuple or len(pair) != 2:
+            raise ValueError("each tool takes a plain pair of name and kind")
+        tool, kind = pair
+        if type(tool) is not str or not tool:
+            raise ValueError("each tool needs a nonempty plain string name")
+        if any(ord(character) <= 0x1F or 0x7F <= ord(character) <= 0x9F for character in tool):
+            raise ValueError("tool names cannot contain control characters")
+        if type(kind) is not str or kind not in ("read", "write", "needs_a_person"):
+            raise ValueError("each tool needs a valid plain string kind")
+        if tool in checked:
+            raise ValueError(f"duplicate tool: {tool}")
+        checked[tool] = kind
+    return MappingProxyType(checked)
+
+
 MAX_LIFETIME_S: Final = 120
 """The most seconds between `iat` and `exp` a token may span: what Daimon signs."""
 LEEWAY_S: Final = 5
@@ -238,22 +260,7 @@ class Door:
         for text, named in ((name, "name"), (workspace, "workspace"), (issuer, "issuer")):
             if not isinstance(cast("object", text), str):
                 raise ValueError(f"a door's {named} is a string")
-        if type(tools) is not tuple:
-            raise ValueError("tools takes a plain tuple of name and kind pairs")
-        checked: dict[str, ToolKind] = {}
-        for pair in tools:
-            if type(pair) is not tuple or len(pair) != 2:
-                raise ValueError("each tool takes a plain pair of name and kind")
-            tool, kind = pair
-            if type(tool) is not str or not tool:
-                raise ValueError("each tool needs a nonempty plain string name")
-            if any(ord(character) <= 0x1F or 0x7F <= ord(character) <= 0x9F for character in tool):
-                raise ValueError("tool names cannot contain control characters")
-            if type(kind) is not str or kind not in ("read", "write", "needs_a_person"):
-                raise ValueError("each tool needs a valid plain string kind")
-            if tool in checked:
-                raise ValueError(f"duplicate tool: {tool}")
-            checked[tool] = kind
+        checked = validate_tools(tools)
         try:
             loaded = _public_keys(keys) if isinstance(keys, str) else list[object](keys)
         except TypeError as error:
@@ -268,7 +275,7 @@ class Door:
         _identifier(name, "server")
         self.name = name
         self.workspace = workspace
-        self._tools = MappingProxyType(checked)
+        self._tools = checked
         self._keys: dict[str, Ed25519PublicKey] = {}
         for key in held:  # each key by the `kid` derived from it, whatever label it came with
             kid = key_id(key)
@@ -579,14 +586,14 @@ def _chat_user(user: JsonValue) -> Mapping[str, str]:
     return MappingProxyType(cast("dict[str, str]", found))
 
 
-def _signs(digest: object, text: str) -> bool:
-    """Whether `digest` is the `_digest` of `text`. A text with a lone surrogate has no UTF-8
+def _signs(signed_digest: object, text: str) -> bool:
+    """Whether `signed_digest` is the digest of `text`. A text with a lone surrogate has no UTF-8
     bytes, so nothing signed it."""
     try:
-        expected = _digest(text)
+        expected = digest(text)
     except UnicodeEncodeError:
         return False
-    return _same(digest, expected)
+    return _same(signed_digest, expected)
 
 
 def _same(digest: object, expected: str) -> bool:
@@ -607,7 +614,7 @@ def _canonical(part: str) -> bool:
         return False
 
 
-def _digest(text: str) -> str:
+def digest(text: str) -> str:
     """base64url, no padding, of the SHA-256 of `text`'s UTF-8 bytes: `aud_sha` and `op`."""
     return _b64(hashlib.sha256(text.encode("utf-8")).digest())
 

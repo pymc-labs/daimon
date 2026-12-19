@@ -115,6 +115,7 @@ async def defaults_apply(
             defaults_root,
             dry_run=dry_run,
             public_url=public_url,
+            door_names=rt.settings.mcp_identity.door_names,
         )
     # Other tenants' renames are reported but never fail the boot: one tenant's
     # error must not stop every container from starting.
@@ -272,7 +273,12 @@ async def defaults_verify(
         # with rate limits, and the ready-tenant count here is small enough that
         # parallelizing would only add provider-side contention risk for no gain.
         report = await verify_tenant_defaults(
-            rt.anthropic, rt.sessionmaker, defaults_root, tenant_id=tenant.id, public_url=public_url
+            rt.anthropic,
+            rt.sessionmaker,
+            defaults_root,
+            tenant_id=tenant.id,
+            public_url=public_url,
+            door_names=rt.settings.mcp_identity.door_names,
         )
         outcome = classify_verification(report)
         results.append(

@@ -77,6 +77,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_SETUP_HIDDEN,
 )
 from daimon.core.defaults.skills import resolve_custom_skill_titles, resolve_skill_names
+from daimon.core.defaults.spec_merge import merge_mcp_servers_with_ma
 from daimon.core.errors import DaimonError, DefaultsError
 from daimon.core.features import model_input
 from daimon.core.ma_identity import derive_agent_uuid
@@ -86,6 +87,7 @@ from daimon.core.mcp_attach import (
     decide_mcp_replacement,
     replaced_server_url,
 )
+from daimon.core.mcp_connection_names import DoorConnectionRefused, adds_or_repoints_door
 from daimon.core.memory_resource import archive_memory_store_for_agent
 from daimon.core.model_presets import ModelSelection, model_choice_id
 from daimon.core.models_catalog import is_priced_claude_model
@@ -396,6 +398,7 @@ def _edit_deps(runtime: McpRuntime) -> agent_editing.AgentEditDeps:
         client=runtime.client,
         session_factory=runtime.session_factory,
         public_url=public_url,
+        door_names=runtime.settings.mcp_identity.door_names,
         denied_tools=runtime.settings.tool_safety.denied,
     )
 
@@ -1168,6 +1171,27 @@ async def _update_agent_impl(
         except DefaultsError as exc:
             raise ToolError(str(exc)) from exc
 
+    if mcp_servers is not None and (door_names := runtime.settings.mcp_identity.door_names):
+        existing_pairs = {(server.name, server.url) for server in agent.mcp_servers or []}
+        proposed = merge_mcp_servers_with_ma(mcp_servers, agent)
+        if adds_or_repoints_door(
+            existing_pairs,
+            ((str(server["name"]), str(server["url"])) for server in proposed or ()),
+            door_names,
+        ):
+            raise ToolError(agent_editing.DOOR_CONNECTION_REFUSAL)
+        mcp_servers = [
+            server
+            for server in mcp_servers
+            if str(server["name"]) not in door_names
+            or (str(server["name"]), str(server["url"])) not in existing_pairs
+        ]
+        if not mcp_servers:
+            mcp_servers = None
+            nothing_else = (
+                all(v is None for v in scalars.values()) and tools is None and skills is None
+            )
+
     if other is not None:
         await _change_agent_model(runtime, auth, name, agent, other)
     try:
@@ -1307,12 +1331,9 @@ async def _attach_mcp_server_impl(
     for s in existing:
         if s.name == server_name and s.url == url:
             return await _build_agent_info(runtime.client, agent, tenant_id=auth.tenant_id)
-
     # The spec recompute lives in core.mcp_attach so the Discord
     # credential modal performs the identical write — it must attach the server
     # it just stored a vault credential for, and cannot import this module.
-    # The reserved-server guard above is not repeated there: it depends only on
-    # caller inputs, so each entry point applies its own policy.
     try:
         # Serialized with the token forms' attach-then-publish for this agent.
         async with agent_mcp_write_lock(
@@ -1323,15 +1344,20 @@ async def _attach_mcp_server_impl(
             replace_allowed = await _require_mcp_replace_allowed(
                 runtime, auth, agent, [(server_name, url)]
             )
+            if server_name in runtime.settings.mcp_identity.door_names:
+                raise ToolError(agent_editing.DOOR_CONNECTION_REFUSAL)
             updated = await attach_mcp_server_to_agent(
                 runtime.client,
                 agent.id,
                 server_name=server_name,
+                door_names=runtime.settings.mcp_identity.door_names,
                 url=url,
                 replace_allowed=replace_allowed,
                 records=runtime.session_factory,
             )
     except McpServerReplaceRefusedError as exc:
+        raise ToolError(str(exc)) from exc
+    except DoorConnectionRefused as exc:
         raise ToolError(str(exc)) from exc
     except anthropic.ConflictError as exc:
         # Residual conflict after the one retry — surface as a clean ToolError.

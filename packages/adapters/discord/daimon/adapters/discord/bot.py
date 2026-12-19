@@ -8,6 +8,7 @@ import functools
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -59,6 +60,7 @@ from daimon.adapters.discord.feedback_seed import seed_feedback_reactions
 from daimon.adapters.discord.gating import (
     HintCooldown,
     bot_message_answerable,
+    has_explicit_mention,
     is_participation_candidate,
     is_plain_text_mention_candidate,
     should_process_message,
@@ -93,6 +95,7 @@ from daimon.adapters.discord.provider_actions import (
 from daimon.adapters.discord.reactions import QUEUED, WORKING
 from daimon.adapters.discord.routine_delivery import make_discord_poster
 from daimon.adapters.discord.runtime import DiscordRuntime
+from daimon.adapters.discord.signed_events import guard_observation, install_signed_observer
 from daimon.adapters.discord.startup_replay import completed_orphan_text
 from daimon.adapters.discord.thread_gone import ThreadStops, TurnThreadWatch, stop_reason_of
 from daimon.adapters.discord.thread_naming import generate_thread_name
@@ -164,6 +167,7 @@ from daimon.core.defaults.report import compose_failure_reason
 from daimon.core.direct_messages import sealed_among
 from daimon.core.discord_card import card_message_body
 from daimon.core.errors import DaimonError, TurnError, UserFacingError
+from daimon.core.evals.eval_tenant import is_eval_tenant
 from daimon.core.features.snapshot import FeaturePlace, may_turn_on, place_feature
 from daimon.core.fire.delivery import routine_poster
 from daimon.core.fire.subject import RoutineFacts
@@ -187,6 +191,7 @@ from daimon.core.routine_delivery import resolve_routine_identity, run_delivery_
 from daimon.core.selfhosted_models import open_side_calls
 from daimon.core.stores.agent_posts import get_post
 from daimon.core.stores.discord_message_admissions import (
+    MessageClaim,
     claim_message,
     finish_messages,
     has_released_messages,
@@ -249,6 +254,7 @@ from daimon.core.turn.admission import (
     StandingRequest,
     admit,
     backend_facts,
+    is_direct_mention_admission,
 )
 from daimon.core.turn.bookkeeping import orphan_scope, release_turn_markers
 from daimon.core.turn.ceiling import turn_deadline
@@ -648,6 +654,17 @@ class _ParticipationBatch:
     timer: asyncio.Task[None] | None = None
 
 
+@dataclass(frozen=True)
+class _MessageRequest:
+    text: str
+    edited: bool
+    author_id: int
+    channel_id: int
+    message_id: int
+    mention_ids: tuple[str, ...]
+    attachments: tuple[discord.Attachment, ...]
+
+
 @dataclass
 class _TurnFailureSurface:
     """Where a turn that raises shows its error, filled in as the turn opens them.
@@ -792,6 +809,11 @@ class DaimonBot(commands.Bot):
             self.http = http_client
             self._connection.http = http_client
         self._ingress_clock = clock
+        self._gateway_live = False
+        self._unedited: OrderedDict[int, discord.Message] = OrderedDict()
+        self._live_gateway_message = ContextVar[discord.Message | None](
+            "live_gateway_message", default=None
+        )
         self.membership_resolver = GatewayMembershipResolver(self)
         self.runtime = replace(
             runtime,
@@ -924,6 +946,11 @@ class DaimonBot(commands.Bot):
         watch_gateway(self._connection.parsers, self._audience_event)  # pyright: ignore[reportPrivateUsage]
         self._audience_renewal: asyncio.Task[None] | None = None
         self._member_sync = MemberSync(self.runtime.sessionmaker, audience=self._audience_sync)
+        signed_observer = self.runtime.signed_observer
+        if signed_observer is not None:
+            guard_observation(
+                signed_observer, lambda: install_signed_observer(self, signed_observer)
+            )
         self._member_reload: asyncio.Task[None] | None = None
         self._orphan_sweep_lock = asyncio.Lock()
         self._orphan_retry_rows: list[ThreadSessionRow] = []
@@ -1722,6 +1749,7 @@ class DaimonBot(commands.Bot):
                     self.runtime.settings.defaults_root,
                     tenant_id=tenant_id,
                     public_url=public_url,
+                    door_names=self.runtime.settings.mcp_identity.door_names,
                 )
             seed_ok = not report.is_failure()
             roster_failure_reason: str | None = None
@@ -1837,6 +1865,7 @@ class DaimonBot(commands.Bot):
                     self.runtime.settings.defaults_root,
                     tenant_id=tenant_id,
                     public_url=public_url,
+                    door_names=self.runtime.settings.mcp_identity.door_names,
                 )
             if report.is_failure():
                 log.warning(
@@ -2406,7 +2435,30 @@ class DaimonBot(commands.Bot):
             guild_event = event in {"message", "interaction"} or guild_id is not None
             if guild_event and not self._allows_guild(guild_id):
                 return
-        super().dispatch(event, *args, **kwargs)
+        # On resume, missed events arrive before RESUMED. discord.py dispatches
+        # connect from parse_ready. The SDK schedules message callbacks in this context.
+        if event == "disconnect":
+            self._unedited.clear()
+            self._gateway_live = False
+        elif event == "raw_message_edit" and args:
+            self._unedited.pop(args[0].message_id, None)
+        elif event == "message_edit" and args:
+            self._unedited.pop(args[0].id, None)
+        elif event in {"connect", "resumed"}:
+            self._gateway_live = True
+        if event == "message" and args and isinstance(args[0], discord.Message):
+            message = args[0]
+            if self._gateway_live and message.edited_at is None:
+                if message.id not in self._unedited and len(self._unedited) >= 1024:
+                    self._unedited.popitem(last=False)
+                self._unedited[message.id] = message
+            token = self._live_gateway_message.set(message if self._gateway_live else None)
+            try:
+                super().dispatch(event, *args, **kwargs)
+            finally:
+                self._live_gateway_message.reset(token)
+        else:
+            super().dispatch(event, *args, **kwargs)
 
     async def on_ready(self) -> None:
         """Forward-only reconcile sweep: provision-if-missing, re-seed pending/failed,
@@ -3248,6 +3300,7 @@ class DaimonBot(commands.Bot):
         alone, since the ledger can no longer tell whether it was answered. One
         that already has a thread is answered in that thread.
         """
+        self._unedited.pop(payload.message_id, None)
         if self.user is None or payload.guild_id is None:
             return
         data = payload.data
@@ -3290,10 +3343,21 @@ class DaimonBot(commands.Bot):
         startup_replay: bool = False,
         resume_admitted: bool = False,
     ) -> None:
-        """Gate on mention, resolve TenantContext once + run the non-ready self-heal gate,
-        then orchestrate a turn in a thread."""
         if not self._allows_guild(message.guild.id if message.guild else None):
             return
+        try:
+            await self._receive_message(
+                message, startup_replay=startup_replay, resume_admitted=resume_admitted
+            )
+        finally:
+            if self._unedited.get(message.id) is message:
+                del self._unedited[message.id]
+
+    async def _receive_message(
+        self, message: discord.Message, *, startup_replay: bool, resume_admitted: bool
+    ) -> None:
+        """Gate on mention, resolve TenantContext once + run the non-ready self-heal gate,
+        then orchestrate a turn in a thread."""
         if startup_replay:
             # Its admission may run later (queued); it must stay as quiet as here.
             self._replayed_message_ids.add(message.id)
@@ -3302,9 +3366,13 @@ class DaimonBot(commands.Bot):
         # (it short-circuits on message.mention_everyone), which would make the bot
         # reply to every mass ping. message.mentions excludes @everyone/@here and
         # role mentions, so this triggers only on a direct user mention of the bot.
-        bot_mentioned = isinstance(message, ButtonMessage) or (
-            self.user is not None and any(user.id == self.user.id for user in message.mentions)
+        button_message = isinstance(message, ButtonMessage)
+        listed_mention = (
+            not button_message
+            and self.user is not None
+            and any(user.id == self.user.id for user in message.mentions)
         )
+        bot_mentioned = button_message or listed_mention
         if self.draining:
             return
         if (
@@ -3339,6 +3407,15 @@ class DaimonBot(commands.Bot):
                 member_facts(message.author),
             )
         is_webhook_post = isinstance(message.webhook_id, int)
+        live_typed_mention = (
+            not startup_replay
+            and not resume_admitted
+            and self._live_gateway_message.get() is message
+            and listed_mention
+            and isinstance(message.author, discord.Member)
+            and not message.author.bot
+            and not is_webhook_post
+        )
         if not bot_mentioned and is_plain_text_mention_candidate(
             author_is_bot=message.author.bot,
             author_is_webhook=is_webhook_post,
@@ -3513,7 +3590,7 @@ class DaimonBot(commands.Bot):
                     resume_owned=resume_admitted,
                 )
                 await session.commit()
-            if not claimed:
+            if claimed is None:
                 return
             claimed_message = True
 
@@ -3669,7 +3746,12 @@ class DaimonBot(commands.Bot):
                 self._thread_stops.claim(thread_id)
                 self._track_processing_task(thread_id)
                 try:
-                    await self._handle_mention(message, guild_id, tenant_id)
+                    if claimed is MessageClaim.NEW and live_typed_mention and not ticket.waited:
+                        await self._handle_mention(
+                            message, guild_id, tenant_id, live_typed_mention=True
+                        )
+                    else:
+                        await self._handle_mention(message, guild_id, tenant_id)
                     await self._drain_pending_mentions(thread_id, guild_id, tenant_id)
                 finally:
                     await self._release_and_clear(thread_id, tenant_id, clear_reactions=True)
@@ -3975,6 +4057,7 @@ class DaimonBot(commands.Bot):
         admitted_message_ids: tuple[str, ...] = (),
         query_messages: tuple[discord.Message, ...] = (),
         unprompted: bool = False,
+        live_typed_mention: bool = False,
     ) -> None:
         """Orchestrate thread creation/lookup, session lifecycle, and turn execution.
 
@@ -4017,6 +4100,7 @@ class DaimonBot(commands.Bot):
                 admitted_message_ids=admitted_message_ids,
                 query_messages=query_messages,
                 unprompted=unprompted,
+                live_typed_mention=live_typed_mention,
                 failure_surface=surface,
             )
         except _ThreadOpenFailed as exc:
@@ -5675,6 +5759,7 @@ class DaimonBot(commands.Bot):
         admitted_message_ids: tuple[str, ...] = (),
         query_messages: tuple[discord.Message, ...] = (),
         unprompted: bool = False,
+        live_typed_mention: bool = False,
         failure_surface: _TurnFailureSurface | None = None,
     ) -> None:
         with observe_turn(
@@ -5696,6 +5781,7 @@ class DaimonBot(commands.Bot):
                     admitted_message_ids=admitted_message_ids,
                     query_messages=query_messages,
                     unprompted=unprompted,
+                    live_typed_mention=live_typed_mention,
                     failure_surface=failure_surface,
                 )
 
@@ -5712,6 +5798,7 @@ class DaimonBot(commands.Bot):
         admitted_message_ids: tuple[str, ...] = (),
         query_messages: tuple[discord.Message, ...] = (),
         unprompted: bool = False,
+        live_typed_mention: bool = False,
         failure_surface: _TurnFailureSurface | None = None,
     ) -> None:
         async with guard_selfhosted_channel(
@@ -5741,6 +5828,7 @@ class DaimonBot(commands.Bot):
                 admitted_message_ids=admitted_message_ids,
                 query_messages=query_messages,
                 unprompted=unprompted,
+                live_typed_mention=live_typed_mention,
                 failure_surface=failure_surface,
             )
 
@@ -5757,6 +5845,7 @@ class DaimonBot(commands.Bot):
         admitted_message_ids: tuple[str, ...] = (),
         query_messages: tuple[discord.Message, ...] = (),
         unprompted: bool = False,
+        live_typed_mention: bool = False,
         failure_surface: _TurnFailureSurface | None = None,
     ) -> None:
         """Core orchestration logic extracted for clean error boundary.
@@ -5792,6 +5881,7 @@ class DaimonBot(commands.Bot):
                     admitted_message_ids=admitted_message_ids,
                     query_messages=query_messages,
                     unprompted=unprompted,
+                    live_typed_mention=live_typed_mention,
                     failure_surface=failure_surface,
                 )
         surface = failure_surface if failure_surface is not None else _TurnFailureSurface()
@@ -5802,7 +5892,6 @@ class DaimonBot(commands.Bot):
         if self.user is None:
             log.warning("orchestrate_called_before_ready")
             return
-
         # --- Thread classification (no DB lookup — respond to all mentions) ---
         if isinstance(message.channel, discord.Thread):
             parent_channel_id = str(message.channel.parent_id)
@@ -6361,44 +6450,25 @@ class DaimonBot(commands.Bot):
         # so nobody reuses another caller's session identity.
         session_account_id = admission.account_id
 
-        origin_context = turn_origin(
-            self.runtime.sessionmaker,
-            tenant_id=tenant_id,
-            account_id=admission.account_id,
-            platform="discord",
-            parent_channel_id=parent_channel_id,
-            thread_id=str(thread.id),
-            public_thread=is_public_thread(thread),
-            responder_ma_agent_id=str(agent.id),
-            responder_name=admission.config.agent_name or agent.name,
-            configuration_target_ma_agent_id=admission.config.configuration_target_ma_agent_id,
-            configuration_target_name=admission.config.configuration_target_name,
-            role=Role.ADMIN if admission.is_platform_admin else Role.USER,
-            sender_foreign=admission.hold is not None and admission.hold.client,
-            shared_channel=admission.shared_channel,
-            is_setup=admission.config.thread_binding_kind == "setup",
-            message_text=message.content,
-            queued_message=content_override is not None,
-            # A thread opened from this message lives beside it: the message
-            # stays readable in the channel it was posted in.
-            platform_channel_id=str(message.channel.id),
-            platform_message_id=str(message.id),
+        request = _MessageRequest(
+            text=message.content,
+            edited=message.edited_at is not None,
+            author_id=message.author.id,
+            channel_id=message.channel.id,
+            message_id=message.id,
+            mention_ids=tuple(str(u.id) for u in message.mentions if not getattr(u, "bot", True)),
+            attachments=tuple(message.attachments),
         )
-        prepared_origin = None
-
-        bind = bind_session
-        if prepared_origin is not None:
-            bind = functools.partial(bind_session, turn_card_intent_id=turn_card_intent.id)
 
         # --- Stage two: bind_session (find-or-create, mapping write,
         # recorder binding) -- bind_session(). ---
         try:
-            prepared = await bind(
+            prepared = await bind_session(
                 self.runtime.turn_deps,
                 admission,
                 tenant_id=tenant_id,
                 platform="discord",
-                external_user_id=str(message.author.id),
+                external_user_id=str(request.author_id),
                 thread_id=str(thread.id),
                 session_account_id=session_account_id,
                 reuse_existing=is_thread_mention,
@@ -6736,13 +6806,13 @@ class DaimonBot(commands.Bot):
             )
 
         def _recovery_lifecycle(cancel_event: asyncio.Event) -> TurnLifecycle:
-            self._typed_stops.watch(thread.id, requester_id=message.author.id, cancel=cancel_event)
+            self._typed_stops.watch(thread.id, requester_id=request.author_id, cancel=cancel_event)
             new_lifecycle = DiscordTurnLifecycle(
                 sessionmaker=self.runtime.sessionmaker,
                 alert_webhook_url=self.runtime.settings.ops.alert_webhook_url,
                 tenant_id=tenant_id,
                 budget_channel_id=admission.budget_channel_id,
-                requester_id=message.author.id,
+                requester_id=request.author_id,
                 requester_is_admin=is_admin,
                 notify_on_completion=admission.shown("completion_pings"),
                 trigger_message=message,
@@ -6763,7 +6833,7 @@ class DaimonBot(commands.Bot):
                 turn_id=turn_card_intent.id,
                 markup=self.runtime.turn_deps.markup,
                 cancel_view=CancelView(
-                    allowed_user_id=message.author.id,
+                    allowed_user_id=request.author_id,
                     cancel=cancel_event,
                     turn_id=turn_card_intent.id,
                 ),
@@ -6788,23 +6858,71 @@ class DaimonBot(commands.Bot):
             session_id=prepared.ma_session_id,
         )
 
+        def still_original() -> bool:
+            mentions = tuple(str(u.id) for u in message.mentions if not getattr(u, "bot", True))
+            return (
+                self._unedited.get(request.message_id) is message
+                and message.edited_at is None
+                and message.content == request.text
+                and message.author.id == request.author_id
+                and tuple(message.attachments) == request.attachments
+                and request.mention_ids == mentions
+            )
+
+        direct_mention_message_id = (
+            str(request.message_id)
+            if live_typed_mention
+            and is_thread_mention
+            and is_public_thread(thread)
+            and content_override is None
+            and request.message_id != request.channel_id
+            and not request.edited
+            # The session can end during the awaits above.
+            and self.user is not None  # pyright: ignore[reportUnnecessaryComparison]
+            and has_explicit_mention(request.text, self.user.id)
+            and message.edited_at is None
+            and not is_eval_tenant(tenant_id)
+            and is_direct_mention_admission(prepared.admission, thread_id=str(thread.id))
+            else None
+        )
+        origin_context = turn_origin(
+            self.runtime.sessionmaker,
+            tenant_id=tenant_id,
+            account_id=admission.account_id,
+            platform="discord",
+            parent_channel_id=parent_channel_id,
+            thread_id=str(thread.id),
+            public_thread=is_public_thread(thread),
+            responder_ma_agent_id=str(agent.id),
+            responder_name=admission.config.agent_name or agent.name,
+            configuration_target_ma_agent_id=admission.config.configuration_target_ma_agent_id,
+            configuration_target_name=admission.config.configuration_target_name,
+            role=Role.ADMIN if admission.is_platform_admin else Role.USER,
+            sender_foreign=admission.hold is not None and admission.hold.client,
+            shared_channel=admission.shared_channel,
+            is_setup=admission.config.thread_binding_kind == "setup",
+            message_text=request.text,
+            queued_message=content_override is not None,
+            # A thread opened from this message lives beside it: the message
+            # stays readable in the channel it was posted in.
+            platform_channel_id=str(request.channel_id),
+            platform_message_id=str(request.message_id),
+            direct_mention_message_id=direct_mention_message_id,
+            mention_check=still_original,
+        )
+
         outcome: RunOutcome | None = None
         archive_after = False
         watch.phase = "running"
         try:
-            async with contextlib.AsyncExitStack() as running_origin:
-                if prepared_origin is None:
-                    origin = await running_origin.enter_async_context(origin_context)
-                else:
-                    await running_origin.enter_async_context(origins.pop_all())
-                    origin = prepared_origin
+            async with origin_context as origin:
                 outcome = await run_prepared_turn(
                     self.runtime.turn_deps,
                     prepared,
                     tenant_id=tenant_id,
                     platform="discord",
                     thread_id=str(thread.id),
-                    external_user_id=str(message.author.id),
+                    external_user_id=str(request.author_id),
                     context_mention_ids=tuple(
                         str(u.id) for u in message.mentions if not getattr(u, "bot", True)
                     ),
@@ -6847,6 +6965,8 @@ class DaimonBot(commands.Bot):
                         client=self,
                     ),
                     active_turn_message_id=marked_message_id,
+                    direct_mention_message_id=origin.direct_mention_message_id,
+                    mention_check=still_original,
                     **provider_action_options(
                         prepared,
                         lambda: discord_provider_action_hook(

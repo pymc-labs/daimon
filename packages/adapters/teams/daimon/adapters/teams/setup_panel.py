@@ -648,7 +648,8 @@ class SetupPanel:
                 capture_source=channel_backend.NO_CAPTURE,
                 deployment=self._runtime.settings,
             ),
-            self._edit_deps(),
+            client=self._runtime.anthropic,
+            session_factory=self._runtime.sessionmaker,
             tenant_id=actor.tenant_id,
             agent_name=name,
         )
