@@ -5911,7 +5911,10 @@ class SelfHostedMemory(Base):
     """One memory file in a `selfhosted_memory_stores` store."""
 
     __tablename__ = "selfhosted_memories"
-    __table_args__ = (UniqueConstraint("store_id", "path", name="uq_selfhosted_memories_path"),)
+    __table_args__ = (
+        UniqueConstraint("store_id", "path", name="uq_selfhosted_memories_path"),
+        Index("ix_selfhosted_memories_tenant_id", "tenant_id"),
+    )
 
     id: Mapped[UuidPk]
     store_id: Mapped[uuid.UUID] = mapped_column(

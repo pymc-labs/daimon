@@ -1,7 +1,8 @@
 """Self-hosted memory: Daimon-owned memory stores and their files.
 
-A self-hosted turn never calls Anthropic, so its memory lives here instead of in a
-Managed Agents memory store. One live store per (tenant, agent, scope); `scope` is
+Each agent has one memory: an agent whose record is self-hosted keeps it here and never
+calls Anthropic for it; every other agent keeps its memory on Anthropic, even when a
+self-hosted model replies. One live store per (tenant, agent, scope); `scope` is
 `shared`, `personal:<account id>` or `channel:<platform>:<channel id>`. A personal store
 carries its `account_id` with no foreign key, so erasure finds archived ones too.
 New tables only; the previous release never reads them.
@@ -67,6 +68,7 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint("store_id", "path", name="uq_selfhosted_memories_path"),
     )
+    op.create_index("ix_selfhosted_memories_tenant_id", "selfhosted_memories", ["tenant_id"])
 
 
 def downgrade() -> None:
