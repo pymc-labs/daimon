@@ -622,6 +622,10 @@ class EvalTurns:
                 channel_id=item.name, thread_id=item.name, role=role, now=datetime.now(UTC),
                 origin="chat", requester_org=RequesterOrg.HOST,
             )  # fmt: skip
+            if item.runtime is not None:
+                # The item's runtime serves its own fork as the harness: the fork is not a
+                # second agent answering behind the channel's pin.
+                admission = replace(admission, selfhosted_harness_id=admission.agent.id)
             prepared = await bind_session(
                 deps, admission, tenant_id=item.tenant_id, platform=platform,
                 external_user_id=requester, thread_id=item.name,
