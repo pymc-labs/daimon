@@ -375,7 +375,6 @@ def test_loss_or_change_of_released_permissions_refuses_comparison(released, evi
         {"space_name": " north"},
         {"policy_digest": "A" * 64},
         {"thread_type": True},
-        pytest.param({"history": History((ROOM,), (THREAD,), (THREAD,))}, id="open-and-closed"),
         {"history": History((ROOM,), (CLOSED,), (THREAD, CLOSED))},
         {"history": History((ROOM,), (CLOSED,), (ROOM, THREAD))},
         {"history": History((ROOM, ROOM), (CLOSED,), (THREAD,))},
@@ -400,6 +399,16 @@ def test_invalid_confirmed_values_cannot_match_or_be_written(released, evidence,
     assert _matches(released, malformed) is False
     with pytest.raises(ValueError, match=INVALID):
         _for_read(malformed)
+
+
+@pytest.mark.parametrize("compare", [False, True], ids=["construction", "comparison"])
+def test_open_thread_cannot_also_be_closed(released, evidence, compare):
+    contradictory = replace(evidence, history=History((ROOM,), (THREAD,), (THREAD,)))
+    if compare:
+        assert _matches(released, contradictory) is False
+    else:
+        with pytest.raises(ValueError, match=INVALID):
+            _for_read(contradictory)
 
 
 @pytest.mark.parametrize(
