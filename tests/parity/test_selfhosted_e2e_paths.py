@@ -34,10 +34,9 @@ from daimon.adapters.web.app import create_app
 from daimon.adapters.web.cookies import new_session_token, token_sha256
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.adapters.web.turns import WebTurns
-from daimon.core._models import WatchFiring
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
-from daimon.core.config import Settings, WebSettings
+from daimon.core.config import McpIdentitySettings, Settings, WebSettings
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.continuity.wakes import enqueue_wake, poll_wakes_once
 from daimon.core.continuity.watch_reports import poll_watch_reports_once
@@ -51,6 +50,7 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.routines import create_routine, get_routine
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.testing.membership import FixtureMembershipResolver
+from daimon.testing.watch_fixtures import add_firing
 from mux.testing.drivers.anthropic.ma import MARouter
 from mux.testing.fake_model_server import Usage, say
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
@@ -525,17 +525,9 @@ class SelfHostedDiscord(DiscordDriver):
                 delivery="dm",
             )
             await enqueue_wake(db, fired, available_at=now - timedelta(seconds=1))
-            db.add(
-                WatchFiring(
-                    wake_key=fired.idempotency_key,
-                    watch_id=watch.id,
-                    revision=watch.revision,
-                    generation=1,
-                    events=[{"body": event}],
-                )
-            )
+            add_firing(db, fired.idempotency_key, watch, [{"body": event}])
         runtime = self._make_runtime(e2e.sessionmaker, MARouter())
-        runtime.settings.mcp_identity.needs_signing_key = False
+        runtime.settings.mcp_identity = McpIdentitySettings()
         runtime.settings.direct_message_policies = {}
         bot = self._make_bot(runtime)
         dm = MagicMock(send=AsyncMock())
