@@ -180,11 +180,13 @@ SUITES: dict[str, tuple[str, ...]] = {
     "mcp": (*_HOSTS, "mux"),
     "scheduler": _HOSTS,
     "mux": (*_HOSTS, "mux", "harness", "harness-conformance", "image-harness"),
-    # The mux tests drive the harness service.
+    # The mux tests drive the harness service; the self-hosted parity tests import the package
+    # and read its fake pi and workspace setup.
     "harness": (
         "harness",
         "harness-conformance",
         "mux",
+        "parity",
         "image-harness",
         "image-harness-pool",
         "lint",
