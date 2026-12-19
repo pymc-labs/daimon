@@ -2,10 +2,10 @@
 
 import asyncio
 import json
+import sys
 import uuid
 from contextlib import ExitStack
-from datetime import UTC, datetime
-from types import SimpleNamespace
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import httpx
@@ -13,12 +13,13 @@ import pytest
 from daimon.core import github_app_session, mcp_vault, memory_resource, sessions
 from daimon.core._models import FeatureValue
 from daimon.core.call_place import CallPlace
-from daimon.core.config import GithubAppSettings
+from daimon.core.config import GithubAppSettings, McpSettings
 from daimon.core.errors import DaimonError
 from daimon.core.features.snapshot import FeaturePlace, place_guardrail
 from daimon.core.github_app_session import AppSessionAccess, AppToken
 from daimon.core.github_requester_access import PermissionCache
 from daimon.core.mcp_identity import RelayBinding
+from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url
 from daimon.core.mux_backend import resource_scope
 from daimon.core.place_decision import Operation, decide_operation
 from daimon.core.scope import ResolvedConfig
@@ -33,7 +34,10 @@ from daimon.core.session_exit import (
 from daimon.core.session_fence_retry import FenceUnavailable, retry_fences
 from daimon.core.session_preparation import SessionOps, _run_replacement, prepare_session_for_turn
 from daimon.core.session_snapshot import SessionSnapshot
+from daimon.core.stores import github_issued_tokens, github_router_sessions
+from daimon.core.stores.agent_memory_stores import get_memory_store_id
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_sessions import get_live_thread_session
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn.admission import Admission
@@ -44,7 +48,7 @@ from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.shared_helpers import vault_obj
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import ma_session
-from pydantic import SecretStr
+from pydantic import HttpUrl, SecretStr
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession, AsyncSessionTransaction, async_sessionmaker
 
@@ -87,11 +91,12 @@ def patch_public_transaction(monkeypatch, fault, armed, faulted, *, enabled):
     monkeypatch.setattr(AsyncSessionTransaction, "__aexit__", fail)
 
 
-def masked_operation(boundary, operation, mask):
+def masked_operation(boundary, operation, mask, http_masks):
     class Mask(httpx.AsyncClient):
         async def __aexit__(self, *triple):
             await super().__aexit__(*triple)
             if triple[0] is not None:
+                http_masks.append("HTTP exit masked error")
                 raise HTTPExitFault("HTTP exit mask") from None
 
     async def run():
@@ -103,6 +108,28 @@ def masked_operation(boundary, operation, mask):
                 await operation()
 
     return run
+
+
+@pytest.mark.parametrize("bounded_engine", [1], indirect=True)
+async def test_creation_boundary_rejects_swallowed_exit(bounded_engine, monkeypatch):
+    source = async_sessionmaker(bounded_engine)
+    fault = ExitFault("creation transaction exit")
+    faulted = []
+    patch_public_transaction(monkeypatch, fault, lambda: True, faulted, enabled=True)
+
+    async def operation(guarded):
+        try:
+            async with guarded.begin() as db:
+                await db.scalar(text("SELECT 1"))
+        except ReleaseFailed:
+            return
+        pytest.fail("the transaction exit did not raise ReleaseFailed")
+
+    with pytest.raises(ExitFault) as caught, creation_sessions(source) as guarded:
+        await operation(guarded)
+    assert caught.value is fault, "the creation boundary must surface the original exit fault"
+    assert faulted == [None], "the transaction must finish before the injected exit fault"
+    assert_permanent(guarded)
 
 
 def app_access():
@@ -147,8 +174,8 @@ async def exercise_helper(
                 )
             )
 
-    target = {"placement_snapshot": 2, "revoke_app_later": 2}.get(helper, 1)
-    checkins, acquisitions, events, returns, orphaned = [], [], [], [], []
+    target = 2 if helper == "placement_snapshot" else 1
+    checkins, acquisitions, events, http_masks, orphaned = [], [], [], [], []
     fault = ExitFault(f"{helper} exit")
     scope = resource_scope(tenant_id=str(tenant), account_id="service")
 
@@ -177,13 +204,11 @@ async def exercise_helper(
         if helper.startswith("placement"):
             caller = CallPlace(tenant, "turn", "discord", "channel", None, None, "test-room")
             operation = Operation("agent-1", "tools", "https://tools.example.test", "search")
-            result = await decide_operation(
-                guarded, caller, operation, clock=lambda: datetime.now(UTC)
-            )
+            await decide_operation(guarded, caller, operation, clock=lambda: datetime.now(UTC))
         elif helper == "guardrail":
-            result = await place_guardrail(guarded, None, FeaturePlace(tenant, "discord"), "spaces")
+            await place_guardrail(guarded, None, FeaturePlace(tenant, "discord"), "spaces")
         elif helper == "open_router":
-            result = await sessions._open_github_router(
+            await sessions._open_github_router(
                 None,
                 session_factory=guarded,
                 tenant_id=tenant,
@@ -194,15 +219,12 @@ async def exercise_helper(
                 scope=scope,
             )
         elif helper == "close_router":
-            result = await sessions._close_github_router_session(guarded, uuid.UUID(int=1))
+            await sessions._close_github_router_session(guarded, uuid.UUID(int=1))
         elif helper == "skill_name":
-            result = await sessions._channel_skill_name(
-                guarded, tenant_id=tenant, skill_id="skill-1"
-            )
+            await sessions._channel_skill_name(guarded, tenant_id=tenant, skill_id="skill-1")
         else:
             async with httpx.AsyncClient(transport=httpx.MockTransport(http)) as client:
-                result = await github_app_session.revoke_app_access(guarded, client, app_access())
-        returns.append(type(result).__name__)
+                await github_app_session.revoke_app_access(guarded, client, app_access())
 
     boundary = ExitStack()
     guarded = boundary.enter_context(creation_sessions(source)) if public_exit else protect(source)
@@ -223,23 +245,13 @@ async def exercise_helper(
         fault_hits = []
         monkeypatch.setattr(exit_class, "__aexit__", fail_exit)
 
-    class MaskingClient(httpx.AsyncClient):
-        async def __aexit__(self, *triple):
-            await super().__aexit__(*triple)
-            if triple[0] is not None:
-                events.append("HTTP exit masked stop")
-                raise HTTPExitFault("HTTP exit")
+    run_operation = masked_operation(boundary, operation, mask, http_masks)
 
     async def run():
         nonlocal active
         active = True
         try:
-            with boundary:
-                if mask:
-                    async with MaskingClient(transport=httpx.MockTransport(http)):
-                        await operation()
-                else:
-                    await operation()
+            await run_operation()
         finally:
             active = False
 
@@ -257,19 +269,20 @@ async def exercise_helper(
         record_property("reclaim", await retire_stranded_record(engine, orphaned[0]))
     result.record(
         record_property,
-        f"helper returned={returns}, checkouts={len(acquisitions)}, "
-        f"check-in callbacks={checkins}, HTTP actions={events}, "
+        f"checkouts={len(acquisitions)}, check-in callbacks={checkins}, provider actions={events}, "
+        f"HTTP masks={len(http_masks)}, "
         f"fixture pool count={stranded}, fresh after fault removal={fresh}",
     )
     if baseline():
         return
-    assert result.status == ("ORDINARY" if baseline() else "STOPPED")
-    assert not returns
-    assert len(acquisitions) == target
-    assert len(events) == (target if helper.startswith("revoke_app") else 0) + int(mask)
+    assert result.status == "STOPPED", result.detail
+    assert len(acquisitions) == target, "no new checkout may follow the failed exit"
+    expected_actions = [("DELETE", "/installation/token")] if helper == "revoke_app" else []
+    assert events == expected_actions, f"unexpected provider actions: {events}"
+    assert len(http_masks) == int(mask), "the HTTP mask must run only when requested"
     if public_exit:
-        assert len(fault_hits) == 1
-        assert result.error is (fault_hits[0] or fault)
+        assert len(fault_hits) == 1, "the intended exit must fail once"
+        assert result.error is (fault_hits[0] or fault), "the original error must survive"
 
 
 @pytest.mark.parametrize("bounded_engine", [1], indirect=True)
@@ -556,19 +569,34 @@ async def test_provider_session_archive_after_failed_registration_exit(
 
 
 async def exercise_registration(
-    engine, monkeypatch, record_property, *, public_exit=False, mask=False
+    engine, monkeypatch, record_property, *, public_exit=False, mask=False, preparation_error=None
 ):
-    """Run the actual creator, App registration store and archive HTTP port."""
+    """Run the creator and fail the router close or App registration exit."""
     source = async_sessionmaker(engine)
-    async with asyncio.timeout(2), source.begin() as setup:
-        tenant = (await make_tenant(setup)).id
+    creator_args = {}
+    if preparation_error is None:
+        async with asyncio.timeout(2), source.begin() as setup:
+            tenant = (await make_tenant(setup)).id
+        agent_id = uuid.UUID(int=42)
+    else:
+        tenant, agent_id = await seed_app_permission_groups(source)
+        async with source.begin() as setup:
+            tenant_row = await get_tenant(setup, tenant)
+            assert tenant_row is not None, "the seeded App grant must have a tenant"
+            account_id = (await make_account(setup, tenant=tenant_row)).id
+        creator_args = {
+            "account_id": account_id,
+            "fernet": make_fernet(),
+            "mcp_settings": McpSettings(
+                public_url=HttpUrl("https://example.test/mcp"), jwt_secret=SecretStr("x" * 32)
+            ),
+            "github_mcp_router": True,
+        }
     boundary = ExitStack()
     guarded = boundary.enter_context(creation_sessions(source)) if public_exit else protect(source)
-    fault = ExitFault("App registration checkin")
+    fault = ExitFault("App registration exit" if preparation_error is None else "router close exit")
     register = sessions.register_app_session_vault
-    sent = []
-    orphaned = []
-    registered = []
+    sent, later_requests, http_masks, orphaned, registered, closed_routers = [], [], [], [], [], []
 
     async def registration(session, **kwargs):
         await register(session, **kwargs)
@@ -590,9 +618,36 @@ async def exercise_registration(
     metadata = {"daimon_tenant": str(tenant)}
     session_id = f"sess_public_{int(mask)}" if public_exit else "sess_1"
     native = ma_session(id=session_id, metadata=metadata).model_dump(mode="json")
+    vault = vault_obj("vlt_test", "example", "2026-04-24T00:00:00Z")
+    public_url = "https://example.test/mcp"
 
     def http(request):
-        sent.append((request.method, request.url.path, engine.pool.checkedout()))
+        method, path = request.method, request.url.path
+        if closed_routers:
+            later_requests.append((method, path))
+        sent.append((method, path, engine.pool.checkedout()))
+        if preparation_error is not None:
+            if (method, path) in {("POST", "/v1/vaults"), ("POST", "/v1/vaults/vlt_test/archive")}:
+                return httpx.Response(200, json=vault)
+            if (method, path) == ("GET", "/v1/vaults/vlt_test/credentials"):
+                return httpx.Response(200, json={"data": [], "next_page": None})
+            if (method, path) == ("POST", "/v1/vaults/vlt_test/credentials"):
+                url = json.loads(request.content)["auth"]["mcp_server_url"]
+                assert url in {public_url, github_router_url(public_url)}, (
+                    "unexpected credential URL"
+                )
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "vcrd_test",
+                        "type": "credential",
+                        "vault_id": "vlt_test",
+                        "auth": {"type": "static_bearer", "mcp_server_url": url},
+                        "created_at": "2026-04-24T00:00:00Z",
+                        "archived_at": None,
+                        "metadata": {},
+                    },
+                )
         if request.method == "POST" and request.url.path in {
             "/v1/sessions",
             f"/v1/sessions/{session_id}/archive",
@@ -616,25 +671,69 @@ async def exercise_registration(
         "finish_app_delivery": returns(None),
         "archive_app_vault": archive_app,
     }
+    if preparation_error is not None:
+        close = github_router_sessions.close_local
+
+        async def close_router(db, *, router_session_id):
+            await close(db, router_session_id=router_session_id)
+            closed_routers.append(router_session_id)
+
+        async def fail_preparation(*args, **kwargs):
+            raise preparation_error
+
+        archive_app = AsyncMock(wraps=sessions.archive_app_vault)
+        del callbacks["effective_app_grant_view"], callbacks["create_session_vault"]
+        callbacks["ensure_agent_mcp_vault"] = fail_preparation
+        callbacks["archive_app_vault"] = archive_app
+        monkeypatch.setattr(github_router_sessions, "close_local", close_router)
     for name, callback in callbacks.items():
         monkeypatch.setattr(sessions, name, callback)
 
     faulted = []
-    patch_public_transaction(monkeypatch, fault, lambda: registered, faulted, enabled=public_exit)
+    patch_public_transaction(
+        monkeypatch, fault, lambda: registered or closed_routers, faulted, enabled=public_exit
+    )
 
     async def operation():
+        server = {"name": "github", "type": "url", "url": GITHUB_COPILOT_MCP_URL}
+        agent = ma_agent(mcp_servers=[server]) if preparation_error is not None else ma_agent()
         async with build_fake_anthropic(http) as client:
             await sessions.create_session(
                 client,
-                agent=ma_agent(),
+                agent=agent,
                 environment=ma_environment(),
                 tenant_id=tenant,
-                agent_uuid=uuid.UUID(int=42),
+                agent_uuid=agent_id,
                 session_factory=guarded,
                 tool_safety=OPEN_TOOL_SAFETY,
+                **creator_args,
             )
 
-    result = await observe(engine, guarded, masked_operation(boundary, operation, mask))
+    result = await observe(engine, guarded, masked_operation(boundary, operation, mask, http_masks))
+    record_property("http_masks", len(http_masks))
+    if preparation_error is not None:
+        cleanup = (archive_app.await_count, later_requests)
+        record_property("app_vault_archives", archive_app.await_count)
+        record_property("later_provider_requests", repr(later_requests))
+        record_property("provider_requests", repr(sent))
+        if baseline():
+            return
+        assert cleanup == (0, []), f"App vault archives and later provider requests: {cleanup}"
+        assert [(method, path) for method, path, _ in sent] == [
+            ("POST", "/v1/vaults"),
+            ("POST", "/v1/vaults/vlt_test/credentials"),
+            ("GET", "/v1/vaults/vlt_test/credentials"),
+            ("POST", "/v1/vaults/vlt_test/credentials"),
+        ], "the App vault and router credential must be created before caller-vault preparation"
+        assert faulted == [None], "the router close transaction must exit before the fault"
+        (router_id,) = closed_routers
+        async with source() as db:
+            record = await github_router_sessions.get(db, router_session_id=router_id)
+        assert record is not None and record.closed_at is not None, "the router close must commit"
+        assert result.status == "STOPPED", result.detail
+        assert result.error is preparation_error, "the original preparation error must survive"
+        assert len(http_masks) == int(mask), "the HTTP mask must run only when requested"
+        return
     if (
         not baseline()
         and (orphaned or faulted)
@@ -761,8 +860,11 @@ async def exercise_vault(
             active = False
 
     event.listen(engine.sync_engine, "before_cursor_execute", before_sql)
+    http_masks = []
     try:
-        result = await observe(engine, guarded, masked_operation(boundary, watched_operation, mask))
+        result = await observe(
+            engine, guarded, masked_operation(boundary, watched_operation, mask, http_masks)
+        )
     finally:
         event.remove(engine.sync_engine, "before_cursor_execute", before_sql)
         if stranded:
@@ -989,6 +1091,74 @@ async def test_guard_remains_closed_inside_recovery(bounded_engine, record_prope
     record_property("detail", " | ".join(observations))
 
 
+async def exercise_app_revocation(engine, failed_on, monkeypatch, record_property, mask):
+    source = async_sessionmaker(engine)
+    agent_id = uuid.uuid4()
+    fernet = make_fernet()
+    tokens = []
+    async with source.begin() as setup:
+        tenant = await make_tenant(setup)
+        for index in (1, 2, 3):
+            row = await github_issued_tokens.create_pending(
+                setup,
+                tenant_id=tenant.id,
+                agent_id=agent_id,
+                session_id="test-session",
+                installation_id=index,
+                repo_ids=[index],
+                permissions={"contents": "read"},
+                grant_versions={f"grant:{index}": 1, f"authorization:{index}": 1},
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+            )
+            token = f"test-token-{index}"
+            await github_issued_tokens.store_token(
+                setup, token_id=row.token_id, token=token, fernet=fernet
+            )
+            tokens.append(AppToken(row.token_id, token, index, (index,), "read", f"TOKEN_{index}"))
+
+    boundary = ExitStack()
+    guarded = boundary.enter_context(creation_sessions(source))
+    requests, bookkeeping, faulted, http_masks = [], [], [], []
+    fault = ExitFault("App token revocation exit")
+    original_begin = guarded.begin
+
+    def begin():
+        bookkeeping.append("revocation transaction")
+        return original_begin()
+
+    def respond(request):
+        requests.append((request.method, request.url.path))
+        return httpx.Response(204)
+
+    patch_public_transaction(
+        monkeypatch, fault, lambda: len(bookkeeping) == failed_on, faulted, enabled=True
+    )
+
+    async def operation():
+        with monkeypatch.context() as patch:
+            patch.setattr(guarded, "begin", begin)
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                await github_app_session.revoke_app_access(
+                    guarded, client, AppSessionAccess((), tuple(tokens), None)
+                )
+
+    result = await observe(engine, guarded, masked_operation(boundary, operation, mask, http_masks))
+    record_property("provider_requests", repr(requests))
+    record_property("bookkeeping_transactions", len(bookkeeping))
+    record_property("http_masks", len(http_masks))
+    if baseline():
+        return
+    delete = ("DELETE", "/installation/token")
+    expected_requests = [delete] if failed_on == 1 else [delete, delete]
+    assert (requests, len(bookkeeping)) == (expected_requests, failed_on), (
+        f"provider requests: {requests}, bookkeeping transaction attempts: {len(bookkeeping)}"
+    )
+    assert faulted == [None], "bookkeeping must complete before the injected exit fault"
+    assert result.status == "STOPPED", result.detail
+    assert result.error is fault, "the original revocation exit fault must survive"
+    assert len(http_masks) == int(mask), "the HTTP mask must run only when requested"
+
+
 @pytest.mark.parametrize("mask", [False, True])
 @pytest.mark.parametrize(
     ("owner", "bounded_engine"),
@@ -1023,6 +1193,20 @@ async def test_real_exit_failure_stops_every_cleanup_owner(
     if owner == "registration":
         await exercise_registration(engine, monkeypatch, record_property, **options)
         return
+    if owner == "close_router":
+        await exercise_registration(
+            engine,
+            monkeypatch,
+            record_property,
+            preparation_error=BodyFault("caller vault preparation"),
+            **options,
+        )
+        return
+    if owner in {"revoke_app", "revoke_app_later"}:
+        await exercise_app_revocation(
+            engine, 1 if owner == "revoke_app" else 2, monkeypatch, record_property, mask
+        )
+        return
     if owner in {"app_vault", "relay_vault"}:
         await exercise_vault(engine, owner, monkeypatch, record_property, **options)
         return
@@ -1039,35 +1223,67 @@ async def test_real_exit_failure_stops_every_cleanup_owner(
     fault = ExitFault(owner)
     events = []
     faulted = []
+    http_masks = []
     if owner == "memory":
         async with source.begin() as setup:
             tenant_id = (await make_tenant(setup)).id
         agent_id = uuid.uuid4()
 
-        async def create(*args, **kwargs):
-            events.append("create memory")
-            return SimpleNamespace(id="memstore_test")
-
-        async def delete(*args, **kwargs):
-            events.append("delete memory")
-
-        monkeypatch.setattr(memory_resource, "create_memory_store", create)
-        monkeypatch.setattr(memory_resource, "delete_memory_store", delete)
+        def respond(request):
+            action = (request.method, request.url.path)
+            if action == ("POST", "/v1/memory_stores"):
+                events.append("create memory")
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "memstore_test",
+                        "type": "memory_store",
+                        "name": "example",
+                        "description": None,
+                        "metadata": {
+                            "daimon_tenant": str(tenant_id),
+                            "daimon_agent": str(agent_id),
+                        },
+                        "created_at": "2026-04-24T00:00:00Z",
+                        "updated_at": "2026-04-24T00:00:00Z",
+                        "archived_at": None,
+                    },
+                )
+            if action == ("DELETE", "/v1/memory_stores/memstore_test"):
+                events.append("delete memory")
+                return httpx.Response(
+                    200, json={"id": "memstore_test", "type": "memory_store_deleted"}
+                )
+            pytest.fail(f"unexpected memory request: {action}")
 
         async def operation():
-            await memory_resource.ensure_memory_store_and_mount(
-                None,
-                factory,
-                tenant_id=tenant_id,
-                agent_id=agent_id,
-                agent_name="example",
-            )
+            async with build_fake_anthropic(respond) as client:
+                await memory_resource.ensure_memory_store_and_mount(
+                    client, factory, tenant_id=tenant_id, agent_id=agent_id, agent_name="example"
+                )
+
+        def armed():
+            return events == ["create memory"]
 
         expected_events = ["create memory"]
     elif owner == "partial_mint":
         tenant_id, agent_id = await seed_app_permission_groups(source)
         monkeypatch.setattr(github_app_session, "build_app_jwt", lambda *_a, **_kw: "fixture")
         fernet = make_fernet()
+        original_error = None
+        mark_revoked = github_app_session.mark_revoked
+
+        async def close_pending(db, *, token_id):
+            nonlocal original_error
+            row = await mark_revoked(db, token_id=token_id)
+            if row.encrypted_token is None:
+                original_error = sys.exception()
+            return row
+
+        monkeypatch.setattr(github_app_session, "mark_revoked", close_pending)
+
+        def armed():
+            return original_error is not None
 
         def respond(request):
             events.append(request.method)
@@ -1075,7 +1291,9 @@ async def test_real_exit_failure_stops_every_cleanup_owner(
                 return httpx.Response(201, json={"token": "token-1"})
             if events == ["POST", "POST"]:
                 return httpx.Response(503)
-            return httpx.Response(204)
+            if (request.method, request.url.path) == ("DELETE", "/installation/token"):
+                return httpx.Response(204)
+            pytest.fail(f"unexpected App request: {request.method} {request.url.path}")
 
         async def operation():
             async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
@@ -1102,29 +1320,46 @@ async def test_real_exit_failure_stops_every_cleanup_owner(
                 raise primary
 
         async def operation():
-            await retry_fences(masked_operation(boundary, fail_fence, mask))
+            await retry_fences(masked_operation(boundary, fail_fence, mask, http_masks))
 
         expected_events = ["fence acquisition"]
 
-    patch_public_transaction(
-        monkeypatch,
-        fault,
-        lambda: events == expected_events,
-        faulted,
-        enabled=True,
-    )
+        def armed():
+            return events == ["fence acquisition"]
+
+    patch_public_transaction(monkeypatch, fault, armed, faulted, enabled=True)
     operation_to_observe = (
-        operation if owner == "fence_retry" else masked_operation(boundary, operation, mask)
+        operation
+        if owner == "fence_retry"
+        else masked_operation(boundary, operation, mask, http_masks)
     )
     result = await observe(engine, factory, operation_to_observe)
-    result.record(record_property, f"owner={owner}; events={events}; fault hits={len(faulted)}")
+    record_property(
+        "fence_actions" if owner == "fence_retry" else "provider_requests", repr(events)
+    )
+    record_property("http_masks", len(http_masks))
     if baseline():
-        assert len(faulted) == 1
+        result.record(record_property)
+        assert len(faulted) == 1, "the intended exit must fail once"
         return
-    assert result.status == "STOPPED" and events == expected_events and len(faulted) == 1
+    if owner == "memory":
+        async with source() as db:
+            binding = await get_memory_store_id(db, tenant_id=tenant_id, agent_id=agent_id)
+        record_property("committed_memory_binding", binding)
+        assert binding == "memstore_test", "an independent read must find the committed binding"
+    assert events == expected_events, f"unexpected actions after database exit: {events}"
+    result.record(record_property)
+    assert result.status == "STOPPED", result.detail
+    assert len(faulted) == 1, "the intended exit must fail once"
+    assert len(http_masks) == int(mask), "the HTTP mask must run only when requested"
     if owner == "fence_retry":
-        assert result.error is primary and isinstance(primary.__cause__, ReleaseFailed)
+        assert result.error is primary and isinstance(primary.__cause__, ReleaseFailed), (
+            "the original fence error must carry the permanent stop"
+        )
     elif owner == "partial_mint":
-        assert isinstance(result.error, github_app_session.GitHubTokenMintUnavailable)
+        assert isinstance(original_error, github_app_session.GitHubTokenMintUnavailable), (
+            "the pending row must be closed while handling the original mint error"
+        )
+        assert result.error is original_error, "the original mint error must survive"
     else:
-        assert result.error is fault
+        assert result.error is fault, "the original memory binding exit fault must survive"
