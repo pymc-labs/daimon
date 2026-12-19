@@ -14,7 +14,7 @@ import uuid
 from collections.abc import Iterable, Sequence
 
 from anthropic import AsyncAnthropic
-from daimon.core.anthropic_guard import require_anthropic
+from daimon.core.anthropic_guard import require_anthropic_key
 from daimon.core.defaults.ma_index import download_skill_version
 from daimon.core.defaults.metadata import strip_tenant_prefix
 from daimon.core.mux_backend import resource_scope
@@ -248,7 +248,7 @@ async def resolve_version(
         return version
     from daimon.core.turn.session_skills import latest_version
 
-    require_anthropic(anthropic)
+    require_anthropic_key(anthropic)
     service = resource_scope(tenant_id=tenant_id)
     return await latest_version(anthropic, service, SkillRef(id=skill_id, source="custom"))
 
@@ -260,7 +260,7 @@ async def download_version(
     version = await resolve_version(
         anthropic, tenant_id=tenant_id, skill_id=skill_id, version=version
     )
-    require_anthropic(anthropic)
+    require_anthropic_key(anthropic)
     service = resource_scope(tenant_id=tenant_id)
     data = await download_skill_version(
         anthropic, skill_id=skill_id, version=version, scope=service

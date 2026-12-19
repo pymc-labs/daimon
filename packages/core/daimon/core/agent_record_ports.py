@@ -4,13 +4,14 @@ A record is Daimon-owned when the tenant's row exists in the Daimon tables; its
 calls never reach Anthropic. Every other id keeps today's Managed Agents request.
 Only Daimon ids (`sh_`, `dm_` prefixes) are looked up, so MA calls add no reads.
 Lists and walks return both sources; with no key they return Daimon only, and every
-Managed Agents call raises `AnthropicUnconfigured`. A self-hosted operation reaches agent and
-environment records like any other; its other ports refuse (`ModelGuardedManagedAgents`).
+Managed Agents call raises `AnthropicUnconfigured`. A self-hosted operation reaches every
+record like any other; its session ports refuse (`ModelGuardedManagedAgents`).
 """
 
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import cast
 from uuid import UUID
 
 from anthropic import AsyncAnthropic
@@ -24,7 +25,10 @@ from daimon.core.anthropic_guard import (
 )
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
 from mux.contracts.ids import Page, PageRequest, ResourceRef, Revision, Scope, SkillRef
-from mux.contracts.ports import Artifacts, Events, Models, Sessions, Skills, Usage
+from mux.contracts.ports import Artifacts, Events, Sessions, Skills, SkillVersions, Usage
+from mux.contracts.ports import MemoryStores as CoreMemoryStores
+from mux.contracts.ports import PlatformExport as CorePlatformExport
+from mux.contracts.ports import Vaults as CoreVaults
 from mux.contracts.receipts import DeletionReceipt, Operation
 from mux.contracts.resources import (
     Agent,
@@ -35,6 +39,8 @@ from mux.contracts.resources import (
     EnvironmentFilter,
     EnvironmentPatch,
     EnvironmentSpec,
+    Skill,
+    SkillVersion,
 )
 from mux.drivers.anthropic import (
     AGENT_VERSIONS_NAMESPACE,
@@ -44,10 +50,15 @@ from mux.drivers.anthropic import (
     AnthropicManagedAgents,
     AnthropicSessionAdmin,
     EnvironmentReads,
+    NativeMemoryStores,
+    NativeSkillVersions,
     NativeSnapshot,
+    PlatformExport,
     ResourceAuthorization,
     ResourceWalk,
     SecretResolver,
+    Vaults,
+    WorkspaceCopy,
 )
 from mux.errors import ProviderError, ScopeViolation
 from mux.profiles.anthropic import ENVIRONMENT_READS_NAMESPACE, RESOURCE_WALK_NAMESPACE
@@ -57,7 +68,21 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 DAIMON_ID_PREFIXES = ("sh_agent_", "sh_env_", "dm_agent_", "dm_env_")
 _DAIMON_CURSOR = "dm:"
 _WALK = (ResourceWalk, RESOURCE_WALK_NAMESPACE, 1)
-_RECORD_PORTS: frozenset[type[object]] = frozenset({AgentVersions, EnvironmentReads, ResourceWalk})
+# Records, not conversations: open in a self-hosted operation, refused only with no key.
+_ROUTED_PORTS: frozenset[type[object]] = frozenset({AgentVersions, EnvironmentReads, ResourceWalk})
+_RECORD_PORTS: frozenset[type[object]] = frozenset(
+    {
+        CoreMemoryStores,
+        NativeMemoryStores,
+        CoreVaults,
+        Vaults,
+        SkillVersions,
+        NativeSkillVersions,
+        CorePlatformExport,
+        PlatformExport,
+        WorkspaceCopy,
+    }
+)
 
 
 def _tenant_scoped(scope: Scope) -> bool:
@@ -398,15 +423,20 @@ class RoutedEnvironments(AnthropicEnvironments):
 
 
 class RoutedResourceWalk:
-    """Agent and environment walks (both sources, when routed).
+    """Agent and environment walks (both sources, when routed); skills walk Anthropic's
+    library, which needs a key (`skill_listing` adds Daimon's catalog)."""
 
-    Skills are listed through `skill_listing`, which reads Anthropic's library and Daimon's
-    catalog together, so this walk carries no skill methods.
-    """
-
-    def __init__(self, agents: AnthropicAgents, environments: AnthropicEnvironments) -> None:
+    def __init__(
+        self,
+        agents: AnthropicAgents,
+        environments: AnthropicEnvironments,
+        native: ResourceWalk,
+        client: AsyncAnthropic,
+    ) -> None:
         self._agents = agents
         self._environments = environments
+        self._native = native
+        self._client = client
 
     def agents(self, scope: Scope, *, filters: AgentFilter) -> AsyncIterator[Agent]:
         return self._agents.walk(scope, filters=filters)
@@ -416,10 +446,21 @@ class RoutedResourceWalk:
     ) -> AsyncIterator[Environment]:
         return self._environments.walk(scope, filters=filters)
 
+    def skill_pages(self, scope: Scope, *, limit: int) -> AsyncIterator[Page[Skill]]:
+        require_anthropic_key(self._client)
+        return self._native.skill_pages(scope, limit=limit)
+
+    def skill_versions(
+        self, scope: Scope, skill_id: str, *, limit: int | None = None
+    ) -> AsyncIterator[SkillVersion]:
+        require_anthropic_key(self._client)
+        return self._native.skill_versions(scope, skill_id, limit=limit)
+
 
 class ModelGuardedManagedAgents(AnthropicManagedAgents):
-    """Managed Agents whose agent and environment records stay reachable in a self-hosted
-    operation; every other port (sessions, events, files, skills, models, usage) refuses."""
+    """Managed Agents whose records (agents, environments, skills, vaults, memory stores)
+    stay reachable in a self-hosted operation; the ports of sessions, their events,
+    files and usage, and the operator's session admin refuse there."""
 
     def __init__(
         self,
@@ -428,8 +469,12 @@ class ModelGuardedManagedAgents(AnthropicManagedAgents):
         authorization: ResourceAuthorization | None = None,
         secrets: SecretResolver | None = None,
     ) -> None:
+        self._ma_client = client
         super().__init__(client, authorization=authorization, secrets=secrets)
-        self._extensions[_WALK] = RoutedResourceWalk(self.agents, self.environments)
+        self._native_walk = cast("ResourceWalk", self._extensions[_WALK])
+        self._extensions[_WALK] = RoutedResourceWalk(
+            self.agents, self.environments, self._native_walk, client
+        )
         self._guard_session_admin = True
 
     def _require_other_ports(self) -> None:
@@ -437,7 +482,9 @@ class ModelGuardedManagedAgents(AnthropicManagedAgents):
 
     def extension[T](self, port: type[T], *, namespace: str, version: int) -> T:
         implementation = super().extension(port, namespace=namespace, version=version)
-        if port not in _RECORD_PORTS:
+        if port in _RECORD_PORTS:
+            require_anthropic_key(self._ma_client)
+        elif port not in _ROUTED_PORTS:
             self._require_other_ports()
         return implementation
 
@@ -469,13 +516,8 @@ class ModelGuardedManagedAgents(AnthropicManagedAgents):
 
     @property
     def skills(self) -> Skills:
-        self._require_other_ports()
+        require_anthropic_key(self._ma_client)
         return super().skills
-
-    @property
-    def models(self) -> Models:
-        self._require_other_ports()
-        return super().models
 
     @property
     def usage(self) -> Usage:
@@ -484,7 +526,7 @@ class ModelGuardedManagedAgents(AnthropicManagedAgents):
 
 
 class RecordRoutedManagedAgents(ModelGuardedManagedAgents):
-    """The MA backend with agent records routed; other ports also refuse with no key.
+    """The MA backend with agent records routed; every Anthropic port refuses with no key.
 
     Create Daimon-owned records with `agents.create_owned` and
     `environments.create_owned`; `create` targets Managed Agents as before.
@@ -502,7 +544,6 @@ class RecordRoutedManagedAgents(ModelGuardedManagedAgents):
         # before any request, so Daimon-owned records work with no Anthropic account.
         if client is None:
             client = AsyncAnthropic(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER, max_retries=0)
-        self._ma_client = client
         super().__init__(client, authorization=authorization, secrets=secrets)
         self.routed_agents = RoutedAgents(
             client, self.account_scope_id, authorization, SelfHostedAgents(records)
@@ -512,7 +553,9 @@ class RecordRoutedManagedAgents(ModelGuardedManagedAgents):
         )
         self.agents = self.routed_agents
         self.environments = self.routed_environments
-        self._extensions[_WALK] = RoutedResourceWalk(self.routed_agents, self.routed_environments)
+        self._extensions[_WALK] = RoutedResourceWalk(
+            self.routed_agents, self.routed_environments, self._native_walk, client
+        )
         self._extensions[(AgentVersions, AGENT_VERSIONS_NAMESPACE, 1)] = self.routed_agents
         self._extensions[(EnvironmentReads, ENVIRONMENT_READS_NAMESPACE, 1)] = (
             self.routed_environments

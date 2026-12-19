@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from datetime import UTC, datetime
 
 import httpx
+import pytest
 from anthropic import AsyncAnthropic
 from daimon.core import agent_github, skill_library, skill_library_files
 from daimon.core.agent_editing import AgentActor, AgentEditDeps
@@ -118,9 +121,11 @@ async def test_a_keyless_install_lists_and_reads_its_library_and_agent_skills(
     assert found is not None and found.id == "sh_skill_lib"
 
 
+@pytest.mark.parametrize("guard", [nullcontext, without_anthropic], ids=["claude", "selfhosted"])
 async def test_a_keyed_install_lists_anthropic_skills_and_keeps_its_row_over_a_copy(
-    db_session_factory: Factory,
+    db_session_factory: Factory, guard: Callable[[], AbstractContextManager[object]]
 ) -> None:
+    """A self-hosted reply on a keyed install reads the library a Claude reply reads."""
     w = await world(db_session_factory)
     title = f"{str(w.tenant)[:8]}-notes"
     await w.catalog.put_library_skill(w.scope, skill_id="sk_1", bundle=notes(), version="1")
@@ -142,9 +147,10 @@ async def test_a_keyed_install_lists_anthropic_skills_and_keeps_its_row_over_a_c
         ),
     )
 
-    rows, truncated = await library_rows(
-        build_fake_anthropic(router.dispatch), db_session_factory, tenant_id=w.tenant
-    )
+    with guard():
+        rows, truncated = await library_rows(
+            build_fake_anthropic(router.dispatch), db_session_factory, tenant_id=w.tenant
+        )
 
     assert not truncated
     assert {(r.id, r.latest_version) for r in rows} == {("sk_1", "3"), ("sh_skill_own", "1")}

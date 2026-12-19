@@ -22,7 +22,7 @@ from daimon.core.agent_identity import queue_agent_face
 from daimon.core.agent_lifecycle import strip_credentialed_mcp_servers
 from daimon.core.agent_ownership import agent_name_lock
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
-from daimon.core.anthropic_guard import require_anthropic
+from daimon.core.anthropic_guard import require_anthropic_key
 from daimon.core.authz import Subject
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.constants import DEFAULT_AGENT_MODEL
@@ -105,7 +105,7 @@ async def convert_agent_to_daimon(
     """
     if not subject.is_admin:
         raise UserFacingError("Only an admin can convert an agent.")
-    require_anthropic(anthropic)
+    require_anthropic_key(anthropic)
     target = await keyless_model(sessionmaker, tenant_id, provider)
     async with agent_name_lock(sessionmaker, tenant_id=tenant_id, name=name):
         tagged = await find_agents_by_daimon_tag(
@@ -217,7 +217,7 @@ async def convert_agent_to_anthropic(
     """
     if not subject.is_admin:
         raise UserFacingError("Only an admin can convert an agent.")
-    require_anthropic(anthropic)
+    require_anthropic_key(anthropic)
     scope = resource_scope(tenant_id=str(tenant_id))
     async with agent_name_lock(sessionmaker, tenant_id=tenant_id, name=name):
         try:

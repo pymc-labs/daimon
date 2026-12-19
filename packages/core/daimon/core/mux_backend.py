@@ -210,8 +210,8 @@ def managed_agents(
 
     With `records`, agent and environment ports serve Daimon-owned records from
     the database and refuse Anthropic only for calls that reach it; `client` may
-    then be None (a keyless install). In a self-hosted operation only agent and
-    environment records reach Anthropic (`ModelGuardedManagedAgents`).
+    then be None (a keyless install). In a self-hosted operation records reach
+    Anthropic and sessions do not (`ModelGuardedManagedAgents`).
     """
     authorization = ResourceAuthorization(scope, resources) if scope is not None else None
     if records is not None:

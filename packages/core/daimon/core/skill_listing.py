@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import SkillListResponse
-from daimon.core.anthropic_guard import anthropic_configured, anthropic_disabled
+from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.defaults.ma_index import list_skills_lenient
 from daimon.core.ma_resolver import ResolverCache, list_skills_lenient_cached
 from daimon.core.skills.selfhosted import is_selfhosted_skill, version_number
@@ -26,8 +26,8 @@ __all__ = ["catalog_only", "catalog_rows", "find_library_row", "library_rows", "
 
 
 def catalog_only(client: AsyncAnthropic | None) -> bool:
-    """Whether Daimon's catalog is the only skill library: no Anthropic key, or none allowed."""
-    return anthropic_disabled() or not anthropic_configured(client)
+    """Whether Daimon's catalog is the only skill library: no Anthropic key."""
+    return not anthropic_configured(client)
 
 
 def reads_catalog(client: AsyncAnthropic | None, skill_id: str) -> bool:
