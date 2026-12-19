@@ -546,18 +546,12 @@ async def test_a_workflow_runs_stored_cost_is_marked_until_its_report_is_read(se
     them, and the report, read by whichever process, makes them exact and unmarked."""
     from daimon.core._models import Tenant, WorkflowAttempt
     from daimon.core.stores import workflow_runs
-    from daimon.testing import workflows as flows
-    from daimon.testing.factories import make_account
+    from daimon.testing.workflows import make_world
     from sqlalchemy import update
 
-    async with sessions.begin() as db:
-        owner = await make_account(db, tenant=await db.get(Tenant, TENANT))
-        await db.execute(
-            update(Tenant).where(Tenant.id == TENANT).values(funding_mode="operator_funded")
-        )
-        spec = flows._spec({"a": {"kind": "agent", "instructions": "x"}}, "a")
-        flow = await flows._publish(db, TENANT, owner.id, spec, None)
-    world = flows.World(sessions, flows.make_settings(), TENANT, owner.id, flow)
+    async with sessions() as db:
+        nodes = {"a": {"kind": "agent", "instructions": "x"}}
+        world = await make_world(db, nodes, "a", tenant=await db.get(Tenant, TENANT))
     run = await world.run()
     claimed = await world.claim(run.id, "a")
     async with sessions.begin() as db:

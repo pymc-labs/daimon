@@ -259,9 +259,11 @@ async def make_world(
     home: str | None = None,
     workspace_id: str | None = None,
     spec_fields: dict[str, Any] | None = None,
+    tenant: Tenant | None = None,
     **settings: Any,  # noqa: ANN401 - WorkflowSettings fields
 ) -> World:
-    tenant = await make_tenant(db_session, platform=platform, workspace_id=workspace_id)
+    """A published workflow of a new owner's, in `tenant` or a new one."""
+    tenant = tenant or await make_tenant(db_session, platform=platform, workspace_id=workspace_id)
     owner = await make_account(db_session, tenant=tenant)
     await db_session.execute(
         update(Tenant).where(Tenant.id == tenant.id).values(funding_mode="operator_funded")
