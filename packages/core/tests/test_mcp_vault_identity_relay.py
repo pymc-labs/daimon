@@ -1253,7 +1253,26 @@ async def test_catalogue_twin_skips_a_double_marked_slot_and_keeps_the_ordinary_
     )
     if case == "withdrawn-wrapper":
         from daimon.core.mcp_tool_annotations import session_relay_token
+        from daimon.core.session_snapshot import DoorMount
 
+        slot = {
+            "name": "item-a",
+            "digest": "digest-1",
+            "local_url": "https://example.org/item-a",
+            "channel_scoped": False,
+            "credential_id": "cred-1",
+            "first_jti": str(uuid.UUID(int=1)),
+        }
+        original = DoorMount.model_validate({
+            "relay_vault_id": vault.id,
+            "slots": [
+                slot,
+                {**slot, "name": "item-b", "local_url": sibling_url,
+                 "credential_id": "cred-2", "first_jti": str(uuid.UUID(int=2))},
+            ],
+        })  # fmt: skip
+        mount = DoorMount.model_validate_json(original.model_dump_json())
+        inputs.update(receiver_vault_id=mount.relay_vault_id, receiver_urls=mount.receiver_urls)
         read_token = session_relay_token(
             client,
             jwt_secret=SecretStr(SECRET.decode()),
