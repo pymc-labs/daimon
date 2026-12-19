@@ -22,6 +22,7 @@ TAKING_FILES = {
     "discord/daimon/adapters/discord/bot.py",
     "discord/daimon/adapters/discord/commands/direct_messages.py",
     "slack/daimon/adapters/slack/app.py",
+    "slack/daimon/adapters/slack/direct_messages.py",
     "teams/daimon/adapters/teams/app.py",
     "web/daimon/adapters/web/turns.py",
 }

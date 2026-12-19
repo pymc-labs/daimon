@@ -30,7 +30,6 @@ ALLOWED: dict[str, tuple[int, str]] = {
     "packages/core/daimon/core/turn/openai_deployment.py": (2, "OpenAI's own turn"),
     "packages/core/daimon/core/turn/gemini_deployment.py": (3, "Gemini's own turn"),
     "packages/core/daimon/core/turn/runtime_defaults.py": (2, "OpenAI and Gemini defaults"),
-    "packages/core/daimon/core/workflows/preflight.py": (1, "refuses self-hosted steps"),
     "packages/adapters/mcp/daimon/adapters/mcp/tools/agents.py": (2, "Claude list; fixed only"),
     "packages/adapters/cli/daimon/adapters/cli/commands/agents.py": (2, "fixed backends only"),
 }
