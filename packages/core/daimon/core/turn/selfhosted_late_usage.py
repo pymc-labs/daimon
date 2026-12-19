@@ -14,8 +14,9 @@ A read that succeeds once the reply could have ended (the setup's deadline plus
 tail is then read to its end. Each read runs in
 the background. A failed read backs off and retries; it gives up a day after the request was
 seen. Both log once, and a request still unknown then bills the estimate it shows
-(`bill_estimate`). A request billed by an estimate that names its generation is read on for
-that day too: the harness reports the gateway's record when it appears, which replaces it.
+(`bill_estimate`). A request billed by an estimate that names its generation is read on
+a little past that day (`SETTLE_GRACE`): the harness reports the gateway's record when it
+appears, which replaces it.
 A turn reading the same session meanwhile records each revision once, and the replay
 cursor only moves forward.
 """
@@ -51,6 +52,10 @@ DELAYS_S = (60.0, 120.0, 240.0, 480.0, 960.0, 1920.0)
 
 #: A request seen this long ago is given up on: logged once, left pending.
 GIVE_UP_AFTER = timedelta(days=1)
+
+#: An estimate awaiting its record is read this long past `GIVE_UP_AFTER`: the harness asks
+#: for the record last a day after the estimate, and a read must follow (`DELAYS_S`).
+SETTLE_GRACE = timedelta(hours=1)
 
 #: The revision of a harness's estimate (`mux.drivers.selfhosted.normalize.usage`).
 ESTIMATE_REVISION = 2
@@ -94,7 +99,10 @@ class SelfhostedRereads:
         """One pass: the reads started, at most `reads` running at once; never waits on one."""
         async with sessionmaker() as db:
             waiting = await contexts.awaited_usage(
-                db, seen_since=now - 2 * self._give_up_after, limit=PASS_ROWS
+                db,
+                seen_since=now - 2 * self._give_up_after,
+                estimated_since=now - self._give_up_after - SETTLE_GRACE,
+                limit=PASS_ROWS,
             )
         listed = {(each.binding_id, each.request_id) for each in waiting}
         self._due = {key: due for key, due in self._due.items() if key in listed}
@@ -104,7 +112,7 @@ class SelfhostedRereads:
             key, seen = (each.binding_id, each.request_id), each.seen_at
             if key in self._tasks or key in self._ended or now - seen < self._take_after:
                 continue
-            if now - seen > self._give_up_after:
+            if now - seen > self._give_up_after + (SETTLE_GRACE if each.estimated else timedelta()):
                 self._ended.add(key)
                 if not each.estimated:  # an estimate whose record never appeared stands
                     log.warning(

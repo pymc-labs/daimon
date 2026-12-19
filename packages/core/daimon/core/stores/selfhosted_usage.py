@@ -488,12 +488,13 @@ class AwaitedUsage:
 
 
 async def awaited_usage(
-    session: AsyncSession, *, seen_since: datetime, limit: int
+    session: AsyncSession, *, seen_since: datetime, estimated_since: datetime, limit: int
 ) -> list[AwaitedUsage]:
     """One per self-hosted binding with a request seen since `seen_since` whose newest
     revision is still unknown and unbilled (its newest such request), one more for its
-    newest whose newest revision is a billed estimate awaiting its record, and each unread
-    tail and unmeasured exempt request marked since; newest first."""
+    newest whose newest revision is a billed estimate awaiting its record, seen since
+    `estimated_since`, and each unread tail and unmeasured exempt request marked since
+    (an estimated one since `estimated_since`); newest first."""
     newer = aliased(AccountingOutbox)
     superseded = (
         select(newer.revision)
@@ -537,6 +538,7 @@ async def awaited_usage(
                     AccountingOutbox.applied_at.is_not(None),
                     estimated,
                     observed["native_meter"]["generation_id"].astext.is_not(None),
+                    seen >= estimated_since,
                 ),
             ),
             ~superseded,
@@ -568,6 +570,10 @@ async def awaited_usage(
             MuxOperation.tenant_id.in_(setup_tenant_ids()),
             MuxOperation.account_id.in_((UNREAD_TAILS, UNMEASURED_EXEMPT)),
             MuxOperation.updated_at >= seen_since,
+            or_(
+                MuxOperation.record["result"]["estimated"].astext.is_distinct_from("true"),
+                MuxOperation.updated_at >= estimated_since,
+            ),
         )
         .order_by(MuxOperation.updated_at.desc())
         .limit(limit)

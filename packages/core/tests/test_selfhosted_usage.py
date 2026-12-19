@@ -1411,7 +1411,12 @@ async def test_a_conversations_cost_follows_its_requests_whichever_process_reads
         ended = await conversations.finish_turn(
             db, **key, turn_id="t1", error=None, cost_usd=None, now=NOW
         )
-        waiting = await contexts.awaited_usage(db, seen_since=NOW - timedelta(days=1), limit=10)
+        waiting = await contexts.awaited_usage(
+            db,
+            seen_since=NOW - timedelta(days=1),
+            estimated_since=NOW - timedelta(days=1),
+            limit=10,
+        )
     assert ended is not None and (ended.cost_usd, ended.cost_estimated) == (
         Decimal("0.001000"),
         True,
@@ -1431,7 +1436,12 @@ async def test_a_conversations_cost_follows_its_requests_whichever_process_reads
     await rereads.wait()
     async with sessions() as db:
         row = await conversations.get(db, **key)
-        waiting = await contexts.awaited_usage(db, seen_since=NOW - timedelta(days=1), limit=10)
+        waiting = await contexts.awaited_usage(
+            db,
+            seen_since=NOW - timedelta(days=1),
+            estimated_since=NOW - timedelta(days=1),
+            limit=10,
+        )
         rows = await usage_events.list_for_tenant(db, tenant_id=TENANT)
     assert row is not None and (row.cost_usd, row.cost_estimated) == (Decimal("0.002700"), False)
     assert waiting == [], "a measured request is read no more"
@@ -1642,7 +1652,12 @@ async def marked(sessions):
 
 async def awaited(sessions, now=NOW):
     async with sessions() as db:
-        found = await contexts.awaited_usage(db, seen_since=now - timedelta(days=2), limit=10)
+        found = await contexts.awaited_usage(
+            db,
+            seen_since=now - timedelta(days=2),
+            estimated_since=now - timedelta(days=1),
+            limit=10,
+        )
     return [(each.request_id, each.estimated) for each in found]
 
 
@@ -1744,3 +1759,44 @@ async def test_a_request_never_reported_is_billed_its_estimate_once(sessions, mo
     late["data"] = {**late["data"], "output_tokens": 40}  # counted from a cut stream
     assert await _replay(sessions, [late], after=1, person="person-a") == 2
     assert await balance(sessions) == Decimal("-0.001500"), "a second estimate adds nothing"
+
+
+async def test_an_estimate_is_read_past_the_harnesss_last_lookup_then_no_more(
+    sessions, monkeypatch
+):
+    """The harness asks for the record last a day after the estimate, so the scheduler reads
+    a little past that; then the estimate leaves the pass, never crowding out an older
+    request still unknown, which is billed its estimate when its wait ends."""
+    from daimon.core.turn import selfhosted_late_usage
+
+    meter = {"request_id": "request-2", "generation_id": "gen-1"}
+    estimate = observation(
+        id="selfhosted:request:request-2",
+        revision=2,
+        estimated=True,
+        native_meter=meter,
+        observed_at=NOW + timedelta(hours=4),
+    )
+    unknown = observation(
+        completeness="unknown",
+        native_meter={"request_id": "request-1", "estimated_input_tokens": 500},
+    )
+    assert await record(sessions, estimate)
+    await record(sessions, unknown)
+    _harness(monkeypatch, [])
+    tried = []
+
+    async def reread(_, waiting, **__):
+        tried.append(waiting.request_id)
+        return True
+
+    monkeypatch.setattr(selfhosted_late_usage, "reread", reread)
+    monkeypatch.setattr(selfhosted_late_usage, "PASS_ROWS", 1)
+    rereads = selfhosted_late_usage.SelfhostedRereads()
+    await rereads.run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(hours=28, minutes=10))
+    await rereads.wait()
+    assert tried == [estimate.id], "read past a day"
+    await rereads.run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(hours=30))
+    assert tried == [estimate.id]
+    assert await pending(sessions) == [], "the older request is billed"
+    assert await balance(sessions) == Decimal("-0.005550")
