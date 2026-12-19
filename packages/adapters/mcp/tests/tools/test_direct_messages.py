@@ -388,7 +388,9 @@ async def test_a_self_hosted_reply_sends_dms_under_its_agents_grant(
     router = MARouter()
     if keyed:
         agent_id = "agent_ada"
-        router.add_agent_list(ma_agent(id=agent_id, name="ada", tenant_id=tenant.id))
+        ada = ma_agent(id=agent_id, name="ada", tenant_id=tenant.id)
+        router.add_agent_list(ada)
+        router.add_agent(ada)
     else:
         spec = AgentSpec(name="ada", model=ModelRef(provider="selfhosted", id="gateway/m"))
         record = await SelfHostedAgents(sessionmaker).create(
