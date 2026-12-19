@@ -61,11 +61,47 @@ async def test_a_command_filling_a_deleted_file_is_stopped_when_the_disk_is_almo
     runtime = context(tmp_path)
     # The count cannot see a deleted file; free space can. Pretend the disk is almost full.
     monkeypatch.setattr(runtime_module, "DISK_RESERVE", max(runtime.disk_free()) + (1 << 30))
+    # Another conversation's command reads all the while the disk fills.
+    reading = context(tmp_path / "other")
+    reader = asyncio.create_task(reading.bash("until [ -e done ]; do sleep 0.05; done; echo read"))
     with pytest.raises(ToolErrorResult) as stopped:
         await runtime.bash("exec 3>f; rm f; while :; do head -c 1M /dev/zero >&3; sleep 0.01; done")
     assert str(stopped.value.output).startswith("The command was stopped. The disk has ")
     assert "kept free, so commands that write are stopped." in str(stopped.value.output)
+    assert not reader.done(), "the command that only reads runs on"
+    (reading.work / "done").touch()
+    assert (await reader).endswith("exit_code=0\nread\n")
     assert "exit_code=0" in await runtime.bash("ls"), "a command that does not write runs"
+
+
+async def test_a_count_that_cannot_finish_says_so_and_no_command_waits_on_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runtime_module, "DISK_COUNT_TIMEOUT", 0)
+    runtime = context(tmp_path)
+    uncounted = "could not be counted (too many files, or folders nested too deep)"
+    assert uncounted in await runtime.bash("echo hi"), "the model is told why nothing is written"
+    with pytest.raises(ToolErrorResult) as refused:
+        await runtime.async_file_operation("write", "a.txt", content="x")
+    assert uncounted in str(refused.value.output)
+    hanging = asyncio.Event()
+
+    async def count(*_: str) -> int | None:
+        await hanging.wait()
+        return None
+
+    monkeypatch.setattr(runtime, "_disk_exec", count)
+    runtime.disk_unmeasured = runtime_module.DISK_CHECK_S
+    async with asyncio.timeout(10):
+        assert "exit_code=0" in await runtime.bash("echo again"), "it never waits on a recount"
+    assert runtime.disk_count is not None and not runtime.disk_count.done(), "which runs on"
+    hanging.set()
+    counted = runtime.disk_count
+    await counted
+    runtime.disk_used, runtime.disk_unmeasured = float(1 << 40), 0.0
+    with pytest.raises(ToolErrorResult):
+        await runtime.async_file_operation("write", "a.txt", content="x")
+    assert runtime.disk_count is counted, "nothing ran since the last count: no recount"
 
 
 async def test_over_the_limit_the_file_tools_read_but_do_not_write(
@@ -104,7 +140,7 @@ async def test_a_setup_is_stopped_by_the_disk_watch_and_files_over_the_limit_are
         await reader.read()  # the clone waits on its proxy until it is stopped
         writer.close()
 
-    async def watch(self: TurnContext, start: float, limit: int) -> str:
+    async def watch(self: TurnContext, start: float, limit: int, _: int | None = None) -> str:
         await asyncio.sleep(0.2)
         return "Over."
 

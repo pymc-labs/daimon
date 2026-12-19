@@ -1,4 +1,5 @@
-"""Count the disk space a conversation's files take, with the tool's file access only."""
+"""Count the disk space a conversation's files take, or what its commands wrote, with the
+tool's file access only."""
 
 from __future__ import annotations
 
@@ -73,6 +74,24 @@ def count(roots: list[str], uid: int) -> int:
     return total
 
 
+def written(sessions: set[int]) -> int:
+    """Bytes the live processes of `sessions` (and the children they reaped) wrote to disk,
+    from `/proc/<pid>/io`; a process it cannot read adds nothing."""
+    total = 0
+    for name in os.listdir("/proc"):
+        if not name.isdecimal():
+            continue
+        try:
+            with open(f"/proc/{name}/stat") as file:
+                session = int(file.read().rpartition(")")[2].split()[3])
+            if session in sessions:
+                with open(f"/proc/{name}/io") as file:
+                    total += sum(int(line[12:]) for line in file if line[:12] == "write_bytes:")
+        except (OSError, ValueError, IndexError):
+            continue
+    return total
+
+
 def _first(info: os.stat_result, linked: set[tuple[int, int]]) -> bool:
     identity = (info.st_dev, info.st_ino)
     found = identity in linked
@@ -92,6 +111,9 @@ def main() -> None:
     uid, isolated, roots = int(sys.argv[1]), sys.argv[2] == "1", sys.argv[3:]
     if isolated:
         isolate_exporter(uid, EXPORT_UID, "disk counter")
+    if roots[:1] == ["--written"]:
+        print(written({int(session) for session in roots[1:]}))
+        return
     _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))  # one open folder per level
     print(count(roots, uid))

@@ -46,6 +46,7 @@ DISK_CHECK_S = 1.0  # command time between two counts of a conversation's files
 DISK_COUNT_TIMEOUT = 120.0
 FILE_MAX = 256 * 1024 * 1024  # the largest file a command writes
 DISK_RESERVE = 1 << 30  # free disk below which a command that writes is stopped
+DISK_WRITE_MIN = 1 << 20  # what a command writes in a second, under the reserve, to be stopped
 # Shared scratch folders of the image: a single-session container lets tools write them.
 SCRATCH = (Path("/tmp"), Path("/var/tmp"), Path("/run/lock"))
 _uid_locks: dict[int, threading.Lock] = {}
@@ -77,9 +78,9 @@ def disk_note(used: float, limit: int) -> str:
     """What the model reads when a conversation's files are at or over their limit."""
     if math.isinf(used):
         return (
-            "This conversation's files could not be counted (a folder nested too deep?), "
-            "so commands can read and delete files but not write them. "
-            "Delete deeply nested folders to continue."
+            "This conversation's files could not be counted (too many files, or folders "
+            "nested too deep), so commands can read and delete files but not write them. "
+            "Delete files or folders you do not need; writing works again once they are counted."
         )
     return (
         f"This conversation's files use {used / 2**20:,.0f} MiB of its {limit >> 20:,} MiB "
@@ -89,7 +90,7 @@ def disk_note(used: float, limit: int) -> str:
 
 
 def disk_full_note(free: int) -> str:
-    """What the model reads when the disk is almost full, whoever filled it."""
+    """What the model reads when its command wrote while the disk was almost full."""
     return (
         f"The disk has {free / 2**20:,.0f} MiB free, under the {DISK_RESERVE >> 20:,} MiB "
         "kept free, so commands that write are stopped. Delete files you do not need to continue."
@@ -230,9 +231,10 @@ class TurnContext:
     parked_call: str | None = None  # the parked call awaiting its decision
     suspended: str | None = None  # the parked call a shutdown stopped: it stays unanswered
     # The conversation's files: bytes at the last count (inf: they could not be counted), the
-    # running count, and command seconds since a count last started.
+    # running count, when it started (loop time), and command seconds since then.
     disk_used: float | None = None
     disk_count: asyncio.Task[float] | None = field(default=None, repr=False)
+    disk_counted_at: float = 0.0
     disk_unmeasured: float = 0.0
     # Clips the model watches this turn, by the marker their message holds: never journaled.
     videos: dict[str, Video] = field(default_factory=dict[str, Video], repr=False)
@@ -435,15 +437,21 @@ class TurnContext:
         """The running count of the conversation's files, or a new one."""
         if self.disk_count is None or self.disk_count.done():
             self.disk_count = asyncio.create_task(self._count_disk())
+            self.disk_counted_at = asyncio.get_running_loop().time()
             self.disk_unmeasured = 0.0
         return self.disk_count
 
     async def disk_usage(self, limit: int) -> float:
-        """The conversation's files in bytes: the last count, or a new one when none ran yet,
-        a second of command time passed since, or a file could not grow by `FILE_MAX`."""
+        """The conversation's files in bytes, by the last count. Commands running for
+        `DISK_CHECK_S` since it began start a recount, as does any command when it left no room
+        for a whole file. Only a first count, or one that may give that room back, is waited
+        for: after a count that failed, commands run on, writing nothing, with `disk_note`."""
         used = self.disk_used
-        if used is None or self.disk_unmeasured >= DISK_CHECK_S or limit - used < FILE_MAX:
-            used = await asyncio.shield(self.count_disk())
+        short = used is not None and limit - used < FILE_MAX
+        if used is None or self.disk_unmeasured >= DISK_CHECK_S or (short and self.disk_unmeasured):
+            counting = self.count_disk()
+            if used is None or (short and not math.isinf(used)):
+                used = await asyncio.shield(counting)
         return used
 
     def disk_free(self) -> list[int]:
@@ -458,12 +466,19 @@ class TurnContext:
         return free
 
     async def _count_disk(self) -> float:
-        """Count in `disk_exec.py` with the tool's file access and its own signal identity."""
-        uid, gid, groups = tool_identity(self.home, self.tool_uid)
+        """The conversation's files in bytes; inf when they could not be counted in time."""
         roots = [self.home / "work", self.home / "tmp"]
-        if uid is not None and os.environ.get("HARNESS_SESSION_MODE", "single") == "single":
+        switched = tool_identity(self.home, self.tool_uid)[0] is not None
+        if switched and os.environ.get("HARNESS_SESSION_MODE", "single") == "single":
             roots.extend(SCRATCH)  # multi-session startup refuses them writable
-        used = math.inf
+        counted = await self._disk_exec(*map(str, roots))
+        self.disk_used = math.inf if counted is None else float(counted)
+        return self.disk_used
+
+    async def _disk_exec(self, *args: str) -> int | None:
+        """Run `disk_exec.py` with the tool's file access and its own signal identity: the
+        number it prints, or None when it fails or takes over `DISK_COUNT_TIMEOUT`."""
+        uid, gid, groups = tool_identity(self.home, self.tool_uid)
         try:
             process = await asyncio.create_subprocess_exec(
                 sys.executable,
@@ -472,7 +487,7 @@ class TurnContext:
                 "daimon_harness.disk_exec",
                 str(os.getuid() if uid is None else uid),
                 "0" if uid is None else "1",
-                *map(str, roots),
+                *args,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
                 user=None if uid is None else 0,
@@ -481,28 +496,25 @@ class TurnContext:
                 env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
             )
         except OSError:
-            self.disk_used = used
-            return used
+            return None
         try:
             async with asyncio.timeout(DISK_COUNT_TIMEOUT):
                 output, _ = await process.communicate()
-            if process.returncode == 0:
-                used = float(int(output))
-        except TimeoutError:
-            pass
+            return int(output) if process.returncode == 0 else None
+        except (TimeoutError, ValueError):
+            return None
         finally:
             if process.returncode is None:
                 process.kill()
                 await process.wait()
-        self.disk_used = used
-        return used
 
-    async def watch_disk(self, start: float, limit: int) -> str:
+    async def watch_disk(self, start: float, limit: int, session: int | None = None) -> str:
         """Watch while a command runs; return why it stops: the conversation's files over
-        `limit` and grown since `start`, or the disk under `DISK_RESERVE` free and filling."""
+        `limit` and grown since `start`, or the disk under `DISK_RESERVE` free and filling as
+        the command's `session` (by default, every process of the conversation) writes."""
         watches = [
             asyncio.create_task(self.watch_count(start, limit)),
-            asyncio.create_task(self.watch_free()),
+            asyncio.create_task(self.watch_free(session)),
         ]
         try:
             done, _ = await asyncio.wait(watches, return_when=asyncio.FIRST_COMPLETED)
@@ -522,15 +534,26 @@ class TurnContext:
                 return disk_note(used, limit)
             pause = max(DISK_CHECK_S, loop.time() - began)
 
-    async def watch_free(self) -> str:
+    async def watch_free(self, session: int | None) -> str:
         """Read free space each second: it sees files the count cannot, such as deleted ones a
-        command still holds open. Under the reserve, a fall of over 1 MiB stops the command."""
-        start = self.disk_free()
+        command still holds open. Under the reserve, a second in which free space fell and the
+        command's own processes wrote over `DISK_WRITE_MIN` stops it; a command that only reads
+        runs on, whoever else fills the disk."""
+        before, written = self.disk_free(), None
         while True:
             await asyncio.sleep(DISK_CHECK_S)
-            for before, free in zip(start, self.disk_free(), strict=True):
-                if free < min(DISK_RESERVE, before - (1 << 20)):
-                    return disk_full_note(free)
+            free = self.disk_free()
+            pairs, before = list(zip(before, free, strict=True)), free
+            if not any(0 < now < DISK_RESERVE for _, now in pairs):  # 0: unread
+                written = None  # counted again from the next second under the reserve
+                continue
+            sessions = self.process_groups if session is None else {session}
+            wrote = await self._disk_exec("--written", *map(str, sessions))
+            filling = [now for was, now in pairs if 0 < now < min(was, DISK_RESERVE)]
+            grew = None if written is None or wrote is None else wrote - written
+            if filling and grew is not None and grew > DISK_WRITE_MIN:
+                return disk_full_note(min(filling))
+            written = wrote
 
     async def bash(self, command: str) -> str:
         uid, gid, groups = tool_identity(self.home, self.tool_uid)
@@ -614,14 +637,16 @@ class TurnContext:
                         await asyncio.wait_for(child.communicate(), timeout=CLEANUP_WAIT_TIMEOUT)
                     self.process_groups.discard(child.pid)
 
-        watch = asyncio.create_task(self.watch_disk(start, limit))
-        watch.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        watch: asyncio.Task[str] | None = None
         began = asyncio.get_running_loop().time()
         stopped: str | None = None
         try:
             child = await asyncio.shield(spawn)
             process = child
             self.process_groups.add(child.pid)
+            # The command's own processes share its session: their writes are what stops it.
+            watch = asyncio.create_task(self.watch_disk(start, limit, child.pid))
+            watch.add_done_callback(lambda done: None if done.cancelled() else done.exception())
             reader = asyncio.create_task(drain())
             try:
                 async with asyncio.timeout(seconds):
@@ -634,8 +659,11 @@ class TurnContext:
             if watch.done():
                 stopped = watch.result()
         finally:
-            watch.cancel()
-            self.disk_unmeasured += asyncio.get_running_loop().time() - began
+            if watch is not None:
+                watch.cancel()
+            # Only what ran after the latest count began can be missing from it.
+            loop_time = asyncio.get_running_loop().time()
+            self.disk_unmeasured += loop_time - max(began, self.disk_counted_at)
             finalization = asyncio.create_task(cleanup())
             interrupted = False
             while not finalization.done():
@@ -651,9 +679,9 @@ class TurnContext:
         output = f"{marker}{tail.decode(errors='replace')}"
         if stopped is not None:
             raise ToolErrorResult(f"The command was stopped. {stopped}\n{output}")
-        if timed_out:
-            raise ToolErrorResult(f"timed out after {seconds:g} s and was stopped\n{output}")
         note = f"{disk_note(start, limit)}\n" if start >= limit else ""
+        if timed_out:
+            raise ToolErrorResult(f"timed out after {seconds:g} s and was stopped\n{note}{output}")
         return f"{note}exit_code={process.returncode}\n{output}"
 
     def stop_processes(self) -> None:
