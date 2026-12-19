@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from secrets import randbits
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -625,3 +626,143 @@ async def test_the_members_intent_swap_reaches_a_real_bots_intents() -> None:
 
     assert bot.intents.members is False, "the real bot no longer asks for the members intent"
     bot.connect.assert_awaited_once()
+
+
+async def _acquired_at(executor: AsyncConnection, /):
+    return await executor.scalar(text("SELECT acquired_at FROM discord_gateway_lease WHERE id = 1"))
+
+
+async def test_reconnect_commits_advance_before_gateway_retake(
+    db_nullpool_engine: AsyncEngine, lock_key: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = db_nullpool_engine
+    await _reset(engine)
+    reached_retake, allow_retake = asyncio.Event(), asyncio.Event()
+    original_scalar = AsyncConnection.scalar
+
+    async def pause_before_retake(self, statement, params=None, **kwargs):
+        if params == {"key": lock_key} and str(statement) == "SELECT pg_try_advisory_lock(:key)":
+            reached_retake.set()
+            await allow_retake.wait()
+        return await original_scalar(self, statement, params, **kwargs)
+
+    async with _process(engine, lock_key, probe_interval_s=60) as (lease, _):
+        await lease.acquire(asyncio.Event())
+        async with engine.connect() as reader:
+            before = await _acquired_at(reader)
+        await _kill_owner_backend(engine, lease.owner_key)
+        async with engine.connect() as candidate:
+            assert await candidate.scalar(
+                text("SELECT pg_try_advisory_lock(:key)"), {"key": lease.owner_key}
+            ), "the replacement owns the worker key"
+            await candidate.commit()
+            monkeypatch.setattr(AsyncConnection, "scalar", pause_before_retake)
+            retake = asyncio.create_task(lease.confirm_after_reconnect(candidate))
+            try:
+                await asyncio.wait_for(reached_retake.wait(), timeout=3)
+                async with engine.connect() as reader:
+                    advanced = await _acquired_at(reader)
+                assert advanced > before, "the advance is committed independently of the retake"
+                assert not await _lock_granted(engine, lock_key), "the gateway lock is still free"
+            finally:
+                allow_retake.set()
+                confirmed = await retake
+            assert confirmed and await _lock_granted(engine, lock_key), "the lock is retaken"
+            async with engine.connect() as reader:
+                assert await _acquired_at(reader) == advanced, (
+                    "the retake matches the committed advance"
+                )
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("DELETE FROM discord_gateway_lease", None),
+        ("UPDATE discord_gateway_lease SET released_at = clock_timestamp()", None),
+        ("UPDATE discord_gateway_lease SET holder_owner_key = 0", None),
+        ("locked", None),
+        (None, "UPDATE discord_gateway_lease SET holder_owner_key = 0"),
+        (None, "UPDATE discord_gateway_lease SET released_at = clock_timestamp()"),
+        (None, "UPDATE discord_gateway_lease SET acquired_at = acquired_at + interval '1 second'"),
+    ],
+    ids=[
+        "absent",
+        "released",
+        "foreign",
+        "locked",
+        "holder-race",
+        "release-race",
+        "acquisition-race",
+    ],
+)
+async def test_reconnect_requires_the_same_unreleased_acquisition(
+    db_nullpool_engine, lock_key, monkeypatch, before, after
+):
+    engine = db_nullpool_engine
+    await _reset(engine)
+    original_scalar = AsyncConnection.scalar
+    async with (
+        _process(engine, lock_key, probe_interval_s=60) as (lease, _),
+        engine.connect() as competitor,
+        engine.connect() as candidate,
+    ):
+        await lease.acquire(asyncio.Event())
+        await _kill_owner_backend(engine, lease.owner_key)
+        assert await candidate.scalar(
+            text("SELECT pg_try_advisory_lock(:key)"), {"key": lease.owner_key}
+        ), "the replacement owns the worker key"
+        await candidate.commit()
+        original_time = await _acquired_at(competitor)
+        if before == "locked":
+            assert await competitor.scalar(
+                text("SELECT pg_try_advisory_lock(:key)"), {"key": lock_key}
+            ), "a second backend owns the gateway key"
+        elif before is not None:
+            await competitor.execute(text(before))
+        await competitor.commit()
+        retakes = []
+
+        async def change_after_retake(self, statement, params=None, **kwargs):
+            result = await original_scalar(self, statement, params, **kwargs)
+            if self is candidate and params == {"key": lock_key}:
+                retakes.append(result)
+                if after is not None:
+                    await competitor.execute(text(after))
+                    await competitor.commit()
+            return result
+
+        monkeypatch.setattr(AsyncConnection, "scalar", change_after_retake)
+        assert not await lease.confirm_after_reconnect(candidate), "reacquisition was invalidated"
+        assert lease.held, "the owner remains responsible for fail-stop cleanup"
+        assert retakes == ([True] if after else [False] if before == "locked" else []), (
+            "the gateway key is attempted only after advancing an unreleased row"
+        )
+        after_time = await _acquired_at(competitor)
+        if after is not None or before == "locked":
+            assert after_time > original_time, "the committed advance survives failure"
+        else:
+            assert after_time == (None if before.startswith("DELETE") else original_time), (
+                "an ineligible row was left alone"
+            )
+
+
+@pytest.mark.parametrize("stage", ["advance", "commit", "retake", "verify"])
+async def test_reconnect_propagates_database_and_commit_failures(stage):
+    from sqlalchemy.exc import SQLAlchemyError
+
+    lease = GatewayLease(1, connection=lambda: None, lock=asyncio.Lock(), lock_key=2)
+    candidate = AsyncMock(spec=AsyncConnection)
+    result = MagicMock()
+    result.scalar_one_or_none.return_value = datetime(2026, 5, 1, tzinfo=UTC)
+    candidate.execute.return_value = result
+    candidate.scalar.side_effect = [True, True]
+    failure = SQLAlchemyError(stage)
+    if stage == "verify":
+        candidate.scalar.side_effect = [True, failure]
+    elif stage == "retake":
+        candidate.scalar.side_effect = failure
+    else:
+        getattr(candidate, {"advance": "execute", "commit": "commit"}[stage]).side_effect = failure
+    with pytest.raises(SQLAlchemyError) as raised:
+        await lease.confirm_after_reconnect(candidate)
+    assert raised.value is failure, "uncertain database outcomes preserve the original error"
