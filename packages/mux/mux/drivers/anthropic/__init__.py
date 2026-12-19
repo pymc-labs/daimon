@@ -87,14 +87,18 @@ from mux.drivers.anthropic.schemas import (
     mcp_permissions,
 )
 from mux.drivers.anthropic.sessions_lifecycle import (
+    SESSION_CREATE_NAMESPACE,
     SESSION_READS_NAMESPACE,
     AnthropicSessions,
     AnthropicWorkspaceTransfer,
     MemoryMount,
+    SessionCreate,
     SessionCreateRequest,
     SessionReads,
+    SessionReceipt,
     SessionResourceConfig,
     SessionWalk,
+    StagedSession,
     WorkspaceTransfer,
 )
 from mux.drivers.anthropic.transport import (
@@ -211,6 +215,10 @@ class AnthropicManagedAgents:
             (UsageWalk, "anthropic.usage_walk", 1): native_usage,
         }
 
+        creation = native_sessions if sessions is None else sessions
+        if isinstance(creation, SessionCreate) and callable(creation.begin_create):
+            self._extensions[(SessionCreate, SESSION_CREATE_NAMESPACE, 1)] = creation
+
     @property
     def sessions(self) -> Sessions:
         return _required(self._sessions, "sessions")
@@ -243,7 +251,7 @@ class AnthropicManagedAgents:
                 "anthropic.model_config",
                 ENVIRONMENT_CONFIG_NAMESPACE,
                 AGENT_CREATE_NULLS_NAMESPACE,
-                "anthropic.session_create",
+                SESSION_CREATE_NAMESPACE,
                 SESSION_RESOURCE_CREATE_NAMESPACE,
                 "anthropic.session_update",
                 "anthropic.session_system_message",
@@ -327,14 +335,18 @@ __all__ = [
     "ResourceAuthorization",
     "ResourceWalk",
     "SecretResolver",
+    "SessionCreate",
     "SessionCreateRequest",
+    "SESSION_CREATE_NAMESPACE",
     "SESSION_READS_NAMESPACE",
     "AGENT_VERSIONS_NAMESPACE",
     "SessionReads",
+    "SessionReceipt",
     "SessionResourceConfig",
     "SessionSend",
     "SessionTools",
     "SessionWalk",
+    "StagedSession",
     "StoreCreate",
     "UNCLASSIFIED_SOURCE_NAMESPACE",
     "UsageWalk",
