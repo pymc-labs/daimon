@@ -1253,6 +1253,63 @@ async def test_personal_consent_callbacks_keep_their_issuing_transaction(persona
         assert denied == {"error": ["access_denied"], "state": ["client-state-19"]}
 
 
+@pytest.mark.parametrize("method", ["GET", "POST"])
+async def test_personal_authorize_transaction_write_failure_returns_server_error(
+    personal_app, db_session, monkeypatch, method
+):
+    from sqlalchemy import text
+
+    build, upstream, _ = personal_app
+    app, oauth, _, _ = build()
+    storage = oauth["discord"]._providers[D19].storage
+    put = storage.put
+    writes = []
+
+    async def unavailable(*args, collection, **kwargs):
+        if collection == "mcp-oauth-transactions":
+            writes.append(collection)
+            raise OSError("private storage details")
+        return await put(*args, collection=collection, **kwargs)
+
+    async with browser(app) as client:
+        client_id = await register(client, "discord")
+        endpoint = "/base/discord/authorize"
+        request = authorization(client_id, D19)
+        fields = {"params" if method == "GET" else "data": request}
+        with monkeypatch.context() as patch:
+            patch.setattr(storage, "put", unavailable)
+            response = await client.request(method, endpoint, **fields)
+        assert response.status_code == 302
+        assert response.headers["cache-control"] == "no-store"
+        callback = urlsplit(response.headers["location"])
+        assert callback._replace(query="").geturl() == REDIRECT
+        assert parse_qs(callback.query, keep_blank_values=True) == {
+            "error": ["server_error"],
+            "error_description": ["An unexpected error occurred"],
+            "state": ["client-state-19"],
+        }
+        assert "private storage details" not in response.headers["location"]
+        assert "private storage details" not in response.text
+        assert writes == ["mcp-oauth-transactions"]
+        assert upstream.requests == []
+        assert (
+            await db_session.scalar(
+                text(
+                    "SELECT count(*) FROM hub_oauth_kv "
+                    "WHERE collection <> 'discord__mcp-oauth-proxy-clients'"
+                )
+            )
+            == 0
+        )
+        recovered = await client.request(method, endpoint, **fields)
+        assert recovered.status_code == 302
+        consent = urlsplit(recovered.headers["location"])
+        assert consent._replace(query="").geturl() == f"{ROOT}/discord/consent"
+        page = await client.get(recovered.headers["location"])
+        assert page.status_code == 200
+        assert upstream.requests == []
+
+
 async def test_transaction_routing_refuses_repeats_conflicts_and_storage_errors(
     personal_app, monkeypatch
 ):
