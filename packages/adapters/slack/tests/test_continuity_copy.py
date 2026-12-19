@@ -361,9 +361,10 @@ async def test_responder_changed_without_handoff_renders_offer_and_does_not_run_
     # lookup resolves the SAME fake agent ("uat-agent") -- this pins the
     # renderer call shape, not a distinct owner name (there is only one
     # agent in this fake).
+    # A self-hosted turn names its previous agent too.
     assert shown_text(body) == render_responder_changed_without_handoff(
         new_responder="uat-agent",
-        owner="the previous agent" if selfhosted else "uat-agent",
+        owner="uat-agent",
         channel=f"<#{channel}>",
         offer_button=True,
     )

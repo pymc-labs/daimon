@@ -132,7 +132,7 @@ from daimon.core.agent_identity import (
     resolve_agent_identity,
 )
 from daimon.core.agent_pins import agent_pin_names
-from daimon.core.anthropic_guard import guard_selfhosted_channel
+from daimon.core.anthropic_guard import AnthropicDisabled, guard_selfhosted_channel
 from daimon.core.anthropic_spend import spend_limit_error
 from daimon.core.audience_refusal import AUDIENCE_CONTAINED, AUDIENCE_UNCONFIRMED
 from daimon.core.authz import build_agent_ref
@@ -565,7 +565,7 @@ async def _resolve_agent_display_name(
     """
     try:
         agents = await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=records)
-    except _anthropic.APIError:
+    except (_anthropic.APIError, AnthropicDisabled):
         return "the previous agent"
     for candidate in agents:
         if candidate.id == ma_agent_id:
@@ -6480,17 +6480,12 @@ class DaimonBot(commands.Bot):
             # binding authorized this responder change (a handoff would have
             # resolved via config.thread_binding_kind == "handoff" instead),
             # so the copy offers the handoff rather than describing an error.
-            owner_name = "the previous agent"
-            if (
-                admission.backend_revision is None
-                or admission.backend_revision.backend != "selfhosted"
-            ):
-                owner_name = await _resolve_agent_display_name(
-                    self.runtime.anthropic,
-                    tenant_id=tenant_id,
-                    ma_agent_id=error.source_agent_id,
-                    records=self.runtime.sessionmaker,
-                )
+            owner_name = await _resolve_agent_display_name(
+                self.runtime.anthropic,
+                tenant_id=tenant_id,
+                ma_agent_id=error.source_agent_id,
+                records=self.runtime.sessionmaker,
+            )
             error_text = render_error(
                 error,
                 request_id=generate_request_id(),

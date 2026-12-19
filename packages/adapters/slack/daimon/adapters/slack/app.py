@@ -264,7 +264,7 @@ from daimon.core.agent_identity import (
     is_builtin_agent,
     resolve_agent_identity,
 )
-from daimon.core.anthropic_guard import guard_selfhosted_channel
+from daimon.core.anthropic_guard import AnthropicDisabled, guard_selfhosted_channel
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_budget_notice import run_budget_alert_poller
 from daimon.core.channel_listing import run_channel_listing
@@ -2966,18 +2966,14 @@ class SlackApp:
                 # failing the whole explanation.
                 owner_name = "the previous agent"
                 try:
-                    if (
-                        admission.backend_revision is None
-                        or admission.backend_revision.backend != "selfhosted"
-                    ):
-                        owner_agent = await retrieve_agent(
-                            self.runtime.anthropic,
-                            error.source_agent_id,
-                            scope=resource_scope(tenant_id=str(tenant_id)),
-                            records=self.runtime.sessionmaker,
-                        )
-                        owner_name = owner_agent.name
-                except (anthropic.APIStatusError, ScopeViolation):
+                    owner_agent = await retrieve_agent(
+                        self.runtime.anthropic,
+                        error.source_agent_id,
+                        scope=resource_scope(tenant_id=str(tenant_id)),
+                        records=self.runtime.sessionmaker,
+                    )
+                    owner_name = owner_agent.name
+                except (anthropic.APIStatusError, ScopeViolation, AnthropicDisabled):
                     pass
                 explanation = render_responder_changed_without_handoff(
                     new_responder=admission.agent.name,

@@ -254,7 +254,7 @@ async def test_a_channel_click_without_its_notice_writes_nothing(
     assert responder is None, "no binding was written"
 
 
-async def test_selfhosted_mismatch_uses_generic_owner_without_anthropic(
+async def test_selfhosted_mismatch_names_the_previous_agent_without_anthropic(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     from dataclasses import replace
@@ -276,10 +276,13 @@ async def test_selfhosted_mismatch_uses_generic_owner_without_anthropic(
         source_agent_id="sh_old",
         destination_agent_id="sh_new",
     )
-    text, actions = await teams._refusal(  # pyright: ignore[reportPrivateUsage]
-        mismatch, ma_agent(name="New agent"), direct_chat=False, tenant_id=TENANT, selfhosted=True
-    )
-    assert "the previous agent" in text
+    with patch.object(
+        app_module, "retrieve_agent", AsyncMock(return_value=ma_agent(name="Old agent"))
+    ):
+        text, actions = await teams._refusal(  # pyright: ignore[reportPrivateUsage]
+            mismatch, ma_agent(name="New agent"), direct_chat=False, tenant_id=TENANT
+        )
+    assert "Old agent" in text
     assert len(actions) == 1, "a self-hosted conversation is handed over as any other"
 
 

@@ -107,7 +107,7 @@ from daimon.adapters.teams.thread_reader import ThreadReader
 from daimon.adapters.teams.tool_confirmation import TeamsConfirmationCards
 from daimon.adapters.teams.turn_hooks import turn_hooks
 from daimon.core.agent_identity import identity_enabled_for, is_builtin_agent
-from daimon.core.anthropic_guard import guard_selfhosted_channel
+from daimon.core.anthropic_guard import AnthropicDisabled, guard_selfhosted_channel
 from daimon.core.authz import Action, authorize, build_subject, build_turn_place
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_budget_notice import run_budget_alert_poller
@@ -1986,7 +1986,6 @@ class TeamsApp:
         *,
         direct_chat: bool,
         tenant_id: uuid.UUID,
-        selfhosted: bool = False,
     ) -> tuple[str, tuple[ExecuteAction, ...]]:
         """The notice for a refused bind, and the Hand over button when the agent changed."""
         name = agent.name
@@ -1995,16 +1994,15 @@ class TeamsApp:
         if isinstance(error, SessionBusyError):
             return render_current_work_must_finish(name, handoff=True), ()
         owner = "the previous agent"
-        if not selfhosted:
-            with contextlib.suppress(anthropic.APIStatusError, ScopeViolation):
-                owner = (
-                    await retrieve_agent(
-                        self.runtime.anthropic,
-                        error.source_agent_id,
-                        scope=resource_scope(tenant_id=str(tenant_id)),
-                        records=self.runtime.sessionmaker,
-                    )
-                ).name
+        with contextlib.suppress(anthropic.APIStatusError, ScopeViolation, AnthropicDisabled):
+            owner = (
+                await retrieve_agent(
+                    self.runtime.anthropic,
+                    error.source_agent_id,
+                    scope=resource_scope(tenant_id=str(tenant_id)),
+                    records=self.runtime.sessionmaker,
+                )
+            ).name
         text = render_responder_changed_without_handoff(
             new_responder=name,
             owner=owner,
@@ -2056,10 +2054,6 @@ class TeamsApp:
                 admission.agent,
                 direct_chat=inbound.kind == "dm",
                 tenant_id=tenant_id,
-                selfhosted=(
-                    admission.backend_revision is not None
-                    and admission.backend_revision.backend == "selfhosted"
-                ),
             )
             await lifecycle.close_with_notice(
                 text, actions=actions, error=isinstance(error, SessionPreparationFailed)
