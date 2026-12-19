@@ -231,12 +231,14 @@ async def budget(ctx: CaseContext) -> None:
 
 async def workers(ctx: CaseContext) -> None:
     """``delegate`` runs each task as a worker thread, two at once, and returns the answers to
-    the main one. Each worker's answer is scripted by its task, as they may ask in any order."""
+    the main one. Each worker's answer is scripted by its task, as they may ask in any order.
+    Each turn's tasks are new: the next turn's main request carries the last one's as history."""
     opened = "open_events" in (await ctx.client.health()).capabilities
-    first, second = f"ANSWER-ONE-{uuid4().hex[:8]}", f"ANSWER-TWO-{uuid4().hex[:8]}"
-    tasks = ["look into the first thing", "look into the second thing"]
     delegate = ctx.tool("delegate")
     for open_events in (True, False) if opened else (False,):
+        tag = uuid4().hex[:8]
+        first, second = f"ANSWER-ONE-{tag}", f"ANSWER-TWO-{tag}"
+        tasks = [f"look into the first thing {tag}", f"look into the second thing {tag}"]
         ctx.script(
             call_tool(delegate, {"tasks": tasks}, call_id="fan-out"),
             say(first, when=tasks[0]),
