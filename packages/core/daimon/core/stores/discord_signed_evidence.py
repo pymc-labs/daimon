@@ -36,7 +36,8 @@ class EvidenceRefusal(Enum):
 _OWNER_LOCKS = text("""
     SELECT current_setting('transaction_isolation') = 'read committed' AND EXISTS (
         SELECT pid FROM pg_locks
-        WHERE locktype = 'advisory' AND mode = 'ExclusiveLock' AND granted AND objsubid = 1
+        WHERE pid IS NOT NULL AND locktype = 'advisory'
+          AND mode = 'ExclusiveLock' AND granted AND objsubid = 1
           AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
           AND (classid, objid) IN (
               (CAST(:gateway_high AS oid), CAST(:gateway_low AS oid)),
