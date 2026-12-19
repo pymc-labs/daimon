@@ -48,9 +48,9 @@ from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHosted
 from daimon.core.stores.turn_usage import list_turn_usage
 from daimon.core.turn import steering
 from daimon.core.turn.errors import AdmissionDenied
-from daimon.core.turn.notices import lost_files_copy
+from daimon.core.turn.notices import lost_files_copy, render_termination_notice
 from daimon.core.turn.steering import Attached
-from daimon.core.turn.termination import TerminationReason
+from daimon.core.turn.termination import TerminationReason, termination_reason
 from daimon_harness import relay, workspace_archive
 from mux.contracts.ids import SkillRef
 from mux.contracts.resources import AgentPatch, ToolSpec
@@ -248,9 +248,11 @@ def journaled(e2e: E2E, kind: str) -> list[dict[str, Any]]:
     return [event for body in bodies if (event := json.loads(body))["type"] == kind]
 
 
-async def test_a_harness_restart_mid_reply_shows_it_stopped_and_bills_once(e2e: E2E) -> None:
-    """The journal ends the turn interrupted: the person sees the card of a stopped reply,
-    as on a Claude agent, not an error, and the request it made is billed once."""
+async def test_a_harness_restart_mid_reply_fails_it_with_the_usual_notice_and_bills_once(
+    e2e: E2E,
+) -> None:
+    """The journal ends the turn interrupted, unasked: the reply fails with the notice a
+    provider failure shows, never a finished answer or a Stop, and its request bills once."""
     e2e.pi.script([PROMPT, ASK, {"expect": "steer"}])
     e2e.gateway.script([say("Working", usage=Usage(input_tokens=1000, output_tokens=200))])
 
@@ -261,10 +263,10 @@ async def test_a_harness_restart_mid_reply_shows_it_stopped_and_bills_once(e2e: 
     await e2e.start_harness()
     reply = await running
 
-    assert reply.outcome.state.error is None
-    assert [state.termination for state in reply.lifecycle.terminal_success] == [
-        TerminationReason.INTERRUPTED
-    ]
+    [(state, error)] = reply.lifecycle.terminal_failures
+    notice = render_termination_notice(termination_reason(error), state=state)
+    assert notice is not None and notice.title == "Daimon's AI service failed on this reply."
+    assert not reply.lifecycle.terminal_success
     assert len(e2e.gateway.requests) == 1
     assert [c["type"] for c in e2e.pi.records("command")].count("prompt") == 1
     [debit] = await e2e.ledger()

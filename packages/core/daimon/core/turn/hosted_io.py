@@ -303,6 +303,8 @@ class HostedTurnIO:
         self._displayed: dict[str, str] = {}
         self._terminal: str | None = None
         self._terminated = False
+        #: Daimon asked this root to stop; an interrupted end nobody asked for failed.
+        self._stop_asked = False
 
     # -- hooks -----------------------------------------------------------------
 
@@ -421,7 +423,7 @@ class HostedTurnIO:
             payload = TurnEndedPayload.model_validate(event.payload)
             self._check_terminal(event)
             self._terminal = payload.outcome
-            if payload.outcome == "errored":
+            if self._failed(payload.outcome):
                 # accept_record durably journals this root before display.
                 # An SDK retries_exhausted idle is not a foreign failure.
                 raise self._root_error(payload.native_reason)
@@ -434,6 +436,11 @@ class HostedTurnIO:
                 self._displayed[display.id] = encoded
                 frames.append(TurnEvent(display, event))
         return frames
+
+    def _failed(self, outcome: str) -> bool:
+        """An errored root, or one interrupted that Daimon never asked to stop (its host
+        restarted): the reply fails with the usual notice, never reads as finished or Stopped."""
+        return outcome == "errored" or (outcome == "interrupted" and not self._stop_asked)
 
     async def end_stream(self) -> bool:
         if self._terminal is not None or self._terminated:
@@ -618,7 +625,7 @@ class HostedTurnIO:
             # Replay DTOs alone cannot carry a foreign terminal outcome into
             # the legacy finalizer. Use its existing explicit failure/interrupt
             # paths; neither retries delivery or sends another cancel.
-            if "errored" in outcomes:
+            if any(self._failed(outcome) for outcome in outcomes):
                 raise self._root_error(
                     next(
                         (
@@ -697,6 +704,7 @@ class HostedTurnIO:
         return False
 
     async def interrupt(self, *, timeout_s: float) -> StopObservation:
+        self._stop_asked = True
         deadline = datetime.now(UTC) + timedelta(seconds=_timeout(timeout_s))
         label = self.codec.label
         try:
@@ -931,7 +939,6 @@ class SelfHostedTurnIO(HostedTurnIO):
         #: A worker's approval as the reply shows it, to its thread and own call id.
         self._worker_calls: dict[str, tuple[str, str]] = {}
         self._after = 0
-        self._stop_asked = False
 
     async def _history(self) -> list[Event]:
         # A single model turn can exceed thousands of journal records. Advance
@@ -969,10 +976,6 @@ class SelfHostedTurnIO(HostedTurnIO):
         await super().send(events)
         if (reply := steering.current.get()) is not None:
             reply.open(self._session.id, self._steer, self._end)
-
-    async def interrupt(self, *, timeout_s: float) -> StopObservation:
-        self._stop_asked = True
-        return await super().interrupt(timeout_s=timeout_s)
 
     async def _end(self) -> None:
         """End this reply's turn, which nobody reads any more, unless it ended or its own

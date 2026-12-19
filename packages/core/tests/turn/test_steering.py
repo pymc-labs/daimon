@@ -269,8 +269,11 @@ async def test_a_selfhosted_reply_steers_into_its_own_turn_only(monkeypatch):
     async def accepted(self, *args, **kwargs):
         pass
 
+    async def stop_asked(self, **kwargs):  # the real stop marks it asked first
+        self._stop_asked = True
+
     monkeypatch.setattr(HostedTurnIO, "send", accepted)
-    monkeypatch.setattr(HostedTurnIO, "interrupt", accepted)
+    monkeypatch.setattr(HostedTurnIO, "interrupt", stop_asked)
     scope = Scope(tenant_id="t", account_id="a", principal_id="p", authorization_id="z")
     backend = SimpleNamespace(
         events=Events(), capabilities=lambda: SimpleNamespace(profile_id="selfhosted.loop")

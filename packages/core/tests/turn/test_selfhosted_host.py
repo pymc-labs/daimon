@@ -1410,7 +1410,9 @@ async def test_production_shell_admits_before_http_records_and_revokes(
     else:
         from daimon.core.turn.termination import TerminationReason
 
-        assert outcome.state.termination is TerminationReason.INTERRUPTED
+        # The harness ended the turn on its restart, unasked: it failed, it was not stopped.
+        assert outcome.state.termination is TerminationReason.UPSTREAM
+        assert outcome.state.error is not None
     observations = await prepared.backend.usage.reconcile(SCOPE, prepared.session_ref)
     assert len(observations) == 1
     await prepared._record(observation=observations[0])
