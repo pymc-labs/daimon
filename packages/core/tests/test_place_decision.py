@@ -15,7 +15,7 @@ import asyncio
 import dataclasses
 import pickle
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -297,7 +297,7 @@ async def test_a_room_turn_is_placed_with_every_field_read_in_one_snapshot(
     assert isinstance(found, Placed), found
     assert (found.classification, found.room_claim) == ("space", "team")
     assert [s.name for s in found.spaces] == [WORKSPACE]
-    assert found.spaces[0].settings is Unknown.NOT_COLLECTED
+    assert found.spaces[0].settings is None
     assert (found.destination.platform, found.destination.room) == ("discord", GENERAL)
     assert found.destination.thread is None
     assert found.person is not None and found.person.account == world.account
@@ -939,19 +939,31 @@ async def test_a_caller_cancelled_mid_read_is_cancelled_and_the_next_read_recove
 # ---- What a decision is ---------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("configured", [False, True], ids=["workspace", "selected-block"])
 async def test_a_decision_is_an_ordinary_frozen_value_holding_nothing_to_resolve_from(
-    world: World, committing_sessionmaker: Sessions
+    world: World, committing_sessionmaker: Sessions, configured: bool
 ) -> None:
     """Frozen and slotted, made of tuples, strings, numbers and enums: no mapping, list,
     set, `Place`, `Spaces` or `Standing`. Copies and pickles are equal values; that is all
     they are (what a made one can do is tested where the claim is signed)."""
-    await _on(
-        committing_sessionmaker, world,
-        _rule(world.tenant_id, world.workspace, "tools/delete", "deny"),
-    )  # fmt: skip
-    found = await _decide(committing_sessionmaker, world.turn)
+    if configured:
+        caller = await _receiver_place(
+            world, committing_sessionmaker, "member", attached={"tools": {"enabled": False}}
+        )
+        async with committing_sessionmaker.begin() as s:
+            north = named_space_id(world.tenant_id, "north")
+            s.add(_rule(world.tenant_id, north, "tools/delete", "deny"))
+    else:
+        await _on(
+            committing_sessionmaker, world,
+            _rule(world.tenant_id, world.workspace, "tools/delete", "deny"),
+        )  # fmt: skip
+        caller = world.turn
+    found = await _decide(committing_sessionmaker, caller)
     nowhere = await _decide(committing_sessionmaker, CallPlace.unknown(world.tenant_id))
     assert isinstance(found, Placed) and isinstance(nowhere, Unplaced), (found, nowhere)
+    if configured:
+        assert found.spaces[0].settings == '{"enabled":false}'
 
     def held(value: object) -> None:
         assert not isinstance(value, dict | list | set | Place | Spaces | Standing), value
@@ -979,7 +991,7 @@ async def _receiver_place(
     committing_sessionmaker: Sessions,
     case: str,
     *,
-    attached: tuple[str, ...] = ("tools",),
+    attached: tuple[str, ...] | Mapping[str, object] = ("tools",),
 ) -> CallPlace:
     team, other = "710000000000000001", "710000000000000004"
     thread_id = "720000000000000004"
@@ -996,7 +1008,9 @@ async def _receiver_place(
     if case == "empty":
         members = ()
     facts = dataclasses.replace(FACTS, roles=roles, channels=channels, members=members)
-    north = {"member_roles": [team], "rooms": [GENERAL], "mcp_servers": list(attached)}
+    north = {"member_roles": [team], "rooms": [GENERAL], "mcp_servers": attached}
+    if isinstance(attached, Mapping):
+        north["meetings"] = ["old-setting"]
     if case == "guest":
         north.update(member_roles=[other], guest_roles=[team])
     if case == "non_internal_viewer":
@@ -1037,6 +1051,34 @@ async def _receiver_place(
         public_thread=in_thread,
         held=None if case == "wrong_parent" else GENERAL,
     )
+
+
+async def test_placement_carries_only_the_selected_attachment_settings(
+    world: World, committing_sessionmaker: Sessions
+) -> None:
+    caller = await _receiver_place(
+        world,
+        committing_sessionmaker,
+        "member",
+        attached={
+            "tools": {"scope": ["north"], "enabled": False},
+            "archive": {"scope": ["other"]},
+            "empty": {},
+        },
+    )
+    for server, expected in (
+        ("tools", '{"enabled":false,"scope":["north"]}'),
+        ("archive", '{"scope":["other"]}'),
+        ("empty", "{}"),
+        ("missing", None),
+    ):
+        operation = dataclasses.replace(OPERATION, server=server)
+        found = await _decide(committing_sessionmaker, caller, operation)
+        assert isinstance(found, Placed), found
+        (opened,) = found.spaces
+        assert opened.name == "north"
+        assert set(opened.servers) == {"tools", "archive", "empty"}
+        assert opened.settings == expected
 
 
 @pytest.mark.parametrize(

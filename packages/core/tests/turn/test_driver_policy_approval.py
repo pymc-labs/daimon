@@ -42,6 +42,9 @@ from daimon.testing.turn_fakes import FakeAnthropic, RecordingLifecycle, YieldEv
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .conftest import (
+    CancelMode,
+    TurnCancelProbe,
+    future_deadline,
     make_agent_message,
     make_end_turn,
     make_mcp_tool_result,
@@ -1235,6 +1238,120 @@ def _confirmation_at_stop(replay=False):
         [YieldEvent(make_status_idle(event_id="ack", stop_reason=make_end_turn()))]
     )
     return fa
+
+
+@pytest.mark.parametrize("replay", [False, True])
+async def test_ceiling_at_gate_waiter_cleanup_sends_no_confirmation(
+    turn_cancel_probe: TurnCancelProbe, replay: bool
+) -> None:
+    probe = turn_cancel_probe
+    fake = _confirmation_at_stop(replay)
+    lifecycle = RecordingLifecycle()
+    gates: list[int] = []
+    retired: list[str] = []
+
+    async def gate() -> None:
+        gates.append(len(gates) + 1)
+
+    async def retire() -> None:
+        retired.append("tu_write")
+
+    async def decide(_call: ToolCall) -> ToolConfirmationResult:
+        return ToolConfirmationResult(allow=True, retire_unsent=retire)
+
+    def select(name, task):
+        if name == "turn.gate_cancel_waiter":
+            probe.arm(task, mode="driver")
+            cancel = task.cancel
+
+            def check_gate_finished(*args, **kwargs):
+                assert gates == [1, 2]
+                return cancel(*args, **kwargs)
+
+            probe.monkeypatch.setattr(task, "cancel", check_gate_finished)
+
+    probe.install_timers()
+    probe.install_tasks(select)
+    with driver.unattended_sends(gate):
+        async with asyncio.timeout(5):
+            state = await run_turn_on_leg(
+                fake,
+                lifecycle=lifecycle,
+                tool_confirmation=PolicyApproval(decide=decide),
+                deadline=future_deadline(),
+            )
+    assert _confirmations(fake) == []
+    probe.assert_ceiling(state, lifecycle)
+    assert gates == [1, 2]
+    assert retired == ["tu_write"]
+    events = fake.beta.sessions.events
+    assert [event["type"] for _, batch in events.sent_events for event in batch] == [
+        "user.message",
+        "user.interrupt",
+    ]
+    assert events.streams and all(stream.closed for stream in events.streams)
+    probe.assert_join()
+    await probe.assert_clean()
+
+
+@pytest.mark.parametrize("mode", ["parent", "driver"])
+async def test_parent_cancel_during_setup_stop_join_gate(
+    turn_cancel_probe: TurnCancelProbe, mode: CancelMode
+) -> None:
+    probe = turn_cancel_probe
+    fake = _confirmation_at_stop()
+    lifecycle = RecordingLifecycle()
+    stop = asyncio.Event()
+    gates: list[int] = []
+    gate_cancelled = asyncio.Event()
+    retired: list[str] = []
+
+    async def gate() -> None:
+        gates.append(len(gates) + 1)
+        if gates == [1]:
+            return
+        stop.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            gate_cancelled.set()
+
+    async def retire() -> None:
+        retired.append("tu_write")
+
+    async def decide(_call: ToolCall) -> ToolConfirmationResult:
+        return ToolConfirmationResult(allow=True, retire_unsent=retire)
+
+    def select(name, task):
+        if name == "turn.confirmation_gate":
+            probe.arm(task, mode=mode)
+
+    probe.install_timers()
+    probe.install_tasks(select)
+    with driver.unattended_sends(gate):
+        attempt = run_turn_on_leg(
+            fake,
+            lifecycle=lifecycle,
+            cancel=stop,
+            tool_confirmation=PolicyApproval(decide=decide),
+            deadline=future_deadline() if mode == "driver" else None,
+        )
+        if mode == "parent":
+            await probe.assert_outside_cancel(attempt, lifecycle)
+        else:
+            async with asyncio.timeout(5):
+                probe.assert_ceiling(await attempt, lifecycle)
+    assert gates == [1, 2] and gate_cancelled.is_set()
+    assert retired == ["tu_write"]
+    assert _confirmations(fake) == []
+    events = fake.beta.sessions.events
+    assert [event["type"] for _, batch in events.sent_events for event in batch] == [
+        "user.message",
+        "user.interrupt",
+    ]
+    assert events.streams and all(stream.closed for stream in events.streams)
+    probe.assert_join(mode=mode)
+    await probe.assert_clean()
 
 
 @contextmanager
