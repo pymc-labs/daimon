@@ -2222,7 +2222,11 @@ async def test_a_chat_turn_sends_mcp_context_in_front_of_the_message(
         deps=deps,
         admission=_admission(
             account_id=account.id,
-            agent=ma_agent(id="ag_1", tenant_id=tenant.id),
+            agent=ma_agent(
+                id="ag_1",
+                tenant_id=tenant.id,
+                mcp_servers=[{"type": "url", "name": "crm", "url": "https://crm.example/mcp"}],
+            ),
             env=ma_environment(id="env_1", tenant_id=tenant.id),
         ),
         tenant_id=tenant.id,
