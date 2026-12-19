@@ -40,6 +40,7 @@ def _settings(*, mixed: bool = False, with_signer: bool = False) -> Settings:
         "issuer": "daimon",
         "audience": "orchard-ledger",
         "workspaces": ["discord:1"],
+        "agents": ["example-agent"],
         "door": {"tools": [["summary", "read"]]},
     }
     ordinary = (
@@ -432,3 +433,110 @@ async def test_stored_alias_direct_address_has_no_receiver_authority(
         {"stage": "document", "code": "no_document"},
     )
     assert executions == 0
+
+
+async def test_registered_receiver_credential_is_refused_at_existing_http_and_file_entrances(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime
+    from uuid import uuid4
+
+    from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
+    from daimon.core import bundle_handle
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.mcp_auth import DoorAuthority, mint_door_mcp_token
+    from daimon.core.mcp_identity import RelayBinding
+    from daimon.core.slack_file_token import verify_file_token
+    from daimon.testing.factories import make_account, make_tenant
+
+    settings = _settings(mixed=True)
+    (registration,) = eligible_door_registrations(settings)
+    now = datetime.now(UTC)
+    secret = b"example synthetic signing secret"
+    async with sessionmaker.begin() as db:
+        tenant = await make_tenant(db, platform="discord", workspace_id="1")
+        account = await make_account(db, tenant=tenant)
+        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_example")
+        issued = await mint_door_mcp_token(
+            db,
+            settings=settings,
+            authority=DoorAuthority(
+                registration,
+                tenant.id,
+                account.id,
+                agent_id,
+                RelayBinding("example-agent", session_key=uuid4(), grant=str(uuid4())),
+                None,
+                frozenset(),
+            ),
+            jti=uuid4(),
+            secret=secret,
+            now=now,
+        )
+    auth = DaimonJWTVerifier(secret=secret, sessionmaker=sessionmaker)
+
+    def unexpected_forward(_request: httpx.Request) -> httpx.Response:
+        pytest.fail("ordinary relay forwarded a receiver credential")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(unexpected_forward)) as upstream:
+
+        def clients(_servers: Sequence[SignedIdentityServer]) -> dict[str, httpx.AsyncClient]:
+            return {"billing": upstream}
+
+        monkeypatch.setattr(identity_relay, "build_relay_clients", clients)
+        mounted = create_mcp_app(settings=settings, sessionmaker=sessionmaker, auth=auth)
+        standalone = Starlette(
+            routes=[
+                Route(
+                    RELAY_ROUTE,
+                    build_identity_relay_route(
+                        servers=known_servers(settings.mcp_identity),
+                        auth=auth,
+                        sessionmaker=sessionmaker,
+                        tokens=None,
+                        clients={"billing": upstream},
+                        clock=lambda: now,
+                        bearers=settings.mcp_identity.bearers,
+                    ),
+                    methods=RELAY_METHODS,
+                )
+            ]
+        )
+        authorization = {"authorization": f"Bearer {issued.token}"}
+        for app in (mounted, standalone):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="https://app.example"
+            ) as client:
+                ordinary = await client.post("/mcp-identity/billing", headers=authorization)
+                reserved = await client.post("/mcp-identity/orchard-ledger", headers=authorization)
+                assert ordinary.status_code == 401
+                reserved_empty = reserved.content == b""
+                assert (reserved.status_code, reserved_empty) == (503, True)
+                if app is mounted:
+                    mcp = await client.post(
+                        "/mcp",
+                        headers={**authorization, "accept": "application/json, text/event-stream"},
+                        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                    )
+                    assert mcp.status_code == 401
+
+    file_ref = verify_file_token(issued.token, secret=secret.decode(), now=int(now.timestamp()))
+    handle = bundle_handle.verify(
+        secret.decode(), issued.token, tenant_id=tenant.id, agent_id=agent_id, now=now
+    )
+    assert file_ref is None
+    assert handle is None
+
+    receiver = Door(
+        "orchard-ledger",
+        [generate_signing_key().public_key()],
+        workspace="discord:1",
+        spent=MemorySpentIds(lambda: int(now.timestamp())),
+        tools=(("summary", "read"),),
+        clock=lambda: int(now.timestamp()),
+    )
+    with pytest.raises(Refused) as refused:
+        await receiver.token(authorization["authorization"], "tools/call")
+    assert (refused.value.stage, refused.value.code) == ("door", "bad_token")

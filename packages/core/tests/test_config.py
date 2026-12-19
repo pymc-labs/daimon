@@ -1826,6 +1826,8 @@ def test_receiver_eligibility_checks_all_registered_endpoints(
         case "international-host":
             first["url"] = "https://bücher.example/mcp"
             second["url"] = "https://xn--bcher-kva.example/mcp"
+        case _:
+            pass
     settings = Settings.model_validate(config)
     assert (
         tuple(registration.name for registration in eligible_door_registrations(settings))

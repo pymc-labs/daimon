@@ -899,7 +899,7 @@ async def test_a_provider_turn_resolves_only_a_provider_turn_credential(
 
 
 async def _issue_receiver(
-    db_session: AsyncSession, *, held: bool = False
+    db_session: AsyncSession, *, held: bool = False, sealed: bool | None = None
 ) -> tuple[Settings, DoorRegistration, IssuedDoorToken, dt.datetime, bytes]:
     from daimon.core.config import Settings
     from daimon.core.door_registration import eligible_door_registrations
@@ -938,7 +938,9 @@ async def _issue_receiver(
         derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_example"),
         RelayBinding("example-agent", session_key=uuid.uuid4(), grant=str(uuid.uuid4())),
         TurnHold(platform="discord", channel_id="channel-1", client=False) if held else None,
-        frozenset({"channel-1", "thread-1"}) if held else frozenset(),
+        frozenset({"channel-1", "thread-1"})
+        if (held if sealed is None else sealed)
+        else frozenset(),
     )
     now = dt.datetime(2026, 12, 19, 0, 0, 0, 123, tzinfo=dt.UTC)
     secret = b"example synthetic signing secret"
@@ -958,13 +960,16 @@ async def _issue_receiver(
 
 
 @pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("sealed", [False, True])
 async def test_receiver_token_requires_exact_signed_authority_and_a_live_row(
-    db_session: AsyncSession, held: bool
+    db_session: AsyncSession, held: bool, sealed: bool
 ) -> None:
     from daimon.core.mcp_auth import read_door_token_row, verify_door_mcp_token
     from daimon.core.stores.mcp_tokens import revoke_mcp_token
 
-    settings, registration, issued, now, secret = await _issue_receiver(db_session, held=held)
+    settings, registration, issued, now, secret = await _issue_receiver(
+        db_session, held=held, sealed=sealed
+    )
     jti = issued.facts.jti
     row = await get_mcp_token(db_session, jti=jti)
     assert row is not None
@@ -1102,6 +1107,7 @@ async def test_receiver_token_refuses_missing_claims_and_duplicate_json_keys(
 
 
 async def test_receiver_verifier_rejects_ordinary_credentials(db_session: AsyncSession) -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from daimon.core.mcp_auth import (
         mint_chat_mcp_token,
         mint_panel_mcp_token,
@@ -1153,11 +1159,24 @@ async def test_receiver_verifier_rejects_ordinary_credentials(db_session: AsyncS
             now=now,
             secret=secret,
             label="example",
-            scopes=frozenset(),
+            scopes=frozenset({"tenant:read"}),
             ttl_days=1,
         ),
         mint_jwt(account_id=authority.account_id, now=now, secret=secret),
         mint_internal_mcp_token(account_id=authority.account_id, now=now, secret=secret),
+        pyjwt.encode(
+            {
+                "iss": "example",
+                "aud": "receiver-a",
+                "ws": "discord:example",
+                "iat": int(now.timestamp()),
+                "exp": int(now.timestamp()) + 120,
+                "jti": str(uuid.uuid4()),
+            },
+            Ed25519PrivateKey.generate(),
+            algorithm="EdDSA",
+            headers={"kid": "example"},
+        ),
     ]
     for hold, relay, ttl in (
         (None, None, dt.timedelta(hours=1)),
@@ -1304,6 +1323,9 @@ async def test_active_origin_refuses_receiver_token_before_opening_a_transaction
         "purpose",
         "surface",
         "kind",
+        "scopes",
+        "eval",
+        "workspace",
         "agent",
         "tenant",
         "account",
@@ -1319,8 +1341,9 @@ async def test_receiver_verification_requires_exact_registry_facts(
     db_session: AsyncSession,
     change: str,
 ) -> None:
-    from daimon.core._models import McpToken
+    from daimon.core._models import McpToken, Tenant
     from daimon.core.mcp_auth import verify_door_mcp_token
+    from daimon.testing.eval_world import eval_case, make_running_item
     from daimon.testing.factories import make_account, make_tenant
     from sqlalchemy import delete, update
 
@@ -1328,6 +1351,12 @@ async def test_receiver_verification_requires_exact_registry_facts(
     row = McpToken.jti == issued.facts.jti
     if change == "missing_row":
         await db_session.execute(delete(McpToken).where(row))
+    elif change == "workspace":
+        await db_session.execute(
+            update(Tenant)
+            .where(Tenant.id == issued.facts.authority.tenant_id)
+            .values(external_id="other")
+        )
     else:
         changes: dict[str, object]
         match change:
@@ -1339,6 +1368,13 @@ async def test_receiver_verification_requires_exact_registry_facts(
                 changes = {"surface": "provider_turn"}
             case "kind":
                 changes = {"kind": "cli", "agent_id": None}
+            case "scopes":
+                changes = {"kind": "operator", "agent_id": None, "scopes": ["tenant:read"]}
+            case "eval":
+                item = await make_running_item(
+                    db_session, issued.facts.authority.tenant_id, eval_case({})
+                )
+                changes = {"eval_item_id": item}
             case "agent":
                 changes = {"agent_id": str(uuid.uuid4())}
             case "tenant" | "account":
@@ -1365,6 +1401,46 @@ async def test_receiver_verification_requires_exact_registry_facts(
         settings=settings,
         registration=registration,
         token=issued.token,
+        secret=secret,
+        now=now,
+    )
+    assert observed is None
+
+
+@pytest.mark.parametrize(
+    "change", ["unlisted-agent", "alternate-session", "alternate-grant", "extra-null"]
+)
+async def test_receiver_refuses_a_noncanonical_or_unlisted_relay_binding(
+    db_session: AsyncSession,
+    change: str,
+) -> None:
+    from daimon.core.mcp_auth import verify_door_mcp_token
+
+    settings, registration, issued, now, secret = await _issue_receiver(db_session)
+    claims = pyjwt.decode(
+        issued.token,
+        secret,
+        algorithms=["HS256"],
+        options={"verify_aud": False, "verify_exp": False},
+    )
+    relay: dict[str, object] = claims["daimon_relay"]
+    match change:
+        case "unlisted-agent":
+            relay["agent_name"] = "Example-Agent"
+        case "alternate-session":
+            relay["session"] = issued.facts.authority.relay.claim()["session"].replace("-", "")
+        case "alternate-grant":
+            relay["grant"] = issued.facts.authority.relay.claim()["grant"].replace("-", "")
+        case "extra-null":
+            relay["watch"] = None
+        case _:
+            pytest.fail("unknown binding substitution")
+    token = pyjwt.encode(claims, secret, algorithm="HS256")
+    observed = await verify_door_mcp_token(
+        db_session,
+        settings=settings,
+        registration=registration,
+        token=token,
         secret=secret,
         now=now,
     )
