@@ -4240,6 +4240,7 @@ async def test_prepared_runtime_without_session_reads_refuses_before_the_message
         "managed-profile",
         "non-client-hold",
         "native-profile",
+        "selfhosted-profile",
         "helper",
         "nonhuman",
         "private-thread",
@@ -4272,11 +4273,15 @@ def test_direct_mention_admission_requires_a_personal_human_managed_agents_turn(
     grant = admission.grant
     assert grant is not None
     match case:
-        case "managed-profile" | "native-profile":
+        case "managed-profile" | "native-profile" | "selfhosted-profile":
             revision = ConfigRevision.create(
                 ChannelRef(tenant_id=str(tenant_id), platform="discord", channel_id="C1"),
                 1,
-                backend_selection("anthropic" if case == "managed-profile" else "openai"),
+                backend_selection("anthropic")
+                if case == "managed-profile"
+                else backend_selection("openai")
+                if case == "native-profile"
+                else backend_selection("selfhosted", "gateway/m"),
             )
             admission = dataclasses.replace(
                 admission, backend_revision=revision, backend_revision_origin="channel"
