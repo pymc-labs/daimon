@@ -1419,3 +1419,127 @@ async def test_receiver_discriminators_refuse_ordinary_mcp_even_independently(
     accepted = await verifier.verify_token(token)
     allowed = accepted is not None
     assert allowed is (restriction == "coding")
+
+
+@pytest.mark.parametrize("registered", [True, False])
+async def test_personal_signed_kind_is_refused_before_account_lookup(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    registered: bool,
+) -> None:
+    from daimon.adapters.mcp.auth import verifier as verification
+
+    async with sessionmaker.begin() as s:
+        tenant_id, account_id = await seed_tenant_and_account(s)
+        ordinary = await mint_cli_mcp_token(
+            s,
+            account_id=account_id,
+            tenant_id=tenant_id,
+            secret=SECRET,
+            now=dt.datetime.now(dt.UTC),
+            ttl_days=30,
+        )
+    claims = pyjwt.decode(ordinary, SECRET, algorithms=["HS256"])
+    claims["kind"] = "personal_read"
+    if not registered:
+        del claims["jti"]
+    reasons = []
+    original_reject = verification._reject_token
+
+    def reject(reason, claims):
+        reasons.append(reason)
+        return original_reject(reason, claims)
+
+    async def unexpected_lookup(*args, **kwargs):
+        pytest.fail("the personal kind reached ordinary account lookup")
+
+    monkeypatch.setattr(verification, "_reject_token", reject)
+    monkeypatch.setattr(verification, "get_account_with_tenant", unexpected_lookup)
+    verifier = DaimonJWTVerifier(
+        secret=SECRET,
+        sessionmaker=sessionmaker,
+        legacy_token_cutoff=LEGACY_CUTOFF,
+        allow_legacy_tokens=not registered,
+    )
+    token = pyjwt.encode(claims, SECRET, algorithm="HS256")
+    assert await verifier.verify_token(token) is None
+    assert reasons == ["personal_read_credential"]
+
+
+async def test_ordinary_cli_claims_over_a_personal_row_are_refused_and_audited(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.adapters.mcp.auth.verifier import token_row_refusal
+    from daimon.core.stores.accounts import get_account_with_tenant
+    from daimon.core.stores.mcp_tokens import create_mcp_token_row
+
+    now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+    expiry = now + dt.timedelta(days=30)
+    jti = uuid.uuid4()
+    async with sessionmaker.begin() as s:
+        tenant_id, account_id = await seed_tenant_and_account(s)
+        await create_mcp_token_row(
+            s,
+            jti=jti,
+            account_id=account_id,
+            tenant_id=tenant_id,
+            agent_id=None,
+            kind="cli",
+            purpose="internal",
+            label="company-data-read",
+            created_at=now,
+            expires_at=expiry,
+        )
+        row = await get_mcp_token(s, jti=jti)
+        identity = await get_account_with_tenant(s, account_id=account_id)
+    assert row is not None and identity is not None
+    claims = {
+        "sub": str(account_id),
+        "iat": int(now.timestamp()),
+        "jti": str(jti),
+        "exp": int(expiry.timestamp()),
+        "kind": "cli",
+    }
+    verifier = DaimonJWTVerifier(secret=SECRET, sessionmaker=sessionmaker)
+    assert await verifier.verify_token(pyjwt.encode(claims, SECRET, algorithm="HS256")) is None, (
+        "ordinary claims must never authenticate the reserved row"
+    )
+    assert token_row_refusal(row, claims=claims, identity=identity, now=now) == (
+        "personal_read_credential"
+    )
+    async with sessionmaker() as s:
+        events = await list_events(s, tenant_id=tenant_id)
+    assert [
+        (e.tool_name, e.outcome, e.reason, e.token_kind, e.token_jti, e.account_id) for e in events
+    ] == [("auth/verify", "denied", "personal_read_credential", "cli", jti, account_id)]
+
+
+@pytest.mark.parametrize("family", ["cli", "billing", "agent", "operator"])
+async def test_row_refusal_rejects_personal_kind_even_over_ordinary_rows(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    family: str,
+) -> None:
+    from daimon.adapters.mcp.auth.verifier import token_row_refusal
+    from daimon.core.stores.accounts import get_account_with_tenant
+    from daimon.core.stores.mcp_tokens import create_mcp_token_row
+
+    now = dt.datetime.now(dt.UTC)
+    jti = uuid.uuid4()
+    async with sessionmaker.begin() as s:
+        tenant_id, account_id = await seed_tenant_and_account(s)
+        await create_mcp_token_row(
+            s,
+            jti=jti,
+            account_id=account_id,
+            tenant_id=tenant_id,
+            agent_id="example" if family == "agent" else None,
+            kind="cli" if family == "billing" else family,
+            label="billing-panel" if family == "billing" else None,
+            created_at=now,
+        )
+        row = await get_mcp_token(s, jti=jti)
+        identity = await get_account_with_tenant(s, account_id=account_id)
+    assert row is not None and identity is not None
+    assert token_row_refusal(row, claims={"kind": "personal_read"}, identity=identity, now=now) == (
+        "personal_read_credential"
+    )

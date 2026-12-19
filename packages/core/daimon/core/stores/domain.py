@@ -1267,6 +1267,25 @@ class McpTokenRow(BaseModel):
     eval_item_id: uuid.UUID | None = None
 
 
+def is_personal_read_row(row: McpTokenRow) -> bool:
+    return row.kind == "cli" and row.purpose == "internal"
+
+
+PersonalKeyOwnerFailure = Literal["link", "membership", "suspended", "missing_tenant"]
+
+
+class PersonalKeyOwner(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    tenant_id: uuid.UUID
+    account_id: uuid.UUID
+    person_id: uuid.UUID
+    principal_id: uuid.UUID
+    platform: ChatPlatform
+    workspace_id: str
+    platform_user_id: str
+
+
 class CodingKeyClaimRow(BaseModel):
     """Pydantic row for CodingKeyClaim: one single-use code, never the code itself."""
 
