@@ -966,7 +966,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
     ),
     FeatureSpec(
         key="host_call_gate",
-        name="Approve cards for OpenAI and Gemini",
+        name="Approve cards on other providers",
         category="guardrails",
         effect="guardrail",
         values=_OFF_ON,
@@ -974,12 +974,12 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment",),
         binds="turn",
         doc=(
-            "On an OpenAI or Gemini agent, a tool that needs approval posts an Approve card "
-            "and runs once the person presses it. Off refuses those tools there."
+            "On an OpenAI, Gemini or self-hosted agent, a tool that needs approval posts an "
+            "Approve card and runs once the person presses it. Off refuses those tools there."
         ),
         platforms=_CALL_GATE_PLATFORMS,
         authority=_ADMIN,
-        page="providers.md#what-daimon-adds-on-openai-and-gemini",
+        page="providers.md#what-daimon-adds-on-other-providers",
     ),
     FeatureSpec(
         key="mcp_connector_relay",
@@ -996,7 +996,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         ),
         platforms=_CALL_GATE_PLATFORMS,
         authority=_ADMIN,
-        page="providers.md#what-daimon-adds-on-openai-and-gemini",
+        page="providers.md#what-daimon-adds-on-other-providers",
     ),
     FeatureSpec(
         key="provider_keys_file",
@@ -1008,7 +1008,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment",),
         binds="turn",
         doc="Sends the keys file to OpenAI, Gemini and self-hosted agents.",
-        page="providers.md#what-daimon-adds-on-openai-and-gemini",
+        page="providers.md#what-daimon-adds-on-other-providers",
         platforms=EVERY_PLATFORM,
         authority=_ADMIN,
     ),
@@ -1116,7 +1116,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         binds="turn",
         doc=(
             "Ask shows a card to start or extend a cloud computer. Skip: no card, default time "
-            "only; OpenAI and Gemini still ask. Only a server admin sets it."
+            "only; OpenAI, Gemini and self-hosted agents still ask. Only a server admin sets it."
         ),
         page="compute.md#how-sessions-work",
         platforms=EVERY_PLATFORM,
@@ -1442,8 +1442,8 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment", "workspace", "agent"),
         binds="turn",
         doc=(
-            "Anyone who can change a conversation's model may pick an OpenAI or Gemini model "
-            "for it. Off, only the agent's owner or an admin can."
+            "Anyone who can change a conversation's model may pick another provider's model "
+            "for it: OpenAI, Gemini or self-hosted. Off, only the agent's owner or an admin can."
         ),
         platforms=EVERY_PLATFORM,
         authority=_SETTINGS,
@@ -1764,9 +1764,9 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "daily_model_cap",
         "Daily spend per model",
         (
-            "The most the team may spend on one OpenAI or Gemini model a day, at list price. "
-            "The smallest setting wins, and the provider cap whoever runs Daimon sets still "
-            "applies."
+            "The most the team may spend on one OpenAI, Gemini or self-hosted model a day, at "
+            "list price. The smallest setting wins, and the provider cap whoever runs Daimon "
+            "sets still applies."
         ),
         {"20": "$20", "10": "$10", "5": "$5", "2": "$2", "1": "$1"},
         tiers=("deployment", "workspace", "agent"),
