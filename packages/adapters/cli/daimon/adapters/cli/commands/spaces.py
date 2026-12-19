@@ -34,13 +34,15 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import sys
+import tempfile
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any, Final, Literal, NamedTuple, cast
+from typing import Annotated, Any, Final, Literal, NamedTuple, Never, cast
 
 import typer
 import yaml
@@ -49,8 +51,10 @@ from daimon.adapters.cli.flags import GUILD_OPTION, TENANT_OPTION
 from daimon.adapters.cli.runtime import build_runtime
 from daimon.adapters.cli.tenant import TenantSelector, discover_tenant, resolve_tenant_override
 from daimon.core.access_policy import TenantAccessPolicy
-from daimon.core.config import load_settings
+from daimon.core.config import Settings, load_settings
+from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
 from daimon.core.errors import DaimonError
+from daimon.core.observability import redact_text
 from daimon.core.place_decision import room_facts_for
 from daimon.core.spaces import (
     CARRIED_KEYS,
@@ -69,6 +73,7 @@ from daimon.core.spaces import (
     spaces_of,
     with_stored_carried,
 )
+from daimon.core.spaces_convert import convert_space
 from daimon.core.stores import spaces as space_store
 from daimon.core.stores.access_policy import (
     PolicyBase,
@@ -82,6 +87,7 @@ from daimon.core.stores.audience_facts import read_status
 from daimon.core.stores.discord_raw_facts import StoredRawFacts, read_raw_facts
 from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.turn.runtime_manifest import ProviderRuntimeConfigurationError
 from daimon_door import JsonValue
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -109,6 +115,9 @@ _FULL = typer.Option(
     "--full", help="List every change, room and person, not only the first few of each."
 )
 _OUTPUT = typer.Option("--output", "-o", help="Write the file here instead of printing it.")
+_SERVER = typer.Option(
+    "--server", metavar="NAME", help="The signed receiver that will hold the old settings."
+)
 
 _SPACES_KEY: Final = "spaces"
 """The Spaces file's key that names the Spaces."""
@@ -131,6 +140,10 @@ _LABELS: Final[Mapping[str, tuple[str, str]]] = {
     "carried_settings": ("old setting", "old settings"),
 }
 _HOLDS: Final = ("mcp_servers", "repos_read", "repos_write", "carried_settings")
+_CONVERSION_INSTRUCTION: Final = (
+    "Old settings open nothing. Keep them unchanged, remove them, or place them on a signed "
+    "receiver with `daimon spaces convert --server NAME`."
+)
 
 
 class SpacesRefused(DaimonError):
@@ -194,9 +207,9 @@ def _mapping_once(loader: yaml.SafeLoader, node: yaml.MappingNode) -> dict[Any, 
 _EachKeyOnce.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping_once)
 
 
-def _read(path: Path) -> Mapping[str, object]:
+def _read(path: Path, *, encoding: str | None = None) -> Mapping[str, object]:
     try:
-        loader = _EachKeyOnce(path.read_text())
+        loader = _EachKeyOnce(path.read_text(encoding=encoding))
         try:
             doc: object = loader.get_single_data()
         finally:
@@ -377,7 +390,9 @@ def _carried_problems(before: Mapping[str, SpaceSpec], after: Mapping[str, Space
     return out
 
 
-def _carried_note(after: Mapping[str, SpaceSpec], before: Mapping[str, SpaceSpec]) -> str | None:
+def _carried_note(
+    after: Mapping[str, SpaceSpec], before: Mapping[str, SpaceSpec], *, refused: bool
+) -> str | None:
     """One line on old settings, where the stored Spaces or the file hold any: those the
     file keeps as stored, by Space."""
     kept: list[str] = []
@@ -389,8 +404,10 @@ def _carried_note(after: Mapping[str, SpaceSpec], before: Mapping[str, SpaceSpec
             kept.append(f'"{name}" ({", ".join(same)})')
     if not any(sp.carried_settings for sp in (*after.values(), *before.values())):
         return None
-    held = f" Kept as stored: {', '.join(kept)}." if kept else ""
-    return f"Old settings open nothing. Keep the stored value unchanged or remove it.{held}"
+    held = f"Kept as stored: {', '.join(kept)}." if kept else None
+    if refused:
+        return held
+    return f"{_CONVERSION_INSTRUCTION} {held}" if held else _CONVERSION_INSTRUCTION
 
 
 def _excluded_changes(was: tuple[str, ...], now: tuple[str, ...], names: _Names) -> list[str]:
@@ -666,7 +683,10 @@ async def _plan(
     ] + _repo_problems(doc, after, repos)
     tenant = await get_tenant(session, tenant_id)
     guild = raw.facts.guild_id if raw is not None else tenant.external_id if tenant else None
-    problems += _everyone_problems(after, guild) + _carried_problems(before, after)
+    carried_problems = _carried_problems(before, after)
+    if carried_problems:
+        carried_problems[-1] += f" {_CONVERSION_INSTRUCTION}"
+    problems += _everyone_problems(after, guild) + carried_problems
     missing, facts_checked = _not_found(after, policy.excluded_room_ids, raw, now, names)
     status = await space_store.status_of(session, tenant_id=tenant_id)
     prepared = status is not None and status.prepared_at is not None
@@ -697,7 +717,7 @@ async def _plan(
         None if status is None else status.stale_reason,
         {name: sp.rooms for name, sp in after.items()},
         names,
-        _carried_note(after, before),
+        _carried_note(after, before, refused=bool(carried_problems)),
     )
 
 
@@ -1228,6 +1248,8 @@ async def spaces_apply(
                 "agent after the check. Nothing was changed."
             ) from err
     lines = [f"- {line}" for line in plan.changes] or ["- Nothing changed in the Spaces."]
+    if plan.carried_note is not None:
+        lines.append(plan.carried_note)
     lines += [f"- Pinned rooms put back as the file says: {line}" for line in plan.drift]
     if plan.warnings:
         lines += ["Stored with these warnings; apply refuses them once the switch is On:"]
@@ -1292,6 +1314,175 @@ async def spaces_export(
 
 
 # ---- The commands ----------------------------------------------------------------------------
+
+
+def _conversion_error(message: str, code: int) -> Never:
+    typer.echo(redact_text(message), err=True)
+    raise typer.Exit(code=code)
+
+
+def _conversion_server(settings: Settings, server: str) -> None:
+    door = next((door for door in settings.mcp_identity.doors if door.name == server), None)
+    if door is None:
+        if any(entry.name == server for entry in settings.mcp_identity.ordinary_servers):
+            _conversion_error(
+                f'"{server}" is an ordinary server. Choose a new signed receiver. '
+                "Nothing was written.",
+                3,
+            )
+        _conversion_error(f'There is no signed receiver named "{server}". Nothing was written.', 3)
+    registration = DoorRegistration.from_declaration(door, settings.mcp.public_url)
+    if registration is None or not door.agents:
+        _conversion_error(
+            f'The signed receiver "{server}" is unavailable for Space conversion. '
+            "Check its registration. Nothing was written.",
+            3,
+        )
+    if registration not in eligible_door_registrations(settings):
+        _conversion_error(
+            f'The registered address for "{server}" conflicts with another connection. '
+            "Nothing was written.",
+            3,
+        )
+
+
+def _convert_document(
+    doc: Mapping[str, object], server: str
+) -> tuple[dict[str, object], int, int, int]:
+    try:
+        checked = load_yaml_spaces_doc(doc, strict_repo_ids=False)
+        specs = spaces_of(checked.policy)
+    except ValueError as err:
+        _conversion_error(f"The Spaces file has a problem: {err}. Nothing was written.", 3)
+
+    result = dict(doc)
+    old_count = moved_count = added_count = 0
+    if doc.get(_SPACES_KEY) is not None:
+        # The compiler has checked the mapping and retained its traversal order.
+        original = cast("Mapping[object, Mapping[str, object]]", doc[_SPACES_KEY])
+        converted_spaces: dict[object, dict[str, object]] = {}
+        for (key, raw_space), spec in zip(original.items(), specs.values(), strict=True):
+            try:
+                converted_spaces[key] = convert_space(
+                    spec.name, raw_space, server=server, blocks=spec.server_settings
+                )
+            except ValueError as err:
+                _conversion_error(str(err), 3)
+            old = spec.carried_settings
+            if old:
+                old_count += 1
+            if carried_added_or_changed(
+                {"meetings": [], "drive": {}, "integrations": []},
+                {key: value for key, value in old.items() if value is not None},
+            ):
+                moved_count += 1
+                if server not in spec.mcp_servers:
+                    added_count += 1
+        result[_SPACES_KEY] = converted_spaces
+
+    try:
+        load_yaml_spaces_doc(result, strict_repo_ids=False)
+    except ValueError as err:
+        _conversion_error(f"The Spaces file has a problem: {err}. Nothing was written.", 3)
+    return result, old_count, moved_count, added_count
+
+
+def _publish_conversion(output: Path, data: bytes) -> None:
+    fd, temporary = tempfile.mkstemp(dir=output.parent)
+    published = False
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+        try:
+            os.link(temporary, output)
+        except FileExistsError:
+            _conversion_error(
+                f"{output} already exists. Choose another output file. Nothing was written.", 3
+            )
+        published = True
+    finally:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            if published:
+                _conversion_error(
+                    f"Wrote {output}. Could not remove the temporary file {temporary}. "
+                    "No policy was changed.",
+                    1,
+                )
+            # Keep the original refusal or I/O error when publication also failed.
+
+
+@spaces_app.command("convert")
+def spaces_convert_command(
+    ctx: typer.Context,
+    path: Annotated[Path, _FILE],
+    server: Annotated[list[str], _SERVER],
+    output: Annotated[Path | None, _OUTPUT] = None,
+) -> None:
+    """Move old Space settings to one signed receiver. Changes no policy."""
+    if len(server) != 1 or not server[0].strip():
+        raise typer.BadParameter(
+            "Give --server exactly once with the signed receiver's name.", param_hint="--server"
+        )
+    selector = cast("TenantSelector", ctx.obj)
+    if selector.tenant_id is not None or selector.guild_id is not None:
+        ctx.fail("Conversion reads a file. Leave out --tenant and --guild.")
+    name = server[0]
+    try:
+        settings = load_settings()
+    except (OSError, ValueError, ProviderRuntimeConfigurationError):
+        _conversion_error(
+            "Cannot load the server settings. Check the configuration. Nothing was written.", 1
+        )
+    _conversion_server(settings, name)
+    try:
+        doc = _read(path, encoding="utf-8")
+    except SpacesRefused as err:
+        _conversion_error(str(err), 1 if isinstance(err.__cause__, OSError) else 3)
+    except UnicodeDecodeError:
+        _conversion_error(
+            f"Cannot read {path}: the file is not valid UTF-8. Nothing was changed.", 1
+        )
+    converted, old_count, moved_count, added_count = _convert_document(doc, name)
+    try:
+        data = yaml.safe_dump(converted, sort_keys=False, allow_unicode=False).encode("utf-8")
+    except (yaml.YAMLError, UnicodeError):
+        _conversion_error("Cannot write the converted Spaces file. Nothing was written.", 1)
+
+    if output is None:
+        try:
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+        except OSError:
+            _conversion_error("Cannot write the converted Spaces file to stdout.", 1)
+    else:
+        try:
+            _publish_conversion(output, data)
+        except OSError as err:
+            _conversion_error(f"Cannot write {output}: {err.strerror}. Nothing was written.", 1)
+
+    if moved_count:
+        spaces = "Space" if moved_count == 1 else "Spaces"
+        status = (
+            f'Moved old settings into "{name}" in {moved_count} {spaces}. No policy was changed.'
+        )
+    elif old_count:
+        status = "Removed empty old settings. No server was added. No policy was changed."
+    else:
+        status = "No old settings were found. No policy was changed."
+    if output is not None:
+        status = f"Wrote {output}. {status}"
+    typer.echo(status, err=output is None)
+    if added_count:
+        spaces = "Space" if added_count == 1 else "Spaces"
+        check_path = "FILE" if output is None else str(output)
+        typer.echo(
+            f'Added "{name}" to {added_count} {spaces}. '
+            f"Review these attachments with `daimon spaces check {check_path}`.",
+            err=output is None,
+        )
 
 
 @spaces_app.command("check")
