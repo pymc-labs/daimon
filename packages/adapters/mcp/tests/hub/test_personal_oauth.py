@@ -35,6 +35,7 @@ INVALID_TARGET = {
     "error_description": "Resource does not match this server",
 }
 INVALID_GRANT = {"error": "invalid_grant", "error_description": "Sign in to Daimon again."}
+# The platform response fields come from the OAuth and identity references (2026-12-19).
 SLACK_GRANT = {
     "ok": True,
     "team": {"id": "T19", "name": "Workspace 19"},
@@ -52,6 +53,7 @@ class PlatformHTTP:
             {"id": "20", "name": "Workspace 20"},
             {"id": "99", "name": "Workspace 99"},
         ]
+        self.guilds_after_1199 = None
         self.discord_verified = True
         self.refresh_calls = 0
         self.requests = []
@@ -91,8 +93,11 @@ class PlatformHTTP:
             return httpx.Response(200, json={"id": self.discord_user, "username": "user-1"})
         if path.endswith("/users/@me/guilds"):
             assert request.url.params["limit"] == "200"
-            page = self.guilds[:200] if "after" not in request.url.params else self.guilds[200:]
-            return httpx.Response(200, json=page)
+            if "after" in request.url.params:
+                assert request.url.params["after"] == "1199"
+                assert self.guilds_after_1199 is not None
+                return httpx.Response(200, json=self.guilds_after_1199)
+            return httpx.Response(200, json=self.guilds)
         if path == "/api/oauth2/@me":
             return httpx.Response(
                 200
@@ -197,7 +202,7 @@ async def start_consent(client, platform, client_id, resource, *, action="approv
     if consent.status_code == 302:
         return parse_qs(urlsplit(consent.headers["location"]).query)
     assert consent.status_code == 200, consent.text
-    assert f"__Host-MCP_CONSENT_STATE_{platform.upper()}" in client.cookies
+    assert f"__Host-MCP_CONSENT_STATE_{platform.upper()}" in set(client.cookies)
     csrf = re.search(r'name="csrf_token" value="([^"]+)"', consent.text)
     assert csrf is not None, "the consent page must provide its form token"
     txn = parse_qs(urlsplit(start.headers["location"]).query)["txn_id"][0]
@@ -211,7 +216,7 @@ async def start_consent(client, platform, client_id, resource, *, action="approv
     )
     assert approved.status_code == 302, approved.text
     if action == "approve":
-        assert f"__Host-MCP_CONSENT_BINDING_{platform.upper()}" in client.cookies
+        assert f"__Host-MCP_CONSENT_BINDING_{platform.upper()}" in set(client.cookies)
     return parse_qs(urlsplit(approved.headers["location"]).query)
 
 
@@ -308,7 +313,6 @@ async def personal_app(committing_sessionmaker, oauth_storage, platform_http):
                 if url not in excluded
             }
             resources.update(selected)
-            ordinary_routes = provider.get_routes(mcp_path="/mcp")
             binding = build_personal_oauth(
                 settings=config,
                 sessionmaker=committing_sessionmaker,
@@ -321,6 +325,7 @@ async def personal_app(committing_sessionmaker, oauth_storage, platform_http):
                 resources=tuple(selected.values()),
             )
             oauth[platform] = binding
+            ordinary_routes = provider.get_routes(mcp_path="/mcp")
             replacements = {r.path: r for r in binding.oauth_routes()}
             mounts.append(
                 Mount(f"/{platform}", routes=[replacements.get(r.path, r) for r in ordinary_routes])
@@ -456,9 +461,8 @@ async def test_personal_resource_selects_one_workspace_from_the_login(
     if case == "unrelated-principal":
         await change_identity(committing_sessionmaker, case)
     if case == "later-page":
-        upstream.guilds = [
-            {"id": str(i), "name": "Workspace"} for i in range(1000, 1200)
-        ] + upstream.guilds
+        upstream.guilds_after_1199 = upstream.guilds
+        upstream.guilds = [{"id": str(i), "name": "Workspace"} for i in range(1000, 1200)]
     if platform == "slack":
         upstream.slack_grant = {
             **SLACK_GRANT,
@@ -477,6 +481,7 @@ async def test_personal_resource_selects_one_workspace_from_the_login(
     async with browser(app) as client:
         client_id = await register(client, platform)
         tokens = await login(client, platform, client_id, url)
+    assert tokens["expires_in"] == (3600 if platform == "discord" else 43200)
     login_identity = await oauth[platform].authenticate(resources[url], tokens["access_token"])
     assert isinstance(login_identity, PersonalLogin)
     assert login_identity.resource == resources[url]
@@ -575,6 +580,16 @@ async def test_personal_resource_refuses_another_platform_or_ambiguous_workspace
     if case not in {"wrong-verifier", "wrong-client"}:
         assert response.json() == INVALID_GRANT
     assert await identity_counts(committing_sessionmaker) == counts
+    if case in {"missing-principal", "missing-account"}:
+        from daimon.core.stores.identity import find_platform_principal
+
+        async with committing_sessionmaker() as session:
+            assert (
+                await find_platform_principal(
+                    session, tenant_id=TENANT, platform="discord", external_id="71"
+                )
+                is None
+            )
 
 
 async def test_personal_bearers_use_the_matched_address(personal_app, monkeypatch):
@@ -790,6 +805,9 @@ async def test_personal_slack_identity_is_checked_on_every_use(personal_app):
     ):
         upstream.slack_proof = proof
         response = await binding.authenticate(resource, tokens["access_token"])
+        assert isinstance(response, Response), (
+            "a different live workspace or user opened the address"
+        )
         assert response.status_code == 401
         assert (
             response.headers["www-authenticate"]
@@ -1480,3 +1498,36 @@ async def test_concurrent_personal_refresh_keeps_identity_local_and_restores_it_
     assert cancelled.cancelled()
     async with browser(app) as client:
         assert (await login(client, "discord", client_id, D19))["access_token"]
+
+
+async def test_personal_token_router_preserves_cors_and_request_format(personal_app):
+    build, _, _ = personal_app
+    app, _, ordinary, _ = build()
+    ordinary_app = Starlette(
+        routes=[Mount("/discord", routes=ordinary["discord"].get_routes(mcp_path="/mcp"))]
+    )
+    url = "/base/discord/token"
+    origin = {"Origin": "https://client.example.test"}
+    async with browser(app) as client, browser(ordinary_app) as stock:
+        preflight = {
+            **origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "MCP-Protocol-Version",
+        }
+        passed = await client.options(url, headers=preflight)
+        expected = await stock.options(url, headers=preflight)
+        assert passed.status_code == expected.status_code == 200
+        assert (
+            passed.headers["access-control-allow-origin"]
+            == expected.headers["access-control-allow-origin"]
+        )
+        malformed = await client.post(url, json={"resource": D19}, params={"resource": D19})
+        expected = await stock.post(url, json={"resource": D19}, params={"resource": D19})
+        assert (malformed.status_code, malformed.json()) == (expected.status_code, expected.json())
+        rejected = await client.post(url, data={"resource": ""}, headers=origin)
+        assert rejected.status_code == 400
+        assert rejected.json() == INVALID_TARGET
+        assert rejected.headers["access-control-allow-origin"] == "*"
+        client_id = await register(client, "discord")
+        started = await client.post("/base/discord/authorize", data=authorization(client_id, D19))
+        assert started.status_code == 302 and "/consent?" in started.headers["location"]

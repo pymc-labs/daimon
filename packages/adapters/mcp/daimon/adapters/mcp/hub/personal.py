@@ -11,6 +11,7 @@ from typing import Literal, cast
 from urllib.parse import ParseResult, urlparse, urlsplit, urlunparse
 
 import asyncpg  # pyright: ignore[reportMissingTypeStubs]
+import httpx
 from authlib.jose.errors import JoseError
 from daimon.adapters.mcp.hub.claims import (
     decode_personal_claims,
@@ -654,7 +655,9 @@ class _OAuthRoute(Route):
             try:
                 await self._routes[proxy].handle(scope, receive_request, send)
                 return
-            except _OPERATION_ERRORS:
+            except (*_OPERATION_ERRORS, httpx.HTTPError):
+                if proxy is self._ordinary:
+                    raise
                 response = PlainTextResponse(_OPERATION_ERROR, status_code=503)
         if self.path in {"/token", "/revoke"}:
 
