@@ -1385,3 +1385,53 @@ async def test_ordinary_refresh_keeps_a_url_with_unknown_receiver_comparison(
     )
     operations = [operation for operation, _ in vault.writes]
     assert operations == ["update", "update"]
+
+
+@pytest.mark.parametrize("last_page", ["credential", "mixed", "malformed", "late-error"])
+async def test_receiver_vault_view_requires_complete_credential_listing(last_page):
+    from anthropic import APIStatusError
+
+    account_id, agent_id = uuid.UUID(int=1), uuid.UUID(int=2)
+    scope = Scope(
+        tenant_id=str(uuid.UUID(int=3)),
+        account_id=str(account_id),
+        principal_id="daimon",
+        authorization_id="example",
+    )
+    vault = _Vault(f"daimon-relay:{account_id}:{agent_id}")
+    slot = {
+        "id": "vcrd_receiver",
+        "type": "vault_credential",
+        "vault_id": "vlt_1",
+        "created_at": "2026-10-01T00:00:00Z",
+        "updated_at": "2026-10-01T00:00:00Z",
+        "auth": {"type": "static_bearer", "mcp_server_url": "https://upstream.example/mcp"},
+    }
+    if last_page == "mixed":
+        slot["auth"]["secret_name"] = None
+    vault.credential_pages = {
+        None: vault.credential_page([], next_page="2"),
+        "2": {
+            "credential": vault.credential_page([slot]),
+            "mixed": vault.credential_page([slot]),
+            "malformed": httpx.Response(200, json={"data": None}),
+            "late-error": httpx.Response(503, json={"error": {"type": "overloaded_error"}}),
+        }[last_page],
+    }
+    async with _client(vault) as client:
+        client.max_retries = 0
+        read = mcp_vault.read_door_vault(
+            client, scope=scope, vault_id="vlt_1", account_id=account_id, agent_id=agent_id
+        )
+        if last_page == "credential":
+            view = await read
+            assert tuple(credential.id for credential in view.credentials) == ("vcrd_receiver",)
+        elif last_page == "late-error":
+            with pytest.raises(APIStatusError) as failure:
+                await read
+            assert failure.value.status_code == 503
+            assert failure.value.request.url.params.get("page") == "2"
+        else:
+            with pytest.raises(ValueError, match="^invalid credential listing evidence$"):
+                await read
+    assert vault.credential_cursors == [None, "2"]

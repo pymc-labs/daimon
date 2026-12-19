@@ -760,7 +760,12 @@ async def read_door_vault(
     ):
         raise ValueError("receiver vault does not match the live owner")
     credentials = tuple(
-        [credential async for credential in list_credentials(client, vault_id, scope=scope)]
+        [
+            credential
+            async for credential in list_credentials(
+                client, vault_id, scope=scope, require_complete=True
+            )
+        ]
     )
     return DoorVaultView(vault_id, credentials)
 
