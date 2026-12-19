@@ -910,18 +910,21 @@ class Journal:
 
     def unsettled(self, session_id: str | None = None) -> list[tuple[TurnRequest, Event, str]]:
         """Requests closed as `usage_unavailable` with an estimate and no `usage` since: each
-        turn, its error event and the model its request named."""
+        turn, its error event and the model its request named. Billed and started requests are
+        each read once per session, not once per error."""
         found: list[tuple[TurnRequest, Event, str]] = []
         for session in self.sessions(session_id):
             db = self.connection(session)
             for body, model in db.execute(
-                "SELECT e.body, (SELECT json_extract(s.body, '$.data.model') FROM events s "
-                "WHERE s.type='model_request_started' AND json_extract(s.body, '$.data.request_id')"
-                "=json_extract(e.body, '$.data.request_id')) FROM events e WHERE e.type='error' "
+                "SELECT e.body, s.model FROM events e LEFT JOIN (SELECT json_extract(body, "
+                "'$.data.request_id') AS id, json_extract(body, '$.data.model') AS model "
+                "FROM events WHERE type='model_request_started' GROUP BY id) s "
+                "ON s.id=json_extract(e.body, '$.data.request_id') WHERE e.type='error' "
                 "AND json_extract(e.body, '$.data.kind')='usage_unavailable' "
-                "AND json_extract(e.body, '$.data.estimate') IS NOT NULL AND NOT EXISTS "
-                "(SELECT 1 FROM events u WHERE u.type='usage' AND json_extract(u.body, "
-                "'$.data.request_id')=json_extract(e.body, '$.data.request_id')) ORDER BY e.seq"
+                "AND json_extract(e.body, '$.data.estimate') IS NOT NULL "
+                "AND coalesce(json_extract(e.body, '$.data.request_id') NOT IN (SELECT "
+                "json_extract(body, '$.data.request_id') FROM events WHERE type='usage'), 1) "
+                "ORDER BY e.seq"
             ):
                 event = Event.model_validate_json(body)
                 if (request := self.find(event.turn_id)) is not None:

@@ -72,6 +72,47 @@ def test_ended_turn_takes_late_usage_once_for_a_request_closed_without_usage(
         journal.close()
 
 
+def test_unsettled_lists_each_estimated_loss_not_billed_since_with_its_model(
+    tmp_path: Path,
+) -> None:
+    journal = Journal(tmp_path)
+    request = TurnRequest.model_validate(turn())
+
+    def lost(request_id: str | None, **more: JsonValue) -> dict[str, JsonValue]:
+        return (
+            {"kind": "usage_unavailable", "message": "m", "retryable": False}
+            | ({"request_id": request_id} if request_id else {})
+            | more
+        )
+
+    usage: dict[str, JsonValue] = {
+        "request_id": "r2",
+        "model": "m",
+        "input_tokens": 4,
+        "cached_input_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+    }
+    estimate: JsonValue = {"input_tokens": 4}
+    try:
+        journal.claim(request)
+        for kind, data in (
+            ("model_request_started", {"request_id": "r1", "model": "m1"}),
+            ("model_request_started", {"request_id": "r2", "model": "m2"}),
+            ("error", lost("r1", estimate=estimate)),  # listed
+            ("error", lost("r2", estimate=estimate)),  # billed since
+            ("usage", usage),
+            ("error", lost("r3")),  # no estimate
+            ("error", lost("r4", estimate=estimate)),  # listed, no start
+            ("error", lost(None, estimate=estimate)),  # listed, names no request
+        ):
+            journal.append(request, kind, data)
+        found = [(e.data.get("request_id"), model) for _, e, model in journal.unsettled()]
+        assert found == [("r1", "m1"), ("r4", ""), (None, "")]
+    finally:
+        journal.close()
+
+
 def test_an_ended_turn_takes_the_record_of_a_request_billed_by_its_estimate_once(
     tmp_path: Path,
 ) -> None:
