@@ -4538,6 +4538,28 @@ async def test_a_report_bundle_rides_into_a_conversation_on_the_agents_provider(
     assert carried == [b"\x1f\x8bkept"], "a refused handle starts nothing"
 
 
+async def test_a_kept_bundle_is_checked_without_loading_its_bytes(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime, auth, _ = await _chat_world(db_session_factory, monkeypatch, isolated=True)
+    runtime.settings.mcp.jwt_secret = SecretStr(_BUNDLE_SECRET)
+    assert auth.agent_id is not None, "a key's identity"
+    async with db_session_factory.begin() as db:
+        row = await conversations.put_bundle(
+            db,
+            tenant_id=auth.tenant_id,
+            agent_id=str(auth.agent_id),
+            sha256="a" * 64,
+            content=b"big",
+            expires_at=dt.datetime.now(dt.UTC) + dt.timedelta(days=1),
+        )
+    monkeypatch.setattr(conversations, "get_bundle", AsyncMock(side_effect=AssertionError))
+    handle = _mint_bundle(
+        file_id=f"held_{row.id}", tenant_id=auth.tenant_id, agent_id=auth.agent_id
+    )
+    assert await agent_chat._held_bundle(runtime, auth, handle) == row.id  # pyright: ignore[reportPrivateUsage]
+
+
 async def test_a_chat_reply_brings_its_charts_as_a_claude_sessions_does(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -576,6 +576,28 @@ async def get_bundle(
     return None if row is None else AgentChatBundleRow.model_validate(row)
 
 
+async def bundle_kept(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: str,
+    bundle_id: uuid.UUID,
+    now: datetime,
+) -> bool:
+    """Whether the agent's bundle is kept and has not expired, read without its bytes."""
+    return (
+        await session.scalar(
+            select(AgentChatBundle.id).where(
+                AgentChatBundle.tenant_id == tenant_id,
+                AgentChatBundle.agent_id == agent_id,
+                AgentChatBundle.id == bundle_id,
+                AgentChatBundle.expires_at > now,
+            )
+        )
+        is not None
+    )
+
+
 async def delete_expired_bundles(session: AsyncSession, *, now: datetime) -> int:
     result = await session.execute(delete(AgentChatBundle).where(AgentChatBundle.expires_at <= now))
     return int(getattr(result, "rowcount", 0) or 0)

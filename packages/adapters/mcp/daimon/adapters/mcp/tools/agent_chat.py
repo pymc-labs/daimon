@@ -2232,14 +2232,14 @@ async def _held_bundle(runtime: McpRuntime, auth: AuthIdentity, bundle: str) -> 
     held_id = bundle_handle.held_bundle_id(claims.file_id)
     if held_id is not None:
         async with runtime.session_factory() as db:
-            held = await conversations.get_bundle(
+            kept = await conversations.bundle_kept(
                 db,
                 tenant_id=auth.tenant_id,
                 agent_id=str(auth.agent_id),
                 bundle_id=held_id,
                 now=dt.datetime.now(dt.UTC),
             )
-        if held is not None:
+        if kept:
             return held_id
     # One that was uploaded for Claude cannot ride here either: uploading it again keeps it.
     raise ToolError("bundle expired; re-upload")
