@@ -17,9 +17,11 @@ the verifier. Chat workers and CLI commands use registered mint functions.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 import os
+import re
 import stat
 import uuid
 from collections.abc import Collection, Iterator, Mapping
@@ -57,9 +59,16 @@ from daimon.core.mcp_identity import (
 from daimon.core.operator_tokens import OperatorScope
 from daimon.core.permissions import agent_permissions, effective_channel_rule
 from daimon.core.session_seal import SEAL_CLAIM, parse_seal_claim, seal_claim
-from daimon.core.stores.domain import McpTokenPurpose, McpTokenRow, McpTokenSurface
+from daimon.core.stores.domain import (
+    McpTokenPurpose,
+    McpTokenRow,
+    McpTokenSurface,
+    PersonalKeyOwner,
+    PersonalKeyOwnerFailure,
+)
 from daimon.core.turn_hold import TurnHold
 from mux.contracts.ids import Scope
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
@@ -390,6 +399,35 @@ class DoorTokenFacts:
 class IssuedDoorToken:
     facts: DoorTokenFacts
     token: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class PersonalKeyFacts:
+    owner: PersonalKeyOwner
+    jti: uuid.UUID
+    created_at: dt.datetime
+    expires_at: dt.datetime
+
+
+@dataclass(frozen=True, slots=True)
+class IssuedPersonalKey:
+    facts: PersonalKeyFacts
+    token: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class ConfirmedPersonalKey:
+    facts: PersonalKeyFacts
+    checked_at: dt.datetime
+    sampled_at: float
+
+    @property
+    def expires_monotonic(self) -> float:
+        return self.sampled_at + (self.facts.expires_at - self.checked_at).total_seconds()
+
+
+class PersonalKeyUnavailable(Exception):
+    pass
 
 
 class _InvalidDoorCredential(ValueError):
@@ -1139,6 +1177,233 @@ async def _mint_account_mcp_token(
         secret,
         algorithm="HS256",
     )
+
+
+_PERSONAL_KEY_CLAIMS = frozenset({"sub", "jti", "iat", "exp", "kind", "aud"})
+_UUID_TEXT = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_PERSONAL_SUBJECT = re.compile(
+    rf"urn:daimon:personal:{_UUID_TEXT}:{_UUID_TEXT}:{_UUID_TEXT}:[1-9][0-9]*"
+)
+
+
+def personal_key_configuration(settings: Settings) -> tuple[bytes, str]:
+    configured_secret = settings.mcp.jwt_secret
+    public_url = settings.mcp.public_url
+    root = settings.mcp.app_root_url
+    if configured_secret is None or public_url is None or not root:
+        raise PersonalKeyUnavailable
+    if any(
+        part is not None
+        for part in (
+            public_url.username,
+            public_url.password,
+            public_url.query,
+            public_url.fragment,
+        )
+    ):
+        raise PersonalKeyUnavailable
+    try:
+        secret = configured_secret.get_secret_value().encode("utf-8")
+    except UnicodeError:
+        raise PersonalKeyUnavailable from None
+    if len(secret) < 32:
+        raise PersonalKeyUnavailable
+    return secret, root
+
+
+def _personal_key_payload(facts: PersonalKeyFacts, root: str) -> dict[str, str | int]:
+    owner = facts.owner
+    return {
+        "sub": (
+            f"urn:daimon:personal:{owner.account_id}:"
+            f"{owner.person_id}:{owner.principal_id}:{owner.platform_user_id}"
+        ),
+        "jti": str(facts.jti),
+        "iat": int(facts.created_at.timestamp()),
+        "exp": int(facts.expires_at.timestamp()),
+        "kind": "personal_read",
+        "aud": f"{root}/personal/{owner.platform}/mcp-identity/{owner.workspace_id}",
+    }
+
+
+async def mint_personal_read_key(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    owner: PersonalKeyOwner,
+) -> IssuedPersonalKey:
+    from daimon.core.stores.identity import valid_personal_key_owner
+    from daimon.core.stores.mcp_tokens import create_mcp_token_row, personal_key_time
+
+    secret, root = personal_key_configuration(settings)
+    if not valid_personal_key_owner(owner):
+        raise ValueError("invalid personal key owner")
+    created_at = await personal_key_time(session)
+    facts = PersonalKeyFacts(
+        owner=owner,
+        jti=uuid.uuid4(),
+        created_at=created_at,
+        expires_at=created_at + dt.timedelta(days=OWNER_CODING_KEY_TTL_DAYS),
+    )
+    await create_mcp_token_row(
+        session,
+        jti=facts.jti,
+        account_id=owner.account_id,
+        tenant_id=owner.tenant_id,
+        agent_id=None,
+        label="company-data-read",
+        kind="cli",
+        purpose="internal",
+        scopes=(),
+        created_at=facts.created_at,
+        expires_at=facts.expires_at,
+    )
+    token = pyjwt.encode(_personal_key_payload(facts, root), secret, algorithm="HS256")
+    return IssuedPersonalKey(facts, token)
+
+
+def _personal_key_claims(token: str, secret: bytes) -> tuple[uuid.UUID, dict[str, object]] | None:
+    try:
+        signed = pyjwt.PyJWS().decode_complete(token, secret, algorithms=["HS256"])
+        payload = read_request_body(cast("bytes", signed["payload"]))
+        if not isinstance(payload, dict):
+            return None
+        claims = cast("dict[str, object]", payload)
+        if claims.keys() != _PERSONAL_KEY_CLAIMS:
+            return None
+        sub, jti, kind, audience = claims["sub"], claims["jti"], claims["kind"], claims["aud"]
+        issued, expiry = claims["iat"], claims["exp"]
+        if (
+            type(sub) is not str
+            or _PERSONAL_SUBJECT.fullmatch(sub) is None
+            or type(jti) is not str
+            or type(kind) is not str
+            or kind != "personal_read"
+            or type(audience) is not str
+            or type(issued) is not int
+            or type(expiry) is not int
+            or expiry - issued != 2_592_000
+        ):
+            return None
+        parsed = uuid.UUID(jti)
+        return (parsed, claims) if str(parsed) == jti else None
+    except (pyjwt.InvalidTokenError, ValueError, TypeError, RecursionError):
+        return None
+
+
+async def _personal_key_facts(
+    session: AsyncSession,
+    *,
+    row: McpTokenRow,
+    claims: dict[str, object],
+    root: str,
+) -> PersonalKeyFacts | PersonalKeyOwnerFailure | None:
+    from daimon.core.ma_identity import derive_tenant_uuid
+    from daimon.core.stores.identity import read_personal_key_identity
+
+    if row.expires_at is None or (
+        claims["iat"] != int(row.created_at.timestamp())
+        or claims["exp"] != int(row.expires_at.timestamp())
+    ):
+        return None
+    subject = cast("str", claims["sub"])
+    account_subject = f"urn:daimon:personal:{row.account_id}:"
+    audience_prefix = f"{root}/personal/discord/mcp-identity/"
+    audience = cast("str", claims["aud"])
+    workspace_id = audience.removeprefix(audience_prefix)
+    if (
+        not subject.startswith(account_subject)
+        or workspace_id == audience
+        or re.fullmatch(r"[1-9][0-9]*", workspace_id) is None
+        or derive_tenant_uuid(platform="discord", workspace_id=workspace_id) != row.tenant_id
+    ):
+        return None
+    owner, identities = await read_personal_key_identity(
+        session,
+        tenant_id=row.tenant_id,
+        account_id=row.account_id,
+    )
+    if isinstance(owner, PersonalKeyOwner):
+        facts = PersonalKeyFacts(owner, row.jti, row.created_at, row.expires_at)
+        return facts if _personal_key_payload(facts, root) == claims else None
+
+    if identities:
+        identity = identities[0]
+        if identity.platform != "discord" or identity.workspace_id != workspace_id:
+            return None
+        if identity.person_id is not None:
+            person_subject = f"{account_subject}{identity.person_id}:"
+            if not subject.startswith(person_subject):
+                return None
+            candidates = [
+                candidate for candidate in identities if candidate.principal_id is not None
+            ]
+            if candidates and not any(
+                subject == f"{person_subject}{candidate.principal_id}:{candidate.platform_user_id}"
+                for candidate in candidates
+            ):
+                return None
+    return owner
+
+
+async def inspect_personal_read_key(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    token: str,
+) -> PersonalKeyFacts | PersonalKeyOwnerFailure | None:
+    from daimon.core.stores.mcp_tokens import read_personal_key
+
+    secret, root = personal_key_configuration(settings)
+    parsed = _personal_key_claims(token, secret)
+    if parsed is None:
+        return None
+    jti, claims = parsed
+    try:
+        row = await read_personal_key(session, jti=jti)
+        if row is not None:
+            return await _personal_key_facts(session, row=row, claims=claims, root=root)
+    except ValidationError:
+        return None
+    return None
+
+
+async def verify_personal_read_key(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    token: str,
+) -> PersonalKeyFacts | None:
+    facts = await inspect_personal_read_key(session, settings=settings, token=token)
+    return facts if isinstance(facts, PersonalKeyFacts) else None
+
+
+async def confirm_personal_read_key(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    token: str,
+    expected: PersonalKeyFacts,
+) -> ConfirmedPersonalKey | None:
+    from daimon.core.stores.mcp_tokens import lock_personal_key
+
+    secret, root = personal_key_configuration(settings)
+    parsed = _personal_key_claims(token, secret)
+    if parsed is None or parsed[0] != expected.jti:
+        return None
+    try:
+        loop = asyncio.get_running_loop()
+        sampled_at = loop.time()
+        locked = await lock_personal_key(session, jti=expected.jti)
+        if locked is None:
+            return None
+        row, checked_at = locked
+        facts = await _personal_key_facts(session, row=row, claims=parsed[1], root=root)
+    except ValidationError:
+        return None
+    if facts != expected:
+        return None
+    return ConfirmedPersonalKey(facts=expected, checked_at=checked_at, sampled_at=sampled_at)
 
 
 def coding_token_channel(
