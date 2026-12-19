@@ -355,6 +355,10 @@ async def test_committed_room_is_independently_consumable(
     await _set_tool(room, "tools/write", "deny")
     async with room.sessions() as reader:
         policy, base = await load_access_policy_and_revision(reader, tenant_id=room.tenant_id)
+        certification = await reader.scalar(
+            text("SELECT certification FROM discord_signed_evidence WHERE tenant_id=:tenant"),
+            {"tenant": room.tenant_id},
+        )
     async with room.outer(5) as outer:
         candidate = await room.candidate()
         result = await confirm_signed_evidence(outer, candidate=candidate)
@@ -384,7 +388,7 @@ async def test_committed_room_is_independently_consumable(
         "policy_rev": room.revision,
         "policy_digest": base.digest,
         "generation": room.generation,
-        "certification": candidate.proof.certification,
+        "certification": certification,
         "checked_at": _at(5),
         "valid_until": _at(22),
         "deadline": 118.0,
@@ -412,6 +416,7 @@ async def test_committed_room_is_independently_consumable(
         ("positive zero", "invalid"),
         ("withdrawn zero", "invalid"),
         ("no proof with writer ban", "policy_denied"),
+        ("no proof with malformed roles", "invalid"),
     ],
 )
 async def test_publication_gap_never_borrows_a_proof(
@@ -419,10 +424,16 @@ async def test_publication_gap_never_borrows_a_proof(
 ) -> None:
     room = certified_room
     checked = 3
-    if case in ("missing", "no proof with writer ban"):
+    if case in ("missing", "no proof with writer ban", "no proof with malformed roles"):
         await room.write("DELETE FROM discord_signed_evidence WHERE tenant_id=:tenant")
         if case == "no proof with writer ban":
             await _stored_change(room, channel_rules={THREAD: {"writers": "none"}})
+        elif case == "no proof with malformed roles":
+            await room.write(
+                "UPDATE discord_member_facts SET role_ids=array_append(role_ids, NULL) "
+                "WHERE tenant_id=:tenant AND user_id=:asker",
+                asker=ASKER,
+            )
     elif case in ("withdrawn", "withdrawn zero"):
         candidate = await room.candidate()
         async with room.sessions.begin() as writer:
@@ -513,7 +524,7 @@ async def test_installation_and_input_are_bound(certified_room: CertifiedRoom, c
     elif change == "archive":
         await room.write("UPDATE tenants SET archived_at=:now WHERE id=:tenant", now=_at(1))
     elif change == "platform":
-        await room.write("UPDATE tenants SET platform='slack' WHERE id=:tenant")
+        await room.write("UPDATE tenants SET platform='cli' WHERE id=:tenant")
     elif change == "external guild":
         await room.write("UPDATE tenants SET external_id='01' WHERE id=:tenant")
     elif change == "derived tenant":
@@ -536,7 +547,7 @@ async def test_installation_and_input_are_bound(certified_room: CertifiedRoom, c
             "routine": {"entry": "routine"},
             "unknown": {"entry": "unknown"},
             "routine id": {"routine_id": uuid4()},
-            "non discord": {"platform": "slack"},
+            "non discord": {"platform": "cli"},
             "held away": {"held": SMALL},
             "public false": {"public_thread": False},
             "unattended": {"attended": False},
@@ -1586,6 +1597,7 @@ async def test_reconnect_around_each_confirmation_boundary(
         ("categories", "synchronizing"),
         ("bot", "synchronizing"),
         ("generation", "synchronizing"),
+        ("publication generation", "unavailable"),
         ("retire state", "unavailable"),
     ],
 )
@@ -1618,6 +1630,8 @@ async def test_exact_proof_survives_no_replacement(
                 )
                 is None
             )
+    elif case == "publication generation":
+        await room.publish(room.raw, room.rows)
     elif case == "retire state":
         await room.write("UPDATE discord_audience_state SET complete=false WHERE tenant_id=:tenant")
     else:

@@ -330,6 +330,12 @@ async def signed_evidence_in(
             return EvidenceRefused("invalid")
         if digest != proof.contents_sha256:
             return EvidenceRefused("invalid")
+    elif any(
+        not _discord_id(member.id) or not all(_discord_id(role_id) for role_id in member.role_ids)
+        for member in raw.facts.members
+    ):
+        # Without a matching proof the encoder has not validated IDs before normalization.
+        return EvidenceRefused("invalid")
 
     members = _normalized_members(raw.facts)
     if not await mirror_matches(session, tenant_id, members):
