@@ -446,7 +446,7 @@ async def mint_turn_mcp_authorization(
         scope=scope,
         agent_id=agent_id,
         now=now,
-        memory_read_only=True if memory_read_only else None,
+        memory_read_only=memory_read_only,
         requester_account_id=requester_account_id,
     )
     return MintedMcpAuthorization(SecretStr(f"Bearer {token}"), jti, expires_at)

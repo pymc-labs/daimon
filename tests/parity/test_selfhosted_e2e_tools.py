@@ -134,6 +134,16 @@ async def test_an_unattended_selfhosted_reply_reads_memory_as_its_builtins_rule_
         assert failed and "off when nobody is in the conversation" in text, text
 
 
+async def test_a_persons_selfhosted_reply_writes_memory_as_a_claude_reply_does(e2e: E2E) -> None:
+    """An attended reply may write the agent's memory on every provider."""
+    async with origin(e2e, attended=True) as row:
+        calling(e2e, row, ("memory_create", {"path": "/n.md", "content": "noted"}))
+        await e2e.reply("Note it")
+
+    [(failed, text)] = results(e2e)
+    assert not failed, text
+
+
 async def claim_first(sm: async_sessionmaker[AsyncSession], run_id: uuid.UUID) -> runs.Claimed:
     async with sm() as db:
         [step] = await workflow_runs.list_steps(db, run_id)

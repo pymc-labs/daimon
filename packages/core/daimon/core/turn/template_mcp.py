@@ -68,9 +68,10 @@ def unattended_turn() -> bool:
     return unattended_execution.get()
 
 
-def origin_read_only(admission: Admission) -> bool | None:
-    """The origin stamp a sealed or read-only turn's credential binds; None keeps it."""
-    return True if admission.memory_read_only or admission.source_sealed else None
+def origin_read_only(admission: Admission) -> bool:
+    """The memory posture a turn's credential stamps on its origin, as a Claude turn's grant
+    does (`turn.run`): read-only when sealed or read-only, else writable."""
+    return admission.memory_read_only or admission.source_sealed
 
 
 def template_mcp_kept(target: AgentSpec | None) -> bool:
