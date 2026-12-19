@@ -5810,7 +5810,11 @@ async def _receiver_creation_world(
 
 
 async def test_fresh_personal_creation_records_verified_mount(committing_sessionmaker, monkeypatch):
-    from daimon.core.session_snapshot import fingerprint_identity, fingerprint_mutable
+    from daimon.core.session_snapshot import (
+        fingerprint_identity,
+        fingerprint_mutable,
+        hash_mcp_servers,
+    )
     from daimon.core.stores import watches
     from daimon.core.stores.mcp_tokens import get_mcp_token
 
@@ -5824,6 +5828,8 @@ async def test_fresh_personal_creation_records_verified_mount(committing_session
         assert [slot.name for slot in mount.slots] == ["reports", "totals"]
         assert [slot.credential_id for slot in mount.slots] == ["vlt_1_vcrd_0", "vlt_1_vcrd_1"]
         assert fresh.snapshot.vault_id == "vlt_0"
+        assert fresh.snapshot.tools_sha256 == hash_tools(create.args[1].agent.tools)
+        assert fresh.snapshot.mcp_servers_sha256 == hash_mcp_servers(())
         assert fresh.snapshot.chat_session_id
         assert mount.relay_vault_id == "vlt_1" and mount.execution_vault_id is None
         assert transport.creates == 1 and not vaults.archived
@@ -5943,8 +5949,11 @@ async def test_mounted_commit_failure_preserves_both_outcomes(
 async def test_receiver_grant_does_not_enable_management(
     committing_sessionmaker, monkeypatch, management
 ):
+    def reverse_vaults(response):
+        response["vault_ids"].reverse()
+
     deps, create, transport, _, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch, management=management
+        committing_sessionmaker, monkeypatch, management=management, response_edit=reverse_vaults
     )
     try:
         fresh = await create()
