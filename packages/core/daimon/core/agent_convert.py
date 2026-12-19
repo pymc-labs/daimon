@@ -541,7 +541,7 @@ def _anthropic_payload(record: Agent, *, public_url: str | None) -> dict[str, ob
     ]
     # Anthropic's own office skills go back as they are; custom ones are copied after.
     built_in = [
-        {"type": "anthropic", "skill_id": ref.id}
+        {"type": BUILTIN_SKILL_SOURCE, "skill_id": ref.id}
         | ({"version": ref.version} if ref.version else {})
         for ref in record.spec.skills or ()
         if is_builtin_skill(ref) and ref.id in OPEN_SKILLS
