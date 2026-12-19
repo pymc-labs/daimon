@@ -95,7 +95,7 @@ from daimon.core.stores.thread_sessions import (
     mark_dead,
     transfer_active_turn,
 )
-from daimon.core.stores.turn_origins import bind_origin_session
+from daimon.core.stores.turn_origins import bind_origin_session, revoke_origin_read_stamp
 from daimon.core.thread_models import MODEL_FALLBACK_NOTICE
 from daimon.core.tool_safety import daimon_endpoint, trusted_servers_for
 from daimon.core.turn.admission import (
@@ -129,6 +129,7 @@ from daimon.core.turn.ceiling import (
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.driver import (
     CLEANUP_BUDGET_S,
+    READ_BINDING_OWNER,
     SEND_ATTEMPTED,
     SEND_CLAIM,
     SendClaim,
@@ -1999,6 +2000,7 @@ async def run_prepared_turn_impl(
                     return
                 stamped_binding: tuple[str, str, int] | None = None
                 cleanup_started = False
+                watcher: asyncio.Task[None] | None = None
 
                 async def clear_binding(db: AsyncSession) -> None:
                     assert origin_id is not None
@@ -2013,6 +2015,16 @@ async def run_prepared_turn_impl(
                     async with deps.sessionmaker.begin() as db:
                         await clear_binding(db)
 
+                async def revoke_reads() -> None:
+                    assert origin_id is not None
+                    assert stamped_binding is not None
+                    async with deps.sessionmaker.begin() as db:
+                        await revoke_origin_read_stamp(
+                            db,
+                            origin_id=origin_id,
+                            expected_binding=stamped_binding,
+                        )
+
                 async def finalize_stamped_binding(
                     operation: Coroutine[object, object, None],
                 ) -> None:
@@ -2023,6 +2035,26 @@ async def run_prepared_turn_impl(
                     if not done:
                         pending.cancel()
                         log.error("turn.read_binding_cleanup_timed_out")
+
+                def start_early_revoke() -> None:
+                    # The watcher can retire while this supervisor waits on the database.
+                    pending = asyncio.create_task(
+                        finalize_stamped_binding(revoke_reads()),
+                        name="turn.read_binding_stop",
+                    )
+                    _PENDING_FINALIZERS.add(pending)
+                    pending.add_done_callback(_finalizer_done)
+
+                async def watch_stop() -> None:
+                    await attempt_cancel.wait()
+                    start_early_revoke()
+
+                async def finish_stamped_binding() -> None:
+                    if watcher is not None:
+                        await asyncio.gather(watcher, return_exceptions=True)
+                    # The early revoke keeps the execution grant. Always clear
+                    # our binding in a separate transaction, even if it failed.
+                    await finalize_stamped_binding(unbind())
 
                 try:
                     async with contextlib.AsyncExitStack() as transaction:
@@ -2092,13 +2124,26 @@ async def run_prepared_turn_impl(
 
                             cleanup_started = True
                             await complete(finalize_stamped_binding(clear_before_commit()))
-                    yield
+                    if stamped_binding is None or cleanup_started:
+                        yield
+                    else:
+                        token = READ_BINDING_OWNER.set(flags)
+                        try:
+                            if attempt_cancel.is_set() or cancel.is_set():
+                                start_early_revoke()
+                            else:
+                                watcher = asyncio.create_task(
+                                    watch_stop(), name="turn.read_binding_stop_watch"
+                                )
+                            yield
+                        finally:
+                            READ_BINDING_OWNER.reset(token)
+                            if watcher is not None:
+                                watcher.cancel()
                 finally:
                     if not cleanup_started:
                         await complete(
-                            unbind()
-                            if stamped_binding is None
-                            else finalize_stamped_binding(unbind())
+                            unbind() if stamped_binding is None else finish_stamped_binding()
                         )
 
         # Preparation/queueing cannot borrow an ambient parent execution.

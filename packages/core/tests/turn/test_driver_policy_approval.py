@@ -9,6 +9,7 @@ confirmation card, sending `allow` only after the answer.
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
@@ -22,16 +23,21 @@ from daimon.core.tool_safety import (
     ToolCall,
     ToolSafetyPolicy,
 )
+from daimon.core.turn import driver
 from daimon.core.turn.approvals import (
     chat_tool_confirmation,
     interactive_decider,
     unattended_decider,
 )
+from daimon.core.turn.io import MuxTurnIO
 from daimon.core.turn.posture import (
     BillingExempt,
     PolicyApproval,
     RequireApproval,
+    ToolConfirmationResult,
 )
+from daimon.core.turn.termination import TerminationReason
+from daimon.core.turn_origin import ExecutionFlags, current_execution_flags, execution_origin
 from daimon.testing.turn_fakes import FakeAnthropic, RecordingLifecycle, YieldEvent, run_turn_on_leg
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -1180,72 +1186,198 @@ async def test_unattended_stops_leave_calls_paused_and_interrupt(replay: bool, s
 
 @pytest.mark.parametrize("replay", [False, True], ids=["live", "replay"])
 @pytest.mark.parametrize("stop", ["stop", "cancel", "ceiling", "normal"])
-async def test_ungated_unattended_abort_never_answers_pending_calls(
-    replay: bool, stop: str
-) -> None:
-    from daimon.core.turn.driver import unattended_sends
-    from daimon.core.turn.posture import ToolConfirmationResult
-    from daimon.core.turn.unattended import refuse_ungated_confirmation
+async def test_ungated_unattended_abort_never_answers_pending_calls(monkeypatch, replay, stop):
+    with driver.unattended_sends(None):
+        await _check_pending_confirmation_exit(monkeypatch, replay, stop)
 
+
+def _confirmation_at_stop(replay=False):
     fa = FakeAnthropic()
     if replay:
         _replay_script(fa)
     else:
-        _script(fa, ("tu_write", "linear", "create_issue"))
+        _script(fa, ("tu_write", "tools", "create_item"))
     fa.beta.sessions.events.stream_scripts.append(
-        [YieldEvent(make_status_idle(event_id="interrupt_ack", stop_reason=make_end_turn()))]
+        [YieldEvent(make_status_idle(event_id="ack", stop_reason=make_end_turn()))]
     )
-    entered = asyncio.Event()
-    cancel = asyncio.Event()
+    return fa
 
-    async def decide(call: ToolCall) -> ToolConfirmationResult:
+
+@contextmanager
+def _stamped_execution():
+    flags = ExecutionFlags()
+    token = driver.READ_BINDING_OWNER.set(flags)
+    try:
+        with execution_origin(None, flags):
+            yield flags
+    finally:
+        driver.READ_BINDING_OWNER.reset(token)
+
+
+@pytest.mark.parametrize(
+    ("replay", "stop"),
+    [(False, "stop"), (True, "stop"), (False, "cancel"), (False, "failure"), (False, "ceiling")],
+    ids=["live-stop", "replay-stop", "cancel", "failure", "ceiling"],
+)
+async def test_stamped_confirmation_cleanup_leaves_calls_paused(monkeypatch, replay, stop):
+    with _stamped_execution():
+        await _check_pending_confirmation_exit(monkeypatch, replay, stop)
+
+
+async def _check_pending_confirmation_exit(monkeypatch, replay, stop):
+    from daimon.core.turn.unattended import refuse_ungated_confirmation
+
+    fa = _confirmation_at_stop(replay=replay)
+    entered, cancel = asyncio.Event(), asyncio.Event()
+    retired, interrupts = [], []
+    failure = RuntimeError("decision failed")
+    interrupt, wait_for = MuxTurnIO.interrupt, asyncio.wait_for
+    ceiling = asyncio.timeout(None)
+
+    async def record_interrupt(io, *, timeout_s):
+        interrupts.append(timeout_s)
+        return await interrupt(io, timeout_s=timeout_s)
+
+    async def expire_pump(awaitable, timeout):
+        if getattr(awaitable, "__name__", "") == "contextual_pump":
+            async with ceiling:
+                return await awaitable
+        return await wait_for(awaitable, timeout)
+
+    async def decide(call):
         entered.set()
-        if stop != "normal":
+        if stop == "normal":
+            return await refuse_ungated_confirmation(call)
+        try:
+            if stop == "failure":
+                raise failure
             await asyncio.Event().wait()
-        return await refuse_ungated_confirmation(call)
+        finally:
+            retired.append(call.tool_use_id)
 
-    async def run():
-        # The actual non-gateable prepared context: there is no refresh gate,
-        # and the normal decision is always the plain refusal above.
-        with unattended_sends(None):
-            return await run_turn_on_leg(
+    monkeypatch.setattr(MuxTurnIO, "interrupt", record_interrupt)
+    deadline = None
+    if stop == "ceiling":
+        monkeypatch.setattr(asyncio, "wait_for", expire_pump)
+        deadline = datetime.now(UTC) + timedelta(minutes=1)
+    async with asyncio.timeout(3):
+        turn = asyncio.create_task(
+            run_turn_on_leg(
                 fa,
-                user_message="wake up",
                 cancel=cancel,
-                interrupt_timeout_s=0.05,
+                interrupt_timeout_s=1,
                 tool_confirmation=PolicyApproval(decide=decide),
-                deadline=datetime.now(UTC) + timedelta(seconds=0.3) if stop == "ceiling" else None,
+                deadline=deadline,
             )
-
-    turn = asyncio.create_task(run())
-    await asyncio.wait_for(entered.wait(), timeout=2)
-    if stop == "stop":
-        cancel.set()
-    elif stop == "cancel":
-        turn.cancel()
-    if stop == "cancel":
-        with pytest.raises(asyncio.CancelledError):
-            await turn
-    else:
-        state = await asyncio.wait_for(turn, timeout=3)
-        if stop == "ceiling":
-            assert state.error is not None and state.error.kind == "ceiling"
+        )
+        await entered.wait()
+        if stop == "cancel":
+            turn.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await turn
+        elif stop == "failure":
+            with pytest.raises(RuntimeError) as raised:
+                await turn
+            assert raised.value is failure
+        else:
+            if stop == "stop":
+                cancel.set()
+            elif stop == "ceiling":
+                ceiling.reschedule(asyncio.get_running_loop().time())
+            final = await turn
+            if stop != "normal":
+                expected = (
+                    TerminationReason.INTERRUPTED if stop == "stop" else TerminationReason.CEILING
+                )
+                assert final.termination is expected
     if stop == "normal":
         confirmations = _confirmations(fa)
         assert confirmations and all(event["result"] == "deny" for event in confirmations)
         assert all("cannot refresh" in str(event["deny_message"]) for event in confirmations)
     else:
+        assert retired == ["tu_write"]
         assert _confirmations(fa) == []
-        assert any(
-            event["type"] == "user.interrupt"
-            for _, batch in fa.beta.sessions.events.sent_events
-            for event in batch
-        ), "every unattended abort interrupts, whether or not a gate exists"
-    assert not [
-        task
-        for task in asyncio.all_tasks()
-        if task.get_name().startswith("turn.") and not task.done()
-    ]
+        assert interrupts == ([1] if stop == "stop" else [driver.CLEANUP_BUDGET_S])
+        assert (
+            sum(
+                event["type"] == "user.interrupt"
+                for _, batch in fa.beta.sessions.events.sent_events
+                for event in batch
+            )
+            == 1
+        )
+    assert not [task for task in asyncio.all_tasks() if task.get_name().startswith("turn.")]
+
+
+@pytest.mark.parametrize("outside_cancel", [False, True], ids=["stop", "outside-cancel"])
+async def test_stamped_unsent_batch_retires_without_denial(monkeypatch, outside_cancel):
+    fa = _confirmation_at_stop()
+    cancel = asyncio.Event()
+    retired = []
+    send_batch, send = driver._send_decision_batch, fa.beta.sessions.events.send
+
+    async def retire():
+        retired.append("tu_write")
+
+    async def stop_after_deciding(batch, **kwargs):
+        cancel.set()
+        await send_batch(batch, **kwargs)
+
+    async def hold_delivery(session_id, *, events):
+        if events[0]["type"] == "user.tool_confirmation" and events[0]["result"] == "allow":
+            current = asyncio.current_task()
+            assert current is not None
+            current.cancel()
+            await asyncio.Future()
+        return await send(session_id, events=events)
+
+    async def decide(_call):
+        return ToolConfirmationResult(allow=True, retire_unsent=retire)
+
+    if outside_cancel:
+        monkeypatch.setattr(fa.beta.sessions.events, "send", hold_delivery)
+    else:
+        monkeypatch.setattr(driver, "_send_decision_batch", stop_after_deciding)
+    with _stamped_execution():
+        attempt = run_turn_on_leg(
+            fa, cancel=cancel, tool_confirmation=PolicyApproval(decide=decide)
+        )
+        async with asyncio.timeout(3):
+            if outside_cancel:
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.create_task(attempt)
+            else:
+                assert (await attempt).termination is TerminationReason.INTERRUPTED
+    assert retired == ["tu_write"]
+    assert _confirmations(fa) == []
+    assert [
+        event["type"] for _, batch in fa.beta.sessions.events.sent_events for event in batch
+    ] == ["user.message", "user.interrupt"]
+
+
+async def test_nested_execution_does_not_inherit_stamped_cleanup():
+    fa = _confirmation_at_stop()
+    cancel = asyncio.Event()
+
+    async def decide(_call):
+        cancel.set()
+        await asyncio.Event().wait()
+
+    with _stamped_execution() as parent:
+        nested = ExecutionFlags()
+        assert parent == nested and parent is not nested
+        with execution_origin(None, nested):
+            async with asyncio.timeout(3):
+                final = await run_turn_on_leg(
+                    fa, cancel=cancel, tool_confirmation=PolicyApproval(decide=decide)
+                )
+        assert current_execution_flags.get() is driver.READ_BINDING_OWNER.get() is parent
+    assert current_execution_flags.get() is driver.READ_BINDING_OWNER.get() is None
+    assert final.termination is TerminationReason.INTERRUPTED
+    assert [
+        event["type"] for _, batch in fa.beta.sessions.events.sent_events for event in batch
+    ] == ["user.message", "user.tool_confirmation", "user.interrupt"]
+    assert [event["result"] for event in _confirmations(fa)] == ["deny"]
 
 
 @pytest.mark.parametrize("replay", [False, True], ids=["live", "replay"])
