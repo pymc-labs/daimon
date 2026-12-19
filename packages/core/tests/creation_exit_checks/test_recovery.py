@@ -6,6 +6,7 @@ import uuid
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -599,6 +600,7 @@ async def exercise_registration(
             return httpx.Response(200, json=native)
         pytest.fail(f"unexpected provider request {request.method} {request.url.path}")
 
+    archive_app = AsyncMock(return_value=None)
     callbacks = {
         "_session_app_mode": returns(True),
         "effective_app_grant_view": returns((("example-grant",), None, None, ())),
@@ -612,7 +614,7 @@ async def exercise_registration(
         "add_app_credentials": returns(None),
         "register_app_session_vault": registration,
         "finish_app_delivery": returns(None),
-        "archive_app_vault": returns(None),
+        "archive_app_vault": archive_app,
     }
     for name, callback in callbacks.items():
         monkeypatch.setattr(sessions, name, callback)
@@ -648,6 +650,7 @@ async def exercise_registration(
     assert registered == [session_id]
     if baseline():
         return
+    archive_app.assert_not_called()
     if public_exit:
         assert faulted == [None] and result.error is fault
     assert result.status == ("ORDINARY" if baseline() else "STOPPED")

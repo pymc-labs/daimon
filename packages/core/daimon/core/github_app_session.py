@@ -472,8 +472,6 @@ async def create_session_vault(
                 )
                 await store_credential(anthropic, vault.id, payload, scope=scope)
     except BaseException:
-        if release_failed(sessionmaker):
-            raise
         with preserving(sessionmaker):
             await archive_vault(anthropic, vault.id, scope=scope)
         raise

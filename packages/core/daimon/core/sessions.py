@@ -2008,8 +2008,6 @@ async def create_session(
                         on_mount(evidence)
                     return created
                 except BaseException:
-                    if release_failed(session_factory):
-                        raise
                     if door_attempt is not None and door_attempt.cleanup_required:
                         assert session_factory is not None
                         assert account_id is not None
@@ -2050,8 +2048,6 @@ async def create_session(
 
             return await submit_session()
         except BaseException:
-            if release_failed(session_factory):
-                raise
             if door_attempt is not None and door_attempt.cleanup_required:
                 raise
             with preserving(session_factory):

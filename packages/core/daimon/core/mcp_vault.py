@@ -71,7 +71,7 @@ from daimon.core.mux_compat import (
     store_credential,
     update_credential,
 )
-from daimon.core.session_exit import preserving, release_failed
+from daimon.core.session_exit import preserving
 from daimon.core.session_seal import format_seal_ids, seal_ids_from_value
 from daimon.core.stores.accounts import account_exists, get_account_with_tenant
 from daimon.core.stores.github_router_sessions import (
@@ -670,8 +670,6 @@ async def create_relay_vault(
                 scope=scope,
             )
     except BaseException:
-        if release_failed(session_factory):
-            raise
         with preserving(session_factory):
             await archive_vault(client, vault.id, scope=scope)
         raise
