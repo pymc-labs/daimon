@@ -93,6 +93,7 @@ from .relay import (
     LOOP_HEADERS,
     MAX_BODY_BYTES,
     ROUTES,
+    SETTLE_AT_S,
     VIDEO_BODY_BYTES,
     fields,
     forward,
@@ -118,7 +119,9 @@ PROXY: Final = f"http://127.0.0.1:{EGRESS_PORT}"
 REQUEST_HEADERS: Final = ("accept", "content-type", "x-daimon-mcp-authorization")
 RESPONSE_HEADERS: Final = ("content-type", "cache-control", "retry-after", "x-accel-buffering")
 REGISTRY_NAME: Final = "providers.json"
-GENERATIONS_KEPT: Final = 1000
+GENERATIONS_KEPT: Final = 50_000  # the most generation ids one conversation keeps
+# A generation stays askable past the relay's last lookup of it, a day after it (`SETTLE_AT_S`).
+GENERATION_KEEP_S: Final = 2 * SETTLE_AT_S[-1]
 MODEL_REQUESTS: Final = 16  # one conversation's open model requests: its loop and its workers
 BUSY_GRACE_S: Final = 900.0  # past a turn's deadline, for its stop, cleanup and upload
 
@@ -278,12 +281,14 @@ class Conversation:
 @dataclass
 class Named:
     """What a conversation's own requests named: the models its turns asked for (qualified ids),
-    the latest generations its model requests produced, and when its turns' deadlines have all
-    passed. Kept on disk, so a restarted manager still knows them."""
+    the generations its model requests produced in the last `GENERATION_KEEP_S` (id: when
+    named), when its turns' deadlines have all passed, and the turns that set it (id: until).
+    Kept on disk, so a restarted manager still knows them."""
 
     models: set[str] = field(default_factory=set[str])
-    generations: list[str] = field(default_factory=list[str])
+    generations: dict[str, float] = field(default_factory=dict[str, float])
     busy_until: float = 0.0
+    turns: dict[str, float] = field(default_factory=dict[str, float])
 
 
 class _SocketOnly(httpcore.AsyncNetworkBackend):
@@ -407,7 +412,10 @@ class Pool:
             except FileNotFoundError:
                 kept = {}
             conversation.named = Named(
-                set(kept.get("models", [])), kept.get("generations", []), kept.get("busy_until", 0)
+                set(kept.get("models", [])),
+                dict(kept.get("generations", {})),
+                kept.get("busy_until", 0),
+                dict(kept.get("turns", {})),
             )
         return conversation.named
 
@@ -417,45 +425,57 @@ class Pool:
         models: Set[str] = frozenset(),
         generations: list[str | None] | None = None,
         busy_until: float = 0.0,
+        turn_id: str | None = None,
     ) -> None:
-        """Add to what the conversation's requests named, and keep it in its manager-only file."""
-        named = self.named(conversation)
+        """Add to what the conversation's requests named, and keep it in its manager-only file.
+        A turn's `busy_until` is kept by `turn_id`; older generations and ended turns go."""
+        named, now = self.named(conversation), self.clock()
         new = [g for g in dict.fromkeys(generations or []) if g and g not in named.generations]
         if models <= named.models and not new and busy_until <= named.busy_until:
             return
         named.models |= models
-        named.generations = (named.generations + new)[-GENERATIONS_KEPT:]
+        kept_since = now - GENERATION_KEEP_S
+        fresh = {g: at for g, at in named.generations.items() if at > kept_since}
+        fresh.update(dict.fromkeys(new, now))
+        named.generations = dict(list(fresh.items())[-GENERATIONS_KEPT:])
         named.busy_until = max(named.busy_until, busy_until)
+        named.turns = {t: until for t, until in named.turns.items() if until > now}
+        if turn_id is not None:
+            named.turns[turn_id] = busy_until
         path = self.config.run_root / "named" / conversation.key
         kept = {
             "models": sorted(named.models),
             "generations": named.generations,
             "busy_until": named.busy_until,
+            "turns": named.turns,
         }
         path.with_suffix(".tmp").write_text(json.dumps(kept))
         path.with_suffix(".tmp").replace(path)
 
     def name_turn(self, key: str, body: bytes) -> None:
         """Record the model a turn names and how long it may keep the container busy: queued
-        after the turns before it, its deadline and `BUSY_GRACE_S` for the end of the turn."""
+        after the turns before it, its deadline and `BUSY_GRACE_S` for the end of the turn. A
+        retry of the same turn adds no time."""
         conversation = self.conversation(key)
         turn = parse(body) or {}
-        model, limits = turn.get("model"), turn.get("limits")
+        model, limits, turn_id = turn.get("model"), turn.get("limits"), turn.get("turn_id")
         deadline = (
             cast(Mapping[str, object], limits).get("deadline_s")
             if isinstance(limits, dict)
             else None
         )
-        busy_until = 0.0
-        if isinstance(deadline, int | Decimal):
-            start = max(self.named(conversation).busy_until, self.clock())
+        busy_until, named = 0.0, self.named(conversation)
+        if not isinstance(turn_id, str) or turn_id in named.turns:
+            turn_id = None
+        elif isinstance(deadline, int | Decimal):
+            start = max(named.busy_until, self.clock())
             busy_until = start + float(deadline) + BUSY_GRACE_S
         try:
             resolved = self.registry.resolve(model) if isinstance(model, str) else None
         except UnknownModelError:
             resolved = None  # the container refuses the turn
         models: set[str] = set() if resolved is None else {resolved.qualified_id}
-        self.name(conversation, models, busy_until=busy_until)
+        self.name(conversation, models, busy_until=busy_until, turn_id=turn_id)
 
     def connect(self, conversation: Conversation, nonce: str) -> None:
         socket_path = self.directories(conversation.key)[0] / SOCKET_NAME
@@ -742,7 +762,8 @@ class Pool:
             or not ids[0]
         ):
             raise HTTPException(status_code=404, detail="not_found")
-        if ids[0] not in self.named(conversation).generations:
+        named_at = self.named(conversation).generations.get(ids[0])
+        if named_at is None or named_at <= self.clock() - GENERATION_KEEP_S:
             logger.warning("pool.lookup_refused key=%s provider=%s", key, target.id)
             raise HTTPException(status_code=403, detail="generation_not_requested")
         try:

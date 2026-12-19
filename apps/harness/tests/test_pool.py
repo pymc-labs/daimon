@@ -23,12 +23,14 @@ from typing import Any, Literal
 import httpx
 import pytest
 import uvicorn
+from daimon_harness import pool as pool_module
 from daimon_harness.auth import Authenticator
 from daimon_harness.catalog import Catalog
 from daimon_harness.model_adapter import ModelAdapter
 from daimon_harness.pi_adapter import PiModelAdapter
 from daimon_harness.pool import (
     BUSY_GRACE_S,
+    GENERATION_KEEP_S,
     MODEL_REQUESTS,
     Pool,
     PoolConfig,
@@ -692,6 +694,52 @@ async def test_a_container_asks_only_for_what_its_conversations_requests_named(
     assert sum(line.startswith("pool.lookup_refused") for line in lines) == 2
     await restarted.upstream.aclose()
     await restarted.catalog.close()
+
+
+async def test_a_generation_stays_askable_for_the_whole_settle_window(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The relay asks for a stopped request's record for up to a day: however many requests
+    the conversation makes meanwhile, the lookup is allowed until the window is over."""
+    local = setup.registry.providers["local"]
+    monkeypatch.setitem(
+        setup.registry.providers, "local", replace(local, usage_lookup="generation")
+    )
+    monkeypatch.setattr(pool_module, "GENERATIONS_KEPT", 3)
+    await name_model(setup, "local/tiny")
+    own = {"Authorization": f"Bearer {setup.token(KEY, 'pool')}"}
+    setup.upstream.answer = lambda _: httpx.Response(200, json={"data": {"total_cost": 0.5}})
+    conversation = setup.pool.conversation(KEY)
+
+    async def asked() -> int:
+        lookup = f"/p/{KEY}/local/upstream.test/v1/generation?id=gen-first"
+        return (await setup.conversations.get(lookup, headers=own)).status_code
+
+    setup.pool.name(conversation, generations=["gen-first"])
+    setup.clock.now += GENERATION_KEEP_S - 60
+    setup.pool.name(conversation, generations=["gen-a", "gen-b"])
+    assert await asked() == 200, "more requests within the window keep it askable"
+    setup.clock.now += 61
+    setup.pool.name(conversation, generations=["gen-c"])
+    assert await asked() == 403, "past the window it is refused"
+    named = setup.pool.named(conversation)
+    assert list(named.generations) == ["gen-a", "gen-b", "gen-c"], "and dropped"
+    setup.pool.name(conversation, generations=["gen-d"])
+    assert list(named.generations) == ["gen-b", "gen-c", "gen-d"], "a count bounds them too"
+
+
+async def test_a_retried_turn_adds_no_busy_time(setup: Setup) -> None:
+    """Only a new turn id extends how long the container may stay busy."""
+
+    def post(turn_id: str) -> float:
+        body = {"turn_id": turn_id, "model": "local/tiny", "limits": {"deadline_s": 30}}
+        setup.pool.name_turn(KEY, json.dumps(body).encode())
+        return setup.pool.named(setup.pool.conversation(KEY)).busy_until
+
+    first = post("turn-1")
+    assert first == setup.clock.now + 30 + BUSY_GRACE_S
+    assert post("turn-1") == first, "a retry of the same turn"
+    assert post("turn-2") == first + 30 + BUSY_GRACE_S, "a new turn queues after it"
 
 
 async def test_a_turn_names_only_a_model_the_registry_resolves(setup: Setup) -> None:
