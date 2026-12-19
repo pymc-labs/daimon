@@ -22,13 +22,16 @@ here or cancelled).
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from types import MappingProxyType
 from typing import Any, cast
 
 import httpx
 import structlog
+from daimon.adapters.discord.signed_events import guard_observation
 from daimon.core.audience_facts import AudienceChannel, AudienceMember, compute_room_facts
 from daimon.core.channel_visibility import DiscordOverwrite
 from daimon.core.config import Settings
@@ -77,6 +80,28 @@ class GuildSnapshot:
     one). The room rule reads only whether it has ended; the raw facts keep the moment."""
 
 
+@dataclass(frozen=True)
+class ValidatedScan:
+    categories: Mapping[str, str]
+    bot_user_id: str
+
+
+@dataclass(frozen=True)
+class ValidationError:
+    reason: str
+
+
+@dataclass(frozen=True)
+class ParsedScan:
+    guild_id: str
+    guild: object
+    channels: object
+    threads: object
+    member_pages: Sequence[object]
+    snapshot: GuildSnapshot
+    now: datetime
+
+
 @dataclass
 class RateLimits:
     """Cooldowns from Discord's 429s, on the loop's monotonic clock.
@@ -120,7 +145,9 @@ class DiscordRestReader:
     def _now(self) -> float:
         return self._monotonic() if self._monotonic else asyncio.get_running_loop().time()
 
-    async def read(self, guild_id: int, *, now: datetime) -> GuildSnapshot:
+    async def read(
+        self, guild_id: int, *, now: datetime, on_parsed: Callable[[ParsedScan], None] | None = None
+    ) -> GuildSnapshot:
         """The server in full, or `ReadFailed`. `now` decides who is timed out."""
         deadline = self._now() + self._scan_deadline_s
         headers = {
@@ -160,7 +187,7 @@ class DiscordRestReader:
             if isinstance(first, httpx.HTTPError):
                 raise ReadFailed(type(first).__name__) from None
             raise
-        return snapshot_from_payloads(
+        snapshot = snapshot_from_payloads(
             gid,
             guild=guild.result(),
             channels=channels.result(),
@@ -168,6 +195,22 @@ class DiscordRestReader:
             member_pages=pages.result(),
             now=now,
         )
+        if on_parsed is not None:
+            guard_observation(
+                None,
+                lambda: on_parsed(
+                    ParsedScan(
+                        gid,
+                        guild.result(),
+                        channels.result(),
+                        threads.result(),
+                        pages.result(),
+                        snapshot,
+                        now,
+                    )
+                ),
+            )
+        return snapshot
 
     async def _member_pages(self, gid: str, get: Callable[..., Awaitable[object]]) -> list[object]:
         """Every member page, to the first short one. A full last page needs one more
@@ -514,3 +557,180 @@ def _bits(value: object, what: str) -> int:
     if not isinstance(value, str) or not value.isdigit():
         raise ReadFailed(f"{what}_missing")
     return int(value)
+
+
+_CANONICAL_ID = re.compile(r"[1-9][0-9]*")
+_COSMETIC_CHANNEL_FLAGS = (1 << 1) | (1 << 4) | (1 << 15)
+_THREAD_PARENT_TYPES = {10: {5}, 11: {0, 15, 16}, 12: {0}}
+
+
+def _canonical_id(value: object) -> str:
+    if not isinstance(value, str) or not _CANONICAL_ID.fullmatch(value):
+        raise ReadFailed("invalid_id")
+    return value
+
+
+def _signed_permission(value: object, what: str) -> None:
+    bits = _str(value, what)
+    if not bits.isascii() or not bits.isdecimal():
+        raise ReadFailed("permission_bits")
+    try:
+        integer = int(bits)
+    except ValueError:
+        raise ReadFailed("permission_bits") from None
+    if integer >= 1 << 63:
+        raise ReadFailed("permission_bits")
+
+
+def _nested_guild(row: Mapping[str, object], guild_id: str) -> None:
+    if "guild_id" in row and _canonical_id(row["guild_id"]) != guild_id:
+        raise ReadFailed("guild_id_mismatch")
+
+
+def validate_rest_payloads(
+    guild_id: str,
+    *,
+    guild: object,
+    channels: object,
+    threads: object,
+    member_pages: Sequence[object],
+    bot_user_id: str,
+    now: datetime,
+) -> ValidatedScan | ValidationError:
+    try:
+        if not isinstance(now, datetime) or now.utcoffset() is None:  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ReadFailed("now_timezone")
+        _canonical_id(guild_id)
+        _canonical_id(bot_user_id)
+        body = _dict(guild, "guild")
+        actual_guild = _canonical_id(_snowflake(body.get("id"), "guild_id"))
+        if actual_guild != guild_id:
+            raise ReadFailed("guild_id_mismatch")
+        _canonical_id(_snowflake(body.get("owner_id"), "owner_id"))
+        roles = [_dict(role, "role") for role in _list(body.get("roles"), "roles")]
+        channel_rows = [_dict(row, "channel") for row in _list(channels, "channels")]
+        thread_body = _dict(threads, "threads")
+        thread_rows = [_dict(row, "thread") for row in _list(thread_body.get("threads"), "threads")]
+        # Preflight the values whose ordinary conversion can raise outside ReadFailed.
+        for role in roles:
+            _canonical_id(_snowflake(role.get("id"), "role_id"))
+            _signed_permission(role.get("permissions"), "role_permissions")
+        for channel in channel_rows:
+            for value in _list(channel.get("permission_overwrites"), "overwrites"):
+                overwrite = _dict(value, "overwrite")
+                _signed_permission(overwrite.get("allow"), "overwrite_allow")
+                _signed_permission(overwrite.get("deny"), "overwrite_deny")
+        member_rows: list[dict[str, Any]] = []
+        for number, page in enumerate(member_pages):
+            listed = _list(page, "members")
+            if len(listed) > MEMBER_PAGE:
+                raise ReadFailed("member_page_too_long")
+            if number < len(member_pages) - 1 and len(listed) < MEMBER_PAGE:
+                raise ReadFailed("member_page_short")
+            for value in listed:
+                row = _dict(value, "member")
+                member_id = _canonical_id(member_id_from_payload(row))
+                try:
+                    int(member_id)
+                except ValueError:
+                    raise ReadFailed("invalid_id") from None
+                until = timeout_from_payload(row)
+                if until is not None and until.utcoffset() is None:
+                    raise ReadFailed("timeout_timezone")
+                member_roles = [
+                    _canonical_id(_snowflake(role, "member_role"))
+                    for role in _list(row.get("roles"), "roles")
+                ]
+                if len(set(member_roles)) != len(member_roles):
+                    raise ReadFailed("member_role_duplicate")
+                member_rows.append(row)
+        snapshot = snapshot_from_payloads(
+            guild_id,
+            guild=guild,
+            channels=channels,
+            threads=threads,
+            member_pages=member_pages,
+            now=now,
+        )
+        _nested_guild(body, guild_id)
+        for role in roles:
+            _nested_guild(role, guild_id)
+        for row in member_rows:
+            _nested_guild(row, guild_id)
+            _nested_guild(_dict(row["user"], "member_user"), guild_id)
+        bot = next((member for member in snapshot.members if member.user_id == bot_user_id), None)
+        if bot is None or not bot.is_bot:
+            raise ReadFailed("bot_missing" if bot is None else "bot_not_bot")
+
+        channel_types = {room.id: room.type for room in snapshot.channels}
+        if len(channel_types) != len(snapshot.channels):
+            raise ReadFailed("channel_duplicate")
+        categories: dict[str, str] = {}
+        for row in (*channel_rows, *thread_rows):
+            _canonical_id(row["id"])
+            _nested_guild(row, guild_id)
+            flags = row.get("flags", 0)
+            if type(flags) is not int or flags < 0:
+                raise ReadFailed("channel_flags")
+            if flags & (1 << 17):
+                raise ReadFailed("channel_masked")
+            if flags & ~_COSMETIC_CHANNEL_FLAGS:
+                raise ReadFailed("channel_flags")
+            if "permissions" in row:
+                raise ReadFailed("permission_shape")
+        for row, room in zip(channel_rows, snapshot.channels, strict=False):
+            if room.type not in {0, 2, 4, 5, 13, 15, 16}:
+                raise ReadFailed("channel_type")
+            targets: set[tuple[int, str]] = set()
+            for overwrite, raw in zip(room.overwrites, row["permission_overwrites"], strict=True):
+                target = (overwrite.type, _canonical_id(overwrite.id))
+                _nested_guild(_dict(raw, "overwrite"), guild_id)
+                if target in targets:
+                    raise ReadFailed("overwrite_duplicate")
+                if overwrite.type == 0 and overwrite.id not in snapshot.role_permissions:
+                    raise ReadFailed("overwrite_role_unresolved")
+                targets.add(target)
+            if room.type != 4 and "parent_id" not in row:
+                raise ReadFailed("category_missing")
+            parent_id = row.get("parent_id")
+            if "thread_metadata" in row or "category_id" in row or "category" in row:
+                raise ReadFailed("category_invalid")
+            if parent_id is not None:
+                parent = _canonical_id(parent_id)
+                if parent == room.id or room.type == 4 or channel_types.get(parent) != 4:
+                    raise ReadFailed("category_invalid")
+                categories[room.id] = parent
+        _nested_guild(thread_body, guild_id)
+        for row in thread_rows:
+            parent = _canonical_id(row["parent_id"])
+            if (
+                parent == row["id"]
+                or channel_types.get(parent) not in _THREAD_PARENT_TYPES[row["type"]]
+            ):
+                raise ReadFailed("thread_parent_unresolved")
+            metadata: Any = row.get("thread_metadata")
+            if (
+                not isinstance(metadata, dict)
+                or type(cast("dict[str, object]", metadata).get("archived")) is not bool
+                or "permission_overwrites" in row
+            ):
+                raise ReadFailed("thread_metadata")
+            archived = cast("dict[str, bool]", metadata)["archived"]
+            if "archived" in row and (
+                type(row["archived"]) is not bool or row["archived"] != archived
+            ):
+                raise ReadFailed("thread_metadata")
+            if archived:
+                raise ReadFailed("thread_archived")
+            for optional_id in ("owner_id", "last_message_id"):
+                if row.get(optional_id) is not None:
+                    _canonical_id(row[optional_id])
+        for member in _list(thread_body.get("members", []), "members"):
+            row = _dict(member, "member")
+            _nested_guild(row, guild_id)
+            for field in ("id", "user_id"):
+                if field in row:
+                    _canonical_id(row[field])
+        return ValidatedScan(MappingProxyType(categories), bot_user_id)
+    except ReadFailed as error:
+        return ValidationError(error.reason)
