@@ -42,7 +42,7 @@ from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scheduler import run_one_tick
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores import web_logins, web_people, web_sessions
+from daimon.core.stores import selfhosted_catalog, web_logins, web_people, web_sessions
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.routines import create_routine, get_routine
@@ -63,6 +63,7 @@ from .selfhosted_e2e import (
     E2E,
     MARKUP,
     PERSON,
+    PROMPT,
     WORKSPACE,
     cost,
     replying,
@@ -313,6 +314,19 @@ async def test_a_routine_fires_unattended_and_gets_a_self_hosted_reply(
     assert fired.delivery_status == "pending", fired
     assert "The daily digest" in (fired.delivery_payload or ""), fired
     await billed_once(e2e, 100, 20)
+
+
+async def test_a_reply_at_its_time_limit_shows_what_a_claude_reply_shows(e2e: E2E) -> None:
+    async with e2e.sessionmaker.begin() as db:
+        setup = await selfhosted_catalog.get_setup(db, tenant_id=e2e.tenant_id)
+        assert setup is not None
+        await selfhosted_catalog.upsert_setup(db, setup.model_copy(update={"deadline_s": 3}))
+    e2e.pi.script([PROMPT, {"hang": {}}])
+
+    posted = await SelfHostedSlack(e2e=e2e).mention("Take your time")
+
+    assert any("This took too long, so Daimon stopped waiting." in text for text in posted), posted
+    assert not any("AI service failed" in text for text in posted), posted
 
 
 GUILD, ROOM = "710000099", "4241"
