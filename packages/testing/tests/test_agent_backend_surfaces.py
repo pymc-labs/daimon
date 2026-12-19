@@ -5,6 +5,7 @@ The stub is a call recorder, not evidence of persistence or backend support.
 
 import json
 import os
+import re
 import subprocess
 import sys
 import uuid
@@ -824,18 +825,18 @@ def test_disabled_cli_retains_exact_legacy_command_tree_and_help(tmp_path):
     # This checks that enabling the backend feature does not alter the
     # pre-existing CLI surface. The tool-rules, owner, convert and rename commands are
     # independently added.
-    added_lines = [
-        line
-        for line in actual["help"].splitlines(keepends=True)
-        if any(f"│ {name} " in line for name in ("tool-rules", "owner", "convert", "rename"))
-    ]
-    assert len(added_lines) == 4, f"one help line per added command: {added_lines}"
-    assert (
-        "".join(
-            line for line in actual["help"].splitlines(keepends=True) if line not in added_lines
-        )
-        == reference["stdout"]
+    added_lines: list[str] = []
+    others: list[str] = []
+    added = False
+    for line in actual["help"].splitlines(keepends=True):
+        starts = any(f"│ {name} " in line for name in ("tool-rules", "owner", "convert", "rename"))
+        # A description that wraps goes on a line with no name; it follows its command.
+        added = starts or (added and re.match(r"│  +\S", line) is not None)
+        (added_lines if added else others).append(line)
+    assert len([line for line in added_lines if re.match(r"│ \S", line)]) == 4, (
+        f"one help entry per added command: {added_lines}"
     )
+    assert "".join(others) == reference["stdout"]
     assert actual["backend_exit"] == 2
     assert [
         line.strip("│ ")
