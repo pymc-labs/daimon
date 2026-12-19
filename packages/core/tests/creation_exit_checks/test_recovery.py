@@ -612,6 +612,7 @@ async def test_protected_router_open_cancellation_closes_committed_record(
         "ordinary_failure",
         "failed_close",
         "archive_error",
+        "archive_error_interrupted",
     ],
 )
 async def test_protected_early_cancellation_finishes_cleanup(
@@ -638,6 +639,7 @@ async def test_protected_early_cancellation_finishes_cleanup(
     revoke = door_creation.revoke_mcp_token
     body_fault = BodyFault("caller vault preparation")
     exit_fault = ExitFault("router close exit")
+    archive_error = point in {"archive_error", "archive_error_interrupted"}
 
     async def issue_chat(db, **kwargs):
         nonlocal chat_db
@@ -652,7 +654,7 @@ async def test_protected_early_cancellation_finishes_cleanup(
             raise exit_fault
 
     async def prepare_caller(*args, **kwargs):
-        if point in {"ordinary_failure", "archive_error"}:
+        if point == "ordinary_failure" or archive_error:
             raise body_fault
         assert point in {"caller_vault", "failed_close"}
         await early.hold()
@@ -670,7 +672,7 @@ async def test_protected_early_cancellation_finishes_cleanup(
         await revoke(db, jti=jti, now=now)
         if point == "chat_commit":
             await later.hold()
-        elif point == "archive_error":
+        elif archive_error:
             await retry.hold()
 
     async def at_request(name):
@@ -679,7 +681,7 @@ async def test_protected_early_cancellation_finishes_cleanup(
         if name == "archive":
             if point in {"chat_post", "chat_commit"}:
                 await retry.hold()
-            if point == "archive_error":
+            if archive_error:
                 raise BodyFault("provider archive failed")
 
     async def intercept(awaitable):
@@ -718,7 +720,7 @@ async def test_protected_early_cancellation_finishes_cleanup(
     with capture_logs() as logs:
         caller = asyncio.create_task(invoke())
         try:
-            if point not in {"ordinary_failure", "archive_error"}:
+            if point != "ordinary_failure" and not archive_error:
                 assert await wait_for_event_or_caller(early.entered, caller)
                 assert caller.cancel("first")
                 if point == "chat_commit":
@@ -730,7 +732,10 @@ async def test_protected_early_cancellation_finishes_cleanup(
                 await interrupt_cleanup(later, "during chat revocation")
             if point == "archive_error":
                 assert await wait_for_event_or_caller(retry.entered, caller)
+                assert not caller.done(), "creation waits for chat revocation"
                 retry.release.set()
+            if point == "archive_error_interrupted":
+                await interrupt_cleanup(retry, "during chat revocation")
         finally:
             early.release.set()
             retry.release.set()
@@ -738,6 +743,9 @@ async def test_protected_early_cancellation_finishes_cleanup(
             error = await join(caller)
     if point == "archive_error":
         assert error is body_fault
+    elif point == "archive_error_interrupted":
+        assert error is delivered[0], "the first caller cancellation escapes"
+        assert error.args == ("during chat revocation",), "the cancellation arguments survive"
     elif point in {"chat_commit", "ordinary_failure"}:
         assert error is delivered[0]
     else:
@@ -746,7 +754,7 @@ async def test_protected_early_cancellation_finishes_cleanup(
     assert ("POST", "/v1/sessions") not in requests
     archive_requests = [path for method, path in requests if path.endswith("/archive")]
     assert len(archive_requests) == int(point != "failed_close")
-    assert len(archives) == int(point not in {"archive_error", "failed_close"})
+    assert len(archives) == int(not archive_error and point != "failed_close")
     warnings = [entry for entry in logs if entry["event"] == "session.door_cleanup_failed"]
     assert warnings == (
         [
@@ -757,7 +765,7 @@ async def test_protected_early_cancellation_finishes_cleanup(
                 "log_level": "warning",
             }
         ]
-        if point == "archive_error"
+        if archive_error
         else []
     )
     stop_warnings = [entry for entry in logs if entry["event"] == "session.door_db_release_failed"]
