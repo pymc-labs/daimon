@@ -153,10 +153,11 @@ def test_checkpoint_warning_displays_one_stable_nonterminal_notice():
     assert repeated.id == notice.id  # Existing display reducers replace by id.
 
 
-@pytest.mark.parametrize("asked", [False, True])
-async def test_a_root_the_harness_interrupted_unasked_fails_live_and_on_replay(asked):
+@pytest.mark.parametrize(("asked", "restarted"), [(False, False), (True, False), (False, True)])
+async def test_a_root_the_harness_interrupted_unasked_fails_live_and_on_replay(asked, restarted):
     """A harness restart ends the root interrupted: the reply fails with the usual notice,
-    live and on replay. Only a stop Daimon asked for (`interrupt`) reads as stopped."""
+    live and on replay. Only a stop Daimon asked for (`interrupt`) reads as stopped, and a
+    stop asked before a restart is read back from its durable cancel."""
     from types import SimpleNamespace
     from typing import Any, cast
 
@@ -189,6 +190,9 @@ async def test_a_root_the_harness_interrupted_unasked_fails_live_and_on_replay(a
         async def record(self, ref, value, *, source_key=None):
             pass
 
+        async def cancel_asked(self, ref):
+            return restarted
+
     def turn_io() -> SelfHostedTurnIO:
         backend = SimpleNamespace(
             events=Events(), capabilities=lambda: SimpleNamespace(profile_id="selfhosted.loop")
@@ -203,9 +207,10 @@ async def test_a_root_the_harness_interrupted_unasked_fails_live_and_on_replay(a
         io._stop_asked = asked  # what `interrupt` sets first
         return io
 
-    if asked:
-        (frame,) = turn_io()._frames(ended)
-        assert frame.native is not None and frame.native.type == "session.status_idle"
+    if asked or restarted:
+        if asked:
+            (frame,) = turn_io()._frames(ended)
+            assert frame.native is not None and frame.native.type == "session.status_idle"
         with pytest.raises(InterruptedDuringRecovery):
             await turn_io().replay()
         return

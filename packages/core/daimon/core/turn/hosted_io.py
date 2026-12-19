@@ -77,6 +77,7 @@ class HostedPersistence(Protocol):
         self, session: ResourceRef, event: Event, *, source_key: str | None = None
     ) -> None: ...
     async def stopped(self, key: str, session: ResourceRef) -> None: ...
+    async def cancel_asked(self, session: ResourceRef) -> bool: ...
     async def gap(self, session: ResourceRef) -> None: ...
     async def mutate[T: BaseModel](
         self,
@@ -304,7 +305,8 @@ class HostedTurnIO:
         self._displayed: dict[str, str] = {}
         self._terminal: str | None = None
         self._terminated = False
-        #: Daimon asked this root to stop; an interrupted end nobody asked for failed.
+        #: Daimon asked this root to stop; an interrupted end nobody asked for failed. A stop
+        #: asked before a restart is read back from the durable cancel (`cancel_asked`).
         self._stop_asked = False
 
     # -- hooks -----------------------------------------------------------------
@@ -623,6 +625,8 @@ class HostedTurnIO:
                 key=lambda value: value.type in ("session.turn_ended", "session.status_terminated")
             )
             # The completed recovery snapshot has already been journaled.
+            if "interrupted" in outcomes and not self._stop_asked:
+                self._stop_asked = await self._persistence.cancel_asked(self._session)
             # Replay DTOs alone cannot carry a foreign terminal outcome into
             # the legacy finalizer. Use its existing explicit failure/interrupt
             # paths; neither retries delivery or sends another cancel.
