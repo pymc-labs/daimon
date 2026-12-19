@@ -625,27 +625,301 @@ _SDK_EXPECTED_EDGES = {
     ("onboarding_prompt", "options"): ("onboarding_option", "array", "nested"),
 }
 
+_SDK_RELATIONSHIP_EDGES = {
+    ("activity", "party"): ("activity_party", "object", ""),
+    ("application", "bot"): ("user", "object", "application_bot"),
+    ("application", "install_params"): ("install_request", "object", ""),
+    ("application", "integration_types_config"): ("oauth_config", "map", ""),
+    ("application", "team"): ("team", "nullable", ""),
+    ("audit", "changes"): ("audit_change", "array", ""),
+    ("audit", "options"): ("audit_options", "object", ""),
+    ("automod_action", "metadata"): ("automod_metadata", "object", ""),
+    ("automod_execution", "action"): ("automod_action", "object", ""),
+    ("automod_rule", "actions"): ("automod_action", "array", ""),
+    ("channel", "available_tags"): ("forum_tag", "array", ""),
+    ("channel", "default_reaction_emoji"): ("reaction_reference", "nullable", ""),
+    ("channel", "member"): ("thread_member", "object", "singular"),
+    ("channel", "members"): ("thread_member", "array", "thread"),
+    ("channel", "message"): ("message", "object", "starter"),
+    ("channel", "permission_overwrites"): ("overwrite", "array", ""),
+    ("channel", "recipients"): ("user", "array", ""),
+    ("channel", "thread_metadata"): ("thread_metadata", "object", ""),
+    ("chunk", "members"): ("member", "array", "chunk"),
+    ("chunk", "presences"): ("presence", "array", ""),
+    ("command_data", "components"): ("component", "array", ""),
+    ("command_data", "options"): ("command_option", "array", ""),
+    ("command_data", "resolved"): ("resolved", "object", ""),
+    ("command_option", "options"): ("command_option", "array", ""),
+    ("command_permissions", "permissions"): ("command_target", "array", ""),
+    ("component", "accessory"): ("component", "object", ""),
+    ("component", "component"): ("component", "object", ""),
+    ("component", "components"): ("component", "array", ""),
+    ("component", "emoji"): ("component_emoji", "object", ""),
+    ("component", "file"): ("component_media", "object", ""),
+    ("component", "items"): ("component_item", "array", ""),
+    ("component", "media"): ("component_media", "object", ""),
+    ("component_item", "media"): ("component_media", "object", ""),
+    ("embed", "author"): ("embed_author", "object", ""),
+    ("embed", "fields"): ("embed_field", "array", ""),
+    ("embed", "image"): ("embed_media", "object", ""),
+    ("embed", "provider"): ("embed_provider", "object", ""),
+    ("embed", "thumbnail"): ("embed_media", "object", ""),
+    ("embed", "video"): ("embed_media", "object", ""),
+    ("emoji", "user"): ("user", "object", ""),
+    ("emoji_list", "emojis"): ("emoji", "array", ""),
+    ("guild", "channels"): ("channel", "array", ""),
+    ("guild", "members"): ("member", "array", ""),
+    ("guild", "presences"): ("presence", "array", ""),
+    ("guild", "roles"): ("role", "array", "inventory"),
+    ("guild", "threads"): ("channel", "array", "active_thread"),
+    ("guild", "voice_states"): ("voice", "array", ""),
+    ("integration", "account"): ("integration_account", "object", ""),
+    ("integration", "application"): ("application", "object", ""),
+    ("integration", "user"): ("user", "object", ""),
+    ("interaction", "channel"): ("channel", "object", "summary"),
+    ("interaction", "data"): ("command_data", "object", ""),
+    ("interaction", "entitlements"): ("entitlement", "array", ""),
+    ("interaction", "guild"): ("guild", "object", ""),
+    ("interaction", "user"): ("user", "object", ""),
+    ("interaction_metadata", "target_user"): ("user", "object", ""),
+    ("interaction_metadata", "triggering_interaction_metadata"): (
+        "triggering_metadata",
+        "object",
+        "",
+    ),
+    ("interaction_metadata", "user"): ("user", "object", ""),
+    ("invite", "inviter"): ("user", "object", ""),
+    ("invite", "target_user"): ("user", "object", ""),
+    ("legacy_interaction", "member"): ("member", "object", ""),
+    ("legacy_interaction", "user"): ("user", "object", ""),
+    ("member", "user"): ("user", "object", ""),
+    ("message", "activity"): ("message_activity", "object", ""),
+    ("message", "application"): ("application", "object", ""),
+    ("message", "attachments"): ("attachment", "array", ""),
+    ("message", "author"): ("user", "object", ""),
+    ("message", "components"): ("component", "array", ""),
+    ("message", "embeds"): ("embed", "array", ""),
+    ("message", "interaction"): ("legacy_interaction", "object", ""),
+    ("message", "interaction_metadata"): ("interaction_metadata", "object", ""),
+    ("message", "member"): ("member", "object", ""),
+    ("message", "mention_channels"): ("channel_mention", "array", ""),
+    ("message", "mentions"): ("user", "array", ""),
+    ("message", "message_reference"): ("message_reference", "object", ""),
+    ("message", "poll"): ("poll", "object", ""),
+    ("message", "reactions"): ("message_reaction", "array", ""),
+    ("message", "resolved"): ("resolved", "object", ""),
+    ("message", "sticker_items"): ("sticker_item", "array", ""),
+    ("message", "thread"): ("channel", "object", "thread"),
+    ("message_reaction", "emoji"): ("reaction_emoji", "object", ""),
+    ("oauth_config", "oauth2_install_params"): ("install_request", "object", ""),
+    ("poll", "answers"): ("poll_answer", "array", ""),
+    ("poll", "question"): ("poll_media", "object", ""),
+    ("poll", "results"): ("poll_results", "object", ""),
+    ("poll_answer", "poll_media"): ("poll_media", "object", ""),
+    ("poll_results", "answer_counts"): ("answer_count", "array", ""),
+    ("presence", "activities"): ("activity", "array", ""),
+    ("presence", "user"): ("user", "object", "presence"),
+    ("reaction", "emoji"): ("reaction_emoji", "object", ""),
+    ("reaction", "member"): ("member", "object", ""),
+    ("resolved", "attachments"): ("attachment", "map", ""),
+    ("resolved", "messages"): ("message", "map", ""),
+    ("resolved", "roles"): ("role", "map", ""),
+    ("resolved", "users"): ("user", "map", ""),
+    ("scheduled", "creator"): ("user", "object", ""),
+    ("sound", "user"): ("user", "object", ""),
+    ("sound_list", "soundboard_sounds"): ("sound", "array", ""),
+    ("sticker", "user"): ("user", "object", ""),
+    ("sticker_list", "stickers"): ("sticker", "array", ""),
+    ("team", "members"): ("team_member", "array", ""),
+    ("team_member", "user"): ("user", "object", ""),
+    ("thread_member", "member"): ("member", "object", ""),
+    ("thread_members", "added_members"): ("thread_member", "array", "added"),
+    ("thread_sync", "members"): ("thread_member", "array", "sync"),
+    ("thread_sync", "threads"): ("channel", "array", "sync_thread"),
+    ("triggering_metadata", "target_user"): ("user", "object", ""),
+    ("triggering_metadata", "user"): ("user", "object", ""),
+    ("typing", "member"): ("member", "object", ""),
+    ("user", "member"): ("member", "object", ""),
+    ("user", "primary_guild"): ("primary_guild", "nullable", ""),
+    ("voice", "member"): ("member", "object", ""),
+}
+
+_SDK_PROTECTED_VALIDATORS = {
+    "activity": "application_id flags id name type",
+    "activity_emoji": "id name",
+    "activity_party": "id",
+    "answer_count": "id",
+    "application": "flags guild_id id name",
+    "assignment_role": "flags id name permissions",
+    "attachment": "flags id",
+    "audit": "id user_id",
+    "audit_options": "application_id channel_id id message_id type",
+    "automod_action": "type",
+    "automod_execution": "alert_system_message_id channel_id message_id rule_id user_id",
+    "automod_metadata": "channel_id",
+    "automod_rule": "creator_id exempt_channels exempt_roles id name",
+    "bulk_messages": "channel_id ids",
+    "channel": "flags id name parent_id type",
+    "channel_mention": "guild_id id name type",
+    "chunk": "not_found",
+    "command_data": "id name target_id type",
+    "command_option": "name type",
+    "command_permissions": "application_id id",
+    "command_target": "id type",
+    "component": "id name type",
+    "component_emoji": "id name",
+    "component_media": "flags",
+    "default_selection": "id type",
+    "embed": "flags type",
+    "embed_author": "name",
+    "embed_field": "name",
+    "embed_media": "flags",
+    "embed_provider": "name",
+    "emoji": "id name roles",
+    "entitlement": "application_id guild_id id sku_id type user_id",
+    "forum_tag": "id name",
+    "guild": "id name owner_id permissions",
+    "guild_product_purchase": "listing_id",
+    "install_request": "permissions",
+    "integration": "application_id id name role_id type",
+    "integration_account": "id name",
+    "integration_delete": "application_id id",
+    "interaction": "app_permissions application_id channel_id id type",
+    "interaction_metadata": "id interacted_message_id original_response_message_id target_message_id type",
+    "invite": "channel_id",
+    "legacy_interaction": "id name type",
+    "member": "flags roles",
+    "message": "application_id channel_id flags id mention_roles type webhook_id",
+    "message_activity": "type",
+    "message_reference": "channel_id guild_id message_id type",
+    "onboarding_option": "channel_ids id role_ids",
+    "onboarding_prompt": "id type",
+    "overwrite": "allow deny id type",
+    "pins": "channel_id",
+    "poll_vote": "channel_id message_id user_id",
+    "purchase_notification": "type",
+    "reaction": "channel_id message_author_id message_id type user_id",
+    "reaction_emoji": "id name",
+    "role": "flags id name permissions",
+    "role_event": "role_id",
+    "scheduled": "channel_id id name",
+    "scheduled_user": "guild_scheduled_event_id user_id",
+    "sound": "name sound_id user_id",
+    "stage": "channel_id id",
+    "sticker": "id name type",
+    "sticker_item": "id name",
+    "subscription": "entitlement_ids id sku_ids user_id",
+    "team": "id name owner_id",
+    "team_member": "permissions role team_id",
+    "thread_member": "flags id user_id",
+    "thread_members": "id removed_member_ids",
+    "thread_metadata": "archived archiver_id",
+    "thread_sync": "channel_ids",
+    "triggering_metadata": "id interacted_message_id original_response_message_id target_message_id type",
+    "typing": "channel_id user_id",
+    "user": "bot discriminator flags id username",
+    "voice": "channel_id user_id",
+    "voice_effect": "channel_id user_id",
+    "webhooks": "channel_id",
+    "welcome_channel": "channel_id",
+}
+
+_SDK_DISPATCH_BINDINGS = {
+    name: (kind, context)
+    for kind, context, names in (
+        ("audit", "", "GUILD_AUDIT_LOG_ENTRY_CREATE"),
+        ("automod_execution", "", "AUTO_MODERATION_ACTION_EXECUTION"),
+        (
+            "automod_rule",
+            "",
+            "AUTO_MODERATION_RULE_CREATE AUTO_MODERATION_RULE_DELETE AUTO_MODERATION_RULE_UPDATE",
+        ),
+        ("bulk_messages", "", "MESSAGE_DELETE_BULK"),
+        ("channel", "add_room", "CHANNEL_CREATE"),
+        ("channel", "add_thread", "THREAD_CREATE"),
+        ("channel", "delete_room", "CHANNEL_DELETE"),
+        ("channel", "delete_thread", "THREAD_DELETE"),
+        ("channel", "full_room", "CHANNEL_UPDATE"),
+        ("channel", "full_thread", "THREAD_UPDATE"),
+        ("chunk", "", "GUILD_MEMBERS_CHUNK"),
+        ("command_permissions", "", "APPLICATION_COMMAND_PERMISSIONS_UPDATE"),
+        ("emoji_list", "", "GUILD_EMOJIS_UPDATE"),
+        ("entitlement", "", "ENTITLEMENT_CREATE ENTITLEMENT_DELETE ENTITLEMENT_UPDATE"),
+        ("guild", "", "GUILD_CREATE GUILD_UPDATE"),
+        ("guild", "delete", "GUILD_DELETE"),
+        ("integration", "", "INTEGRATION_CREATE INTEGRATION_UPDATE"),
+        ("integration_delete", "", "INTEGRATION_DELETE"),
+        ("integrations", "", "GUILD_INTEGRATIONS_UPDATE"),
+        ("interaction", "", "INTERACTION_CREATE"),
+        ("invite", "", "INVITE_CREATE INVITE_DELETE"),
+        ("member", "", "GUILD_MEMBER_UPDATE"),
+        ("member", "add", "GUILD_MEMBER_ADD"),
+        ("member", "remove", "GUILD_BAN_ADD GUILD_MEMBER_REMOVE"),
+        ("member", "unban", "GUILD_BAN_REMOVE"),
+        ("message", "", "MESSAGE_CREATE MESSAGE_DELETE MESSAGE_UPDATE"),
+        ("pins", "", "CHANNEL_PINS_UPDATE"),
+        ("poll_vote", "", "MESSAGE_POLL_VOTE_ADD MESSAGE_POLL_VOTE_REMOVE"),
+        ("presence", "", "PRESENCE_UPDATE"),
+        (
+            "reaction",
+            "",
+            "MESSAGE_REACTION_ADD MESSAGE_REACTION_REMOVE MESSAGE_REACTION_REMOVE_ALL MESSAGE_REACTION_REMOVE_EMOJI",
+        ),
+        ("role_event", "", "GUILD_ROLE_DELETE GUILD_ROLE_UPDATE"),
+        ("role_event", "add", "GUILD_ROLE_CREATE"),
+        (
+            "scheduled",
+            "",
+            "GUILD_SCHEDULED_EVENT_CREATE GUILD_SCHEDULED_EVENT_DELETE GUILD_SCHEDULED_EVENT_UPDATE",
+        ),
+        ("scheduled_user", "", "GUILD_SCHEDULED_EVENT_USER_ADD GUILD_SCHEDULED_EVENT_USER_REMOVE"),
+        ("session", "", "READY RESUMED"),
+        (
+            "sound",
+            "",
+            "GUILD_SOUNDBOARD_SOUND_CREATE GUILD_SOUNDBOARD_SOUND_DELETE GUILD_SOUNDBOARD_SOUND_UPDATE",
+        ),
+        ("sound_list", "", "GUILD_SOUNDBOARD_SOUNDS_UPDATE"),
+        ("stage", "", "STAGE_INSTANCE_CREATE STAGE_INSTANCE_DELETE STAGE_INSTANCE_UPDATE"),
+        ("sticker_list", "", "GUILD_STICKERS_UPDATE"),
+        ("subscription", "", "SUBSCRIPTION_CREATE SUBSCRIPTION_DELETE SUBSCRIPTION_UPDATE"),
+        ("thread_member", "", "THREAD_MEMBER_UPDATE"),
+        ("thread_members", "", "THREAD_MEMBERS_UPDATE"),
+        ("thread_sync", "", "THREAD_LIST_SYNC"),
+        ("typing", "", "TYPING_START"),
+        ("user", "", "USER_UPDATE"),
+        ("voice", "", "VOICE_STATE_UPDATE"),
+        ("voice_effect", "", "VOICE_CHANNEL_EFFECT_SEND"),
+        ("voice_server", "", "VOICE_SERVER_UPDATE"),
+        ("webhooks", "", "WEBHOOKS_UPDATE"),
+    )
+    for name in names.split()
+}
+
 # Each admitted member has its own declaration and binding.
 _SDK_EXTENSIONS = {
     "message.Message": {
-        "resolved": ("interactions", "ResolvedData"),
+        "resolved": (True, ("object", "interactions.ResolvedData")),
+        "message_snapshots": (True, ("array", ("object", "message.SnapshotEnvelope"))),
     },
+    "message.SnapshotEnvelope": {"message": (False, ("object", "message.MessageSnapshot"))},
+    "activity.Activity": {"id": (True, ("str",))},
     "guild.Guild": {
-        "welcome_screen": ("welcome_screen", "WelcomeScreen"),
+        "welcome_screen": (True, ("object", "welcome_screen.WelcomeScreen")),
     },
     "interactions.ApplicationCommandInteraction": {
-        "member": ("member", "Member"),
-        "user": ("user", "User"),
+        "member": (True, ("object", "member.Member")),
+        "user": (True, ("object", "user.User")),
     },
     "interactions.MessageComponentInteraction": {
-        "member": ("member", "Member"),
-        "user": ("user", "User"),
-        "message": ("message", "Message"),
+        "member": (True, ("object", "member.Member")),
+        "user": (True, ("object", "user.User")),
+        "message": (True, ("object", "message.Message")),
     },
     "interactions.ModalSubmitInteraction": {
-        "member": ("member", "Member"),
-        "user": ("user", "User"),
-        "message": ("message", "Message"),
+        "member": (True, ("object", "member.Member")),
+        "user": (True, ("object", "user.User")),
+        "message": (True, ("object", "message.Message")),
     },
 }
 
@@ -1076,6 +1350,9 @@ _UNSUPPORTED_FIELDS = (
         "member-permissions-guild-voice",
         "Guild voice members do not carry a permission summary",
     ),
+)
+
+_UNSUPPORTED_WIRE_EXTENSIONS = (
     (
         "gateway.GuildMemberUpdateEvent",
         "member",
@@ -1095,6 +1372,8 @@ _UNSUPPORTED_FIELDS = (
         "Thread members do not carry a permission summary",
     ),
 )
+
+_ALL_UNSUPPORTED_FIELDS = (*_UNSUPPORTED_FIELDS, *_UNSUPPORTED_WIRE_EXTENSIONS)
 
 _WIRE_DIFFERENCES = (
     (
@@ -1273,7 +1552,7 @@ def _sdk_object_variants(shape, trail=()):
                 yield from _sdk_object_variants(values, (*trail, "{}"))
 
 
-def _sdk_roots(sdk, dispatches):
+def _sdk_roots(sdk, dispatches, *, preserve_declared=False):
     gateway_names = {
         name.removesuffix("Event").replace("_", "").upper(): name
         for module, name in sdk.symbols
@@ -1286,7 +1565,8 @@ def _sdk_roots(sdk, dispatches):
             module, name = "gateway", gateway_names[dispatch.replace("_", "")]
         shape = sdk.resolve(module, name)
         if dispatch in {"CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE"}:
-            shape = sdk.resolve("channel", "Channel")
+            expansion = sdk.resolve("channel", "Channel")
+            shape = sdk.union(shape, expansion) if preserve_declared else expansion
         elif dispatch == "THREAD_CREATE":
             shape = sdk.union(shape, sdk.resolve("threads", "ForumThread"))
         elif dispatch == "VOICE_STATE_UPDATE":
@@ -1323,6 +1603,3295 @@ def _sdk_component_types(sdk, shape, parent, key):
     return shape
 
 
+_SDK_DESCRIPTIVE_TYPES = {
+    "activity.Activity": "Display state, links, identifiers and buttons describe an activity",
+    "activity.ActivityAssets": "Device status, timing, artwork, activity participation strings and display emoji",
+    "activity.ActivityEmoji": "Device status, timing, artwork, activity participation strings and display emoji",
+    "activity.ActivityParty": "Party size describes the activity’s group",
+    "activity.ActivitySecrets": "Device status, timing, artwork, activity participation strings and display emoji",
+    "activity.ActivityTimestamps": "Device status, timing, artwork, activity participation strings and display emoji",
+    "activity.ClientStatus": "Device status, timing, artwork, activity participation strings and display emoji",
+    "activity.SendableActivity": "Activity URL",
+    "activity._BaseActivity": "Activity creation time",
+    "appinfo.GatewayAppInfo": (
+        "READY application reference and application flags. The session root already ends "
+        "continuity"
+    ),
+    "automod.Empty": "Action parameters, including a destination reference",
+    "automod._AutoModerationActionAlert": "Moderation configuration. Retain the action discriminator and metadata validation",
+    "automod._AutoModerationActionBlockMessage": "Moderation configuration. Retain the action discriminator and metadata validation",
+    "automod._AutoModerationActionMetadataAlert": "Action parameters, including a destination reference",
+    "automod._AutoModerationActionMetadataCustomMessage": "Action parameters, including a destination reference",
+    "automod._AutoModerationActionMetadataTimeout": "Action parameters, including a destination reference",
+    "automod._AutoModerationActionTimeout": "Moderation configuration. Retain the action discriminator and metadata validation",
+    "automod._AutoModerationTriggerMetadataKeyword": "Keyword and pattern filters",
+    "automod._AutoModerationTriggerMetadataKeywordPreset": "Presets and filter exceptions",
+    "automod._AutoModerationTriggerMetadataMentionLimit": "Mention limits and raid prevention",
+    "channel.DefaultReaction": "Reaction and forum-label configuration",
+    "channel.ForumTag": "Reaction and forum-label configuration",
+    "components.ActionRow": "Component identity and layout containing presentation children",
+    "components.ButtonComponent": "Button appearance, action identifier, destination and purchase reference",
+    "components.ChannelSelectComponent": "Filters choices offered by a picker",
+    "components.CheckboxComponent": "Form identifier and initial value",
+    "components.CheckboxGroupComponent": "Form identifier and selection requirements",
+    "components.ComponentBase": "Component identity and layout containing presentation children",
+    "components.ContainerComponent": "Color and spoiler display",
+    "components.FileComponent": "File size and spoiler display",
+    "components.FileUploadComponent": "Upload form identifier and input limits",
+    "components.LabelComponent": "Form instructions",
+    "components.MediaGalleryComponent": "Component identity and layout containing presentation children",
+    "components.MediaGalleryItem": "Caption and spoiler display",
+    "components.MentionableSelectComponent": "Concrete input controls, option lists and defaults",
+    "components.OptionBase": (
+        "Labels, values, defaults and optional display emoji. The radio and checkbox aliases "
+        "resolve to `OptionBase`"
+    ),
+    "components.RadioGroupComponent": "Form identifier and required input",
+    "components.RoleSelectComponent": "Concrete input controls, option lists and defaults",
+    "components.SectionComponent": "Component identity and layout containing presentation children",
+    "components.SelectComponent": "Picker configuration and presentation",
+    "components.SelectDefaultValues": (
+        "A picker default references a resource. It grants no access. Preserve both required "
+        "fields and the ID wire rule"
+    ),
+    "components.SelectMenu": "Choice filtering and required input",
+    "components.SelectOption": (
+        "Labels, values, defaults and optional display emoji. The radio and checkbox aliases "
+        "resolve to `OptionBase`"
+    ),
+    "components.SeparatorComponent": "Layout",
+    "components.StringSelectComponent": "Concrete input controls, option lists and defaults",
+    "components.TextComponent": "Display text",
+    "components.TextInput": "Input configuration and entered text",
+    "components.ThumbnailComponent": "Image description and spoiler display",
+    "components.UnfurledMediaItem": "Media location, attachment reference, dimensions and rendering state",
+    "components.UserSelectComponent": "Concrete input controls, option lists and defaults",
+    "embed.Embed": "Card text, color, timestamp and link",
+    "embed.EmbedAuthor": (
+        "Card attribution. Preserve the separate runtime recognition of an embedded user-shaped "
+        "author"
+    ),
+    "embed.EmbedField": "Inline layout",
+    "embed.EmbedFooter": "Footer text and artwork",
+    "embed.EmbedMedia": "Media location and dimensions",
+    "embed.EmbedProvider": (
+        "Card attribution. Preserve the separate runtime recognition of an embedded user-shaped "
+        "author"
+    ),
+    "emoji.PartialEmoji": "Nullable display reference without a user or member assertion",
+    "guild.IncidentData": "Invite and DM suspension timestamps",
+    "integration.IntegrationAccount": (
+        "External account and application references. The live user is declared by "
+        "`BaseIntegration`"
+    ),
+    "integration.PartialIntegration": (
+        "External account and application references. The live user is declared by "
+        "`BaseIntegration`"
+    ),
+    "interactions.ModalSubmitActionRowInteractionData": "Submitted form layout and values",
+    "interactions.ModalSubmitCheckboxGroupInteractionData": "Submitted form choices",
+    "interactions.ModalSubmitCheckboxInteractionData": "Submitted boolean choice",
+    "interactions.ModalSubmitFileUploadInteractionData": "Submitted attachment choices",
+    "interactions.ModalSubmitLabelInteractionData": "Submitted form layout and values",
+    "interactions.ModalSubmitRadioGroupInteractionData": "Submitted form selection",
+    "interactions.ModalSubmitSelectInteractionData": "Selected input values",
+    "interactions.ModalSubmitTextDisplayInteractionData": "Displayed text",
+    "interactions.ModalSubmitTextInputInteractionData": "Submitted text and field identifier",
+    "interactions._BaseApplicationCommandInteractionDataOption": "Argument names and nested command inputs",
+    "interactions._BaseValueApplicationCommandInteractionDataOption": "Input focus",
+    "interactions._BooleanValueApplicationCommandInteractionDataOption": "Boolean argument",
+    "interactions._CommandGroupApplicationCommandInteractionDataOption": "Argument names and nested command inputs",
+    "interactions._IntegerValueApplicationCommandInteractionDataOption": "Integer argument",
+    "interactions._NumberValueApplicationCommandInteractionDataOption": "Numeric argument",
+    "interactions._SnowflakeValueApplicationCommandInteractionDataOption": "Resource selected as an argument",
+    "interactions._StringValueApplicationCommandInteractionDataOption": "String argument",
+    "message.Attachment": "File location, format, dimensions, duration, waveform and presentation",
+    "message.CallMessage": "Call participants and end time",
+    "message.GuildProductPurchase": "Subscription or product descriptions, without an actual member-role assignment",
+    "message.MessageActivity": "Reaction totals and application activity",
+    "message.PurchaseNotificationResponse": "Subscription or product descriptions, without an actual member-role assignment",
+    "message.Reaction": "Counts, colors and the current user’s reaction state",
+    "message.ReactionCountDetails": "Reaction totals and application activity",
+    "message.RoleSubscriptionData": "Subscription or product descriptions, without an actual member-role assignment",
+    "poll.Poll": "Voting layout, expiry and selection rules",
+    "poll.PollAnswer": "Poll media and local answer totals. Preserve the count-ID representation",
+    "poll.PollAnswerCount": "Poll media and local answer totals. Preserve the count-ID representation",
+    "poll.PollAnswerWithID": "Poll-local answer identifier",
+    "poll.PollMedia": "Answer or question text",
+    "poll.PollResult": "Result finalization state",
+    "role.RoleColours": "Display colors",
+    "scheduled_event.EntityMetadata": "External location text",
+    "sticker.StickerItem": "Display reference on a message",
+    "user.Collectible": "Profile decoration and purchased appearance",
+    "user.NameplateCollectible": "Profile decoration and purchased appearance",
+    "user.PrimaryGuild": "Profile badge affiliation. Its identity reference is separately validated",
+    "user.UserCollectibles": "Profile decoration and purchased appearance",
+    "user._UserSKU": "Profile decoration and purchased appearance",
+    "welcome_screen.WelcomeScreen": "Welcome text",
+    "welcome_screen.WelcomeScreenChannel": "Channel guidance text",
+}
+
+_SDK_DESCRIPTIVE_BOUNDARIES = {
+    "activity.Activity": (
+        ("activity._BaseActivity",),
+        (
+            ("timestamps", True, ("object", "activity.ActivityTimestamps")),
+            ("assets", True, ("object", "activity.ActivityAssets")),
+            ("party", True, ("object", "activity.ActivityParty")),
+            ("flags", True, ("int",)),
+            ("emoji", True, ("union", ("object", "activity.ActivityEmoji"), ("null",))),
+            ("secrets", True, ("object", "activity.ActivitySecrets")),
+        ),
+    ),
+    "activity.ActivityEmoji": (
+        (),
+        (("name", False, ("str",)), ("id", True, ("union", ("str",), ("int",)))),
+    ),
+    "activity.ActivityParty": ((), (("id", True, ("str",)),)),
+    "activity.ClientStatus": (
+        (),
+        (
+            ("desktop", True, ("literal", "idle", "dnd", "online", "offline")),
+            ("mobile", True, ("literal", "idle", "dnd", "online", "offline")),
+            ("web", True, ("literal", "idle", "dnd", "online", "offline")),
+        ),
+    ),
+    "activity.SendableActivity": (
+        (),
+        (("name", False, ("str",)), ("type", False, ("literal", 0, 1, 2, 4, 5))),
+    ),
+    "activity._BaseActivity": (("activity.SendableActivity",), ()),
+    "appinfo.GatewayAppInfo": (
+        (),
+        (("id", False, ("union", ("str",), ("int",))), ("flags", False, ("int",))),
+    ),
+    "automod._AutoModerationActionAlert": (
+        (),
+        (
+            ("type", False, ("literal", 2)),
+            ("metadata", False, ("object", "automod._AutoModerationActionMetadataAlert")),
+        ),
+    ),
+    "automod._AutoModerationActionBlockMessage": (
+        (),
+        (
+            ("type", False, ("literal", 1)),
+            ("metadata", True, ("object", "automod._AutoModerationActionMetadataCustomMessage")),
+        ),
+    ),
+    "automod._AutoModerationActionMetadataAlert": (
+        (),
+        (("channel_id", False, ("union", ("str",), ("int",))),),
+    ),
+    "automod._AutoModerationActionTimeout": (
+        (),
+        (
+            ("type", False, ("literal", 3)),
+            ("metadata", False, ("object", "automod._AutoModerationActionMetadataTimeout")),
+        ),
+    ),
+    "channel.ForumTag": (
+        (),
+        (("id", False, ("union", ("str",), ("int",))), ("name", False, ("str",))),
+    ),
+    "components.ActionRow": (
+        ("components.ComponentBase",),
+        (
+            ("type", False, ("literal", 1)),
+            (
+                "components",
+                False,
+                (
+                    "array",
+                    (
+                        "union",
+                        ("object", "components.ButtonComponent"),
+                        ("object", "components.SelectMenu"),
+                        ("object", "components.TextInput"),
+                    ),
+                ),
+            ),
+        ),
+    ),
+    "components.ButtonComponent": (
+        ("components.ComponentBase",),
+        (
+            ("type", False, ("literal", 2)),
+            ("style", False, ("literal", 1, 2, 3, 4, 5, 6)),
+            ("emoji", True, ("object", "emoji.PartialEmoji")),
+        ),
+    ),
+    "components.ChannelSelectComponent": (
+        ("components.SelectComponent",),
+        (
+            ("type", False, ("literal", 8)),
+            ("default_values", True, ("array", ("object", "components.SelectDefaultValues"))),
+        ),
+    ),
+    "components.CheckboxComponent": (
+        ("components.ComponentBase",),
+        (("type", False, ("literal", 23)),),
+    ),
+    "components.CheckboxGroupComponent": (
+        ("components.ComponentBase",),
+        (
+            ("type", False, ("literal", 22)),
+            ("options", True, ("array", ("object", "components.OptionBase"))),
+        ),
+    ),
+    "components.ComponentBase": ((), (("id", True, ("int",)), ("type", False, ("int",)))),
+    "components.ContainerComponent": (
+        ("components.ComponentBase",),
+        (
+            ("type", False, ("literal", 17)),
+            (
+                "components",
+                False,
+                (
+                    "array",
+                    (
+                        "union",
+                        ("object", "components.ActionRow"),
+                        ("object", "components.TextComponent"),
+                        ("object", "components.MediaGalleryComponent"),
+                        ("object", "components.FileComponent"),
+                        ("object", "components.SectionComponent"),
+                        ("object", "components.SeparatorComponent"),
+                        ("object", "components.ThumbnailComponent"),
+                    ),
+                ),
+            ),
+        ),
+    ),
+    "components.FileComponent": (
+        ("components.ComponentBase",),
+        (
+            ("type", False, ("literal", 13)),
+            ("file", False, ("object", "components.UnfurledMediaItem")),
+            ("name", True, ("str",)),
+        ),
+    ),
+    "components.FileUploadComponent": (
+        ("components.ComponentBase",),
+        (("type", False, ("literal", 19)),),
+    ),
+    "components.LabelComponent": (
+        ("components.ComponentBase",),
+        (
+            ("type", False, ("literal", 18)),
+            (
+                "component",
+                False,
+                (
+                    "union",
+                    ("object", "components.TextInput"),
+                    ("object", "components.SelectMenu"),
+                    ("object", "components.FileUploadComponent"),
+                    ("object", "components.RadioGroupComponent"),
+                    ("object", "components.CheckboxGroupComponent"),
+                    ("object", "components.CheckboxComponent"),
+                ),
+            ),
+        ),
+    ),
+    "components.MediaGalleryComponent": (
+        ("components.ComponentBase",),
+        (
+            ("type", False, ("literal", 12)),
+            ("items", False, ("array", ("object", "components.MediaGalleryItem"))),
+        ),
+    ),
+    "components.MediaGalleryItem": (
+        (),
+        (("media", False, ("object", "components.UnfurledMediaItem")),),
+    ),
+    "components.MentionableSelectComponent": (
+        ("components.SelectComponent",),
+        (
+            ("type", False, ("literal", 7)),
+            ("default_values", True, ("array", ("object", "components.SelectDefaultValues"))),
+        ),
+    ),
+    "components.RadioGroupComponent": (
+        ("components.ComponentBase",),
+        (
+            ("type", False, ("literal", 21)),
+            ("options", True, ("array", ("object", "components.OptionBase"))),
+        ),
+    ),
+    "components.RoleSelectComponent": (
+        ("components.SelectComponent",),
+        (
+            ("type", False, ("literal", 6)),
+            ("default_values", True, ("array", ("object", "components.SelectDefaultValues"))),
+        ),
+    ),
+    "components.SectionComponent": (
+        ("components.ComponentBase",),
+        (
+            ("type", False, ("literal", 9)),
+            (
+                "components",
+                False,
+                (
+                    "array",
+                    (
+                        "union",
+                        ("object", "components.TextComponent"),
+                        ("object", "components.ButtonComponent"),
+                    ),
+                ),
+            ),
+            (
+                "accessory",
+                False,
+                (
+                    "union",
+                    ("object", "components.ButtonComponent"),
+                    ("object", "components.SelectMenu"),
+                    ("object", "components.TextInput"),
+                    ("object", "components.LabelComponent"),
+                    ("object", "components.FileUploadComponent"),
+                    ("object", "components.RadioGroupComponent"),
+                    ("object", "components.CheckboxGroupComponent"),
+                    ("object", "components.CheckboxComponent"),
+                    ("object", "components.ActionRow"),
+                    ("object", "components.TextComponent"),
+                    ("object", "components.MediaGalleryComponent"),
+                    ("object", "components.FileComponent"),
+                    ("object", "components.SectionComponent"),
+                    ("object", "components.SeparatorComponent"),
+                    ("object", "components.ThumbnailComponent"),
+                    ("object", "components.ContainerComponent"),
+                ),
+            ),
+        ),
+    ),
+    "components.SelectComponent": (("components.ComponentBase",), ()),
+    "components.SelectDefaultValues": (
+        (),
+        (("id", False, ("int",)), ("type", False, ("literal", "user", "role", "channel"))),
+    ),
+    "components.SelectMenu": (
+        ("components.SelectComponent",),
+        (
+            ("type", False, ("literal", 3, 5, 6, 7, 8)),
+            ("options", True, ("array", ("object", "components.SelectOption"))),
+            ("default_values", True, ("array", ("object", "components.SelectDefaultValues"))),
+        ),
+    ),
+    "components.SelectOption": (
+        ("components.OptionBase",),
+        (("emoji", True, ("object", "emoji.PartialEmoji")),),
+    ),
+    "components.SeparatorComponent": (
+        ("components.ComponentBase",),
+        (("type", False, ("literal", 14)), ("spacing", True, ("literal", 1, 2))),
+    ),
+    "components.StringSelectComponent": (
+        ("components.SelectComponent",),
+        (
+            ("type", False, ("literal", 3)),
+            ("options", True, ("array", ("object", "components.SelectOption"))),
+        ),
+    ),
+    "components.TextComponent": (
+        ("components.ComponentBase",),
+        (("type", False, ("literal", 10)),),
+    ),
+    "components.TextInput": (
+        ("components.ComponentBase",),
+        (("type", False, ("literal", 4)), ("style", False, ("literal", 1, 2))),
+    ),
+    "components.ThumbnailComponent": (
+        ("components.ComponentBase",),
+        (
+            ("type", False, ("literal", 11)),
+            ("media", False, ("object", "components.UnfurledMediaItem")),
+        ),
+    ),
+    "components.UnfurledMediaItem": (
+        (),
+        (("loading_state", False, ("literal", 0, 1, 2, 3)), ("flags", True, ("int",))),
+    ),
+    "components.UserSelectComponent": (
+        ("components.SelectComponent",),
+        (
+            ("type", False, ("literal", 5)),
+            ("default_values", True, ("array", ("object", "components.SelectDefaultValues"))),
+        ),
+    ),
+    "embed.Embed": (
+        (),
+        (
+            (
+                "type",
+                True,
+                ("literal", "rich", "image", "video", "gifv", "article", "link", "poll_result"),
+            ),
+            ("footer", True, ("object", "embed.EmbedFooter")),
+            ("image", True, ("object", "embed.EmbedMedia")),
+            ("thumbnail", True, ("object", "embed.EmbedMedia")),
+            ("video", True, ("object", "embed.EmbedMedia")),
+            ("provider", True, ("object", "embed.EmbedProvider")),
+            ("author", True, ("object", "embed.EmbedAuthor")),
+            ("fields", True, ("array", ("object", "embed.EmbedField"))),
+            ("flags", True, ("int",)),
+        ),
+    ),
+    "embed.EmbedAuthor": ((), (("name", False, ("str",)),)),
+    "embed.EmbedField": ((), (("name", False, ("str",)),)),
+    "embed.EmbedMedia": ((), (("flags", True, ("int",)),)),
+    "embed.EmbedProvider": ((), (("name", True, ("str",)),)),
+    "emoji.PartialEmoji": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",), ("null",))),
+            ("name", False, ("union", ("str",), ("null",))),
+        ),
+    ),
+    "integration.IntegrationAccount": ((), (("id", False, ("str",)), ("name", False, ("str",)))),
+    "integration.PartialIntegration": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("name", False, ("str",)),
+            ("type", False, ("literal", "twitch", "youtube", "discord", "guild_subscription")),
+            ("account", False, ("object", "integration.IntegrationAccount")),
+        ),
+    ),
+    "interactions.ModalSubmitActionRowInteractionData": (
+        (),
+        (
+            ("type", False, ("literal", 1)),
+            (
+                "components",
+                False,
+                ("array", ("object", "interactions.ModalSubmitTextInputInteractionData")),
+            ),
+        ),
+    ),
+    "interactions.ModalSubmitCheckboxGroupInteractionData": (
+        ("components.ComponentBase",),
+        (("type", False, ("literal", 22)), ("id", False, ("int",))),
+    ),
+    "interactions.ModalSubmitCheckboxInteractionData": (
+        ("components.ComponentBase",),
+        (("type", False, ("literal", 23)), ("id", False, ("int",))),
+    ),
+    "interactions.ModalSubmitFileUploadInteractionData": (
+        ("components.ComponentBase",),
+        (("type", False, ("literal", 19)),),
+    ),
+    "interactions.ModalSubmitLabelInteractionData": (
+        ("components.ComponentBase",),
+        (
+            ("type", False, ("literal", 18)),
+            (
+                "component",
+                False,
+                (
+                    "union",
+                    ("object", "interactions.ModalSubmitSelectInteractionData"),
+                    ("object", "interactions.ModalSubmitTextInputInteractionData"),
+                    ("object", "interactions.ModalSubmitFileUploadInteractionData"),
+                    ("object", "interactions.ModalSubmitRadioGroupInteractionData"),
+                    ("object", "interactions.ModalSubmitCheckboxGroupInteractionData"),
+                    ("object", "interactions.ModalSubmitCheckboxInteractionData"),
+                ),
+            ),
+        ),
+    ),
+    "interactions.ModalSubmitRadioGroupInteractionData": (
+        ("components.ComponentBase",),
+        (("type", False, ("literal", 21)), ("id", False, ("int",))),
+    ),
+    "interactions.ModalSubmitSelectInteractionData": (
+        ("components.ComponentBase",),
+        (("type", False, ("literal", 3, 5, 6, 7, 8)),),
+    ),
+    "interactions.ModalSubmitTextDisplayInteractionData": (
+        ("components.ComponentBase",),
+        (("type", False, ("literal", 10)),),
+    ),
+    "interactions.ModalSubmitTextInputInteractionData": (
+        ("components.ComponentBase",),
+        (("type", False, ("literal", 4)),),
+    ),
+    "interactions._BaseApplicationCommandInteractionDataOption": ((), (("name", False, ("str",)),)),
+    "interactions._BaseValueApplicationCommandInteractionDataOption": (
+        ("interactions._BaseApplicationCommandInteractionDataOption",),
+        (),
+    ),
+    "interactions._BooleanValueApplicationCommandInteractionDataOption": (
+        ("interactions._BaseValueApplicationCommandInteractionDataOption",),
+        (("type", False, ("literal", 5)),),
+    ),
+    "interactions._CommandGroupApplicationCommandInteractionDataOption": (
+        ("interactions._BaseApplicationCommandInteractionDataOption",),
+        (
+            ("type", False, ("literal", 1, 2)),
+            (
+                "options",
+                False,
+                (
+                    "array",
+                    (
+                        "union",
+                        (
+                            "object",
+                            "interactions._CommandGroupApplicationCommandInteractionDataOption",
+                        ),
+                        (
+                            "object",
+                            "interactions._StringValueApplicationCommandInteractionDataOption",
+                        ),
+                        (
+                            "object",
+                            "interactions._IntegerValueApplicationCommandInteractionDataOption",
+                        ),
+                        (
+                            "object",
+                            "interactions._BooleanValueApplicationCommandInteractionDataOption",
+                        ),
+                        (
+                            "object",
+                            "interactions._SnowflakeValueApplicationCommandInteractionDataOption",
+                        ),
+                        (
+                            "object",
+                            "interactions._NumberValueApplicationCommandInteractionDataOption",
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    ),
+    "interactions._IntegerValueApplicationCommandInteractionDataOption": (
+        ("interactions._BaseValueApplicationCommandInteractionDataOption",),
+        (("type", False, ("literal", 4)),),
+    ),
+    "interactions._NumberValueApplicationCommandInteractionDataOption": (
+        ("interactions._BaseValueApplicationCommandInteractionDataOption",),
+        (("type", False, ("literal", 10)),),
+    ),
+    "interactions._SnowflakeValueApplicationCommandInteractionDataOption": (
+        ("interactions._BaseValueApplicationCommandInteractionDataOption",),
+        (("type", False, ("literal", 6, 7, 8, 9, 11)),),
+    ),
+    "interactions._StringValueApplicationCommandInteractionDataOption": (
+        ("interactions._BaseValueApplicationCommandInteractionDataOption",),
+        (("type", False, ("literal", 3)),),
+    ),
+    "message.Attachment": (
+        (),
+        (("id", False, ("union", ("str",), ("int",))), ("flags", True, ("int",))),
+    ),
+    "message.MessageActivity": ((), (("type", False, ("literal", 1, 2, 3, 5)),)),
+    "message.PurchaseNotificationResponse": (
+        (),
+        (
+            ("type", False, ("literal", 0)),
+            (
+                "guild_product_purchase",
+                False,
+                ("union", ("object", "message.GuildProductPurchase"), ("null",)),
+            ),
+        ),
+    ),
+    "message.Reaction": (
+        (),
+        (
+            ("emoji", False, ("object", "emoji.PartialEmoji")),
+            ("count_details", False, ("object", "message.ReactionCountDetails")),
+        ),
+    ),
+    "poll.Poll": (
+        (),
+        (
+            ("answers", False, ("array", ("object", "poll.PollAnswerWithID"))),
+            ("layout_type", False, ("literal", 1)),
+            ("question", False, ("object", "poll.PollMedia")),
+            ("results", False, ("object", "poll.PollResult")),
+        ),
+    ),
+    "poll.PollAnswer": ((), (("poll_media", False, ("object", "poll.PollMedia")),)),
+    "poll.PollAnswerCount": ((), (("id", False, ("union", ("str",), ("int",))),)),
+    "poll.PollAnswerWithID": (("poll.PollAnswer",), (("answer_id", False, ("int",)),)),
+    "poll.PollMedia": (
+        (),
+        (("emoji", True, ("union", ("object", "emoji.PartialEmoji"), ("null",))),),
+    ),
+    "poll.PollResult": (
+        (),
+        (("answer_counts", False, ("array", ("object", "poll.PollAnswerCount"))),),
+    ),
+    "sticker.StickerItem": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("name", False, ("str",)),
+            ("format_type", False, ("literal", 1, 2, 3, 4)),
+        ),
+    ),
+    "user.Collectible": (("user._UserSKU",), ()),
+    "user.NameplateCollectible": (("user.Collectible",), ()),
+    "user.UserCollectibles": ((), (("nameplate", False, ("object", "user.NameplateCollectible")),)),
+    "welcome_screen.WelcomeScreen": (
+        (),
+        (
+            (
+                "welcome_channels",
+                False,
+                ("array", ("object", "welcome_screen.WelcomeScreenChannel")),
+            ),
+        ),
+    ),
+    "welcome_screen.WelcomeScreenChannel": (
+        (),
+        (("channel_id", False, ("union", ("str",), ("int",))),),
+    ),
+}
+
+_SDK_CARRYING_SHAPES = {
+    "activity.PartialPresenceUpdate": (
+        (),
+        (
+            ("user", False, ("object", "user.User")),
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("status", False, ("literal", "idle", "dnd", "online", "offline")),
+            ("activities", False, ("array", ("object", "activity.Activity"))),
+            ("client_status", False, ("object", "activity.ClientStatus")),
+        ),
+    ),
+    "appinfo.AppInfo": (
+        ("appinfo.BaseAppInfo",),
+        (
+            ("owner", False, ("object", "user.User")),
+            ("bot_public", False, ("bool",)),
+            ("bot_require_code_grant", False, ("bool",)),
+            ("team", True, ("object", "team.Team")),
+            ("guild_id", True, ("union", ("str",), ("int",))),
+            ("primary_sku_id", True, ("union", ("str",), ("int",))),
+            ("slug", True, ("str",)),
+            ("hook", True, ("bool",)),
+            ("max_participants", True, ("int",)),
+            ("tags", True, ("array", ("str",))),
+            ("install_params", True, ("object", "appinfo.InstallParams")),
+            ("custom_install_url", True, ("str",)),
+            (
+                "integration_types_config",
+                True,
+                ("map", ("literal", "0", "1"), ("object", "appinfo.AppIntegrationTypeConfig")),
+            ),
+        ),
+    ),
+    "appinfo.AppIntegrationTypeConfig": (
+        (),
+        (("oauth2_install_params", True, ("object", "appinfo.InstallParams")),),
+    ),
+    "appinfo.BaseAppInfo": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("name", False, ("str",)),
+            ("verify_key", False, ("str",)),
+            ("icon", False, ("union", ("str",), ("null",))),
+            ("summary", False, ("str",)),
+            ("description", False, ("str",)),
+            ("flags", False, ("int",)),
+            ("approximate_user_install_count", True, ("int",)),
+            ("cover_image", True, ("str",)),
+            ("terms_of_service_url", True, ("str",)),
+            ("privacy_policy_url", True, ("str",)),
+            ("rpc_origins", True, ("array", ("str",))),
+            ("interactions_endpoint_url", True, ("union", ("str",), ("null",))),
+            ("redirect_uris", True, ("array", ("str",))),
+            ("role_connections_verification_url", True, ("union", ("str",), ("null",))),
+        ),
+    ),
+    "appinfo.InstallParams": (
+        (),
+        (("scopes", False, ("array", ("str",))), ("permissions", False, ("str",))),
+    ),
+    "appinfo.PartialAppInfo": (
+        ("appinfo.BaseAppInfo",),
+        (
+            ("hook", True, ("bool",)),
+            ("max_participants", True, ("int",)),
+            ("approximate_guild_count", True, ("int",)),
+        ),
+    ),
+    "audit_log.AuditEntryInfo": (
+        (),
+        (
+            ("delete_member_days", False, ("str",)),
+            ("members_removed", False, ("str",)),
+            ("channel_id", False, ("union", ("str",), ("int",))),
+            ("message_id", False, ("union", ("str",), ("int",))),
+            ("count", False, ("str",)),
+            ("id", False, ("union", ("str",), ("int",))),
+            ("type", False, ("literal", "0", "1")),
+            ("role_name", False, ("str",)),
+            ("application_id", False, ("union", ("str",), ("int",))),
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("auto_moderation_rule_name", False, ("str",)),
+            ("auto_moderation_rule_trigger_type", False, ("str",)),
+            ("integration_type", False, ("str",)),
+        ),
+    ),
+    "audit_log.AuditLogEntry": (
+        (),
+        (
+            ("target_id", False, ("union", ("str",), ("null",))),
+            ("user_id", False, ("union", ("str",), ("int",), ("null",))),
+            ("id", False, ("union", ("str",), ("int",))),
+            (
+                "action_type",
+                False,
+                (
+                    "literal",
+                    1,
+                    10,
+                    11,
+                    12,
+                    13,
+                    14,
+                    15,
+                    20,
+                    21,
+                    22,
+                    23,
+                    24,
+                    25,
+                    26,
+                    27,
+                    28,
+                    30,
+                    31,
+                    32,
+                    40,
+                    41,
+                    42,
+                    50,
+                    51,
+                    52,
+                    60,
+                    61,
+                    62,
+                    72,
+                    73,
+                    74,
+                    75,
+                    80,
+                    81,
+                    82,
+                    83,
+                    84,
+                    85,
+                    90,
+                    91,
+                    92,
+                    100,
+                    101,
+                    102,
+                    110,
+                    111,
+                    112,
+                    121,
+                    130,
+                    131,
+                    132,
+                    140,
+                    141,
+                    142,
+                    143,
+                    144,
+                    145,
+                    146,
+                    150,
+                    151,
+                    163,
+                    164,
+                    165,
+                    166,
+                    167,
+                    190,
+                    191,
+                ),
+            ),
+            (
+                "changes",
+                True,
+                (
+                    "array",
+                    (
+                        "union",
+                        ("object", "audit_log._AuditLogChange_Str"),
+                        ("object", "audit_log._AuditLogChange_AssetHash"),
+                        ("object", "audit_log._AuditLogChange_Snowflake"),
+                        ("object", "audit_log._AuditLogChange_Int"),
+                        ("object", "audit_log._AuditLogChange_Float"),
+                        ("object", "audit_log._AuditLogChange_Bool"),
+                        ("object", "audit_log._AuditLogChange_ListRole"),
+                        ("object", "audit_log._AuditLogChange_MFALevel"),
+                        ("object", "audit_log._AuditLogChange_VerificationLevel"),
+                        ("object", "audit_log._AuditLogChange_ExplicitContentFilter"),
+                        ("object", "audit_log._AuditLogChange_DefaultMessageNotificationLevel"),
+                        ("object", "audit_log._AuditLogChange_ChannelType"),
+                        ("object", "audit_log._AuditLogChange_IntegrationExpireBehaviour"),
+                        ("object", "audit_log._AuditLogChange_VideoQualityMode"),
+                        ("object", "audit_log._AuditLogChange_Overwrites"),
+                        ("object", "audit_log._AuditLogChange_PrivacyLevel"),
+                        ("object", "audit_log._AuditLogChange_Status"),
+                        ("object", "audit_log._AuditLogChange_EntityType"),
+                        ("object", "audit_log._AuditLogChange_AppCommandPermissions"),
+                        ("object", "audit_log._AuditLogChange_SnowflakeList"),
+                        ("object", "audit_log._AuditLogChange_AvailableTags"),
+                        ("object", "audit_log._AuditLogChange_DefaultReactionEmoji"),
+                        ("object", "audit_log._AuditLogChange_TriggerMetadata"),
+                        ("object", "audit_log._AuditLogChange_Prompts"),
+                        ("object", "audit_log._AuditLogChange_Options"),
+                        ("object", "audit_log._AuditLogChange_RoleColours"),
+                    ),
+                ),
+            ),
+            ("options", True, ("object", "audit_log.AuditEntryInfo")),
+            ("reason", True, ("str",)),
+        ),
+    ),
+    "audit_log._AuditLogChange_AppCommandPermissions": (
+        (),
+        (
+            ("key", False, ("str",)),
+            ("new_value", False, ("object", "command.ApplicationCommandPermissions")),
+            ("old_value", False, ("object", "command.ApplicationCommandPermissions")),
+        ),
+    ),
+    "audit_log._AuditLogChange_AssetHash": (
+        (),
+        (
+            (
+                "key",
+                False,
+                (
+                    "literal",
+                    "icon_hash",
+                    "splash_hash",
+                    "discovery_splash_hash",
+                    "banner_hash",
+                    "avatar_hash",
+                    "asset",
+                ),
+            ),
+            ("new_value", False, ("str",)),
+            ("old_value", False, ("str",)),
+        ),
+    ),
+    "audit_log._AuditLogChange_AvailableTags": (
+        (),
+        (
+            ("key", False, ("literal", "available_tags")),
+            ("new_value", False, ("array", ("object", "channel.ForumTag"))),
+            ("old_value", False, ("array", ("object", "channel.ForumTag"))),
+        ),
+    ),
+    "audit_log._AuditLogChange_Bool": (
+        (),
+        (
+            (
+                "key",
+                False,
+                (
+                    "literal",
+                    "widget_enabled",
+                    "nsfw",
+                    "hoist",
+                    "mentionable",
+                    "temporary",
+                    "deaf",
+                    "mute",
+                    "nick",
+                    "enabled_emoticons",
+                    "region",
+                    "rtc_region",
+                    "available",
+                    "archived",
+                    "locked",
+                    "enabled",
+                    "single_select",
+                    "required",
+                    "in_onboarding",
+                ),
+            ),
+            ("new_value", False, ("bool",)),
+            ("old_value", False, ("bool",)),
+        ),
+    ),
+    "audit_log._AuditLogChange_ChannelType": (
+        (),
+        (
+            ("key", False, ("literal", "type")),
+            (
+                "new_value",
+                False,
+                ("union", ("literal", 0, 1, 2, 3, 4, 5, 6, 13, 15, 16), ("literal", 10, 11, 12)),
+            ),
+            (
+                "old_value",
+                False,
+                ("union", ("literal", 0, 1, 2, 3, 4, 5, 6, 13, 15, 16), ("literal", 10, 11, 12)),
+            ),
+        ),
+    ),
+    "audit_log._AuditLogChange_DefaultMessageNotificationLevel": (
+        (),
+        (
+            ("key", False, ("literal", "default_message_notifications")),
+            ("new_value", False, ("literal", 0, 1)),
+            ("old_value", False, ("literal", 0, 1)),
+        ),
+    ),
+    "audit_log._AuditLogChange_DefaultReactionEmoji": (
+        (),
+        (
+            ("key", False, ("literal", "default_reaction_emoji")),
+            ("new_value", False, ("union", ("object", "channel.DefaultReaction"), ("null",))),
+            ("old_value", False, ("union", ("object", "channel.DefaultReaction"), ("null",))),
+        ),
+    ),
+    "audit_log._AuditLogChange_EntityType": (
+        (),
+        (
+            ("key", False, ("literal", "entity_type")),
+            ("new_value", False, ("literal", 1, 2, 3)),
+            ("old_value", False, ("literal", 1, 2, 3)),
+        ),
+    ),
+    "audit_log._AuditLogChange_ExplicitContentFilter": (
+        (),
+        (
+            ("key", False, ("literal", "explicit_content_filter")),
+            ("new_value", False, ("literal", 0, 1, 2)),
+            ("old_value", False, ("literal", 0, 1, 2)),
+        ),
+    ),
+    "audit_log._AuditLogChange_Float": (
+        (),
+        (
+            ("key", False, ("literal", "volume")),
+            ("new_value", False, ("float",)),
+            ("old_value", False, ("float",)),
+        ),
+    ),
+    "audit_log._AuditLogChange_Int": (
+        (),
+        (
+            (
+                "key",
+                False,
+                (
+                    "literal",
+                    "afk_timeout",
+                    "prune_delete_days",
+                    "position",
+                    "bitrate",
+                    "rate_limit_per_user",
+                    "color",
+                    "max_uses",
+                    "max_age",
+                    "user_limit",
+                    "auto_archive_duration",
+                    "default_auto_archive_duration",
+                    "default_thread_rate_limit_per_user",
+                    "communication_disabled_until",
+                    "flags",
+                ),
+            ),
+            ("new_value", False, ("int",)),
+            ("old_value", False, ("int",)),
+        ),
+    ),
+    "audit_log._AuditLogChange_IntegrationExpireBehaviour": (
+        (),
+        (
+            ("key", False, ("literal", "expire_behavior")),
+            ("new_value", False, ("literal", 0, 1)),
+            ("old_value", False, ("literal", 0, 1)),
+        ),
+    ),
+    "audit_log._AuditLogChange_ListRole": (
+        (),
+        (
+            ("key", False, ("literal", "$add", "$remove")),
+            ("new_value", False, ("array", ("object", "role.Role"))),
+            ("old_value", False, ("array", ("object", "role.Role"))),
+        ),
+    ),
+    "audit_log._AuditLogChange_MFALevel": (
+        (),
+        (
+            ("key", False, ("literal", "mfa_level")),
+            ("new_value", False, ("literal", 0, 1)),
+            ("old_value", False, ("literal", 0, 1)),
+        ),
+    ),
+    "audit_log._AuditLogChange_Options": (
+        (),
+        (
+            ("key", False, ("literal", "options")),
+            ("new_value", False, ("array", ("object", "onboarding.PromptOption"))),
+            ("old_value", False, ("array", ("object", "onboarding.PromptOption"))),
+        ),
+    ),
+    "audit_log._AuditLogChange_Overwrites": (
+        (),
+        (
+            ("key", False, ("literal", "permission_overwrites")),
+            ("new_value", False, ("array", ("object", "channel.PermissionOverwrite"))),
+            ("old_value", False, ("array", ("object", "channel.PermissionOverwrite"))),
+        ),
+    ),
+    "audit_log._AuditLogChange_PrivacyLevel": (
+        (),
+        (
+            ("key", False, ("literal", "privacy_level")),
+            ("new_value", False, ("literal", 2)),
+            ("old_value", False, ("literal", 2)),
+        ),
+    ),
+    "audit_log._AuditLogChange_Prompts": (
+        (),
+        (
+            ("key", False, ("literal", "prompts")),
+            ("new_value", False, ("array", ("object", "onboarding.Prompt"))),
+            ("old_value", False, ("array", ("object", "onboarding.Prompt"))),
+        ),
+    ),
+    "audit_log._AuditLogChange_RoleColours": (
+        (),
+        (
+            ("key", False, ("literal", "colors")),
+            ("new_value", False, ("object", "role.RoleColours")),
+            ("old_value", False, ("object", "role.RoleColours")),
+        ),
+    ),
+    "audit_log._AuditLogChange_Snowflake": (
+        (),
+        (
+            (
+                "key",
+                False,
+                (
+                    "literal",
+                    "id",
+                    "owner_id",
+                    "afk_channel_id",
+                    "rules_channel_id",
+                    "public_updates_channel_id",
+                    "widget_channel_id",
+                    "system_channel_id",
+                    "application_id",
+                    "channel_id",
+                    "inviter_id",
+                    "guild_id",
+                    "user_id",
+                    "sound_id",
+                ),
+            ),
+            ("new_value", False, ("union", ("str",), ("int",))),
+            ("old_value", False, ("union", ("str",), ("int",))),
+        ),
+    ),
+    "audit_log._AuditLogChange_SnowflakeList": (
+        (),
+        (
+            ("key", False, ("literal", "applied_tags", "default_channel_ids")),
+            ("new_value", False, ("array", ("union", ("str",), ("int",)))),
+            ("old_value", False, ("array", ("union", ("str",), ("int",)))),
+        ),
+    ),
+    "audit_log._AuditLogChange_Status": (
+        (),
+        (
+            ("key", False, ("literal", "status")),
+            ("new_value", False, ("literal", 1, 2, 3, 4)),
+            ("old_value", False, ("literal", 1, 2, 3, 4)),
+        ),
+    ),
+    "audit_log._AuditLogChange_Str": (
+        (),
+        (
+            (
+                "key",
+                False,
+                (
+                    "literal",
+                    "name",
+                    "description",
+                    "preferred_locale",
+                    "vanity_url_code",
+                    "topic",
+                    "code",
+                    "allow",
+                    "deny",
+                    "permissions",
+                    "tags",
+                    "unicode_emoji",
+                    "emoji_name",
+                    "title",
+                ),
+            ),
+            ("new_value", False, ("str",)),
+            ("old_value", False, ("str",)),
+        ),
+    ),
+    "audit_log._AuditLogChange_TriggerMetadata": (
+        (),
+        (
+            ("key", False, ("literal", "trigger_metadata")),
+            (
+                "new_value",
+                False,
+                (
+                    "union",
+                    ("object", "automod._AutoModerationTriggerMetadataKeyword"),
+                    ("object", "automod._AutoModerationTriggerMetadataKeywordPreset"),
+                    ("object", "automod._AutoModerationTriggerMetadataMentionLimit"),
+                    ("object", "automod.Empty"),
+                    ("null",),
+                ),
+            ),
+            (
+                "old_value",
+                False,
+                (
+                    "union",
+                    ("object", "automod._AutoModerationTriggerMetadataKeyword"),
+                    ("object", "automod._AutoModerationTriggerMetadataKeywordPreset"),
+                    ("object", "automod._AutoModerationTriggerMetadataMentionLimit"),
+                    ("object", "automod.Empty"),
+                    ("null",),
+                ),
+            ),
+        ),
+    ),
+    "audit_log._AuditLogChange_VerificationLevel": (
+        (),
+        (
+            ("key", False, ("literal", "verification_level")),
+            ("new_value", False, ("literal", 0, 1, 2, 3, 4)),
+            ("old_value", False, ("literal", 0, 1, 2, 3, 4)),
+        ),
+    ),
+    "audit_log._AuditLogChange_VideoQualityMode": (
+        (),
+        (
+            ("key", False, ("literal", "video_quality_mode")),
+            ("new_value", False, ("literal", 1, 2)),
+            ("old_value", False, ("literal", 1, 2)),
+        ),
+    ),
+    "automod._AutoModerationRuleKeyword": (
+        ("automod._BaseAutoModerationRule",),
+        (
+            ("trigger_type", False, ("literal", 1)),
+            (
+                "trigger_metadata",
+                False,
+                ("object", "automod._AutoModerationTriggerMetadataKeyword"),
+            ),
+        ),
+    ),
+    "automod._AutoModerationRuleKeywordPreset": (
+        ("automod._BaseAutoModerationRule",),
+        (
+            ("trigger_type", False, ("literal", 4)),
+            (
+                "trigger_metadata",
+                False,
+                ("object", "automod._AutoModerationTriggerMetadataKeywordPreset"),
+            ),
+        ),
+    ),
+    "automod._AutoModerationRuleOther": (
+        ("automod._BaseAutoModerationRule",),
+        (("trigger_type", False, ("literal", 2, 3)),),
+    ),
+    "automod._BaseAutoModerationRule": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("name", False, ("str",)),
+            ("creator_id", False, ("union", ("str",), ("int",))),
+            ("event_type", False, ("literal", 1)),
+            (
+                "actions",
+                False,
+                (
+                    "array",
+                    (
+                        "union",
+                        ("object", "automod._AutoModerationActionBlockMessage"),
+                        ("object", "automod._AutoModerationActionAlert"),
+                        ("object", "automod._AutoModerationActionTimeout"),
+                    ),
+                ),
+            ),
+            ("enabled", False, ("bool",)),
+            ("exempt_roles", False, ("array", ("union", ("str",), ("int",)))),
+            ("exempt_channels", False, ("array", ("union", ("str",), ("int",)))),
+        ),
+    ),
+    "channel.CategoryChannel": (("channel._BaseGuildChannel",), (("type", False, ("literal", 4)),)),
+    "channel.DMChannel": (
+        ("channel._BaseDMChannel",),
+        (("recipients", False, ("array", ("object", "user.PartialUser"))),),
+    ),
+    "channel.ForumChannel": (("channel._BaseForumChannel",), (("type", False, ("literal", 15)),)),
+    "channel.GroupDMChannel": (
+        ("channel._BaseChannel",),
+        (
+            ("type", False, ("literal", 3)),
+            ("icon", False, ("union", ("str",), ("null",))),
+            ("owner_id", False, ("union", ("str",), ("int",))),
+            ("recipients", False, ("array", ("object", "user.PartialUser"))),
+        ),
+    ),
+    "channel.InteractionDMChannel": (
+        ("channel._BaseDMChannel",),
+        (("recipients", True, ("array", ("object", "user.PartialUser"))),),
+    ),
+    "channel.MediaChannel": (("channel._BaseForumChannel",), (("type", False, ("literal", 16)),)),
+    "channel.NewsChannel": (("channel._BaseTextChannel",), (("type", False, ("literal", 5)),)),
+    "channel.PermissionOverwrite": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("type", False, ("literal", 0, 1)),
+            ("allow", False, ("str",)),
+            ("deny", False, ("str",)),
+        ),
+    ),
+    "channel.StageChannel": (
+        ("channel._BaseGuildChannel",),
+        (
+            ("type", False, ("literal", 13)),
+            ("bitrate", False, ("int",)),
+            ("user_limit", False, ("int",)),
+            ("rtc_region", True, ("union", ("str",), ("null",))),
+            ("topic", True, ("str",)),
+        ),
+    ),
+    "channel.StageInstance": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("channel_id", False, ("union", ("str",), ("int",))),
+            ("topic", False, ("str",)),
+            ("privacy_level", False, ("literal", 2)),
+            ("discoverable_disabled", False, ("bool",)),
+            ("guild_scheduled_event_id", False, ("union", ("int",), ("null",))),
+        ),
+    ),
+    "channel.TextChannel": (("channel._BaseTextChannel",), (("type", False, ("literal", 0)),)),
+    "channel.ThreadChannel": (
+        ("channel._BaseChannel",),
+        (
+            ("type", False, ("literal", 10, 11, 12)),
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("parent_id", False, ("union", ("str",), ("int",))),
+            ("owner_id", False, ("union", ("str",), ("int",))),
+            ("nsfw", False, ("bool",)),
+            ("last_message_id", False, ("union", ("str",), ("int",), ("null",))),
+            ("rate_limit_per_user", False, ("int",)),
+            ("message_count", False, ("int",)),
+            ("member_count", False, ("int",)),
+            ("total_message_sent", False, ("int",)),
+            ("thread_metadata", False, ("object", "threads.ThreadMetadata")),
+            ("member", True, ("object", "threads.ThreadMember")),
+            ("owner_id", True, ("union", ("str",), ("int",))),
+            ("rate_limit_per_user", True, ("int",)),
+            ("last_message_id", True, ("union", ("str",), ("int",), ("null",))),
+            ("last_pin_timestamp", True, ("str",)),
+            ("flags", True, ("int",)),
+            ("applied_tags", True, ("array", ("union", ("str",), ("int",)))),
+        ),
+    ),
+    "channel.VoiceChannel": (
+        ("channel._BaseTextChannel",),
+        (
+            ("type", False, ("literal", 2)),
+            ("bitrate", False, ("int",)),
+            ("user_limit", False, ("int",)),
+            ("rtc_region", True, ("union", ("str",), ("null",))),
+            ("video_quality_mode", True, ("literal", 1, 2)),
+        ),
+    ),
+    "channel.VoiceChannelEffect": (
+        (),
+        (
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("channel_id", False, ("union", ("str",), ("int",))),
+            ("user_id", False, ("union", ("str",), ("int",))),
+            ("emoji", True, ("union", ("object", "emoji.PartialEmoji"), ("null",))),
+            ("animation_type", True, ("literal", 0, 1)),
+            ("animation_id", True, ("int",)),
+            ("sound_id", True, ("union", ("int",), ("str",))),
+            ("sound_volume", True, ("float",)),
+        ),
+    ),
+    "channel._BaseChannel": (
+        (),
+        (("id", False, ("union", ("str",), ("int",))), ("name", False, ("str",))),
+    ),
+    "channel._BaseDMChannel": (
+        ("channel._BaseChannel",),
+        (
+            ("type", False, ("literal", 1)),
+            ("last_message_id", False, ("union", ("str",), ("int",), ("null",))),
+        ),
+    ),
+    "channel._BaseForumChannel": (
+        ("channel._BaseTextChannel",),
+        (
+            ("available_tags", False, ("array", ("object", "channel.ForumTag"))),
+            (
+                "default_reaction_emoji",
+                False,
+                ("union", ("object", "channel.DefaultReaction"), ("null",)),
+            ),
+            ("default_sort_order", False, ("union", ("literal", 0, 1), ("null",))),
+            ("default_forum_layout", True, ("literal", 0, 1, 2)),
+            ("flags", True, ("int",)),
+        ),
+    ),
+    "channel._BaseGuildChannel": (
+        ("channel._BaseChannel",),
+        (
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("position", False, ("int",)),
+            ("permission_overwrites", False, ("array", ("object", "channel.PermissionOverwrite"))),
+            ("nsfw", False, ("bool",)),
+            ("parent_id", False, ("union", ("str",), ("int",), ("null",))),
+        ),
+    ),
+    "channel._BaseTextChannel": (
+        ("channel._BaseGuildChannel",),
+        (
+            ("topic", True, ("str",)),
+            ("last_message_id", True, ("union", ("str",), ("int",), ("null",))),
+            ("last_pin_timestamp", True, ("str",)),
+            ("rate_limit_per_user", True, ("int",)),
+            ("default_thread_rate_limit_per_user", True, ("int",)),
+            ("default_auto_archive_duration", True, ("literal", 60, 1440, 4320, 10080)),
+        ),
+    ),
+    "command.ApplicationCommandPermissions": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("type", False, ("literal", 1, 2, 3)),
+            ("permission", False, ("bool",)),
+        ),
+    ),
+    "command.GuildApplicationCommandPermissions": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("application_id", False, ("union", ("str",), ("int",))),
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("permissions", False, ("array", ("object", "command.ApplicationCommandPermissions"))),
+        ),
+    ),
+    "emoji.Emoji": (
+        ("emoji.PartialEmoji",),
+        (
+            ("roles", True, ("array", ("union", ("str",), ("int",)))),
+            ("user", True, ("object", "user.User")),
+            ("require_colons", True, ("bool",)),
+            ("managed", True, ("bool",)),
+            ("animated", True, ("bool",)),
+            ("available", True, ("bool",)),
+        ),
+    ),
+    "gateway.AutoModerationActionExecution": (
+        (),
+        (
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            (
+                "action",
+                False,
+                (
+                    "union",
+                    ("object", "automod._AutoModerationActionBlockMessage"),
+                    ("object", "automod._AutoModerationActionAlert"),
+                    ("object", "automod._AutoModerationActionTimeout"),
+                ),
+            ),
+            ("rule_id", False, ("union", ("str",), ("int",))),
+            ("rule_trigger_type", False, ("literal", 1, 2, 3, 4)),
+            ("user_id", False, ("union", ("str",), ("int",))),
+            ("channel_id", True, ("union", ("str",), ("int",))),
+            ("message_id", True, ("union", ("str",), ("int",))),
+            ("alert_system_message_id", True, ("union", ("str",), ("int",))),
+            ("content", False, ("str",)),
+            ("matched_keyword", False, ("union", ("str",), ("null",))),
+            ("matched_content", False, ("union", ("str",), ("null",))),
+        ),
+    ),
+    "gateway.ChannelPinsUpdateEvent": (
+        (),
+        (
+            ("channel_id", False, ("union", ("str",), ("int",))),
+            ("guild_id", True, ("union", ("str",), ("int",))),
+            ("last_pin_timestamp", True, ("union", ("str",), ("null",))),
+        ),
+    ),
+    "gateway.GuildAuditLogEntryCreate": (
+        ("audit_log.AuditLogEntry",),
+        (("guild_id", False, ("union", ("str",), ("int",))),),
+    ),
+    "gateway.GuildEmojisUpdateEvent": (
+        (),
+        (
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("emojis", False, ("array", ("object", "emoji.Emoji"))),
+        ),
+    ),
+    "gateway.GuildIntegrationsUpdateEvent": (
+        (),
+        (("guild_id", False, ("union", ("str",), ("int",))),),
+    ),
+    "gateway.GuildMemberAddEvent": (
+        ("member.MemberWithUser",),
+        (("guild_id", False, ("union", ("str",), ("int",))),),
+    ),
+    "gateway.GuildMemberRemoveEvent": (
+        (),
+        (
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("user", False, ("object", "user.User")),
+        ),
+    ),
+    "gateway.GuildMemberUpdateEvent": (
+        (),
+        (
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("roles", False, ("array", ("union", ("str",), ("int",)))),
+            ("user", False, ("object", "user.User")),
+            ("avatar", False, ("union", ("str",), ("null",))),
+            ("joined_at", False, ("union", ("str",), ("null",))),
+            ("flags", False, ("int",)),
+            ("nick", True, ("str",)),
+            ("premium_since", True, ("union", ("str",), ("null",))),
+            ("deaf", True, ("bool",)),
+            ("mute", True, ("bool",)),
+            ("pending", True, ("bool",)),
+            ("communication_disabled_until", True, ("str",)),
+            ("avatar_decoration_data", True, ("object", "user._UserSKU")),
+        ),
+    ),
+    "gateway.GuildMembersChunkEvent": (
+        (),
+        (
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("members", False, ("array", ("object", "member.MemberWithUser"))),
+            ("chunk_index", False, ("int",)),
+            ("chunk_count", False, ("int",)),
+            ("not_found", True, ("array", ("union", ("str",), ("int",)))),
+            ("presences", True, ("array", ("object", "activity.PartialPresenceUpdate"))),
+            ("nonce", True, ("str",)),
+        ),
+    ),
+    "gateway.GuildRoleDeleteEvent": (
+        (),
+        (
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("role_id", False, ("union", ("str",), ("int",))),
+        ),
+    ),
+    "gateway.GuildSoundBoardSoundDeleteEvent": (
+        (),
+        (
+            ("sound_id", False, ("union", ("str",), ("int",))),
+            ("guild_id", False, ("union", ("str",), ("int",))),
+        ),
+    ),
+    "gateway.GuildSoundBoardSoundsUpdateEvent": (
+        (),
+        (
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("soundboard_sounds", False, ("array", ("object", "soundboard.SoundboardSound"))),
+        ),
+    ),
+    "gateway.GuildStickersUpdateEvent": (
+        (),
+        (
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("stickers", False, ("array", ("object", "sticker.GuildSticker"))),
+        ),
+    ),
+    "gateway.IntegrationDeleteEvent": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("application_id", True, ("union", ("str",), ("int",))),
+        ),
+    ),
+    "gateway.InviteCreateEvent": (
+        (),
+        (
+            ("channel_id", False, ("union", ("str",), ("int",))),
+            ("code", False, ("str",)),
+            ("created_at", False, ("str",)),
+            ("max_age", False, ("int",)),
+            ("expires_at", False, ("union", ("str",), ("null",))),
+            ("max_uses", False, ("int",)),
+            ("temporary", False, ("bool",)),
+            ("uses", False, ("literal", 0)),
+            ("guild_id", True, ("union", ("str",), ("int",))),
+            ("inviter", True, ("object", "user.User")),
+            ("target_type", True, ("literal", 1, 2)),
+            ("target_user", True, ("object", "user.User")),
+            ("target_application", True, ("object", "appinfo.PartialAppInfo")),
+        ),
+    ),
+    "gateway.InviteDeleteEvent": (
+        (),
+        (
+            ("channel_id", False, ("union", ("str",), ("int",))),
+            ("code", False, ("str",)),
+            ("guild_id", True, ("union", ("str",), ("int",))),
+        ),
+    ),
+    "gateway.MessageDeleteBulkEvent": (
+        (),
+        (
+            ("ids", False, ("array", ("union", ("str",), ("int",)))),
+            ("channel_id", False, ("union", ("str",), ("int",))),
+            ("guild_id", True, ("union", ("str",), ("int",))),
+        ),
+    ),
+    "gateway.MessageDeleteEvent": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("channel_id", False, ("union", ("str",), ("int",))),
+            ("guild_id", True, ("union", ("str",), ("int",))),
+        ),
+    ),
+    "gateway.MessageReactionAddEvent": (
+        (),
+        (
+            ("user_id", False, ("union", ("str",), ("int",))),
+            ("channel_id", False, ("union", ("str",), ("int",))),
+            ("message_id", False, ("union", ("str",), ("int",))),
+            ("emoji", False, ("object", "emoji.PartialEmoji")),
+            ("member", True, ("object", "member.MemberWithUser")),
+            ("guild_id", True, ("union", ("str",), ("int",))),
+            ("message_author_id", True, ("union", ("str",), ("int",))),
+            ("burst", False, ("bool",)),
+            ("burst_colors", True, ("array", ("str",))),
+            ("type", False, ("literal", 0, 1)),
+        ),
+    ),
+    "gateway.MessageReactionRemoveAllEvent": (
+        (),
+        (
+            ("message_id", False, ("union", ("str",), ("int",))),
+            ("channel_id", False, ("union", ("str",), ("int",))),
+            ("guild_id", True, ("union", ("str",), ("int",))),
+        ),
+    ),
+    "gateway.MessageReactionRemoveEmojiEvent": (
+        (),
+        (
+            ("emoji", False, ("object", "emoji.PartialEmoji")),
+            ("message_id", False, ("union", ("str",), ("int",))),
+            ("channel_id", False, ("union", ("str",), ("int",))),
+            ("guild_id", True, ("union", ("str",), ("int",))),
+        ),
+    ),
+    "gateway.MessageReactionRemoveEvent": (
+        (),
+        (
+            ("user_id", False, ("union", ("str",), ("int",))),
+            ("channel_id", False, ("union", ("str",), ("int",))),
+            ("message_id", False, ("union", ("str",), ("int",))),
+            ("emoji", False, ("object", "emoji.PartialEmoji")),
+            ("guild_id", True, ("union", ("str",), ("int",))),
+            ("burst", False, ("bool",)),
+            ("type", False, ("literal", 0, 1)),
+        ),
+    ),
+    "gateway.PollVoteActionEvent": (
+        (),
+        (
+            ("user_id", False, ("union", ("str",), ("int",))),
+            ("channel_id", False, ("union", ("str",), ("int",))),
+            ("message_id", False, ("union", ("str",), ("int",))),
+            ("guild_id", True, ("union", ("str",), ("int",))),
+            ("answer_id", False, ("int",)),
+        ),
+    ),
+    "gateway.ReadyEvent": (
+        (),
+        (
+            ("v", False, ("int",)),
+            ("user", False, ("object", "user.User")),
+            ("guilds", False, ("array", ("object", "guild.UnavailableGuild"))),
+            ("session_id", False, ("str",)),
+            ("resume_gateway_url", False, ("str",)),
+            ("shard", False, ("array", ("int",))),
+            ("application", False, ("object", "appinfo.GatewayAppInfo")),
+        ),
+    ),
+    "gateway.ThreadCreateEvent": (
+        ("threads.Thread",),
+        (
+            ("newly_created", True, ("bool",)),
+            ("members", True, ("array", ("object", "threads.ThreadMember"))),
+        ),
+    ),
+    "gateway.ThreadDeleteEvent": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("parent_id", False, ("union", ("str",), ("int",))),
+            (
+                "type",
+                False,
+                ("union", ("literal", 0, 1, 2, 3, 4, 5, 6, 13, 15, 16), ("literal", 10, 11, 12)),
+            ),
+        ),
+    ),
+    "gateway.ThreadListSyncEvent": (
+        (),
+        (
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("threads", False, ("array", ("object", "threads.Thread"))),
+            ("members", False, ("array", ("object", "threads.ThreadMember"))),
+            ("channel_ids", True, ("array", ("union", ("str",), ("int",)))),
+        ),
+    ),
+    "gateway.ThreadMemberUpdate": (
+        ("threads.ThreadMember",),
+        (("guild_id", False, ("union", ("str",), ("int",))),),
+    ),
+    "gateway.ThreadMembersUpdate": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("member_count", False, ("int",)),
+            ("added_members", True, ("array", ("object", "threads.ThreadMember"))),
+            ("removed_member_ids", True, ("array", ("union", ("str",), ("int",)))),
+        ),
+    ),
+    "gateway.TypingStartEvent": (
+        (),
+        (
+            ("channel_id", False, ("union", ("str",), ("int",))),
+            ("user_id", False, ("union", ("str",), ("int",))),
+            ("timestamp", False, ("int",)),
+            ("guild_id", True, ("union", ("str",), ("int",))),
+            ("member", True, ("object", "member.MemberWithUser")),
+        ),
+    ),
+    "gateway.VoiceServerUpdateEvent": (
+        (),
+        (
+            ("token", False, ("str",)),
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("endpoint", False, ("union", ("str",), ("null",))),
+        ),
+    ),
+    "gateway.WebhooksUpdateEvent": (
+        (),
+        (
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("channel_id", False, ("union", ("str",), ("int",))),
+        ),
+    ),
+    "gateway._ChannelEvent": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            (
+                "type",
+                False,
+                ("union", ("literal", 0, 1, 2, 3, 4, 5, 6, 13, 15, 16), ("literal", 10, 11, 12)),
+            ),
+        ),
+    ),
+    "gateway._GuildBanEvent": (
+        (),
+        (
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("user", False, ("object", "user.User")),
+        ),
+    ),
+    "gateway._GuildRoleEvent": (
+        (),
+        (
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("role", False, ("object", "role.Role")),
+        ),
+    ),
+    "gateway._GuildScheduledEventUsersEvent": (
+        (),
+        (
+            ("guild_scheduled_event_id", False, ("union", ("str",), ("int",))),
+            ("user_id", False, ("union", ("str",), ("int",))),
+            ("guild_id", False, ("union", ("str",), ("int",))),
+        ),
+    ),
+    "gateway._IntegrationEvent": (
+        ("integration.BaseIntegration",),
+        (
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("role_id", True, ("union", ("str",), ("int",), ("null",))),
+            ("enable_emoticons", True, ("bool",)),
+            ("subscriber_count", True, ("int",)),
+            ("revoked", True, ("bool",)),
+            ("application", True, ("object", "integration.IntegrationApplication")),
+        ),
+    ),
+    "guild.Guild": (
+        ("guild._BaseGuildPreview",),
+        (
+            ("owner_id", False, ("union", ("str",), ("int",))),
+            ("region", False, ("str",)),
+            ("afk_channel_id", False, ("union", ("str",), ("int",), ("null",))),
+            ("afk_timeout", False, ("int",)),
+            ("verification_level", False, ("literal", 0, 1, 2, 3, 4)),
+            ("default_message_notifications", False, ("literal", 0, 1)),
+            ("explicit_content_filter", False, ("literal", 0, 1, 2)),
+            ("roles", False, ("array", ("object", "role.Role"))),
+            ("mfa_level", False, ("literal", 0, 1)),
+            ("nsfw_level", False, ("literal", 0, 1, 2, 3)),
+            ("application_id", False, ("union", ("str",), ("int",), ("null",))),
+            ("system_channel_id", False, ("union", ("str",), ("int",), ("null",))),
+            ("system_channel_flags", False, ("int",)),
+            ("rules_channel_id", False, ("union", ("str",), ("int",), ("null",))),
+            ("vanity_url_code", False, ("union", ("str",), ("null",))),
+            ("banner", False, ("union", ("str",), ("null",))),
+            ("premium_tier", False, ("literal", 0, 1, 2, 3)),
+            ("preferred_locale", False, ("str",)),
+            ("public_updates_channel_id", False, ("union", ("str",), ("int",), ("null",))),
+            ("stickers", False, ("array", ("object", "sticker.GuildSticker"))),
+            ("stage_instances", False, ("array", ("object", "channel.StageInstance"))),
+            (
+                "guild_scheduled_events",
+                False,
+                (
+                    "array",
+                    (
+                        "union",
+                        ("object", "scheduled_event.StageInstanceScheduledEvent"),
+                        ("object", "scheduled_event.VoiceScheduledEvent"),
+                        ("object", "scheduled_event.ExternalScheduledEvent"),
+                    ),
+                ),
+            ),
+            ("icon_hash", True, ("union", ("str",), ("null",))),
+            ("owner", True, ("bool",)),
+            ("permissions", True, ("str",)),
+            ("widget_enabled", True, ("bool",)),
+            ("widget_channel_id", True, ("union", ("str",), ("int",), ("null",))),
+            ("joined_at", True, ("union", ("str",), ("null",))),
+            ("large", True, ("bool",)),
+            ("member_count", True, ("int",)),
+            ("voice_states", True, ("array", ("object", "voice.GuildVoiceState"))),
+            ("members", True, ("array", ("object", "member.Member"))),
+            (
+                "channels",
+                True,
+                (
+                    "array",
+                    (
+                        "union",
+                        ("object", "channel.TextChannel"),
+                        ("object", "channel.NewsChannel"),
+                        ("object", "channel.VoiceChannel"),
+                        ("object", "channel.CategoryChannel"),
+                        ("object", "channel.StageChannel"),
+                        ("object", "channel.ThreadChannel"),
+                        ("object", "channel.ForumChannel"),
+                        ("object", "channel.MediaChannel"),
+                    ),
+                ),
+            ),
+            ("presences", True, ("array", ("object", "activity.PartialPresenceUpdate"))),
+            ("threads", True, ("array", ("object", "threads.Thread"))),
+            ("max_presences", True, ("union", ("int",), ("null",))),
+            ("max_members", True, ("int",)),
+            ("premium_subscription_count", True, ("int",)),
+            ("max_video_channel_users", True, ("int",)),
+            ("soundboard_sounds", True, ("array", ("object", "soundboard.SoundboardSound"))),
+        ),
+    ),
+    "guild.UnavailableGuild": (
+        (),
+        (("id", False, ("union", ("str",), ("int",))), ("unavailable", True, ("bool",))),
+    ),
+    "guild._BaseGuildPreview": (
+        ("guild.UnavailableGuild",),
+        (
+            ("name", False, ("str",)),
+            ("icon", False, ("union", ("str",), ("null",))),
+            ("splash", False, ("union", ("str",), ("null",))),
+            ("discovery_splash", False, ("union", ("str",), ("null",))),
+            ("emojis", False, ("array", ("object", "emoji.Emoji"))),
+            ("stickers", False, ("array", ("object", "sticker.GuildSticker"))),
+            (
+                "features",
+                False,
+                (
+                    "array",
+                    (
+                        "literal",
+                        "ANIMATED_BANNER",
+                        "ANIMATED_ICON",
+                        "APPLICATION_COMMAND_PERMISSIONS_V2",
+                        "AUTO_MODERATION",
+                        "BANNER",
+                        "COMMUNITY",
+                        "CREATOR_MONETIZABLE_PROVISIONAL",
+                        "CREATOR_STORE_PAGE",
+                        "DEVELOPER_SUPPORT_SERVER",
+                        "DISCOVERABLE",
+                        "FEATURABLE",
+                        "INVITE_SPLASH",
+                        "INVITES_DISABLED",
+                        "MEMBER_VERIFICATION_GATE_ENABLED",
+                        "MONETIZATION_ENABLED",
+                        "MORE_EMOJI",
+                        "MORE_STICKERS",
+                        "NEWS",
+                        "PARTNERED",
+                        "PREVIEW_ENABLED",
+                        "ROLE_ICONS",
+                        "ROLE_SUBSCRIPTIONS_AVAILABLE_FOR_PURCHASE",
+                        "ROLE_SUBSCRIPTIONS_ENABLED",
+                        "TICKETED_EVENTS_ENABLED",
+                        "VANITY_URL",
+                        "VERIFIED",
+                        "VIP_REGIONS",
+                        "WELCOME_SCREEN_ENABLED",
+                        "ENHANCED_ROLE_COLORS",
+                        "RAID_ALERTS_DISABLED",
+                        "SOUNDBOARD",
+                        "MORE_SOUNDBOARD",
+                        "GUESTS_ENABLED",
+                        "GUILD_TAGS",
+                    ),
+                ),
+            ),
+            ("description", False, ("union", ("str",), ("null",))),
+            ("incidents_data", False, ("union", ("object", "guild.IncidentData"), ("null",))),
+        ),
+    ),
+    "integration.BaseIntegration": (
+        ("integration.PartialIntegration",),
+        (
+            ("enabled", False, ("bool",)),
+            ("syncing", False, ("bool",)),
+            ("synced_at", False, ("str",)),
+            ("user", False, ("object", "user.User")),
+            ("expire_behavior", False, ("literal", 0, 1)),
+            ("expire_grace_period", False, ("int",)),
+        ),
+    ),
+    "integration.IntegrationApplication": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("name", False, ("str",)),
+            ("icon", False, ("union", ("str",), ("null",))),
+            ("description", False, ("str",)),
+            ("summary", False, ("str",)),
+            ("bot", True, ("object", "user.User")),
+        ),
+    ),
+    "interactions.ApplicationCommandInteraction": (
+        ("interactions._BaseInteraction",),
+        (
+            ("type", False, ("literal", 2, 4)),
+            (
+                "data",
+                False,
+                (
+                    "union",
+                    ("object", "interactions.ChatInputApplicationCommandInteractionData"),
+                    ("object", "interactions.UserApplicationCommandInteractionData"),
+                    ("object", "interactions.MessageApplicationCommandInteractionData"),
+                ),
+            ),
+        ),
+    ),
+    "interactions.ButtonMessageComponentInteractionData": (
+        ("interactions._BaseMessageComponentInteractionData",),
+        (("component_type", False, ("literal", 2)),),
+    ),
+    "interactions.ChatInputApplicationCommandInteractionData": (
+        ("interactions._BaseApplicationCommandInteractionData",),
+        (
+            ("type", True, ("literal", 1)),
+            (
+                "options",
+                True,
+                (
+                    "array",
+                    (
+                        "union",
+                        (
+                            "object",
+                            "interactions._CommandGroupApplicationCommandInteractionDataOption",
+                        ),
+                        (
+                            "object",
+                            "interactions._StringValueApplicationCommandInteractionDataOption",
+                        ),
+                        (
+                            "object",
+                            "interactions._IntegerValueApplicationCommandInteractionDataOption",
+                        ),
+                        (
+                            "object",
+                            "interactions._BooleanValueApplicationCommandInteractionDataOption",
+                        ),
+                        (
+                            "object",
+                            "interactions._SnowflakeValueApplicationCommandInteractionDataOption",
+                        ),
+                        (
+                            "object",
+                            "interactions._NumberValueApplicationCommandInteractionDataOption",
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    ),
+    "interactions.MessageApplicationCommandInteractionData": (
+        ("interactions._BaseNonChatInputApplicationCommandInteractionData",),
+        (("type", False, ("literal", 3)),),
+    ),
+    "interactions.MessageApplicationCommandMessageInteractionMetadata": (
+        ("interactions._ApplicationCommandMessageInteractionMetadata",),
+        (("target_message_id", False, ("union", ("str",), ("int",))),),
+    ),
+    "interactions.MessageComponentInteraction": (
+        ("interactions._BaseInteraction",),
+        (
+            ("type", False, ("literal", 3)),
+            (
+                "data",
+                False,
+                (
+                    "union",
+                    ("object", "interactions.ButtonMessageComponentInteractionData"),
+                    ("object", "interactions.SelectMessageComponentInteractionData"),
+                ),
+            ),
+        ),
+    ),
+    "interactions.MessageComponentMessageInteractionMetadata": (
+        ("interactions._MessageInteractionMetadata",),
+        (
+            ("type", False, ("literal", 3)),
+            ("interacted_message_id", False, ("union", ("str",), ("int",))),
+        ),
+    ),
+    "interactions.MessageInteraction": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("type", False, ("literal", 1, 2, 3, 4, 5)),
+            ("name", False, ("str",)),
+            ("user", False, ("object", "user.User")),
+            ("member", True, ("object", "member.Member")),
+        ),
+    ),
+    "interactions.ModalSubmitInteraction": (
+        ("interactions._BaseInteraction",),
+        (
+            ("type", False, ("literal", 5)),
+            ("data", False, ("object", "interactions.ModalSubmitInteractionData")),
+        ),
+    ),
+    "interactions.ModalSubmitInteractionData": (
+        (),
+        (
+            ("custom_id", False, ("str",)),
+            (
+                "components",
+                False,
+                (
+                    "array",
+                    (
+                        "union",
+                        ("object", "interactions.ModalSubmitActionRowInteractionData"),
+                        ("object", "interactions.ModalSubmitTextDisplayInteractionData"),
+                        ("object", "interactions.ModalSubmitLabelInteractionData"),
+                    ),
+                ),
+            ),
+            ("resolved", True, ("object", "interactions.ResolvedData")),
+        ),
+    ),
+    "interactions.ModalSubmitMessageInteractionMetadata": (
+        ("interactions._MessageInteractionMetadata",),
+        (
+            ("type", False, ("literal", 5)),
+            (
+                "triggering_interaction_metadata",
+                False,
+                (
+                    "union",
+                    ("object", "interactions._ApplicationCommandMessageInteractionMetadata"),
+                    ("object", "interactions.UserApplicationCommandMessageInteractionMetadata"),
+                    ("object", "interactions.MessageApplicationCommandMessageInteractionMetadata"),
+                    ("object", "interactions.MessageComponentMessageInteractionMetadata"),
+                ),
+            ),
+        ),
+    ),
+    "interactions.PartialChannel": (
+        ("interactions._BasePartialChannel",),
+        (
+            ("type", False, ("literal", 0, 1, 2, 3, 4, 5, 6, 13, 15, 16)),
+            ("topic", True, ("str",)),
+            ("position", False, ("int",)),
+            ("nsfw", False, ("bool",)),
+            ("flags", False, ("int",)),
+            ("rate_limit_per_user", False, ("int",)),
+            ("parent_id", False, ("union", ("str",), ("int",), ("null",))),
+            ("last_message_id", False, ("union", ("str",), ("int",), ("null",))),
+            ("last_pin_timestamp", True, ("str",)),
+        ),
+    ),
+    "interactions.PartialInteractionGuild": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("locale", False, ("str",)),
+            (
+                "features",
+                False,
+                (
+                    "array",
+                    (
+                        "literal",
+                        "ANIMATED_BANNER",
+                        "ANIMATED_ICON",
+                        "APPLICATION_COMMAND_PERMISSIONS_V2",
+                        "AUTO_MODERATION",
+                        "BANNER",
+                        "COMMUNITY",
+                        "CREATOR_MONETIZABLE_PROVISIONAL",
+                        "CREATOR_STORE_PAGE",
+                        "DEVELOPER_SUPPORT_SERVER",
+                        "DISCOVERABLE",
+                        "FEATURABLE",
+                        "INVITE_SPLASH",
+                        "INVITES_DISABLED",
+                        "MEMBER_VERIFICATION_GATE_ENABLED",
+                        "MONETIZATION_ENABLED",
+                        "MORE_EMOJI",
+                        "MORE_STICKERS",
+                        "NEWS",
+                        "PARTNERED",
+                        "PREVIEW_ENABLED",
+                        "ROLE_ICONS",
+                        "ROLE_SUBSCRIPTIONS_AVAILABLE_FOR_PURCHASE",
+                        "ROLE_SUBSCRIPTIONS_ENABLED",
+                        "TICKETED_EVENTS_ENABLED",
+                        "VANITY_URL",
+                        "VERIFIED",
+                        "VIP_REGIONS",
+                        "WELCOME_SCREEN_ENABLED",
+                        "ENHANCED_ROLE_COLORS",
+                        "RAID_ALERTS_DISABLED",
+                        "SOUNDBOARD",
+                        "MORE_SOUNDBOARD",
+                        "GUESTS_ENABLED",
+                        "GUILD_TAGS",
+                    ),
+                ),
+            ),
+        ),
+    ),
+    "interactions.PartialThread": (
+        ("interactions._BasePartialChannel",),
+        (
+            ("type", False, ("literal", 10, 11, 12)),
+            ("thread_metadata", False, ("object", "threads.ThreadMetadata")),
+            ("parent_id", False, ("union", ("str",), ("int",))),
+            ("applied_tags", True, ("array", ("union", ("str",), ("int",)))),
+            ("owner_id", False, ("union", ("str",), ("int",))),
+            ("message_count", False, ("int",)),
+            ("member_count", False, ("int",)),
+            ("rate_limit_per_user", False, ("int",)),
+            ("last_message_id", True, ("union", ("str",), ("int",), ("null",))),
+            ("flags", True, ("int",)),
+            ("total_message_sent", False, ("int",)),
+        ),
+    ),
+    "interactions.PingInteraction": (
+        ("interactions._BaseInteraction",),
+        (("type", False, ("literal", 1)),),
+    ),
+    "interactions.ResolvedData": (
+        (),
+        (
+            ("users", True, ("map", ("str",), ("object", "user.User"))),
+            ("members", True, ("map", ("str",), ("object", "member.Member"))),
+            ("roles", True, ("map", ("str",), ("object", "role.Role"))),
+            (
+                "channels",
+                True,
+                (
+                    "map",
+                    ("str",),
+                    (
+                        "union",
+                        ("object", "interactions.PartialChannel"),
+                        ("object", "interactions.PartialThread"),
+                    ),
+                ),
+            ),
+            ("messages", True, ("map", ("str",), ("object", "message.Message"))),
+            ("attachments", True, ("map", ("str",), ("object", "message.Attachment"))),
+        ),
+    ),
+    "interactions.SelectMessageComponentInteractionData": (
+        ("interactions._BaseMessageComponentInteractionData",),
+        (
+            ("component_type", False, ("literal", 3, 5, 6, 7, 8)),
+            ("values", False, ("array", ("str",))),
+            ("resolved", True, ("object", "interactions.ResolvedData")),
+        ),
+    ),
+    "interactions.UserApplicationCommandInteractionData": (
+        ("interactions._BaseNonChatInputApplicationCommandInteractionData",),
+        (("type", False, ("literal", 2)),),
+    ),
+    "interactions.UserApplicationCommandMessageInteractionMetadata": (
+        ("interactions._ApplicationCommandMessageInteractionMetadata",),
+        (("target_user", False, ("object", "user.User")),),
+    ),
+    "interactions._ApplicationCommandMessageInteractionMetadata": (
+        ("interactions._MessageInteractionMetadata",),
+        (("type", False, ("literal", 2)),),
+    ),
+    "interactions._BaseApplicationCommandInteractionData": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("name", False, ("str",)),
+            ("resolved", True, ("object", "interactions.ResolvedData")),
+            ("guild_id", True, ("union", ("str",), ("int",))),
+        ),
+    ),
+    "interactions._BaseInteraction": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("application_id", False, ("union", ("str",), ("int",))),
+            ("token", False, ("str",)),
+            ("version", False, ("literal", 1)),
+            ("guild_id", True, ("union", ("str",), ("int",))),
+            ("guild", True, ("object", "interactions.PartialInteractionGuild")),
+            ("channel_id", True, ("union", ("str",), ("int",))),
+            (
+                "channel",
+                False,
+                (
+                    "union",
+                    ("object", "channel.TextChannel"),
+                    ("object", "channel.NewsChannel"),
+                    ("object", "channel.VoiceChannel"),
+                    ("object", "channel.CategoryChannel"),
+                    ("object", "channel.StageChannel"),
+                    ("object", "channel.ThreadChannel"),
+                    ("object", "channel.ForumChannel"),
+                    ("object", "channel.MediaChannel"),
+                    ("object", "channel.InteractionDMChannel"),
+                    ("object", "channel.GroupDMChannel"),
+                ),
+            ),
+            ("app_permissions", True, ("str",)),
+            ("locale", True, ("str",)),
+            ("guild_locale", True, ("str",)),
+            ("entitlement_sku_ids", True, ("array", ("union", ("str",), ("int",)))),
+            ("entitlements", True, ("array", ("object", "sku.Entitlement"))),
+            (
+                "authorizing_integration_owners",
+                False,
+                ("map", ("literal", "0", "1"), ("union", ("str",), ("int",))),
+            ),
+            ("context", True, ("literal", 0, 1, 2)),
+            ("attachment_size_limit", False, ("int",)),
+        ),
+    ),
+    "interactions._BaseMessageComponentInteractionData": ((), (("custom_id", False, ("str",)),)),
+    "interactions._BaseNonChatInputApplicationCommandInteractionData": (
+        ("interactions._BaseApplicationCommandInteractionData",),
+        (("target_id", False, ("union", ("str",), ("int",))),),
+    ),
+    "interactions._BasePartialChannel": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("name", False, ("str",)),
+            ("permissions", False, ("str",)),
+        ),
+    ),
+    "interactions._MessageInteractionMetadata": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("user", False, ("object", "user.User")),
+            (
+                "authorizing_integration_owners",
+                False,
+                ("map", ("literal", "0", "1"), ("union", ("str",), ("int",))),
+            ),
+            ("original_response_message_id", True, ("union", ("str",), ("int",))),
+        ),
+    ),
+    "member.Member": (
+        ("member.PartialMember",),
+        (
+            ("avatar", True, ("str",)),
+            ("user", True, ("object", "user.User")),
+            ("nick", True, ("str",)),
+            ("premium_since", True, ("union", ("str",), ("null",))),
+            ("pending", True, ("bool",)),
+            ("permissions", True, ("str",)),
+            ("communication_disabled_until", True, ("str",)),
+            ("banner", True, ("union", ("str",), ("null",))),
+            ("avatar_decoration_data", True, ("object", "user._UserSKU")),
+        ),
+    ),
+    "member.MemberWithUser": (
+        ("member._OptionalMemberWithUser",),
+        (("user", False, ("object", "user.User")),),
+    ),
+    "member.PartialMember": (
+        (),
+        (
+            ("roles", False, ("array", ("union", ("str",), ("int",)))),
+            ("joined_at", False, ("union", ("str",), ("null",))),
+            ("deaf", False, ("bool",)),
+            ("mute", False, ("bool",)),
+            ("flags", False, ("int",)),
+        ),
+    ),
+    "member.UserWithMember": (
+        ("user.User",),
+        (("member", True, ("object", "member._OptionalMemberWithUser")),),
+    ),
+    "member._OptionalMemberWithUser": (
+        ("member.PartialMember",),
+        (
+            ("avatar", True, ("str",)),
+            ("nick", True, ("str",)),
+            ("premium_since", True, ("union", ("str",), ("null",))),
+            ("pending", True, ("bool",)),
+            ("permissions", True, ("str",)),
+            ("communication_disabled_until", True, ("str",)),
+            ("avatar_decoration_data", True, ("object", "user._UserSKU")),
+        ),
+    ),
+    "message.ChannelMention": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            (
+                "type",
+                False,
+                ("union", ("literal", 0, 1, 2, 3, 4, 5, 6, 13, 15, 16), ("literal", 10, 11, 12)),
+            ),
+            ("name", False, ("str",)),
+        ),
+    ),
+    "message.Message": (
+        ("message.PartialMessage",),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("author", False, ("object", "user.User")),
+            ("content", False, ("str",)),
+            ("timestamp", False, ("str",)),
+            ("edited_timestamp", False, ("union", ("str",), ("null",))),
+            ("tts", False, ("bool",)),
+            ("mention_everyone", False, ("bool",)),
+            ("mentions", False, ("array", ("object", "member.UserWithMember"))),
+            ("mention_roles", False, ("array", ("union", ("str",), ("int",)))),
+            ("attachments", False, ("array", ("object", "message.Attachment"))),
+            ("embeds", False, ("array", ("object", "embed.Embed"))),
+            ("pinned", False, ("bool",)),
+            ("poll", True, ("object", "poll.Poll")),
+            (
+                "type",
+                False,
+                (
+                    "literal",
+                    0,
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    8,
+                    9,
+                    10,
+                    11,
+                    12,
+                    14,
+                    15,
+                    18,
+                    19,
+                    20,
+                    21,
+                    22,
+                    23,
+                    24,
+                    25,
+                    26,
+                    27,
+                    28,
+                    29,
+                    30,
+                    31,
+                    32,
+                    36,
+                    37,
+                    38,
+                    39,
+                    44,
+                    46,
+                    63,
+                ),
+            ),
+            ("member", True, ("object", "member.Member")),
+            ("mention_channels", True, ("array", ("object", "message.ChannelMention"))),
+            ("reactions", True, ("array", ("object", "message.Reaction"))),
+            ("nonce", True, ("union", ("int",), ("str",))),
+            ("webhook_id", True, ("union", ("str",), ("int",))),
+            ("activity", True, ("object", "message.MessageActivity")),
+            ("application", True, ("object", "message.MessageApplication")),
+            ("application_id", True, ("union", ("str",), ("int",))),
+            ("message_reference", True, ("object", "message.MessageReference")),
+            ("flags", True, ("int",)),
+            ("sticker_items", True, ("array", ("object", "sticker.StickerItem"))),
+            ("referenced_message", True, ("union", ("object", "message.Message"), ("null",))),
+            ("interaction", True, ("object", "interactions.MessageInteraction")),
+            (
+                "interaction_metadata",
+                True,
+                (
+                    "union",
+                    ("object", "interactions._ApplicationCommandMessageInteractionMetadata"),
+                    ("object", "interactions.UserApplicationCommandMessageInteractionMetadata"),
+                    ("object", "interactions.MessageApplicationCommandMessageInteractionMetadata"),
+                    ("object", "interactions.MessageComponentMessageInteractionMetadata"),
+                    ("object", "interactions.ModalSubmitMessageInteractionMetadata"),
+                ),
+            ),
+            ("components", True, ("array", ("object", "components.ComponentBase"))),
+            ("position", True, ("int",)),
+            ("role_subscription_data", True, ("object", "message.RoleSubscriptionData")),
+            ("thread", True, ("object", "threads.Thread")),
+            ("call", True, ("object", "message.CallMessage")),
+            ("purchase_notification", True, ("object", "message.PurchaseNotificationResponse")),
+        ),
+    ),
+    "message.MessageApplication": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("description", False, ("str",)),
+            ("icon", False, ("union", ("str",), ("null",))),
+            ("name", False, ("str",)),
+            ("cover_image", True, ("str",)),
+        ),
+    ),
+    "message.MessageReference": (
+        (),
+        (
+            ("type", True, ("literal", 0, 1)),
+            ("message_id", True, ("union", ("str",), ("int",))),
+            ("channel_id", False, ("union", ("str",), ("int",))),
+            ("guild_id", True, ("union", ("str",), ("int",))),
+            ("fail_if_not_exists", True, ("bool",)),
+        ),
+    ),
+    "message.MessageSnapshot": (
+        (),
+        (
+            (
+                "type",
+                False,
+                (
+                    "literal",
+                    0,
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    8,
+                    9,
+                    10,
+                    11,
+                    12,
+                    14,
+                    15,
+                    18,
+                    19,
+                    20,
+                    21,
+                    22,
+                    23,
+                    24,
+                    25,
+                    26,
+                    27,
+                    28,
+                    29,
+                    30,
+                    31,
+                    32,
+                    36,
+                    37,
+                    38,
+                    39,
+                    44,
+                    46,
+                    63,
+                ),
+            ),
+            ("content", False, ("str",)),
+            ("embeds", False, ("array", ("object", "embed.Embed"))),
+            ("attachments", False, ("array", ("object", "message.Attachment"))),
+            ("timestamp", False, ("str",)),
+            ("edited_timestamp", False, ("union", ("str",), ("null",))),
+            ("flags", True, ("int",)),
+            ("mentions", False, ("array", ("object", "member.UserWithMember"))),
+            ("mention_roles", False, ("array", ("union", ("str",), ("int",)))),
+            ("sticker_items", True, ("array", ("object", "sticker.StickerItem"))),
+            ("components", True, ("array", ("object", "components.ComponentBase"))),
+        ),
+    ),
+    "message.PartialMessage": (
+        (),
+        (
+            ("channel_id", False, ("union", ("str",), ("int",))),
+            ("guild_id", True, ("union", ("str",), ("int",))),
+        ),
+    ),
+    "message.SnapshotEnvelope": ((), (("message", False, ("object", "message.MessageSnapshot")),)),
+    "onboarding.CreatePromptOption": (
+        ("onboarding._PromptOption",),
+        (
+            ("emoji_id", True, ("union", ("str",), ("int",))),
+            ("emoji_name", True, ("str",)),
+            ("emoji_animated", True, ("bool",)),
+        ),
+    ),
+    "onboarding.Prompt": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            (
+                "options",
+                False,
+                (
+                    "array",
+                    (
+                        "union",
+                        ("object", "onboarding.PromptOption"),
+                        ("object", "onboarding.CreatePromptOption"),
+                    ),
+                ),
+            ),
+            ("title", False, ("str",)),
+            ("single_select", False, ("bool",)),
+            ("required", False, ("bool",)),
+            ("in_onboarding", False, ("bool",)),
+            ("type", False, ("literal", 0, 1)),
+        ),
+    ),
+    "onboarding.PromptOption": (
+        ("onboarding._PromptOption",),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("emoji", True, ("object", "emoji.PartialEmoji")),
+        ),
+    ),
+    "onboarding._PromptOption": (
+        (),
+        (
+            ("channel_ids", False, ("array", ("union", ("str",), ("int",)))),
+            ("role_ids", False, ("array", ("union", ("str",), ("int",)))),
+            ("title", False, ("str",)),
+            ("description", False, ("union", ("str",), ("null",))),
+        ),
+    ),
+    "role.Role": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("name", False, ("str",)),
+            ("color", False, ("int",)),
+            ("colors", False, ("object", "role.RoleColours")),
+            ("hoist", False, ("bool",)),
+            ("position", False, ("int",)),
+            ("permissions", False, ("str",)),
+            ("managed", False, ("bool",)),
+            ("mentionable", False, ("bool",)),
+            ("flags", False, ("int",)),
+            ("icon", True, ("union", ("str",), ("null",))),
+            ("unicode_emoji", True, ("union", ("str",), ("null",))),
+            ("tags", True, ("object", "role.RoleTags")),
+        ),
+    ),
+    "role.RoleTags": (
+        (),
+        (
+            ("bot_id", True, ("union", ("str",), ("int",))),
+            ("integration_id", True, ("union", ("str",), ("int",))),
+            ("subscription_listing_id", True, ("union", ("str",), ("int",))),
+            ("premium_subscriber", True, ("null",)),
+            ("available_for_purchase", True, ("null",)),
+            ("guild_connections", True, ("null",)),
+        ),
+    ),
+    "scheduled_event.ExternalScheduledEvent": (
+        ("scheduled_event._BaseGuildScheduledEvent",),
+        (
+            ("channel_id", False, ("null",)),
+            ("entity_metadata", False, ("object", "scheduled_event.EntityMetadata")),
+            ("scheduled_end_time", False, ("str",)),
+            ("entity_type", False, ("literal", 3)),
+        ),
+    ),
+    "scheduled_event.StageInstanceScheduledEvent": (
+        ("scheduled_event._VoiceChannelScheduledEvent",),
+        (("entity_type", False, ("literal", 1)),),
+    ),
+    "scheduled_event.VoiceScheduledEvent": (
+        ("scheduled_event._VoiceChannelScheduledEvent",),
+        (("entity_type", False, ("literal", 2)),),
+    ),
+    "scheduled_event._BaseGuildScheduledEvent": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("entity_id", False, ("union", ("str",), ("int",), ("null",))),
+            ("name", False, ("str",)),
+            ("scheduled_start_time", False, ("str",)),
+            ("privacy_level", False, ("literal", 2)),
+            ("status", False, ("literal", 1, 2, 3, 4)),
+            ("creator_id", True, ("union", ("str",), ("int",), ("null",))),
+            ("description", True, ("union", ("str",), ("null",))),
+            ("creator", True, ("object", "user.User")),
+            ("user_count", True, ("int",)),
+            ("image", True, ("union", ("str",), ("null",))),
+        ),
+    ),
+    "scheduled_event._VoiceChannelScheduledEvent": (
+        ("scheduled_event._BaseGuildScheduledEvent",),
+        (
+            ("channel_id", False, ("union", ("str",), ("int",))),
+            ("entity_metadata", False, ("null",)),
+            ("scheduled_end_time", True, ("union", ("str",), ("null",))),
+        ),
+    ),
+    "sku.Entitlement": (
+        (),
+        (
+            ("id", False, ("str",)),
+            ("sku_id", False, ("str",)),
+            ("application_id", False, ("str",)),
+            ("user_id", False, ("union", ("str",), ("null",))),
+            ("type", False, ("int",)),
+            ("deleted", False, ("bool",)),
+            ("starts_at", True, ("str",)),
+            ("ends_at", True, ("str",)),
+            ("guild_id", True, ("str",)),
+            ("consumed", True, ("bool",)),
+        ),
+    ),
+    "soundboard.BaseSoundboardSound": (
+        (),
+        (("sound_id", False, ("union", ("str",), ("int",))), ("volume", False, ("float",))),
+    ),
+    "soundboard.SoundboardSound": (
+        ("soundboard.BaseSoundboardSound",),
+        (
+            ("name", False, ("str",)),
+            ("emoji_name", False, ("union", ("str",), ("null",))),
+            ("emoji_id", False, ("union", ("str",), ("int",), ("null",))),
+            ("user_id", True, ("union", ("str",), ("int",))),
+            ("available", False, ("bool",)),
+            ("guild_id", True, ("union", ("str",), ("int",))),
+            ("user", True, ("object", "user.User")),
+        ),
+    ),
+    "sticker.BaseSticker": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("name", False, ("str",)),
+            ("description", False, ("str",)),
+            ("tags", False, ("str",)),
+            ("format_type", False, ("literal", 1, 2, 3, 4)),
+        ),
+    ),
+    "sticker.GuildSticker": (
+        ("sticker.BaseSticker",),
+        (
+            ("type", False, ("literal", 2)),
+            ("available", True, ("bool",)),
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("user", True, ("object", "user.User")),
+        ),
+    ),
+    "subscription.Subscription": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("user_id", False, ("union", ("str",), ("int",))),
+            ("sku_ids", False, ("array", ("union", ("str",), ("int",)))),
+            ("entitlement_ids", False, ("array", ("union", ("str",), ("int",)))),
+            ("current_period_start", False, ("str",)),
+            ("current_period_end", False, ("str",)),
+            ("status", False, ("literal", 0, 1, 2)),
+            ("canceled_at", False, ("union", ("str",), ("null",))),
+            (
+                "renewal_sku_ids",
+                False,
+                ("union", ("array", ("union", ("str",), ("int",))), ("null",)),
+            ),
+        ),
+    ),
+    "team.Team": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("name", False, ("str",)),
+            ("owner_id", False, ("union", ("str",), ("int",))),
+            ("members", False, ("array", ("object", "team.TeamMember"))),
+            ("icon", False, ("union", ("str",), ("null",))),
+        ),
+    ),
+    "team.TeamMember": (
+        (),
+        (
+            ("user", False, ("object", "user.PartialUser")),
+            ("membership_state", False, ("int",)),
+            ("permissions", False, ("array", ("str",))),
+            ("team_id", False, ("union", ("str",), ("int",))),
+            ("role", False, ("literal", "admin", "developer", "read_only")),
+        ),
+    ),
+    "threads.ForumThread": (
+        ("threads.Thread",),
+        (("message", False, ("object", "message.Message")),),
+    ),
+    "threads.Thread": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("guild_id", False, ("union", ("str",), ("int",))),
+            ("parent_id", False, ("union", ("str",), ("int",))),
+            ("owner_id", False, ("union", ("str",), ("int",))),
+            ("name", False, ("str",)),
+            ("type", False, ("literal", 10, 11, 12)),
+            ("member_count", False, ("int",)),
+            ("message_count", False, ("int",)),
+            ("total_message_sent", False, ("int",)),
+            ("rate_limit_per_user", False, ("int",)),
+            ("thread_metadata", False, ("object", "threads.ThreadMetadata")),
+            ("member", True, ("object", "threads.ThreadMember")),
+            ("last_message_id", True, ("union", ("str",), ("int",), ("null",))),
+            ("last_pin_timestamp", True, ("union", ("str",), ("int",), ("null",))),
+            ("newly_created", True, ("bool",)),
+            ("flags", True, ("int",)),
+            ("applied_tags", True, ("array", ("union", ("str",), ("int",)))),
+        ),
+    ),
+    "threads.ThreadMember": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("user_id", False, ("union", ("str",), ("int",))),
+            ("join_timestamp", False, ("str",)),
+            ("flags", False, ("int",)),
+        ),
+    ),
+    "threads.ThreadMetadata": (
+        (),
+        (
+            ("archived", False, ("bool",)),
+            ("auto_archive_duration", False, ("literal", 60, 1440, 4320, 10080)),
+            ("archive_timestamp", False, ("str",)),
+            ("archiver_id", True, ("union", ("str",), ("int",))),
+            ("locked", True, ("bool",)),
+            ("invitable", True, ("bool",)),
+            ("create_timestamp", True, ("str",)),
+        ),
+    ),
+    "user.PartialUser": (
+        (),
+        (
+            ("id", False, ("union", ("str",), ("int",))),
+            ("username", False, ("str",)),
+            ("discriminator", False, ("str",)),
+            ("avatar", False, ("union", ("str",), ("null",))),
+            ("global_name", False, ("union", ("str",), ("null",))),
+            ("avatar_decoration_data", True, ("object", "user._UserSKU")),
+            ("primary_guild", True, ("object", "user.PrimaryGuild")),
+            ("collectibles", True, ("object", "user.UserCollectibles")),
+        ),
+    ),
+    "user.User": (
+        ("user.PartialUser",),
+        (
+            ("bot", True, ("bool",)),
+            ("system", True, ("bool",)),
+            ("mfa_enabled", True, ("bool",)),
+            ("locale", True, ("str",)),
+            ("verified", True, ("bool",)),
+            ("email", True, ("union", ("str",), ("null",))),
+            ("flags", True, ("int",)),
+            ("premium_type", True, ("literal", 0, 1, 2, 3)),
+            ("public_flags", True, ("int",)),
+        ),
+    ),
+    "voice.GuildVoiceState": (
+        ("voice._VoiceState",),
+        (("channel_id", False, ("union", ("str",), ("int",))),),
+    ),
+    "voice.VoiceState": (
+        ("voice._VoiceState",),
+        (
+            ("channel_id", True, ("union", ("str",), ("int",), ("null",))),
+            ("guild_id", True, ("union", ("str",), ("int",))),
+        ),
+    ),
+    "voice._VoiceState": (
+        (),
+        (
+            ("user_id", False, ("union", ("str",), ("int",))),
+            ("session_id", False, ("str",)),
+            ("deaf", False, ("bool",)),
+            ("mute", False, ("bool",)),
+            ("self_deaf", False, ("bool",)),
+            ("self_mute", False, ("bool",)),
+            ("self_video", False, ("bool",)),
+            ("suppress", False, ("bool",)),
+            ("member", True, ("object", "member.MemberWithUser")),
+            ("self_stream", True, ("bool",)),
+        ),
+    ),
+}
+
+_SDK_ADDITIONAL_ACCESS_TYPES = {
+    "appinfo.BaseAppInfo": "Application identity",
+    "appinfo.InstallParams": "Requested permissions",
+    "automod._BaseAutoModerationRule": "Guild binding and role and channel exemption references",
+    "channel._BaseChannel": "Room identity and name classification",
+    "channel.PermissionOverwrite": "Permissions and their targets",
+    "command.ApplicationCommandPermissions": "Command target identity and permission",
+    "guild._BaseGuildPreview": "Guild identity and capabilities",
+    "interactions._BasePartialChannel": "Channel summary",
+    "interactions.PartialInteractionGuild": "Guild binding",
+    "interactions._BaseInteraction": "Interaction scope",
+    "interactions._BaseMessageComponentInteractionData": "Interaction data discriminator boundary",
+    "member.PartialMember": "Member roles and admission",
+    "member.Member": "Member roles and contextual permission summary",
+    "member._OptionalMemberWithUser": "Member and profile binding",
+    "message.PartialMessage": "Live message scope",
+    "message.ChannelMention": "Nonbinding mentioned channel identity",
+    "message.MessageReference": "Reference scope",
+    "message.SnapshotEnvelope": "Historical forward boundary",
+    "onboarding._PromptOption": "Channel and role references",
+    "role.Role": "Role identity and permissions",
+    "role.RoleTags": "Reserved bot identity reference",
+    "soundboard.BaseSoundboardSound": "Sound identity and ID representation",
+    "sticker.BaseSticker": "Shared sticker identity",
+    "threads.ThreadMember": "Thread membership identity",
+    "threads.ThreadMetadata": "Thread archive state",
+    "user.PartialUser": "User identity and omitted bot status",
+    "voice._VoiceState": "User identity and embedded member binding",
+}
+
+_SDK_TABLE_ROOTS = {
+    "CHANNEL_CREATE": ("channel", "Channel"),
+    "CHANNEL_UPDATE": ("channel", "Channel"),
+    "CHANNEL_DELETE": ("channel", "Channel"),
+    "THREAD_CREATE": ("threads", "ForumThread"),
+    "VOICE_STATE_UPDATE": ("voice", "VoiceState"),
+}
+
+_SDK_APPLICATION_EXPANSIONS = {
+    "appinfo.PartialAppInfo",
+    "message.MessageApplication",
+    "integration.IntegrationApplication",
+}
+
+
+def _sdk_local_declaration(sdk, owner):
+    if owner == "message.SnapshotEnvelope":
+        return (), (("message", _SdkField(owner, 0, ("object", "message.MessageSnapshot"), False)),)
+    module, name = owner.split(".")
+    declaration = sdk.symbols[module, name]
+    assert isinstance(declaration, ast.ClassDef), owner
+    bases = []
+    fields = []
+    for base in declaration.bases:
+        shape = sdk.shape(module, base)
+        if shape != ("TypedDict",):
+            assert shape[0] == "object", (owner, ast.unparse(base))
+            bases.append(shape[1])
+    total = next(
+        (ast.literal_eval(kw.value) for kw in declaration.keywords if kw.arg == "total"),
+        True,
+    )
+    for node in declaration.body:
+        if not isinstance(node, ast.AnnAssign):
+            continue
+        optional = not total
+        annotation = node.annotation
+        if (
+            isinstance(annotation, ast.Subscript)
+            and isinstance(annotation.value, ast.Name)
+            and annotation.value.id in {"Required", "NotRequired"}
+        ):
+            optional = annotation.value.id == "NotRequired"
+            annotation = annotation.slice
+        try:
+            shape = sdk.shape(module, annotation)
+        except AssertionError as error:
+            raise AssertionError(
+                f"{owner}.{node.target.id} at {module}.py:{node.lineno}: {error}"
+            ) from error
+        fields.append((node.target.id, _SdkField(owner, node.lineno, shape, optional)))
+    return tuple(bases), tuple(fields)
+
+
+def _sdk_shape_contract(bases, fields):
+    return bases, tuple((name, field.optional, field.shape) for name, field in fields)
+
+
+def _sdk_inventory(sdk, dispatches):
+    paths = {}
+    root_types = set()
+    for dispatch, shape in _sdk_roots(sdk, dispatches, preserve_declared=True):
+        if dispatch == "RESUMED":
+            assert shape == ("null",), (dispatch, shape)
+        for owner, trail in _sdk_object_variants(shape):
+            assert not trail, (dispatch, owner, trail)
+            root_types.add(owner)
+            paths.setdefault(owner, dispatch)
+
+    audit_types = {
+        owner for owner, _ in _sdk_object_variants(sdk.resolve("audit_log", "AuditLogChange"))
+    }
+    assert len(root_types) == 72 and len(audit_types) == 26
+    audit_types.update({"audit_log.AuditEntryInfo", "audit_log.AuditLogEntry"})
+    access_types = {
+        owner: tuple(
+            reason
+            for reason in (
+                "Dispatch identity, scope or continuity" if owner in root_types else None,
+                "Audit action, target, property or supplied side" if owner in audit_types else None,
+                _SDK_ADDITIONAL_ACCESS_TYPES.get(owner),
+            )
+            if reason is not None
+        )
+        for owner in root_types | audit_types | _SDK_ADDITIONAL_ACCESS_TYPES.keys()
+    }
+    graph = {}
+    declarations = {}
+    pending = deque(paths)
+    while pending:
+        owner = pending.popleft()
+        if owner in declarations:
+            continue
+        bases, fields = _sdk_local_declaration(sdk, owner)
+        declarations[owner] = bases, fields
+        relationships = [(base, f"base {base}") for base in bases]
+        for key, field in fields:
+            shapes = (field.shape, _sdk_component_types(sdk, field.shape, owner, key))
+            for shape in dict.fromkeys(shapes):
+                relationships.extend(
+                    (child, key + "".join(trail)) for child, trail in _sdk_object_variants(shape)
+                )
+        for key, field in _sdk_extension_fields(sdk, owner).items():
+            relationships.extend(
+                (child, key + "".join(trail)) for child, trail in _sdk_object_variants(field.shape)
+            )
+        if owner in _SDK_APPLICATION_EXPANSIONS:
+            relationships.append(("appinfo.AppInfo", "full application"))
+        graph[owner] = {child for child, _ in relationships}
+        for child, key in relationships:
+            if child not in paths:
+                paths[child] = f"{paths[owner]}.{key} ({child})"
+                pending.append(child)
+    return declarations, graph, paths, access_types
+
+
+def _sdk_extension_fields(sdk, owner):
+    fields = {}
+    for key, (optional, shape) in _SDK_EXTENSIONS.get(owner, {}).items():
+        if owner != "message.SnapshotEnvelope":
+            assert key not in sdk.fields(owner), f"Native declaration now owns {owner}.{key}"
+        fields[key] = _SdkField(owner, 0, shape, optional)
+    return fields
+
+
+def _sdk_carrying_types(graph, seeds):
+    carrying = set(seeds)
+    while True:
+        ancestors = {owner for owner, children in graph.items() if children & carrying}
+        if ancestors <= carrying:
+            return carrying
+        carrying.update(ancestors)
+
+
+def _assert_sdk_type_inventory(sdk, dispatches):
+    declarations, graph, paths, _SDK_ACCESS_TYPES = _sdk_inventory(sdk, dispatches)
+    assert len(_SDK_ACCESS_TYPES) == 127
+    assert _SDK_ACCESS_TYPES.keys() <= declarations.keys()
+    descriptive = _SDK_DESCRIPTIVE_TYPES.keys()
+    assert not (direct := descriptive & _SDK_ACCESS_TYPES.keys()), (
+        f"Descriptive declarations are protected types: {sorted(direct)}"
+    )
+    carrying = _sdk_carrying_types(graph, _SDK_ACCESS_TYPES)
+    for owner in sorted(carrying & descriptive):
+        pending = deque([(owner, ())])
+        seen = set()
+        while pending:
+            child, trail = pending.popleft()
+            if child in _SDK_ACCESS_TYPES:
+                raise AssertionError(
+                    f"{paths[owner]} reaches protected type {' -> '.join((*trail, child))}"
+                )
+            if child not in seen:
+                seen.add(child)
+                pending.extend(
+                    (target, (*trail, child)) for target in sorted(graph[child] & carrying)
+                )
+    assert declarations.keys() == _SDK_CARRYING_SHAPES.keys() | descriptive, {
+        "unreviewed": {
+            owner: paths[owner]
+            for owner in declarations.keys() - (_SDK_CARRYING_SHAPES.keys() | descriptive)
+        },
+        "unreachable": (_SDK_CARRYING_SHAPES.keys() | descriptive) - declarations.keys(),
+    }
+    assert carrying == _SDK_CARRYING_SHAPES.keys(), {
+        "unreviewed carrying": carrying - _SDK_CARRYING_SHAPES.keys(),
+        "stale carrying": _SDK_CARRYING_SHAPES.keys() - carrying,
+    }
+    for owner in sorted(carrying):
+        bases, fields = declarations[owner]
+        assert _sdk_shape_contract(bases, fields) == _SDK_CARRYING_SHAPES[owner], (
+            f"Reviewed carrying declaration changed at {paths[owner]}",
+            tuple((key, field.location) for key, field in fields),
+        )
+    for owner in sorted(descriptive):
+        bases, fields = declarations[owner]
+        protected = tuple(
+            (key, field)
+            for key, field in fields
+            if _sdk_descriptive_boundary_field(key, field.shape)
+        )
+        assert _sdk_shape_contract(bases, protected) == _SDK_DESCRIPTIVE_BOUNDARIES.get(
+            owner, ((), ())
+        ), (
+            f"Protected name or object relationship changed at {paths[owner]}",
+            tuple((key, field.location) for key, field in protected),
+        )
+    assert _SDK_DESCRIPTIVE_BOUNDARIES.keys() <= descriptive
+
+
+def _sdk_descriptive_boundary_field(key, shape):
+    return (
+        key in _RECOGNITION_KEYS | {"owner", "bot_id", "pending", "component_type", "answer_id"}
+        or shape[0] in {"literal", "map"}
+        or any(_sdk_object_variants(shape))
+    )
+
+
+def test_sdk_type_families_have_reviewed_declarations():
+    client = discord.Client(intents=discord.Intents.default())
+    dispatches = set(client._connection.parsers)
+    assert len(dispatches) == 74
+    assert dispatches == set(signed_events._DISPATCH_RULES) == set(_DISPATCH_CASES)
+    sdk = _installed_sdk()
+    _assert_sdk_type_inventory(sdk, dispatches)
+    _assert_sdk_protected_occurrences(sdk, dispatches)
+
+
+@dataclass(frozen=True)
+class _SdkOccurrence:
+    dispatch: str
+    path: str
+    receiver: str
+    field: _SdkField
+    node: object
+    key: str
+    incoming: tuple
+
+
+def _sdk_expected_edge(node, key):
+    if node.kind == "component" and key == "options":
+        value = node.data.get("type")
+        if value == 3:
+            return ("component_option", "array", "")
+        if value in {21, 22}:
+            return ("group_option", "array", "")
+        return None
+    if node.kind == "role_event" and key == "role":
+        return ("role", "object", node.context)
+    return _SDK_EXPECTED_EDGES.get((node.kind, key), _SDK_RELATIONSHIP_EDGES.get((node.kind, key)))
+
+
+def _sdk_node(kind, context="", parent=None, key="", value=None):
+    return signed_events._Node(
+        {} if value is None else {"type": value}, kind, context, parent, key, None, 0
+    )
+
+
+def _sdk_occurrence_walk(sdk, dispatches):
+    pending = deque(
+        (dispatch, dispatch, owner, None, "", *_SDK_DISPATCH_BINDINGS[dispatch], ())
+        for dispatch, shape in _sdk_roots(sdk, dispatches, preserve_declared=True)
+        for owner, _ in _sdk_object_variants(shape)
+    )
+    visits = []
+    occurrences = []
+    seen = set()
+    recorded = set()
+    issues = set()
+    audit_fields = _sdk_audit_fields(sdk)
+    assert dict.fromkeys(dispatches).keys() <= _SDK_DISPATCH_BINDINGS.keys()
+    while pending:
+        dispatch, path, owner, parent, incoming_key, kind, context, incoming = pending.popleft()
+        fields = {} if owner == "message.SnapshotEnvelope" else dict(sdk.fields(owner))
+        fields.update(_sdk_extension_fields(sdk, owner))
+        if kind == "session":
+            context = "session"
+        for value in _sdk_discriminators(fields):
+            node = _sdk_node(kind, context, parent, incoming_key, value)
+            if parent is None or parent.parent is None:
+                visits.append((dispatch, path, owner, value))
+            root_dispatch = dispatch if parent is None else None
+            semantic_identity = (root_dispatch, owner, kind, context, value, incoming)
+            if semantic_identity not in recorded:
+                recorded.add(semantic_identity)
+                for key, field in fields.items():
+                    occurrences.append(
+                        _SdkOccurrence(dispatch, f"{path}.{key}", owner, field, node, key, incoming)
+                    )
+            # Descendant routing depends on this binding, not on the path back
+            # through recursive messages.
+            enclosing = (parent.kind, parent.context, incoming_key) if parent else ()
+            identity = (root_dispatch, owner, kind, context, value, enclosing)
+            if kind in {"member", "voice"}:
+                identity += (_sdk_member_binding(dispatch, node),)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            for key, field in fields.items():
+                location = f"{path}.{key}"
+                if kind == "audit" and key == "changes":
+                    for action, (target, properties) in _SDK_AUDIT_KEYS_BY_ACTION.items():
+                        for property_name in properties:
+                            change = _sdk_audit_value_node(action, property_name)
+                            for side, value_field in audit_fields[property_name].items():
+                                route = _SDK_AUDIT_EDGES.get((target, property_name))
+                                for child_owner, trail in _sdk_object_variants(value_field.shape):
+                                    if route is None:
+                                        assert child_owner in _SDK_DESCRIPTIVE_TYPES, (
+                                            action,
+                                            property_name,
+                                            side,
+                                            child_owner,
+                                            value_field.location,
+                                        )
+                                        route = (f"audit_{property_name}", "object", "")
+                                    child_kind, _, child_context = route
+                                    binding = (action, target, property_name, side)
+                                    pending.append(
+                                        (
+                                            dispatch,
+                                            f"{location}[][{action}:{property_name}].{side}"
+                                            + "".join(trail),
+                                            child_owner,
+                                            change,
+                                            side,
+                                            child_kind,
+                                            child_context,
+                                            binding,
+                                        )
+                                    )
+                    continue
+                route = _sdk_expected_edge(node, key)
+                shapes = dict.fromkeys(
+                    (field.shape, _sdk_component_types(sdk, field.shape, owner, key))
+                )
+                children = {
+                    (child, trail)
+                    for shape in shapes
+                    for child, trail in _sdk_object_variants(shape)
+                }
+                if route is not None and kind != "session":
+                    for trail, sdk_shape in ((("[]",), "array"), (("{}",), "map"), ((), "object")):
+                        if not any(child_trail == trail for _, child_trail in children):
+                            continue
+                        if sdk_shape == "object" and ("null",) in sdk.variants(field.shape):
+                            sdk_shape = "nullable"
+                        if route[1] != sdk_shape and (field.owner, kind, key) not in {
+                            ("user.PartialUser", "user", "primary_guild"),
+                            ("appinfo.AppInfo", "application", "team"),
+                        }:
+                            issues.add(
+                                f"{location} ({field.owner}, {field.location}): SDK {sdk_shape}, routed as {route[1]}"
+                            )
+                for child_owner, trail in sorted(children):
+                    if kind == "session" or (kind, key) == ("snapshot", "message"):
+                        child_kind, child_context = "session", "session"
+                    elif route is not None:
+                        child_kind, _, child_context = route
+                    elif (field.owner, key) == ("role.Role", "tags"):
+                        child_kind, child_context = f"{kind}.tags", ""
+                    elif child_owner in _SDK_DESCRIPTIVE_TYPES:
+                        child_kind, child_context = "descriptive", ""
+                    else:
+                        issues.add(
+                            f"{location} ({field.owner}, {field.location}): unreviewed relationship to {child_owner}"
+                        )
+                        child_kind, child_context = "unbound", ""
+                    child_path = location + "".join(trail)
+                    # These parent identities distinguish permission summaries, legacy
+                    # members, the guild voice inventory and the selector discriminator.
+                    grandparent = parent.kind if kind == "voice" and parent is not None else None
+                    binding = (owner, kind, context, key, value, grandparent)
+                    alternatives = [child_owner]
+                    if child_kind == "application" and child_owner in _SDK_APPLICATION_EXPANSIONS:
+                        alternatives.append("appinfo.AppInfo")
+                    for alternative in alternatives:
+                        pending.append(
+                            (
+                                dispatch,
+                                child_path,
+                                alternative,
+                                node,
+                                key,
+                                child_kind,
+                                child_context,
+                                binding,
+                            )
+                        )
+    return visits, occurrences, issues
+
+
+def _assert_sdk_protected_occurrences(sdk, dispatches):
+    _, occurrences, issues = _sdk_occurrence_walk(sdk, dispatches)
+    assert not issues, "\n".join(sorted(issues))
+    unsupported = {}
+    adjacent = set()
+    protected = _RECOGNITION_KEYS | {"owner", "bot_id", "pending"}
+    for occurrence in occurrences:
+        dispatch, field, node, key = (
+            occurrence.dispatch,
+            occurrence.field,
+            occurrence.node,
+            occurrence.key,
+        )
+        kind = node.kind
+        if kind == "session":
+            continue
+        identity = (field.owner, kind, key)
+        expected = _sdk_expected_edge(node, key)
+        edge = signed_events._child(node, key)
+        actual = (edge.kind, edge.shape, edge.context) if edge is not None else None
+        location = f"{occurrence.path} ({field.owner}, {field.location})"
+        assert expected == actual, f"{location}: expected relationship {expected}, got {actual}"
+        if key in {"owner", "bot_id", "pending"} and identity != (
+            "appinfo.AppInfo",
+            "application",
+            "owner",
+        ):
+            adjacent.add(identity)
+            continue
+        if key in _SDK_PROTECTED_VALIDATORS.get(kind, "").split():
+            assert key in signed_events._FIELDS.get(kind, {}), (
+                f"{location}: missing {kind} validator"
+            )
+            continue
+        if key == "permissions" and kind == "member" and node.context != "summary":
+            binding = (field.owner, _sdk_member_binding(dispatch, node), key)
+            unsupported.setdefault(binding, set()).add((field.shape, field.optional))
+            continue
+        if key not in protected or expected is not None:
+            continue
+        if (
+            key == "guild_id"
+            or (node.parent is None and key in signed_events._DISPATCH_RULES[dispatch].required)
+            or (
+                key == "permissions" and kind in {"member", "channel"} and node.context == "summary"
+            )
+            or (
+                key == "owner_id" and kind == "channel" and node.data.get("type") in {3, 10, 11, 12}
+            )
+            or (key == "member_count" and kind in {"guild", "thread_members"})
+            or (
+                key == "member_count"
+                and kind == "channel"
+                and node.data.get("type") in {10, 11, 12}
+            )
+            or (kind, key) == ("snapshot", "message")
+        ):
+            continue
+        if (
+            field.owner == "emoji.PartialEmoji"
+            and key in {"id", "name"}
+            and kind == "descriptive"
+            and node.parent is not None
+            and node.parent.parent is not None
+            and node.parent.parent.kind == "component"
+            and node.parent.parent.data.get("type") in {5, 6, 7, 8}
+            and node.parent.field == "options"
+        ):
+            continue  # Non-string picker options have no emoji edge; recognized emoji claims fail.
+        raise AssertionError(f"{location}: protected field has no {kind} owner")
+    assert adjacent == _REVIEWED_ACCESS_ADJACENT, (
+        adjacent - _REVIEWED_ACCESS_ADJACENT,
+        _REVIEWED_ACCESS_ADJACENT - adjacent,
+    )
+    expected_unsupported = {row[:3]: {((row[3],), row[4])} for row in _UNSUPPORTED_FIELDS}
+    assert unsupported == expected_unsupported, (unsupported, expected_unsupported)
+
+
 def _sdk_payload_walk(sdk, dispatches):
     pending = deque()
     visits = []
@@ -1344,18 +4913,7 @@ def _sdk_payload_walk(sdk, dispatches):
     while pending:
         dispatch, path, owner, kind, context, parent = pending.popleft()
         fields = {} if owner == "message.SnapshotEnvelope" else dict(sdk.fields(owner))
-        for key, (module, name) in _SDK_EXTENSIONS.get(owner, {}).items():
-            fields[key] = _SdkField(owner, 0, sdk.resolve(module, name), True)
-        if owner == "message.Message":
-            fields["message_snapshots"] = _SdkField(
-                owner, 0, ("array", ("object", "message.SnapshotEnvelope")), True
-            )
-        elif owner == "message.SnapshotEnvelope":
-            fields["message"] = _SdkField(
-                owner, 0, sdk.resolve("message", "MessageSnapshot"), False
-            )
-        elif owner == "activity.Activity":
-            fields["id"] = _SdkField(owner, 0, ("str",), True)
+        fields.update(_sdk_extension_fields(sdk, owner))
         if kind == "session":
             context = "session"
         for value in _sdk_discriminators(fields):
@@ -2721,6 +6279,39 @@ for _name, _payload in [(REACTION, _REACTION), ("TYPING_START", V), (VOICE, V)]:
         )
 
 
+for _case, _thread, _expected in (
+    ("absent-archived", {**H, "id": "14"}, U),
+    ("public-archived", H, Y),
+    ("private-archived", {**H, "id": "12", "type": 12, "parent_id": "7"}, N),
+    ("absent-active", {**T10, "id": "14"}, N),
+    ("foreign", {**H, "guild_id": "21"}, GU),
+    ("changed-descendant", {**T10, "id": "14", "future": {"role": X}}, Y),
+):
+    _LIVE_BINDINGS.extend(
+        [
+            (
+                f"reference-thread-{_case}",
+                MESSAGE,
+                {**D, "referenced_message": {**M, "member": {"roles": ["4"]}, "thread": _thread}},
+                _expected,
+            ),
+            (f"update-thread-{_case}", "MESSAGE_UPDATE", {**D, "thread": _thread}, _expected),
+            (
+                f"interaction-channel-{_case}",
+                INTERACTION,
+                {**INTERACTION_PAYLOAD, "channel": _thread},
+                _expected,
+            ),
+            (
+                f"resolved-channel-{_case}",
+                INTERACTION,
+                {**INTERACTION_PAYLOAD, "data": _resolved(channels={_thread["id"]: _thread})},
+                _expected,
+            ),
+        ]
+    )
+
+
 @pytest.mark.parametrize(("name", "payload", "expected"), _cases(_LIVE_BINDINGS))
 def test_live_message_and_interaction_bindings(name, payload, expected):
     _assert_effect(name, payload, expected)
@@ -2786,13 +6377,15 @@ def _sdk_permission_witnesses():
     )
 
 
-@pytest.mark.parametrize("entry", _UNSUPPORTED_FIELDS, ids=[row[5] for row in _UNSUPPORTED_FIELDS])
+@pytest.mark.parametrize(
+    "entry", _ALL_UNSUPPORTED_FIELDS, ids=[row[5] for row in _ALL_UNSUPPORTED_FIELDS]
+)
 def test_sdk_unsupported_fields_return_unknown(entry):
     _, _, key, _, _, witness, _ = entry
     rows = _sdk_permission_witnesses()
     fixtures = {row[0]: row[1:] for row in rows}
     assert len(rows) == len(fixtures)
-    assert set(fixtures) == {row[5] for row in _UNSUPPORTED_FIELDS}
+    assert set(fixtures) == {row[5] for row in _ALL_UNSUPPORTED_FIELDS}
     name, payload, path, control = fixtures[witness]
     _assert_effect(name, payload, control)
     _assert_effect(name, _at(payload, (*path, key), "8"), U)
@@ -3742,6 +7335,79 @@ def _new_exemption_cases():
         yield f"poll-{label}-null-emoji", MESSAGE, payload, N, "1"
         yield from reports(f"poll-{label}-emoji", MESSAGE, _at(payload, path, emoji), path)
 
+    yield "interaction-skus-absent", INTERACTION, INTERACTION_PAYLOAD, N, "1"
+    for label, value, verdict in (
+        ("empty", [], N),
+        ("canonical", ["20", "21"], N),
+        ("null", None, U),
+        ("boolean", False, U),
+        ("scalar", "20", U),
+        ("numeric", [20], U),
+        ("leading-zero", ["020"], U),
+        ("duplicate", ["20", "20"], U),
+        ("foreign", [{"guild_id": "21"}], GU),
+    ):
+        yield (
+            f"interaction-skus-{label}",
+            INTERACTION,
+            {**INTERACTION_PAYLOAD, "entitlement_sku_ids": value},
+            verdict,
+            "1",
+        )
+    yield (
+        "interaction-skus-changed-role",
+        INTERACTION,
+        {**INTERACTION_PAYLOAD, "entitlement_sku_ids": ["20"], "data": _resolved(roles={"4": X})},
+        Y,
+        "1",
+    )
+
+    for label, value, verdict in (
+        ("zero", 0, N),
+        ("one", 1, N),
+        ("two", 2, N),
+        ("boolean", True, U),
+        ("negative", -1, U),
+        ("string", "1", U),
+        ("null", None, U),
+    ):
+        yield (
+            f"poll-answer-id-{label}",
+            MESSAGE,
+            {**D, "poll": {"answers": [{"answer_id": value}]}},
+            verdict,
+            "1",
+        )
+    poll = {**D, "poll": {"answers": [{"answer_id": 2}]}}
+    yield from reports("poll-answer-id", MESSAGE, poll, ("poll", "answers", 0))
+
+    for context, dispatch, key, payload in (
+        ("integration", INTEGRATION, "application", _app({})),
+        ("invite", "INVITE_CREATE", "target_application", {"channel_id": "6", "code": "example"}),
+        ("message", MESSAGE, "application", D),
+    ):
+        base = {**payload, key: {"id": "30"}}
+        yield f"application-team-{context}-absent", dispatch, base, N, "1"
+        for label, value, verdict in (
+            ("null", None, N),
+            ("valid", _TEAM, N),
+            ("boolean", False, U),
+            ("array", [], U),
+            ("scalar", "team", U),
+            ("invalid-id", {**_TEAM, "id": "040"}, U),
+            ("conflicting-id", _at(_TEAM, ("members", 0, "team_id"), "41"), U),
+            ("contradictory-profile", _at(_TEAM, ("members", 0, "user"), U3), U),
+            ("changed-role", {**_TEAM, "future": {"role": X}}, Y),
+            ("foreign", {**_TEAM, "future": {"guild_id": "21"}}, GU),
+        ):
+            yield (
+                f"application-team-{context}-{label}",
+                dispatch,
+                _at(base, (key, "team"), value),
+                verdict,
+                "1",
+            )
+
     entitlement = {**INTERACTION_PAYLOAD, "entitlements": [{"id": "21", "user_id": None}]}
     yield "interaction-entitlement-null-user", INTERACTION, entitlement, N, "1"
     yield (
@@ -4010,6 +7676,44 @@ _GUILD_INVENTORY = {**Q, "name": "renamed", "roles": RS}
 
 
 _MEMBER_CASES = [
+    ("guild-member-count-changed", GUILD, {**Q, "member_count": 3}, Y),
+    ("guild-member-count-decreased", GUILD, {**Q, "member_count": 1}, Y),
+    ("guild-member-count-equal", GUILD, {**Q, "member_count": 2}, N),
+    ("no-projection-guild-member-count", GUILD, {**Q, "member_count": 2}, U),
+    (
+        "guild-member-count-partial-roster",
+        GUILD,
+        {**Q, "member_count": 2, "members": [B0]},
+        N,
+    ),
+    (
+        "guild-member-count-contradicts-rows",
+        GUILD,
+        {**Q, "member_count": 1, "members": [B0, {"user": {"id": "3"}, "roles": []}]},
+        U,
+    ),
+    (
+        "guild-member-count-equal-changed-member",
+        GUILD,
+        {**Q, "member_count": 2, "members": [{**B0, "roles": []}]},
+        Y,
+    ),
+    (
+        "guild-member-count-equal-changed-role",
+        GUILD,
+        {**Q, "member_count": 2, "roles": [RS[0], X, RS[2]]},
+        Y,
+    ),
+    (
+        "guild-member-count-equal-unresolved-member",
+        GUILD,
+        {**Q, "member_count": 2, "members": [{"user": {"id": "20"}, "roles": []}]},
+        U,
+    ),
+    *[
+        (f"guild-member-count-invalid-{value!r}", GUILD, {**Q, "member_count": value}, U)
+        for value in (0, -1, True, "2", None)
+    ],
     *[
         (f"guild-{label}", GUILD, {**_GUILD_INVENTORY, key: _GUILD_RESOURCE_ROWS[key]}, N)
         for label, key in (
@@ -4308,6 +8012,47 @@ _CHANNEL_CASES = [
 ]
 
 
+_CHANNEL_CASES.extend(
+    [
+        ("room-no-member-count", CHANNEL, C6, N),
+        ("dm-no-member-count", CHANNEL, {"id": "30", "type": 1}, GN),
+        ("group-dm-member-count", CHANNEL, {"id": "30", "type": 3, "member_count": 0}, GU),
+        *[
+            (f"room-member-count-{count}", CHANNEL, {**C6, "member_count": count}, U)
+            for count in (0, 2)
+        ],
+        *[
+            (
+                f"dm-member-count-{count}",
+                CHANNEL,
+                {"id": "30", "type": 1, "member_count": count},
+                GU,
+            )
+            for count in (0, 2)
+        ],
+        (
+            "summary-thread-member-count-without-type",
+            INTERACTION,
+            {**INTERACTION_PAYLOAD, "channel": {"id": "10", "member_count": 0}},
+            N,
+        ),
+        (
+            "summary-room-member-count-without-type",
+            INTERACTION,
+            {**INTERACTION_PAYLOAD, "channel": {"id": "6", "member_count": 0}},
+            U,
+        ),
+        (
+            "summary-thread-member-count-with-invalid-type",
+            INTERACTION,
+            {**INTERACTION_PAYLOAD, "channel": {"id": "10", "type": None, "member_count": 0}},
+            U,
+        ),
+        ("unbound-member-count", MESSAGE, {**D, "future": {"member_count": 0}}, U),
+    ]
+)
+
+
 @pytest.mark.parametrize(("name", "payload", "expected"), _cases(_CHANNEL_CASES))
 def test_channel_comparison_and_permission_normalization(name, payload, expected):
     _assert_effect(name, payload, expected, guild=None if expected in (GU, GN) else "1")
@@ -4317,6 +8062,14 @@ _NEW_THREAD = {**T10, "id": "14"}
 _SINGULAR = {**_NEW_THREAD, "member": {"flags": 0, "join_timestamp": Z}}
 _ADDED_PRESENCE = {"id": "10", "user_id": "3", "presence": {"user": {"id": "3", "bot": False}}}
 _THREAD_CASES = [
+    ("thread-member-count-zero", THREAD, {**T10, "member_count": 0}, N),
+    ("member-update-count-zero", ADDED, {"id": "10", "member_count": 0}, N),
+    ("thread-report-foreign", THREAD, {**H, "future": {"guild_id": "21"}}, GU),
+    ("thread-report-changed-descendant", THREAD, {**_NEW_THREAD, "future": {"role": X}}, Y),
+    *[
+        (f"thread-member-count-invalid-{value!r}", THREAD, {**T10, "member_count": value}, U)
+        for value in (False, -1, None, "2")
+    ],
     ("thread-active", THREAD, T10, N),
     ("thread-archive", THREAD, H, Y),
     ("private-archive", THREAD, {**H, "id": "12", "type": 12, "parent_id": "7"}, N),
