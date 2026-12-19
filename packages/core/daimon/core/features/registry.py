@@ -975,7 +975,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         binds="turn",
         doc=(
             "On an OpenAI, Gemini or self-hosted agent, a tool that needs approval posts an "
-            "Approve card and runs once the person presses it. Off refuses those tools there."
+            "Approve card and runs once the person presses it. Off refuses them there."
         ),
         platforms=_CALL_GATE_PLATFORMS,
         authority=_ADMIN,
@@ -991,8 +991,9 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment",),
         binds="turn",
         doc=(
-            "An agent's connectors and their briefing work on OpenAI, Gemini and self-hosted "
-            "agents with the person's sign-in; the provider receives their answers. Off: none."
+            "Connectors work on OpenAI, Gemini and self-hosted agents with "
+            "the person's sign-in (agent-wide only in a shared thread); the provider gets "
+            "their answers. Off: none."
         ),
         platforms=_CALL_GATE_PLATFORMS,
         authority=_ADMIN,
@@ -1007,7 +1008,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         default="on",
         tiers=("deployment",),
         binds="turn",
-        doc="Sends the keys file to OpenAI, Gemini and self-hosted agents.",
+        doc="Sends the keys file to other providers.",
         page="providers.md#what-daimon-adds-on-other-providers",
         platforms=EVERY_PLATFORM,
         authority=_ADMIN,
@@ -1021,7 +1022,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         default="on",
         tiers=("deployment",),
         binds="turn",
-        doc="Runs turns on the models a team's self-hosted harness offers.",
+        doc="Runs turns on the models a team's harness offers.",
         page="self-hosted-harness.md#turn-it-off",
         platforms=EVERY_PLATFORM,
         authority=_ADMIN,
@@ -1442,8 +1443,8 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment", "workspace", "agent"),
         binds="turn",
         doc=(
-            "Anyone who can change a conversation's model may pick another provider's model "
-            "for it: OpenAI, Gemini or self-hosted. Off, only the agent's owner or an admin can."
+            "Anyone who can change a conversation's model may pick an OpenAI, Gemini or "
+            "self-hosted model for it. Off, only the owner or an admin can."
         ),
         platforms=EVERY_PLATFORM,
         authority=_SETTINGS,
