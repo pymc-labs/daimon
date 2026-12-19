@@ -1941,7 +1941,7 @@ async def _stalled_disposal(
     close, invalidate = AsyncConnection.close, AsyncConnection.invalidate
     close_session = AsyncSession.close
     finished_sessions = set()
-    execute, read_cancel = AsyncSession.execute, mux_state.read_execution_cancel
+    read_cancel = mux_state.read_execution_cancel
     loop = asyncio.get_running_loop()
     time = loop.time
     offset = 0.0
@@ -2014,7 +2014,8 @@ async def _stalled_disposal(
 
     async def final_comparison(db, scope, key):
         if db is outer and where == "a-rollback":
-            await execute(db, text("SELECT 1/0"))
+            # A server-side statement error would release A's locks before rollback.
+            raise OperationalError("read execution cancellation", {}, RuntimeError("fixture"))
         return await read_cancel(db, scope, key)
 
     async def retry(_delay):
@@ -2046,6 +2047,14 @@ async def _stalled_disposal(
                 .where(TurnOrigin.id == run.origin_id)
                 .values(door_release_revision=8)
             )
+
+    async def writer_waits_for_a(observer: AsyncSession) -> bool:
+        return bool(
+            await observer.scalar(
+                text("SELECT :blocker = ANY(pg_blocking_pids(:waiter))"),
+                {"blocker": backends["a"], "waiter": waiter_pid},
+            )
+        )
 
     async def take_permit():
         gate_waiting.set()
@@ -2092,10 +2101,7 @@ async def _stalled_disposal(
                             writer = asyncio.create_task(write_origin())
                             await writer_ready.wait()
                             async with run.sessions() as observer:
-                                while not await observer.scalar(
-                                    text("SELECT :blocker = ANY(pg_blocking_pids(:waiter))"),
-                                    {"blocker": backends["a"], "waiter": waiter_pid},
-                                ):
+                                while not await writer_waits_for_a(observer):
                                     pass
                             finish_body.set()
                         if where == "close":
@@ -2146,7 +2152,10 @@ async def _stalled_disposal(
                     )
                     assert active and not retries
                     if where in {"a-rollback", "both-rollback"}:
+                        async with run.sessions() as observer:
+                            writer_blocked = await writer_waits_for_a(observer)
                         assert not writer.done(), "A still holds its own transaction's lock"
+                        assert writer_blocked, "PostgreSQL still reports A as the writer's blocker"
                         rollbacks["a"].release.set()
                     if writer is not None:
                         await wait(writer)
