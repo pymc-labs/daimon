@@ -2617,7 +2617,7 @@ def _require_run_agent(policy: TenantAccessPolicy, grant: AdmissionGrant) -> Non
     ):
         raise AdmissionDenied(reason="own_agents_only")
     # A helper's turn: its agent must also belong here, as a hand-off's must.
-    decision = authorize(
+    _require_agent_action(
         policy,
         subject=subject,
         action=Action.RUN_AGENT if grant.asked_by is None else Action.ASK_AGENT,
@@ -2628,6 +2628,31 @@ def _require_run_agent(policy: TenantAccessPolicy, grant: AdmissionGrant) -> Non
         answers_here=grant.helper_here,
         reach=AgentReach(owned=grant.helper_owned),
     )
+
+
+def _require_agent_action(
+    policy: TenantAccessPolicy,
+    *,
+    subject: Subject,
+    action: Action,
+    surface: Surface,
+    agent: AgentRef,
+    place: Place,
+    hold: TurnHold | None,
+    answers_here: bool,
+    reach: AgentReach,
+) -> None:
+    decision = authorize(
+        policy,
+        subject=subject,
+        action=action,
+        surface=surface,
+        agent=agent,
+        place=place,
+        hold=hold,
+        answers_here=answers_here,
+        reach=reach,
+    )
     if not decision:
         if decision.reason in ("own_agents_only", "invoker_not_allowed"):
             raise AdmissionDenied(reason=decision.reason)
@@ -2637,6 +2662,27 @@ def _require_run_agent(policy: TenantAccessPolicy, grant: AdmissionGrant) -> Non
             if decision.reason == "admin_required"
             else "runs_elsewhere"
         )
+
+
+def require_public_discord_permission(
+    policy: TenantAccessPolicy,
+    *,
+    subject: Subject,
+    agent: AgentRef,
+    place: Place,
+) -> None:
+    _require_turn_start(policy, subject, place, None)
+    _require_agent_action(
+        policy,
+        subject=subject,
+        action=Action.RUN_AGENT,
+        surface=Surface.CHANNEL,
+        agent=agent,
+        place=place,
+        hold=None,
+        answers_here=False,
+        reach=AgentReach(owned=False),
+    )
 
 
 def _approval_gate_for(
@@ -2698,14 +2744,21 @@ def _asks_before_publishing(policy: TenantAccessPolicy, grant: AdmissionGrant) -
     )
 
 
-def _is_own_agent(policy: TenantAccessPolicy, grant: AdmissionGrant) -> bool:
+def own_agent_here(policy: TenantAccessPolicy, agent: AgentRef, place: Place) -> bool:
     """An isolated channel's own agent at work there, whose memory stays writable."""
     here = channel_permissions(
         policy,
-        channel_id=grant.run_place.channel_id,
-        parent_channel_id=grant.run_place.parent_channel_id,
+        channel_id=place.channel_id,
+        parent_channel_id=place.parent_channel_id,
     )
-    return at_home(agent_permissions(policy, grant.agent.names), here)
+    return at_home(agent_permissions(policy, agent.names), here)
+
+
+# Keep the grant-shaped entry point alongside the pure calculation.
+def _is_own_agent(  # pyright: ignore[reportUnusedFunction]
+    policy: TenantAccessPolicy, grant: AdmissionGrant
+) -> bool:
+    return own_agent_here(policy, grant.agent, grant.run_place)
 
 
 async def _tightened_hold(
@@ -2972,6 +3025,29 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
     )
 
 
+def inherited_memory_read_only(
+    policy: TenantAccessPolicy,
+    agent: AgentRef,
+    place: Place,
+    thread_id: str | None,
+    seals: frozenset[str],
+) -> bool:
+    if not seals:
+        return False
+    own_channel = agent_permissions(policy, agent.names).home
+    own = own_agent_here(policy, agent, place) and all(
+        seal
+        in {
+            own_channel,
+            thread_id,
+            f"{own_channel}:{thread_id}" if thread_id is not None else None,
+        }
+        or home_of(policy, seal) == own_channel
+        for seal in seals
+    )
+    return not own
+
+
 async def restrict_inherited_memory(
     deps: TurnDeps, admission: Admission, seals: frozenset[str]
 ) -> Admission:
@@ -2979,22 +3055,14 @@ async def restrict_inherited_memory(
     if not seals or admission.memory_read_only:
         return admission
     grant = admission.grant
-    own = False
     if grant is not None:
         async with deps.sessionmaker() as db:
             policy = await load_access_policy(db, tenant_id=grant.tenant_id)
-        own_channel = agent_permissions(policy, grant.agent.names).home
-        own = _is_own_agent(policy, grant) and all(
-            seal
-            in {
-                own_channel,
-                grant.thread_id,
-                f"{own_channel}:{grant.thread_id}" if grant.thread_id is not None else None,
-            }
-            or home_of(policy, seal) == own_channel
-            for seal in seals
-        )
-    return admission if own else replace(admission, memory_read_only=True)
+        if not inherited_memory_read_only(
+            policy, grant.agent, grant.run_place, grant.thread_id, seals
+        ):
+            return admission
+    return replace(admission, memory_read_only=True)
 
 
 async def require_current_spend(
@@ -3097,12 +3165,24 @@ async def _dm_memory_read_only(deps: TurnDeps, grant: AdmissionGrant) -> bool:
         )
 
 
+def place_memory_read_only(
+    policy: TenantAccessPolicy,
+    agent: AgentRef,
+    place: Place,
+    sealed: bool,
+    narrow_room: bool,
+    dm_read_only: bool,
+) -> bool:
+    """A narrow room makes memory read-only even for its own agent."""
+    return (sealed and not own_agent_here(policy, agent, place)) or dm_read_only or narrow_room
+
+
 def _memory_read_only(
     policy: TenantAccessPolicy, grant: AdmissionGrant, sealed: bool, dm_read_only: bool
 ) -> bool:
-    """A sealed room is read-only for every agent but its own; a narrow room (by its
-    stored facts) is read-only for its own agent too."""
-    return (sealed and not _is_own_agent(policy, grant)) or dm_read_only or grant.narrow_room
+    return place_memory_read_only(
+        policy, grant.agent, grant.run_place, sealed, grant.narrow_room, dm_read_only
+    )
 
 
 async def _awaits_its_switch_here(
