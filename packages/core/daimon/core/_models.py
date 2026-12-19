@@ -5009,7 +5009,7 @@ _WRITE_PROOF_UNCERTAINTY_GUARD = (
     $$
     """,
     """
-    CREATE TRIGGER write_proofs_guard_uncertainty
+    CREATE OR REPLACE TRIGGER write_proofs_guard_uncertainty
     BEFORE UPDATE OF unconfirmed_at ON write_proofs
     FOR EACH ROW EXECUTE FUNCTION guard_write_proof_uncertainty()
     """,
