@@ -27,7 +27,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
 import anthropic as anthropic_pkg
 import structlog
@@ -141,6 +141,12 @@ if TYPE_CHECKING:
     from daimon.core.turn.provider_gate import GateHold
 
 log = structlog.get_logger(__name__)
+
+
+class _DoorCreateKwargs(TypedDict, total=False):
+    door_request: DoorRequest
+    before_door_create: Callable[[], Awaitable[None]]
+    on_mount: Callable[[SessionMount], None]
 
 
 def _delivered_app_snapshot_state(
@@ -777,21 +783,17 @@ async def create_ma_session(
         async def create(skills: tuple[MaSkill, ...]) -> BetaManagedAgentsSession:
             nonlocal excluded_repo_urls, delivered_app_access, evidence
             check_forward(guarded)
+            door_kwargs: _DoorCreateKwargs = {}
             if request is not None:
                 excluded_repo_urls = ()
                 delivered_app_access = None
                 evidence = None
-            creator = (
-                functools.partial(
-                    create_session,
-                    door_request=request,
-                    before_door_create=mounted_fence,
-                    on_mount=capture_mount,
-                )
-                if request is not None
-                else create_session
-            )
-            return await creator(
+                door_kwargs = {
+                    "door_request": request,
+                    "before_door_create": mounted_fence,
+                    "on_mount": capture_mount,
+                }
+            return await create_session(
                 deps.anthropic,
                 agent=admission.agent,
                 environment=admission.environment,
@@ -845,6 +847,7 @@ async def create_ma_session(
                 # A DM routine's fire, opened DM included; a replacement session keeps it.
                 relay_dm_routine=admission.dm_routine_relay,
                 identity=identity,
+                **door_kwargs,
             )
 
         while True:
