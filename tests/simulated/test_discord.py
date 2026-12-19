@@ -586,6 +586,7 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
                     await holder_store.release_lease(blocking_lease)
                 retry_lease.set()
                 await asyncio.gather(*d.bot.tasks[filler_start:], return_exceptions=True)
+            await d.settle()  # the thread's room-facts refresh ends inside this world
             assert not registrations and not d.bot.errors
             return
 

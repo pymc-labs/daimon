@@ -114,6 +114,8 @@ class Discord:
         self.bot = _Bot(
             runtime=runtime, intents=discord.Intents.none(), http_client=cast(HTTPClient, self.http)
         )
+        # One guild sends no bursts to share a read, and no test waits out the quiet window.
+        self.bot._audience_sync._debounce_s = 0.0  # pyright: ignore[reportPrivateUsage]
 
     async def install(self) -> None:
         """The guild-join path: provision the tenant, then seed its defaults."""
