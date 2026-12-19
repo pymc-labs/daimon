@@ -1736,3 +1736,102 @@ def test_deleting_empty_identity_preserves_ordinary_assignment_but_cannot_introd
         settings.mcp_identity = McpIdentitySettings(servers=[_declared_door()])
     settings.mcp_identity = McpIdentitySettings()
     assert settings.mcp_identity.door_names == frozenset()
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("distinct", ("receiver-a", "receiver-b")),
+        ("no-root", ()),
+        ("no-agents", ("receiver-b",)),
+        ("self", ("receiver-b",)),
+        ("management", ("receiver-b",)),
+        ("ordinary-upstream", ("receiver-b",)),
+        ("ordinary-relay", ("receiver-b",)),
+        ("watch", ("receiver-b",)),
+        ("oauth", ("receiver-b",)),
+        ("receiver-alias", ()),
+        ("receiver-empty-agents-alias", ()),
+        ("international-host", ()),
+    ],
+)
+def test_receiver_eligibility_checks_all_registered_endpoints(
+    case: str, expected: tuple[str, ...]
+) -> None:
+    from daimon.core.door_registration import eligible_door_registrations
+
+    first = {
+        **_door_input(),
+        "name": "receiver-a",
+        "audience": "receiver-a",
+        "url": "https://first.example/mcp",
+        "agents": ["example-agent"],
+    }
+    second = {
+        **first,
+        "name": "receiver-b",
+        "audience": "receiver-b",
+        "url": "https://second.example/mcp",
+    }
+    ordinary = {
+        "name": "ordinary",
+        "audience": "ordinary",
+        "issuer": "example",
+        "url": "https://ordinary.example/mcp",
+    }
+    config: dict[str, object] = {
+        "database": {"url": "postgresql+asyncpg://example.invalid/example"},
+        "mcp": {} if case == "no-root" else {"public_url": "https://app.example/mcp"},
+        "mcp_identity": {"servers": [first, second, ordinary]},
+    }
+    match case:
+        case "no-agents":
+            first["agents"] = []
+        case "self":
+            first["url"] = "https://app.example/mcp-identity/receiver-a"
+        case "management":
+            first["url"] = "https://app.example/mcp/"
+        case "ordinary-upstream":
+            ordinary["url"] = "https://app.example/mcp-identity/receiver-a"
+        case "ordinary-relay":
+            first["url"] = "https://app.example/mcp-identity/ordinary"
+        case "watch":
+            config["watches"] = {
+                "pollable_tools": [
+                    {
+                        "server": "https://first.example/mcp?variant=1",
+                        "tool": "example_read",
+                        "credential": "none",
+                        "returns_chat": False,
+                        "max_interval_floor_s": 60,
+                        "label": "Example",
+                    }
+                ]
+            }
+        case "oauth":
+            config["mcp_oauth"] = {
+                "clients": [
+                    {
+                        "authorization_server_host": "first.example",
+                        "mcp_servers": ["https://first.example/mcp"],
+                        "client_id": "example",
+                        "client_secret": SecretStr("synthetic"),
+                    }
+                ]
+            }
+        case "receiver-alias" | "receiver-empty-agents-alias":
+            first["url"] = "https://app.example/mcp-identity/receiver-b/"
+            if case == "receiver-empty-agents-alias":
+                first["agents"] = []
+        case "international-host":
+            first["url"] = "https://bücher.example/mcp"
+            second["url"] = "https://xn--bcher-kva.example/mcp"
+        case _:
+            pass
+    settings = Settings.model_validate(config)
+    assert (
+        tuple(registration.name for registration in eligible_door_registrations(settings))
+        == expected
+    )
+    assert settings.mcp_identity.door_names == {"receiver-a", "receiver-b"}
+    assert tuple(server.name for server in settings.mcp_identity.ordinary_servers) == ("ordinary",)

@@ -10,7 +10,12 @@ _CLI = "adapters/cli/daimon/adapters/cli/commands/mcp.py"
 _MCP = "adapters/mcp/daimon/adapters/mcp/server.py"
 _WEB = "adapters/web/daimon/adapters/web"
 _BUILDERS = {"IdentitySigner", "identity_signer"}
-_RECEIVER_ENTRIES = {"door_token", "buffer_door_reply"}
+_RECEIVER_ENTRIES = {
+    "door_token",
+    "buffer_door_reply",
+    "mint_door_mcp_token",
+    "verify_door_mcp_token",
+}
 _KEY = "mcp_identity.signing_key"
 
 
@@ -68,6 +73,7 @@ def test_identity_source_inventory() -> None:
             (factory, "load_signing_key"): 1,
             (factory, "IdentitySigner"): 1,
         },
+        f"{_CORE}/mcp_vault.py": {("prepare_door_slot_update", "mint_door_mcp_token"): 1},
     }
 
 

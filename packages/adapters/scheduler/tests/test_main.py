@@ -4045,7 +4045,7 @@ async def test_mcp_token_sweep_prunes_only_past_the_retention_grace(
 ) -> None:
     from daimon.adapters.scheduler.main import _sweep_mcp_tokens
     from daimon.core.mcp_auth import mint_chat_mcp_token
-    from daimon.core.stores.mcp_tokens import get_mcp_token
+    from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token
 
     account = await make_account(db_session)
     old = datetime.now(UTC) - timedelta(days=2)
@@ -4063,11 +4063,32 @@ async def test_mcp_token_sweep_prunes_only_past_the_retention_grace(
         secret=b"a" * 32,
         now=datetime.now(UTC) - timedelta(hours=2),
     )
+    receiver_old, receiver_recent, receiver_live, user_label = (uuid.uuid4() for _ in range(4))
+    now = datetime.now(UTC)
+    for jti, expiry, label in (
+        (receiver_old, old, f"vault-door:{receiver_old}"),
+        (receiver_recent, now - timedelta(minutes=15), f"vault-door:{receiver_recent}"),
+        (receiver_live, now + timedelta(minutes=15), f"vault-door:{receiver_live}"),
+        (user_label, old, "vault-door:example"),
+    ):
+        await create_mcp_token_row(
+            db_session,
+            jti=jti,
+            account_id=account.id,
+            tenant_id=account.tenant_id,
+            agent_id=str(uuid.uuid4()),
+            label=label,
+            expires_at=expiry,
+            created_at=expiry - timedelta(hours=1),
+        )
     await db_session.commit()
     await _sweep_mcp_tokens(db_session_factory)
     async with db_session_factory() as session:
         assert await get_mcp_token(session, jti=expired_jti) is None
         assert await get_mcp_token(session, jti=recent_jti) is not None
+        assert await get_mcp_token(session, jti=receiver_old) is None
+        for surviving in (receiver_recent, receiver_live, user_label):
+            assert await get_mcp_token(session, jti=surviving) is not None
 
 
 @pytest.mark.parametrize("allowed", [True, False])

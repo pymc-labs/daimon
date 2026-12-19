@@ -299,6 +299,8 @@ def session_relay_token(
     jwt_secret: SecretStr | None,
     sessionmaker: async_sessionmaker[AsyncSession],
     scope: Scope,
+    receiver_vault_id: str | None = None,
+    receiver_urls: Sequence[str] = (),
 ) -> RelayToken | None:
     """The `relay_token` of one session: a twin of the relay credential among the vaults
     it mounts (`vault_ids`), for its account and executing agent, revoked when the read
@@ -319,6 +321,8 @@ def session_relay_token(
             clock=lambda: dt.datetime.now(dt.UTC),
             session_factory=sessionmaker,
             scope=scope,
+            receiver_vault_id=receiver_vault_id,
+            receiver_urls=receiver_urls,
         )
 
     return _token

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from collections.abc import Mapping
 from typing import Any, cast
 
 import jwt as pyjwt
@@ -29,10 +30,21 @@ from daimon.core.config import (
     ReportHostSettings,
     Settings,
 )
-from daimon.core.mcp_auth import mint_agent_mcp_token, mint_chat_mcp_token
-from daimon.core.mcp_hold import HOLD_CLAIM
+from daimon.core.mcp_auth import (
+    ACTION_STEP_CLAIM,
+    CHAT_TOKEN_TTL,
+    CONFIRMED_CALL_MAX_TTL_S,
+    HOST_BUILTINS_CLAIM,
+    chat_token_label,
+    is_held_provider_row,
+    mint_agent_mcp_token,
+    mint_chat_mcp_token,
+    provider_hold_refusal,
+)
+from daimon.core.mcp_hold import HOLD_CLAIM, parse_hold_claim
+from daimon.core.session_seal import SEAL_CLAIM
 from daimon.core.stores.accounts import set_role
-from daimon.core.stores.domain import McpTokenRow, Role
+from daimon.core.stores.domain import AccountIdentityRow, McpTokenRow, Role
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.asgi import mcp_session
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
@@ -607,3 +619,260 @@ async def test_the_new_verifier_ties_the_held_label_to_the_hold_claim(
         )
         == "hold_claim_unexpected"
     )
+
+
+# Freeze the ordinary registry predicates from before receiver credentials.
+def _pre_receiver_is_coding_key(row: McpTokenRow) -> bool:
+    """Whether the row is a coding key: an agent key a person made to drive an agent.
+
+    The row's purpose says so. A purpose-less agent row (written by a process older
+    than the column) counts as one unless it is plainly internal: a provider-turn
+    surface or a chat credential's own label. Operator and CLI tokens never are.
+    """
+    if row.kind != "agent":
+        return False
+    if row.purpose is not None:
+        return row.purpose == "coding"
+    chat_labels = (chat_token_label(row.jti), chat_token_label(row.jti, held=True))
+    return row.surface is None and row.label not in chat_labels
+
+
+def _pre_receiver_hold_refusal(
+    row: McpTokenRow, *, hold_claim: object, vault_chat: bool, held_label: bool
+) -> str | None:
+    """Why a token's hold claim and its row disagree, or None when they agree.
+
+    A held credential is a vault chat token whose row is bound to the channel the
+    signed claim names: row and claim must say the same, so neither a claim
+    forged on an unheld row nor a row bound without its claim counts. Nothing
+    else may carry the claim, and a bound chat row is never admitted without it.
+
+    A provider turn's held credential (`is_held_provider_row`) is the one other
+    held binding, checked the same way; it is never a vault chat token.
+    """
+    if row.surface == "provider_turn":
+        return provider_hold_refusal(row, hold_claim)
+    if hold_claim is None:
+        bound = vault_chat and (row.channel_id is not None or held_label)
+        return "hold_claim_missing" if bound else None
+    if not vault_chat or not held_label:
+        return "hold_claim_unexpected"
+    try:
+        hold = parse_hold_claim(hold_claim)
+    except ValueError:
+        return "hold_claim_malformed"
+    if (row.platform, row.channel_id) != (hold.platform, hold.channel_id):
+        return "hold_binding_mismatch"
+    return None
+
+
+def _pre_receiver_token_row_refusal(
+    row: McpTokenRow,
+    *,
+    claims: Mapping[str, object],
+    identity: AccountIdentityRow,
+    now: dt.datetime,
+    hold_claim: object = None,
+    coding_key_standing: bool = False,
+) -> str | None:
+    """Why a registry row does not admit this token, or None when it does.
+
+    ``hold_claim`` is the signed hold claim the token carried, if any. A held
+    chat token is admitted only when it matches the row's channel binding.
+
+    ``coding_key_standing`` is `would_coding_key_pass`'s answer, read by the caller:
+    the account is an admin by stored role or owns the row's agent. A coding key
+    needs it (see the module docstring); no other token reads it.
+
+    An operator token acts for a server admin, so the account must still be
+    one by stored role, and must have the platform user id every billing and
+    pin check keys on (a token without one would read as the deployment's
+    own unbilled operator path).
+    """
+    if row.revoked_at is not None:
+        return "revoked"
+    if row.expires_at is not None and row.expires_at <= now:
+        return "expired"
+    if row.platform is not None and row.platform != identity.platform:
+        return "platform_mismatch"  # a channel binding this deployment never minted
+    held_label = row.kind == "agent" and row.label == chat_token_label(row.jti, held=True)
+    provider_held = is_held_provider_row(row)
+    vault_chat = not provider_held and (
+        held_label or (row.kind == "agent" and row.label == chat_token_label(row.jti))
+    )
+    hold_refusal = _pre_receiver_hold_refusal(
+        row, hold_claim=hold_claim, vault_chat=vault_chat, held_label=held_label
+    )
+    if hold_refusal is not None:
+        return hold_refusal
+    if row.kind == "agent":
+        if row.account_id != identity.account_id or row.tenant_id != identity.tenant_id:
+            return "account_mismatch"
+        chat = claims.get("chat_agent_id")
+        if vault_chat:
+            expiry, issued = claims.get("exp"), claims.get("iat")
+            if (
+                chat != row.agent_id
+                or claims.get("agent_id") is not None
+                or claims.get("internal") is not None
+                or type(expiry) is not int
+                or type(issued) is not int
+                or row.expires_at is None
+                or expiry != int(row.expires_at.timestamp())
+                or not 0 < expiry - issued <= int(CHAT_TOKEN_TTL.total_seconds())
+            ):
+                return "chat_binding_mismatch"
+        elif chat is not None:
+            if row.scopes or not _pre_receiver_registered_agent_claims_match(
+                row, claims, now=now, chat_execution=True, allow_session_grant=True
+            ):
+                return "chat_binding_mismatch"
+        elif claims.get("agent_id") != row.agent_id:
+            return "agent_mismatch"
+        if _pre_receiver_is_coding_key(row):
+            if not coding_key_standing:
+                return "not_admin_or_owner"
+        elif (
+            row.channel_id is not None
+            and not vault_chat
+            and not provider_held
+            and identity.role is not Role.ADMIN
+        ):
+            return "admin_required"
+        return None
+    if claims.get("kind") != row.kind:
+        return "kind_mismatch"
+    if row.account_id != identity.account_id or row.tenant_id != identity.tenant_id:
+        return "account_mismatch"
+    if row.kind == "cli":
+        return None
+    if identity.role is not Role.ADMIN:
+        return "not_admin"
+    if identity.platform_user_id is None:
+        return "no_platform_user"
+    if not row.scopes:
+        return "no_scopes"
+    return None
+
+
+def _pre_receiver_registered_agent_claims_match(
+    row: McpTokenRow,
+    claims: Mapping[str, object],
+    *,
+    now: dt.datetime,
+    chat_execution: bool,
+    max_ttl_s: int = 900,
+    allow_session_grant: bool = False,
+) -> bool:
+    """Share the remote credential's exact mint shape with server admission.
+
+    Vault chat credentials have their own label, issuance claim and lifetime.
+    Remote chat credentials retain the mint owner's four-claim template and
+    bounded registry lifetime; an arbitrary label cannot select the vault mode.
+    """
+    identity_claim = "chat_agent_id" if chat_execution else "agent_id"
+    expiry = claims.get("exp")
+    expected = {"sub", identity_claim, "jti", "exp"}
+    # A provider turn's Slack DM context, as on MA's chat credential. The hold
+    # claim never reaches here: both readers check it against the row first.
+    if chat_execution and row.surface == "provider_turn":
+        if isinstance(claims.get("slack_turn_context_id"), str):
+            expected.add("slack_turn_context_id")
+        # Its turn's seals; the identity reader refuses a malformed value.
+        if SEAL_CLAIM in claims:
+            expected.add(SEAL_CLAIM)
+        if claims.get(HOST_BUILTINS_CLAIM) is True:
+            expected.add(HOST_BUILTINS_CLAIM)
+        # An agent step's run and lane grant: both or neither.
+        if isinstance(claims.get("workflow_run_id"), str):
+            expected |= {"workflow_run_id", "execution_id"}
+            if claims.get(ACTION_STEP_CLAIM) is True:
+                expected.add(ACTION_STEP_CLAIM)
+    if allow_session_grant and chat_execution and isinstance(claims.get("chat_session_id"), str):
+        expected.add("chat_session_id")
+        if isinstance(claims.get("requester_account_id"), str):
+            expected.add("requester_account_id")
+        # A press-approved call's one-shot credential (`daimon.core.host_calls`): a
+        # provider turn's only, and never longer-lived than one call.
+        if isinstance(claims.get("confirmed_call"), str):
+            if row.surface != "provider_turn":
+                return False
+            expected.add("confirmed_call")
+            max_ttl_s = min(max_ttl_s, CONFIRMED_CALL_MAX_TTL_S)
+    return (
+        0 < max_ttl_s <= 900
+        and set(claims) == expected
+        and claims["sub"] == str(row.account_id)
+        and claims[identity_claim] == row.agent_id
+        and claims["jti"] == str(row.jti)
+        and type(expiry) is int
+        and row.expires_at is not None
+        and expiry == int(row.expires_at.timestamp())
+        and now.timestamp() < expiry <= now.timestamp() + max_ttl_s
+        and row.created_at <= now
+        and (not chat_execution or 0 < (row.expires_at - row.created_at).total_seconds() <= 900)
+    )
+
+
+@pytest.mark.parametrize(
+    ("hold", "expected"), [(None, "chat_binding_mismatch"), (HOLD, "hold_claim_unexpected")]
+)
+async def test_pre_receiver_verifier_refuses_registered_receiver_tokens(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    hold: TurnHold | None,
+    expected: str,
+) -> None:
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.mcp_auth import DoorAuthority, mint_door_mcp_token
+    from daimon.core.mcp_identity import RelayBinding
+    from daimon.core.stores.accounts import get_account_with_tenant
+    from daimon.core.stores.mcp_tokens import get_mcp_token
+
+    account_id = await _slack_account(sessionmaker)
+    now = dt.datetime.now(dt.UTC)
+    async with sessionmaker.begin() as db:
+        identity = await get_account_with_tenant(db, account_id=account_id)
+        assert identity is not None
+        settings = Settings.model_validate(
+            {
+                "database": {"url": "postgresql+asyncpg://example.invalid/example"},
+                "mcp": {"public_url": "https://app.example/mcp"},
+                "mcp_identity": {
+                    "servers": [
+                        {
+                            "name": "receiver-a",
+                            "audience": "receiver-a",
+                            "issuer": "example",
+                            "url": "https://first.example/mcp",
+                            "agents": ["example-agent"],
+                            "workspaces": [f"slack:{identity.external_id}"],
+                            "door": {"tools": [["summary", "read"]]},
+                        }
+                    ]
+                },
+            }
+        )
+        (registration,) = eligible_door_registrations(settings)
+        authority = DoorAuthority(
+            registration,
+            identity.tenant_id,
+            account_id,
+            derive_agent_uuid(tenant_id=identity.tenant_id, ma_agent_id="agent_example"),
+            RelayBinding("example-agent", session_key=uuid.uuid4(), grant=str(uuid.uuid4())),
+            hold,
+            frozenset({"channel-1", "thread-1"}) if hold else frozenset(),
+        )
+        issued = await mint_door_mcp_token(
+            db, settings=settings, authority=authority, jti=uuid.uuid4(), secret=SECRET, now=now
+        )
+        row = await get_mcp_token(db, jti=issued.facts.jti)
+    assert row is not None
+    claims: dict[str, object] = pyjwt.decode(
+        issued.token, SECRET, algorithms=["HS256"], options={"verify_aud": False}
+    )
+    hold_claim = claims.pop(HOLD_CLAIM, None)
+    reason = _pre_receiver_token_row_refusal(
+        row, claims=claims, identity=identity, now=now, hold_claim=hold_claim
+    )
+    assert reason == expected

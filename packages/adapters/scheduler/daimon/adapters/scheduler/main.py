@@ -606,6 +606,7 @@ async def _sweep_mcp_tokens(sm: async_sessionmaker[AsyncSession]) -> None:
     from daimon.core.admin_actions import BILLING_PANEL_TOKEN_LABEL
     from daimon.core.mcp_auth import (
         CHAT_TOKEN_LABEL_PREFIX,
+        DOOR_TOKEN_LABEL_PREFIX,
         EPHEMERAL_TOKEN_RETENTION,
         HELD_CHAT_TOKEN_LABEL_PREFIX,
         INTERNAL_TOKEN_LABEL_PREFIX,
@@ -619,6 +620,7 @@ async def _sweep_mcp_tokens(sm: async_sessionmaker[AsyncSession]) -> None:
                 expires_before=datetime.now(UTC) - EPHEMERAL_TOKEN_RETENTION,
                 chat_label_prefixes=(
                     CHAT_TOKEN_LABEL_PREFIX,
+                    DOOR_TOKEN_LABEL_PREFIX,
                     HELD_CHAT_TOKEN_LABEL_PREFIX,
                     INTERNAL_TOKEN_LABEL_PREFIX,
                 ),
