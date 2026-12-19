@@ -129,6 +129,7 @@ from daimon.core.agent_chat_requester import UNREAD, record_driver, session_prov
 from daimon.core.agent_chat_turns import ConversationRefused, conversation_of
 from daimon.core.agent_mcp_credentials import sync_agent_mcp_credentials
 from daimon.core.agent_pins import agent_pin_names as core_agent_pin_names
+from daimon.core.agent_record_ports import claude_cannot_run
 from daimon.core.billing import BillingConfig
 from daimon.core.config import get_repo_memory_settings
 from daimon.core.defaults.ma_index import find_environment_by_daimon_tag
@@ -461,6 +462,7 @@ _RESUME_FAILED_MSG = (
     "this conversation is paused on tool confirmations and could not be resumed. "
     "Call continue_turn again."
 )
+_RECORD_FIX = "Ask an admin to switch it to another provider. Nothing was sent."
 _AGENT_CHANGED_MSG = (
     "This agent changed since this conversation started. Start a new one with "
     "start_turn to use the new setup. Nothing was sent. Tell the caller."
@@ -943,6 +945,9 @@ async def _start_turn_impl(
             personal_memory=personal_memory,
             bundle_id=None if bundle is None else await _held_bundle(runtime, auth, bundle),
         )
+    # One of Daimon's own agents with no other provider set would reach Anthropic: refuse.
+    if (text := claude_cannot_run(ma_agent.id, ma_agent.name, _RECORD_FIX)) is not None:
+        raise ToolError(text)
     billing_exempt: ExemptReason | None = (
         "mcp-internal-caller" if auth.platform_user_id is None else None
     )

@@ -1927,6 +1927,40 @@ async def test_describe_agent_reads_an_agent_kept_only_by_daimon(
     )
 
 
+async def test_start_turn_refuses_a_daimon_agent_with_no_other_provider_in_words(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """One of Daimon's own agents with no provider preference would reach Anthropic, which
+    can't run it: refused in words before any session."""
+    async with db_session_factory.begin() as session:
+        account = await make_account(session)
+    owned = await create_owned_agent(
+        None,
+        AgentSpec(name="helper", model=ModelRef(provider="openai", id="gpt-5"), system="Helps."),
+        scope=resource_scope(tenant_id=str(account.tenant_id), account_id=str(account.id)),
+        records=db_session_factory,
+    )
+    runtime = _runtime(
+        _start_client(account.tenant_id),
+        session_factory=db_session_factory,
+        environment_name=_ENV_NAME,
+    )
+    auth = auth_identity(
+        account.id,
+        account.tenant_id,
+        role=Role.USER,
+        agent_id=derive_agent_uuid(tenant_id=account.tenant_id, ma_agent_id=owned.id),
+    )
+    create = AsyncMock()
+
+    with (
+        patch("daimon.adapters.mcp.tools.agent_chat.create_session", new=create),
+        pytest.raises(ToolError, match="helper is one of Daimon's own agents"),
+    ):
+        await _start_turn_impl(runtime, auth, "Say hello")
+    create.assert_not_awaited()
+
+
 # ---------------------------------------------------------------------------
 # Test 3: list_events output schema admits session.thread_status_* events
 # ---------------------------------------------------------------------------

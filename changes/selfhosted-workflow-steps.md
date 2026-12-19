@@ -8,4 +8,5 @@
   shares the name, as `daimon selfhosted init` makes one, on every path, agent chat over
   MCP included. The environment commands and tools then act on the Anthropic one, and a
   limited channel's network check counts both. Where the reply would come from
-  Claude, one of Daimon's own agents is refused with how to fix it.
+  Claude, an agent chat over MCP included, one of Daimon's own agents is refused with
+  how to fix it.
