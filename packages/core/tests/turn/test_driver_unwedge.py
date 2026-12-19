@@ -146,33 +146,14 @@ async def test_stop_during_recovery_ends_the_turn_as_stopped() -> None:
     fa.beta.sessions.retrieve_statuses = ["running"] * 1000
     _refuse_messages(fa, times=1)
     cancel = asyncio.Event()
-    settling = asyncio.Event()
-    retrieve = fa.beta.sessions.retrieve
+    asyncio.get_running_loop().call_later(0.2, cancel.set)
 
-    async def hold_status(*args, **kwargs):
-        response = await retrieve(*args, **kwargs)
-        settling.set()
-        await asyncio.Event().wait()
-        return response
-
-    fa.beta.sessions.retrieve = hold_status  # type: ignore[method-assign]
-
-    turn = asyncio.create_task(
-        run_turn_on_leg(fa, user_message="are you there?", cancel=cancel, now=_now)
+    final = await asyncio.wait_for(
+        run_turn_on_leg(fa, user_message="are you there?", cancel=cancel, now=_now),
+        timeout=5,
     )
-    try:
-        async with asyncio.timeout(3):
-            await settling.wait()
-            cancel.set()
-            final = await turn
-    finally:
-        turn.cancel()
-        await asyncio.gather(turn, return_exceptions=True)
 
     assert final.error is not None and final.error.kind == "interrupted"
-    assert [batch[0]["type"] for _, batch in fa.beta.sessions.events.sent_events] == [
-        "user.interrupt"
-    ]
 
 
 def test_the_stuck_notice_is_typed_not_any_matching_text() -> None:

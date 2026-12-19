@@ -17,8 +17,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from functools import partial
-from typing import Literal, TypedDict, cast
+from typing import TypedDict, cast
 
 import anthropic as _anthropic
 import structlog
@@ -37,7 +36,6 @@ from daimon.core.confirmation import (
 )
 from daimon.core.context_prompt import TurnContext, context_prompt
 from daimon.core.context_provider import ContextHook, ContextRequest, LoadedProvider
-from daimon.core.db_transient import database_failure_passes, sqlstate, transient_sqlstate
 from daimon.core.errors import TurnError
 from daimon.core.features.eval_key import EvalKey
 from daimon.core.features.snapshot import deployment_on
@@ -154,12 +152,7 @@ from daimon.core.turn.output import (
     audience_output_check,
     output_authorization,
 )
-from daimon.core.turn.persistence import (
-    BindingSuperseded,
-    LeaseWait,
-    TurnPersistence,
-    current_persistence,
-)
+from daimon.core.turn.persistence import BindingSuperseded, LeaseWait, TurnPersistence
 from daimon.core.turn.posture import (
     Billed,
     BillingPosture,
@@ -380,147 +373,6 @@ def _finalizer_done(task: asyncio.Future[None]) -> None:
     error = task.exception()
     if error is not None:
         log.warning("turn.finalize_failed", error=type(error).__name__)
-
-
-def _retry_read_binding_clear(error: Exception) -> bool:
-    if (code := sqlstate(error)) is not None:
-        return transient_sqlstate(code)
-    return (
-        database_failure_passes(error)
-        or isinstance(error, (ConnectionError, TimeoutError))
-        or getattr(error, "connection_invalidated", False) is True
-    )
-
-
-type _ClearResult = Literal["confirmed", "failed", "indeterminate"]
-type _Clear = tuple[asyncio.Task[_ClearResult], float]
-
-
-async def _clear_read_binding(
-    clear: Callable[[], Coroutine[object, object, None]],
-    deadline: float,
-    attempts: int,
-    phase: str,
-) -> _ClearResult:
-    loop = asyncio.get_running_loop()
-    allocation = CLEANUP_BUDGET_S / 3
-    error: Exception = TimeoutError()
-    result: _ClearResult = "failed"
-    attempt = 0
-    for _ in range(attempts):
-        started = loop.time()
-        if started >= deadline:
-            result = "indeterminate"
-            break
-        attempt += 1
-        end = min(deadline, started + allocation)
-        operation = asyncio.create_task(clear(), name="turn.read_binding_clear")
-        done, _ = await asyncio.wait(
-            {operation}, timeout=max(0, end - allocation / 4 - loop.time())
-        )
-        if not done:
-            operation.cancel()
-            done, _ = await asyncio.wait({operation}, timeout=max(0, end - loop.time()))
-        if not done:
-            _PENDING_FINALIZERS.add(operation)
-            operation.add_done_callback(_finalizer_done)
-            result = "indeterminate"
-            error = TimeoutError()
-            break
-        if operation.cancelled():
-            error = TimeoutError()
-        else:
-            failure = operation.exception()
-            if failure is None:
-                if loop.time() < end:
-                    return "confirmed"
-                error = TimeoutError()
-                result = "indeterminate"
-                break
-            error = failure if isinstance(failure, Exception) else TimeoutError()
-        if attempt == attempts or not _retry_read_binding_clear(error) or loop.time() >= deadline:
-            break
-    log.error(
-        "turn.read_binding_clear_unresolved",
-        phase=phase,
-        attempts=attempt,
-        error=type(error).__name__,
-        sqlstate=sqlstate(error),
-        result=result,
-    )
-    return result
-
-
-class ReadBindingRevocation:
-    """Keep Stop and execution exit from clearing the same binding concurrently."""
-
-    def __init__(
-        self,
-        cancel: asyncio.Event,
-        original_cancel: asyncio.Event,
-        clear: Callable[[], Coroutine[object, object, None]],
-        aborted: Callable[[], bool],
-    ) -> None:
-        self.cancel = cancel
-        self.original_cancel = original_cancel
-        self.clear = clear
-        self.aborted = aborted
-        self.stop: _Clear | None = None
-        self.final: _Clear | None = None
-        self.refusal: tuple[asyncio.Task[None], float] | None = None
-
-    def _start(self, attempts: int, deadline: float, phase: str) -> _Clear:
-        clear = _clear_read_binding(self.clear, deadline, attempts, phase)
-        return asyncio.create_task(clear, name="turn.read_binding_revocation"), deadline
-
-    def observe(self) -> _Clear | None:
-        if self.original_cancel.is_set():
-            self.cancel.set()
-        if self.final is not None:
-            return self.final
-        if self.stop is None and self.cancel.is_set():
-            deadline = asyncio.get_running_loop().time() + 2 * CLEANUP_BUDGET_S / 3
-            self.stop = self._start(2, deadline, "stop")
-        return self.stop
-
-    async def watch(self, event: asyncio.Event) -> None:
-        await event.wait()
-        self.observe()
-
-    async def wait(self, *, until: float = float("inf")) -> _ClearResult:
-        selected = self.observe()
-        if selected is None:
-            return "indeterminate"
-        task, deadline = selected
-        remaining = min(until, deadline) - asyncio.get_running_loop().time()
-        done, _ = await asyncio.wait({task}, timeout=max(0, remaining))
-        return task.result() if task in done else "indeterminate"
-
-    async def join_stop(self) -> None:
-        self.observe()
-        if self.cancel.is_set():
-            await self.wait()
-
-    @staticmethod
-    def supervise(task: asyncio.Task[None]) -> None:
-        _PENDING_FINALIZERS.add(task)
-        task.add_done_callback(_finalizer_done)
-
-    async def finish(self, watchers: Sequence[asyncio.Task[None]]) -> None:
-        self.observe()
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + CLEANUP_BUDGET_S / 3
-        for task in watchers:
-            task.cancel()
-        _, pending = await asyncio.wait(watchers, timeout=max(0, deadline - loop.time()))
-        for task in pending:
-            self.supervise(task)
-        if self.observe() is not None:
-            if await self.wait() != "failed":
-                return
-            deadline = loop.time() + CLEANUP_BUDGET_S / 3
-        self.final = self._start(1, deadline, "final")
-        await self.wait()
 
 
 async def _settle(deps: TurnDeps, *, session_id: str, scope: Scope, record: UsageRecorder) -> None:
@@ -2147,39 +1999,31 @@ async def run_prepared_turn_impl(
                     return
                 stamped_binding: tuple[str, str, int] | None = None
                 cleanup_started = False
-                owner: ReadBindingRevocation | None = None
-                watchers: list[asyncio.Task[None]] = []
 
-                async def clear_binding(
-                    db: AsyncSession, expected: tuple[str, str, int] | None
-                ) -> None:
+                async def clear_binding(db: AsyncSession) -> None:
                     assert origin_id is not None
                     await bind_origin_session(
                         db,
                         origin_id=origin_id,
                         chat_session_id=None,
-                        expected_binding=expected,
+                        expected_binding=stamped_binding,
                     )
 
                 async def unbind() -> None:
                     async with deps.sessionmaker.begin() as db:
-                        await clear_binding(db, None)
-
-                async def clear_stamped(expected: tuple[str, str, int]) -> None:
-                    db = deps.sessionmaker()
-                    try:
-                        async with db.begin():
-                            await clear_binding(db, expected)
-                    finally:
-                        await complete(db.close())
+                        await clear_binding(db)
 
                 async def finalize_stamped_binding(
-                    operation: Callable[[], Coroutine[object, object, None]],
+                    operation: Coroutine[object, object, None],
                 ) -> None:
-                    deadline = asyncio.get_running_loop().time() + CLEANUP_BUDGET_S / 3
-                    await _clear_read_binding(operation, deadline, 1, "final")
+                    pending = asyncio.create_task(operation, name="turn.read_binding_clear")
+                    _PENDING_FINALIZERS.add(pending)
+                    pending.add_done_callback(_finalizer_done)
+                    done, _ = await asyncio.wait({pending}, timeout=CLEANUP_BUDGET_S / 3)
+                    if not done:
+                        pending.cancel()
+                        log.error("turn.read_binding_cleanup_timed_out")
 
-                persistence = current_persistence.get()
                 try:
                     async with contextlib.AsyncExitStack() as transaction:
                         db = await transaction.enter_async_context(deps.sessionmaker.begin())
@@ -2241,52 +2085,20 @@ async def run_prepared_turn_impl(
                         ):
                             # The bounded task owns the transaction through commit or rollback.
                             stopping_transaction = transaction.pop_all()
-                            expected = stamped_binding
 
                             async def clear_before_commit() -> None:
-                                try:
-                                    await clear_binding(db, expected)
-                                except BaseException as error:
-
-                                    async def rollback(failure: BaseException) -> None:
-                                        await stopping_transaction.__aexit__(
-                                            type(failure), failure, failure.__traceback__
-                                        )
-
-                                    await complete(rollback(error))
-                                    raise
-                                else:
-                                    await complete(stopping_transaction.aclose())
+                                async with stopping_transaction:
+                                    await clear_binding(db)
 
                             cleanup_started = True
-                            await complete(finalize_stamped_binding(clear_before_commit))
-                            stamped_binding = None
-                    if stamped_binding is not None and persistence is not None:
-                        owner = ReadBindingRevocation(
-                            attempt_cancel,
-                            cancel,
-                            partial(clear_stamped, stamped_binding),
-                            persistence.execution_aborted,
-                        )
-                        persistence.read_binding = owner
-                        owner.observe()
-                        watchers = [
-                            asyncio.create_task(owner.watch(event), name="turn.read_binding_watch")
-                            for event in dict.fromkeys((attempt_cancel, cancel))
-                        ]
+                            await complete(finalize_stamped_binding(clear_before_commit()))
                     yield
                 finally:
-                    if owner is not None:
-                        assert persistence is not None
-                        try:
-                            await complete(owner.finish(watchers))
-                        finally:
-                            persistence.read_binding = None
-                    elif not cleanup_started:
+                    if not cleanup_started:
                         await complete(
                             unbind()
                             if stamped_binding is None
-                            else finalize_stamped_binding(partial(clear_stamped, stamped_binding))
+                            else finalize_stamped_binding(unbind())
                         )
 
         # Preparation/queueing cannot borrow an ambient parent execution.

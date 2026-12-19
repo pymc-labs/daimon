@@ -15,7 +15,6 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 import structlog
-from daimon.core.stores.gemini_runtime_state import complete
 from daimon.core.turn.mutation_gate import recheck_retry
 from mux.contracts.events import Event, NativeProvenance
 from mux.contracts.ids import ResourceRef, Scope
@@ -31,7 +30,7 @@ from mux.state.store import StateStore, binding_slot
 from pydantic import BaseModel, JsonValue
 
 if TYPE_CHECKING:
-    from daimon.core.turn.run import ReadBindingRevocation
+    pass
 
 
 log = structlog.get_logger(__name__)
@@ -62,7 +61,7 @@ _NOT_SENT_CANCELLED = MutationFailure("rejected", retryable=False, reason="cance
 
 
 class _CancelledBeforeSend(Exception):
-    """A claimed request found the turn cancelled before its provider call."""
+    """A claimed retry found the turn cancelled before its provider call."""
 
 
 current_persistence: ContextVar[TurnPersistence | None] = ContextVar(
@@ -182,8 +181,6 @@ class TurnPersistence:
             cancel=lease_wait.cancel if lease_wait is not None else None,
         )
         self._execution_context = execution_context
-        self.read_binding: ReadBindingRevocation | None = None
-        self._execution_tasks: tuple[asyncio.Task[object] | None, ...] = ()
         self.lease_acquired = False
 
     @property
@@ -372,28 +369,20 @@ class TurnPersistence:
             self.lease_acquired = True
             work = asyncio.create_task(execute(), name="turn.mux_pump")
             renew = asyncio.create_task(self._renew(), name="turn.mux_lease")
-            self._execution_tasks = (asyncio.current_task(), work, renew)
             done, _ = await asyncio.wait((work, renew), return_when=asyncio.FIRST_COMPLETED)
             if renew in done:
                 await renew  # A renewal failure owns the exit, even if the pump also finished.
             return await work
         finally:
-            owner = self.read_binding
-            if owner is not None:
-                owner.refusal = None
-                if work is not None and not work.done() and not work.cancelling():
-                    work.cancel()
-                owner.observe()
 
             async def cleanup() -> None:
                 tasks = [task for task in (work, renew) if task is not None]
                 for task in tasks:
-                    if not task.done() and (owner is None or task is renew):
+                    if not task.done():
                         task.cancel()
                 await asyncio.gather(
                     *(cast(Awaitable[object], task) for task in tasks), return_exceptions=True
                 )
-                self._execution_tasks = ()
                 with contextlib.suppress(StaleFence):
                     await self.store.release_lease(self._fence())
                 self._lease = None
@@ -403,44 +392,8 @@ class TurnPersistence:
             pending.add_done_callback(_PENDING_FINALIZERS.discard)
             try:
                 await asyncio.wait_for(asyncio.shield(pending), timeout=_CLEANUP_TIMEOUT_S)
-            except asyncio.CancelledError:
-                if owner is not None:
-                    await complete(owner.join_stop())
-                raise
             except TimeoutError:
                 log.warning("turn.cleanup_timeout", timeout_s=_CLEANUP_TIMEOUT_S)
-                if owner is not None:
-                    await complete(owner.join_stop())
-
-    def execution_aborted(self) -> bool:
-        return any(
-            task is None or task.done() or task.cancelling() for task in self._execution_tasks
-        )
-
-    def _stamped_send_blocked(self, owner: ReadBindingRevocation, kind: str) -> bool:
-        selected = owner.observe()
-        if not owner.cancel.is_set():
-            return False
-        if kind == "send":
-            return True
-        loop = asyncio.get_running_loop()
-        if kind == "recovery-interrupt" and selected is not None:
-            task, deadline = selected
-            return not task.done() and loop.time() < deadline
-        if not kind.startswith("actions:"):
-            return False
-        if owner is not self.read_binding or owner.refusal is None:
-            return True
-        refusal, deadline = owner.refusal
-        return (
-            asyncio.current_task() is not refusal
-            or refusal.cancelling() > 0
-            or loop.time() >= deadline
-            or owner.aborted()
-            or selected is None
-            or not selected[0].done()
-            or selected[0].result() != "confirmed"
-        )
 
     async def mutate[M: BaseModel](
         self,
@@ -480,7 +433,6 @@ class TurnPersistence:
         """
         if session is not None:
             self.check_session(self.scope, session)
-        owner = self.read_binding
         digest = request_digest(
             {
                 "session": session.id if session is not None else None,
@@ -541,10 +493,8 @@ class TurnPersistence:
                 raise self._retry_stopped(kind, attempt, previous, "cancelled", refused)
             await self._claim(session, kind, key, request)
             try:
-                return await self._send(session, kind, key, call, status, gated=gated, owner=owner)
+                return await self._send(session, kind, key, call, status, gated=gated)
             except _CancelledBeforeSend:
-                if owner is not None:
-                    raise
                 pass  # Recorded as refused and unsent; raised below, outside this handler.
             except Exception as error:
                 if not may_retry:
@@ -677,23 +627,19 @@ class TurnPersistence:
         status: Callable[[M], OperationStatus],
         *,
         gated: bool,
-        owner: ReadBindingRevocation | None,
     ) -> M:
-        """Record one claimed attempt, including a Stop before transport delivery."""
+        """One provider attempt for a claimed key; record what it proves.
+
+        A `gated` attempt (a retry) checks the cancel signal after the lease
+        renewal, the last await before the provider call: a turn cancelled
+        while the retry was being claimed records it as refused, unsent.
+        """
         try:
-            try:
-                self._lease = await self.store.renew_lease(
-                    self._fence(), now=self._now(), ttl=self._ttl
-                )
-            except asyncio.CancelledError as error:
-                if owner is not None:
-                    owner.observe()
-                    if owner.cancel.is_set() and kind in ("send", "recovery-interrupt"):
-                        raise _CancelledBeforeSend from error
-                raise
-            if (owner is not None and self._stamped_send_blocked(owner, kind)) or (
-                gated and self._cancelled()
-            ):
+            # Refresh under the database clock before starting bounded provider I/O.
+            self._lease = await self.store.renew_lease(
+                self._fence(), now=self._now(), ttl=self._ttl
+            )
+            if gated and self._cancelled():
                 raise _CancelledBeforeSend
             async with asyncio.timeout(self._send_timeout_s):
                 with single_attempt_mutation():
@@ -707,25 +653,16 @@ class TurnPersistence:
                 else classify_mutation_failure(error)
             )
             refused = failure.delivery == "rejected"
-
-            async def record_failure() -> None:
-                with contextlib.suppress(StaleFence):
-                    await self.store.advance_operation(
-                        self.scope,
-                        key,
-                        "failed" if refused else "outcome_unknown",
-                        now=self._now(),
-                        fence=self._fence(),
-                        resource=session,
-                        result={"failure": failure.as_json()} if refused else None,
-                    )
-
-            if owner is not None and isinstance(error, _CancelledBeforeSend):
-                await complete(record_failure())
-                if isinstance(error.__cause__, asyncio.CancelledError):
-                    raise error.__cause__ from None
-            else:
-                await record_failure()
+            with contextlib.suppress(StaleFence):
+                await self.store.advance_operation(
+                    self.scope,
+                    key,
+                    "failed" if refused else "outcome_unknown",
+                    now=self._now(),
+                    fence=self._fence(),
+                    resource=session,
+                    result={"failure": failure.as_json()} if refused else None,
+                )
             if isinstance(error, TimeoutError):
                 raise UncertainSend(f"{kind} delivery timed out") from error
             raise

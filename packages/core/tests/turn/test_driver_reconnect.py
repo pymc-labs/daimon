@@ -599,18 +599,10 @@ async def test_stop_while_a_failed_status_read_waits_interrupts_the_running_turn
     ]
     fa.beta.sessions.retrieve_statuses = [_dropped(), _dropped(), _dropped()]
     cancel = asyncio.Event()
-    waiting = asyncio.Event()
-    wait_for = asyncio.wait_for
-
-    async def observe_retry(awaitable, timeout):
-        if timeout == 5.0:
-            waiting.set()
-        return await wait_for(awaitable, timeout)
-
-    monkeypatch.setattr(asyncio, "wait_for", observe_retry)
 
     async def press_stop() -> None:
-        await waiting.wait()
+        while not fa.beta.sessions.retrieve_calls:
+            await asyncio.sleep(0.001)
         cancel.set()
 
     lc = RecordingLifecycle()
