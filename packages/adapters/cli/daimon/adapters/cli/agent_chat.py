@@ -58,7 +58,7 @@ async def other_provider(rt: CliRuntime, *, tenant_id: uuid.UUID, agent_name: st
 
 
 def refusal(denied: AdmissionDenied) -> UserFacingError:
-    why = denied.detail or "this turn is not allowed. Ask an admin."
+    why = denied.detail or "this reply is not allowed. Ask an admin."
     return UserFacingError(f"This agent cannot run here: {why}")
 
 
