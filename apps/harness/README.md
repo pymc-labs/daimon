@@ -44,7 +44,7 @@ mode platform checks only with its mandatory fake adapter and no credentials.
 | `HARNESS_CODEX_BINARY` | Codex executable path; defaults to `codex` on PATH, version 0.162.1 required |
 | `OPENROUTER_API_KEY` | Enables the `openrouter` provider (reported prices, models discovered from its list) |
 | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY` | Enable the `azure` provider (Responses API, key auth) |
-| `HARNESS_PROVIDERS_FILE` | TOML file that adds or overrides providers; keys only by `key_env`, never inline |
+| `HARNESS_PROVIDERS_FILE` | TOML file that adds or overrides providers; keys only by `key_env`, never inline; `max_output_tokens` under `[[provider.model]]` or `[provider.defaults]` sets a model's output limit (else 8192, or 32000 when it reasons) |
 | `HARNESS_DEFAULT_PROVIDER` | Provider a bare model id belongs to; default `azure` when enabled, else the only provider |
 | `HARNESS_MODELS_TTL_S` | Seconds a discovered model list stays fresh (default 3600) |
 | `HARNESS_SESSION_MODE` | `single` (default, persistent session binding) or `multi` (verified proc/tmp/UID isolation required) |

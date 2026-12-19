@@ -205,7 +205,8 @@ def test_pi_models_points_pi_at_the_relay_with_the_capability(api, pi_api):
 
 
 def test_pi_models_falls_back_to_provider_defaults_then_a_small_window():
-    """Unknown window: the provider's default, else 32768; unknown output limit: the window."""
+    """Unknown window: the provider's default, else 32768; unknown output limit: a bound common
+    gateways accept, larger for a reasoning model, never the whole window."""
     plain = pi_models(PROVIDER, ENTRY, "http://relay", CAPABILITY)
     defaulted = pi_models(
         replace(PROVIDER, defaults=ModelFields(context_window=64000, supports=["effort"])),
@@ -215,9 +216,10 @@ def test_pi_models_falls_back_to_provider_defaults_then_a_small_window():
     )
     model = plain["providers"]["proof"]["models"][0]  # type: ignore[index]
     assert (model["contextWindow"], model["reasoning"]) == (32768, False), "no window known"
-    assert model["maxTokens"] == 32768, "the window, never pi's 16384, when the limit is unknown"
+    assert model["maxTokens"] == 8192, "a bound every common model accepts, not the window"
     model = defaulted["providers"]["proof"]["models"][0]  # type: ignore[index]
     assert (model["contextWindow"], model["reasoning"]) == (64000, True), "provider defaults"
+    assert model["maxTokens"] == 32000, "room for reasoning, still short of the window"
 
 
 async def test_an_unlisted_model_takes_the_provider_default_input(tmp_path):

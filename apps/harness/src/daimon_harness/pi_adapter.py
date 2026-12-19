@@ -147,25 +147,36 @@ def pi_env(directory: Path) -> dict[str, str]:
     }
 
 
+# The output limit pi asks for when a model lists none, (plain, reasoning): 8192 is accepted by
+# the gpt-4o, Claude 3.5 and deepseek-chat class; 32000 is Claude Opus 4's own limit and is
+# accepted by o-series, GPT-5, Claude 4, Gemini 2.5 and deepseek-reasoner. A model with less
+# (gpt-4-turbo, gpt-3.5, claude-3-haiku: 4096) needs `max_output_tokens` in its provider entry.
+UNKNOWN_OUTPUT_TOKENS = (8192, 32000)
+
+
 def pi_models(
     provider: Provider, entry: ModelEntry, base_url: str, capability: str
 ) -> dict[str, JsonValue]:
     """`agent/models.json`: one provider at the relay, keyed by the capability, one model.
 
     Prices are zero because the relay meters; pi's own cost figures are never used. pi
-    always asks for at most `maxTokens`, trimmed to the room the window has left; with no
-    known output limit that is the window, since pi's own 16384 cuts reasoning models short.
+    always sends `maxTokens`, trimmed to the room the window has left, and cannot send no
+    limit; with no known output limit it is a bound common gateways accept (see
+    `UNKNOWN_OUTPUT_TOKENS`), since asking for the whole window is refused.
     """
     defaults = provider.defaults
     upstream = upstream_model(entry.id)
     window = entry.context_window or defaults.context_window or DEFAULT_CONTEXT_WINDOW
+    model_reasons = "effort" in (entry.supports or defaults.supports or [])
     model: dict[str, JsonValue] = {
         "id": upstream,
         "name": entry.name or upstream,
-        "reasoning": "effort" in (entry.supports or defaults.supports or []),
+        "reasoning": model_reasons,
         "input": ["text", "image"] if "image" in entry.input else ["text"],
         "contextWindow": window,
-        "maxTokens": entry.max_output_tokens or defaults.max_output_tokens or window,
+        "maxTokens": entry.max_output_tokens
+        or defaults.max_output_tokens
+        or min(window, UNKNOWN_OUTPUT_TOKENS[model_reasons]),
         "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
     }
     return {

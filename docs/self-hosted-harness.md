@@ -153,7 +153,7 @@ These variables of the `harness` service tune it; set one in
 | `HARNESS_DISK_MB` | 10240 | The most one conversation's files take on disk. |
 | `HARNESS_POOL_KEEP_DAYS` | 30 | Days a conversation unused for that long is deleted with its volume. |
 | `HARNESS_POOL_EGRESS_ALLOW` | empty | Comma-separated `host:port` pairs a container may reach beyond public addresses. |
-| `HARNESS_PROVIDERS_FILE` | unset | A file that adds or overrides providers. Mount it in the override file; name keys by variable, never inline. |
+| `HARNESS_PROVIDERS_FILE` | unset | A file that adds or overrides providers. Mount it in the override file; name keys by variable, never inline. Set a model's output limit as `max_output_tokens` under `[[provider.model]]` or `[provider.defaults]`; without one, replies stop at 8,192 tokens, or 32,000 for a reasoning model. |
 | `HARNESS_DEFAULT_PROVIDER` | the only provider | The provider a bare model id belongs to. |
 
 ## Know the limits
