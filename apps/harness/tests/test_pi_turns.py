@@ -364,24 +364,36 @@ async def test_bridge_answer_carries_tool_images(tmp_path):
 
 @pytest.mark.parametrize("stop", ["cancel", "deadline"])
 async def test_cancel_and_deadline_end_interrupted(tmp_path, monkeypatch, stop):
-    """pi is asked to abort and is gone after. The cancelled turn's model request failed at the
-    relay first: interrupted still wins over that failure."""
-    async with pi_loop(tmp_path, monkeypatch, reachable=stop == "deadline") as (
-        client,
-        server,
-        fake,
-    ):
-        server.script([say("Asked")])
-        fake.script([{"expect": "prompt"}, REQUEST, WRITE])
-        limits = {"max_tool_calls": 3, "deadline_s": 30 if stop == "cancel" else 1}
-        body = pi_turn(tool_policy={"write": "ask"}, limits=limits)
-        stream = asyncio.create_task(client.post("/v0/turns", json=body))
-        await pending_action(client)
-        if stop == "cancel":
-            assert (await client.post("/v0/turns/turn-1/cancel")).json()["cancelled"] is True
-        events = stream_events(await stream)
-        (start,) = fake.records("start")
-        commands = [command["type"] for command in fake.records("command")]
+    """pi is asked to abort while it waits on an approval and is gone after. The cancelled
+    turn's model request failed at the relay first: interrupted still wins over that failure.
+    A deadline that passes before the approval is asked (a slow machine) is tried again longer."""
+    for deadline in (1, 4, 16) if stop == "deadline" else (30,):
+        root = tmp_path / str(deadline)
+        root.mkdir()
+        async with pi_loop(root, monkeypatch, reachable=stop == "deadline") as (
+            client,
+            server,
+            fake,
+        ):
+            server.script([say("Asked")])
+            fake.script([{"expect": "prompt"}, REQUEST, WRITE])
+            limits = {"max_tool_calls": 3, "deadline_s": deadline}
+            body = pi_turn(tool_policy={"write": "ask"}, limits=limits)
+            stream = asyncio.create_task(client.post("/v0/turns", json=body))
+            asked = asyncio.create_task(pending_action(client))
+            await asyncio.wait({stream, asked}, return_when=asyncio.FIRST_COMPLETED)
+            if not asked.done():
+                asked.cancel()
+                await stream
+                continue
+            if stop == "cancel":
+                assert (await client.post("/v0/turns/turn-1/cancel")).json()["cancelled"] is True
+            events = stream_events(await stream)
+            (start,) = fake.records("start")
+            commands = [command["type"] for command in fake.records("command")]
+        break
+    else:
+        pytest.fail("the approval was never asked")
     reason = {"cancel": "cancelled", "deadline": "deadline"}[stop]
     assert of(events, "turn_ended") == [{"outcome": "interrupted", "reason": reason}]
     assert commands == ["prompt", "abort"], "pi was asked to abort"

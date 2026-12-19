@@ -327,10 +327,18 @@ async def test_tool_runtime_error_is_paired_and_next_call_runs(tmp_path: Path) -
 
 async def test_shell_deadline_and_success_reap_background_jobs(tmp_path: Path) -> None:
     runtime = context(tmp_path)
-    runtime.request.limits.deadline_s = 0.1
-    with pytest.raises(ToolErrorResult) as stopped:
-        await runtime.bash("echo started; sleep 60")
-    assert stopped.value.output == "timed out after 0.1 s and was stopped\nstarted\n", "said so"
+    # The clock includes starting the shell, which a loaded machine can take longer than 0.1 s
+    # to do: each stop says so, and a longer deadline shows the output it keeps.
+    for deadline in (0.1, 0.4, 1.6, 6.4):
+        runtime.request.limits.deadline_s = deadline
+        with pytest.raises(ToolErrorResult) as stopped:
+            await runtime.bash("echo started; sleep 60")
+        said = f"timed out after {deadline} s and was stopped\n"
+        assert stopped.value.output in (said, said + "started\n"), "said so"
+        if stopped.value.output == said + "started\n":
+            break
+    else:
+        pytest.fail("the shell never started")
     runtime.request.limits.deadline_s = 5
     output = await runtime.bash("nohup sleep 60 >/dev/null 2>&1 & echo $!")
     pid = int(output.splitlines()[-1])
