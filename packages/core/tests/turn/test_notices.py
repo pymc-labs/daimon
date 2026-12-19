@@ -505,6 +505,22 @@ def test_a_selfhosted_reply_that_lost_its_working_files_says_the_next_message_st
     )
 
 
+def test_a_selfhosted_decision_nothing_waits_for_reads_as_a_stale_approval() -> None:
+    """A stale or old card's decision keeps the working files: it never reads as lost files."""
+    from daimon.core.errors import TurnError
+    from daimon.core.turn.termination import termination_reason
+    from mux.errors import ProviderError
+
+    cause = ProviderError("conflict", retryable=False, native_code="action_not_pending")
+    error = TurnError(kind="upstream", message=str(cause), cause=cause)
+    notice = render_termination_notice(termination_reason(error), state=TurnState(error=error))
+    assert notice is not None
+    assert (notice.title, notice.next_step) == (
+        "This approval is no longer waiting.",
+        "Send your request again to carry on.",
+    )
+
+
 def test_a_failed_preparation_names_an_unnamed_agent_in_lower_case():
     """The agent sits mid-sentence: "couldn't get this agent ready", never "This agent"."""
     for cause in ("preparation_busy", "preparation_failed"):

@@ -15,6 +15,7 @@ from daimon.core.turn.notices import (
     admission_refusal_lines,
     lost_files_copy,
     provider_name,
+    stale_approval_copy,
 )
 
 # Every way spending is stopped reads the same to the person: ask an admin for credit.
@@ -126,7 +127,7 @@ def backend_refusal(err: AdmissionDenied, *, agent: str | None, admin: bool) -> 
 
 
 def failed(error: BaseException | None = None) -> WebRefusalCard:
-    if (lost := lost_files_copy(error)) is not None:
+    if (lost := lost_files_copy(error) or stale_approval_copy(error)) is not None:
         return _refusal(lost[0], _NO_ANSWER, lost[1])
     return _refusal("Something went wrong.", "No answer was given.", "Try again in a moment.")
 

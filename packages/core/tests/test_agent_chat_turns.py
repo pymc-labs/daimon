@@ -449,3 +449,10 @@ def test_a_conversation_whose_reply_lost_its_working_files_says_so() -> None:
         "This reply couldn't continue: its working files are gone. "
         "Your next message starts a fresh reply."
     )
+    stale = ProviderError("conflict", retryable=False, native_code="action_not_pending")
+    assert (
+        chats._described(  # pyright: ignore[reportPrivateUsage]
+            TurnError(kind="upstream", message="stale", cause=stale)
+        )
+        == "This approval is no longer waiting. Send your request again to carry on."
+    )

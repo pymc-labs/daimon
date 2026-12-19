@@ -1759,7 +1759,8 @@ async def test_a_decision_after_the_volume_is_lost_says_so_and_the_next_message_
         assert again.status == "queued" and again.turn_id != turn.turn_id
 
 
-async def test_a_decision_the_harness_holds_no_request_for_says_the_files_are_gone():
+async def test_a_decision_nothing_asked_for_is_not_pending_and_not_lost_files():
+    """A stale or old card's action id: the files are intact, so it never reads as lost."""
     fake = Harness("approval")
     async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
         driver, session = await setup(client, fake)
@@ -1772,7 +1773,7 @@ async def test_a_decision_the_harness_holds_no_request_for_says_the_files_are_go
                 key="approve",
                 expected_turn=turn.turn_id,
             )
-        assert lost.value.native_code == "sandbox_lost"
+        assert (lost.value.native_code, lost.value.retryable) == ("action_not_pending", False)
 
 
 @pytest.mark.parametrize("retry_key", ["approve", "another-operation"])

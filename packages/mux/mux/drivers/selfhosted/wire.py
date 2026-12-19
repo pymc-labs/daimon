@@ -38,6 +38,7 @@ from pydantic import (
 )
 
 __all__ = [
+    "ACTION_NOT_PENDING",
     "BUILTIN_TOOLS",
     "CALL_META",
     "CAPABILITIES",
@@ -130,6 +131,9 @@ CLEANUP_EXHAUSTED = "cleanup_exhausted"
 # Error kind for a turn the harness ended because the conversation's working files are gone
 # (its volume was lost): the turn cannot continue, and the next message starts fresh.
 SANDBOX_LOST = "sandbox_lost"
+# The driver's code for a decision on an approval the conversation holds no request for (a
+# stale or old card): the working files are intact, but nothing waits for that decision.
+ACTION_NOT_PENDING = "action_not_pending"
 
 
 class WireModel(BaseModel):

@@ -40,4 +40,10 @@ def test_a_reply_that_lost_its_working_files_card_says_the_next_message_starts_f
         "This reply couldn't continue: its working files are gone.",
         "Your next message starts a fresh reply.",
     )
+    stale = ProviderError("conflict", retryable=False, native_code="action_not_pending")
+    card = failed(TurnError(kind="upstream", message="stale", cause=stale))
+    assert (card.title, card.help) == (
+        "This approval is no longer waiting.",
+        "Send your request again to carry on.",
+    ), "a stale card is not lost files"
     assert failed().title == "Something went wrong."

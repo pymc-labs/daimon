@@ -18,7 +18,7 @@ from daimon.core.turn.state import ToolUseBlock, TurnState
 from daimon.core.turn.status_lines import format_duration
 from daimon.core.turn.termination import TerminationReason
 from mux.contracts.config import DEFAULT_BACKEND
-from mux.drivers.selfhosted.wire import CLEANUP_EXHAUSTED, SANDBOX_LOST
+from mux.drivers.selfhosted.wire import ACTION_NOT_PENDING, CLEANUP_EXHAUSTED, SANDBOX_LOST
 from mux.errors import ProviderError
 from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
 from mux.profiles.selfhosted import LOOP
@@ -32,6 +32,7 @@ __all__ = [
     "lost_files_copy",
     "render_termination_notice",
     "short_ref",
+    "stale_approval_copy",
 ]
 
 _IN_FLIGHT_SHOWN = 5
@@ -601,7 +602,7 @@ def render_termination_notice(
             "This conversation's tools stopped responding.",
             "Start a new conversation to carry on.",
         )
-    elif (lost := lost_files_copy(failure)) is not None:
+    elif (lost := lost_files_copy(failure) or stale_approval_copy(failure)) is not None:
         copy = _Copy(*lost)
     elif is_stuck_session(reason, error or (state.error if state is not None else None)):
         copy = _Copy(
@@ -664,6 +665,18 @@ def lost_files_copy(error: BaseException | None) -> tuple[str, str] | None:
             "This reply couldn't continue: its working files are gone.",
             "Your next message starts a fresh reply.",
         )
+    return None
+
+
+def stale_approval_copy(error: BaseException | None) -> tuple[str, str] | None:
+    """Plain words for a self-hosted decision nothing waits for (a stale or old card), else None.
+
+    The working files are intact; only that approval no longer leads anywhere."""
+    if any(
+        isinstance(cause, ProviderError) and cause.native_code == ACTION_NOT_PENDING
+        for cause in _error_chain(error)
+    ):
+        return ("This approval is no longer waiting.", "Send your request again to carry on.")
     return None
 
 

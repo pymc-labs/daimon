@@ -835,8 +835,11 @@ class SelfHostedEvents:
                 None,
             )
             if requested is None:
-                # The harness holds no request for this decision: its journal went with the volume.
-                raise self._lost_files()
+                # Nothing in the conversation asked for this decision (a stale or old card); a
+                # lost volume shows as the harness refusing a pending one, below.
+                raise ProviderError(
+                    "conflict", retryable=False, native_code=wire.ACTION_NOT_PENDING
+                )
             turn_id = requested.turn_id
             call = wire_id(str(requested.data.get("call_id"))), thread_of(requested)
             if isinstance(event, UserToolConfirmation):
