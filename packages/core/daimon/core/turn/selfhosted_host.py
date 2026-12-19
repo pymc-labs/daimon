@@ -13,6 +13,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import httpx
 import structlog
+from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.env_file import MAX_ENV_FILE_BYTES
 from daimon.core.github_app_session import GitHubTokenMintUnavailable
 from daimon.core.github_turn_router import close_turn_router, open_turn_checkout
@@ -717,7 +718,12 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                     key=create_key + era,
                 )
             except MuxError as error:
-                log.warning("binding.workspace_not_carried", binding_id=old.id, error=str(error))
+                log.warning(
+                    "binding.workspace_not_carried",
+                    binding_id=old.id,
+                    error=str(error),
+                    causes=backend_refusal_causes(error),
+                )
                 too_large = (
                     isinstance(error, ProviderError)
                     and error.native_error_code == WORKSPACE_TOO_LARGE
