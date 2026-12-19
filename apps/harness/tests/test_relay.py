@@ -784,15 +784,15 @@ async def test_the_generation_is_kept_as_soon_as_the_answer_names_it(
         pass
 
     body = json.dumps({"model": "m", "stream": True}).encode()
-    async with (
-        httpx.AsyncClient(transport=transport) as client,
-        forward(
-            client, provider("chat_completions"), {}, "m", body, emit, request_id="r1", named=keep
-        ) as reply,
-    ):
-        async for _ in reply.chunks():
-            assert named == [("r1", "gen-1")], "named before the loop reads on"
-    assert named == [("r1", "gen-1")]
+    gateway = replace(provider("chat_completions"), usage_lookup="generation")
+    for each in (gateway, provider("chat_completions")):
+        async with (
+            httpx.AsyncClient(transport=transport) as client,
+            forward(client, each, {}, "m", body, emit, request_id="r1", named=keep) as reply,
+        ):
+            async for _ in reply.chunks():
+                assert named == [("r1", "gen-1")], "named before the loop reads on"
+    assert named == [("r1", "gen-1")], "with no lookup at the provider no record can come"
 
 
 GATEWAY_MESSAGES = (Path(__file__).parent / "fixtures" / "gateway_messages.sse").read_bytes()
@@ -866,7 +866,8 @@ async def test_a_failure_inside_a_stream_reaches_the_loop_scrubbed_and_fails_as_
 
 async def test_a_cut_request_is_estimated_from_what_it_sent_and_received() -> None:
     """Without a lookup the estimate lands at once: input from the bytes sent, an image at an
-    image's tokens, output from the text seen; `response.created` names the generation."""
+    image's tokens, output from the text seen. It names no generation, though `response.created`
+    does: no record of it can come."""
     created = {"type": "response.created", "response": {"id": "gen-r", "usage": None}}
     delta = {"type": "response.output_text.delta", "delta": "x" * 40}
     done = {"type": "response.output_text.done", "text": "x" * 40}
@@ -891,9 +892,9 @@ async def test_a_cut_request_is_estimated_from_what_it_sent_and_received() -> No
     sent = -(-(len(body) - 400_000) // 4) + relay_module.IMAGE_TOKENS
     assert events[0][1]["estimated_input_tokens"] == sent
     assert events[1][1]["estimate"] == {"input_tokens": sent, "output_tokens": 10}
-    assert events[1][1]["generation_id"] == "gen-r"
+    assert "generation_id" not in events[1][1]
     estimate = UsageData.model_validate(events[2][1])
-    assert (estimate.estimated, estimate.cost_usd, estimate.generation_id) == (True, None, "gen-r")
+    assert (estimate.estimated, estimate.cost_usd, estimate.generation_id) == (True, None, None)
     assert (estimate.input_tokens, estimate.output_tokens) == (sent, 10)
 
 

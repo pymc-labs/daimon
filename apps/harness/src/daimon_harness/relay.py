@@ -878,9 +878,10 @@ async def forward(
     """Send one metered model request upstream, never retried.
 
     `auth` is the provider's key headers; `model` is the id events carry. `named` keeps the
-    generation id as soon as the answer names it, so a restart can still look it up. `web_search`
-    adds the provider's search tool to the body (see `with_extras`); a refused search raises
-    before anything is recorded. On exit exactly one usage outcome is emitted: a request that
+    generation id as soon as the answer names it, so a restart can still look it up; with no
+    usage lookup at the provider no record can come, so none is kept and no estimate names one.
+    `web_search` adds the provider's search tool to the body (see `with_extras`); a refused
+    search raises before anything is recorded. On exit exactly one usage outcome is emitted: a request that
     never connected is a zero `usage`, and one that ended without usage is
     `usage_unavailable`, followed by its usage from `report`. Transport failures raise
     `HarnessError` with a fixed message, so no URL or upstream text travels on.
@@ -904,7 +905,8 @@ async def forward(
             content=body,
             headers={"content-type": "application/json", **(headers or {}), **auth},
         ) as upstream:
-            reply = Reply(upstream, provider.api, named and partial(named, request_id))
+            kept = named if provider.usage_lookup is not None else None
+            reply = Reply(upstream, provider.api, kept and partial(kept, request_id))
             await reply.tell()  # a header names it before the body
             yield reply
     except httpx.HTTPError as exc:
@@ -917,6 +919,8 @@ async def forward(
             estimate = (
                 reply.estimate(sent) if reply is not None else Usage(sent, 0, 0, 0, estimated=True)
             )
+            if provider.usage_lookup is None:
+                estimate = replace(estimate, generation_id=None)
             try:
                 await settle(emit("error", unavailable(request_id, estimate)))
             finally:
