@@ -49,6 +49,7 @@ if TYPE_CHECKING:
 RELAY_PATH: Final = "/mcp-identity"
 #: Signed chat-credential claim binding a relay credential to one session.
 RELAY_CLAIM: Final = "daimon_relay"
+DOOR_CLAIM: Final = "daimon_door"
 #: The longest `routine` claim a server accepts.
 ROUTINE_CLAIM_MAX: Final = 80
 #: Why a call runs without a fresh message, as the `wake` claim says: `turn`, a person's
@@ -378,6 +379,34 @@ def parse_relay_claim(raw: object) -> RelayBinding:
         dm_channel=cast("str | None", dm_channel),
         workflow_run_id=None if run is None else uuid.UUID(cast("str", run)),
     )
+
+
+def door_claim(*, name: str, digest: str) -> dict[str, str]:
+    if (
+        not isinstance(cast("object", name), str)
+        or not name
+        or not isinstance(cast("object", digest), str)
+        or not digest
+    ):
+        raise ValueError("invalid receiver claim")
+    return {name: digest}
+
+
+def parse_door_binding(raw: object) -> RelayBinding:
+    if not isinstance(raw, Mapping):
+        raise ValueError("invalid personal relay binding")
+    claim = cast("Mapping[str, object]", raw)
+    if set(claim) != {"agent_name", "session", "grant"}:
+        raise ValueError("invalid personal relay binding")
+    try:
+        binding = parse_relay_claim(claim)
+        if binding.grant is None or str(uuid.UUID(binding.grant)) != binding.grant:
+            raise ValueError
+    except ValueError:
+        raise ValueError("invalid personal relay binding") from None
+    if binding.session_key is None or binding.claim() != claim:
+        raise ValueError("invalid personal relay binding")
+    return binding
 
 
 def _workflow_run_shape(claim: Mapping[str, object]) -> bool:
