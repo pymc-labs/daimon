@@ -963,13 +963,19 @@ def _nothing(place: PlaceKind, reason: str) -> Audience:
 
 def decide(facts: Mapping[str, Any], call: Call) -> Audience:
     """The one decision: what may be used and read for `call`. Fails closed."""
+    return decide_with_rules(facts, call)[0]
+
+
+def decide_with_rules(
+    facts: Mapping[str, Any], call: Call
+) -> tuple[Audience, TenantAccessPolicy | None]:
     pol = _policy(facts)
     if pol is None:
-        return _nothing("unknown", UNREADABLE)
+        return _nothing("unknown", UNREADABLE), None
     found = _decide(facts, pol, call)
-    if pol.spaces:
-        return found
-    return replace(found, spaces=(WORKSPACE,), shares=())
+    if not pol.spaces:
+        found = replace(found, spaces=(WORKSPACE,), shares=())
+    return found, pol.rules
 
 
 def _decide(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
