@@ -977,10 +977,12 @@ async def test_personal_key_account_lock_blocks_new_principal_attachments(
             async with factory() as observer:
                 while "writer" not in backends and not attaching.done():
                     await observer.scalar(text("SELECT 1"))
-        assert not attaching.done(), "attachment completed inside the protected issuance"
-        await _wait_for_database_block(
-            factory, waiter=backends["writer"], blocker=backends["issuer"]
-        )
+        async with factory() as observer, asyncio.timeout(2):
+            while not await observer.scalar(
+                text("SELECT :blocker = ANY(pg_blocking_pids(:waiter))"),
+                {"blocker": backends["issuer"], "waiter": backends["writer"]},
+            ):
+                assert not attaching.done(), "attachment completed inside the protected issuance"
     finally:
         release.set()
         issued, _ = await asyncio.gather(issuing, attaching, return_exceptions=True)
