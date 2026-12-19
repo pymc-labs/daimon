@@ -927,6 +927,7 @@ _RECOGNITION_CASES = [
     ("bare-flags", {"flags": 16}, U),
     ("unbound-user-flags", {"user_id": "2", "flags": 16}, U),
     ("masked-no-type", {"id": "6", "flags": 131072}, U),
+    ("identified-masked-no-type", {"channel": {"id": "6", "flags": 131072}}, U),
     ("zero-flags", {"flags": 0}, U),
     ("empty-roles", {"roles": []}, U),
     ("empty-bound-roles", {"user_id": "2", "roles": []}, Y),
@@ -1759,7 +1760,6 @@ def _extend_exemption_cases():
         "channel-mention": ("mention_channels", 0),
         "primary-string": ("author", "primary_guild"),
         "primary-null-id": ("author", "primary_guild"),
-        "installation-owner": ("authorizing_integration_owners",),
         "entitlement-guild": ("entitlements", 0),
         "application-guild": ("application",),
         "emoji-roles": ("emojis", 0),
@@ -1829,7 +1829,7 @@ def _extend_exemption_cases():
     for case, (name, payload, expected) in cases.items():
         if expected not in (N, GN, Y):
             continue
-        if case.startswith("forward-") or case == "installation-owner":
+        if case.startswith("forward-"):
             continue
         path = (*container_paths.get(case, ()), "future")
         report = BAD if expected == Y else X
@@ -1841,6 +1841,15 @@ def _extend_exemption_cases():
             {N: Y, GN: GU, Y: U}[expected],
             None if expected == GN else "1",
         )
+
+    name, payload, _ = cases["installation-owner"]
+    yield (
+        "installation-owner-inner-conflict",
+        name,
+        _at(payload, ("authorizing_integration_owners", "0"), {"future": {"guild_id": "21"}}),
+        GU,
+        "1",
+    )
 
     for case in (
         "forward-history",
@@ -3721,6 +3730,8 @@ def _bad_reference_ids():
     fixtures = {case: (name, payload, expected) for case, name, payload, expected in _EXEMPTIONS}
     for case, fixture, path, expected in _REFERENCE_ID_CASES:
         name, payload, base = fixtures[fixture]
+        if case == "default-selection":
+            yield "default-selection-positive-integer", name, _at(payload, path, 2), U, "1"
         for suffix, value in [
             ("bool", False),
             ("number", 0),

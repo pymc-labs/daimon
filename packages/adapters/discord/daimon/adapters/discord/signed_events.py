@@ -1472,7 +1472,7 @@ _FIELDS: dict[str, dict[str, _Validator]] = {
     "embed_provider": {"name": _string, "url": _string},
     "embed_field": {"name": _string, "value": _string},
     "component": {"id": _integer, "type": _integer, "name": _string},
-    "default_selection": {"type": _one_of_strings("user", "role", "channel")},
+    "default_selection": {"id": _id, "type": _one_of_strings("user", "role", "channel")},
     "component_media": {"flags": _integer},
     "answer_count": {"id": _answer_id, "count": _integer, "me_voted": _boolean},
     "sticker": {
