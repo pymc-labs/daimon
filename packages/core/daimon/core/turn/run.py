@@ -133,6 +133,7 @@ from daimon.core.turn.driver import (
     SEND_ATTEMPTED,
     SEND_CLAIM,
     SendClaim,
+    cancel_and_drain,
     run_turn,
     unattended_sends,
 )
@@ -2916,10 +2917,7 @@ async def run_prepared_turn_impl(
                             prefix=recovery_memory,
                         )
             finally:
-                if not mirror_task.done():
-                    mirror_task.cancel()
-                    with contextlib.suppress(BaseException):
-                        await mirror_task
+                await cancel_and_drain(mirror_task)
         except Exception as exc:
             if (observation := current_outcome.get()) is not None:
                 observation.finish(error=exc, reason=TerminationReason.RECOVERY_FAILED)
