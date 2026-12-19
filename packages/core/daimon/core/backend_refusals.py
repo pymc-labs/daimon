@@ -75,6 +75,10 @@ _LINES: Final[dict[str, tuple[str, RefusalAction | None]]] = {
         None,
     ),
     "model_list_empty": ("Choose at least one model, or offer every model.", None),
+    "model_list_all": (
+        "To offer every model, choose all models instead of listing one named all.",
+        None,
+    ),
 }
 
 #: Reasons that name the provider, or depend on who asks, or on a detail.

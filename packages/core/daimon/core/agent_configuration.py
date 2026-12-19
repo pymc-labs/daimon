@@ -125,6 +125,9 @@ def configuration_refusal(reason: str) -> str:
         "admin_required": "A current admin must confirm this change.",
         "model_list_invalid": "That model list is not valid. Use model ids, with * for any part.",
         "model_list_empty": "Choose at least one model, or offer every model.",
+        "model_list_all": (
+            "To offer every model, choose all models instead of listing one named all."
+        ),
     }.get(
         reason,
         "This change could not be saved. Preview again or ask an admin "

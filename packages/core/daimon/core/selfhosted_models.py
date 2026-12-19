@@ -363,6 +363,9 @@ def allowlist_patterns(patterns: Iterable[str] | None) -> tuple[str, ...] | None
     listed = tuple(dict.fromkeys(p.strip() for p in patterns if p.strip()))
     if not listed:
         raise AgentBackendRefused("model_list_empty")
+    if "all" in listed:
+        # Only the plain choice offers every model; a pattern "all" names a model called that.
+        raise AgentBackendRefused("model_list_all")
     if not all(valid_model_id(p.replace("*", "x")) for p in listed) or len(listed) > _MAX_PATTERNS:
         raise AgentBackendRefused("model_list_invalid")
     return listed

@@ -18,7 +18,9 @@ import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
+from daimon.core.agent_configuration import configuration_refusal
 from daimon.core.authz import Subject
+from daimon.core.backend_refusals import refusal_card
 from daimon.core.channel_backend import (
     NO_CAPTURE,
     AgentBackendRefused,
@@ -40,6 +42,7 @@ from daimon.core.channel_backend import (
     set_channel_backend,
 )
 from daimon.core.config import TurnSettings
+from daimon.core.selfhosted_models import allowlist_patterns
 from daimon.core.stores import access_policy, mux_state, security_audit, thread_models
 from daimon.testing.db import DatabasePreflight, require_owned_sessionmaker
 from daimon.testing.factories import make_account, make_tenant
@@ -1415,3 +1418,16 @@ async def test_a_selfhosted_pick_is_refused_where_the_feature_is_off(owned):
         await gated.preview(agent, "selfhosted", "gateway/a")
     assert refused.value.reason == "model_not_selectable"
     assert await gated.selfhosted_catalog(tenant) == ()
+
+
+@pytest.mark.parametrize("patterns", [("all",), ("gateway/a", " all ")])
+def test_a_model_list_naming_all_is_refused_as_plain_words(patterns: tuple[str, ...]) -> None:
+    with pytest.raises(AgentBackendRefused) as refused:
+        allowlist_patterns(patterns)
+    assert refused.value.reason == "model_list_all", "only the choice of every model offers all"
+    line, action = refusal_card(refused.value)
+    assert "choose all models" in line and action is None
+    assert "choose all models" in configuration_refusal("model_list_all")
+    assert allowlist_patterns(("gateway/all", "all*")) == ("gateway/all", "all*"), (
+        "a name may hold it"
+    )

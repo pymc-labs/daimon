@@ -90,7 +90,7 @@ daimon tenants backend-policy apply discord <guild-id> --actor-user <admin-user-
 ```
 
 `*` matches any part of an id, and `--selfhosted-models all` offers every model
-again; a list names at least one. A model off the list is never shown or
+again; a list names at least one, and `all` is no name in it. A model off the list is never shown or
 picked, and a turn on it is refused, even for a pick saved earlier. `daimon tenants access-policy set --clear`
 keeps a list unless you add `--drop-selfhosted-models`.
 
