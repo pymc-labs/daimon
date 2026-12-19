@@ -990,9 +990,10 @@ async def test_repeated_cancellation_finishes_cleanup(
             task.cancel()
             await cleaning.wait()
             task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=1)
+            assert task in done and task.cancelled()
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.shield(task)
-            assert task.cancelled(), "the caller exits while ordinary cleanup is still held"
+                task.result()
             assert not released.is_set()
             finish.set()
             await released.wait()

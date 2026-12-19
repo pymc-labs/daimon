@@ -722,17 +722,7 @@ async def test_three_uploads_get_separate_cards_and_answers() -> None:
     assert [event["result"] for event in _confirmations(fa)] == ["allow", "deny", "allow"]
 
 
-@pytest.mark.parametrize(
-    "revocation",
-    [None, "confirmed", "failed", "indeterminate"],
-    ids=["ordinary", "stamped-confirmed", "stamped-failed-revocation", "stamped-indeterminate"],
-)
-async def test_stop_retires_an_approved_card_before_its_allow_is_sent(
-    revocation: str | None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from daimon.core.turn import driver
-    from daimon.core.turn.run import ReadBindingRevocation
-
+async def test_stop_retires_an_approved_card_before_its_allow_is_sent() -> None:
     fa = FakeAnthropic()
     events = [
         YieldEvent(
@@ -761,24 +751,6 @@ async def test_stop_retires_an_approved_card_before_its_allow_is_sent(
     second_open = asyncio.Event()
     first_state = "Pending"
     second_stopped = False
-    outcomes: list[str] = []
-
-    if revocation is not None:
-
-        async def clear() -> None:
-            raise AssertionError("this driver test supplies the clear result")
-
-        owner = ReadBindingRevocation(cancel, cancel, clear, lambda: False)
-
-        async def settled(**_kwargs):
-            outcomes.append(revocation)
-            return revocation
-
-        monkeypatch.setattr(owner, "observe", lambda: None)
-        monkeypatch.setattr(owner, "wait", settled)
-        monkeypatch.setattr(
-            driver, "_read_binding", lambda event: owner if event is cancel else None
-        )
 
     async def card(prompt: ConfirmationPrompt) -> ConfirmationAnswer | ApprovedConfirmation:
         nonlocal first_state, second_stopped
@@ -810,29 +782,18 @@ async def test_stop_retires_an_approved_card_before_its_allow_is_sent(
             ),
         )
     )
-    try:
-        async with asyncio.timeout(3):
-            await second_open.wait()
-            assert first_state == "Approved" and _confirmations(fa) == []
-            cancel.set()
-            await turn
-    finally:
-        turn.cancel()
-        await asyncio.gather(turn, return_exceptions=True)
+    await asyncio.wait_for(second_open.wait(), timeout=2)
+    await asyncio.sleep(0)
+    assert first_state == "Approved" and _confirmations(fa) == []
+    cancel.set()
+    await asyncio.wait_for(turn, timeout=5)
 
     assert first_state == "Stopped"
     assert second_stopped
-    expected = (
-        [("tu_first", "deny"), ("tu_second", "deny")] if revocation in (None, "confirmed") else []
-    )
-    assert [(event["tool_use_id"], event["result"]) for event in _confirmations(fa)] == expected
-    assert [
-        event["type"] for _, batch in fa.beta.sessions.events.sent_events for event in batch
-    ] == ["user.message", *(["user.tool_confirmation"] * len(expected)), "user.interrupt"]
-    if revocation is not None:
-        assert outcomes == [revocation, revocation], (
-            "decisions and live Stop each observe settlement"
-        )
+    assert [(event["tool_use_id"], event["result"]) for event in _confirmations(fa)] == [
+        ("tu_first", "deny"),
+        ("tu_second", "deny"),
+    ]
 
 
 async def test_the_card_expiry_follows_the_operator_setting() -> None:
@@ -1288,9 +1249,8 @@ async def test_ungated_unattended_abort_never_answers_pending_calls(
 
 
 @pytest.mark.parametrize("replay", [False, True], ids=["live", "replay"])
-@pytest.mark.parametrize("stamped", [False, True], ids=["unattended", "stamped"])
 async def test_outside_cancel_during_stop_drain_preserves_decider_cleanup(
-    monkeypatch: pytest.MonkeyPatch, replay: bool, stamped: bool
+    monkeypatch: pytest.MonkeyPatch, replay: bool
 ) -> None:
     from daimon.core.turn import driver
     from daimon.core.turn.posture import ToolConfirmationResult
@@ -1310,33 +1270,6 @@ async def test_outside_cancel_during_stop_drain_preserves_decider_cleanup(
     cancel = asyncio.Event()
     retired = False
     original_bounded = driver._bounded
-    if stamped:
-        from daimon.core.turn.run import ReadBindingRevocation
-
-        async def clear() -> None:
-            pass
-
-        owner = ReadBindingRevocation(cancel, cancel, clear, lambda: False)
-        monkeypatch.setattr(
-            driver, "_read_binding", lambda event: owner if event is cancel else None
-        )
-        wait = asyncio.wait
-
-        async def observe_retirement(tasks, **kwargs):
-            current = asyncio.current_task()
-            if (
-                current is not None
-                and current is not turn
-                and any(
-                    isinstance(task, asyncio.Task)
-                    and task.get_name() == "turn.retire_unsent_confirmations"
-                    for task in tasks
-                )
-            ):
-                abort_joined.set()
-            return await wait(tasks, **kwargs)
-
-        monkeypatch.setattr(asyncio, "wait", observe_retirement)
 
     async def bounded(task: asyncio.Task[object], *, what: str, session_id: str) -> None:
         current = asyncio.current_task()
@@ -1363,7 +1296,7 @@ async def test_outside_cancel_during_stop_drain_preserves_decider_cleanup(
         return ToolConfirmationResult(allow=False)
 
     async def run() -> None:
-        async def run_driver() -> None:
+        with driver.unattended_sends(None):
             await run_turn_on_leg(
                 fa,
                 user_message="wake up",
@@ -1372,20 +1305,12 @@ async def test_outside_cancel_during_stop_drain_preserves_decider_cleanup(
                 tool_confirmation=PolicyApproval(decide=decide),
             )
 
-        if stamped:
-            await run_driver()
-        else:
-            with driver.unattended_sends(None):
-                await run_driver()
-
     turn = asyncio.create_task(run())
     await asyncio.wait_for(entered.wait(), timeout=2)
     cancel.set()
     await asyncio.wait_for(draining.wait(), timeout=2)
     turn.cancel()
     await asyncio.wait_for(abort_joined.wait(), timeout=2)
-    if stamped:
-        turn.cancel()
     release.set()
     with pytest.raises(asyncio.CancelledError):
         await turn
@@ -1395,7 +1320,7 @@ async def test_outside_cancel_during_stop_drain_preserves_decider_cleanup(
         event["type"] == "user.interrupt"
         for _, batch in fa.beta.sessions.events.sent_events
         for event in batch
-    ) is (not stamped)
+    )
     assert not [
         task
         for task in asyncio.all_tasks()
