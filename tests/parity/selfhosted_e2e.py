@@ -82,7 +82,7 @@ MODEL = "openrouter/m"
 INPUT_USD, OUTPUT_USD = Decimal(2), Decimal(10)
 """What the harness lists the model at, USD per million tokens."""
 MARKUP = Decimal("1.5")
-PLATFORM, CHANNEL, THREAD, PERSON = "slack", "C1", "1.0", "U1"
+PLATFORM, WORKSPACE, CHANNEL, THREAD, PERSON = "slack", "T1", "C1", "1.0", "U1"
 HARNESS_TOKEN = "e2e-harness-token"
 TOKEN_ENV = "DAIMON_SELFHOSTED__HARNESS_TOKEN_E2E"
 SIGNING = "offline-e2e-signing-material-32-bytes"
@@ -315,7 +315,7 @@ async def selfhosted_e2e(
     }.items():
         monkeypatch.setenv(name, value)
     async with sm() as db, db.begin():
-        tenant = await make_tenant(db, platform=PLATFORM)
+        tenant = await make_tenant(db, platform=PLATFORM, workspace_id=WORKSPACE)
         account = await make_account(db, tenant=tenant)
         await make_platform_principal(
             db, tenant=tenant, account=account, platform=PLATFORM, external_id=PERSON
