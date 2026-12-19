@@ -375,6 +375,7 @@ async def test_committed_room_is_independently_consumable(
         "receiver": "tools",
         "asker_id": ASKER,
         "asker_standing": "member",
+        "asker_platform_admin": False,
         "space_name": "north",
         "room_claim": "team",
         "viewers": (
@@ -401,6 +402,48 @@ async def test_committed_room_is_independently_consumable(
         {THREAD: GENERAL},
     )
     assert result.policy.automatic_unknown_narrow and not result.policy.automatic_facts_missing
+
+
+@pytest.mark.parametrize(
+    ("asker", "role_bits", "overwrite_bits", "expected"),
+    [
+        (ASKER, 0, 0, False),
+        (OWNER, 0, 0, True),
+        (ASKER, 8, 0, True),
+        (ASKER, 32, 0, True),
+        (ASKER, 1, 0, False),
+        (ASKER, 0, 32, False),
+    ],
+)
+async def test_certified_asker_platform_admin_uses_guild_permissions(
+    certified_room: CertifiedRoom,
+    asker: str,
+    role_bits: int,
+    overwrite_bits: int,
+    expected: bool,
+) -> None:
+    room = certified_room
+    raw = room.raw
+    parent = raw.channels[1]
+    raw = replace(
+        raw,
+        roles={**raw.roles, TEAM: VR | role_bits},
+        channels=(
+            raw.channels[0],
+            replace(
+                parent, overwrites=(*parent.overwrites, Overwrite(MEMBER, ASKER, overwrite_bits, 0))
+            ),
+            *raw.channels[2:],
+        ),
+    )
+    await room.republish(raw, _ordinary(raw))
+    candidate = await room.read(caller=replace(room.caller, asker_user_id=asker))
+    assert isinstance(candidate, EvidenceCandidate), candidate
+    async with room.outer(5) as outer:
+        confirmed = await confirm_signed_evidence(outer, candidate=candidate)
+    assert isinstance(confirmed, SignedEvidence), confirmed
+    assert candidate.facts.asker_platform_admin is expected
+    assert confirmed.asker_platform_admin is expected
 
 
 @pytest.mark.parametrize(
@@ -591,6 +634,7 @@ async def test_two_guilds_do_not_share_evidence(certified_room: CertifiedRoom) -
     [
         "bot bit",
         "role",
+        "manage server",
         "overwrite",
         "category",
         "thread parent",
@@ -615,6 +659,11 @@ async def test_complete_digest_detects_independent_changes(
         updates = {
             "bot bit": ("discord_member_facts SET is_bot=true", "user_id", NONVIEWER),
             "role": ("discord_role_facts SET permissions=0", "role_id", TEAM),
+            "manage server": (
+                "discord_role_facts SET permissions=permissions | 32",
+                "role_id",
+                TEAM,
+            ),
             "overwrite": ("discord_overwrite_facts SET deny=0", "channel_id", SMALL),
             "category": (
                 "discord_signed_evidence SET categories='{}'",
@@ -754,6 +803,7 @@ async def _set_tool(installation: CertifiedRoom, key: str, value: str | None, **
     ("case", "reason"),
     [
         ("marker", "synchronizing"),
+        ("marker with incomplete mirror", "synchronizing"),
         ("marker with deny", "policy_denied"),
         ("missing nonviewer", "audience_changed"),
         ("extra nonviewer", "audience_changed"),
@@ -773,6 +823,11 @@ async def test_mirror_compares_every_human(
         await room.write("DELETE FROM workspace_member_syncs WHERE tenant_id=:tenant")
         if case == "marker with deny":
             await _set_tool(room, "tools/read", "deny")
+        elif case == "marker with incomplete mirror":
+            await room.write(
+                "DELETE FROM workspace_members WHERE tenant_id=:tenant AND platform_user_id=:user",
+                user=NONVIEWER,
+            )
     elif case == "missing nonviewer":
         await room.write(
             "DELETE FROM workspace_members WHERE tenant_id=:tenant AND platform_user_id=:user",
@@ -1128,13 +1183,23 @@ async def test_spaces_switch_and_attachment(
         assert result == EvidenceRefused(reason)
 
 
-@pytest.mark.parametrize("case", ["permissions", "absent asker", "bot asker", "missing owner"])
+@pytest.mark.parametrize(
+    "case", ["permissions", "absent asker", "bot asker", "missing owner", "unknown role"]
+)
 async def test_every_viewer_is_counted(certified_room: CertifiedRoom, case: str) -> None:
     room = certified_room
     if case == "missing owner":
         await room.write(
             "DELETE FROM discord_member_facts WHERE tenant_id=:tenant AND user_id=:owner",
             owner=OWNER,
+        )
+        assert await room.read() == EvidenceRefused("invalid")
+        return
+    if case == "unknown role":
+        await room.write(
+            "UPDATE discord_member_facts SET role_ids=ARRAY['99'] "
+            "WHERE tenant_id=:tenant AND user_id=:asker",
+            asker=ASKER,
         )
         assert await room.read() == EvidenceRefused("invalid")
         return
