@@ -150,8 +150,10 @@ history. Writes use SQLite WAL with synchronous FULL. All runtime SQLite operati
 on a serialized worker thread; indexed terminal state makes polls independent
 of prior turns. `$HOME/sessions/<sha256(session_id)[:32]>/work` holds tool files
 and the sibling `skills/<name>` holds skills (`SKILL.md` plus files). URL skills
-are refused in v1; provide an inline bundle. Skill instructions are included in
-the model instructions. Inline skill file paths cannot escape their directory.
+are refused in v1; provide an inline bundle. The model instructions list each skill's
+name, `SKILL.md` path and description (its first prose line without one, at most 1,024
+characters); the model reads the body from the file. Inline skill file paths cannot escape
+their directory.
 
 Disconnecting a stream does not cancel a turn. Cancellation and deadlines stop
 local work, including shell process groups. On restart, a previously claimed

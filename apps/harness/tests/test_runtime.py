@@ -40,6 +40,26 @@ async def test_workspace_tools_and_skills(tmp_path: Path) -> None:
     assert (tmp_path / "skills/analysis/data.txt").read_text() == "data"
 
 
+async def test_the_prompt_lists_skills_without_their_bodies(tmp_path: Path) -> None:
+    """Each pinned skill costs its name, path and a bounded description; the model reads the
+    body from the file when it uses the skill."""
+    runtime = context(tmp_path)
+    body = "BODY-" + "x" * 5000
+    folded = "---\nname: b\ndescription: >\n  Two folded\n  lines.\nlicense: MIT\n---\n" + body
+    runtime.request.skills = [
+        InlineSkill(
+            name="a", files={"SKILL.md": f"---\nname: a\ndescription: 'Plan.'\n---\n{body}"}
+        ),
+        InlineSkill(name="b", files={"SKILL.md": folded}),
+        InlineSkill(name="c", files={"SKILL.md": f"# C\n\n{body}\nmore"}),
+    ]
+    prompt = await runtime.skills()
+    assert "BODY-" + "x" * 1019 in prompt, "a description is bounded"
+    assert "x" * 1020 not in prompt and "more" not in prompt and "license" not in prompt
+    assert f"Skill a: {tmp_path / 'skills/a/SKILL.md'}\nPlan." in prompt
+    assert "\nTwo folded lines.\n" in prompt and (tmp_path / "skills/c/SKILL.md").exists()
+
+
 async def test_bash_cwd_credentials_and_cancel(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

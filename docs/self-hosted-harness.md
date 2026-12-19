@@ -196,7 +196,8 @@ These variables of the `harness` service tune it; set one in
   once) stay in Daimon's catalog, never at a provider. A skill is up to 28 MiB and a reply's
   skills 56 MiB, unpacked; more is refused or left out. A skill is read only
   inside its workspace. Server skills are kept there too. Office skills are
-  Daimon's open copies; skill settings apply.
+  Daimon's open copies; skill settings apply. The model sees each skill's name
+  and description, and reads the rest of its `SKILL.md` when it uses it.
 - **Agent edits.** Edits reach an open thread's next message in the same harness
   session; a running reply finishes unchanged, a message sent meanwhile waits. A
   new environment, account scope or archived agent needs a new session, which

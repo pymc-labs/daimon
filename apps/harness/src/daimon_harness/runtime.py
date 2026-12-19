@@ -16,6 +16,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from itertools import takewhile
 from pathlib import Path
 from typing import Literal, cast
 from uuid import uuid4
@@ -162,6 +163,29 @@ class Video:
     media_type: str
     data_b64: str
     size: int  # decoded bytes
+
+
+SKILLS_HEADER = "Skills: before you use one, read its SKILL.md at the path given."
+SKILL_DESCRIPTION_MAX = 1024  # the longest description the Agent Skills format allows
+
+
+def skill_description(text: str) -> str:
+    """What the prompt says of a skill: its front matter `description` (a folded or literal
+    block too), else its first line of prose, bounded; never the body."""
+    lines = text.splitlines()
+    if lines[:1] == ["---"] and "---" in lines[1:]:
+        end = lines.index("---", 1)
+        front, lines = lines[1:end], lines[end + 1 :]
+        for at, line in enumerate(front):
+            if line.startswith("description:"):
+                value = line.removeprefix("description:").strip()
+                if value[:1] in (">", "|"):
+                    block = takewhile(lambda rest: rest[:1] in (" ", "\t"), front[at + 1 :])
+                    value = " ".join(rest.strip() for rest in block)
+                if value := value.strip("\"'").strip():
+                    return value[:SKILL_DESCRIPTION_MAX]
+    prose = (line.strip() for line in lines if line.strip() and not line.startswith("#"))
+    return next(prose, "")[:SKILL_DESCRIPTION_MAX]
 
 
 @dataclass
@@ -862,5 +886,9 @@ class TurnContext:
                 finally:
                     if staged.exists():
                         shutil.rmtree(staged)
-            descriptions.append(f"Skill {bundle.name}: {directory / 'SKILL.md'}\n{instructions}")
-        return "\n\n".join(descriptions)
+            descriptions.append(
+                f"Skill {bundle.name}: {directory / 'SKILL.md'}\n{skill_description(instructions)}"
+            )
+        if not descriptions:
+            return ""
+        return "\n\n".join([SKILLS_HEADER, *descriptions])
