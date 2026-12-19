@@ -107,12 +107,16 @@ async def test_old_verifiers_cannot_accept_a_new_personal_key_as_cli(tmp_path, d
     values.update(await _run(_ROOT, "issue", values))
     for tree in (old, _ROOT):
         observed = await _run(tree, "check", values)
-        assert observed["ordinary"] == [False, False], (
+        assert observed.pop("controls") == {
+            "cli": True,
+            "coding": True,
+            "operator": True,
+            "internal": True,
+        }
+        assert observed.pop("ordinary") == [False, False], (
             "ordinary verification admitted the issued key"
         )
         assert observed == {
-            "ordinary": [False, False],
-            "controls": {"cli": True, "coding": True, "operator": True, "internal": True},
             "http": [401, 401, 401, 401, 404, 503, 401, 401],
             "reserved_empty": True,
             "inventory": [True, True, False, True],
@@ -311,8 +315,15 @@ async def _child(phase: str, values: dict) -> dict:
         ordinary = [
             await verify(legacy=legacy).verify_token(bearer) is not None for legacy in (False, True)
         ]
-        if any(ordinary):
-            return {"ordinary": ordinary}
+        auth = verify()
+        controls = {}
+        if phase == "check":
+            controls = {
+                name: await auth.verify_token(token) is not None
+                for name, token in values["controls"].items()
+            }
+            if any(ordinary):
+                return {"ordinary": ordinary, "controls": controls}
         jti = UUID(values["jti"])
         async with (
             httpx.AsyncClient(
@@ -391,7 +402,6 @@ async def _child(phase: str, values: dict) -> dict:
                 success_url="https://app.example/success",
                 cancel_url="https://app.example/cancel",
             )
-            auth = verify()
             with patch.object(
                 identity_relay,
                 "build_relay_clients",
@@ -430,10 +440,7 @@ async def _child(phase: str, values: dict) -> dict:
             assert row is not None
             return {
                 "ordinary": ordinary,
-                "controls": {
-                    name: await auth.verify_token(token) is not None
-                    for name, token in values["controls"].items()
-                },
+                "controls": controls,
                 "http": [reply.status_code for reply in responses],
                 "reserved_empty": responses[5].content == b"",
                 "inventory": [
