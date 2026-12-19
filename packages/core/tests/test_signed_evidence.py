@@ -2035,6 +2035,7 @@ async def test_freeze_and_least_privilege(certified_room: CertifiedRoom) -> None
         "feature_values",
         "tenant_access_policies",
         "access_policy_revisions",
+        "selfhosted_setups",
         "discord_signed_evidence",
         "discord_gateway_lease",
         "discord_audience_state",
