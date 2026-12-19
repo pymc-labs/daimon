@@ -8,3 +8,6 @@
   version a Claude agent would get, and anyone on the team can pin that copy.
   A skill synced from a GitHub repo works the same way: Daimon keeps each version in
   its catalog, pins it on the agent, and a push or **Resync** adds the next version.
+  A skill gone from the repo is unpinned and its versions deleted, unless another
+  agent or a channel still uses it. After a convert, a resync updates the skills
+  the convert copied.

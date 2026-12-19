@@ -137,6 +137,8 @@ async def test_repo_skills_are_stored_pinned_versioned_and_unpinned(
         )
     assert (changed.updated, changed.deleted) == (1, 1)
     assert current == (SkillRef(id=pinned[0].id, version="2"),), "a is at version 2, b is unpinned"
+    held = {row.skill_id for row in await catalog.list_skills(scope)}
+    assert held == {current[0].id}, "b's versions go with it, as no other agent holds them"
     assert [(row.name, row.anthropic_latest_version, row.added_by_account_id) for row in rows] == [
         ("a", "2", account)
     ]

@@ -739,8 +739,7 @@ async def sync_agent_skills(
         if row.source_repo_url in successfully_fetched and row.name not in pending
     ]
     if selfhosted is not None:
-        # Unpin before the ledger rows go, so a failed unpin is retried with them. The
-        # catalog keeps every version, so nothing else holding a skill loses it.
+        # Unpin before the ledger rows go, so a failed unpin is retried with them.
         try:
             await selfhosted.pin(
                 add=[
@@ -767,6 +766,8 @@ async def sync_agent_skills(
             target_ma_agent_id=target_ma_agent_id,
         )
         own_agent_ids = (owner.id,) if owner is not None else ()
+    elif selfhosted is not None:
+        own_agent_ids = (selfhosted.record_id,)
     for row in orphans:
         # MA delete must succeed before the local row is removed: the row
         # intentionally survives an MA-delete failure so it is re-selected as
@@ -774,7 +775,9 @@ async def sync_agent_skills(
         # This agent's own pin goes with the skill, but another agent or a
         # channel rule still using it keeps it (and its row) so their turns
         # don't fail.
-        if row.anthropic_id is not None and selfhosted is None:
+        # On self-hosted the team's records count as users too, and the catalog's
+        # versions go with the skill.
+        if row.anthropic_id is not None:
             try:
                 async with sessionmaker() as session, session.begin():
                     outcome = await delete_skill_unless_attached(
@@ -784,6 +787,7 @@ async def sync_agent_skills(
                         detach=False,
                         own_agent_ids=own_agent_ids,
                         scope=resource_scope(tenant_id=str(tenant_id)),
+                        records=None if selfhosted is None else sessionmaker,
                     )
             except anthropic.APIStatusError as err:
                 if err.status_code == 404:
