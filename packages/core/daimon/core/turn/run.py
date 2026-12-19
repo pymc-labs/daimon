@@ -95,7 +95,7 @@ from daimon.core.stores.thread_sessions import (
     mark_dead,
     transfer_active_turn,
 )
-from daimon.core.stores.turn_origins import bind_origin_session
+from daimon.core.stores.turn_origins import bind_origin_session, revoke_origin_read_stamp
 from daimon.core.thread_models import MODEL_FALLBACK_NOTICE
 from daimon.core.tool_safety import daimon_endpoint, trusted_servers_for
 from daimon.core.turn.admission import (
@@ -2015,6 +2015,16 @@ async def run_prepared_turn_impl(
                     async with deps.sessionmaker.begin() as db:
                         await clear_binding(db)
 
+                async def revoke_reads() -> None:
+                    assert origin_id is not None
+                    assert stamped_binding is not None
+                    async with deps.sessionmaker.begin() as db:
+                        await revoke_origin_read_stamp(
+                            db,
+                            origin_id=origin_id,
+                            expected_binding=stamped_binding,
+                        )
+
                 async def finalize_stamped_binding(
                     operation: Coroutine[object, object, None],
                 ) -> None:
@@ -2026,10 +2036,10 @@ async def run_prepared_turn_impl(
                         pending.cancel()
                         log.error("turn.read_binding_cleanup_timed_out")
 
-                def start_early_clear() -> None:
+                def start_early_revoke() -> None:
                     # The watcher can retire while this supervisor waits on the database.
                     pending = asyncio.create_task(
-                        finalize_stamped_binding(unbind()),
+                        finalize_stamped_binding(revoke_reads()),
                         name="turn.read_binding_stop",
                     )
                     _PENDING_FINALIZERS.add(pending)
@@ -2037,13 +2047,13 @@ async def run_prepared_turn_impl(
 
                 async def watch_stop() -> None:
                     await attempt_cancel.wait()
-                    start_early_clear()
+                    start_early_revoke()
 
                 async def finish_stamped_binding() -> None:
                     if watcher is not None:
                         await asyncio.gather(watcher, return_exceptions=True)
-                    # The final attempt owns a separate transaction even if the early
-                    # one is still unwinding after cancellation.
+                    # The early revoke keeps the execution grant. Always clear
+                    # our binding in a separate transaction, even if it failed.
                     await finalize_stamped_binding(unbind())
 
                 try:
@@ -2120,7 +2130,7 @@ async def run_prepared_turn_impl(
                         token = READ_BINDING_OWNER.set(flags)
                         try:
                             if attempt_cancel.is_set() or cancel.is_set():
-                                start_early_clear()
+                                start_early_revoke()
                             else:
                                 watcher = asyncio.create_task(
                                     watch_stop(), name="turn.read_binding_stop_watch"

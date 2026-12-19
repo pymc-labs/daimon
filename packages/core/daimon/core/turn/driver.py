@@ -334,7 +334,7 @@ async def _refuse_blocked(
     Attendance is independent of gate capability. The normal Stop handler
     interrupts, or cleanup interrupts here on outside cancellation or failure.
     A denial resumes execution too, even on runtimes without session reads.
-    A stamped execution keeps this posture after its binding is cleared.
+    A stamped execution keeps this posture after its read stamp is revoked.
     Other attended executions send cleanup denials.
     """
     if unattended_execution.get() or (

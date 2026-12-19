@@ -86,13 +86,18 @@ _NOW = datetime(2026, 7, 28, tzinfo=UTC)
 
 
 def _admission(
-    *, account_id: uuid.UUID, agent: BetaManagedAgentsAgent, env: BetaEnvironment
+    *,
+    account_id: uuid.UUID,
+    agent: BetaManagedAgentsAgent,
+    env: BetaEnvironment,
+    memory_read_only: bool = False,
 ) -> Admission:
     return Admission(
         account_id=account_id,
         agent=agent,
         environment=env,
         config=ResolvedConfig(agent_name="daimon", environment_name="default"),
+        memory_read_only=memory_read_only,
     )
 
 
@@ -4418,7 +4423,7 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
     origin_attended: bool,
     caller_attended: bool,
 ) -> None:
-    from daimon.core._models import ThreadLease, TurnOrigin
+    from daimon.core._models import MuxOperation, ThreadLease, TurnOrigin
     from daimon.core.session_snapshot import (
         fingerprint_identity,
         fingerprint_mutable,
@@ -4739,7 +4744,11 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
     renewed: list[Lease] = []
     background: asyncio.Task[Any] | None = None
 
-    if controlled_binding or evidence_failure:
+    if (
+        controlled_binding
+        or evidence_failure
+        or (stopping and kind != "ordinary-stop" and not replacement_stop)
+    ):
 
         async def record_acquisition(store: PostgresStateStore, slot: Slot, **kwargs: Any) -> Lease:
             acquisition_attempts.append(slot)
@@ -4987,7 +4996,12 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
         ),
     )
     admission = with_invocation(
-        _admission(account_id=account.id, agent=agent, env=ma_environment()),
+        _admission(
+            account_id=account.id,
+            agent=agent,
+            env=ma_environment(),
+            memory_read_only=quiet_stop,
+        ),
         tenant.id,
         human=kind not in ("github_access_ready", "private_input_applied"),
         external_user_id="user-1",
@@ -5057,8 +5071,10 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
     entered, cleaning, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
     executing: asyncio.Task[Any] | None = None
     original_bind = run_module.bind_origin_session
+    original_revoke = run_module.revoke_origin_read_stamp
     binding_session: AsyncSession | None = None
     binding_clears: list[tuple[str, str, int]] = []
+    read_revocations: list[tuple[str, str, int]] = []
     commit_entered, commit_allowed = asyncio.Event(), asyncio.Event()
     if commit_stop:
         exit_transaction = AsyncSessionTransaction.__aexit__
@@ -5103,10 +5119,6 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
             if cancelled_during_binding:
                 assert db is binding_session, "Stop clears in the binding transaction"
             binding_clears.append(expected)
-            if kind == "stop-clear-failed" and len(binding_clears) == 1:
-                raise TimeoutError("database deadline")
-            if overlap and asyncio.current_task() is early_database_task:
-                await hold_clear(delay_unwind=True)
         stamped = await original_bind(db, **kwargs)
         if clearing:
             if kind in ("final-clear-failed", "cancel-during-binding-timeout"):
@@ -5120,7 +5132,18 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
             binding_session = db
         return stamped
 
+    async def revoke(
+        db: AsyncSession, *, origin_id: uuid.UUID, expected_binding: tuple[str, str, int]
+    ) -> None:
+        read_revocations.append(expected_binding)
+        if kind == "stop-clear-failed":
+            raise TimeoutError("database deadline")
+        if overlap and asyncio.current_task() is early_database_task:
+            await hold_clear(delay_unwind=True)
+        await original_revoke(db, origin_id=origin_id, expected_binding=expected_binding)
+
     monkeypatch.setattr(run_module, "bind_origin_session", bind)
+    monkeypatch.setattr(run_module, "revoke_origin_read_stamp", revoke)
     async with turn_origin(
         committing_sessionmaker,
         tenant_id=tenant.id,
@@ -5331,6 +5354,32 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                         commit_allowed.set()
                     else:
                         await consume_started.wait()
+                        before_stop = await read_origin()
+                        assert before_stop is not None, "Stop acts on a running origin"
+                        if not ordinary_stop:
+                            lease = replacement_lease if replacement_stop else acquisitions[0]
+                            assert lease is not None, "the stamped reply has an acquisition"
+                            stop_grant = "recovery-grant" if replacement_stop else grant
+                            expected_binding = (stop_grant, lease.holder, lease.fence)
+                            assert (
+                                before_stop.chat_session_id,
+                                before_stop.lease_holder,
+                                before_stop.lease_fence,
+                                before_stop.memory_read_only,
+                            ) == (*expected_binding, quiet_stop)
+                            assert lease.fence > 0
+                            assert before_stop.direct_mention_message_id == "trigger"
+                            assert before_stop.attended and before_stop.human_invocation
+                            if quiet_stop:
+                                assert (
+                                    await turn_origins.committed_read_stamp(
+                                        committing_sessionmaker,
+                                        origin_id=origin.id,
+                                        grant=stop_grant,
+                                        lease=lease,
+                                    )
+                                    == expected_binding
+                                )
                         if kind == "superseded-stop-replacement":
                             assert replacement_cancel is not None
                             replacement_cancel.set()
@@ -5345,35 +5394,97 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                         else:
                             await interrupt_started.wait()
                         if not ordinary_stop and not overlap:
-                            for pending in tuple(run_module._PENDING_FINALIZERS):
-                                if (
-                                    isinstance(pending, asyncio.Task)
-                                    and pending.get_name() == "turn.read_binding_stop"
-                                ):
+                            for pending in stop_tasks:
+                                if pending.get_name() == "turn.read_binding_stop":
                                     await asyncio.shield(pending)
+                        if overlap:
+                            await clear_started.wait()
                         bound = await read_origin()
                         assert bound is not None and not task.done()
                         if ordinary_stop:
                             assert (bound.chat_session_id, bound.lease_fence) == (grant, None)
-                            assert not binding_clears
-                        elif kind == "stop-clear-failed" or overlap:
-                            assert (bound.chat_session_id, bound.lease_fence) == (grant, 1)
                         else:
+                            assert bound.direct_mention_message_id == (
+                                "trigger" if kind == "stop-clear-failed" or overlap else None
+                            ), "Stop withdraws read evidence before the provider returns"
                             assert (
                                 bound.chat_session_id,
                                 bound.lease_holder,
                                 bound.lease_fence,
-                            ) == (None, None, None), (
-                                "Stop clears the binding before the provider returns"
+                                bound.memory_read_only,
+                                bound.attended,
+                                bound.human_invocation,
+                                bound.platform_message_id,
+                                bound.door_release_revision,
+                            ) == (
+                                before_stop.chat_session_id,
+                                before_stop.lease_holder,
+                                before_stop.lease_fence,
+                                before_stop.memory_read_only,
+                                before_stop.attended,
+                                before_stop.human_invocation,
+                                "trigger",
+                                7,
+                            ), "the execution binding and restrictions survive the early revoke"
+                            assert read_revocations == [expected_binding]
+                        assert not binding_clears, "final cleanup waits for execution to exit"
+                        if quiet_stop or kind == "stop":
+                            async with committing_sessionmaker() as db:
+                                active = await db.scalar(
+                                    select(ThreadLease.active).filter_by(
+                                        tenant_id=tenant.id,
+                                        platform="discord",
+                                        channel_id=lease.slot.thread.channel.channel_id,
+                                        thread_id=lease.slot.thread.thread_id,
+                                        account_id=str(account.id),
+                                    )
+                                )
+                                mapping = await get_live_thread_session(
+                                    db,
+                                    tenant_id=tenant.id,
+                                    platform="discord",
+                                    thread_id=lease.slot.thread.thread_id,
+                                    account_id=account.id,
+                                )
+                                operation = await db.get(
+                                    MuxOperation,
+                                    (tenant.id, str(account.id), f"{lease.turn_id}:cancel:0"),
+                                )
+                            assert active is not None, "the acquisition stays active during Stop"
+                            live_lease = Lease.model_validate(active)
+                            assert (
+                                live_lease.slot,
+                                live_lease.holder,
+                                live_lease.turn_id,
+                                live_lease.fence,
+                                live_lease.acquired_at,
+                            ) == (
+                                lease.slot,
+                                lease.holder,
+                                lease.turn_id,
+                                lease.fence,
+                                lease.acquired_at,
                             )
+                            assert live_lease.expires_at > datetime.now(UTC)
+                            assert mapping is not None and mapping.id == row.id
+                            assert mapping.status == "live" and mapping.effective_config is not None
+                            assert mapping.effective_config.chat_session_id == stop_grant
+                            assert (operation is None) is quiet_stop
+                            assert (
+                                await turn_origins.committed_read_stamp(
+                                    committing_sessionmaker,
+                                    origin_id=origin.id,
+                                    grant=stop_grant,
+                                    lease=lease,
+                                )
+                                is None
+                            ), "the live acquisition no longer confirms a read stamp"
                         if quiet_stop:
                             release_status.set()
                             await interrupt_started.wait()
                         if overlap:
-                            await clear_started.wait()
                             expire_early.set()
                             await clear_cancelled.wait()
-                        assert len(binding_clears) == (0 if ordinary_stop else 1)
                         release_interrupt.set()
                     outcome = await task
                     assert outcome.termination is TerminationReason.INTERRUPTED
@@ -5381,7 +5492,14 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                     if overlap:
                         assert early_database_task is not None and not early_database_task.done()
                         cleared = await read_origin()
-                        assert cleared is not None and cleared.lease_fence is None
+                        assert cleared is not None
+                        assert (
+                            cleared.chat_session_id,
+                            cleared.lease_holder,
+                            cleared.lease_fence,
+                            cleared.memory_read_only,
+                        ) == (None, None, None, None)
+                        assert cleared.direct_mention_message_id == "trigger"
             finally:
                 commit_allowed.set()
                 release_status.set()
@@ -5407,7 +5525,8 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                     replacement_lease.holder,
                     replacement_lease.fence,
                 )
-                assert binding_clears == [expected_binding, expected_binding]
+                assert read_revocations == [expected_binding]
+                assert binding_clears == [expected_binding]
         else:
             with structlog.testing.capture_logs() as logs:
                 async with asyncio.timeout(5 if clear_hangs else None):
@@ -5431,24 +5550,51 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                     entry["event"] == "turn.finalize_failed" and entry["error"] == "TimeoutError"
                     for entry in logs
                 ), "a database deadline is reported separately"
-        released = await read_origin()
-        assert released is not None
-        assert released.direct_mention_message_id == origin.direct_mention_message_id
-        assert (
-            released.chat_session_id,
-            released.lease_holder,
-            released.lease_fence,
-            released.door_release_revision,
-        ) == ((grant, released.lease_holder, 1, 7) if failed_clear else (None, None, None, 7))
-        if failed_clear:
-            assert released.lease_holder is not None
-        if stopping:
-            assert len(binding_clears) == (0 if kind == "ordinary-stop" else 2)
-            async with committing_sessionmaker() as db:
-                leases = await db.scalars(select(ThreadLease.active).filter_by(tenant_id=tenant.id))
-                assert list(leases) == [None], "the acquired lease is released"
-    await asyncio.gather(*tuple(run_module._PENDING_FINALIZERS), return_exceptions=True)
+
+        async def drain_finalizers() -> None:
+            await asyncio.gather(*tuple(run_module._PENDING_FINALIZERS), return_exceptions=True)
+            released = await read_origin()
+            assert released is not None
+            if overlap:
+                assert released == cleared, "late revoke leaves the cleared row unchanged"
+            if commit_stop:
+                assert released.direct_mention_message_id in (
+                    None,
+                    origin.direct_mention_message_id,
+                )
+            elif kind in ("stop", "stop-during-quiet-status") or replacement_stop:
+                assert released.direct_mention_message_id is None
+            else:
+                assert released.direct_mention_message_id == origin.direct_mention_message_id
+            assert released.platform_message_id == "trigger"
+            assert released.door_release_revision == 7
+            if failed_clear:
+                assert released.chat_session_id == grant
+                assert released.lease_holder is not None
+                assert released.lease_fence == 1
+            else:
+                assert (
+                    released.chat_session_id,
+                    released.lease_holder,
+                    released.lease_fence,
+                    released.memory_read_only,
+                ) == (None, None, None, None)
+            if stopping:
+                async with committing_sessionmaker() as db:
+                    leases = await db.scalars(
+                        select(ThreadLease.active).filter_by(tenant_id=tenant.id)
+                    )
+                    assert list(leases) == [None], "the acquired lease is released"
+
+        await drain_finalizers()
     if stopping:
+        if kind == "ordinary-stop":
+            assert not read_revocations and not binding_clears
+        elif not replacement_stop:
+            (lease,) = acquisitions
+            expected_binding = (grant, lease.holder, lease.fence)
+            assert read_revocations == [expected_binding]
+            assert binding_clears == [expected_binding]
         logged = {call.args[0] for call in cleanup_log.calls}
         if overlap:
             assert {"turn.read_binding_cleanup_timed_out", "turn.finalize_cancelled"} <= logged
@@ -5465,6 +5611,7 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
         or cancelled_during_binding
     ):
         assert not stop_tasks, "execution without a committed stamp starts no Stop work"
+        assert not read_revocations
     if cancel_during_cleanup:
         assert all(task.get_name() != "turn.read_binding_stop" for task in stop_tasks)
     if controlled_binding or evidence_failure or no_grant:

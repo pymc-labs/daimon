@@ -256,7 +256,9 @@ async def turn_origin(
     `platform_channel_id` and `platform_message_id` are the platform's own ids for
     where the turn's message can be read and the message itself, exactly as its API
     takes them; signed MCP caller identities name them. None when unknown.
-    `direct_mention_message_id` records a message verified at gateway ingress.
+    `direct_mention_message_id` supplies gateway-verified evidence for
+    signed reads. Stop may withdraw it. `platform_message_id` retains
+    the original message identity.
     `helper_of` is the asking turn's origin when this turn is a helper's.
     `helper_key` is a helper turn's own session key, when its agent id does not give it.
     `own_dm_reach` is the admission's decision that the turn may read a limited room its
