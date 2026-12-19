@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 import pytest
+from daimon.adapters.cli.agent_chat import get_conversation
 from daimon.adapters.cli.commands.sessions import sessions_create, sessions_get
 from daimon.adapters.cli.run import chat
 from daimon.adapters.cli.run.command import (
@@ -154,6 +155,8 @@ async def test_a_conversation_of_another_tenant_or_account_is_refused(
             )
         with pytest.raises(UserFacingError, match="was not found"):
             await chat.run_conversation(rt, conversation_id=conversation_id, user_message="x")
+        with pytest.raises(UserFacingError, match="was not found"):
+            await get_conversation(rt, conversation_id)
 
 
 async def test_ctrl_c_ends_the_turn_instead_of_leaving_it_running(

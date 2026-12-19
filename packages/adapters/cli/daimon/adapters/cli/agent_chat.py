@@ -23,6 +23,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import agent_backends
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores.agent_chat_conversations import AgentChatConversationRow
+from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.turn.deps import build_turn_deps
 from daimon.core.turn.errors import AdmissionDenied
 from mux.contracts.config import DEFAULT_BACKEND
@@ -114,9 +115,14 @@ class ChatSession(BaseModel):
 
 
 async def get_conversation(rt: CliRuntime, conversation_id: uuid.UUID) -> ChatSession:
+    """The operator's own conversation; another account's reads as missing, as for `run`."""
     async with rt.sessionmaker() as db:
         tenant_id = await discover_tenant(db)
+        principal = await get_or_create_cli_principal(
+            db, tenant_id=tenant_id, os_user=rt.settings.cli.local_user
+        )
+        await db.commit()
         row = await conversations.get(db, tenant_id=tenant_id, conversation_id=conversation_id)
-    if row is None:
+    if row is None or row.account_id != principal.account_id:
         raise UserFacingError(f"conversation {handle_of(conversation_id)} was not found")
     return ChatSession.of(row)
