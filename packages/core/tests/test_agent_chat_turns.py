@@ -528,6 +528,39 @@ async def test_a_stale_turn_and_its_follow_up_go_on_with_no_reader(
     await gone.wait()
 
 
+async def test_a_stale_turn_of_an_archived_or_stopped_conversation_is_ended_not_re_run(
+    world, db_session_factory
+) -> None:
+    stopped = Harness()
+    gone = AgentChats(world.deps, drive=stopped, heartbeat_s=timedelta(days=1).total_seconds())
+    rows = [await gone.start(world.caller, agent_name="helper", message=m) for m in "abc"]
+    await stopped.started.wait()
+    stale = datetime.now(UTC) - timedelta(minutes=5)
+    for row in rows:
+        assert row.turn_id is not None, "each turn runs"
+        key = {"tenant_id": row.tenant_id, "conversation_id": row.id}
+        async with db_session_factory.begin() as db:
+            if row is rows[0]:
+                await conversations.archive(db, **key, now=stale)
+            else:
+                await conversations.request_cancel(db, **key, now=stale)
+            if row is rows[2]:
+                await conversations.queue_next(
+                    db, **key, turn_id="t2", message="queued", now=stale
+                )
+            await conversations.heartbeat(db, **key, turn_id=row.turn_id, now=stale)
+    harness = Harness()
+    harness.release.set()
+    sweeper = AgentChats(world.deps, drive=harness)
+    assert await sweeper.reattach_stale() == 3
+    await sweeper.wait()
+    done = [await sweeper.get(r.tenant_id, r.id) for r in rows]
+    assert [r.message for r in harness.requests] == ["queued"], "only a live follow-up runs"
+    assert [(r.status, r.error) for r in done if r] == [("idle", None)] * 3
+    stopped.release.set()
+    await gone.wait()
+
+
 async def test_an_admission_error_that_is_no_refusal_ends_the_follow_up_with_a_plain_error(
     world, monkeypatch
 ) -> None:

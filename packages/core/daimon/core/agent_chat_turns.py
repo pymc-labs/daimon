@@ -849,7 +849,8 @@ class AgentChats:
         """Claim a running turn whose runner has not been seen for `stale_after`: re-run a
         self-hosted one under its own key, which the harness answers with the turn it kept
         running, while its agent is unchanged; fail any other with `RESTARTED` and start
-        the follow-up queued behind it. False when there was none to claim."""
+        the follow-up queued behind it. A turn whose conversation was archived or asked to
+        stop is ended, not re-run. False when there was none to claim."""
         now = self._clock()
         seen = row.runner_seen_at
         if (
@@ -867,10 +868,16 @@ class AgentChats:
         if claimed is None:
             return False
         profile = row.agent_revision.split("|", 1)[0]
-        if get_profile(profile).provider != "selfhosted":
+        stopped = claimed.archived_at is not None or claimed.cancel_requested
+        if stopped or get_profile(profile).provider != "selfhosted":
             async with self._deps.sessionmaker.begin() as db:
                 claimed = await conversations.finish_turn(
-                    db, **key, turn_id=row.turn_id, error=RESTARTED, cost_usd=None, now=now
+                    db,
+                    **key,
+                    turn_id=row.turn_id,
+                    error=None if stopped else RESTARTED,
+                    cost_usd=None,
+                    now=now,
                 )
         if (admitted := await self._next(claimed)) is not None:
             self._spawn(*admitted, _Quiet())
