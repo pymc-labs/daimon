@@ -112,11 +112,17 @@ def represented_execution_tools(
 
     MCP remains a separate capability. Unknown tools and permission prompts
     cannot acquire an execution mapping by resembling a known tool name. Web tools
-    map alone when the source has none of the filesystem tools.
+    map alone when the source has none of the filesystem tools. The self-hosted loop
+    runs the filesystem tools by their own names and permissions; its search follows
+    the harness's tariff, so a web tool maps to nothing there.
     """
+    names = {"bash", "read", "edit", "grep", "glob", "write"}
+    if profile.profile_id == LOOP.profile_id:
+        if any(t.kind != "builtin" or t.name not in names | {"web_search"} for t in tools):
+            raise InvalidConfig("source execution tools are not representable")
+        return tuple(tool for tool in tools if tool.name in names)
     if profile.profile_id not in (INLINE_REUSE.profile_id, PERSISTENT_WORKSPACE.profile_id):
         raise InvalidConfig("profile has no source execution mapping")
-    names = {"bash", "read", "edit", "grep", "glob", "write"}
     web_tools = (
         {"web_fetch": "url_context", "web_search": "google_search"}
         if profile.profile_id == INLINE_REUSE.profile_id
@@ -160,9 +166,12 @@ def carried_environment(profile: Profile, spec: EnvironmentSpec) -> EnvironmentS
 
     Workspace files are provider-bound and never carry. OpenAI restricts egress to
     1 to MAX_ALLOWED_HOSTS hosts. Gemini installs packages over the network at the
-    first tool call, so they carry only while egress is open.
+    first tool call, so they carry only while egress is open. The self-hosted loop
+    runs in the team's harness as it is set up: nothing carries.
     """
     if profile.profile_id not in (INLINE_REUSE.profile_id, PERSISTENT_WORKSPACE.profile_id):
+        if profile.profile_id == LOOP.profile_id:
+            return EnvironmentSpec(name=spec.name)
         raise InvalidConfig("profile has no source execution mapping")
     if spec.execution != "hosted" or spec.native_config is not None:
         return EnvironmentSpec(name=spec.name)

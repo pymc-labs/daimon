@@ -504,6 +504,24 @@ def relayed_connectors(
     return tuple(relayed)
 
 
+async def _selfhosted_template_models(
+    request: ProviderPreparationRequest, capability_preview: bool
+) -> tuple[str, ...]:
+    """The self-hosted models a capture represents: the turn's own, or every offered one for
+    a preview."""
+    from daimon.core.selfhosted_models import load_model_offer, pickable_models
+
+    revision = request.admission.backend_revision
+    if not capability_preview:
+        on_loop = revision is not None and revision.profile == LOOP.profile_id
+        return (revision.model,) if on_loop and revision.model is not None else ()
+    async with request.deps.sessionmaker() as session:
+        offer = await load_model_offer(
+            session, request.tenant_id, settings=request.deps.settings, now=request.now()
+        )
+    return pickable_models(offer, LOOP.provider)
+
+
 async def _capture_source_capabilities(
     request: ProviderPreparationRequest,
     source: BackendAgent,
@@ -559,15 +577,19 @@ async def _capture_source_capabilities(
     # row for this tenant's profile at all, matching selection's last resort.
     tenant = str(source.tenant_id)
     operator_profiles = {str(row.get("profile")) for row in rows if row.get("tenant_id") == tenant}
+    revision = request.admission.backend_revision
     rows = [
         *rows,
         *(
             row
-            for row in capture_template_rows(tenant, openai_project=request.deps.openai_project)
+            for row in capture_template_rows(
+                tenant,
+                openai_project=request.deps.openai_project,
+                selfhosted_models=await _selfhosted_template_models(request, capability_preview),
+            )
             if str(row.get("profile")) not in operator_profiles
         ),
     ]
-    revision = request.admission.backend_revision
     private = (
         request.admission.private_dm_id is not None
         or request.admission.slack_turn_context_id is not None
@@ -676,7 +698,9 @@ async def _capture_source_capabilities(
             if (
                 not source_pin_matches(source, inputs.source_pin)
                 or profile.provider != inputs.model.provider
-                or profile.skill_digest not in ("version", "content")
+                # A template carries no pinned skill of the operator's to digest.
+                or not template
+                and profile.skill_digest not in ("version", "content")
                 or not template
                 and row.get("platform") != request.platform
                 or not template
@@ -855,8 +879,12 @@ async def _capture_source_capabilities(
                 # An agent marked isolated has no Daimon tools, as Claude hides its server;
                 # its own memory stays, as Claude mounts the store (`SessionToolset`).
                 hidden = hidden | (catalogue - set(HOST_MEMORY_TOOLS))
-            if settings is not None and deployment_on_everywhere(
-                settings, "host_call_gate", request.answers_on or (request.platform,)
+            # The self-hosted loop asks before a gated call itself, as on Claude.
+            if profile.provider == LOOP.provider or (
+                settings is not None
+                and deployment_on_everywhere(
+                    settings, "host_call_gate", request.answers_on or (request.platform,)
+                )
             ):
                 carded |= gated
             permissions = {

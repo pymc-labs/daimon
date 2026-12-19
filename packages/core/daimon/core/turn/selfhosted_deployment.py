@@ -297,6 +297,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         from daimon.core.stores.channel_skills import list_channel_skills
         from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
         from daimon.core.turn.selfhosted_tools import (
+            DAIMON_MCP_SERVER,
             build_turn_tools,
             load_turn_skill_bundles,
             switched_skills,
@@ -387,10 +388,12 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             daimon_tools=toolset.daimon_tools or not isolated,
             relayed=relayed,
             # The driver compiles permissions from the original pinned spec;
-            # this builder only resolves credential-free connection fields.
+            # this builder only resolves credential-free connection fields. A Claude
+            # agent's Daimon connection is the turn's own, which the builder adds.
             mcp_servers=tuple(
                 connection.model_copy(update={"tool_policy": {}})
                 for connection in agent.spec.mcp_servers or ()
+                if connection.name != DAIMON_MCP_SERVER
             ),
             agent_skills=own_refs,
             platform_skills=platform_refs,
