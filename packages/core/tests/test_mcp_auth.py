@@ -1140,10 +1140,10 @@ async def test_confirm_door_token_in_refuses_unflushed_tokens_without_sql(
         match operation:
             case "update":
                 original.label = "changed"
-                pending, collection = original, reader.dirty
+                pending, state = original, "dirty"
             case "delete":
                 await reader.delete(original)
-                pending, collection = original, reader.deleted
+                pending, state = original, "deleted"
             case "insert":
                 pending = McpToken(
                     jti=other_jti,
@@ -1152,11 +1152,11 @@ async def test_confirm_door_token_in_refuses_unflushed_tokens_without_sql(
                     agent_id=original.agent_id,
                 )
                 reader.add(pending)
-                collection = reader.new
+                state = "new"
             case _:
                 pending = Tenant(id=uuid.uuid4(), platform="discord", external_id="other")
                 reader.add(pending)
-                collection = reader.new
+                state = "new"
         flushes = []
 
         def observe_flush(*_args):
@@ -1179,7 +1179,7 @@ async def test_confirm_door_token_in_refuses_unflushed_tokens_without_sql(
                     )
                     assert sql == []
             assert not flushes
-            assert pending in collection and reader.in_transaction()
+            assert pending in getattr(reader, state) and reader.in_transaction()
         finally:
             event.remove(reader.sync_session, "before_flush", observe_flush)
         await reader.rollback()
