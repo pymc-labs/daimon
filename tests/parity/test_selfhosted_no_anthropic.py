@@ -293,7 +293,6 @@ async def test_selfhosted_adapter_turn_enters_guard_before_dispatch(
     from daimon.adapters.slack.app import SlackApp
     from daimon.adapters.teams.app import TeamsApp
     from daimon.core.anthropic_guard import AnthropicDisabled, require_anthropic_allowed
-    from daimon.core.mux_backend import managed_agents
 
     tenant = await make_tenant(db_session, platform=platform)
     await set_channel_backend(
@@ -305,8 +304,9 @@ async def test_selfhosted_adapter_turn_enters_guard_before_dispatch(
     client = cast(AsyncAnthropic, NoAnthropic())
 
     async def probe(*_args: object, **_kwargs: object) -> None:
+        # Model calls and sessions at Anthropic are refused; agent records stay readable.
         with pytest.raises(AnthropicDisabled):
-            managed_agents(client)
+            require_anthropic_allowed()
 
     app = MagicMock()
     app.runtime = SimpleNamespace(

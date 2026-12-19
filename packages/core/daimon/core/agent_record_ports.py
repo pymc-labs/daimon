@@ -3,8 +3,9 @@
 A record is Daimon-owned when the tenant's row exists in the Daimon tables; its
 calls never reach Anthropic. Every other id keeps today's Managed Agents request.
 Only Daimon ids (`sh_`, `dm_` prefixes) are looked up, so MA calls add no reads.
-Lists and walks return both sources; with Anthropic disabled or no key they return
-Daimon only. With no key, every Managed Agents call raises `AnthropicUnconfigured`.
+Lists and walks return both sources; with no key they return Daimon only, and every
+Managed Agents call raises `AnthropicUnconfigured`. A self-hosted operation reaches agent and
+environment records like any other; its other ports refuse (`ModelGuardedManagedAgents`).
 """
 
 from __future__ import annotations
@@ -17,8 +18,9 @@ from daimon.core.agent_record_facts import agent_facts, environment_facts
 from daimon.core.anthropic_guard import (
     ANTHROPIC_UNCONFIGURED_PLACEHOLDER,
     anthropic_configured,
-    anthropic_disabled,
     require_anthropic,
+    require_anthropic_allowed,
+    require_anthropic_key,
 )
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
 from mux.contracts.ids import Page, PageRequest, ResourceRef, Revision, Scope, SkillRef
@@ -107,7 +109,7 @@ def _environment(scope: Scope, environment: Environment) -> Environment:
 
 
 def _local_only(client: AsyncAnthropic) -> bool:
-    return anthropic_disabled() or not anthropic_configured(client)
+    return not anthropic_configured(client)
 
 
 async def _merged_page[R: (Agent, Environment)](
@@ -125,7 +127,7 @@ async def _merged_page[R: (Agent, Environment)](
     resumed = cursor is not None and cursor.startswith(_DAIMON_CURSOR)
     data: tuple[R, ...] = ()
     if not _tenant_scoped(scope) or (not resumed and (cursor or not _local_only(client))):
-        require_anthropic(client)
+        require_anthropic_key(client)
         listed = await remote()
         if not _tenant_scoped(scope) or listed.has_more:
             return listed
@@ -154,7 +156,7 @@ async def _merged_walk[R: (Agent, Environment)](
     client: AsyncAnthropic,
 ) -> AsyncIterator[R]:
     if not _tenant_scoped(scope) or not _local_only(client):
-        require_anthropic(client)
+        require_anthropic_key(client)
         async for item in remote():
             yield item
     if not _tenant_scoped(scope):
@@ -211,14 +213,14 @@ class RoutedAgents(AnthropicAgents):
         return _agent(scope, await self._store.create(scope, spec, key=key))
 
     async def create(self, scope: Scope, spec: AgentSpec, *, key: str) -> Agent:
-        require_anthropic(self._ma_client)
+        require_anthropic_key(self._ma_client)
         return await super().create(scope, spec, key=key)
 
     async def retrieve(self, scope: Scope, ref: ResourceRef) -> Agent:
         local = await _local_ref(self._store, self._grant, scope, ref)
         if local is not None:
             return _agent(scope, await self._store.retrieve(scope, local))
-        require_anthropic(self._ma_client)
+        require_anthropic_key(self._ma_client)
         return await super().retrieve(scope, ref)
 
     async def retrieve_version(
@@ -229,7 +231,7 @@ class RoutedAgents(AnthropicAgents):
             stored = await self._store.retrieve_version(scope, local, version)
             facts = agent_facts(stored, tenant_id=scope.tenant_id)
             return NativeSnapshot(native=facts.model_dump(mode="json"))
-        require_anthropic(self._ma_client)
+        require_anthropic_key(self._ma_client)
         return await super().retrieve_version(scope, ref, version)
 
     async def list_versions(
@@ -237,7 +239,7 @@ class RoutedAgents(AnthropicAgents):
     ) -> Page[Agent]:
         local = await _local_ref(self._store, self._grant, scope, ref)
         if local is None:
-            require_anthropic(self._ma_client)
+            require_anthropic_key(self._ma_client)
             return await super().list_versions(scope, ref, page=page)
         listed = await self._store.list_versions(scope, local, page=page)
         return listed.model_copy(update={"data": tuple(_agent(scope, a) for a in listed.data)})
@@ -267,21 +269,21 @@ class RoutedAgents(AnthropicAgents):
                 scope, local, patch, expected=Revision(local=expected.local), key=key
             )
             return _agent(scope, updated)
-        require_anthropic(self._ma_client)
+        require_anthropic_key(self._ma_client)
         return await super().update(scope, ref, patch, expected=expected, key=key)
 
     async def archive(self, scope: Scope, ref: ResourceRef, *, key: str) -> Operation:
         local = await _local_ref(self._store, self._grant, scope, ref)
         if local is not None:
             return await self._store.archive(scope, local, key=key)
-        require_anthropic(self._ma_client)
+        require_anthropic_key(self._ma_client)
         return await super().archive(scope, ref, key=key)
 
     async def delete(self, scope: Scope, ref: ResourceRef, *, key: str) -> DeletionReceipt:
         local = await _local_ref(self._store, self._grant, scope, ref)
         if local is not None:
             return await self._store.delete(scope, local, key=key)
-        require_anthropic(self._ma_client)
+        require_anthropic_key(self._ma_client)
         return await super().delete(scope, ref, key=key)
 
     def walk(self, scope: Scope, *, filters: AgentFilter) -> AsyncIterator[Agent]:
@@ -316,14 +318,14 @@ class RoutedEnvironments(AnthropicEnvironments):
         return _environment(scope, await self._store.create(scope, spec, key=key))
 
     async def create(self, scope: Scope, spec: EnvironmentSpec, *, key: str) -> Environment:
-        require_anthropic(self._ma_client)
+        require_anthropic_key(self._ma_client)
         return await super().create(scope, spec, key=key)
 
     async def retrieve(self, scope: Scope, ref: ResourceRef) -> Environment:
         local = await _local_ref(self._store, self._grant, scope, ref)
         if local is not None:
             return _environment(scope, await self._store.retrieve(scope, local))
-        require_anthropic(self._ma_client)
+        require_anthropic_key(self._ma_client)
         return await super().retrieve(scope, ref)
 
     async def retrieve_native(self, scope: Scope, ref: ResourceRef) -> NativeSnapshot:
@@ -332,7 +334,7 @@ class RoutedEnvironments(AnthropicEnvironments):
             stored = await self._store.retrieve(scope, local)
             facts = environment_facts(stored, tenant_id=scope.tenant_id)
             return NativeSnapshot(native=facts.model_dump(mode="json"))
-        require_anthropic(self._ma_client)
+        require_anthropic_key(self._ma_client)
         return await super().retrieve_native(scope, ref)
 
     async def list(
@@ -367,21 +369,21 @@ class RoutedEnvironments(AnthropicEnvironments):
             )
             updated = await self._store.update(scope, local, patch, expected=current, key=key)
             return _environment(scope, updated)
-        require_anthropic(self._ma_client)
+        require_anthropic_key(self._ma_client)
         return await super().update(scope, ref, patch, expected=expected, key=key)
 
     async def archive(self, scope: Scope, ref: ResourceRef, *, key: str) -> Operation:
         local = await _local_ref(self._store, self._grant, scope, ref)
         if local is not None:
             return await self._store.archive(scope, local, key=key)
-        require_anthropic(self._ma_client)
+        require_anthropic_key(self._ma_client)
         return await super().archive(scope, ref, key=key)
 
     async def delete(self, scope: Scope, ref: ResourceRef, *, key: str) -> DeletionReceipt:
         local = await _local_ref(self._store, self._grant, scope, ref)
         if local is not None:
             return await self._store.delete(scope, local, key=key)
-        require_anthropic(self._ma_client)
+        require_anthropic_key(self._ma_client)
         return await super().delete(scope, ref, key=key)
 
     def walk(self, scope: Scope, *, filters: EnvironmentFilter) -> AsyncIterator[Environment]:
@@ -396,13 +398,13 @@ class RoutedEnvironments(AnthropicEnvironments):
 
 
 class RoutedResourceWalk:
-    """Agent and environment walks merge both sources.
+    """Agent and environment walks (both sources, when routed).
 
     Skills are listed through `skill_listing`, which reads Anthropic's library and Daimon's
     catalog together, so this walk carries no skill methods.
     """
 
-    def __init__(self, agents: RoutedAgents, environments: RoutedEnvironments) -> None:
+    def __init__(self, agents: AnthropicAgents, environments: AnthropicEnvironments) -> None:
         self._agents = agents
         self._environments = environments
 
@@ -415,8 +417,74 @@ class RoutedResourceWalk:
         return self._environments.walk(scope, filters=filters)
 
 
-class RecordRoutedManagedAgents(AnthropicManagedAgents):
-    """The MA backend with agent records routed; other ports refuse when Anthropic is off.
+class ModelGuardedManagedAgents(AnthropicManagedAgents):
+    """Managed Agents whose agent and environment records stay reachable in a self-hosted
+    operation; every other port (sessions, events, files, skills, models, usage) refuses."""
+
+    def __init__(
+        self,
+        client: AsyncAnthropic,
+        *,
+        authorization: ResourceAuthorization | None = None,
+        secrets: SecretResolver | None = None,
+    ) -> None:
+        super().__init__(client, authorization=authorization, secrets=secrets)
+        self._extensions[_WALK] = RoutedResourceWalk(self.agents, self.environments)
+        self._guard_session_admin = True
+
+    def _require_other_ports(self) -> None:
+        require_anthropic_allowed()
+
+    def extension[T](self, port: type[T], *, namespace: str, version: int) -> T:
+        implementation = super().extension(port, namespace=namespace, version=version)
+        if port not in _RECORD_PORTS:
+            self._require_other_ports()
+        return implementation
+
+    # The parent assigns and reads this while it is built; guard only callers after that.
+    @property
+    def session_admin(self) -> AnthropicSessionAdmin:
+        if self.__dict__.get("_guard_session_admin"):
+            self._require_other_ports()
+        return self._session_admin
+
+    @session_admin.setter
+    def session_admin(self, value: AnthropicSessionAdmin) -> None:
+        self._session_admin = value
+
+    @property
+    def sessions(self) -> Sessions:
+        self._require_other_ports()
+        return super().sessions
+
+    @property
+    def events(self) -> Events:
+        self._require_other_ports()
+        return super().events
+
+    @property
+    def artifacts(self) -> Artifacts:
+        self._require_other_ports()
+        return super().artifacts
+
+    @property
+    def skills(self) -> Skills:
+        self._require_other_ports()
+        return super().skills
+
+    @property
+    def models(self) -> Models:
+        self._require_other_ports()
+        return super().models
+
+    @property
+    def usage(self) -> Usage:
+        self._require_other_ports()
+        return super().usage
+
+
+class RecordRoutedManagedAgents(ModelGuardedManagedAgents):
+    """The MA backend with agent records routed; other ports also refuse with no key.
 
     Create Daimon-owned records with `agents.create_owned` and
     `environments.create_owned`; `create` targets Managed Agents as before.
@@ -449,51 +517,6 @@ class RecordRoutedManagedAgents(AnthropicManagedAgents):
         self._extensions[(EnvironmentReads, ENVIRONMENT_READS_NAMESPACE, 1)] = (
             self.routed_environments
         )
-        self._guard_session_admin = True
 
-    def extension[T](self, port: type[T], *, namespace: str, version: int) -> T:
-        implementation = super().extension(port, namespace=namespace, version=version)
-        if port not in _RECORD_PORTS:
-            require_anthropic(self._ma_client)
-        return implementation
-
-    # The parent assigns and reads this while it is built; guard only callers after that.
-    @property
-    def session_admin(self) -> AnthropicSessionAdmin:
-        if self.__dict__.get("_guard_session_admin"):
-            require_anthropic(self._ma_client)
-        return self._session_admin
-
-    @session_admin.setter
-    def session_admin(self, value: AnthropicSessionAdmin) -> None:
-        self._session_admin = value
-
-    @property
-    def sessions(self) -> Sessions:
+    def _require_other_ports(self) -> None:
         require_anthropic(self._ma_client)
-        return super().sessions
-
-    @property
-    def events(self) -> Events:
-        require_anthropic(self._ma_client)
-        return super().events
-
-    @property
-    def artifacts(self) -> Artifacts:
-        require_anthropic(self._ma_client)
-        return super().artifacts
-
-    @property
-    def skills(self) -> Skills:
-        require_anthropic(self._ma_client)
-        return super().skills
-
-    @property
-    def models(self) -> Models:
-        require_anthropic(self._ma_client)
-        return super().models
-
-    @property
-    def usage(self) -> Usage:
-        require_anthropic(self._ma_client)
-        return super().usage

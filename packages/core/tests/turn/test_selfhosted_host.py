@@ -12,6 +12,8 @@ from typing import cast
 
 import httpx
 import pytest
+from anthropic import AsyncAnthropic
+from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.mux_backend import owner_turn_scope
 from daimon.core.pricing import ProviderPrice
 from daimon.core.shared_threads import shared_owner
@@ -30,9 +32,22 @@ from mux.drivers.selfhosted.transport import DirectTransport
 from mux.errors import ScopeViolation
 from mux.state.lease import Slot
 from mux.state.memory import MemoryStateStore
+from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 
 from .conformance_support import ACCOUNT, TENANT, admission
 from .test_provider_dispatch import SCOPE
+
+
+def _keyless_anthropic() -> AsyncAnthropic:
+    """A keyless install's client: any request to Anthropic fails the test."""
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"Anthropic access during a self-hosted turn: {request.url}")
+
+    client = build_fake_anthropic(refuse)
+    client.api_key = ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+    return client
+
 
 PROFILE = "selfhosted.loop"
 BASE = admission().backend_revision
@@ -1097,9 +1112,9 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                         _env_file=None,
                     ),
                     sessionmaker=request.deps.sessionmaker,
-                    anthropic=ForbiddenAnthropic(),
+                    anthropic=_keyless_anthropic(),
                 )
-                # Agent listings serve the tenant's Daimon records without Anthropic.
+                # On a keyless install, agent listings serve Daimon's own records.
                 listed = await mcp_session(
                     app,
                     token=token,

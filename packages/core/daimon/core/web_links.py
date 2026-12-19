@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 import structlog
 from anthropic import AsyncAnthropic
-from daimon.core.anthropic_guard import anthropic_configured, anthropic_disabled
+from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.config import Settings, WebModuleKey, WebSettings
 from daimon.core.defaults.owned import resolve_owned_agent
 from daimon.core.features.snapshot import FeaturePlace, Sessions, place_feature_or_none
@@ -273,7 +273,7 @@ async def _assigned_agent(
     except ProviderError as miss:
         if miss.category != "not_found":
             raise
-    if anthropic_disabled() or not anthropic_configured(assignment.anthropic):
+    if not anthropic_configured(assignment.anthropic):
         return None
     return await find_agent_id_cached(
         assignment.anthropic, assignment.cache, tenant_id=place.tenant_id, name=name

@@ -12,7 +12,12 @@ from typing import TYPE_CHECKING, overload
 from uuid import uuid4
 
 from anthropic import AsyncAnthropic
-from daimon.core.anthropic_guard import AnthropicUnconfigured, require_anthropic_allowed
+from daimon.core.anthropic_guard import (
+    AnthropicUnconfigured,
+    anthropic_configured,
+    anthropic_disabled,
+    require_anthropic_allowed,
+)
 from mux.contracts.config import ConfigRevision
 from mux.contracts.events import Event
 from mux.contracts.ids import ResourceRef, Scope
@@ -205,7 +210,8 @@ def managed_agents(
 
     With `records`, agent and environment ports serve Daimon-owned records from
     the database and refuse Anthropic only for calls that reach it; `client` may
-    then be None (a keyless install).
+    then be None (a keyless install). In a self-hosted operation only agent and
+    environment records reach Anthropic (`ModelGuardedManagedAgents`).
     """
     authorization = ResourceAuthorization(scope, resources) if scope is not None else None
     if records is not None:
@@ -215,10 +221,15 @@ def managed_agents(
         return RecordRoutedManagedAgents(
             client, records=records, authorization=authorization, secrets=secrets
         )
-    require_anthropic_allowed()
     if client is None:
         raise AnthropicUnconfigured("No Anthropic key is configured on this Daimon install.")
-    return AnthropicManagedAgents(client, authorization=authorization, secrets=secrets)
+    if not anthropic_disabled():
+        return AnthropicManagedAgents(client, authorization=authorization, secrets=secrets)
+    if not anthropic_configured(client):
+        require_anthropic_allowed()
+    from daimon.core.agent_record_ports import ModelGuardedManagedAgents
+
+    return ModelGuardedManagedAgents(client, authorization=authorization, secrets=secrets)
 
 
 def resource_ref(

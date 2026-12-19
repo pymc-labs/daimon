@@ -104,6 +104,7 @@ async def thread_pick_for(
             channel_id=channel_id,
             thread_id=thread_id,
             default=default,
+            records=sessionmaker,
         )
     answering = roster.answering
     if answering is None:

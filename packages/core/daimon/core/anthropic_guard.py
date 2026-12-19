@@ -49,15 +49,21 @@ def anthropic_key_configured(api_key: str | None) -> bool:
     return api_key not in (None, "", ANTHROPIC_UNCONFIGURED_PLACEHOLDER)
 
 
-def require_anthropic(client: AsyncAnthropic | None) -> None:
-    """Refuse Managed Agents I/O in a self-hosted turn or on a keyless install."""
-    require_anthropic_allowed()
+def require_anthropic_key(client: AsyncAnthropic | None) -> None:
+    """Refuse agent and environment records at Anthropic on a keyless install. A self-hosted
+    operation reaches them like any other: they are records, not model calls."""
     if not anthropic_configured(client):
         raise AnthropicUnconfigured("No Anthropic key is configured on this Daimon install.")
 
 
+def require_anthropic(client: AsyncAnthropic | None) -> None:
+    """Refuse other Managed Agents I/O in a self-hosted operation or on a keyless install."""
+    require_anthropic_allowed()
+    require_anthropic_key(client)
+
+
 def anthropic_disabled() -> bool:
-    """Whether the current operation forbids Anthropic I/O."""
+    """Whether the current operation forbids model calls at Anthropic (a self-hosted one)."""
     return _disabled.get()
 
 
@@ -68,7 +74,9 @@ def require_anthropic_allowed() -> None:
 
 @contextmanager
 def without_anthropic() -> Iterator[None]:
-    """Inherited by child tasks; restored independently for each concurrent request."""
+    """Forbid model calls and sessions at Anthropic; agent records stay reachable.
+
+    Inherited by child tasks; restored independently for each concurrent request."""
     token = _disabled.set(True)
     try:
         yield
