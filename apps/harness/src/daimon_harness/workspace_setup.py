@@ -7,7 +7,9 @@ import json
 import os
 import signal
 import sys
+from collections.abc import Mapping
 from contextlib import suppress
+from dataclasses import asdict
 from pathlib import Path
 from secrets import token_hex
 from typing import cast
@@ -26,6 +28,8 @@ from .runtime import TurnContext, Video, disk_limit, disk_note, tool_env
 REDACTED_VALUE_MIN = 8
 #: A turn's repository tokens, in the service's own session directory, for its continuation.
 TOKENS_FILE = "repository-tokens.json"
+#: A parked turn's clips, beside its tokens, for a continuation after a restart.
+CLIPS_FILE = "clips.json"
 
 
 class SetupReply(BaseModel):
@@ -91,6 +95,32 @@ def kept_tokens(context: TurnContext) -> dict[str, str]:
             return json.load(source)
     except FileNotFoundError:
         return {}
+
+
+def keep_clips(state_dir: Path, turn_id: str, videos: Mapping[str, Video]) -> None:
+    """Keep a parked turn's clips where only the service reads them, as the journal holds
+    markers, never bytes: its continuation binds them again (`kept_clips`). No clips remove
+    the file."""
+    path = state_dir / CLIPS_FILE
+    if not videos:
+        path.unlink(missing_ok=True)
+        return
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+    with os.fdopen(os.open(path, flags, 0o600), "w") as output:
+        clips = {marker: asdict(video) for marker, video in videos.items()}
+        json.dump({"turn_id": turn_id, "videos": clips}, output)
+
+
+def kept_clips(state_dir: Path, turn_id: str) -> dict[str, Video]:
+    try:
+        with os.fdopen(os.open(state_dir / CLIPS_FILE, os.O_RDONLY | os.O_NOFOLLOW)) as source:
+            kept = json.load(source)
+    except FileNotFoundError:
+        return {}
+    if kept["turn_id"] != turn_id:  # left by a turn that ended in a crash
+        return {}
+    return {marker: Video(**video) for marker, video in kept["videos"].items()}
 
 
 async def prepare_workspace(context: TurnContext, forwarder: RepositoryForwarder) -> TurnRequest:

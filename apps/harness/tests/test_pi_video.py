@@ -17,7 +17,8 @@ from mux.testing.fake_model_server import RecordedRequest, say
 from pydantic import JsonValue
 
 from .conftest import turn
-from .test_pi_turns import SETTLED, pi_loop, pi_turn, reply
+from .test_pi_approvals import CALL, asked, ended
+from .test_pi_turns import SETTLED, of, pending_action, pi_loop, pi_turn, reply
 from .test_service import stream_events
 from .test_steer import INPUT, commands, prompted, steer
 
@@ -34,6 +35,7 @@ SHARED: JsonValue = {
 PROMPTED: JsonValue = {"request": {"body": {"messages": [{"role": "user", "content": "{prompt}"}]}}}
 VIDEO_MODEL = '[[provider.model]]\nid = "up-model"\ninput = ["text", "video"]\n'
 MARKER = re.compile(r"\[video clip\.mp4 #[0-9a-f]{12}\]")
+ASK: JsonValue = {"write": "ask"}
 
 
 def videos(request: RecordedRequest) -> list[str]:
@@ -79,6 +81,32 @@ async def test_a_steered_clip_is_bound_to_the_running_turn(tmp_path, monkeypatch
         (sent,) = commands(fake, "steer")
     assert MARKER.search(str(sent["message"]))
     assert videos(server.requests[0]) == [f"data:video/mp4;base64,{B64}"]
+    assert_saved_and_never_journaled(tmp_path / "home", [e.data for e in events])
+
+
+async def test_a_turn_parked_on_an_approval_shows_its_clip_again_after_a_restart(
+    tmp_path, monkeypatch
+):
+    async with pi_loop(tmp_path, monkeypatch, extras=VIDEO_MODEL) as (client, server, fake):
+        server.script([say("Asked")])
+        tool = {"call_id": "c1", "name": "write", "arguments": CALL["arguments"]}
+        fake.script([{"expect": "prompt"}, PROMPTED, asked(), {"tool": tool}])
+        body = pi_turn(input=[{"type": "text", "text": "look"}, SHARED], tool_policy=ASK)
+        stream = asyncio.create_task(client.post("/v0/turns", json=body))
+        action = await pending_action(client)
+        stream.cancel()  # then a shutdown: the turn waits on
+        (prompt,) = commands(fake, "prompt")
+    marker = MARKER.search(str(prompt["message"]))
+    assert marker is not None and videos(server.requests[0]), "the first run showed the clip"
+    request = {"request": {"body": {"messages": [{"role": "user", "content": marker[0]}]}}}
+    async with pi_loop(tmp_path, monkeypatch, extras=VIDEO_MODEL) as (client, server, fake):
+        server.script([say("Done")])
+        fake.script([{"expect": "prompt"}, request, *reply("Done"), SETTLED])
+        decision = {"action_id": action["action_id"], "decision": "allow"}
+        assert (await client.post("/v0/turns/turn-1/actions", json=decision)).status_code == 200
+        events = await ended(client)
+    assert videos(server.requests[0]) == [f"data:video/mp4;base64,{B64}"], "shown again"
+    assert of(events, "turn_ended") == [{"outcome": "completed"}]
     assert_saved_and_never_journaled(tmp_path / "home", [e.data for e in events])
 
 

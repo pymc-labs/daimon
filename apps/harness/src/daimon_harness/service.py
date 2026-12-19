@@ -124,6 +124,8 @@ from .runtime import (
 from .storage_worker import StorageWorker
 from .workspace_archive import export_workspace, import_workspace
 from .workspace_setup import (
+    keep_clips,
+    kept_clips,
     prepare_workspace,
     resume_workspace,
     save_input_files,
@@ -937,7 +939,8 @@ class Supervisor:
                     started, _, _ = self.journal.progress(request)
                     if remaining(request, started) > 0:
                         # An undecided approval waits on: the decision continues the turn.
-                        self.parked[request.turn_id] = Waiting(request, parked)
+                        clips = kept_clips(self.state_dir(request.session_id), request.turn_id)
+                        self.parked[request.turn_id] = Waiting(request, parked, videos=clips)
                     else:
                         data: dict[str, JsonValue] = {
                             "outcome": "interrupted",
@@ -978,6 +981,10 @@ class Supervisor:
 
         cursor_file.unlink(missing_ok=True)
         sync_directory(self.journal.root)
+
+    def state_dir(self, session_id: str) -> Path:
+        """The service's own directory of a session, which tools never reach."""
+        return self.journal.root / "sessions" / session_id
 
     def resumable(self, request: TurnRequest) -> Parked | None:
         """The approval a pi turn with no process still waits on."""
@@ -1024,6 +1031,7 @@ class Supervisor:
     async def end_parked(self, waiting: Waiting, reason: str) -> None:
         self.parked.pop(waiting.request.turn_id, None)
         request = waiting.request
+        await self.io(keep_clips, self.state_dir(request.session_id), request.turn_id, {})
         data: dict[str, JsonValue] = {"outcome": "interrupted", "reason": reason}
         snapshot = await self.io(self.durable_append, request, "turn_ended", data)
         self.schedule_checkpoint(request.session_id, snapshot)
@@ -1087,12 +1095,15 @@ class Supervisor:
             await self.io(
                 self.journal.park, request, redacted, replace(parked, arguments=arguments)
             )
+            if context is not None:  # a restart before the decision keeps the turn's clips
+                await self.io(keep_clips, state_dir, request.turn_id, context.videos)
 
         async def named(request_id: str, generation_id: str) -> None:
             await self.io(self.journal.name_generation, request, request_id, generation_id)
 
         outcome = "completed"
         context: TurnContext | None = None
+        state_dir = self.state_dir(request.session_id)
         workers_stopped = False
         price: ModelPrice | None = None
         try:
@@ -1109,7 +1120,7 @@ class Supervisor:
                 credentials=credentials,
                 credential_bindings=self.credential_bindings,
                 tool_uid=uid,
-                state_dir=self.journal.root / "sessions" / request.session_id,
+                state_dir=state_dir,
                 deliver=deliver,
                 park=park,
                 named=named,
@@ -1197,6 +1208,7 @@ class Supervisor:
                         # A shutdown while parked: the turn waits on after the restart.
                         self.stops.pop(request.turn_id, None)
                         return
+                await self.io(keep_clips, state_dir, request.turn_id, {})
                 original_failure = failure
                 pending = await self.io(self.journal.pending_starts, request)
                 for started in pending.values():
@@ -1307,6 +1319,8 @@ class Supervisor:
             else:
                 saver = context
             parts = await save_input_files(saver, steer.input)
+            if context is None or context.parked_call is not None:  # a parked turn's clips
+                await self.io(keep_clips, self.state_dir(request.session_id), turn_id, saver.videos)
             taken = steer.model_copy(update={"input": parts})  # as the loop takes it
             stored = json.dumps(redact(taken.model_dump(mode="json"), saver.credentials))
             state = await self.io(self.journal.queue_input, request, steer.input_id, digest, stored)

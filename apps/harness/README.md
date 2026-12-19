@@ -592,7 +592,8 @@ pi carries no video, so a clip a person shares is saved like any file and
 leaves a marker with a fresh nonce in the prompt; for a chat-completions model
 that lists video, the relay attaches the clip to the user message holding that
 marker, at most four clips and 14,000,000 bytes a turn. The bytes never reach
-the journal.
+the journal: a turn parked on an approval keeps its clips in the service's own
+session directory until it ends, so it shows them again after a restart.
 Only a model of a chat-completions provider lists video, named or discovered,
 so any other model gets the "can't read videos" line and the saved file.
 
