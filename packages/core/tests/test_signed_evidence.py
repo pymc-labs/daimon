@@ -19,6 +19,7 @@ from daimon.core.audience_facts import AudienceChannel, AudienceMember, compute_
 from daimon.core.call_place import CallPlace
 from daimon.core.channel_visibility import (
     DISCORD_ADMINISTRATOR,
+    DISCORD_READ_HISTORY,
     DISCORD_VIEW_CHANNEL,
     DiscordOverwrite,
 )
@@ -868,6 +869,8 @@ def _channel(raw: RawFacts, channel_id: str, **updates: object) -> RawFacts:
         ("public false", "not_public"),
         ("contained", "not_internal"),
         ("mark", "not_internal"),
+        ("parent contained", "not_internal"),
+        ("parent mark", "not_internal"),
         ("narrow", "invalid"),
         ("ordinary parent absent", "not_public"),
         ("raw parent absent", "not_public"),
@@ -893,9 +896,16 @@ async def test_exact_public_destination(
         rows[THREAD] = replace(rows[THREAD], parent_id=SMALL)
     elif case == "public false":
         rows[THREAD] = replace(rows[THREAD], public_thread=False)
-    elif case in ("contained", "mark", "narrow"):
-        flag = {"contained": "contained", "mark": "team_by_mark", "narrow": "narrow"}[case]
-        rows[THREAD] = replace(rows[THREAD], facts=replace(rows[THREAD].facts, **{flag: True}))
+    elif case in ("contained", "mark", "narrow", "parent contained", "parent mark"):
+        target = GENERAL if case in ("parent contained", "parent mark") else THREAD
+        flag = {
+            "contained": "contained",
+            "mark": "team_by_mark",
+            "narrow": "narrow",
+            "parent contained": "contained",
+            "parent mark": "team_by_mark",
+        }[case]
+        rows[target] = replace(rows[target], facts=replace(rows[target].facts, **{flag: True}))
     elif case == "ordinary parent public":
         rows[GENERAL] = replace(rows[GENERAL], public_thread=True)
     else:
@@ -1250,6 +1260,7 @@ async def test_history_can_only_shrink(certified_room: CertifiedRoom, case: str)
         ("human bit", "invalid"),
         ("administrator", None),
         ("parent overwrite", "policy_denied"),
+        ("parent history only", "policy_denied"),
         ("other history", "policy_denied"),
     ],
 )
@@ -1270,8 +1281,8 @@ async def test_only_the_certified_bot_counts(
         await room.republish(room.raw, room.rows, bot=SECOND_BOT)
     else:
         target = SMALL if case == "other history" else GENERAL
-        deny_history = Overwrite(MEMBER, BOT, 0, VR)
-        raw = _channel(room.raw, target, overwrites=(deny_history,))
+        denied = DISCORD_READ_HISTORY if case == "parent history only" else VR
+        raw = _channel(room.raw, target, overwrites=(Overwrite(MEMBER, BOT, 0, denied),))
         if case == "administrator":
             raw = replace(
                 raw,
@@ -1299,6 +1310,11 @@ async def test_only_the_certified_bot_counts(
         ("other tool", None),
         ("ask", "policy_denied"),
         ("allow", None),
+        ("receiver ask", "policy_denied"),
+        ("receiver deny", "policy_denied"),
+        ("receiver ask with exact allow", "policy_denied"),
+        ("receiver deny with exact allow", "policy_denied"),
+        ("receiver allow", None),
         ("renamed", "policy_denied"),
         ("cleared rename", None),
         ("chat and routines", "policy_denied"),
@@ -1333,8 +1349,15 @@ async def test_exact_receiver_restrictions(
             "other tool": ("tools/write", "deny", {}),
             "ask": ("tools/read", "ask", {}),
             "allow": ("tools/read", "allow", {"space": space}),
+            "receiver ask": ("tools/*", "ask", {"space": space}),
+            "receiver deny": ("tools/*", "deny", {"space": space}),
+            "receiver ask with exact allow": ("tools/*", "ask", {"space": space}),
+            "receiver deny with exact allow": ("tools/*", "deny", {"space": space}),
+            "receiver allow": ("tools/*", "allow", {"space": space}),
         }[case]
         await _set_tool(room, key, value, **options)
+        if case in ("receiver ask with exact allow", "receiver deny with exact allow"):
+            await _set_tool(room, "tools/read", "allow", space=space)
     result = await room.read(operation=operation)
     if reason is not None:
         assert result == EvidenceRefused(reason)
@@ -1343,6 +1366,7 @@ async def test_exact_receiver_restrictions(
         expected = {
             "other tool": (Restriction("tools/write", "deny", "chat"),),
             "allow": (Restriction("tools/read", "allow", "chat"),),
+            "receiver allow": (Restriction("tools/*", "allow", "chat"),),
         }
         assert result.facts.restrictions == expected.get(case, ())
 
