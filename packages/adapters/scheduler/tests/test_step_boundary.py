@@ -411,7 +411,6 @@ async def test_a_failing_step_does_not_stop_the_next_tick() -> None:
             stop.set()
 
     noop: Callable[[], Awaitable[None]] = AsyncMock()
-    kwargs: dict[str, Any] = {"usage_sweep": None, "interval_s": 0.01, "stop_event": stop}
     async with asyncio.timeout(5):
         await _run_loops(
             tick=tick,
@@ -420,7 +419,9 @@ async def test_a_failing_step_does_not_stop_the_next_tick() -> None:
             privacy_sweep=noop,
             compute_sweep=noop,
             compute_task_poll=noop,
-            **kwargs,
+            usage_sweep=None,
+            interval_s=0,
+            stop_event=stop,
         )
     assert ticks == 3
 

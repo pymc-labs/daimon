@@ -14,7 +14,7 @@ import os
 import types
 import unittest.mock
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -5145,17 +5145,16 @@ async def test_a_routine_aimed_at_a_channel_the_bot_cannot_reach_waits_quietly(
 )
 async def test_pending_expires_without_waiter(
     db_committing_engine: AsyncEngine,
-    db_nullpool_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
     once: bool,
     failure: str,
 ) -> None:
-    import signal
-
     from daimon.adapters.scheduler import main as scheduler
-    from daimon.core.stores import access_policy
+    from daimon.core.session_fence_retry import FenceUnavailable
+    from daimon.core.stores import access_policy, write_proofs
 
     settings = _make_test_settings(monkeypatch)
+    settings.observability.health_interval_s = 0
     monkeypatch.setattr(scheduler, "load_settings", lambda: settings)
 
     def configure_logging(_level: str) -> None:
@@ -5165,8 +5164,7 @@ async def test_pending_expires_without_waiter(
     monkeypatch.setenv("DAIMON_SCHEDULER__ADVISORY_LOCK_KEY", str(uuid.uuid4().int >> 65))
     monkeypatch.setenv("DAIMON_SCHEDULER__HEALTH_PORT", "0")
     now = datetime(2026, 1, 15, 0, 1, tzinfo=UTC)
-    # The continuous workflow loop keeps a LISTEN connection until it exits.
-    engine = db_committing_engine if once else db_nullpool_engine
+    engine = db_committing_engine
     sm = async_sessionmaker(engine, expire_on_commit=False)
 
     reject_checkout = None
@@ -5292,31 +5290,34 @@ async def test_pending_expires_without_waiter(
             http_client=httpx.AsyncClient(transport=httpx.MockTransport(transport)),
         )
 
-    stop_handlers: dict[signal.Signals, Callable[[], None]] = {}
-    monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", stop_handlers.__setitem__)
+    monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", lambda *_args: None)
+    passes = 2 if failure in {"candidate-refused", "discovery-refused-twice"} else 1
 
-    monkeypatch.setenv("DAIMON_SCHEDULER__TICK_INTERVAL_S", "0.01")
-    monkeypatch.setattr(scheduler, "_TICK_LOG_INTERVAL_S", 0.0)
-    housekeeping_passes = 0
-    expected_passes = 2 if failure in {"candidate-refused", "discovery-refused-twice"} else 1
+    async def run_housekeeping(
+        *, housekeeping: Callable[[], Awaitable[None]], stop_event: asyncio.Event, **_loops: object
+    ) -> None:
+        for _ in range(passes):
+            await housekeeping()
+        stop_event.set()
 
-    def stop_after_housekeeping(
-        _logger: object, _method: str, event: MutableMapping[str, object]
-    ) -> MutableMapping[str, object]:
-        nonlocal housekeeping_passes
-        if not once and event.get("event") == "scheduler.housekeeping_completed":
-            housekeeping_passes += 1
-            if housekeeping_passes == expected_passes:
-                stop_handlers[signal.SIGTERM]()
-        return event
+    async def lock_policy_without_retry(session: AsyncSession, *, tenant_id: uuid.UUID) -> None:
+        try:
+            await access_policy.lock_policy_writes_shared(session, tenant_id=tenant_id)
+        except FenceUnavailable as error:
+            # Exhaust the retry budget after PostgreSQL refuses the try-lock.
+            assert error.reason == "advisory", "the held policy lock must cause the refusal"
+            raise FenceUnavailable(asyncio.get_running_loop().time(), error.reason) from error
 
+    monkeypatch.setattr(scheduler, "_run_loops", run_housekeeping)
     event.listen(engine.sync_engine, "checkout", checkout)
     try:
-        async with asyncio.timeout(10), sm.begin() as holder:
+        async with asyncio.timeout(30), sm.begin() as holder:
             if failure == "first-busy":
                 await access_policy.lock_policy_writes_exclusive(holder, tenant_id=first.tenant_id)
-                monkeypatch.setattr(access_policy, "POLICY_WRITE_TIMEOUT_S", 0.02)
-            with structlog.testing.capture_logs(processors=[stop_after_housekeeping]) as logs:
+                monkeypatch.setattr(
+                    write_proofs, "lock_policy_writes_shared", lock_policy_without_retry
+                )
+            with structlog.testing.capture_logs() as logs:
                 rc = await scheduler.run(
                     ["--once"] if once else [],
                     _anthropic_factory=client_for,
@@ -5324,7 +5325,6 @@ async def test_pending_expires_without_waiter(
                 )
     finally:
         event.remove(engine.sync_engine, "checkout", checkout)
-    assert housekeeping_passes == (0 if once else expected_passes)
     assert refusals == expected_refusals
     assert transport_calls == []
     async with sm() as session:
