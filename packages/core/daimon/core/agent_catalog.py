@@ -39,6 +39,8 @@ class CatalogModel(BaseModel):
     fast: bool = False
     # The efforts the model's profile declares; empty where it has none to set.
     efforts: tuple[Effort, ...] = ()
+    # The model can search the web (self-hosted models list it).
+    web_search: bool = False
 
 
 def provider_efforts(provider: Provider) -> tuple[Effort, ...]:

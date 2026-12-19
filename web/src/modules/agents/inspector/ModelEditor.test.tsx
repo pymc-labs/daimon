@@ -15,6 +15,7 @@ const catalog = {
     { id: "gpt-6-luna", label: "GPT-6 Luna", backend: "openai", group: "OpenAI", in_usd: 0.1, out_usd: 0.5, efforts: ["low", "medium", "high"] },
     { id: "gpt-6-plain", label: "GPT-6 Plain", backend: "selfhosted", group: "gateway", in_usd: 0.1, out_usd: 0.5 },
     { id: "gpt-6-free", label: "GPT-6 Free", backend: "selfhosted", group: "gateway", in_usd: 0, out_usd: 0 },
+    { id: "gpt-6-web", label: "GPT-6 Web", backend: "selfhosted", group: "gateway", in_usd: 1, out_usd: 2, web_search: true },
   ],
 } as Catalog
 const agent = { id: "ag_1", model: { id: "claude-opus-5-5", backend: "anthropic" } } as Agent
@@ -36,6 +37,12 @@ describe("ModelEditor", () => {
     expect(screen.getAllByRole("heading", { level: 4 }).map((h) => h.textContent), "providers in server order").toEqual(["Anthropic", "OpenAI", "gateway"])
     expect(screen.getByRole("button", { name: /GPT-6 Luna/ })).toHaveClass("border-primary")
     expect(screen.getByRole("button", { name: /Opus 5\.5/ }), "other provider not selected").not.toHaveClass("border-primary")
+  })
+
+  it("says a model can search the web after its price", () => {
+    show({ id: "gpt-6-luna", backend: "openai", speed: "standard", effort: "medium" })
+    expect(screen.getByRole("button", { name: /GPT-6 Web/ })).toHaveTextContent("$1 / $2 per M, with web search")
+    expect(screen.getByRole("button", { name: /GPT-6 Plain/ })).not.toHaveTextContent("web search")
   })
 
   it("searches the models by label or id, and shows a price line or Free", async () => {

@@ -10,7 +10,7 @@ export type Effort = "low" | "medium" | "high" | "xhigh" | "max"
 
 /** `effort` null runs the model's own default. */
 export type ModelChoice = { id: string; backend: Backend; speed: "standard" | "fast"; effort: Effort | null }
-export type CatalogModel = { id: string; label: string; backend: Backend; group: string; in_usd: number; out_usd: number; fast?: boolean; efforts?: Effort[] }
+export type CatalogModel = { id: string; label: string; backend: Backend; group: string; in_usd: number; out_usd: number; fast?: boolean; efforts?: Effort[]; web_search?: boolean }
 
 /** `agent_toolset_20260401` configs. */
 export type BuiltinTool = { name: string; enabled: boolean }

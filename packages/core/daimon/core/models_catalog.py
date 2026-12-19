@@ -126,12 +126,15 @@ def selfhosted_group(provider: str) -> str:
 
 
 def _offered_choice(model: OfferedModel, default: ModelRef | None) -> ModelChoice:
-    """A self-hosted model as listed: its catalog name and price line, grouped by provider."""
+    """A self-hosted model as listed: its catalog name and price line, grouped by provider.
+    The line says so when the model can search the web."""
     price = (
         "Free"
         if model.price_source == "free"
         else f"~${model.price.input:g} input / ${model.price.output:g} output per million tokens"
     )
+    if model.searches_web:
+        price += ", with web search"
     ref = ModelRef(provider=SELFHOSTED, id=model.id)
     return ModelChoice(
         id=model.id,
@@ -200,6 +203,7 @@ def editor_models(*, offer: ModelOffer | None, priced: Collection[str]) -> list[
                 in_usd=float(m.price.input),
                 out_usd=float(m.price.output),
                 efforts=pickable_efforts(offer, SELFHOSTED, m.id),
+                web_search=m.searches_web,
             )
             for m in selfhosted.models
         ),

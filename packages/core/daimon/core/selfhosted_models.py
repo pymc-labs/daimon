@@ -320,6 +320,11 @@ class OfferedModel:
     price_source: PriceSource
     fetched_at: datetime
 
+    @property
+    def searches_web(self) -> bool:
+        """It lists web search and prices it, as `ModelAbilities` reads it for a turn."""
+        return "web_search" in self.supports and self.price.web_search is not None
+
 
 @dataclass(frozen=True, slots=True)
 class SelfhostedOffer:

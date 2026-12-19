@@ -21,7 +21,7 @@ from daimon.core.models_catalog import (
     option_value,
     other_provider_value,
 )
-from daimon.core.pricing import AGENT_MODEL_PRICING, ProviderPrice
+from daimon.core.pricing import AGENT_MODEL_PRICING, ProviderPrice, WebSearchPrice
 from daimon.core.selfhosted_models import ModelOffer, OfferedModel, SelfhostedOffer
 from daimon.core.stores.domain import SelfHostedSetupRow, TenantBackendPolicy
 from mux.contracts.ids import ModelRef
@@ -211,6 +211,31 @@ def test_catalog_lists_self_hosted_models_from_the_tenants_offer_only() -> None:
     with pytest.raises(AgentBackendRefused):
         catalog_model("selfhosted:gateway/theirs", offer=mine)
     assert catalog_model("gateway/theirs", offer=theirs).id == "gateway/theirs"
+
+
+def test_a_selfhosted_model_that_searches_the_web_says_so_wherever_it_is_listed() -> None:
+    plain = _offer(models=("gateway/plain", "gateway/unpriced", "gateway/searches"))
+    models = {m.id: m for m in plain.selfhosted.models}  # type: ignore[union-attr]
+    searching = replace(
+        models["gateway/searches"],
+        supports=frozenset({"tools", "web_search"}),
+        price=replace(models["gateway/searches"].price, web_search=WebSearchPrice(usd=Decimal(10))),
+    )
+    listed_without_price = replace(
+        models["gateway/unpriced"], supports=frozenset({"tools", "web_search"})
+    )
+    offer = _offer_of(plain, [models["gateway/plain"], listed_without_price, searching])
+
+    price = {c.id: c.price for c in list_model_choices(offer=offer, default=None)}
+    assert price["gateway/searches"] == (
+        "~$1 input / $2 output per million tokens, with web search"
+    )
+    assert price["gateway/plain"] == "~$1 input / $2 output per million tokens"
+    assert price["gateway/unpriced"] == price["gateway/plain"], "a search with no price is not one"
+    described = {c.id: c.description for c in list_model_choices(offer=offer, default=None)}
+    assert described["gateway/searches"] == price["gateway/searches"], "the picker shows it too"
+    edited = {m.id: m.web_search for m in editor_models(offer=offer, priced=())}
+    assert edited["gateway/searches"] and not edited["gateway/plain"]
 
 
 def test_a_long_selfhosted_id_is_picked_through_its_short_option_value() -> None:
