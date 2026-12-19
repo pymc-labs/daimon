@@ -1359,6 +1359,10 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
             # tombstone that refuses a stale writer naming an erased account.
             "privacy_session_deletes",
             "erased_account",
+            # A receiver relationship survives account and tenant deletion. Confirmation
+            # removes it. An unconfirmed closure clears account_id and keeps the restricted
+            # request ID, receiver, operator and time under security_audit_days.
+            "erasure_work",
             # An imported timer's note waits for an operator to confirm it and is emptied
             # when settled; account_id is ON DELETE CASCADE, so erasing the account removes it.
             "held_timers",

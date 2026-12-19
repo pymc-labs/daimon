@@ -6,9 +6,12 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from daimon.core import retention
 from daimon.core._models import (
     DirectMessageConversation,
+    ErasureWork,
     RetentionRun,
+    SecurityAuditEvent,
     Tenant,
     ThreadSession,
     TurnOutcome,
@@ -19,17 +22,21 @@ from daimon.core.config import Settings, load_settings
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.retention import sweep
+from daimon.core.stores import erasure_work, security_audit
 from daimon.core.stores import retention as retention_store
 from daimon.testing.factories import (
     make_account,
     make_dm_conversation,
+    make_security_audit_event,
     make_tenant,
     make_web_person,
 )
 from sqlalchemy import select, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 NOW = datetime(2026, 6, 1, tzinfo=UTC)
+CUTOFF = datetime(2026, 3, 3, tzinfo=UTC)
 
 
 @pytest.fixture
@@ -37,6 +44,7 @@ def settings(monkeypatch: pytest.MonkeyPatch) -> Settings:
     monkeypatch.setenv("DAIMON_DATABASE__URL", "postgresql+asyncpg://u:p@h:5432/d")
     monkeypatch.setenv("DAIMON_ANTHROPIC__API_KEY", "sk-test")
     monkeypatch.setenv("DAIMON_FEATURES__CONVERSATION_RETENTION", "30")
+    monkeypatch.setenv("DAIMON_RETENTION__SECURITY_AUDIT_DAYS", "90")
     return load_settings(_env_file=None)
 
 
@@ -51,6 +59,30 @@ def _mapping(
         last_turn_at=last_turn,
         active_turn_message_id="m1" if active else None,
     )
+
+
+def _receiver_work(
+    number: int,
+    *,
+    at: datetime | None = None,
+    account_id: uuid.UUID | None = None,
+    op: str = "preview",
+) -> ErasureWork:
+    return ErasureWork(
+        request_id=uuid.UUID(int=number),
+        account_id=account_id,
+        workspace="chat:workspace-1",
+        server="records",
+        issuer="example-issuer",
+        origin="https://records.example:443",
+        op=op,
+        acknowledged_by='["db-user", "operator"]' if at is not None else None,
+        acknowledged_at=at,
+    )
+
+
+async def _receiver_ids(session: AsyncSession) -> set[uuid.UUID]:
+    return set(await session.scalars(select(ErasureWork.request_id)))
 
 
 async def test_sweep_deletes_aged_records_and_keeps_fresh_ones(
@@ -68,9 +100,28 @@ async def test_sweep_deletes_aged_records_and_keeps_fresh_ones(
             _mapping(tenant.id, "recent", last_turn=NOW - timedelta(days=2), active=False),
         ]
     )
+    account = await make_account(db_session, tenant=tenant, id=uuid.UUID(int=11))
+    db_session.add_all(
+        [
+            _receiver_work(1, at=CUTOFF - timedelta(microseconds=1)),
+            _receiver_work(2, at=CUTOFF),
+            _receiver_work(3, at=CUTOFF + timedelta(microseconds=1)),
+            _receiver_work(4, account_id=account.id),
+            _receiver_work(5, account_id=uuid.UUID(int=12)),
+            _receiver_work(6, account_id=uuid.UUID(int=13), op="erase"),
+        ]
+    )
     await db_session.flush()
 
     await sweep(db_session_factory, settings, now=NOW)
+
+    assert await _receiver_ids(db_session) == {
+        uuid.UUID(int=2),
+        uuid.UUID(int=3),
+        uuid.UUID(int=4),
+        uuid.UUID(int=5),
+        uuid.UUID(int=6),
+    }, "only acknowledgement strictly before the cutoff expires"
 
     targets = set(await db_session.scalars(select(WebAudit.target)))
     assert targets == {"new"}, "admin history past 90 days goes, newer stays"
@@ -87,14 +138,25 @@ async def test_zero_keeps_records_forever(
     db_session.add(
         WebAudit(tenant_id=tenant.id, at=NOW - timedelta(days=900), action="a", target="t")
     )
+    db_session.add(_receiver_work(1, at=CUTOFF - timedelta(days=900)))
     await db_session.flush()
     kept = settings.model_copy(
-        update={"retention": settings.retention.model_copy(update={"admin_history_days": 0})}
+        update={
+            "retention": settings.retention.model_copy(
+                update={"admin_history_days": 0, "security_audit_days": 0}
+            )
+        }
     )
 
     await sweep(db_session_factory, kept, now=NOW)
 
     assert await db_session.scalar(select(WebAudit.target)) == "t", "0 turns the rule off"
+    assert await _receiver_ids(db_session) == {uuid.UUID(int=1)}, (
+        "security retention at zero keeps audits"
+    )
+
+    await sweep(db_session_factory, settings, now=NOW)
+    assert await _receiver_ids(db_session) == set(), "enabling the policy expires the old audit"
 
 
 async def test_archived_tenant_is_retired_unless_installed_again(
@@ -153,6 +215,128 @@ async def test_a_failing_rule_is_logged_and_the_others_still_run(
     runs = dict(rows.tuples().all())
     assert runs["web_audit"] is None, "a failed rule records an attempt and no success"
     assert runs["conversations"] == NOW, "a finished rule records its success"
+
+
+async def test_global_receiver_retention_batches_without_tenants(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine)
+    async with sessions.begin() as session:
+        assert await session.scalar(select(Tenant.id)) is None
+        session.add_all([_receiver_work(i, at=CUTOFF - timedelta(days=1)) for i in range(1, 6)])
+        session.add(_receiver_work(6, at=CUTOFF))
+    prune = erasure_work.prune_acknowledgements
+    counts: list[int] = []
+
+    async def record_batch(session: AsyncSession, *, older_than: datetime, limit: int) -> int:
+        removed = await prune(session, older_than=older_than, limit=limit)
+        counts.append(removed)
+        return removed
+
+    monkeypatch.setattr(retention, "BATCH", 2)
+    monkeypatch.setattr(erasure_work, "prune_acknowledgements", record_batch)
+    await sweep(sessions, settings, now=NOW)
+
+    assert counts == [2, 2, 1], "the global rule needs no tenant and commits bounded batches"
+    async with sessions() as session:
+        assert await _receiver_ids(session) == {uuid.UUID(int=6)}
+        with pytest.raises(ValueError, match=r"^older_than must include a timezone$"):
+            await prune(session, older_than=CUTOFF.replace(tzinfo=None), limit=2)
+
+
+@pytest.mark.parametrize("failure", ["global", "tenant", "both"])
+async def test_security_retention_preserves_committed_progress_and_retries(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine)
+    old = CUTOFF - timedelta(days=1)
+    async with sessions.begin() as session:
+        tenant = await make_tenant(session, id=uuid.UUID(int=11), workspace_id="home")
+        await make_security_audit_event(session, tenant_id=tenant.id, occurred_at=old)
+        session.add(WebAudit(tenant_id=tenant.id, at=old, action="a", target="old"))
+        session.add_all([_receiver_work(i, at=old) for i in (1, 2, 3)])
+
+    prune_global = erasure_work.prune_acknowledgements
+    earlier_batch_visible: set[uuid.UUID] | None = None
+
+    async def break_later_batch(session: AsyncSession, *, older_than: datetime, limit: int) -> int:
+        nonlocal earlier_batch_visible
+        async with sessions() as observer:
+            remaining = await _receiver_ids(observer)
+        if remaining == {uuid.UUID(int=3)}:
+            earlier_batch_visible = remaining
+            raise RuntimeError("controlled global failure")
+        return await prune_global(session, older_than=older_than, limit=limit)
+
+    async def break_tenant(*_: object, **__: object) -> int:
+        raise RuntimeError("controlled tenant failure")
+
+    monkeypatch.setattr(retention, "BATCH", 2)
+    with monkeypatch.context() as patch:
+        if failure in ("global", "both"):
+            patch.setattr(erasure_work, "prune_acknowledgements", break_later_batch)
+        if failure in ("tenant", "both"):
+            patch.setattr(security_audit, "prune_events", break_tenant)
+        with capture_logs() as events:
+            await sweep(sessions, settings, now=NOW)
+
+    global_failed = failure in ("global", "both")
+    tenant_failed = failure in ("tenant", "both")
+    remaining = {uuid.UUID(int=3)} if global_failed else set()
+    assert earlier_batch_visible == (remaining if global_failed else None)
+    logs = [event for event in events if event["event"] == "erasure_acknowledgements.deleted"]
+    assert logs == [
+        {
+            "event": "erasure_acknowledgements.deleted",
+            "log_level": "info",
+            "count": 2 if global_failed else 3,
+            "days": 90,
+        }
+    ]
+    reason = {
+        "global": "Receiver acknowledgement retention failed",
+        "tenant": "1 tenants failed",
+        "both": "1 tenants failed. Receiver acknowledgement retention failed",
+    }[failure]
+    assert [event for event in events if event["event"] == "retention.rule_incomplete"] == [
+        {
+            "event": "retention.rule_incomplete",
+            "log_level": "warning",
+            "rule": "security_audit",
+            "reason": reason,
+        }
+    ]
+    assert not any(event["event"] == "retention.rule_failed" for event in events)
+    assert sum(event["event"] == "retention.tenant_failed" for event in events) == int(
+        tenant_failed
+    )
+    async with sessions() as session:
+        assert await _receiver_ids(session) == remaining
+        assert (await session.scalar(select(SecurityAuditEvent.id)) is not None) is tenant_failed
+        assert await session.get(RetentionRun, "security_audit") is not None
+        assert (await session.get(RetentionRun, "security_audit")).last_success_at is None
+        assert (await session.get(RetentionRun, "web_audit")).last_success_at == NOW
+        assert await session.scalar(select(WebAudit.target)) is None
+
+    with capture_logs() as retry_events:
+        retried_at = NOW + timedelta(minutes=31)
+        await sweep(sessions, settings, now=retried_at)
+    assert [
+        event["count"]
+        for event in retry_events
+        if event["event"] == "erasure_acknowledgements.deleted"
+    ] == ([1] if global_failed else [])
+    async with sessions() as session:
+        assert await _receiver_ids(session) == set()
+        assert await session.scalar(select(SecurityAuditEvent.id)) is None
+        assert (await session.get(RetentionRun, "security_audit")).last_success_at == retried_at
 
 
 async def test_each_rule_is_due_once_a_day_across_restarts(
