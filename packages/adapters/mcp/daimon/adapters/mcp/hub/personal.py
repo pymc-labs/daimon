@@ -211,7 +211,7 @@ async def personal_login_for_grant(
     resource: PersonalResource,
     *,
     platform_user_id: str,
-    workspaces: Sequence[tuple[str, str]],
+    workspaces: Sequence[tuple[str, object]],
     previous: HubIdentity | None,
 ) -> HubIdentity | None:
     if not valid_platform_user_id(platform_user_id):

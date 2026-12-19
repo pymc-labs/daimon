@@ -25,7 +25,7 @@ from typing import Any, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
-from daimon.adapters.mcp.hub.claims import encode_hub_claims, valid_platform_user_id, workspace_name
+from daimon.adapters.mcp.hub.claims import encode_hub_claims, valid_platform_user_id
 from daimon.adapters.mcp.hub.personal import (
     BindableHubOAuthProxy,
     PersonalBinding,
@@ -53,7 +53,7 @@ async def _slack_auth_test(http: httpx.AsyncClient, token: str) -> httpx.Respons
 
 async def _personal_slack_proof(
     http: httpx.AsyncClient, *, access_token: str
-) -> tuple[str, str, str] | None:
+) -> tuple[str, str, object] | None:
     response = await _slack_auth_test(http, access_token)
     if response.status_code != 200:
         return None
@@ -71,7 +71,7 @@ async def _personal_slack_proof(
         or not valid_platform_user_id(team_id)
     ):
         return None
-    return user_id, team_id, workspace_name(proof.get("team"), team_id)
+    return user_id, team_id, proof.get("team")
 
 
 class SlackTokenVerifier(TokenVerifier):
@@ -211,7 +211,7 @@ class SlackHubProvider(BindableHubOAuthProxy):
             team_id, user_id = raw_team.get("id"), raw_user.get("id")
             if not valid_platform_user_id(team_id) or not valid_platform_user_id(user_id):
                 raise TokenError("invalid_grant", "Sign in to Daimon again.")
-            name = workspace_name(raw_team.get("name"), team_id)
+            name = raw_team.get("name")
         else:
             return await self._ordinary_claims(idp_tokens)
         identity = await personal_login_for_grant(

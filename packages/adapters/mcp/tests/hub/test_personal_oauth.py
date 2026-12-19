@@ -44,6 +44,23 @@ SLACK_GRANT = {
     "team": {"id": "T19", "name": "Workspace 19"},
     "authed_user": {"id": "U71", "access_token": "user-one", "scope": "channels:read"},
 }
+OMITTED = object()
+WORKSPACE_NAMES = [
+    ("omitted", OMITTED, "19", "T19"),
+    ("null", None, "19", "T19"),
+    ("false", False, "19", "T19"),
+    ("number", 42, "19", "T19"),
+    ("list", [], "19", "T19"),
+    ("object", {}, "19", "T19"),
+    ("empty", "", "19", "T19"),
+    ("spaces", "   ", "19", "T19"),
+    ("c0", "A\nB", "19", "T19"),
+    ("del", "A\u007fB", "19", "T19"),
+    ("c1", "A\u0085B", "19", "T19"),
+    ("literal-none", "None", "None", "None"),
+    ("preserve-spaces", "  Acme  ", "  Acme  ", "  Acme  "),
+    ("renamed", "Renamed", "Renamed", "Renamed"),
+]
 
 
 class PlatformHTTP:
@@ -444,18 +461,24 @@ async def identity_counts(sessions):
 
 
 @pytest.mark.parametrize(
-    ("platform", "url", "case"),
+    ("platform", "url", "case", "upstream_name", "expected_name"),
     [
-        ("discord", D19, "full"),
-        ("discord", D19, "later-page"),
-        ("discord", D19, "blank"),
-        ("discord", D19, "unrelated-principal"),
-        ("slack", S19, "full"),
-        ("slack", S19, "blank"),
+        ("discord", D19, "full", "Workspace 19", "Workspace 19"),
+        ("discord", D19, "later-page", "Workspace 19", "Workspace 19"),
+        ("discord", D19, "unrelated-principal", "Workspace 19", "Workspace 19"),
+        ("slack", S19, "full", "Workspace 19", "Workspace 19"),
+        *(
+            pytest.param("discord", D19, "full", name, discord, id=f"discord-{label}")
+            for label, name, discord, _ in WORKSPACE_NAMES
+        ),
+        *(
+            pytest.param("slack", S19, "full", name, slack, id=f"slack-{label}")
+            for label, name, _, slack in WORKSPACE_NAMES
+        ),
     ],
 )
 async def test_personal_resource_selects_one_workspace_from_the_login(
-    personal_app, committing_sessionmaker, platform, url, case
+    personal_app, committing_sessionmaker, platform, url, case, upstream_name, expected_name
 ):
     from daimon.adapters.mcp.hub.personal import PersonalLogin
 
@@ -463,23 +486,26 @@ async def test_personal_resource_selects_one_workspace_from_the_login(
     app, oauth, ordinary, resources = build()
     if case == "unrelated-principal":
         await change_identity(committing_sessionmaker, case)
+    if platform == "discord":
+        upstream.guilds[0].pop("name")
+        if upstream_name is not OMITTED:
+            upstream.guilds[0]["name"] = upstream_name
     if case == "later-page":
         upstream.guilds_after_1199 = upstream.guilds
         upstream.guilds = [{"id": str(i), "name": "Workspace"} for i in range(1000, 1200)]
     if platform == "slack":
+        team = {"id": "T19"}
+        if upstream_name is not OMITTED:
+            team["name"] = upstream_name
         upstream.slack_grant = {
             **SLACK_GRANT,
+            "team": team,
             "authed_user": {
                 **SLACK_GRANT["authed_user"],
                 "refresh_token": "refresh-one",
                 "expires_in": 43200,
             },
         }
-    if case == "blank":
-        if platform == "discord":
-            upstream.guilds[0]["name"] = ""
-        else:
-            upstream.slack_grant["team"] = {"id": "T19", "name": ""}
     counts = await identity_counts(committing_sessionmaker)
     async with browser(app) as client:
         client_id = await register(client, platform)
@@ -498,8 +524,7 @@ async def test_personal_resource_selects_one_workspace_from_the_login(
             "workspace_name": "Workspace 19",
         }
     )
-    if case == "blank":
-        expected = {**expected, "workspace_name": "19" if platform == "discord" else "T19"}
+    expected = {**expected, "workspace_name": expected_name}
     assert str(login_identity.tenant.account_id) == expected["account_id"]
     assert str(login_identity.tenant.tenant_id) == expected["tenant_id"]
     assert login_identity.tenant.workspace_id == expected["workspace_id"]
@@ -873,6 +898,7 @@ async def test_personal_authentication_rechecks_the_stored_identity(
     "case",
     [
         "rotates",
+        "rotates-without-name",
         "missing-guild",
         "nonmember",
         "archived",
@@ -891,13 +917,18 @@ async def test_refresh_preserves_the_authorized_resource_without_widening_it(
 
     build, upstream, _ = personal_app
     app, oauth, _, _ = build()
+    rotates = case in {"rotates", "rotates-without-name"}
     async with browser(app) as client:
         client_id = await register(client, "discord")
         tokens = await login(client, "discord", client_id, D19)
         refresh = tokens["refresh_token"]
-        if case == "rotates":
-            upstream.guilds[0]["name"] = "Renamed"
+        if rotates:
+            if case == "rotates-without-name":
+                del upstream.guilds[0]["name"]
+            else:
+                upstream.guilds[0]["name"] = "Renamed"
             upstream.guilds.append({"id": "98", "name": "Workspace 98"})
+        if case == "rotates":
             slack_id = await register(client, "slack")
             for platform, target_id, values, status, error in [
                 ("discord", client_id, (DA,), 400, INVALID_REFRESH),
@@ -940,7 +971,7 @@ async def test_refresh_preserves_the_authorized_resource_without_widening_it(
             assert response.status_code == 400 and response.json() == INVALID_TARGET
             assert upstream.refresh_calls == 0
             return
-        elif not case.endswith("-during"):
+        elif not rotates and not case.endswith("-during"):
             await change_identity(committing_sessionmaker, case)
         request = grant(client, "discord", client_id, refresh=refresh, resources=(D19,))
         if case.endswith("-during"):
@@ -963,7 +994,7 @@ async def test_refresh_preserves_the_authorized_resource_without_widening_it(
             response = pending.result()
         else:
             response = await request
-        if case != "rotates":
+        if not rotates:
             assert response.status_code == 400
             assert response.json() == INVALID_GRANT
             assert upstream.refresh_calls == (
@@ -979,7 +1010,12 @@ async def test_refresh_preserves_the_authorized_resource_without_widening_it(
             assert payload["iss"] == ROOT + "/discord" and payload["aud"] == D19
             assert payload["upstream_claims"] == {
                 **CLAIMS,
-                "tenants": [{**CLAIMS["tenants"][0], "workspace_name": "Renamed"}],
+                "tenants": [
+                    {
+                        **CLAIMS["tenants"][0],
+                        "workspace_name": "19" if case == "rotates-without-name" else "Renamed",
+                    }
+                ],
             }
         rejected = await grant(client, "discord", client_id, refresh=refresh, resources=(D19,))
         assert rejected.status_code == 400
@@ -989,11 +1025,21 @@ async def test_refresh_preserves_the_authorized_resource_without_widening_it(
 @pytest.mark.parametrize(
     ("proof", "name"),
     [
-        ({"ok": True, "user_id": "U71", "team_id": "T19", "team": "Renamed"}, "Renamed"),
-        ({"ok": True, "user_id": "U71", "team_id": "T19"}, "T19"),
-        ({"ok": True, "user_id": "U71", "team_id": "T19", "team": ""}, "T19"),
-        ({"ok": True, "user_id": "U71", "team_id": "T20"}, None),
-        ({"ok": True, "user_id": "U72", "team_id": "T19"}, None),
+        *(
+            pytest.param(
+                {
+                    "ok": True,
+                    "user_id": "U71",
+                    "team_id": "T19",
+                    **({"team": name} if name is not OMITTED else {}),
+                },
+                slack,
+                id=label,
+            )
+            for label, name, _, slack in WORKSPACE_NAMES
+        ),
+        pytest.param({"ok": True, "user_id": "U71", "team_id": "T20"}, None, id="wrong-team"),
+        pytest.param({"ok": True, "user_id": "U72", "team_id": "T19"}, None, id="wrong-user"),
         ({"ok": False}, None),
         ({"ok": True, "user_id": "U71"}, None),
         ({"ok": True, "team_id": "T19"}, None),
@@ -1136,6 +1182,15 @@ async def test_existing_hub_resource_and_callback_still_work(
         per_agent = DaimonJWTVerifier(secret=SIGNING, sessionmaker=committing_sessionmaker)
         assert await per_agent.verify_token(personal["access_token"]) is None
         if platform == "discord":
+            upstream.guilds = [{"id": "19", "name": None}]
+            fallback = await login(client, platform, client_id)
+            claims = provider.jwt_issuer.verify_token(fallback["access_token"])["upstream_claims"]
+            assert claims["tenants"][0]["workspace_name"] == "Server"
+            await change_identity(committing_sessionmaker, "member")
+            fallback = await login(client, platform, client_id)
+            claims = provider.jwt_issuer.verify_token(fallback["access_token"])["upstream_claims"]
+            assert claims["tenants"][0]["workspace_name"] == "Workspace 19"
+            await change_identity(committing_sessionmaker, "nonmember")
             upstream.guilds = [{"id": "99", "name": "Workspace 99"}]
             empty = await login(client, platform, client_id)
             assert (
@@ -1144,6 +1199,11 @@ async def test_existing_hub_resource_and_callback_still_work(
                 ]
                 == []
             )
+        else:
+            upstream.slack_grant = {**SLACK_GRANT, "team": {"id": "T19", "name": 42}}
+            fallback = await login(client, platform, client_id)
+            claims = provider.jwt_issuer.verify_token(fallback["access_token"])["upstream_claims"]
+            assert claims["tenants"][0]["workspace_name"] == "T19"
     from daimon.core.config import ArtifactPagesSettings
 
     settings = settings.model_copy(
