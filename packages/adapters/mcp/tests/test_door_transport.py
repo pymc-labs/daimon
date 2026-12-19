@@ -1,16 +1,24 @@
 """One signed request and one buffered response through a mounted receiver."""
 
+import asyncio
 import base64
 import hashlib
 import json
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime
 
 import httpx
 import jwt
 import pytest
-from daimon.adapters.mcp.door_transport import buffer_door_reply
+from daimon.adapters.mcp.door_transport import (
+    BufferedDoorReply,
+    DoorRequest,
+    buffer_door_reply,
+    parse_door_request,
+    public_door_answer,
+)
 from daimon.core.config import DoorServer
 from daimon.core.mcp_identity import IdentitySigner, ReservedAudience, generate_signing_key
 from daimon.core.mcp_rpc import MAX_RESPONSE_BYTES
@@ -50,6 +58,15 @@ PATH = "/mcp-identity/records"
 CALL = b'{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"summary","arguments":{"count":7}}}'
 LIST = b'{"jsonrpc":"2.0","id":9,"method":"tools/list"}'
 RESULT = b'{"jsonrpc":"2.0","id":9,"result":{"content":[{"type":"text","text":"28"}]}}'
+PRIVATE_RESULT = (
+    b'{"jsonrpc":"2.0","id":9,"result":{"content":[{"type":"text","text":"28","_meta":{"private":true}}],'
+    b'"structuredContent":{"count":28},"isError":false,'
+    b'"_meta":{"daimon/withheld":true,"daimon/link":"private","example/extra":7},"debug":"private"}}'
+)
+PRIVATE_ERROR = (
+    b'{"jsonrpc":"2.0","id":9,"error":{"code":-32000,"message":"read failed",'
+    b'"data":{"detail":"private"},"_meta":{"private":true}}}'
+)
 ERROR = b'{"jsonrpc":"2.0","id":9,"error":{"code":-32000,"message":"read failed"}}'
 SSE = "text/event-stream"
 JSON = "application/json"
@@ -83,6 +100,12 @@ def _sha256(text: str) -> str:
     return base64.urlsafe_b64encode(hashlib.sha256(text.encode()).digest()).decode().rstrip("=")
 
 
+def _test_signer():
+    return IdentitySigner(
+        generate_signing_key(), door_names=frozenset({"records"}), doors=(REGISTRATION,)
+    )
+
+
 @asynccontextmanager
 async def _mounted_sender(
     wire: httpx.AsyncBaseTransport,
@@ -91,25 +114,54 @@ async def _mounted_sender(
     document: Document | None = DOCUMENT,
     workspace: str = "discord:19",
     prefix: str = "",
+    receives: list[dict] | None = None,
+    missing_raw_path: bool = False,
 ):
-    signer = signer or IdentitySigner(
-        generate_signing_key(), door_names=frozenset({"records"}), doors=(REGISTRATION,)
-    )
+    signer = signer or _test_signer()
     buffered = []
 
     async def receive(request: Request) -> Response:
+        admitted = await parse_door_request(request, REGISTRATION)
+        if isinstance(admitted, BufferedDoorReply):
+            buffered.append(admitted)
+            return Response(status_code=admitted.status)
+        original = deepcopy(admitted)
         reply = await buffer_door_reply(
-            request, REGISTRATION, signer, workspace, NOW, document, transport=wire
+            admitted, REGISTRATION, signer, workspace, NOW, document, transport=wire
         )
         buffered.append(reply)
-        if reply.answer is None:
+        assert admitted == original
+        if reply.status not in (200, 202, 204):
             return Response(status_code=reply.status)
-        return JSONResponse(reply.answer, status_code=reply.status)
+        private = deepcopy(reply.answer)
+        try:
+            answer = public_door_answer(admitted, reply)
+        except ValueError as error:
+            assert str(error) == "invalid receiver response"
+            return Response(status_code=502)
+        finally:
+            assert reply.answer == private
+        if answer is None:
+            return Response(status_code=reply.status)
+        return JSONResponse(answer, status_code=reply.status)
 
     inner = Starlette(routes=[Route("/mcp-identity/{name:path}", receive, methods=["GET", "POST"])])
     mounted = Starlette(routes=[Mount(prefix, app=inner)]) if prefix else inner
+
+    async def app(scope, receive, send):
+        if missing_raw_path:
+            scope = {key: value for key, value in scope.items() if key != "raw_path"}
+
+        async def counted_receive():
+            message = await receive()
+            if receives is not None:
+                receives.append(message)
+            return message
+
+        await mounted(scope, counted_receive, send)
+
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=mounted), base_url="http://internal.example"
+        transport=httpx.ASGITransport(app=app), base_url="http://internal.example"
     ) as client:
         yield client, buffered
 
@@ -118,6 +170,33 @@ async def _mounted_sender(
     ("body", "media", "status", "expected"),
     [
         (RESULT, JSON, 200, {"result": {"content": [{"type": "text", "text": "28"}]}}),
+        (
+            b'{"jsonrpc":"2.0","id":9,"result":{"content":[]}}',
+            JSON,
+            200,
+            {"result": {"content": []}},
+        ),
+        (
+            PRIVATE_RESULT,
+            JSON,
+            200,
+            {
+                "result": {
+                    "content": [{"type": "text", "text": "28"}],
+                    "structuredContent": {"count": 28},
+                    "isError": False,
+                }
+            },
+        ),
+        (PRIVATE_ERROR, JSON, 200, {"error": {"code": -32000, "message": "read failed"}}),
+        (
+            b"data: " + PRIVATE_ERROR + b"\n\n",
+            SSE,
+            200,
+            {"error": {"code": -32000, "message": "read failed"}},
+        ),
+        (b'{"jsonrpc":"2.0","id":9,"result":{"debug":"private"}}', JSON, 502, None),
+        (b'{"jsonrpc":"2.0","id":9,"result":{"content":[]},"extra":null}', JSON, 502, None),
         (ERROR, JSON, 200, {"error": {"code": -32000, "message": "read failed"}}),
         (
             b":comment\r\n\r\ndata: " + RESULT + b"\r\n\r\n",
@@ -145,6 +224,12 @@ async def _mounted_sender(
     ],
     ids=[
         "result",
+        "empty-content",
+        "public-result",
+        "public-error",
+        "public-error-event",
+        "missing-content",
+        "extra-envelope-member",
         "error",
         "crlf-event",
         "multiline-event",
@@ -162,18 +247,24 @@ async def _mounted_sender(
     ],
 )
 async def test_only_one_complete_matching_response_is_buffered(body, media, status, expected):
+    attempts = []
+
     def respond(request: httpx.Request) -> httpx.Response:
+        attempts.append(request)
         assert (request.method, str(request.url)) == ("POST", "https://records.example/mcp")
         return httpx.Response(200, content=body, headers={"content-type": media})
 
     async with _mounted_sender(httpx.MockTransport(respond)) as (client, buffered):
         response = await client.post(PATH, content=CALL)
+    assert len(attempts) == 1
     assert response.status_code == status
     if expected is None:
         assert response.content == b""
     else:
         assert response.json() == {"jsonrpc": "2.0", "id": 9, **expected}
         assert buffered[0].audience == AUDIENCE
+        if media == JSON:
+            assert buffered[0].answer == json.loads(body)
 
 
 @pytest.mark.parametrize(
@@ -184,6 +275,10 @@ async def test_only_one_complete_matching_response_is_buffered(body, media, stat
         ("POST", "/mcp-identity/%72ecords", CALL, 503),
         ("POST", "/mcp-identity/other", CALL, 503),
         ("GET", PATH, CALL, 503),
+        ("POST", PATH, b"\xff", 400),
+        ("POST", PATH, b'{"jsonrpc":"2.0","method":"ping"}', 400),
+        ("POST", PATH, b'{"jsonrpc":"2.0","id":null,"method":"ping"}', 400),
+        ("POST", PATH, b'{"jsonrpc":"2.0","id":9,"method":"notifications/initialized"}', 400),
         ("POST", PATH, b'[{"jsonrpc":"2.0","id":9,"method":"ping"}]', 400),
         ("POST", PATH, b'{"jsonrpc":"2.0","id":9,"id":10,"method":"ping"}', 400),
         ("POST", PATH, b'{"jsonrpc":"2.0","id":true,"method":"ping"}', 400),
@@ -198,6 +293,7 @@ async def test_only_one_complete_matching_response_is_buffered(body, media, stat
         ("POST", PATH, CALL.replace(b'"count":7', b'"count":7,"count":8'), 400),
         ("POST", PATH, CALL.replace(b'"arguments":{"count":7}', b'"arguments":[]'), 400),
         ("POST", PATH, CALL.replace(b'"arguments":{"count":7}', b'"_meta":{}'), 400),
+        ("POST", PATH, CALL.replace(b'"arguments":{"count":7}', b'"_meta":null'), 400),
         ("POST", PATH, CALL.replace(b'"summary"', b'"rewrite"'), 403),
         ("POST", PATH, CALL.replace(b'"summary"', b'"undeclared"'), 403),
         ("POST", PATH, b" " * (MAX_RESPONSE_BYTES + 1), 413),
@@ -218,6 +314,10 @@ async def test_only_one_complete_matching_response_is_buffered(body, media, stat
         "encoded-alias",
         "wrong-name",
         "get",
+        "invalid-utf8",
+        "missing-id",
+        "null-id",
+        "notification-with-id",
         "batch",
         "duplicate-id",
         "boolean-id",
@@ -227,6 +327,7 @@ async def test_only_one_complete_matching_response_is_buffered(body, media, stat
         "duplicate-argument",
         "array-arguments",
         "caller-metadata",
+        "null-caller-metadata",
         "declared-write",
         "undeclared-tool",
         "body-too-large",
@@ -234,12 +335,98 @@ async def test_only_one_complete_matching_response_is_buffered(body, media, stat
         "signed-body-too-large",
     ],
 )
-async def test_unacceptable_requests_never_reach_the_receiver(method, path, body, status):
+async def test_unacceptable_requests_never_reach_the_receiver(
+    method, path, body, status, monkeypatch
+):
+    signatures = []
+    signer = _test_signer()
+    actual_sign = signer.door_token
+
+    def sign(*args):
+        signatures.append(True)
+        return actual_sign(*args)
+
+    monkeypatch.setattr(signer, "door_token", sign)
+    receives = []
     async with _mounted_sender(
-        httpx.MockTransport(lambda _: pytest.fail("the receiver was contacted"))
-    ) as (client, _):
-        response = await client.request(method, path, content=body)
+        httpx.MockTransport(lambda _: pytest.fail("the receiver was contacted")),
+        receives=receives,
+        signer=signer,
+    ) as (client, buffered):
+        with capture_logs() as logs:
+            response = await client.request(method, path, content=body)
     assert (response.status_code, response.content) == (status, b"")
+    assert buffered[0].status == status
+    signed_oversize = status == 413 and len(body) <= MAX_RESPONSE_BYTES
+    assert len(signatures) == int(signed_oversize)
+    assert not logs
+    if status == 503 or len(body) > MAX_RESPONSE_BYTES:
+        assert receives == []
+
+
+async def test_missing_raw_path_is_refused_before_receiving(monkeypatch):
+    signer = _test_signer()
+    monkeypatch.setattr(signer, "door_token", lambda *_: pytest.fail("signed"))
+    receives = []
+    async with _mounted_sender(
+        httpx.MockTransport(lambda _: pytest.fail("sent")),
+        receives=receives,
+        missing_raw_path=True,
+        signer=signer,
+    ) as (client, _):
+        response = await client.post(PATH, content=CALL)
+    assert (response.status_code, response.content, receives) == (503, b"", [])
+
+
+async def test_streamed_size_is_capped_without_declared_length(monkeypatch):
+    signer = _test_signer()
+    monkeypatch.setattr(signer, "door_token", lambda *_: pytest.fail("signed"))
+    receives = []
+
+    async def chunks():
+        yield CALL + b" " * (1_048_576 - len(CALL))
+        yield b" "
+
+    async with _mounted_sender(
+        httpx.MockTransport(lambda _: pytest.fail("sent")), receives=receives, signer=signer
+    ) as (client, _):
+        response = await client.post(PATH, content=chunks())
+    assert (response.status_code, response.content) == (413, b"")
+    assert [len(message["body"]) for message in receives] == [1_048_576, 1]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        (b"", {}),
+        (b',"arguments":null', {}),
+        (
+            b',"arguments":{"nested":[{"count":7,"_meta":{"x":1}}]}',
+            {"nested": [{"count": 7, "_meta": {"x": 1}}]},
+        ),
+    ],
+    ids=["omitted", "null", "nested"],
+)
+async def test_chunked_request_keeps_admitted_arguments(arguments, expected):
+    async def chunks():
+        yield b'{"jsonrpc":"2.0","id":"9","method":"tools/call",'
+        yield b'"params":{"name":"summary"' + arguments + b"}}"
+
+    def respond(request):
+        assert json.loads(request.content)["params"] == {
+            "name": "summary",
+            "arguments": expected,
+            "_meta": {"daimon/audience": AUDIENCE},
+        }
+        return httpx.Response(
+            200, content=RESULT.replace(b'"id":9', b'"id":"9"'), headers={"content-type": JSON}
+        )
+
+    receives = []
+    async with _mounted_sender(httpx.MockTransport(respond), receives=receives) as (client, _):
+        response = await client.post(PATH, content=chunks())
+    assert (response.status_code, response.content) == (200, RESULT.replace(b'"id":9', b'"id":"9"'))
+    assert len(receives) == 3  # Two payload chunks and ASGI's end-of-body message.
 
 
 @pytest.mark.parametrize(
@@ -304,6 +491,7 @@ async def test_receiver_disconnect_discards_an_incomplete_answer() -> None:
             200,
             ["summary"],
         ),
+        ({"tools": []}, 200, []),
         ({"tools": [], "nextCursor": "more"}, 502, []),
         ({"tools": [{"name": "summary"}, {"name": "summary"}]}, 502, []),
     ],
@@ -323,6 +511,8 @@ async def test_a_catalogue_is_complete_and_exposes_only_declared_reads(body, sta
             b'{"jsonrpc":"2.0","id":9,"result":{"tools":'
             b'[{"name":"summary","inputSchema":{"type":"object"}}]}}'
         )
+    elif status == 200:
+        assert response.content == b'{"jsonrpc":"2.0","id":9,"result":{"tools":[]}}'
     else:
         assert response.content == b""
 
@@ -333,7 +523,12 @@ async def test_a_catalogue_is_complete_and_exposes_only_declared_reads(body, sta
         (httpx.Response(302, headers={"location": "https://other.example/mcp"}), None, 502),
         (httpx.Response(200, headers={"mcp-session-id": "foreign"}, json={}), None, 502),
         (httpx.Response(200, headers={"content-encoding": "gzip"}), None, 502),
+        (httpx.Response(200), "2024-11-05", 200),
+        (httpx.Response(200), "2025-03-26", 200),
+        (httpx.Response(202), "2025-06-18", 202),
+        (httpx.Response(204), "2025-11-25", 204),
         (httpx.Response(204), None, 204),
+        (httpx.Response(500), None, 502),
         (httpx.Response(202, content=b"unexpected"), None, 502),
         (httpx.Response(204), "invalid", 400),
     ],
@@ -344,7 +539,14 @@ async def test_notification_only_accepts_stateless_empty_acknowledgement(
     sent = []
 
     def respond(request: httpx.Request) -> httpx.Response:
-        sent.append((request.method, str(request.url), json.loads(request.content)))
+        sent.append(
+            (
+                request.method,
+                str(request.url),
+                json.loads(request.content),
+                request.headers["mcp-protocol-version"],
+            )
+        )
         return response
 
     async with _mounted_sender(httpx.MockTransport(respond), document=None) as (client, _):
@@ -362,6 +564,7 @@ async def test_notification_only_accepts_stateless_empty_acknowledgement(
                 "POST",
                 "https://records.example/mcp",
                 {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                protocol if protocol is not None else "2025-06-18",
             )
         ]
     )
@@ -402,7 +605,11 @@ async def test_registered_signer_and_mounted_receiver_agree_on_exact_claims():
 
     mounted = Starlette(routes=[Route("/mcp", receive, methods=["POST"])])
     out = httpx.ASGITransport(app=mounted)
-    async with _mounted_sender(out, signer=signer, prefix="/edge") as (client, buffered):
+    receives = []
+    async with _mounted_sender(out, signer=signer, prefix="/edge", receives=receives) as (
+        client,
+        buffered,
+    ):
         with capture_logs() as logs:
             for _ in range(2):
                 response = await client.post(
@@ -413,10 +620,19 @@ async def test_registered_signer_and_mounted_receiver_agree_on_exact_claims():
                         "cookie": "private=value",
                         "forwarded": "host=other.example;proto=http",
                         "x-forwarded-host": "other.example",
+                        "mcp-session-id": "foreign",
+                        "x-example": "private",
+                        "content-type": "text/plain",
                     },
                 )
                 assert (response.status_code, response.content) == (200, RESULT)
 
+    assert [(message["body"], message["more_body"]) for message in receives] == [
+        (CALL, True),
+        (b"", False),
+        (CALL, True),
+        (b"", False),
+    ]
     ids = []
     for (authorization, envelope, headers), reply in zip(seen, buffered, strict=True):
         token = authorization.removeprefix("Bearer ")
@@ -454,7 +670,14 @@ async def test_registered_signer_and_mounted_receiver_agree_on_exact_claims():
                 "_meta": {"daimon/audience": AUDIENCE},
             },
         }
-        assert not {"cookie", "forwarded", "x-forwarded-host"} & set(headers)
+        assert authorization != "Bearer unrelated"
+        assert headers["content-type"] == "application/json"
+        assert headers["accept"] == "application/json, text/event-stream"
+        assert headers["accept-encoding"] == "identity"
+        assert headers["mcp-protocol-version"] == "2025-06-18"
+        assert not {"cookie", "forwarded", "x-forwarded-host", "mcp-session-id", "x-example"} & set(
+            headers
+        )
     assert len(set(ids)) == 2
     assert [(entry["event"], entry["call_id_digest"]) for entry in logs] == [
         ("door.read_signed", _sha256(ids[0])),
@@ -506,3 +729,428 @@ async def test_wrong_signing_workspace_or_registration_never_contacts_receiver()
         async with _mounted_sender(wire, **options) as (client, _):
             response = await client.post(PATH, content=CALL)
         assert (response.status_code, response.content) == (503, b"")
+
+
+@pytest.mark.parametrize("error", [httpx.ReadTimeout, asyncio.CancelledError])
+async def test_receiver_transport_does_not_repeat_an_interrupted_exchange(error):
+    attempts = []
+
+    def respond(request):
+        attempts.append(request)
+        raise error("interrupted")
+
+    async with _mounted_sender(httpx.MockTransport(respond)) as (client, _):
+        if error is asyncio.CancelledError:
+            with pytest.raises(asyncio.CancelledError):
+                await client.post(PATH, content=CALL)
+        else:
+            response = await client.post(PATH, content=CALL)
+            assert (response.status_code, response.content) == (502, b"")
+    assert len(attempts) == 1
+
+
+def _direct_answer(method, answer, *, status=200, request_id=9):
+    body = {"jsonrpc": "2.0", "method": method}
+    if request_id is not None:
+        body["id"] = request_id
+    if method == "tools/call":
+        body["params"] = {"name": "summary", "arguments": {}}
+    reply = BufferedDoorReply(status, answer, "private-digest", "private-audience")
+    private = deepcopy(reply)
+    try:
+        return public_door_answer(DoorRequest(body, "2025-06-18"), reply)
+    finally:
+        assert reply == private
+
+
+def _result(value):
+    return {"jsonrpc": "2.0", "id": 9, "result": value}
+
+
+def _error(value):
+    return {"jsonrpc": "2.0", "id": 9, "error": value}
+
+
+@pytest.mark.parametrize("method", ["initialize", "ping", "tools/list"])
+async def test_public_error_retains_only_code_and_message(method):
+    async with _mounted_sender(
+        httpx.MockTransport(
+            lambda _: httpx.Response(200, content=PRIVATE_ERROR, headers={"content-type": JSON})
+        ),
+        document=None,
+    ) as (client, private):
+        response = await client.post(PATH, json={"jsonrpc": "2.0", "id": 9, "method": method})
+    assert (response.status_code, response.content) == (200, ERROR)
+    assert private[0].answer == json.loads(PRIVATE_ERROR)
+
+
+@pytest.mark.parametrize(
+    ("answer", "request_id", "status"),
+    [
+        pytest.param(_error({"code": True, "message": "read failed"}), 9, 200, id="boolean-code"),
+        *[
+            (_error({"code": code, "message": "read failed"}), 9, 200)
+            for code in (-32000.0, "-32000", None)
+        ],
+        (_error({"code": -32000}), 9, 200),
+        (_error({"code": -32000, "message": 1}), 9, 200),
+        (_result({"content": []}) | {"id": "9"}, 9, 200),
+        (_result({"content": []}) | {"id": True}, 1, 200),
+        (_result({"content": []}) | {"error": {}}, 9, 200),
+        ({"jsonrpc": "2.0", "id": 9}, 9, 200),
+        (_result({"content": []}) | {"jsonrpc": "1.0"}, 9, 200),
+        (_result(None), 9, 200),
+        *[(_result({"content": []}), 9, status) for status in (202, 204, 502)],
+        (None, 9, 200),
+    ],
+)
+async def test_public_answer_rejects_invalid_envelope(answer, request_id, status):
+    with pytest.raises(ValueError, match="^invalid receiver response$"):
+        _direct_answer("tools/call", answer, request_id=request_id, status=status)
+    if status == 200 and answer is not None:
+        async with _mounted_sender(
+            httpx.MockTransport(lambda _: httpx.Response(200, json=answer))
+        ) as (client, _):
+            response = await client.post(
+                PATH, content=CALL.replace(b'"id":9', f'"id":{request_id}'.encode())
+            )
+        assert (response.status_code, response.content) == (502, b"")
+
+
+@pytest.mark.parametrize("status", [200, 202, 204, 502])
+def test_direct_notification_requires_a_successful_empty_buffer(status):
+    if status != 502:
+        assert (
+            _direct_answer("notifications/initialized", None, request_id=None, status=status)
+            is None
+        )
+    else:
+        with pytest.raises(ValueError, match="^invalid receiver response$"):
+            _direct_answer("notifications/initialized", None, request_id=None, status=status)
+    with pytest.raises(ValueError, match="^invalid receiver response$"):
+        _direct_answer("notifications/initialized", {}, request_id=None, status=status)
+
+
+STRUCTURED = {
+    "count": 28,
+    "_meta": {"daimon/withheld": True, "daimon/link": "https://internal"},
+    "daimon/audience": "private",
+    "rows": [
+        {
+            "name": "summary",
+            "_meta": None,
+            "daimon/link": "private",
+            "link": "https://public",
+            "token": "ordinary",
+        },
+        [{"daimon/withheld": True, "count": 7}, {"_meta": {"example/extra": 1}}],
+    ],
+    "metadata": {"example/extra": 7},
+    "Daimon/link": "ordinary",
+    "nullValue": None,
+}
+PUBLIC_STRUCTURED = {
+    "count": 28,
+    "rows": [
+        {"name": "summary", "link": "https://public", "token": "ordinary"},
+        [{"count": 7}, {}],
+    ],
+    "metadata": {"example/extra": 7},
+    "Daimon/link": "ordinary",
+    "nullValue": None,
+}
+
+
+async def test_public_structured_data_keeps_ordinary_values_and_strips_nested_metadata():
+    text = '{"_meta":{"daimon/link":"example"}}'
+    private = _result(
+        {
+            "content": [{"type": "text", "text": text}],
+            "structuredContent": STRUCTURED,
+            "isError": True,
+        }
+    )
+    expected = _result(
+        {
+            "content": [{"type": "text", "text": text}],
+            "structuredContent": PUBLIC_STRUCTURED,
+            "isError": True,
+        }
+    )
+    async with _mounted_sender(
+        httpx.MockTransport(lambda _: httpx.Response(200, json=private))
+    ) as (client, _):
+        response = await client.post(PATH, content=CALL)
+    assert (response.status_code, response.json()) == (200, expected)
+
+
+def test_public_structured_data_does_not_share_mutable_values():
+    private = _result({"content": [], "structuredContent": deepcopy(STRUCTURED)})
+    original = deepcopy(private)
+    expected = _result({"content": [], "structuredContent": PUBLIC_STRUCTURED})
+    public = _direct_answer("tools/call", private)
+    assert public == expected
+    rows = public["result"]["structuredContent"]["rows"]
+    rows[0]["name"] = "changed"
+    rows[1].append({})
+    assert private == original
+
+    public = _direct_answer("tools/call", private)
+    private["result"]["structuredContent"]["rows"][0]["name"] = "changed"
+    private["result"]["structuredContent"]["rows"][1].append({})
+    assert public == expected
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {},
+        {"isError": True},
+        {"structuredContent": {"count": 28}},
+        {"content": None},
+        {"content": {}},
+        *[{"content": [], "isError": value} for value in (0, None, "false")],
+        *[{"content": [], "structuredContent": value} for value in (None, [], "28", 28)],
+    ],
+)
+async def test_malformed_tool_results_are_not_partially_released(result):
+    async with _mounted_sender(
+        httpx.MockTransport(lambda _: httpx.Response(200, json=_result(result)))
+    ) as (client, _):
+        response = await client.post(PATH, content=CALL)
+    assert (response.status_code, response.content) == (502, b"")
+
+
+INIT_RESULT = {
+    "protocolVersion": "2025-06-18",
+    "capabilities": {"tools": {"listChanged": True}, "resources": {}},
+    "serverInfo": {"name": "records", "version": "1", "extra": "private"},
+    "instructions": "private",
+    "_meta": {},
+}
+
+
+@pytest.mark.parametrize("with_tools", [True, False])
+async def test_public_initialization_keeps_only_stateless_tool_capability(with_tools):
+    result = deepcopy(INIT_RESULT)
+    if not with_tools:
+        del result["capabilities"]["tools"]
+    async with _mounted_sender(
+        httpx.MockTransport(lambda _: httpx.Response(200, json=_result(result))), document=None
+    ) as (client, _):
+        response = await client.post(PATH, json={"jsonrpc": "2.0", "id": 9, "method": "initialize"})
+    assert (response.status_code, response.json()) == (
+        200,
+        _result(
+            {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"tools": {}} if with_tools else {},
+                "serverInfo": {"name": "records", "version": "1"},
+            }
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        pytest.param(INIT_RESULT | {"capabilities": {"tools": True}}, id="boolean-tools"),
+        *[INIT_RESULT | {"capabilities": {"tools": value}} for value in (False, None, [], "yes")],
+        *[
+            {key: value for key, value in INIT_RESULT.items() if key != field}
+            for field in ("protocolVersion", "capabilities", "serverInfo")
+        ],
+        INIT_RESULT | {"protocolVersion": 1},
+        INIT_RESULT | {"capabilities": []},
+        INIT_RESULT | {"serverInfo": []},
+        *[
+            INIT_RESULT | {"serverInfo": info}
+            for info in (
+                {"name": "records"},
+                {"version": "1"},
+                {"name": 1, "version": "1"},
+                {"name": "records", "version": 1},
+            )
+        ],
+    ],
+)
+async def test_public_initialization_rejects_invalid_retained_fields(result):
+    async with _mounted_sender(
+        httpx.MockTransport(lambda _: httpx.Response(200, json=_result(result))), document=None
+    ) as (client, _):
+        response = await client.post(PATH, json={"jsonrpc": "2.0", "id": 9, "method": "initialize"})
+    assert (response.status_code, response.content) == (502, b"")
+
+
+async def test_public_ping_only_acknowledges():
+    async with _mounted_sender(
+        httpx.MockTransport(lambda _: httpx.Response(200, json=_result({"debug": 1}))),
+        document=None,
+    ) as (client, _):
+        response = await client.post(PATH, json={"jsonrpc": "2.0", "method": "ping", "id": 9})
+    assert (response.status_code, response.content) == (
+        200,
+        b'{"jsonrpc":"2.0","id":9,"result":{}}',
+    )
+
+
+PUBLIC_TOOL = {
+    "name": "summary",
+    "description": "Summary",
+    "inputSchema": {
+        "type": "object",
+        "properties": {"_meta": {"type": "string"}, "link": {"type": "string"}},
+    },
+    "outputSchema": {"type": "object", "properties": {"daimon/link": {"type": "string"}}},
+}
+LISTED_TOOL = PUBLIC_TOOL | {
+    "_meta": {"daimon/link": "private"},
+    "annotations": {"readOnlyHint": True},
+}
+
+
+async def test_public_catalogue_filters_reads_and_preserves_full_schemas():
+    result = {
+        "tools": [
+            LISTED_TOOL,
+            {"name": "rewrite", "inputSchema": {"type": "object"}},
+            {"name": "other", "inputSchema": {"type": "object"}},
+        ],
+        "_meta": {"private": True},
+    }
+    async with _mounted_sender(
+        httpx.MockTransport(lambda _: httpx.Response(200, json=_result(result))), document=None
+    ) as (client, private):
+        response = await client.post(PATH, content=LIST)
+    assert (response.status_code, response.json()) == (200, _result({"tools": [PUBLIC_TOOL]}))
+    assert private[0].answer == _result({"tools": [LISTED_TOOL], "_meta": {"private": True}})
+
+
+def test_direct_catalogue_preserves_order_and_copies_schemas():
+    source = _result({"tools": [{"name": "other", "inputSchema": {}}, deepcopy(LISTED_TOOL)]})
+    original = deepcopy(source)
+    value = _direct_answer("tools/list", source)
+    assert value == _result({"tools": [{"name": "other", "inputSchema": {}}, PUBLIC_TOOL]})
+    value["result"]["tools"][1]["inputSchema"]["properties"]["_meta"]["type"] = "integer"
+    assert source == original
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        pytest.param({"tools": [LISTED_TOOL], "nextCursor": None}, id="null-cursor"),
+        pytest.param({"tools": [LISTED_TOOL, LISTED_TOOL]}, id="duplicate-names"),
+        {},
+        {"tools": {}},
+        {"tools": [1]},
+        {"tools": [{"inputSchema": {}}]},
+        {"tools": [{"name": 1, "inputSchema": {}}]},
+        {"tools": [{"name": "summary"}]},
+        {"tools": [{"name": "summary", "inputSchema": []}]},
+        {"tools": [LISTED_TOOL | {"outputSchema": None}]},
+        {"tools": [LISTED_TOOL | {"description": 1}]},
+    ],
+)
+async def test_invalid_catalogue_is_rejected_directly_and_on_the_wire(result):
+    with pytest.raises(ValueError, match="^invalid receiver response$"):
+        _direct_answer("tools/list", _result(result))
+    async with _mounted_sender(
+        httpx.MockTransport(lambda _: httpx.Response(200, json=_result(result))), document=None
+    ) as (client, _):
+        response = await client.post(PATH, content=LIST)
+    assert (response.status_code, response.content) == (502, b"")
+
+
+PUBLIC_BLOCKS = [
+    {"type": "text", "text": "28"},
+    {"type": "image", "data": "AQ==", "mimeType": "image/png"},
+    {"type": "audio", "data": "Ag==", "mimeType": "audio/wav"},
+    {"type": "resource", "resource": {"uri": "file:///report", "text": "28"}},
+    {
+        "type": "resource",
+        "resource": {
+            "uri": "file:///bytes",
+            "mimeType": "application/octet-stream",
+            "blob": "Aw==",
+        },
+    },
+    {"type": "resource_link", "name": "report", "uri": "https://public/report"},
+    {
+        "type": "resource_link",
+        "name": "empty",
+        "uri": "https://public/empty",
+        "description": "Empty",
+        "mimeType": "text/plain",
+        "size": 0,
+    },
+]
+
+
+@pytest.mark.parametrize("size", [0, 1])
+async def test_public_content_keeps_only_the_defined_fields(size):
+    expected = deepcopy(PUBLIC_BLOCKS)
+    expected[-1]["size"] = size
+    extras = {"_meta": {"private": True}, "annotations": {"private": True}, "debug": "private"}
+    upstream = [block | extras for block in expected]
+    for index in (3, 4):
+        upstream[index]["resource"] = upstream[index]["resource"] | extras
+    async with _mounted_sender(
+        httpx.MockTransport(lambda _: httpx.Response(200, json=_result({"content": upstream})))
+    ) as (client, _):
+        response = await client.post(PATH, content=CALL)
+    assert (response.status_code, response.json()) == (200, _result({"content": expected}))
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param({"uri": "file:///report", "text": "28", "blob": "Aw=="}, id="both-payloads"),
+        {"uri": "file:///report"},
+        {"text": "28"},
+        {"blob": "Aw=="},
+        None,
+        [],
+        *[
+            block["resource"] | {field: value}
+            for block in PUBLIC_BLOCKS[3:5]
+            for field in block["resource"]
+            for value in (1, None)
+        ],
+    ],
+)
+async def test_invalid_embedded_resource_refuses_complete_answer(payload):
+    block = {"type": "resource", "resource": payload}
+    result = _result({"content": [PUBLIC_BLOCKS[0], block]})
+    async with _mounted_sender(httpx.MockTransport(lambda _: httpx.Response(200, json=result))) as (
+        client,
+        _,
+    ):
+        response = await client.post(PATH, content=CALL)
+    assert (response.status_code, response.content) == (502, b"")
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        1,
+        {"type": "unknown"},
+        {"type": "resource"},
+        *[
+            {k: v for k, v in block.items() if k != field}
+            for block in (*PUBLIC_BLOCKS[:3], PUBLIC_BLOCKS[5])
+            for field in block
+        ],
+        *[
+            block | {field: value}
+            for block in (*PUBLIC_BLOCKS[:3], PUBLIC_BLOCKS[6])
+            for field in block
+            if field != "size"
+            for value in (1, None)
+        ],
+        pytest.param(PUBLIC_BLOCKS[6] | {"size": True}, id="boolean-size"),
+        *[PUBLIC_BLOCKS[6] | {"size": size} for size in (False, -1, 1.0, "1", None)],
+    ],
+)
+def test_invalid_content_block_refuses_complete_answer(block):
+    with pytest.raises(ValueError, match="^invalid receiver response$"):
+        _direct_answer("tools/call", _result({"content": [PUBLIC_BLOCKS[0], block]}))

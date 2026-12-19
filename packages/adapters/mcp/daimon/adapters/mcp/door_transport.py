@@ -1,12 +1,14 @@
-"""Strict transport for a signed receiver. The public relay installs no sender."""
+"""Strict transport for a signed receiver."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import math
 import ssl
 from dataclasses import dataclass
 from datetime import datetime
+from typing import cast
 
 import httpx
 import structlog
@@ -30,6 +32,12 @@ class BufferedDoorReply:
     answer: dict[str, JsonValue] | None = None
     call_id_digest: str | None = None
     audience: str | None = None
+
+
+@dataclass(frozen=True)
+class DoorRequest:
+    body: dict[str, JsonValue]
+    protocol: str
 
 
 def request_envelope(content: bytes) -> dict[str, JsonValue]:
@@ -120,7 +128,181 @@ def _catalogue(result: dict[str, JsonValue], reads: frozenset[str]) -> None:
     result["tools"] = [tool for name, tool in found.items() if name in reads]
 
 
-def _canonical_post(request: Request, name: str) -> bool:
+def _public_object(value: object) -> dict[str, JsonValue]:
+    if not isinstance(value, dict) or not all(
+        isinstance(key, str) for key in cast("dict[object, JsonValue]", value)
+    ):
+        raise ValueError("invalid receiver response")
+    return cast("dict[str, JsonValue]", value)
+
+
+def _public_array(value: JsonValue) -> list[JsonValue]:
+    if not isinstance(value, list):
+        raise ValueError("invalid receiver response")
+    return value
+
+
+def _public_fields(
+    source: dict[str, JsonValue], *required: str, optional: tuple[str, ...] = ()
+) -> dict[str, JsonValue]:
+    fields: dict[str, JsonValue] = {}
+    for key in (*required, *(key for key in optional if key in source)):
+        value = source.get(key)
+        if not isinstance(value, str):
+            raise ValueError("invalid receiver response")
+        fields[key] = value
+    return fields
+
+
+def _copy_public_data(value: object, *, strip_metadata: bool) -> JsonValue:
+    if isinstance(value, dict):
+        members = _public_object(cast("dict[object, object]", value))
+        return {
+            key: _copy_public_data(item, strip_metadata=strip_metadata)
+            for key, item in members.items()
+            if not (strip_metadata and (key == "_meta" or key.startswith("daimon/")))
+        }
+    if isinstance(value, list):
+        return [
+            _copy_public_data(item, strip_metadata=strip_metadata)
+            for item in cast("list[object]", value)
+        ]
+    if value is None or isinstance(value, bool | str | int):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    raise ValueError("invalid receiver response")
+
+
+def _public_content(value: JsonValue) -> dict[str, JsonValue]:
+    block = _public_object(value)
+    kind = block.get("type")
+    match kind:
+        case "text":
+            return _public_fields(block, "type", "text")
+        case "image" | "audio":
+            return _public_fields(block, "type", "data", "mimeType")
+        case "resource":
+            resource = _public_object(block.get("resource"))
+            if ("text" in resource) == ("blob" in resource):
+                raise ValueError("invalid receiver response")
+            payload = "text" if "text" in resource else "blob"
+            return {
+                "type": kind,
+                "resource": _public_fields(resource, "uri", payload, optional=("mimeType",)),
+            }
+        case "resource_link":
+            link = _public_fields(
+                block, "type", "name", "uri", optional=("description", "mimeType")
+            )
+            if "size" in block:
+                size = block["size"]
+                if type(size) is not int or size < 0:
+                    raise ValueError("invalid receiver response")
+                link["size"] = size
+            return link
+        case _:
+            raise ValueError("invalid receiver response")
+
+
+def _public_catalogue(result: dict[str, JsonValue]) -> list[JsonValue]:
+    if "nextCursor" in result:
+        raise ValueError("invalid receiver response")
+    projected: list[JsonValue] = []
+    names: set[str] = set()
+    for item in _public_array(result.get("tools")):
+        tool = _public_object(item)
+        name = tool.get("name")
+        if not isinstance(name, str) or name in names:
+            raise ValueError("invalid receiver response")
+        names.add(name)
+        public = _public_fields(tool, "name", optional=("description",))
+        public["inputSchema"] = _copy_public_data(
+            _public_object(tool.get("inputSchema")), strip_metadata=False
+        )
+        if "outputSchema" in tool:
+            public["outputSchema"] = _copy_public_data(
+                _public_object(tool["outputSchema"]), strip_metadata=False
+            )
+        projected.append(public)
+    return projected
+
+
+def _public_result(method: str, result: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    if method == "initialize":
+        capabilities = _public_object(result.get("capabilities"))
+        public_capabilities: dict[str, JsonValue] = {}
+        if "tools" in capabilities:
+            _public_object(capabilities["tools"])
+            public_capabilities["tools"] = {}
+        public = _public_fields(result, "protocolVersion")
+        public["capabilities"] = public_capabilities
+        public["serverInfo"] = _public_fields(
+            _public_object(result.get("serverInfo")), "name", "version"
+        )
+        return public
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        return {"tools": _public_catalogue(result)}
+
+    public: dict[str, JsonValue] = {
+        "content": [_public_content(item) for item in _public_array(result.get("content"))]
+    }
+    if "structuredContent" in result:
+        public["structuredContent"] = _copy_public_data(
+            _public_object(result["structuredContent"]), strip_metadata=True
+        )
+    if "isError" in result:
+        is_error = result["isError"]
+        if type(is_error) is not bool:
+            raise ValueError("invalid receiver response")
+        public["isError"] = is_error
+    return public
+
+
+def public_door_answer(
+    admitted: DoorRequest,
+    reply: BufferedDoorReply,
+) -> dict[str, JsonValue] | None:
+    method = admitted.body.get("method")
+    if not isinstance(method, str) or method not in _METHODS or type(reply.status) is not int:
+        raise ValueError("invalid receiver response")
+    if method == "notifications/initialized":
+        if "id" not in admitted.body and reply.answer is None and reply.status in (200, 202, 204):
+            return None
+        raise ValueError("invalid receiver response")
+
+    request_id = admitted.body.get("id")
+    if type(request_id) not in (int, str) or reply.status != 200:
+        raise ValueError("invalid receiver response")
+    answer = _public_object(reply.answer)
+    answer_id = answer.get("id")
+    if (
+        answer.get("jsonrpc") != "2.0"
+        or type(answer_id) is not type(request_id)
+        or answer_id != request_id
+        or ("result" in answer) == ("error" in answer)
+    ):
+        raise ValueError("invalid receiver response")
+
+    public: dict[str, JsonValue] = {"jsonrpc": "2.0", "id": request_id}
+    if "error" in answer:
+        error = _public_object(answer["error"])
+        code = error.get("code")
+        message = error.get("message")
+        if type(code) is not int or not isinstance(message, str):
+            raise ValueError("invalid receiver response")
+        public["error"] = {"code": code, "message": message}
+    else:
+        try:
+            public["result"] = _public_result(method, _public_object(answer["result"]))
+        except (ValueError, RecursionError):
+            raise ValueError("invalid receiver response") from None
+    return public
+
+
+def canonical_door_post(request: Request, name: str) -> bool:
     # ASGI routing establishes the mount. A proxy may have terminated TLS or removed
     # a path prefix before handing off the request.
     path = f"{RELAY_PATH}/{name}"
@@ -134,18 +316,11 @@ def _canonical_post(request: Request, name: str) -> bool:
     )
 
 
-async def buffer_door_reply(
+async def parse_door_request(
     request: Request,
     server: DoorServer,
-    signer: IdentitySigner,
-    workspace: str,
-    now: datetime,
-    document: Document | None,
-    *,
-    transport: httpx.AsyncBaseTransport | None = None,
-) -> BufferedDoorReply:
-    """Buffer one exchange using an authorized audience. The caller must recheck before release."""
-    if not _canonical_post(request, server.name):
+) -> DoorRequest | BufferedDoorReply:
+    if not canonical_door_post(request, server.name):
         return BufferedDoorReply(503)
     try:
         content = await read_capped_body(request, limit=MAX_RESPONSE_BYTES)
@@ -157,10 +332,25 @@ async def buffer_door_reply(
     protocol = request.headers.get("MCP-Protocol-Version", PROTOCOL_VERSION)
     if protocol not in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"):
         return BufferedDoorReply(400)
-    method = body["method"]
+    return DoorRequest(body, protocol)
+
+
+async def buffer_door_reply(
+    admitted: DoorRequest,
+    server: DoorServer,
+    signer: IdentitySigner,
+    workspace: str,
+    now: datetime,
+    document: Document | None,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> BufferedDoorReply:
+    """Buffer one exchange using an authorized audience. The caller must recheck before release."""
+    method = admitted.body["method"]
+    protocol = admitted.protocol
     reads = frozenset(tool for tool, kind in server.door.tools if kind == "read")
     if method == "tools/call":
-        params = body["params"]
+        params = admitted.body["params"]
         assert isinstance(params, dict)
         name = params["name"]
         assert isinstance(name, str)
@@ -173,10 +363,13 @@ async def buffer_door_reply(
         token, audience, call_digest = signer.door_token(server, workspace, now, document)
     except ReservedAudience:
         return BufferedDoorReply(503)
+    body = dict(admitted.body)
     if audience is not None:
-        params = body["params"]
+        params = admitted.body["params"]
         assert isinstance(params, dict)
-        params["_meta"] = {"daimon/audience": audience}
+        signed_params = dict(params)
+        body["params"] = signed_params
+        signed_params["_meta"] = {"daimon/audience": audience}
     outbound = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode()
     if len(outbound) > MAX_RESPONSE_BYTES:
         return BufferedDoorReply(413)
