@@ -4423,6 +4423,9 @@ async def binding_clock(
                 "renewal-failed-and-final-clear-fail",
                 "stop-during-commit",
                 "stream-open-stop",
+                "stream-open-stop-failed-revocation",
+                "replay-stop",
+                "reattach-stop",
                 "send-initial-stop",
                 "send-initial-stop-during-renewal",
                 "send-initial-stop-before-renewal-returns",
@@ -4443,6 +4446,7 @@ async def binding_clock(
                 "refusal-deadline",
                 "unwedge-stop-before-request",
                 "unwedge-stop-during-claim",
+                "unwedge-interrupt-already-sent",
             )
         ],
     ],
@@ -4588,8 +4592,16 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
     release_pending = kind == "stop-and-release-pending"
     waiter_drain = kind == "stop-during-waiter-drain"
     final_first = kind == "stop-during-final-clear" or waiter_drain
-    unwedge_stop = kind.startswith("unwedge-stop")
-    setup_stop = unwedge_stop or kind.startswith(("stream-open-stop", "send-initial-stop"))
+    unwedge_sent = kind == "unwedge-interrupt-already-sent"
+    unwedge_stop = unwedge_sent or kind.startswith("unwedge-stop")
+    replay_stop = kind == "replay-stop"
+    reattach_stop = kind == "reattach-stop"
+    setup_stop = (
+        unwedge_stop
+        or replay_stop
+        or reattach_stop
+        or kind.startswith(("stream-open-stop", "send-initial-stop"))
+    )
     refusal_case = kind.startswith("refusal-")
     refusal_abort = kind in ("refusal-abort-during-renewal", "refusal-renewal-failure")
     confirmation_stop = kind.startswith("confirmation-") or refusal_case or short_confirmation
@@ -4625,6 +4637,7 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
         "stop-failed-session-terminated": (PermissionError,),
         "superseded-stop-failed": (PermissionError,),
         "confirmation-stop-failed": (PermissionError,),
+        "stream-open-stop-failed-revocation": (PermissionError,),
         "stop-and-release-pending": (
             ConnectionRefusedError,
             ConnectionRefusedError,
@@ -4652,9 +4665,11 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
     order: list[str] = []
     clear_ready = asyncio.Event()
     release_clear = asyncio.Event()
+    retry_ready, release_retry = asyncio.Event(), asyncio.Event()
     held_sessions: list[AsyncSession] = []
     driver_entered = asyncio.Event()
     waiting_for_revocation = asyncio.Event()
+    waiting_after_cancel = asyncio.Event()
     driver_interrupt = driver._handle_interrupt_in_consume
     driver_finalize = driver._finalize_interrupted
     release_provider = asyncio.Event()
@@ -4662,6 +4677,7 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
     confirmation_events: list[tuple[str, str]] = []
     cards: list[str] = []
     recovery_requests: list[str] = []
+    recovery_request_started = asyncio.Event()
     transport_events: list[str] = []
     release_started, release_lease = asyncio.Event(), asyncio.Event()
     cleanup_waiting = asyncio.Event()
@@ -4745,7 +4761,7 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
         monkeypatch.setattr(driver, "_handle_interrupt_in_consume", observe_interrupt)
     if setup_stop or stop_during_commit:
         monkeypatch.setattr(driver, "_finalize_interrupted", observe_finalize)
-    if kind == "quiet-status-stop":
+    if kind == "quiet-status-stop" or unwedge_sent:
         get_status = MuxTurnIO.status
 
         async def block_quiet_status(io):
@@ -4754,6 +4770,15 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
             return await get_status(io)
 
         monkeypatch.setattr(MuxTurnIO, "status", block_quiet_status)
+    if replay_stop:
+        replay = MuxTurnIO.replay
+
+        async def hold_replay(io, **kwargs):
+            consume_started.set()
+            await release_provider.wait()
+            return await replay(io, **kwargs)
+
+        monkeypatch.setattr(MuxTurnIO, "replay", hold_replay)
 
     async def publish_replacement() -> None:
         async with committing_sessionmaker.begin() as db:
@@ -4789,11 +4814,19 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
 
         monkeypatch.setattr(PostgresStateStore, "release_lease", hold_release)
 
-    if release_pending or final_first or abort_stop or ceiling_stop:
+    if release_pending or final_first or abort_stop or ceiling_stop or short_confirmation:
         wait_for = asyncio.wait_for
 
         async def expire_release(awaitable, timeout):
             nonlocal ceiling_timer
+            if (
+                short_confirmation
+                and isinstance(awaitable, asyncio.Task)
+                and awaitable.get_name() == "turn.read_binding_revocation"
+                and timeout <= 0.125
+            ):
+                await clear_ready.wait()
+                return await wait_for(awaitable, timeout=0)
             if ceiling_stop and timeout is not None and 34 < timeout <= 37:
                 async with asyncio.timeout(None) as timer:
                     ceiling_timer = timer
@@ -5134,6 +5167,29 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
             await asyncio.Event().wait()
             yield b""
 
+    stream_closed = asyncio.Event()
+
+    class RecoveryStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            if replay_stop:
+                raise httpx.RemoteProtocolError("connection closed")
+            yield b""
+
+        async def aclose(self):
+            stream_closed.set()
+
+    if reattach_stop:
+        open_stream = MuxTurnIO.open_stream
+
+        async def hold_reattachment(io, **kwargs):
+            stream = await open_stream(io, **kwargs)
+            consume_started.set()
+            await release_provider.wait()
+            cancel.set()
+            return stream
+
+        monkeypatch.setattr(MuxTurnIO, "open_stream", hold_reattachment)
+
     if (
         renewal_stop
         or refusal_case
@@ -5236,7 +5292,11 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
             await observe_binding()
             if kind == "stream-404-adopted":
                 await publish_replacement()
-        if kind == "stream-open-stop" and path.endswith("/events/stream"):
+        if (replay_stop or reattach_stop) and path.endswith("/events/stream"):
+            return httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, stream=RecoveryStream()
+            )
+        if kind.startswith("stream-open-stop") and path.endswith("/events/stream"):
             consume_started.set()
             await release_provider.wait()
         if (
@@ -5287,6 +5347,7 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
             if first["type"] == "user.interrupt":
                 if unwedge_stop:
                     recovery_requests.append(first["type"])
+                    recovery_request_started.set()
                     return router.dispatch(request)
                 interrupts += 1
                 order.append("request")
@@ -5380,10 +5441,23 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
     clear_hangs = late_successor or kind.endswith(("-hangs", "-indeterminate"))
     clear_started = asyncio.Event()
     clear_cancelled = asyncio.Event()
+    if kind == "stop-timeout-once":
+        loop = asyncio.get_running_loop()
+        read_clock = loop.time
+        clear_clock = read_clock()
+
+        def clock_during_revocation() -> float:
+            task = asyncio.current_task(loop=loop)
+            if task is not None and task.get_name() == "turn.read_binding_revocation":
+                return clear_clock
+            return read_clock()
+
+        monkeypatch.setattr(loop, "time", clock_during_revocation)
     if clear_hangs or stopping:
         wait = asyncio.wait
 
         async def expire_cleanup(tasks, **kwargs):
+            nonlocal clear_clock
             names = {task.get_name() for task in tasks if isinstance(task, asyncio.Task)}
             current = asyncio.current_task()
             if waiter_drain and names == {"turn.read_binding_watch"}:
@@ -5410,10 +5484,27 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                 and current is not None
                 and current.get_name() == "turn.mux_pump"
             ):
+                assert 0 <= kwargs["timeout"] <= 2.0
                 if short_confirmation and kwargs["timeout"] <= 0.125:
                     await clear_ready.wait()
                     return set(), set(tasks)
                 waiting_for_revocation.set()
+            if kind == "stop-timeout-once" and "turn.read_binding_clear" in names:
+                allowance = kwargs["timeout"]
+                if allowance == 0.25:
+                    return await wait(tasks)
+                if not clear_cancelled.is_set():
+                    assert allowance == 0.75
+                    await clear_ready.wait()
+                    clear_clock += 0.75
+                    return set(), set(tasks)
+            if (
+                "turn.read_binding_revocation" in names
+                and current is not None
+                and getattr(current.get_coro(), "__qualname__", "")
+                == "ReadBindingRevocation.join_stop"
+            ):
+                waiting_after_cancel.set()
             if clear_hangs and "turn.read_binding_clear" in names:
                 assert (
                     sum(
@@ -5450,6 +5541,26 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
         and not (expires_while_binding or evidence_failure or no_grant)
     )
     cancel = asyncio.Event()
+    if reattach_stop:
+        wait_cancel = cancel.wait
+
+        async def hold_driver_cancel_waiter():
+            task = asyncio.current_task()
+            if task is not None and task.get_name() == "turn.cancel_waiter":
+                await asyncio.Event().wait()
+            return await wait_cancel()
+
+        monkeypatch.setattr(cancel, "wait", hold_driver_cancel_waiter)
+    if kind == "unwedge-stop-during-claim":
+        wait_cancel = cancel.wait
+
+        async def hold_recovery_cancel_waiter():
+            task = asyncio.current_task()
+            if task is not None and not task.get_name().startswith("turn."):
+                await asyncio.Event().wait()
+            return await wait_cancel()
+
+        monkeypatch.setattr(cancel, "wait", hold_recovery_cancel_waiter)
     if kind == "pre-cancelled":
         cancel.set()
     entered, cleaning, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -5486,6 +5597,10 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
             if cancelled_during_binding:
                 assert db is binding_session, "Stop clears in the binding transaction"
                 binding_clears.append(expected)
+            if kind == "stop-refused-once" and revocations == 1:
+                clear_ready.set()
+                await release_clear.wait()
+                raise ConnectionRefusedError("checkout refused")
             if late_successor:
                 clear_ready.set()
                 clear_started.set()
@@ -5500,7 +5615,13 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                 order.append(f"clear-{revocations}")
                 clear_ready.set()
                 try:
-                    await release_clear.wait()
+                    if kind == "stop-timeout-once" and revocations == 1:
+                        await asyncio.Event().wait()
+                    elif kind == "stop-retry" and revocations == 2:
+                        retry_ready.set()
+                        await release_retry.wait()
+                    else:
+                        await release_clear.wait()
                 except asyncio.CancelledError:
                     clear_cancelled.set()
                     raise
@@ -5735,6 +5856,7 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
             task = asyncio.create_task(invocation)
             clear = asyncio.create_task(clear_ready.wait())
             finalizing = asyncio.create_task(driver_entered.wait())
+            recovery_request = asyncio.create_task(recovery_request_started.wait())
             try:
                 async with asyncio.timeout(5):
                     if not stop_during_commit:
@@ -5743,7 +5865,7 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                         assert await committed_read_stamp(
                             committing_sessionmaker, origin_id=origin.id, grant=grant, lease=lease
                         ) == (grant, lease.holder, lease.fence)
-                        if kind in (
+                        if reattach_stop or kind in (
                             "send-initial-stop-during-renewal",
                             "unwedge-stop-during-claim",
                         ):
@@ -5758,7 +5880,12 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                             "Stop blocks a claimed initial input during renewal"
                         )
                     if unwedge_stop:
-                        assert recovery_requests == [], (
+                        if kind == "unwedge-stop-during-claim":
+                            await asyncio.wait(
+                                {task, finalizing, recovery_request},
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                        assert recovery_requests == (["user.interrupt"] if unwedge_sent else []), (
                             "Stop blocks the unsent recovery interruption"
                         )
                         release_provider.set()
@@ -5780,7 +5907,11 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                     "pre-stream"
                     if stop_during_commit or unwedge_stop
                     else "stream-open"
-                    if kind == "stream-open-stop"
+                    if kind.startswith("stream-open-stop")
+                    else "replay"
+                    if replay_stop
+                    else "reattach"
+                    if reattach_stop
                     else "send-initial"
                 )
                 assert phase in order
@@ -5799,15 +5930,21 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                         "reason": "cancelled_before_send",
                         "retry_after_s": None,
                     }
-                if kind not in ("send-initial-stop",) and not unwedge_stop:
+                if reattach_stop:
+                    assert stream_closed.is_set()
+                if unwedge_sent:
+                    assert transport_events == ["user.message", "user.interrupt"]
+                if kind != "send-initial-stop" and not (unwedge_stop or replay_stop):
                     assert attempts == []
             finally:
                 release_provider.set()
                 release_clear.set()
-                for child in (task, clear, finalizing):
+                for child in (task, clear, finalizing, recovery_request):
                     if not child.done():
                         child.cancel()
-                await asyncio.gather(task, clear, finalizing, return_exceptions=True)
+                await asyncio.gather(
+                    task, clear, finalizing, recovery_request, return_exceptions=True
+                )
         elif waiter_drain:
             shield = asyncio.shield
             original_join: asyncio.Future[Any] | None = None
@@ -5942,6 +6079,17 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                             if kind == "stop-second-cancel":
                                 await cleanup_waiting.wait()
                                 task.cancel()
+                                joining = asyncio.create_task(waiting_after_cancel.wait())
+                                try:
+                                    await asyncio.wait(
+                                        {task, joining}, return_when=asyncio.FIRST_COMPLETED
+                                    )
+                                    assert not task.done(), (
+                                        "second cancellation cannot return while the clear is held"
+                                    )
+                                finally:
+                                    joining.cancel()
+                                    await asyncio.gather(joining, return_exceptions=True)
                             release_clear.set()
                             with pytest.raises(asyncio.CancelledError):
                                 await task
@@ -5971,6 +6119,19 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                                 assert confirmation_events == [] and interrupts == 0
                                 return
                             release_clear.set()
+                        if kind == "stop-retry":
+                            second = asyncio.create_task(retry_ready.wait())
+                            try:
+                                await asyncio.wait(
+                                    {task, second, interrupt}, return_when=asyncio.FIRST_COMPLETED
+                                )
+                                assert retry_ready.is_set() and not interrupt_started.is_set(), (
+                                    "the second transaction still owns revocation before Stop"
+                                )
+                            finally:
+                                second.cancel()
+                                await asyncio.gather(second, return_exceptions=True)
+                            release_retry.set()
                         if refusal_abort:
                             await refusal_renewing.wait()
                             assert refusal_task is not None
@@ -6089,7 +6250,6 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                 if unsuccessful_stop:
                     assert any(entry.get("phase") == "stop" for entry in logs)
                 if confirmation_stop:
-                    assert sorted(cards) == ["tool-1", "tool-2"]
                     if (
                         unsuccessful_stop
                         or decision_delivery
@@ -6104,8 +6264,10 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                             < order.index("confirmation")
                             < order.index("request")
                         )
+                    assert sorted(cards) == ["tool-1", "tool-2"]
             finally:
                 release_clear.set()
+                release_retry.set()
                 finish.set()
                 release_provider.set()
                 release_interrupt.set()
@@ -6218,7 +6380,9 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
             else ["session-recovered"]
         )
     elif setup_stop:
-        assert observed == ([(grant, 1)] if kind == "send-initial-stop" or unwedge_stop else [])
+        assert observed == (
+            [(grant, 1)] if kind == "send-initial-stop" or unwedge_stop or replay_stop else []
+        )
     elif cancelled_during_binding:
         assert len(binding_clears) == 1, "the stamp is cleared inside binding only"
         assert attempts == [], "Stop arrived while binding, before the provider send"
@@ -6237,7 +6401,8 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
         if cancelled_before_send
         or recovery_case
         or expires_while_binding
-        or kind == "stream-open-stop"
+        or kind.startswith("stream-open-stop")
+        or reattach_stop
         else [origin.id]
     )
 
