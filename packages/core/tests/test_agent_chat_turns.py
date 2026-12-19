@@ -528,6 +528,29 @@ async def test_a_stale_turn_and_its_follow_up_go_on_with_no_reader(
     await gone.wait()
 
 
+async def test_an_admission_error_that_is_no_refusal_ends_the_follow_up_with_a_plain_error(
+    world, monkeypatch
+) -> None:
+    harness = Harness()
+    harness.take = False  # the follow-up queues
+    agent_chats = AgentChats(world.deps, drive=harness)
+    row = await agent_chats.start(world.caller, agent_name="helper", message="a")
+    await harness.started.wait()
+    await agent_chats.continue_(
+        row.tenant_id, row.id, account_id=world.account.id, message="queued"
+    )
+
+    async def gone(deps: Any, **_: Any) -> Admission:
+        raise RuntimeError("the environment is gone")
+
+    monkeypatch.setattr(chats, "admit", gone)
+    harness.release.set()
+    await agent_chats.wait()
+    done = await agent_chats.get(row.tenant_id, row.id)
+    assert done is not None
+    assert (done.status, done.error) == ("failed", "the environment is gone"), "never running"
+
+
 async def test_a_chart_or_a_bundle_that_fails_costs_only_itself(world, monkeypatch) -> None:
     harness = Harness()
     harness.release.set()

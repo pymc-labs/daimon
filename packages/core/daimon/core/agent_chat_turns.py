@@ -526,6 +526,9 @@ class AgentChats:
                 error = AGENT_CHANGED
             except AdmissionDenied as denied:
                 error = denied.detail or denied.reason
+            except Exception as failure:  # the conversation shows it; it never stays running
+                log.warning("agent_chat.admit_failed", conversation_id=str(row.id), exc_info=True)
+                error = _described(failure)
             async with self._deps.sessionmaker.begin() as db:
                 row = await conversations.finish_turn(
                     db,
