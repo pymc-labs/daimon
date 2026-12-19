@@ -149,7 +149,13 @@ async def test_a_selfhosted_workflow_step_is_refused_a_tool_its_step_forbids(
 ) -> None:
     """The step lists no tools, so Daimon's server refuses it a page, as a provider step's."""
     sm = e2e.sessionmaker
-    step = {"kind": "agent", "agent": "e2e", "instructions": "Read", "tools": [], "next": "f"}
+    step: dict[str, Any] = {
+        "kind": "agent",
+        "agent": "e2e",
+        "instructions": "Read",
+        "tools": [],
+        "next": "f",
+    }
     spec: dict[str, Any] = {"schema": "daimon.workflow/v1", "name": "T", "start": "r"}
     spec["nodes"] = {"r": step, "f": {"kind": "finish"}}
     async with sm.begin() as db:
