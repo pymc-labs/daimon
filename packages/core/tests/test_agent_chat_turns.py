@@ -633,3 +633,73 @@ async def test_a_message_is_admitted_for_its_live_sender_on_the_key_agent(
     assert [person_asked(r.admission) for r in harness.requests] == [True, False], (
         "a signed-in person's message runs workers; an agent key's does not"
     )
+
+
+async def test_a_message_queued_in_another_process_is_admitted_for_its_sender(
+    world, db_session_factory, monkeypatch
+) -> None:
+    from daimon.core.authz import Surface
+    from daimon.core.helpers import person_asked
+
+    from .turn.test_selfhosted_host import agent_chat_request
+
+    gemini = revision("gemini", "gemini.inline_reuse", "gemini-3.8-flash")
+    grant = SimpleNamespace(human_invocation=False, asked_by=None)
+    world.current["admission"] = replace(
+        world.current["admission"],
+        backend_revision=gemini,
+        request=agent_chat_request("plain")[0],
+        grant=grant,
+    )
+    facts: list[dict[str, Any]] = []
+
+    async def admit(deps: Any, **kw: Any) -> Admission:
+        facts.append(kw)
+        return world.current["admission"]
+
+    monkeypatch.setattr(chats, "admit", admit)
+    stopped = Harness()
+    gone = AgentChats(world.deps, drive=stopped, heartbeat_s=timedelta(days=1).total_seconds())
+    row = await gone.start(world.caller, agent_name="helper", message="hi")
+    assert row.turn_id is not None
+    await stopped.started.wait()
+    person = replace(
+        world.caller,
+        platform="slack",
+        external_user_id="U2",
+        surface=Surface.WEB,
+        role_ids=("R2",),
+        signed_in_person=True,
+    )
+    elsewhere = AgentChats(world.deps, drive=stopped)
+    queued = await elsewhere.continue_(
+        row.tenant_id, row.id, account_id=world.account.id, message="more", sender=person
+    )
+    assert queued.next_message == "more", "queued behind the other process's turn"
+    async with db_session_factory.begin() as db:
+        await conversations.heartbeat(
+            db,
+            tenant_id=row.tenant_id,
+            conversation_id=row.id,
+            turn_id=row.turn_id,
+            now=datetime.now(UTC) - timedelta(minutes=5),
+        )
+    harness = Harness()
+    harness.release.set()
+    sweeper = AgentChats(world.deps, drive=harness)
+    assert await sweeper.reattach_stale() == 1, "the dead runner's conversation is claimed"
+    await sweeper.wait()
+    follow_up = facts[-1]
+    assert (
+        follow_up["platform"],
+        follow_up["external_user_id"],
+        follow_up["surface"],
+        follow_up["role_ids"],
+    ) == ("slack", "U2", Surface.WEB, ("R2",)), "admitted for its sender, not the opener"
+    (request,) = harness.requests
+    assert request.message == "more" and request.caller.external_user_id == "ann", (
+        "on the opener's session"
+    )
+    assert person_asked(request.admission), "a signed-in sender's message runs workers"
+    stopped.release.set()
+    await gone.wait()

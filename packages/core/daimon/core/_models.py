@@ -8494,14 +8494,17 @@ class AgentChatConversation(Base):
     status: Mapped[str] = mapped_column(server_default="idle")
     turn_id: Mapped[str | None]
     message: Mapped[str | None]
-    # The role facts its message was admitted with, so a later admission of it decides alike.
+    # Who sent its message (`stores.agent_chat_conversations.Sender`) and the role facts it
+    # was admitted with, so a later admission of it, in any process, decides alike.
     role: Mapped[str | None]
     role_ids: Mapped[list[str]] = mapped_column(server_default="{}")
+    sender: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     turn_started_at: Mapped[datetime | None]
     next_turn_id: Mapped[str | None]
     next_message: Mapped[str | None]
     next_role: Mapped[str | None]
     next_role_ids: Mapped[list[str]] = mapped_column(server_default="{}")
+    next_sender: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     cancel_requested: Mapped[FalseFlag]
     cost_usd: Mapped[Decimal | None] = mapped_column(Numeric)
     turn_costs: Mapped[list[dict[str, Any]]] = mapped_column(

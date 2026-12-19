@@ -3,12 +3,12 @@
 `agent_chat_conversation` is one conversation an agent key, the hub or the CLI opened with
 an agent on OpenAI, Gemini or a self-hosted harness: whose it is, its billing posture, the
 channel seal it started under, the agent revision and provider session it runs on, and its
-current turn (status, message, its sender's role facts, cost, a cancel request, the runner's
-last sign of life) plus one follow-up queued behind it, with its sender's. `agent_chat_bundle`
-holds a report bundle uploaded for such an agent until it expires; the conversation's
-`bundle_id` names the one its turns carry until one ends, and `isolated` marks a
-conversation started with one, which runs isolated for its whole life. New tables; the previous
-release reads neither.
+current turn (status, message, its sender and their role facts, cost, a cancel request, the
+runner's last sign of life) plus one follow-up queued behind it, with its sender's.
+`agent_chat_bundle` holds a report bundle uploaded for such an agent until it expires; the
+conversation's `bundle_id` names the one its turns carry until one ends, and `isolated` marks
+a conversation started with one, which runs isolated for its whole life. New tables; the
+previous release reads neither.
 
 downgrade: destructive
 schema: expand
@@ -54,6 +54,7 @@ def upgrade() -> None:
         sa.Column("message", sa.Text(), nullable=True),
         sa.Column("role", sa.Text(), nullable=True),
         sa.Column("role_ids", postgresql.ARRAY(sa.Text()), server_default="{}", nullable=False),
+        sa.Column("sender", postgresql.JSONB(), nullable=True),
         sa.Column("turn_started_at", _TS, nullable=True),
         sa.Column("next_turn_id", sa.Text(), nullable=True),
         sa.Column("next_message", sa.Text(), nullable=True),
@@ -61,6 +62,7 @@ def upgrade() -> None:
         sa.Column(
             "next_role_ids", postgresql.ARRAY(sa.Text()), server_default="{}", nullable=False
         ),
+        sa.Column("next_sender", postgresql.JSONB(), nullable=True),
         sa.Column("cancel_requested", sa.Boolean(), server_default=sa.false(), nullable=False),
         sa.Column("cost_usd", sa.Numeric(), nullable=True),
         sa.Column(

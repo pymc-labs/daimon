@@ -1,9 +1,9 @@
 """Agent chat conversations with agents on another provider, and their report bundles.
 
-A conversation runs one turn at a time (`turn_id`, `message`, its sender's `role` facts); a
-message sent meanwhile that the running turn does not take waits as the one follow-up
-(`next_turn_id`, `next_message`, `next_role`), later ones joined to it under the newest
-sender's role facts. Every write names the turn it expects, so a
+A conversation runs one turn at a time (`turn_id`, `message`, its `sender` and their `role`
+facts); a message sent meanwhile that the running turn does not take waits as the one
+follow-up (`next_turn_id`, `next_message`, `next_sender`, `next_role`), later ones joined to it
+under the newest sender. Every write names the turn it expects, so a
 runner that lost its turn (resumed elsewhere, archived) changes nothing.
 """
 
@@ -52,6 +52,18 @@ class TurnCost(BaseModel):
 
 
 _TURN_COSTS = TypeAdapter(list[TurnCost])
+
+
+class Sender(BaseModel):
+    """Who sent a turn's message, beside its role facts: the principal on its platform, the
+    surface, and whether a signed-in person sent it (not an agent's key)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    platform: str
+    external_user_id: str
+    surface: str
+    signed_in_person: bool = False
 
 
 class CostSince(BaseModel):
@@ -103,11 +115,13 @@ class AgentChatConversationRow(BaseModel):
     message: str | None
     role: str | None
     role_ids: list[str]
+    sender: Sender | None
     turn_started_at: datetime | None
     next_turn_id: str | None
     next_message: str | None
     next_role: str | None
     next_role_ids: list[str]
+    next_sender: Sender | None
     cancel_requested: bool
     cost_usd: Decimal | None
     turn_costs: list[TurnCost]
@@ -134,6 +148,10 @@ class AgentChatBundleRow(BaseModel):
     sha256: str
     content: bytes
     expires_at: datetime
+
+
+def _dumped(sender: Sender | None) -> dict[str, Any] | None:
+    return None if sender is None else sender.model_dump(mode="json")
 
 
 def _where(tenant_id: uuid.UUID, conversation_id: uuid.UUID) -> tuple[ColumnElement[bool], ...]:
@@ -233,6 +251,7 @@ async def begin_turn(
     now: datetime,
     role: str | None = None,
     role_ids: Sequence[str] = (),
+    sender: Sender | None = None,
 ) -> AgentChatConversationRow | None:
     """Start a turn on a conversation with none running; None when one runs or it is archived."""
     return await _updated(
@@ -249,6 +268,7 @@ async def begin_turn(
             message=message,
             role=role,
             role_ids=list(role_ids),
+            sender=_dumped(sender),
             turn_started_at=now,
             cancel_requested=False,
             cost_usd=None,
@@ -270,6 +290,7 @@ async def queue_next(
     now: datetime,
     role: str | None = None,
     role_ids: Sequence[str] = (),
+    sender: Sender | None = None,
 ) -> AgentChatConversationRow | None:
     """Queue `message` behind the running turn, joined to a follow-up already waiting (whose
     turn id it keeps); None when no turn runs or it is archived."""
@@ -283,6 +304,7 @@ async def queue_next(
     else:
         current.next_message = f"{current.next_message}\n\n{message}"
     current.next_role, current.next_role_ids = role, list(role_ids)
+    current.next_sender = _dumped(sender)
     current.updated_at = now
     await session.flush()
     return AgentChatConversationRow.model_validate(current)
@@ -313,7 +335,9 @@ async def finish_turn(
     if current.next_message is not None and current.archived_at is None:
         current.turn_id, current.message = current.next_turn_id, current.next_message
         current.role, current.role_ids = current.next_role, current.next_role_ids
+        current.sender = current.next_sender
         current.next_turn_id = current.next_message = current.next_role = None
+        current.next_sender = None
         current.next_role_ids = []
         current.turn_started_at = current.runner_seen_at = now
         current.cost_usd = current.error = None
@@ -323,6 +347,7 @@ async def finish_turn(
     else:
         current.status = "idle" if error is None else "failed"
         current.message = current.next_turn_id = current.next_message = current.next_role = None
+        current.sender = current.next_sender = None
         current.next_role_ids = []
         current.cost_usd, current.error = shown, error
         current.cancel_requested = False

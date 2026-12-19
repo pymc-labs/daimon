@@ -45,7 +45,7 @@ from daimon.core.provider_turn_cost import LATE_TURN_COSTS
 from daimon.core.session_seal import format_seal_ids
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores import file_uploads, mux_state
-from daimon.core.stores.agent_chat_conversations import AgentChatConversationRow
+from daimon.core.stores.agent_chat_conversations import AgentChatConversationRow, Sender
 from daimon.core.stores.domain import FileUploadRow, Role
 from daimon.core.thread_release import release_ended
 from daimon.core.turn import steering
@@ -331,22 +331,45 @@ class _Runner:
     offered: list[tuple[str, str, ChatCaller]] = field(
         default_factory=list[tuple[str, str, ChatCaller]]
     )
-    #: The sender of the message queued behind this turn, its follow-up's admission.
-    queued: ChatCaller | None = None
 
 
 def _caller_of(row: AgentChatConversationRow) -> ChatCaller:
-    personless = (row.platform, row.external_user_id) == (OPERATOR_PLATFORM, OPERATOR)
+    """Whom `row`'s message is admitted for: its sender (the opener when none is kept) with
+    its role facts, in the conversation's channel and billing."""
+    sender = row.sender
+    platform, user = (
+        (row.platform, row.external_user_id)
+        if sender is None
+        else (sender.platform, sender.external_user_id)
+    )
     return ChatCaller(
         tenant_id=row.tenant_id,
-        platform=row.platform,
-        external_user_id=row.external_user_id,
+        platform=platform,
+        external_user_id=user,
         channel_id=row.channel_id,
-        surface=Surface(row.surface),
+        surface=Surface(row.surface if sender is None else sender.surface),
         billing_exempt=_exempt(row.billing_exempt),
         role=Role(row.role) if row.role is not None else None,
         role_ids=tuple(row.role_ids),
-        personless_account_id=row.account_id if personless else None,
+        personless_account_id=row.account_id
+        if (platform, user) == (OPERATOR_PLATFORM, OPERATOR)
+        else None,
+        signed_in_person=sender is not None and sender.signed_in_person,
+    )
+
+
+def _opener_of(row: AgentChatConversationRow) -> ChatCaller:
+    """`row`'s opener with its message's role facts: whose session the turns run on."""
+    return _caller_of(row.model_copy(update={"sender": None}))
+
+
+def _sender_of(caller: ChatCaller) -> Sender:
+    """What a message keeps of its sender, beside the role facts (`_caller_of`)."""
+    return Sender(
+        platform=caller.platform,
+        external_user_id=caller.external_user_id,
+        surface=caller.surface.value,
+        signed_in_person=caller.signed_in_person,
     )
 
 
@@ -465,7 +488,7 @@ class AgentChats:
             raise ConversationRefused("not_found")
         if row.archived_at is not None:
             raise ConversationRefused("archived")
-        opener = _caller_of(row)
+        opener = _opener_of(row)
         caller = (
             replace(opener, role=role, role_ids=role_ids)
             if sender is None
@@ -491,19 +514,18 @@ class AgentChats:
         )
 
     async def _next(
-        self, row: AgentChatConversationRow | None, sender: ChatCaller | None = None
+        self, row: AgentChatConversationRow | None
     ) -> tuple[AgentChatConversationRow, Admission] | None:
         """`row`'s running turn admitted again, each refused one ended with why, as its
         follow-up starts; None once the conversation rests."""
         while row is not None and row.status == "running":
             assert row.turn_id is not None, "a running turn has an id"
             try:
-                return row, await self._admit(row, sender)
+                return row, await self._admit(row)
             except ConversationRefused:
                 error = AGENT_CHANGED
             except AdmissionDenied as denied:
                 error = denied.detail or denied.reason
-            sender = None
             async with self._deps.sessionmaker.begin() as db:
                 row = await conversations.finish_turn(
                     db,
@@ -535,7 +557,7 @@ class AgentChats:
             assert current is not None, "a conversation is never deleted while it runs"
             return current
         key = {"tenant_id": row.tenant_id, "conversation_id": row.id}
-        role, role_ids = _role_of(caller), caller.role_ids
+        role, role_ids, sender = _role_of(caller), caller.role_ids, _sender_of(caller)
         for _ in range(3):  # a turn may end between the two writes
             async with self._deps.sessionmaker.begin() as db:
                 began = await conversations.begin_turn(
@@ -546,6 +568,7 @@ class AgentChats:
                     now=self._clock(),
                     role=role,
                     role_ids=role_ids,
+                    sender=sender,
                 )
                 if began is None:
                     queued = await conversations.queue_next(
@@ -556,10 +579,9 @@ class AgentChats:
                         now=self._clock(),
                         role=role,
                         role_ids=role_ids,
+                        sender=sender,
                     )
                     if queued is not None:
-                        if runner is not None:
-                            runner.queued = caller
                         return queued
                     current = await conversations.get(db, **key)
                     if current is None or current.archived_at is not None:
@@ -604,7 +626,6 @@ class AgentChats:
                     error = None
                 for offered, text, sender in runner.offered:
                     if not await steering.took(offered):
-                        runner.queued = sender
                         async with self._deps.sessionmaker.begin() as db:
                             await conversations.queue_next(
                                 db,
@@ -614,6 +635,7 @@ class AgentChats:
                                 now=self._clock(),
                                 role=_role_of(sender),
                                 role_ids=sender.role_ids,
+                                sender=_sender_of(sender),
                             )
                 cost = None if state is None else self._cost(state, row, runner.turn_id)
                 async with self._deps.sessionmaker.begin() as db:
@@ -625,10 +647,10 @@ class AgentChats:
                         cost_usd=cost,
                         now=self._clock(),
                     )
-                admitted = await self._next(following, runner.queued)
+                admitted = await self._next(following)
                 if admitted is None:
                     return
-                (row, admission), runner.queued = admitted, None
+                row, admission = admitted
                 assert row.turn_id is not None, "a running turn has an id"
                 runner.turn_id, runner.cancel = row.turn_id, asyncio.Event()
         finally:
@@ -673,7 +695,7 @@ class AgentChats:
                     return BUNDLE_EXPIRED, None
             request = DriveRequest(
                 admission=admission,
-                caller=_caller_of(row),
+                caller=_opener_of(row),
                 scope=agent_chat_scope(row.id),
                 message=row.message,
                 operation_key=runner.turn_id,
