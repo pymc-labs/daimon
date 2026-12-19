@@ -465,18 +465,6 @@ def _envelope(name, payload, guild="1"):
         ('{"op":9,"d":false}', None, "unknown"),
         ('{"op":10,"d":{}}', None, "unknown"),
         ('{"op":40,"d":null}', None, "unknown"),
-        pytest.param(
-            '{"op":0,"t":"MESSAGE_DELETE","s":false,"d":{"guild_id":"1","id":"20","channel_id":"6"}}',
-            1,
-            "unknown",
-            id="sequence-bool",
-        ),
-        pytest.param(
-            '{"op":0,"t":"MESSAGE_DELETE","s":2,"d":{"guild_id":"1","id":"20","channel_id":"6"}}',
-            1,
-            "no",
-            id="sequence-valid",
-        ),
         pytest.param('{"op":1,"d":2}', None, "no", id="heartbeat-number"),
         pytest.param('{"op":1,"d":-1}', None, "unknown", id="heartbeat-negative"),
         pytest.param('{"op":11,"d":null,"s":2}', None, "unknown", id="ack-sequence"),
@@ -1931,9 +1919,11 @@ def _extend_exemption_cases():
         name, payload, expected = cases[case]
         owner = _read_at(payload, path)
         for field in fields:
-            narrowed = {key: value for key, value in owner.items() if key in required | {field}}
-            changed = _at(payload, path, narrowed) if path else narrowed
-            yield f"{case}-{field}", name, changed, expected, None if expected == GN else "1"
+            case_id = f"{case}-{field}"
+            if case_id not in cases:
+                narrowed = {key: value for key, value in owner.items() if key in required | {field}}
+                changed = _at(payload, path, narrowed) if path else narrowed
+                yield case_id, name, changed, expected, None if expected == GN else "1"
             yield f"{case}-{field}-unbound", MESSAGE, {**D, "future": {field: owner[field]}}, U, "1"
 
 
@@ -3219,9 +3209,20 @@ _EVENT_FIELDS.append(
 )
 
 
-@pytest.mark.parametrize(("name", "payload", "expected"), _cases(_EVENT_FIELDS))
-def test_event_field_presence_nullability_and_ranges(name, payload, expected):
-    _assert_effect(name, payload, expected, guild=None if expected in (GU, GN) else "1")
+@pytest.mark.parametrize(
+    ("name", "payload", "expected", "sequence"),
+    _cases(
+        [(*row, 2) for row in _EVENT_FIELDS]
+        + [
+            ("sequence-bool", "MESSAGE_DELETE", D, U, False),
+            ("sequence-valid", "MESSAGE_DELETE", D, N, 2),
+        ]
+    ),
+)
+def test_event_field_presence_nullability_and_ranges(name, payload, expected, sequence):
+    _assert_effect(
+        name, payload, expected, guild=None if expected in (GU, GN) else "1", sequence=sequence
+    )
 
 
 _FOREIGN_POINTER = {
