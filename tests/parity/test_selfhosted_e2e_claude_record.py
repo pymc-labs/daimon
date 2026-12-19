@@ -277,6 +277,7 @@ async def test_a_claude_agent_in_a_channel_pinned_to_a_self_hosted_model_replies
 ) -> None:
     await _pin(e2e, PLATFORM, CHANNEL)
     await _replies_with_its_tools(e2e)
+    await e2e.assert_answered_by(WRITER_ID)
 
 
 async def test_a_claude_agent_whose_thread_is_switched_to_a_self_hosted_model_replies_with_its_tools(

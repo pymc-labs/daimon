@@ -687,7 +687,8 @@ async def test_another_daimon_agent_in_a_channel_pinned_to_a_self_hosted_model_r
     e2e: E2E, monkeypatch: pytest.MonkeyPatch, model: ModelRef, kind: str
 ) -> None:
     """Another of the team's own agents answering a pinned channel runs its own instructions,
-    skills, memory and tools on the pinned model, on the setup's harness."""
+    skills, memory and tools on the pinned model, on the setup's harness; approvals and watches
+    find its conversation."""
     # Daimon's MCP server listens on loopback here; a deployment's is public HTTPS.
     monkeypatch.setattr(discovery, "assert_public_https_url", _loopback)
     scope = owned_scope(e2e.tenant_id, None)
@@ -728,3 +729,16 @@ async def test_another_daimon_agent_in_a_channel_pinned_to_a_self_hosted_model_r
     assert skills_seen(e2e)[-1] >= {"marimo_notebooks"}
     offered = {tool["name"] for tool in json.loads(start["bridge"])["tools"]}
     assert {"bash", "daimon-mcp__memory_view"} <= offered, offered
+    await e2e.assert_answered_by(scribe.ref.id)
+    # The team's own agent answering the same thread next moves its conversation to itself.
+    async with e2e.sessionmaker.begin() as db:
+        await scoped_config_write.set_fields(
+            db,
+            scope=ChannelScopeRef(tenant_id=e2e.tenant_id, channel_id=CHANNEL),
+            tenant_id=e2e.tenant_id,
+            agent_name="e2e",
+        )
+    e2e.pi.script(replying("Again"))
+    e2e.gateway.script([say("Again")])
+    assert (await e2e.reply("Hello again")).outcome.state.error is None
+    await e2e.assert_answered_by(e2e.agent_id)

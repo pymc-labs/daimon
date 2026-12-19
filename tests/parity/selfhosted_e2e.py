@@ -21,12 +21,14 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.server import create_mcp_app
+from daimon.adapters.mcp.tools._conversation_calls import journal_calls
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.channel_backend import record_born_backend
 from daimon.core.config import DatabaseSettings, McpSettings, Settings
@@ -40,6 +42,7 @@ from daimon.core.stores.domain import Platform, SelfHostedSetupRow, TenantLedger
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
 from daimon.core.stores.tenants import set_funding_mode
+from daimon.core.stores.watches import live_conversation
 from daimon.core.turn import steering
 from daimon.core.turn.admission import admit
 from daimon.core.turn.outcomes import drain_outcomes
@@ -250,6 +253,32 @@ class E2E:
         )
         await drain_outcomes()
         return Reply(outcome, lifecycle)
+
+    async def assert_answered_by(self, agent_id: str, thread: str = THREAD) -> None:
+        """Approved-call checks and watches find `agent_id`'s own conversation in `thread`."""
+        origin = SimpleNamespace(
+            platform=PLATFORM,
+            parent_channel_id=CHANNEL,
+            session_thread_id=thread,
+            responder_ma_agent_id=agent_id,
+        )
+        auth = SimpleNamespace(
+            tenant_id=self.tenant_id, account_id=self.account_id, slack_turn_context_id=None
+        )
+        runtime = SimpleNamespace(session_factory=self.sessionmaker)
+        calls = await journal_calls(cast(Any, runtime), cast(Any, auth), cast(Any, origin))
+        async with self.sessionmaker() as db:
+            live = await live_conversation(
+                db,
+                tenant_id=self.tenant_id,
+                platform=PLATFORM,
+                channel_id=CHANNEL,
+                thread_id=thread,
+                account_id=self.account_id,
+                agent_id=agent_id,
+            )
+        assert calls is not None and live is not None and live.selfhosted, (calls, live)
+        assert live.session_id == calls.session_id
 
     async def late_usage(self) -> None:
         """Usage reported after a reply, billed as the scheduler bills it: the harness's

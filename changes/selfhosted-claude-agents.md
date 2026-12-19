@@ -9,4 +9,6 @@
   tells the person. An agent whose environment `daimon selfhosted init` made
   replies too.
   Another of Daimon's own agents in a channel pinned to a self-hosted model
-  answers there too, with its own instructions, skills, memory and tools.
+  answers there too, with its own instructions, skills, memory and tools. Any
+  agent answering there, a Claude agent too, can run the calls a person approved
+  and set watches on its conversation.

@@ -30,6 +30,7 @@ from daimon.core.session_compat import ChangeReason, ReplaceSession, UpdateInPla
 from daimon.core.shared_threads import shared_owner
 from daimon.core.stores import mux_state
 from daimon.core.stores.mux_state import PostgresStateStore
+from daimon.core.stores.selfhosted_answering import ANSWERS_REF
 from daimon.core.turn.admission import reauthorize
 from daimon.core.turn.carry_over import (
     carry_on_adoption,
@@ -523,6 +524,7 @@ async def _advance_binding(
                     **advanced.native_refs,
                     "model": runtime.model,
                     "plan_digest": digest,
+                    ANSWERS_REF: request.admission.agent.id,
                 },
             }
         )
@@ -632,7 +634,11 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         thread=ThreadRef(channel=revision.channel, thread_id=request.thread_id),
         account_id=None if shared is not None else scope.account_id,
     )
-    digest = request_digest({"spec": digest_body(spec), "model": runtime.model})
+    # The answering agent is planned too: another agent behind a channel's pin runs on the
+    # same harness record, and moves the binding to itself (`ANSWERS_REF`).
+    digest = request_digest(
+        {"spec": digest_body(spec), "model": runtime.model, ANSWERS_REF: current.agent.id}
+    )
     binding = await store.get_binding(slot)
     reused = binding is not None
     continuity = CONTINUED
@@ -668,6 +674,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 "account_scope": runtime.account_scope_id,
                 "model": runtime.model,
                 "plan_digest": digest,
+                ANSWERS_REF: current.agent.id,
             },
             generation=1,
             config_revision=revision.local,
