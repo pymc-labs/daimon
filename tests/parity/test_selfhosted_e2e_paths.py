@@ -4,19 +4,31 @@ gateway are fakes."""
 
 from __future__ import annotations
 
+import json
 import re
 import time
+import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from aioresponses import aioresponses
+from anthropic import AsyncAnthropic
 from cryptography.fernet import Fernet
 from daimon.adapters.slack import direct_messages as slack_dms
 from daimon.adapters.slack.runtime import SlackRuntime
+from daimon.adapters.web.app import create_app
+from daimon.adapters.web.cookies import new_session_token, token_sha256
+from daimon.adapters.web.runtime import WebRuntime
+from daimon.adapters.web.turns import WebTurns
+from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+from daimon.core.config import Settings, WebSettings
 from daimon.core.github_credentials import build_multifernet, encrypt_token
+from daimon.core.stores import web_logins, web_people, web_sessions
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
@@ -142,4 +154,85 @@ async def test_a_slack_private_message_gets_a_self_hosted_reply(e2e: E2E) -> Non
     posted = await SelfHostedSlack(e2e=e2e).direct_message("Say hello")
 
     assert any("Hello in private" in text for text in posted), posted
+    await billed_once(e2e, 100, 20)
+
+
+WEB_URL = "https://web.example.com"
+
+
+def no_anthropic(request: httpx.Request) -> httpx.Response:
+    raise AssertionError(f"a self-hosted web chat reached Anthropic: {request.url}")
+
+
+async def web_chat(e2e: E2E, text: str) -> dict[str, Any]:
+    """A team member signed in to the web app, on the account their Slack identity holds, sends
+    `text` in a new chat through the app's own routes; the event that ends its stream."""
+    token, now = new_session_token(), datetime.now(UTC)
+    async with e2e.sessionmaker.begin() as db:
+        person = await web_people.upsert_member(
+            db,
+            tenant_id=e2e.tenant_id,
+            account_id=e2e.account_id,
+            display_name="Ada",
+            workspace_name="Acme",
+            email="ada@example.com",
+            new_person_id=uuid.uuid4(),
+        )
+        login = await web_logins.prove_account(
+            db, provider="slack", subject=PERSON, display_name="Ada", now=now
+        )
+        await web_sessions.create_session(
+            db,
+            token_sha256=token_sha256(token),
+            provider="slack",
+            issuer="",
+            subject=PERSON,
+            people=[person],
+            ttl=timedelta(days=1),
+            now=now,
+            login_id=login.login_id,
+        )
+    settings = Settings(_env_file=None)  # pyright: ignore[reportCallIssue]
+    web = WebSettings(public_url=WEB_URL, render_interval_s=0.01)  # pyright: ignore[reportCallIssue]
+    # As on an install with no Anthropic key, whose agents are all Daimon's own records.
+    keyless = AsyncAnthropic(
+        api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(no_anthropic)),
+    )
+    turns = WebTurns(settings, web, replace(e2e.deps, anthropic=keyless))
+    async with httpx.AsyncClient() as http:
+        runtime = WebRuntime(
+            settings=settings,
+            web=web,
+            sessionmaker=e2e.sessionmaker,
+            http_client=http,
+            fernet=build_multifernet((Fernet.generate_key().decode(),)),
+            turns=turns,
+        )
+        transport = httpx.ASGITransport(app=create_app(runtime))
+        async with httpx.AsyncClient(transport=transport, base_url=WEB_URL) as client:
+            client.cookies.set("__Host-daimon_web", token, domain="web.example.com")
+            client.headers.update({"X-Daimon-Web": "1", "Origin": WEB_URL})
+            [agent] = (await client.get("/api/chat/agents")).json()
+            chat = (await client.post("/api/chat/sessions", json={"agent_id": agent["id"]})).json()
+            sent = await client.post(
+                f"/api/chat/sessions/{chat['id']}/messages",
+                json={"id": str(uuid.uuid4()), "content": text, "attachments": []},
+            )
+            await turns.drain(10)
+    frames = [
+        json.loads(line.removeprefix("data: "))
+        for line in sent.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    return frames[-1]
+
+
+async def test_a_web_chat_gets_a_self_hosted_reply(e2e: E2E) -> None:
+    e2e.pi.script(replying("Hello on the web"))
+    e2e.gateway.script([say("Hello on the web", usage=Usage(input_tokens=100, output_tokens=20))])
+
+    done = await web_chat(e2e, "Say hello")
+
+    assert done["type"] == "done" and "Hello on the web" in done["message"]["content"], done
     await billed_once(e2e, 100, 20)
