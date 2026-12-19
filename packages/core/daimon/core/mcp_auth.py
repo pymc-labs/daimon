@@ -235,6 +235,7 @@ def mint_jwt(
     anthropic_disabled: bool = False,
     seal_ids: Collection[str] = (),
     workflow_run_id: uuid.UUID | None = None,
+    host_builtins: bool = False,
 ) -> str:
     """Sign `{sub: <account_uuid>, iat: <unix ts>}` HS256 with `secret`.
 
@@ -259,6 +260,7 @@ def mint_jwt(
     - ``hold`` signs the channel a held turn is kept to (`daimon.core.mcp_hold`).
       The MCP server honours it only when the registry row names the same channel.
     - ``seal_ids`` signs a self-hosted turn's seals (`SEAL_CLAIM`).
+    - ``host_builtins`` signs `HOST_BUILTINS_CLAIM`, as on a provider turn's credential.
     - ``relay`` binds a signed-identity relay credential to its session
       (`daimon.core.mcp_identity.RelayBinding`); only the relay reads it.
     - When ``is_admin`` is ``True``, an ``"is_admin": True`` claim is added
@@ -302,6 +304,8 @@ def mint_jwt(
         claims[SEAL_CLAIM] = seal_claim(seal_ids)
     if anthropic_disabled:
         claims["anthropic_disabled"] = True
+    if host_builtins:
+        claims[HOST_BUILTINS_CLAIM] = True
     if is_admin:
         claims["is_admin"] = True
     return pyjwt.encode(claims, secret, algorithm="HS256")
@@ -363,6 +367,7 @@ async def mint_chat_mcp_token(
     anthropic_disabled: bool = False,
     seal_ids: Collection[str] = (),
     eval_item_id: uuid.UUID | None = None,
+    host_builtins: bool = False,
 ) -> tuple[str, uuid.UUID, dt.datetime]:
     """Register one expiring ordinary-chat credential with the existing token owner.
 
@@ -372,6 +377,7 @@ async def mint_chat_mcp_token(
     a shared vault does not revoke credentials of an already-running turn.
     Self-hosted callers sign the Anthropic prohibition into the credential so it
     remains enforceable even if the underlying agent record is later removed.
+    They also sign ``host_builtins``, as `mint_agent_mcp_token` does for a provider turn.
 
     A ``hold`` binds the credential to one channel twice: the row records its
     ``platform`` and ``channel_id`` (the verifier reads them live), and the JWT
@@ -412,6 +418,7 @@ async def mint_chat_mcp_token(
         account_id=account_id,
         chat_agent_id=agent_id,
         anthropic_disabled=anthropic_disabled,
+        host_builtins=host_builtins,
         secret=secret,
         now=now,
         slack_turn_context_id=slack_turn_context_id,

@@ -391,6 +391,21 @@ async def test_minted_token_is_registered_expiring_redacted_and_tenant_bound(
         options={"verify_exp": False},
     )
     assert claims["anthropic_disabled"] is True
+    assert "host_builtins" not in claims, "built-ins only with the turn's own leave"
+    unattended = await _mint_turn_mcp_authorization(
+        db_session_factory,
+        scope=scope,
+        agent=agent,
+        agents=agents,
+        secret=b"t" * 32,
+        host_builtins=True,
+    )
+    assert jwt.decode(
+        unattended.header.get_secret_value().removeprefix("Bearer "),
+        b"t" * 32,
+        algorithms=["HS256"],
+        options={"verify_exp": False},
+    )["host_builtins"], "an unattended turn's leave is signed, as on a provider turn's"
     for deadline in (3540.001, 3600, 10**100, float("nan"), float("inf"), 0, -1):
         with pytest.raises(ValueError, match="deadline"):
             await _mint_turn_mcp_authorization(

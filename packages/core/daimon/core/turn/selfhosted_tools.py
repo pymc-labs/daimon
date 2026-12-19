@@ -366,6 +366,7 @@ async def mint_turn_mcp_authorization(
     memory_read_only: bool | None = None,
     requester_account_id: uuid.UUID | None = None,
     answering_agent_id: str | None = None,
+    host_builtins: bool = False,
 ) -> MintedMcpAuthorization:
     """Register a live agent's token; the host revokes jti in its turn-finally path.
 
@@ -377,7 +378,8 @@ async def mint_turn_mcp_authorization(
     marks a shared thread's credential, so the relay hides personal sign-ins.
     `answering_agent_id` names the Daimon agent an agent-origin turn answers as: the
     origin records that agent, so the credential must too, or every origin-bound tool
-    refuses and the agent's own connectors and tool rules never apply."""
+    refuses and the agent's own connectors and tool rules never apply.
+    `host_builtins` is signed as on a provider turn's credential: unattended built-ins."""
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.mcp_auth import CHAT_TOKEN_TTL, bind_execution_session, mint_chat_mcp_token
     from daimon.core.stores.accounts import get_account_with_tenant
@@ -431,6 +433,7 @@ async def mint_turn_mcp_authorization(
             slack_turn_context_id=slack_turn_context_id,
             hold=hold,
             seal_ids=seal_ids,
+            host_builtins=host_builtins,
         )
     token = await bind_execution_session(
         sessions,
