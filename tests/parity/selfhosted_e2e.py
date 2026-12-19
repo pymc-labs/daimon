@@ -16,7 +16,7 @@ import socket
 import sys
 import uuid
 from collections.abc import AsyncIterator, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -38,7 +38,7 @@ from daimon.core.media.files import WorkspaceFile
 from daimon.core.selfhosted_models import refresh_catalog
 from daimon.core.stores import selfhosted_catalog, tenant_ledger, usage_events
 from daimon.core.stores.access_policy import set_access_policy
-from daimon.core.stores.domain import Platform, SelfHostedSetupRow, TenantLedgerRow
+from daimon.core.stores.domain import Platform, Role, SelfHostedSetupRow, TenantLedgerRow
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
 from daimon.core.stores.tenants import set_funding_mode
@@ -51,6 +51,7 @@ from daimon.core.turn.run import RunOutcome, run_prepared_turn
 from daimon.core.turn.runtimes import build_channel_runtime
 from daimon.core.turn.selfhosted_late_usage import SelfhostedRereads
 from daimon.core.turn_hold import RequesterOrg
+from daimon.core.turn_origin import current_origin_id, turn_origin
 from daimon.testing.factories import (
     make_account,
     make_platform_principal,
@@ -209,9 +210,12 @@ class E2E:
         cancel: asyncio.Event | None = None,
         files: Sequence[WorkspaceFile] = (),
         thread: str = THREAD,
+        origin: bool = True,
     ) -> Reply:
         """The person's message in `thread` through admission, the session and the turn; its
-        reply. `confirm` decides approvals; `files` go into the workspace."""
+        reply. `confirm` decides approvals; `files` go into the workspace. Unless the caller opened
+        one, the turn's origin is registered around it as a chat adapter does; `origin=False`
+        registers none, as a Discord wizard's submit."""
         admitted = await admit(
             self.deps,
             origin="chat",
@@ -235,22 +239,38 @@ class E2E:
         )
         self.steering = steering.begin()
         lifecycle = RecordingLifecycle()
-        outcome = await run_prepared_turn(
-            self.deps,
-            prepared,
+        admission = prepared.admission
+        registered = turn_origin(
+            self.sessionmaker,
             tenant_id=self.tenant_id,
+            account_id=admission.account_id,
             platform=PLATFORM,
+            parent_channel_id=CHANNEL,
             thread_id=thread,
-            external_user_id=PERSON,
-            user_message=text,
-            lifecycle=lifecycle,
-            cancel=cancel or asyncio.Event(),
-            reseed_user_message=reseed_user_message,
-            recovery_lifecycle=recovery_lifecycle,
-            render_interval_s=0.01,
-            confirm_write=confirm,
-            workspace_files=files,
+            responder_ma_agent_id=admission.agent.id,
+            responder_name=admission.config.agent_name or admission.agent.id,
+            role=Role.ADMIN if admission.is_platform_admin else Role.USER,
+            sender_foreign=admission.hold is not None and admission.hold.client,
+            shared_channel=admission.shared_channel,
+            platform_channel_id=CHANNEL,
         )
+        async with registered if origin and current_origin_id.get() is None else nullcontext():
+            outcome = await run_prepared_turn(
+                self.deps,
+                prepared,
+                tenant_id=self.tenant_id,
+                platform=PLATFORM,
+                thread_id=thread,
+                external_user_id=PERSON,
+                user_message=text,
+                lifecycle=lifecycle,
+                cancel=cancel or asyncio.Event(),
+                reseed_user_message=reseed_user_message,
+                recovery_lifecycle=recovery_lifecycle,
+                render_interval_s=0.01,
+                confirm_write=confirm,
+                workspace_files=files,
+            )
         await drain_outcomes()
         return Reply(outcome, lifecycle)
 

@@ -21,7 +21,7 @@ import pytest
 from daimon.adapters.discord import timer_delivery
 from daimon.adapters.discord.timer_delivery import ChannelAccess
 from daimon.core import channel_backend
-from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX
+from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX, ChannelRule, TenantAccessPolicy
 from daimon.core.authz import Place, Subject
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.config import load_settings
@@ -32,6 +32,7 @@ from daimon.core.mcp_oauth import discovery
 from daimon.core.model_switch import SwitchRefusal
 from daimon.core.scope import ChannelScopeRef, ScopeContext
 from daimon.core.stores import scoped_config_write
+from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import Platform, TaskContinuationRow
 from daimon.core.stores.task_continuations import get_continuation
@@ -272,10 +273,23 @@ async def test_a_claude_agent_set_to_a_self_hosted_model_replies_with_its_tools(
     await _replies_with_its_tools(e2e)
 
 
+@pytest.mark.parametrize("sealed", [False, True], ids=["open", "sealed"])
 async def test_a_claude_agent_in_a_channel_pinned_to_a_self_hosted_model_replies_with_its_tools(
-    e2e: E2E,
+    e2e: E2E, sealed: bool
 ) -> None:
+    """A channel with limited readers seals the reply: its credential binds to the turn's
+    origin, and its tools still answer."""
     await _pin(e2e, PLATFORM, CHANNEL)
+    if sealed:
+        async with e2e.sessionmaker.begin() as db:
+            await set_access_policy(
+                db,
+                tenant_id=e2e.tenant_id,
+                policy=TenantAccessPolicy(
+                    enabled_backends=("anthropic", "selfhosted"),
+                    channel_rules={CHANNEL: ChannelRule(readers="inside")},
+                ),
+            )
     await _replies_with_its_tools(e2e)
     await e2e.assert_answered_by(WRITER_ID)
 

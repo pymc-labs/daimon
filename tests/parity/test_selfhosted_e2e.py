@@ -678,6 +678,9 @@ def _loopback(url: str, **_: object) -> str:
     return url
 
 
+SELFHOSTED = ModelRef(provider="selfhosted", id=MODEL)
+
+
 async def _pin_scribe(e2e: E2E, monkeypatch: pytest.MonkeyPatch, model: ModelRef) -> Any:
     """`scribe`, another of the team's own agents on `model`, answering the channel pinned to
     the self-hosted model."""
@@ -760,11 +763,12 @@ async def _seal_channel_on(
     name: str,
     network: str | None,
     seen_as: str | None = None,
+    model: ModelRef = SELFHOSTED,
 ) -> None:
-    """The pinned channel has limited readers and picked the environment `name`. A `network`
-    makes admission see that environment as an Anthropic one with it, named `seen_as` when
-    given; None leaves the setup's record."""
-    await _pin_scribe(e2e, monkeypatch, ModelRef(provider="selfhosted", id=MODEL))
+    """The channel pinned for `scribe` on `model` has limited readers and picked the
+    environment `name`. A `network` makes admission see that environment as an Anthropic one
+    with it, named `seen_as` when given; None leaves the setup's record."""
+    await _pin_scribe(e2e, monkeypatch, model)
     environments, scope = SelfHostedEnvironments(e2e.sessionmaker), owned_scope(e2e.tenant_id, None)
     if network is not None:
         made = (await environments.resolve(scope, "e2e")).spec
@@ -837,20 +841,30 @@ async def test_a_closed_environment_that_shares_the_setups_name_is_refused_too(
 
 
 @pytest.mark.parametrize(
-    ("name", "network"), [("open", "unrestricted"), ("e2e", None)], ids=["another open", "own"]
+    ("name", "network", "model", "origin"),
+    [
+        ("open", "unrestricted", SELFHOSTED, True),
+        ("e2e", None, SELFHOSTED, True),
+        ("e2e", None, ModelRef(provider="openai", id="gpt-5"), True),
+    ],
+    ids=["another open", "own", "own, dm_agent_"],
 )
 async def test_a_sealed_channel_on_an_open_environment_replies(
-    e2e: E2E, monkeypatch: pytest.MonkeyPatch, name: str, network: str | None
+    e2e: E2E,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    network: str | None,
+    model: ModelRef,
+    origin: bool,
 ) -> None:
     """Another environment the seal's rule confirmed open, or the setup's own, lets the reply
-    run."""
-    await _seal_channel_on(e2e, monkeypatch, name=name, network=network)
+    run to the end, its credential bound to the turn's origin."""
+    await _seal_channel_on(e2e, monkeypatch, name=name, network=network, model=model)
+    e2e.pi.script(replying("Hi"))
+    e2e.gateway.script([say("Hi")])
 
-    # The kit has no turn origin for a sealed reply's credential, so the reply fails once it
-    # starts; what counts is that the setup does not refuse it first.
-    try:
-        await e2e.reply("Hello")
-    except AdmissionDenied as refused:
-        pytest.fail(f"refused: {refused.cause}")
-    except Exception:
-        pass
+    reply = await e2e.reply("Hello", origin=origin)
+
+    assert reply.outcome.state.error is None, reply.outcome.state.error
+    assert "Hi" in reply.text
+    assert len(e2e.gateway.requests) == 1
