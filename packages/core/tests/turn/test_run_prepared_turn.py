@@ -74,7 +74,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import NullPool
 
 from ..conftest import OriginClock, OriginClockFactory, wait_for_origin_lock
-from .conftest import make_status_idle
+from .conftest import TurnCancelProbe, future_deadline, make_status_idle
 
 from daimon.testing.factories import (  # isort: skip
     make_account,
@@ -1999,6 +1999,114 @@ async def test_cancel_during_recovery_mirrors_into_the_recovery_turn_and_interru
     assert _leaked_turn_task_names() == [], (
         "no turn.cancel_mirror task may linger after the call returns"
     )
+
+
+async def test_prepared_ceiling_during_cancel_mirror_cleanup(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    turn_cancel_probe: TurnCancelProbe,
+) -> None:
+    from daimon.core.turn.outcomes import drain_outcomes
+
+    probe = turn_cancel_probe
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    thread_id = "thread-recovery-mirror-deadline"
+    row = await make_thread_session(
+        db_session,
+        tenant=tenant,
+        account=account,
+        platform="discord",
+        thread_id=thread_id,
+        ma_session_id="sess_old",
+    )
+    await db_session.commit()
+    session_bodies: list[dict[str, object]] = []
+    router = _router(session_bodies=session_bodies, dead_session_ids={"sess_old"})
+    deps = _deps(sessionmaker=db_session_factory, router=router)
+    agent = ma_agent(id="ag_1", tenant_id=tenant.id)
+    env = ma_environment(id="env_1", tenant_id=tenant.id)
+    admission = _admission(account_id=account.id, agent=agent, env=env)
+    prepared = _prepared_turn(
+        deps=deps,
+        admission=admission,
+        tenant_id=tenant.id,
+        external_user_id="user-1",
+        ma_session_id="sess_old",
+        mapping_id=row.id,
+        session_account_id=account.id,
+    )
+    terminal_order: list[tuple[str, str]] = []
+
+    class Lifecycle(RecordingLifecycle):
+        def __init__(self, origin: str) -> None:
+            super().__init__()
+            self.origin = origin
+
+        async def on_terminal_success(self, state: TurnState) -> None:
+            terminal_order.append((self.origin, "success"))
+            await super().on_terminal_success(state)
+
+        async def on_terminal_failure(self, state: TurnState, err: Exception) -> None:
+            terminal_order.append((self.origin, "failure"))
+            await super().on_terminal_failure(state, err)
+
+    original = Lifecycle("original")
+    replacement = Lifecycle("replacement")
+
+    def select(name, task):
+        if name == "turn.cancel_mirror":
+            probe.arm(task, mode="prepared")
+            cancel = task.cancel
+
+            def check_replacement_success(*args, **kwargs):
+                assert terminal_order == [("replacement", "success")]
+                return cancel(*args, **kwargs)
+
+            probe.monkeypatch.setattr(task, "cancel", check_replacement_success)
+
+    probe.install_timers()
+    probe.install_tasks(select)
+    async with asyncio.timeout(5):
+        outcome = await run_prepared(
+            deps,
+            prepared,
+            tenant_id=tenant.id,
+            thread_id=thread_id,
+            lifecycle=original,
+            recovery_lifecycle=lambda _cancel: replacement,
+            deadline=future_deadline(),
+        )
+
+    assert outcome.recovered is True
+    assert outcome.ma_session_id == "sess_1"
+    assert outcome.mapping_id is not None and outcome.mapping_id != row.id
+    assert len(session_bodies) == 1
+    assert outcome.state.termination is TerminationReason.CEILING
+    assert outcome.state.error is not None and outcome.state.error.kind == "ceiling"
+    assert terminal_order == [("replacement", "success"), ("original", "failure")]
+    assert original.terminal_failures == [(outcome.state, outcome.state.error)]
+    assert original.terminal_failures[0][0] is outcome.state
+    (completed,) = replacement.terminal_success
+    assert completed.termination is TerminationReason.COMPLETED
+    assert completed.error is None
+    assert probe.prepared_timeout is not None and probe.prepared_timeout.expired()
+    probe.assert_join(mode="prepared")
+    async with db_session_factory() as session:
+        retired = await get_thread_session_by_id(session, id=outcome.mapping_id)
+        live = await get_live_thread_session(
+            session,
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id=thread_id,
+            account_id=account.id,
+        )
+    assert retired is not None and retired.ma_session_id == outcome.ma_session_id
+    assert retired.status == "dead"
+    assert live is None
+    await drain_outcomes()
+    assert _leaked_turn_task_names() == []
+    await probe.assert_clean()
 
 
 async def test_recovery_happy_path_unaffected_by_the_cancel_mirror_and_leaks_no_task(

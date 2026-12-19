@@ -9,21 +9,27 @@ mark fails CI, and the PR deletes the entry.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Literal, cast
 
 import pytest
 from daimon.core.turn import driver
 from daimon.core.turn import gemini as gemini_turn
+from daimon.core.turn.io import MuxTurnIO
 from daimon.core.turn.notices import render_termination_notice
 from daimon.core.turn.termination import TerminationReason
 from mux.contracts.usage import UsageObservation
+from mux.drivers.selfhosted import events as selfhosted_events
 from mux.errors import ContinuityLost, HistoryNotFound
 from structlog.testing import capture_logs
 
-from .drive import Result
+from ..conftest import TurnCancelProbe
+from . import anthropic_fake, selfhosted_fake
+from .drive import Result, drive
 from .registry import BACKENDS, Backend
 from .script import EARLIER, Conn, Script, piece
+from .wire import ScriptedBody
 
 
 @pytest.fixture(autouse=True)
@@ -230,6 +236,136 @@ async def test_replay_fails_once_on_reconnect(
 
 STUCK = Script(stuck=True, deadline_s=1.0, connections=[Conn(1, "eof")])
 """The service says running forever and nothing moves, with a 1 s ceiling."""
+
+
+@pytest.mark.parametrize("at", ["cleanup", "open"])
+async def test_ceiling_during_fifth_cancel_waiter_drain_stops_reconnect(
+    monkeypatch: pytest.MonkeyPatch, turn_cancel_probe: TurnCancelProbe, at: str
+) -> None:
+    probe = turn_cancel_probe
+    bodies: list[ScriptedBody] = []
+    calls: list[tuple[str, bool]] = []
+    open_expired: list[bool] = []
+    waiters: list[asyncio.Task[object]] = []
+    sixth_open: list[bool] = []
+    body_factory = anthropic_fake.ScriptedBody
+
+    def record_body(chunks, end, progress):
+        body = body_factory(chunks, end, progress)
+        bodies.append(body)
+        return body
+
+    monkeypatch.setattr(anthropic_fake, "ScriptedBody", record_body)
+
+    def record_io(name, method):
+        async def record(io, *args, **kwargs):
+            assert probe.driver_timeout is not None
+            calls.append((name, probe.driver_timeout.expired()))
+            value = await method(io, *args, **kwargs)
+            if name == "open_stream":
+                return probe.track_stream(value)
+            return value
+
+        return record
+
+    for name in ("status", "replay", "open_stream"):
+        monkeypatch.setattr(MuxTurnIO, name, record_io(name, getattr(MuxTurnIO, name)))
+
+    def select(name: str, task: asyncio.Task[object]) -> None:
+        assert probe.driver_timeout is not None
+        if name == "turn.cancel_waiter":
+            waiters.append(task)
+            if len(waiters) == 5:
+                assert len(open_expired) == 4
+                if at == "cleanup":
+                    probe.arm(task, mode="driver")
+        elif name == "turn.stream_open":
+            expired = probe.driver_timeout.expired()
+            open_expired.append(expired)
+            loop = asyncio.get_running_loop()
+            if len(open_expired) == 6:
+                sixth_open.append(expired)
+                assert probe.guard is not None
+                probe.guard.reschedule(loop.time() - 1)
+            if len(open_expired) == 5 and at == "open":
+                probe.fires += 1
+                probe.driver_timeout.reschedule(loop.time() - 1)
+
+    probe.install_timers(guard_code=drive.__code__)
+    probe.install_tasks(select)
+    try:
+        async with asyncio.timeout(5):
+            result = await BACKENDS["anthropic"].run(monkeypatch, STUCK)
+    except TimeoutError:
+        after_expiry = [name for name, expired in calls if expired]
+        assert sixth_open == [], f"sixth open after expiry: {sixth_open}; IO: {after_expiry}"
+        raise
+    assert sixth_open == [], (sixth_open, calls)
+    assert probe.fires == 1
+    assert probe.guard is not None and not probe.guard.expired()
+    probe.assert_ceiling(result.state, result.lifecycle)
+    assert open_expired == [False] * 5
+    assert len(waiters) == len(probe.opened) == len(bodies) == result.facts["opens"] == 5
+    expected = ["open_stream"] + ["status", "replay", "open_stream"] * 4
+    assert calls == [(name, False) for name in expected]
+    assert result.lifecycle.reconnects == ["clean_close"] * 4
+    assert result.sends == 1
+    assert result.facts["interrupts"] == 0
+    assert result.facts["order"] == ["finalized"]
+    assert probe.close_started == probe.close_finished == list(range(5))
+    assert all(body.closed is True for body in bodies)
+    if at == "cleanup":
+        probe.assert_join()
+    await probe.assert_clean()
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini", "selfhosted"])
+async def test_forced_ceiling_at_first_provider_exit(
+    monkeypatch: pytest.MonkeyPatch, turn_cancel_probe: TurnCancelProbe, provider: str
+) -> None:
+    probe = turn_cancel_probe
+    poll_fires: list[int] = []
+
+    def select(name: str, task: asyncio.Task[object]) -> None:
+        if name == "turn.cancel_waiter" and len(probe.tasks[name]) == 1:
+            probe.arm(task, mode="driver")
+
+    probe.install_timers(guard_code=drive.__code__)
+    if provider == "selfhosted":
+        poll = selfhosted_fake.HarnessWire.poll
+
+        def expire_on_poll(wire, request):
+            response = poll(wire, request)
+            if not poll_fires and wire.request is not None and wire.progress.opens == 1:
+                poll_fires.append(wire.progress.opens)
+                assert probe.driver_timeout is not None
+                probe.driver_timeout.reschedule(asyncio.get_running_loop().time() - 1)
+            return response
+
+        def no_poll_delay(_low: float, _high: float) -> float:
+            return 0.0
+
+        monkeypatch.setattr(selfhosted_fake.HarnessWire, "poll", expire_on_poll)
+        monkeypatch.setattr(selfhosted_events.random, "uniform", no_poll_delay)
+        probe.install_tasks()
+    else:
+        probe.install_tasks(select)
+
+    async with asyncio.timeout(5):
+        result = await BACKENDS[provider].run(monkeypatch, STUCK)
+
+    probe.assert_ceiling(result.state, result.lifecycle)
+    assert len(probe.tasks["turn.stream_open"]) == 1
+    assert result.sends == 1
+    if provider == "openai":
+        assert result.facts["opens"] == 1
+    if provider == "gemini":
+        assert result.facts["order"] == ["interrupt", "finalized"]
+    if provider == "selfhosted":
+        assert poll_fires == [1]
+    else:
+        probe.assert_join()
+    await probe.assert_clean()
 
 
 async def stuck(
