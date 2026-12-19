@@ -822,7 +822,9 @@ async def _capture_source_capabilities(
                 for tool in spec.tools or ()
                 if not (tool.kind == "mcp_toolset" and tool.name in connectors)
             )
-            permissions = {name: "auto" for name in catalogue}
+            permissions: dict[str, Literal["auto", "ask", "disabled"]] = {
+                name: "auto" for name in catalogue
+            }
             for extension in spec.extensions or ():
                 if extension.namespace == AGENT_TOOLS_NAMESPACE:
                     native = agent_tools(extension)
