@@ -25,7 +25,7 @@ import datetime as dt
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import cast
+from typing import TypedDict, cast
 
 import structlog
 from anthropic import APIStatusError, AsyncAnthropic
@@ -98,6 +98,11 @@ __all__ = ["AppliedOps", "EnvMountLost", "SessionBusy", "apply_update_ops"]
 
 _ENV_MOUNT_PATH = ".env"
 _RUNNING_MARKER = "while session is running"
+
+
+class _ReceiverRefreshArgs(TypedDict, total=False):
+    receiver_vault_id: str
+    receiver_urls: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,10 +302,17 @@ async def apply_update_ops(
             (server.url for server in agent.mcp_servers), public_url=str(mcp.public_url)
         )
         mounted_vaults = (snapshot.vault_id,)
-        # A session's relay vault is mounted beside its Daimon one, never recorded.
+        # Discover ordinary relay vaults from the live session. A receiver
+        # installation records its own vault and original addresses.
         if snapshot.github_mode == "app" or snapshot.chat_session_id is not None or relay_urls:
             live = await retrieve_session_record(anthropic, session_id, scope=scope)
             mounted_vaults = tuple(dict.fromkeys(live.vault_ids))
+        receiver: _ReceiverRefreshArgs = {}
+        if recorded.door_mount is not None:
+            receiver = {
+                "receiver_vault_id": recorded.door_mount.relay_vault_id,
+                "receiver_urls": recorded.door_mount.receiver_urls,
+            }
         await refresh_mounted_mcp_vaults(
             anthropic,
             vault_ids=mounted_vaults,
@@ -313,6 +325,7 @@ async def apply_update_ops(
             scope=scope,
             relay_urls=relay_urls,
             hold=hold,
+            **receiver,
         )
 
     for op in ops:
