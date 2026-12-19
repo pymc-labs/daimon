@@ -768,9 +768,10 @@ async def create_ma_session(
         async def create(skills: tuple[MaSkill, ...]) -> BetaManagedAgentsSession:
             nonlocal excluded_repo_urls, delivered_app_access, evidence
             check_forward(guarded)
-            excluded_repo_urls = ()
-            delivered_app_access = None
-            evidence = None
+            if request is not None:
+                excluded_repo_urls = ()
+                delivered_app_access = None
+                evidence = None
             creator = (
                 functools.partial(
                     create_session,

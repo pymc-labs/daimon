@@ -6978,10 +6978,95 @@ async def test_receiver_failure_uses_one_clean_ordinary_attempt(
         await deps.anthropic.close()
 
 
-async def test_receiver_skill_retry_has_fresh_evidence(committing_sessionmaker, monkeypatch):
-    from anthropic.types.beta import BetaManagedAgentsCustomSkill
-    from daimon.core.stores.mcp_tokens import get_mcp_token
+_UNAVAILABLE_REPO_URL = "https://github.com/example/unavailable"
 
+
+@pytest.fixture
+def first_attempt_app_access(monkeypatch):
+    from daimon.core import sessions
+    from daimon.core.github_app_session import AppSessionAccess
+
+    views = iter(
+        [
+            (("grant",), None, None, ()),
+            ((), None, None, ()),
+        ]
+    )
+    captures = []
+
+    async def grants(*_args, **_kwargs):
+        return next(views)
+
+    async def access(*_args, **_kwargs):
+        result = AppSessionAccess((), (), None, excluded_repo_urls=(_UNAVAILABLE_REPO_URL,))
+        captures.append(result)
+        return result
+
+    monkeypatch.setattr(sessions, "effective_app_grant_view", grants)
+    monkeypatch.setattr(sessions, "prepare_app_access", access)
+    return captures
+
+
+async def test_ordinary_skill_retry_preserves_unavailable_repo_notice(
+    committing_sessionmaker, monkeypatch, record_property, first_attempt_app_access
+):
+    from itertools import count
+
+    from daimon.core.turn import prepare
+    from mux.testing.drivers.anthropic import ma as provider_testing
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return _NOW.astimezone(tz) if tz is not None else _NOW.replace(tzinfo=None)
+
+    monkeypatch.setattr(prepare, "dt", SimpleNamespace(datetime=FixedDatetime, UTC=UTC))
+    ids = count(1)
+    monkeypatch.setattr(provider_testing, "ma_id", lambda prefix: f"{prefix}_{next(ids):024d}")
+    deps, create, transport, vaults, _ = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch
+    )
+    skill_id = "skill_unavailable"
+    transport.refuse_skill = skill_id
+    admitted = replace(
+        create.args[1],
+        channel_skills=(
+            BetaManagedAgentsCustomSkill(type="custom", skill_id=skill_id, version="1"),
+        ),
+        platform_skill_ids=frozenset({skill_id}),
+    )
+    create.keywords.pop("door_candidates")
+    try:
+        fresh = await create.func(deps, admitted, **create.keywords)
+        assert transport.creates == 2
+        assert len(first_attempt_app_access) == 1
+        assert vaults.archived == ["vlt_0"]
+        assert fresh.snapshot.door_mount is None
+        assert fresh.snapshot.unavailable_notice_pending == (_UNAVAILABLE_REPO_URL,)
+        assert tuple(u for u, _ in fresh.snapshot.unavailable_repos) == (_UNAVAILABLE_REPO_URL,)
+        async with committing_sessionmaker() as db:
+            row = await get_thread_session_by_id(db, id=fresh.mapping_id)
+        assert row is not None and row.effective_config == fresh.snapshot
+        assert row.effective_config.unavailable_repos == ((_UNAVAILABLE_REPO_URL, _NOW),)
+        record_property("persisted_snapshot", row.effective_config.model_dump_json())
+    finally:
+        await deps.anthropic.close()
+
+
+async def test_receiver_skill_retry_has_fresh_evidence(
+    committing_sessionmaker, monkeypatch, first_attempt_app_access
+):
+    from daimon.core.stores.mcp_tokens import get_mcp_token
+    from daimon.core.turn import prepare
+
+    delivered = []
+    snapshot_state = prepare._delivered_app_snapshot_state
+
+    def observe_delivered(access):
+        delivered.append(access)
+        return snapshot_state(access)
+
+    monkeypatch.setattr(prepare, "_delivered_app_snapshot_state", observe_delivered)
     deps, create, transport, vaults, _ = await _receiver_creation_world(
         committing_sessionmaker, monkeypatch
     )
@@ -6993,10 +7078,14 @@ async def test_receiver_skill_retry_has_fresh_evidence(committing_sessionmaker, 
     )
     try:
         fresh = await create.func(deps, admitted, **create.keywords)
-        assert transport.creates == 2 and vaults.archived == ["vlt_1"]
+        assert transport.creates == 2 and vaults.archived == ["vlt_0", "vlt_2"]
+        assert len(first_attempt_app_access) == 1
+        assert fresh.snapshot.unavailable_notice_pending == ()
+        assert fresh.snapshot.unavailable_repos == ()
+        assert delivered == [None]
         assert fresh.snapshot.door_mount is not None
-        assert fresh.snapshot.door_mount.relay_vault_id == "vlt_2"
-        first, second = (vaults.credentials[vault_id] for vault_id in ("vlt_1", "vlt_2"))
+        assert fresh.snapshot.door_mount.relay_vault_id == "vlt_3"
+        first, second = (vaults.credentials[vault_id] for vault_id in ("vlt_2", "vlt_3"))
         assert (
             first[0]["metadata"]["daimon_relay_grant"]
             != second[0]["metadata"]["daimon_relay_grant"]
