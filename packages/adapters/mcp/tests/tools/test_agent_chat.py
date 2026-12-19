@@ -4648,3 +4648,32 @@ async def test_a_chat_starts_as_the_keys_agent_and_a_continue_runs_as_its_sender
     await _continue_turn_impl(runtime, other, handle, "again")
     await engine.wait()
     assert (admitted[-1]["platform"], admitted[-1]["external_user_id"]) == ("discord", "bo")
+
+
+@pytest.mark.parametrize("who", ["other-account", "other-agent", "other-team"])
+async def test_a_chat_handle_is_refused_to_every_stranger_on_every_call(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    who: str,
+) -> None:
+    runtime, auth, _ = await _chat_world(db_session_factory, monkeypatch)
+    engine = runtime.agent_chats
+    assert engine is not None, "the world installs an engine"
+    handle = (await _start_turn_impl(runtime, auth, "hi"))["handle"]
+    await engine.wait()
+    stranger = {
+        "other-account": replace(auth, account_id=uuid.uuid4()),
+        "other-agent": replace(auth, agent_id=uuid.uuid4()),
+        "other-team": replace(auth, tenant_id=uuid.uuid4()),
+    }[who]
+    calls = [
+        _continue_turn_impl(runtime, stranger, handle, "hi"),
+        _cancel_turn_impl(runtime, stranger, handle),
+        _archive_my_session_impl(runtime, stranger, handle),
+        _list_events_impl(runtime, stranger, handle, None, None, "asc"),
+    ]
+    for call in calls:
+        with pytest.raises(ToolError, match="conversation not found"):
+            await call
+    row = await engine.get(auth.tenant_id, conversation_of(handle) or uuid.uuid4())
+    assert row is not None and row.archived_at is None, "nothing of it was touched"
