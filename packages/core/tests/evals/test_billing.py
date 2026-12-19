@@ -3,6 +3,7 @@ stop, and no item starts once the workspace's credits are used up."""
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -100,7 +101,12 @@ async def test_cancel_when_an_item_has_spent_then_its_workspace_pays_the_partial
     await eval_tenant(sessions)
     turns = CancelledTurns(sessions, runs, actor, run_id)
     world = FakeWorld(sessions, None, tmp_path)
-    await run_next(ItemDeps(sessions, turns, world, poll_s=0))
+    # A lost watcher signal must fail this test, not stall the job.
+    async with asyncio.timeout(10):
+        item = await run_next(ItemDeps(sessions, turns, world, poll_s=0))
+    assert item and not isinstance(item, bool)
+    assert item.status == "cancelled"
+    assert item.error is None
     run = await runs.status(actor, run_id)
     assert isinstance(run, Run) and run.status == "cancelled", run.status
     async with sessions() as session:
