@@ -1821,6 +1821,28 @@ async def test_a_request_the_harness_closed_is_billed_the_harnesss_estimate(
         assert await marked(sessions) == [True]
 
 
+async def test_a_closed_request_the_harness_never_reports_is_read_briefly(sessions, monkeypatch):
+    """The harness reports a request it closed within seconds, or when its container next
+    starts; one still silent a few minutes past the reply's end is billed its estimate
+    and read no more, not re-read for a day (each read can start a container)."""
+    from daimon.core.turn.selfhosted_late_usage import SelfhostedRereads
+
+    await admit(sessions, key="selfhosted:turn:turn-a")
+    served = _closed_then_reported()[:3]
+    assert await _replay(sessions, served, after=0, person="person-a") == 3
+    reads, rereads = _harness(monkeypatch, served), SelfhostedRereads()
+    minutes = [*range(1, 120), *range(120, 25 * 60, 30)]
+    ended = None
+    for minute in minutes:
+        await rereads.run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(minutes=minute))
+        await rereads.wait()
+        if minute == 60:
+            ended = len(reads)
+    assert 2 <= ended <= 8 and len(reads) == ended, "read for minutes, not for a day"
+    assert await balance(sessions) == Decimal("-0.002100")
+    assert await awaited(sessions, NOW + timedelta(minutes=60)) == []
+
+
 async def test_a_closure_recorded_without_its_start_is_billed_its_own_estimate(
     sessions, monkeypatch
 ):

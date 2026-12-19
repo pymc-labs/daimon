@@ -11,8 +11,9 @@ session's events past the binding's replay cursor (from the start for a long job
 keeps none) and records them as a turn does, billed to whom each turn's admission names.
 A read that succeeds once the reply could have ended (the setup's deadline plus
 `TAKE_AFTER`) is the binding's last: a failed request is never reported, and an unread
-tail is then read to its end; a request the harness closed with an estimate is read on, as
-the harness reports it later. Each read runs in the background. A failed read backs off and
+tail is then read to its end; a request the harness closed with an estimate is read on for
+`CLOSED_WAIT` more, as the harness reports it within seconds or when its container next
+starts. Each read runs in the background. A failed read backs off and
 retries; it gives up a day after the request was seen. Both log once, and a request still
 unknown then bills its estimate (`bill_estimate`): the harness's, else the one it shows. A
 request billed by an estimate that names its generation is read on a little past that day
@@ -47,6 +48,10 @@ log = structlog.get_logger(__name__)
 #: How long after the newest waiting request was seen the scheduler reads its session:
 #: by then the reply's own reads, and the harness's late report, are over.
 TAKE_AFTER = timedelta(minutes=1)
+
+#: How long past a reply's end a request the harness closed with an estimate is read on, for
+#: the report it makes within seconds, or at its container's next start: a few reads.
+CLOSED_WAIT = timedelta(minutes=10)
 
 #: The waits between re-reads of one binding, the last repeating.
 DELAYS_S = (60.0, 120.0, 240.0, 480.0, 960.0, 1920.0)
@@ -206,7 +211,16 @@ async def bill_estimate(
             sessionmaker=sessionmaker,
             binding_id=waiting.binding_id,
             observation=estimate.model_copy(
-                update={"revision": ESTIMATE_REVISION, **(closed or {})}
+                update={
+                    "revision": ESTIMATE_REVISION,
+                    # The harness reported nothing, so it looks for no record: none is awaited.
+                    "native_meter": {
+                        name: value
+                        for name, value in estimate.native_meter.items()
+                        if name != "generation_id"
+                    },
+                    **(closed or {}),
+                }
             ),
             tenant_id=waiting.tenant_id,
             platform_user_id=waiting.platform_user_id,
@@ -238,9 +252,9 @@ async def reread(
     """Read the session's events past the binding's replay cursor and record their usage;
     False when its thread moved to another session, or once its reply could have ended:
     the waiting request still unmeasured (billed its estimate), or the unread tail read to its
-    end (unmarked); either way a waiting request is billed its estimate. A request the
-    harness closed with an estimate, or billed by an estimate awaiting its record, is read
-    on: the harness reports it later."""
+    end (unmarked); either way a waiting request is billed its estimate. A request billed by
+    an estimate awaiting its record is read on, and one the harness closed with an estimate
+    for `CLOSED_WAIT` more: the harness reports it later."""
     from daimon.core.selfhosted_models import harness_transport
     from daimon.core.selfhosted_usage import (
         record_selfhosted_usage,
@@ -324,8 +338,10 @@ async def reread(
         return True
     if waiting.request_id is not None:
         async with sessionmaker() as db:
-            if await contexts.closed(
-                db, tenant_id=tenant_id, binding_id=binding_id, request_id=waiting.request_id
+            if now - seen <= timedelta(seconds=setup.deadline_s) + TAKE_AFTER + CLOSED_WAIT and (
+                await contexts.closed(
+                    db, tenant_id=tenant_id, binding_id=binding_id, request_id=waiting.request_id
+                )
             ):
                 return True
         log.warning("selfhosted_late_usage.last_read", binding_id=binding_id, seen_at=str(seen))
