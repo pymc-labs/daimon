@@ -548,12 +548,14 @@ async def test_personal_read_key_has_no_management_or_agent_authority(
     monkeypatch: pytest.MonkeyPatch,
     role: str,
 ) -> None:
-    from datetime import UTC, datetime
+    from datetime import UTC, datetime, timedelta
+    from unittest.mock import AsyncMock
     from uuid import uuid4
 
     from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
     from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE
     from daimon.core import bundle_handle
+    from daimon.core.billing import BillingConfig
     from daimon.core.door_registration import eligible_door_registrations
     from daimon.core.mcp_auth import mint_personal_read_key, verify_door_mcp_token
     from daimon.core.slack_file_token import verify_file_token
@@ -566,6 +568,7 @@ async def test_personal_read_key_has_no_management_or_agent_authority(
         make_tenant,
         make_web_person,
     )
+    from stripe import HTTPClient
 
     settings = _settings(mixed=True)
     secret = "synthetic-personal-credential-signing-material"
@@ -604,7 +607,20 @@ async def test_personal_read_key_has_no_management_or_agent_authority(
     def unexpected_http(_request):
         pytest.fail("the personal key reached a provider or receiver")
 
-    auth = DaimonJWTVerifier(secret=secret.encode(), sessionmaker=sessionmaker)
+    auth = DaimonJWTVerifier(
+        secret=secret.encode(), sessionmaker=sessionmaker, allow_legacy_tokens=False
+    )
+    legacy_auth = DaimonJWTVerifier(
+        secret=secret.encode(),
+        sessionmaker=sessionmaker,
+        allow_legacy_tokens=True,
+        legacy_token_cutoff=now + timedelta(hours=1),
+    )
+    for verifier in (auth, legacy_auth):
+        refused = await verifier.verify_token(issued.token) is None
+        assert refused
+
+    payment = AsyncMock(spec=HTTPClient)
     async with httpx.AsyncClient(transport=httpx.MockTransport(unexpected_http)) as upstream:
         monkeypatch.setattr(identity_relay, "build_relay_clients", lambda _: {"billing": upstream})
         async with AsyncAnthropic(api_key="synthetic", http_client=upstream) as provider:
@@ -613,6 +629,14 @@ async def test_personal_read_key_has_no_management_or_agent_authority(
                 sessionmaker=sessionmaker,
                 auth=auth,
                 anthropic=provider,
+                billing_config=BillingConfig(
+                    secret_key=SecretStr("synthetic"),
+                    webhook_secret=SecretStr("synthetic"),
+                    prices={10: "example"},
+                    success_url="https://app.example/success",
+                    cancel_url="https://app.example/cancel",
+                ),
+                stripe_http_client=payment,
             )
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app),
@@ -634,6 +658,9 @@ async def test_personal_read_key_has_no_management_or_agent_authority(
                         method, path, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
                     )
                     assert response.status_code == status, (method, path)
+                checkout = await client.post("/billing/checkout", json={"amount": 10})
+                assert checkout.status_code == 401
+                assert payment.mock_calls == []
                 reserved = await client.post("/mcp-identity/orchard-ledger")
                 assert (reserved.status_code, reserved.content) == (503, b"")
 

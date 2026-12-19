@@ -1571,6 +1571,39 @@ async def issued_personal_key(db_session, monkeypatch):
     return issued, settings
 
 
+async def test_personal_key_fails_both_previous_cli_admission_checks(
+    db_session, issued_personal_key, subtests
+):
+    from daimon.core.mcp_auth import personal_key_configuration, verify_personal_read_key
+    from daimon.core.stores.mcp_tokens import get_mcp_token
+
+    issued, settings = issued_personal_key
+    owner = issued.facts.owner
+    with subtests.test("dedicated verification"):
+        verified = await verify_personal_read_key(db_session, settings=settings, token=issued.token)
+        assert verified == issued.facts
+
+    secret, _ = personal_key_configuration(settings)
+    claims = pyjwt.decode(issued.token, secret, algorithms=["HS256"], options={"verify_aud": False})
+    row = await get_mcp_token(db_session, jti=issued.facts.jti)
+    assert row is not None
+    assert row.jti == uuid.UUID(claims["jti"])
+    assert (row.account_id, row.tenant_id) == (owner.account_id, owner.tenant_id)
+    assert (row.kind, row.purpose) == ("cli", "internal")
+    assert (row.label, row.agent_id, row.scopes) == ("company-data-read", None, ())
+    assert row.revoked_at is None
+
+    # Either claim can regress on its own, so require each previous CLI check to fail.
+    with pytest.raises(ValueError):
+        uuid.UUID(claims["sub"])
+    assert (claims["kind"] == row.kind) is False
+
+    assert claims["sub"] == (
+        f"urn:daimon:personal:{owner.account_id}:{owner.person_id}:{owner.principal_id}:1001"
+    )
+    assert claims["kind"] == "personal_read"
+
+
 @pytest.mark.parametrize(
     ("claim", "value"),
     [
