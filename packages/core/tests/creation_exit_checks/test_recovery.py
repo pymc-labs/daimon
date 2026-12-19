@@ -1636,6 +1636,160 @@ async def exercise_app_revocation(engine, failed_on, monkeypatch, record_propert
     assert len(http_masks) == int(mask), "the HTTP mask must run only when requested"
 
 
+@pytest.mark.parametrize("bounded_engine", [1], indirect=True)
+@pytest.mark.parametrize(
+    "point", ["insert", "winner_exit", "loser_exit", "orphan_delete", "loser_delete"]
+)
+async def test_protected_memory_cancellation_preserves_only_the_winner(
+    bounded_engine, monkeypatch, point
+):
+    from mux.testing.isolated_sdk import build_async_anthropic
+
+    source = async_sessionmaker(bounded_engine)
+    observer = sibling_nullpool_engine(bounded_engine)
+    sibling = async_sessionmaker(observer)
+    async with source.begin() as setup:
+        tenant_id = (await make_tenant(setup)).id
+    agent_id, unrelated_agent = uuid.uuid4(), uuid.uuid4()
+    insert = memory_resource.insert_memory_store
+    original_exit = AsyncSessionTransaction.__aexit__
+    held_insert, held_delete = HeldOperation(), HeldOperation()
+    started, completed, delivered = [], [], []
+    insert_db = None
+    deferred = asyncio.Event()
+    shield = asyncio.shield
+    caller = None
+
+    async with sibling.begin() as db:
+        await insert(
+            db, tenant_id=tenant_id, agent_id=unrelated_agent, memory_store_id="memstore_other"
+        )
+
+    async def http(request):
+        action = (request.method, request.url.path)
+        if action == ("POST", "/v1/memory_stores"):
+            started.append("create")
+            if point.startswith("loser"):
+                async with sibling.begin() as db:
+                    await insert(
+                        db, tenant_id=tenant_id, agent_id=agent_id, memory_store_id="memstore_rival"
+                    )
+            completed.append("create")
+            return httpx.Response(
+                200,
+                json={
+                    "id": "memstore_test",
+                    "type": "memory_store",
+                    "name": "example",
+                    "description": None,
+                    "metadata": {"daimon_tenant": str(tenant_id), "daimon_agent": str(agent_id)},
+                    "created_at": "2026-04-24T00:00:00Z",
+                    "updated_at": "2026-04-24T00:00:00Z",
+                    "archived_at": None,
+                },
+            )
+        assert action == ("DELETE", "/v1/memory_stores/memstore_test")
+        started.append("delete")
+        await held_delete.hold()
+        completed.append("delete")
+        return httpx.Response(200, json={"id": "memstore_test", "type": "memory_store_deleted"})
+
+    async def bind(db, **kwargs):
+        nonlocal insert_db
+        insert_db = db
+        winner = await insert(db, **kwargs)
+        if point == "insert":
+            await held_insert.hold()
+        if point == "orphan_delete":
+            raise BodyFault("memory binding failed")
+        return winner
+
+    async def exit_transaction(transaction, *triple):
+        await original_exit(transaction, *triple)
+        if transaction.session is insert_db and point in {"winner_exit", "loser_exit"}:
+            await held_insert.hold()
+
+    async def intercept(awaitable):
+        try:
+            return await shield(awaitable)
+        except asyncio.CancelledError as error:
+            if asyncio.current_task() is caller:
+                delivered.append(error)
+                deferred.set()
+            raise
+
+    monkeypatch.setattr(memory_resource, "insert_memory_store", bind)
+    monkeypatch.setattr(AsyncSessionTransaction, "__aexit__", exit_transaction)
+    monkeypatch.setattr(asyncio, "shield", intercept)
+
+    async def invoke():
+        try:
+            with creation_sessions(source) as guarded:
+                async with build_async_anthropic(
+                    transport=httpx.MockTransport(http),
+                    api_key="test",
+                    base_url="https://example.test",
+                    headers={},
+                    max_retries=0,
+                ) as client:
+                    await memory_resource.ensure_memory_store_and_mount(
+                        client,
+                        guarded,
+                        tenant_id=tenant_id,
+                        agent_id=agent_id,
+                        agent_name="example",
+                    )
+        except asyncio.CancelledError as error:
+            return error
+        pytest.fail("memory creation returned")
+
+    async def cancel(message):
+        deferred.clear()
+        assert caller.cancel(message)
+        assert await wait_for_event_or_caller(deferred, caller), "the caller interrupted deletion"
+        assert not held_delete.cancelled.is_set() and not caller.done()
+
+    try:
+        caller = asyncio.create_task(invoke())
+        try:
+            if point in {"insert", "winner_exit", "loser_exit"}:
+                assert await wait_for_event_or_caller(held_insert.entered, caller)
+                assert caller.cancel("first")
+                if point != "insert":
+                    assert await wait_for_event_or_caller(deferred, caller)
+                held_insert.release.set()
+            if point != "winner_exit" or await wait_for_event_or_caller(
+                held_delete.entered, caller
+            ):
+                assert await wait_for_event_or_caller(held_delete.entered, caller)
+                await cancel("during delete")
+                await cancel("again during delete")
+        finally:
+            held_insert.release.set()
+            held_delete.release.set()
+            error = await join(caller)
+        expected = ["create"] if point == "winner_exit" else ["create", "delete"]
+        assert started == completed == expected, "the winning store must never be deleted"
+        assert error is (held_insert.interruption if point == "insert" else delivered[0])
+        async with sibling() as db:
+            assert (
+                await get_memory_store_id(db, tenant_id=tenant_id, agent_id=agent_id)
+                == {
+                    "insert": None,
+                    "winner_exit": "memstore_test",
+                    "loser_exit": "memstore_rival",
+                    "orphan_delete": None,
+                    "loser_delete": "memstore_rival",
+                }[point]
+            )
+            assert (
+                await get_memory_store_id(db, tenant_id=tenant_id, agent_id=unrelated_agent)
+                == "memstore_other"
+            )
+    finally:
+        await observer.dispose()
+
+
 @pytest.mark.parametrize("mask", [False, True])
 @pytest.mark.parametrize(
     ("owner", "bounded_engine"),
