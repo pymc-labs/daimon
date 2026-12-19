@@ -190,8 +190,7 @@ async def _invoke_spaces(*args: str, env: Mapping[str, str] | None = None) -> Re
     return await asyncio.to_thread(runner.invoke, app, ["spaces", *args], env=env)
 
 
-@pytest.fixture
-def spaces_cli_result(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Awaitable[Result]]:
+def _spaces_runner(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Awaitable[Result]]:
     async def run(w: World, *args: str) -> Result:
         @asynccontextmanager
         async def runtime(_settings: object):
@@ -212,11 +211,11 @@ def spaces_cli_result(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Awaitabl
 
 
 @pytest.fixture
-def spaces_cli(
-    spaces_cli_result: Callable[..., Awaitable[Result]],
-) -> Callable[..., Awaitable[bytes]]:
+def spaces_cli(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Awaitable[bytes]]:
+    invoke = _spaces_runner(monkeypatch)
+
     async def run(w: World, *args: str) -> bytes:
-        result = await spaces_cli_result(w, *args)
+        result = await invoke(w, *args)
         assert result.exit_code == 0, (result.output, result.exception)
         return result.stdout_bytes
 
@@ -1830,9 +1829,10 @@ async def test_convert_source_path_errors_are_read_failures(
 async def test_check_and_apply_report_a_duplicate_inside_a_merge(
     schema_sessionmaker: async_sessionmaker[AsyncSession],
     tmp_path: Path,
-    spaces_cli_result: Callable[..., Awaitable[Result]],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     w = await _world(schema_sessionmaker)
+    invoke = _spaces_runner(monkeypatch)
     content = (
         f'spaces:\n  north:\n    member_roles: ["{NORTH_ROLE}"]\n'
         "    drive: {<<: {folders: [a], folders: [b]}}\n"
@@ -1842,7 +1842,7 @@ async def test_check_and_apply_report_a_duplicate_inside_a_merge(
         ("check",),
         ("apply", "--base", "0:0000000000000000:0000000000000000", "--stage-only"),
     ]:
-        result = await spaces_cli_result(w, *args, str(source))
+        result = await invoke(w, *args, str(source))
         assert result.exit_code == 1, (result.output, result.exception)
         assert result.stdout == (
             f"✗ {source} names 'folders' twice in one place (line 4). "
