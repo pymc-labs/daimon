@@ -1776,8 +1776,7 @@ async def run(
             log.debug("scheduler.signal_handler_unavailable", signal=sig.name)
 
     try:
-        if not args.once:
-            dm_turn_deps.start_context_providers()
+        dm_turn_deps.start_context_providers()
         if args.once:
             await _run_one_tick_step(
                 now=datetime.now(UTC),
@@ -1790,7 +1789,6 @@ async def run(
                 notify_owner=notify_owner,
             )
             await _send_held_owner_notices(sm, held_dm)
-            await _reattach_agent_chats(agent_chats, wait=True)
             await _sweep_long_jobs(long_jobs)
             await _sweep_compute(compute)
             await _poll_compute_tasks(compute)
@@ -1839,6 +1837,8 @@ async def run(
             )
             await _drain_github_installation_reconciliations(sm=sm, settings=settings)
             await _workflows_once(workflow_engine)
+            # Last: a long turn must not hold back a sweep, and the providers are started.
+            await _reattach_agent_chats(agent_chats, wait=True)
             return 0 if approval_recovery_complete else 1
 
         async def tick() -> None:

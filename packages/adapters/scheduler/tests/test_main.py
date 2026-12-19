@@ -3895,6 +3895,61 @@ async def test_once_reattach_pass_waits_for_the_turns_it_resumes() -> None:
     assert calls == ["reattach", "wait"]
 
 
+@pytest.mark.usefixtures("db_clean")
+async def test_once_runs_every_sweep_before_it_waits_for_resumed_chat_turns(
+    db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The providers start before the resumed turns, and billing sweeps do not wait for them."""
+    from daimon.adapters.scheduler import main as scheduler
+    from daimon.core.turn.deps import TurnDeps
+
+    settings = _make_test_settings(monkeypatch)
+    settings.observability.health_interval_s = 0
+    monkeypatch.setattr(scheduler, "load_settings", lambda: settings)
+    monkeypatch.setattr(scheduler, "configure_logging", lambda _level: None)
+    monkeypatch.setenv("DAIMON_SCHEDULER__ADVISORY_LOCK_KEY", str(uuid.uuid4().int >> 65))
+    monkeypatch.setenv("DAIMON_SCHEDULER__HEALTH_PORT", "0")
+    monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", lambda *_args: None)
+    calls: list[str] = []
+
+    def providers(_self: object) -> None:
+        calls.append("providers")
+
+    async def reattach(_chats: object, *, wait: bool = False) -> None:
+        calls.append("reattach+wait" if wait else "reattach")
+
+    async def pending_usage(*_args: object, **_kwargs: object) -> None:
+        calls.append("pending_usage")
+
+    async def headless_usage(*_args: object, **_kwargs: object) -> None:
+        calls.append("headless_usage")
+
+    monkeypatch.setattr(TurnDeps, "start_context_providers", providers)
+    monkeypatch.setattr(scheduler, "_reattach_agent_chats", reattach)
+    monkeypatch.setattr(scheduler, "_drain_pending_usage", pending_usage)
+    monkeypatch.setattr(scheduler, "_sweep_headless_usage", headless_usage)
+
+    async def client_for(_settings: Settings) -> AsyncAnthropic:
+        return AsyncAnthropic(
+            api_key="test-key",
+            max_retries=0,
+            http_client=httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda _request: httpx.Response(200, json={"data": [], "has_more": False})
+                )
+            ),
+        )
+
+    async with asyncio.timeout(60):
+        await scheduler.run(
+            ["--once"], _anthropic_factory=client_for, _engine_override=db_committing_engine
+        )
+
+    assert calls[0] == "providers", "the providers start before any resumed turn"
+    assert calls[-1] == "reattach+wait", "the wait for resumed turns comes last"
+    assert {"pending_usage", "headless_usage"} <= set(calls[:-1])
+
+
 async def test_only_a_routine_answering_its_owner_alone_reads_their_personal_memory(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
