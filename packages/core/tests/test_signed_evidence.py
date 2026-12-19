@@ -24,6 +24,8 @@ from daimon.core.channel_visibility import (
     DiscordOverwrite,
 )
 from daimon.core.db import read_only_snapshot
+from daimon.core.door_registration import DoorRegistration
+from daimon.core.door_release import release_disposition, release_for_read, release_still_matches
 from daimon.core.member_reloads import MemberState
 from daimon.core.permissions import ChannelPermissions
 from daimon.core.place_decision import (
@@ -67,6 +69,7 @@ from daimon.core.stores.workspace_members import replace_members
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS
 from daimon.testing.db import statements
 from daimon.testing.factories import make_account, make_tenant
+from daimon_door import digest
 from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -403,15 +406,50 @@ async def test_committed_room_is_independently_consumable(
     )
     assert result.policy.automatic_unknown_narrow and not result.policy.automatic_facts_missing
 
+    registration = DoorRegistration(
+        name="tools",
+        digest=digest("registration"),
+        local_url=OPERATION.server_url,
+        upstream_url="https://receiver.example/mcp",
+    )
+    released = release_for_read(result, registration=registration, operation=OPERATION)
+    assert released[0] == room.revision
+    value = released[1].model_dump(mode="json")
+    assert value == {
+        "v": 1,
+        "thread_type": 11,
+        "category_id": CATEGORY,
+        "viewer_ids": sorted([ASKER, OTHER, OWNER]),
+        "policy_digest": base.digest,
+        "receivers": [
+            {
+                "name": "tools",
+                "registration_digest": digest("registration"),
+                "space_name": "north",
+                "operation_agent": "agent_example",
+                "tool_key": "tools/read",
+                "rooms": [f"discord:{GUILD}:{GENERAL}"],
+                "open_threads": [f"discord:{GUILD}:{THREAD}"],
+            }
+        ],
+    }
+    assert release_disposition((room.revision, json.dumps(value))) == released
+    assert (
+        release_still_matches(
+            released,
+            receiver=released[1].receivers[0],
+            evidence=result,
+            registration=registration,
+            operation=OPERATION,
+        )
+        is True
+    )
+
 
 @pytest.mark.parametrize("rule", ["ask", "deny"])
 async def test_confirmed_room_cannot_release_a_restricted_tool_from_other_tool_evidence(
     certified_room: CertifiedRoom, monkeypatch: pytest.MonkeyPatch, rule: str
 ) -> None:
-    from daimon.core.door_registration import DoorRegistration
-    from daimon.core.door_release import release_for_read, release_still_matches
-    from daimon_door import digest
-
     room = certified_room
     monkeypatch.setattr(signed_evidence, "_monotonic", lambda: 100.0)
     monkeypatch.setattr(discord_signed_evidence, "_monotonic", lambda: 101.0)
