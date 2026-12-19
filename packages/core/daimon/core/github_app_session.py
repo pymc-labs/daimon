@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import uuid
 from collections.abc import Callable
@@ -47,7 +48,7 @@ from daimon.core.mux_compat import (
     store_credential,
     update_credential,
 )
-from daimon.core.session_exit import preserving
+from daimon.core.session_exit import finish_door_recovery, is_protected, preserving
 from daimon.core.session_snapshot import SessionSnapshot, TokenScope, token_scope_parts
 from daimon.core.stores.github_access import (
     MAX_AGENT_INSTALLATIONS,
@@ -446,6 +447,7 @@ async def create_session_vault(
     jwt_secret: bytes | None,
     sessionmaker: async_sessionmaker[AsyncSession],
     hold: TurnHold | None = None,
+    on_chat_jti: Callable[[uuid.UUID], None] | None = None,
 ) -> str:
     """Create the session's own GitHub-token vault.
 
@@ -458,6 +460,7 @@ async def create_session_vault(
         account_id=str(account_id) if account_id is not None else "service",
     )
     vault = await create_vault(anthropic, f"github-session:{uuid.uuid4()}", scope=scope)
+    chat_jti: uuid.UUID | None = None
     try:
         if public_url is not None and jwt_secret is not None and account_id is not None:
             async with sessionmaker() as session, session.begin():
@@ -471,9 +474,31 @@ async def create_session_vault(
                     hold=hold,
                 )
                 await store_credential(anthropic, vault.id, payload, scope=scope)
+                if is_protected(sessionmaker):
+                    chat_jti = uuid.UUID(payload["metadata"]["daimon_chat_jti"])
+        if chat_jti is not None and on_chat_jti is not None:
+            on_chat_jti(chat_jti)
     except BaseException:
-        with preserving(sessionmaker):
-            await archive_vault(anthropic, vault.id, scope=scope)
+        if is_protected(sessionmaker):
+            from daimon.core.door_creation import door_cleanup_step, revoke_app_chat
+
+            async def recover_vault() -> None:
+                await door_cleanup_step(
+                    sessionmaker,
+                    "app_vault",
+                    functools.partial(archive_vault, anthropic, vault.id, scope=scope),
+                )
+                if chat_jti is not None:
+                    await door_cleanup_step(
+                        sessionmaker,
+                        "revoke",
+                        functools.partial(revoke_app_chat, sessionmaker, chat_jti),
+                    )
+
+            await finish_door_recovery(sessionmaker, recover_vault)
+        else:
+            with preserving(sessionmaker):
+                await archive_vault(anthropic, vault.id, scope=scope)
         raise
     return vault.id
 

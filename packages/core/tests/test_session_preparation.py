@@ -6999,8 +6999,9 @@ async def test_receiver_repeated_cancellation_finishes_recovery(
 
 
 @pytest.mark.parametrize("phase", ["registration", "delivery"])
+@pytest.mark.parametrize("healthy", [False, True], ids=["raised", "interrupted"])
 async def test_mounted_app_exit_failure_preserves_received_session(
-    committing_sessionmaker, monkeypatch, phase
+    committing_sessionmaker, monkeypatch, phase, healthy
 ):
     from daimon.core import github_app_session, sessions
     from daimon.core._models import GitHubAppSessionVault
@@ -7020,6 +7021,7 @@ async def test_mounted_app_exit_failure_preserves_received_session(
     original_set = github_app_session.set_session_id
     original_exit = AsyncSessionTransaction.__aexit__
     reached = []
+    held, proceed = asyncio.Event(), asyncio.Event()
     fault = _MappingExitError(f"{phase} lost its exit acknowledgement")
 
     def record_registration(db, *_):
@@ -7034,7 +7036,11 @@ async def test_mounted_app_exit_failure_preserves_received_session(
         await original_exit(transaction, *triple)
         if transaction.session.info.get("app_phase") == phase:
             reached.append(phase)
-            raise fault
+            if healthy:
+                held.set()
+                await proceed.wait()
+            else:
+                raise fault
 
     monkeypatch.setattr(sessions, "effective_app_grant_view", grants)
     monkeypatch.setattr(sessions, "prepare_app_access", empty_access)
@@ -7048,13 +7054,25 @@ async def test_mounted_app_exit_failure_preserves_received_session(
             patch.setattr(AsyncSessionTransaction, "__aexit__", fail_exit)
             event.listen(Session, "before_flush", record_registration)
             try:
-                with pytest.raises(_MappingExitError) as caught:
-                    await create()
+                if healthy:
+                    caller = asyncio.create_task(create())
+                    try:
+                        async with asyncio.timeout(2):
+                            await held.wait()
+                        assert caller.cancel(phase)
+                    finally:
+                        proceed.set()
+                    with pytest.raises(asyncio.CancelledError, match=phase):
+                        await caller
+                else:
+                    with pytest.raises(_MappingExitError) as caught:
+                        await create()
+                    assert caught.value is fault and isinstance(fault.__cause__, ReleaseFailed)
             finally:
                 event.remove(Session, "before_flush", record_registration)
-        assert caught.value is fault and isinstance(fault.__cause__, ReleaseFailed)
         assert reached == [phase] and transport.creates == 1
-        assert not transport.paths("POST", "/archive") and not vaults.archived
+        assert vaults.archived == (["vlt_0", "vlt_2"] if healthy else [])
+        assert len(transport.paths("POST", "/sessions/")) == int(healthy)
         (created,) = transport.state.sessions.values()
         assert created.vault_ids == ["vlt_2", "vlt_1", "vlt_0"]
         async with AsyncSession(observer) as db:
@@ -7072,7 +7090,211 @@ async def test_mounted_app_exit_failure_preserves_received_session(
             )
             for slot in vaults.credentials["vlt_2"]:
                 row = await get_mcp_token(db, jti=uuid.UUID(slot["metadata"]["daimon_chat_jti"]))
-                assert row is not None and row.revoked_at is None
+                assert row is not None and (row.revoked_at is not None) is healthy
+    finally:
+        await deps.anthropic.close()
+        await observer.dispose()
+
+
+@pytest.mark.parametrize(
+    "point",
+    [
+        "before_registration",
+        "registration",
+        "delivery",
+        "memory",
+        "mapping",
+        "lost_commit",
+        "lost_rollback",
+        "failed_close",
+        "failed_exit",
+        "mapped",
+    ],
+)
+async def test_disposable_app_chat_follows_creation_ownership(
+    committing_sessionmaker, monkeypatch, point
+):
+    from daimon.core import github_app_session, sessions
+    from daimon.core._models import GitHubAppSessionVault, ThreadSession
+    from daimon.core.github_app_session import AppSessionAccess
+    from daimon.core.stores import watches
+    from daimon.core.stores.github_issued_tokens import closed_app_session_for_id
+    from daimon.core.stores.mcp_tokens import get_mcp_token
+    from daimon.core.turn import prepare
+    from daimon.testing.db import sibling_nullpool_engine
+    from sqlalchemy.ext.asyncio import AsyncSessionTransaction
+    from sqlalchemy.orm import Session
+
+    async def grants(*_args, **_kwargs):
+        return (("grant",), None, None, ())
+
+    async def empty_access(*_args, **_kwargs):
+        return AppSessionAccess((), (), None)
+
+    fault = _MappingExitError(point)
+    entered, finish = asyncio.Event(), asyncio.Event()
+    mapping_id = None
+    original_register = sessions.register_app_session_vault
+    original_delivery = github_app_session.set_session_id
+    original_exit = AsyncSessionTransaction.__aexit__
+    original_commit = AsyncSession.commit
+    original_close = AsyncSession.close
+
+    async def register(db, **kwargs):
+        if point == "before_registration":
+            raise fault
+        await original_register(db, **kwargs)
+        db.info["app_phase"] = "registration"
+
+    async def deliver(db, **kwargs):
+        await original_delivery(db, **kwargs)
+        db.info["app_phase"] = "delivery"
+
+    async def exit_transaction(transaction, *triple):
+        await original_exit(transaction, *triple)
+        phase = transaction.session.info.get("app_phase")
+        if point == "failed_exit" and phase == "registration":
+            raise fault
+        if phase in {"registration", "delivery"} and point == phase:
+            entered.set()
+            await finish.wait()
+
+    def before_flush(db, *_):
+        nonlocal mapping_id
+        for row in db.new:
+            if isinstance(row, ThreadSession):
+                mapping_id = row.id
+                db.info["mapping_in_progress"] = True
+
+    async def commit(db):
+        if db.info.get("mapping_in_progress") and point in {"lost_commit", "lost_rollback"}:
+            if point == "lost_rollback":
+                await db.rollback()
+            else:
+                await original_commit(db)
+            raise fault
+        await original_commit(db)
+
+    async def close(db):
+        await original_close(db)
+        if db.info.get("mapping_in_progress") and point == "failed_close":
+            raise fault
+
+    async def fail(*args, **kwargs):
+        raise fault
+
+    monkeypatch.setattr(sessions, "effective_app_grant_view", grants)
+    monkeypatch.setattr(sessions, "prepare_app_access", empty_access)
+    deps, create, transport, vaults, watch_id = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch, management=True
+    )
+    observer = sibling_nullpool_engine(committing_sessionmaker.kw["bind"])
+
+    async def invoke():
+        try:
+            return await create()
+        except asyncio.CancelledError as error:
+            return error
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(sessions, "register_app_session_vault", register)
+            patch.setattr(github_app_session, "set_session_id", deliver)
+            patch.setattr(AsyncSessionTransaction, "__aexit__", exit_transaction)
+            patch.setattr(AsyncSession, "commit", commit)
+            patch.setattr(AsyncSession, "close", close)
+            if point == "memory":
+                patch.setattr(prepare, "get_personal_memory_store_id", fail)
+            if point == "mapping":
+                patch.setattr(prepare, "insert_mapping", fail)
+            event.listen(Session, "before_flush", before_flush)
+            try:
+                if point in {"registration", "delivery"}:
+                    caller = asyncio.create_task(invoke())
+                    try:
+                        async with asyncio.timeout(2):
+                            await entered.wait()
+                        assert caller.cancel(point)
+                    finally:
+                        finish.set()
+                        async with asyncio.timeout(2):
+                            error = await caller
+                    assert isinstance(error, asyncio.CancelledError) and error.args == (point,)
+                elif point == "mapped":
+                    fresh = await create()
+                else:
+                    with pytest.raises(_MappingExitError) as caught:
+                        await create()
+                    assert caught.value is fault
+            finally:
+                event.remove(Session, "before_flush", before_flush)
+        assert transport.creates == 1
+        (provider_id,) = transport.state.sessions
+        app_vault = next(
+            vault for vault, name in vaults.names.items() if name.startswith("github-session:")
+        )
+        relay_vault = next(
+            vault for vault, name in vaults.names.items() if name.startswith("daimon-relay:")
+        )
+        (app_slot,) = vaults.credentials[app_vault]
+        app_jti = uuid.UUID(app_slot["metadata"]["daimon_chat_jti"])
+        creator_recovery = point in {"before_registration", "registration", "delivery"}
+        mapping_recovery = point in {"memory", "mapping"}
+        recovered = creator_recovery or mapping_recovery
+        mapping_committed = point in {"lost_commit", "failed_close", "mapped"}
+        assert vaults.archived == (
+            [app_vault, relay_vault]
+            if creator_recovery
+            else [relay_vault]
+            if mapping_recovery
+            else []
+        )
+        assert transport.paths("POST", "/sessions/") == (
+            [f"/v1/sessions/{provider_id}/archive"] if recovered else []
+        )
+        async with AsyncSession(observer) as db:
+            registered = await db.get(GitHubAppSessionVault, provider_id)
+            if point == "before_registration":
+                assert registered is None
+            else:
+                assert registered is not None and registered.closed_at is None
+                threshold = registered.created_at + timedelta(minutes=1)
+                assert (
+                    await closed_app_session_for_id(
+                        db, session_id=provider_id, now=threshold - timedelta(microseconds=1)
+                    )
+                    is None
+                )
+                eligible = await closed_app_session_for_id(
+                    db, session_id=provider_id, now=threshold
+                )
+                assert (eligible is None) is mapping_committed
+            token = await get_mcp_token(db, jti=app_jti)
+            assert token is not None and (token.revoked_at is not None) is recovered
+            other_jtis = {
+                jti: vault
+                for vault, slots in vaults.credentials.items()
+                if vault != app_vault
+                for slot in slots
+                if (jti := slot["metadata"].get("daimon_chat_jti")) is not None
+            }
+            assert len(other_jtis) == 4 and str(app_jti) not in other_jtis
+            for jti, vault in other_jtis.items():
+                token = await get_mcp_token(db, jti=uuid.UUID(jti))
+                assert token is not None
+                assert (token.revoked_at is not None) is (vault == relay_vault and recovered)
+            watch = await watches.get_watch(db, watch_id)
+            assert watch is not None
+            assert watch.session_id == (provider_id if mapping_committed else "sess_previous")
+            mapped = (
+                await get_thread_session_by_id(db, id=mapping_id)
+                if mapping_id is not None
+                else None
+            )
+            assert (mapped is not None) is mapping_committed
+            if point == "mapped":
+                assert mapped is not None and mapped.effective_config == fresh.snapshot
+                assert str(app_jti) not in fresh.snapshot.model_dump_json()
     finally:
         await deps.anthropic.close()
         await observer.dispose()

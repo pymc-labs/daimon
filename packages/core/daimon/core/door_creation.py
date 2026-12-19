@@ -64,6 +64,7 @@ class SessionMount:
     door_mount: DoorMount
     tools_sha256: str
     mcp_servers_sha256: str
+    app_chat_jti: uuid.UUID | None = None
 
     @property
     def relay_vault_id(self) -> str:
@@ -403,6 +404,7 @@ def verify_session_mount(
     ordinary_vault_id: str,
     servers: Sequence[Server],
     tools: Sequence[MaTool],
+    app_chat_jti: uuid.UUID | None = None,
 ) -> tuple[BetaManagedAgentsSession, SessionMount]:
     from daimon.core.door_selection import checked_door_arrays, door_pair
 
@@ -490,6 +492,7 @@ def verify_session_mount(
         door_mount=installation.mount,
         tools_sha256=hash_tools(ordinary_tools),
         mcp_servers_sha256=hash_mcp_servers(ordinary_servers),
+        app_chat_jti=app_chat_jti,
     )
 
 
@@ -521,6 +524,11 @@ async def revoke_session_doors(
         async with sessions.begin() as db:
             await revoke(db)
     check_release(sessions)
+
+
+async def revoke_app_chat(sessions: Sessions, jti: uuid.UUID) -> None:
+    async with sessions.begin() as db:
+        await revoke_mcp_token(db, jti=jti, now=dt.datetime.now(dt.UTC))
 
 
 async def door_cleanup_step(

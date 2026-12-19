@@ -634,6 +634,188 @@ async def test_protected_router_open_cancellation_closes_committed_record(
 
 
 @pytest.mark.parametrize("bounded_engine", [1], indirect=True)
+@pytest.mark.parametrize(
+    "point",
+    [
+        "chat_post",
+        "chat_commit",
+        "caller_vault",
+        "ordinary_failure",
+        "failed_close",
+        "archive_error",
+    ],
+)
+async def test_protected_early_cancellation_finishes_cleanup(
+    bounded_engine, monkeypatch, app_creation_script, point
+):
+    from daimon.core import door_creation
+    from daimon.core.stores.mcp_tokens import get_mcp_token
+    from structlog.testing import capture_logs
+
+    source, create_session, requests, archives, _, chat_jtis = app_creation_script
+    args = await app_creator_args(source)
+    early = HeldOperation()
+    retry = HeldOperation()
+    later = HeldOperation()
+    deferred = asyncio.Event()
+    shield = asyncio.shield
+    caller = None
+    delivered = []
+    closes, revocations = [], []
+    chat_db = close_db = None
+    original_chat = github_app_session.chat_mcp_credential
+    transaction_exit = AsyncSessionTransaction.__aexit__
+    close_local = github_router_sessions.close_local
+    revoke = door_creation.revoke_mcp_token
+    body_fault = BodyFault("caller vault preparation")
+    exit_fault = ExitFault("router close exit")
+
+    async def issue_chat(db, **kwargs):
+        nonlocal chat_db
+        chat_db = db
+        return await original_chat(db, **kwargs)
+
+    async def exit_transaction(transaction, *triple):
+        await transaction_exit(transaction, *triple)
+        if point == "chat_commit" and transaction.session is chat_db:
+            await early.hold()
+        if point == "failed_close" and transaction.session is close_db:
+            raise exit_fault
+
+    async def prepare_caller(*args, **kwargs):
+        if point in {"ordinary_failure", "archive_error"}:
+            raise body_fault
+        assert point in {"caller_vault", "failed_close"}
+        await early.hold()
+
+    async def close_router(db, *, router_session_id):
+        nonlocal close_db
+        close_db = db
+        closes.append(router_session_id)
+        await close_local(db, router_session_id=router_session_id)
+        if point in {"caller_vault", "ordinary_failure"}:
+            await retry.hold()
+
+    async def revoke_chat(db, *, jti, now):
+        revocations.append(jti)
+        await revoke(db, jti=jti, now=now)
+        if point == "chat_commit":
+            await later.hold()
+        elif point == "archive_error":
+            await retry.hold()
+
+    async def at_request(name):
+        if point == name == "chat_post":
+            await early.hold()
+        if name == "archive":
+            if point in {"chat_post", "chat_commit"}:
+                await retry.hold()
+            if point == "archive_error":
+                raise BodyFault("provider archive failed")
+
+    async def intercept(awaitable):
+        try:
+            return await shield(awaitable)
+        except asyncio.CancelledError as error:
+            if asyncio.current_task() is caller:
+                delivered.append(error)
+                deferred.set()
+            raise
+
+    monkeypatch.setattr(sessions, "ensure_agent_mcp_vault", prepare_caller)
+    monkeypatch.setattr(github_router_sessions, "close_local", close_router)
+    monkeypatch.setattr(github_app_session, "chat_mcp_credential", issue_chat)
+    monkeypatch.setattr(AsyncSessionTransaction, "__aexit__", exit_transaction)
+    monkeypatch.setattr(door_creation, "revoke_mcp_token", revoke_chat)
+    monkeypatch.setattr(asyncio, "shield", intercept)
+
+    async def invoke():
+        try:
+            await create_session(args, at_request)
+        except (BodyFault, asyncio.CancelledError) as error:
+            return error
+        pytest.fail("creation returned")
+
+    async def interrupt_cleanup(action, message):
+        assert await wait_for_event_or_caller(action.entered, caller), "cleanup never started"
+        deferred.clear()
+        assert caller.cancel(message)
+        assert await wait_for_event_or_caller(deferred, caller), (
+            "the caller interrupted an eligible cleanup action"
+        )
+        assert not action.cancelled.is_set() and not caller.done()
+        action.release.set()
+
+    with capture_logs() as logs:
+        caller = asyncio.create_task(invoke())
+        try:
+            if point not in {"ordinary_failure", "archive_error"}:
+                assert await wait_for_event_or_caller(early.entered, caller)
+                assert caller.cancel("first")
+                if point == "chat_commit":
+                    assert await wait_for_event_or_caller(deferred, caller)
+                early.release.set()
+            if point in {"caller_vault", "chat_post", "chat_commit", "ordinary_failure"}:
+                await interrupt_cleanup(retry, "during cleanup")
+            if point == "chat_commit":
+                await interrupt_cleanup(later, "during chat revocation")
+            if point == "archive_error":
+                assert await wait_for_event_or_caller(retry.entered, caller)
+                retry.release.set()
+        finally:
+            early.release.set()
+            retry.release.set()
+            later.release.set()
+            error = await join(caller)
+    if point == "archive_error":
+        assert error is body_fault
+    elif point in {"chat_commit", "ordinary_failure"}:
+        assert error is delivered[0]
+    else:
+        assert error is early.interruption
+
+    assert ("POST", "/v1/sessions") not in requests
+    archive_requests = [path for method, path in requests if path.endswith("/archive")]
+    assert len(archive_requests) == int(point != "failed_close")
+    assert len(archives) == int(point not in {"archive_error", "failed_close"})
+    warnings = [entry for entry in logs if entry["event"] == "session.door_cleanup_failed"]
+    assert warnings == (
+        [
+            {
+                "stage": "app_vault",
+                "error_type": "APIConnectionError",
+                "event": "session.door_cleanup_failed",
+                "log_level": "warning",
+            }
+        ]
+        if point == "archive_error"
+        else []
+    )
+    stop_warnings = [entry for entry in logs if entry["event"] == "session.door_db_release_failed"]
+    assert len(stop_warnings) == int(point == "failed_close")
+    (jti,) = chat_jtis
+    assert revocations == ([] if point in {"chat_post", "failed_close"} else [jti])
+    observer = sibling_nullpool_engine(bounded_engine)
+    try:
+        async with async_sessionmaker(observer)() as db:
+            if point in {"chat_post", "chat_commit"}:
+                assert closes == []
+                assert ("GET", "/v1/vaults/vlt_test/credentials") not in requests
+            else:
+                (router_id,) = closes
+                router = await github_router_sessions.get(db, router_session_id=router_id)
+                assert router is not None and router.closed_at is not None
+            chat = await get_mcp_token(db, jti=jti)
+            if point == "chat_post":
+                assert chat is None
+            else:
+                assert chat is not None
+                assert (chat.revoked_at is not None) is (point != "failed_close")
+    finally:
+        await observer.dispose()
+
+
+@pytest.mark.parametrize("bounded_engine", [1], indirect=True)
 @pytest.mark.parametrize("mode", ["app_vault", "relay_vault"])
 async def test_vault_recovery_does_not_archive_after_failed_release(
     bounded_engine, mode, monkeypatch, record_property
@@ -657,7 +839,7 @@ async def test_vault_recovery_does_not_archive_after_failed_release(
         await session.scalar(text("SELECT 1"))
         connection = await session.connection()
         patch.setattr(connection.sync_connection, "invalidate", lambda: None)
-        return {"auth": {}}
+        return {"auth": {}, "metadata": {"daimon_chat_jti": str(uuid.UUID(int=1))}}
 
     async def fail_transaction(*args):
         raise fault

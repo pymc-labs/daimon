@@ -49,6 +49,7 @@ from daimon.core.door_creation import (
     DoorFallback,
     SessionMount,
     door_cleanup_step,
+    revoke_app_chat,
     revoke_session_doors,
 )
 from daimon.core.door_registration import DoorRegistration
@@ -361,6 +362,7 @@ class CreatedSession:
     # The id its mapping row is written under, chosen before the session exists
     # so the session's signed-identity relay credential can name it.
     mapping_id: uuid.UUID = field(default_factory=uuid.uuid4)
+    app_chat_jti: uuid.UUID | None = None
 
 
 def _door_request(
@@ -529,6 +531,7 @@ async def _discard_door_session(
     tenant_id: uuid.UUID,
     session_id: str,
     mount: DoorMount,
+    app_chat_jti: uuid.UUID | None,
 ) -> None:
     from daimon.core.mux_compat import archive_vault
     from daimon.core.turn.run import (
@@ -579,6 +582,12 @@ async def _discard_door_session(
 
     await door_cleanup_step(sessions, "router", close_router)
     await door_cleanup_step(sessions, "revoke", revoke)
+    if app_chat_jti is not None:
+        await door_cleanup_step(
+            sessions,
+            "revoke",
+            functools.partial(revoke_app_chat, sessions, app_chat_jti),
+        )
     await door_cleanup_step(sessions, "session", archive_session)
     await door_cleanup_step(sessions, "relay_vault", archive_relay)
 
@@ -986,6 +995,7 @@ async def create_ma_session(
                 admission=admission,
                 seal_ids=frozenset(seal),
                 mapping_id=mapping_id,
+                app_chat_jti=evidence.app_chat_jti if evidence is not None else None,
             )
         except BaseException:
             if release_failed(guarded):
@@ -998,6 +1008,7 @@ async def create_ma_session(
                     tenant_id=tenant_id,
                     session_id=ma_session.id,
                     mount=evidence.door_mount,
+                    app_chat_jti=evidence.app_chat_jti,
                 )
                 await finish_door_recovery(guarded, discard)
                 raise
@@ -1197,6 +1208,7 @@ async def create_fresh_session(
                 tenant_id=tenant_id,
                 session_id=created.ma_session_id,
                 mount=mount,
+                app_chat_jti=created.app_chat_jti,
             )
             await finish_door_recovery(guarded, discard)
             raise

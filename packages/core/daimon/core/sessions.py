@@ -81,6 +81,7 @@ from daimon.core.door_creation import (
     door_cleanup_step,
     install_session_doors,
     owned_door_session_id,
+    revoke_app_chat,
     revoke_session_doors,
     verify_session_mount,
 )
@@ -744,6 +745,61 @@ def _door_now() -> dt.datetime:
     return dt.datetime.now(dt.UTC)
 
 
+async def _cleanup_early_creation(
+    anthropic: AsyncAnthropic,
+    *,
+    session_factory: Sessions,
+    scope: Scope,
+    router_session_id: uuid.UUID | None,
+    session_id: str | None,
+    app_access: AppSessionAccess | None,
+    app_vault_id: str | None,
+    app_chat_jti: uuid.UUID | None,
+    relay_vault_id: str | None,
+) -> None:
+    if router_session_id is not None:
+        await _close_github_router_session(session_factory, router_session_id)
+
+    if session_id is not None:
+        await door_cleanup_step(
+            session_factory,
+            "session",
+            functools.partial(archive_session_record, anthropic, session_id, scope=scope),
+        )
+
+    if app_access is not None:
+
+        async def revoke_access() -> None:
+            async with httpx.AsyncClient() as client:
+                await revoke_app_access(session_factory, client, app_access)
+
+        await door_cleanup_step(session_factory, "app_access", revoke_access)
+
+    if app_vault_id is not None:
+        try:
+            await archive_app_vault(anthropic, vault_id=app_vault_id, scope=scope)
+        except Exception as error:
+            _log.warning(
+                "session.door_cleanup_failed",
+                stage="app_vault",
+                error_type=type(error).__name__,
+            )
+
+    if app_chat_jti is not None:
+        await door_cleanup_step(
+            session_factory,
+            "revoke",
+            functools.partial(revoke_app_chat, session_factory, app_chat_jti),
+        )
+
+    if relay_vault_id is not None:
+        await door_cleanup_step(
+            session_factory,
+            "relay_vault",
+            functools.partial(archive_vault, anthropic, relay_vault_id, scope=scope),
+        )
+
+
 async def _cleanup_door_attempt(
     anthropic: AsyncAnthropic,
     *,
@@ -756,6 +812,7 @@ async def _cleanup_door_attempt(
     router_session_id: uuid.UUID | None,
     app_access: AppSessionAccess | None,
     vault_id: str | None,
+    app_chat_jti: uuid.UUID | None,
 ) -> None:
     check_release(session_factory)
 
@@ -801,6 +858,13 @@ async def _cleanup_door_attempt(
             session_factory,
             "app_vault",
             lambda: archive_app_vault(anthropic, vault_id=vault_id, scope=scope),
+        )
+
+    if app_chat_jti is not None:
+        await door_cleanup_step(
+            session_factory,
+            "revoke",
+            functools.partial(revoke_app_chat, session_factory, app_chat_jti),
         )
 
     relay_id = attempt.relay_vault_id
@@ -1188,13 +1252,26 @@ async def create_session(
         relay_vault_id: str | None = None
         router_session_id: uuid.UUID | None = None
         github_transport: GithubTransport = "direct"
+        app_access: AppSessionAccess | None = None
+        created: BetaManagedAgentsSession | None = None
+        app_chat_jti: uuid.UUID | None = None
+
+        def capture_app_chat(jti: uuid.UUID) -> None:
+            nonlocal app_chat_jti
+            app_chat_jti = jti
+
         try:
             if app_mode:
                 assert (
                     tenant_id is not None and agent_uuid is not None and session_factory is not None
                 )
                 if app_grant_view is not None and app_grant_view[0]:
-                    vault_id = await create_session_vault(
+                    make_app_vault = (
+                        functools.partial(create_session_vault, on_chat_jti=capture_app_chat)
+                        if is_protected(session_factory)
+                        else create_session_vault
+                    )
+                    vault_id = await make_app_vault(
                         anthropic,
                         tenant_id=tenant_id,
                         sessionmaker=session_factory,
@@ -1419,7 +1496,6 @@ async def create_session(
                 )
 
             resources: list[Resource] = list(extra_resources)
-            app_access: AppSessionAccess | None = None
             provisional_session_id = f"pending:{uuid.uuid4()}"
             if tenant_id is not None and agent_uuid is not None and session_factory is not None:
                 mount = (
@@ -1677,7 +1753,7 @@ async def create_session(
 
             async def submit_session() -> BetaManagedAgentsSession:
                 nonlocal session_factory, door_attempt, app_access, metadata, agent_argument
-                created: BetaManagedAgentsSession | None = None
+                nonlocal created
                 try:
                     if app_mode and vault_id is not None:
                         assert (
@@ -1959,6 +2035,7 @@ async def create_session(
                             ordinary_vault_id=vault_id or caller_vault_id,
                             servers=servers,
                             tools=tools,
+                            app_chat_jti=app_chat_jti,
                         )
                     check_forward(session_factory)
                     if app_access is not None:
@@ -2040,8 +2117,11 @@ async def create_session(
                             router_session_id=router_session_id,
                             app_access=app_access,
                             vault_id=vault_id,
+                            app_chat_jti=app_chat_jti,
                         )
                         await finish_door_recovery(session_factory, cleanup)
+                        raise
+                    if is_protected(session_factory):
                         raise
                     with preserving(session_factory):
                         # Stop the bearer from working before remote cleanup.
@@ -2063,6 +2143,24 @@ async def create_session(
             return await submit_session()
         except BaseException:
             if door_attempt is not None and door_attempt.cleanup_required:
+                raise
+            if is_protected(session_factory):
+                assert session_factory is not None
+                await finish_door_recovery(
+                    session_factory,
+                    functools.partial(
+                        _cleanup_early_creation,
+                        anthropic,
+                        session_factory=session_factory,
+                        scope=scope,
+                        router_session_id=router_session_id,
+                        session_id=created.id if created is not None and app_mode else None,
+                        app_access=app_access,
+                        app_vault_id=vault_id if app_mode else None,
+                        app_chat_jti=app_chat_jti,
+                        relay_vault_id=relay_vault_id,
+                    ),
+                )
                 raise
             with preserving(session_factory):
                 if router_session_id is not None:
