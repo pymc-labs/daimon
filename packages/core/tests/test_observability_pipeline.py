@@ -10,64 +10,17 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Callable, Iterator
-from typing import TYPE_CHECKING
 
 import pytest
 import sentry_sdk
-from daimon.core.observability import capture_exception_with_scope, init_sentry
-from sentry_sdk.transport import Transport
-
-if TYPE_CHECKING:
-    from sentry_sdk.envelope import Envelope
-
-
-class CapturingTransport(Transport):
-    """Keeps every envelope item's payload in memory instead of sending it."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.payloads: list[object] = []
-
-    def capture_envelope(self, envelope: Envelope) -> None:
-        for item in envelope.items:
-            self.payloads.append(
-                item.payload.json if item.payload.json is not None else item.payload.bytes
-            )
-
-    def rendered(self) -> str:
-        return repr(self.payloads)
-
-
-def init_capturing_sentry(
-    monkeypatch: pytest.MonkeyPatch, *, integrations: list[object] | None = None
-) -> CapturingTransport:
-    """Run the production `init_sentry`, adding only an in-memory transport."""
-    transport = CapturingTransport()
-    real_init: Callable[..., object] = sentry_sdk.init
-
-    def _init_with_transport(*args: object, **kwargs: object) -> object:
-        return real_init(*args, transport=transport, **kwargs)
-
-    monkeypatch.setattr(sentry_sdk, "init", _init_with_transport)
-    init_sentry(
-        dsn="https://public@o0.ingest.sentry.io/0",
-        environment="test",
-        process="mcp",
-        release=None,
-        traces_sample_rate=1.0,
-        integrations=integrations or [],  # pyright: ignore[reportArgumentType]
-    )
-    return transport
+from daimon.core.observability import capture_exception_with_scope
+from daimon.testing.sentry_capture import CapturingTransport, capture_sentry
 
 
 @pytest.fixture
-def capturing_sentry(monkeypatch: pytest.MonkeyPatch) -> Iterator[CapturingTransport]:
-    transport = init_capturing_sentry(monkeypatch)
-    try:
+def capturing_sentry() -> Iterator[CapturingTransport]:
+    with capture_sentry() as transport:
         yield transport
-    finally:
-        sentry_sdk.flush()
-        sentry_sdk.init()  # reset to a disabled client
 
 
 def _canary() -> str:
