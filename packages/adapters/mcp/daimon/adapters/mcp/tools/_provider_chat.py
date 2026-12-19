@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Literal
@@ -102,12 +102,13 @@ async def runs_elsewhere(
 
 def caller(auth: AuthIdentity) -> ChatCaller:
     """The caller's own account on its platform; a caller with no person behind it (an
-    operator or internal token) runs as `personless_caller` and is not charged, as at `_admit`."""
+    operator or internal token) runs as `personless_caller` and is not charged, as at `_admit`.
+    A signed-in person's message runs the agent's workers; an agent key's does not."""
     # A hub admin is pin-exempt on the hub, as at `_admit`.
     surface = Surface.HUB if hub_admin() else Surface.AGENT_CHAT
     exempt = "mcp-internal-caller" if auth.platform_user_id is None else None
     if auth.platform is None or auth.platform_user_id is None:
-        return personless_caller(
+        personless = personless_caller(
             auth.tenant_id,
             auth.account_id,
             billing_exempt=exempt,
@@ -116,6 +117,7 @@ def caller(auth: AuthIdentity) -> ChatCaller:
             role=auth.role,
             role_ids=auth.verified_role_ids,
         )
+        return replace(personless, signed_in_person=auth.signed_in_person)
     return ChatCaller(
         tenant_id=auth.tenant_id,
         platform=auth.platform,
@@ -124,6 +126,7 @@ def caller(auth: AuthIdentity) -> ChatCaller:
         surface=surface,
         role=auth.role,
         role_ids=auth.verified_role_ids,
+        signed_in_person=auth.signed_in_person,
     )
 
 

@@ -575,16 +575,24 @@ def copies_as_workers(admission: Admission) -> bool:
     return _copies_profile(admission) == WORKERS_PROFILE
 
 
+def person_asked(admission: Admission) -> bool:
+    """Whether a person asked for this reply: their message, or an agent chat message a
+    signed-in person sent; never a wake, an agent's key or a helper's own turn."""
+    grant, request = admission.grant, admission.request
+    return (
+        grant is not None
+        and grant.asked_by is None
+        and (
+            grant.human_invocation
+            or (request is not None and request.origin == "agent_chat" and request.signed_in_person)
+        )
+    )
+
+
 def runs_workers(admission: Admission) -> bool:
     """Whether this reply runs its agent's copies as workers: by the rule helpers serve by,
-    only a reply a person asked for, never a wake's or a helper's own turn."""
-    grant = admission.grant
-    return (
-        copies_as_workers(admission)
-        and grant is not None
-        and grant.human_invocation
-        and grant.asked_by is None
-    )
+    only a reply a person asked for (`person_asked`)."""
+    return copies_as_workers(admission) and person_asked(admission)
 
 
 async def _wind_down(serving: asyncio.Task[None], desk: _Desk) -> None:
@@ -613,8 +621,7 @@ async def serve_helpers(
     if (
         origin not in SERVING_ORIGINS
         or origin_id is None
-        or admission.grant is None
-        or not admission.grant.human_invocation
+        or not person_asked(admission)
         or admission.request is None
     ):
         yield

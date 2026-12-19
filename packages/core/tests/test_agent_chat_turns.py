@@ -456,3 +456,180 @@ def test_a_conversation_whose_reply_lost_its_working_files_says_so() -> None:
         )
         == "This approval is no longer waiting. Send your request again to carry on."
     )
+
+
+async def test_a_stale_turn_and_its_follow_up_go_on_with_no_reader(
+    world, db_session_factory
+) -> None:
+    gemini = revision("gemini", "gemini.inline_reuse", "gemini-3.8-flash")
+    world.current["admission"] = replace(world.current["admission"], backend_revision=gemini)
+    stopped = Harness()
+    gone = AgentChats(world.deps, drive=stopped, heartbeat_s=timedelta(days=1).total_seconds())
+    rows = [await gone.start(world.caller, agent_name="helper", message=m) for m in ("a", "b")]
+    await stopped.started.wait()
+    stale = datetime.now(UTC) - timedelta(minutes=5)
+    for row in rows:
+        assert row.turn_id is not None, "each turn runs"
+        async with db_session_factory.begin() as db:
+            if row is rows[0]:
+                await conversations.queue_next(
+                    db,
+                    tenant_id=row.tenant_id,
+                    conversation_id=row.id,
+                    turn_id="t2",
+                    message="queued",
+                    now=stale,
+                )
+            await conversations.heartbeat(
+                db, tenant_id=row.tenant_id, conversation_id=row.id, turn_id=row.turn_id, now=stale
+            )
+    harness = Harness()
+    harness.release.set()
+    sweeper = AgentChats(world.deps, drive=harness)
+    selfhosted = revision("selfhosted", "selfhosted.loop", "m2")
+    # The second conversation's agent changed while its turn was left: never re-run.
+    async with db_session_factory.begin() as db:
+        await db.execute(
+            text("UPDATE agent_chat_conversation SET agent_revision = :r WHERE id = :id"),
+            {"r": "selfhosted.loop|x|1|d", "id": rows[1].id},
+        )
+    world.current["admission"] = replace(world.current["admission"], backend_revision=selfhosted)
+    assert await sweeper.reattach_stale() == 2, "both claimed with no read"
+    await sweeper.wait()
+    first, second = [await sweeper.get(r.tenant_id, r.id) for r in rows]
+    assert [r.message for r in harness.requests] == [], "a changed agent's follow-up is refused"
+    assert first is not None and (first.status, first.error) == ("failed", chats.AGENT_CHANGED)
+    assert second is not None and (second.status, second.error) == ("failed", chats.AGENT_CHANGED)
+    world.current["admission"] = replace(world.current["admission"], backend_revision=gemini)
+    third = await gone.start(world.caller, agent_name="helper", message="c")
+    assert third.turn_id is not None
+    async with db_session_factory.begin() as db:
+        await conversations.queue_next(
+            db,
+            tenant_id=third.tenant_id,
+            conversation_id=third.id,
+            turn_id="t3",
+            message="queued",
+            now=stale,
+        )
+        await conversations.heartbeat(
+            db,
+            tenant_id=third.tenant_id,
+            conversation_id=third.id,
+            turn_id=third.turn_id,
+            now=stale,
+        )
+    assert await sweeper.reattach_stale() == 1
+    await sweeper.wait()
+    done = await sweeper.get(third.tenant_id, third.id)
+    assert [r.message for r in harness.requests] == ["queued"], "the follow-up runs at once"
+    assert done is not None and done.status == "idle", "after the dead turn failed RESTARTED"
+    stopped.release.set()
+    await gone.wait()
+
+
+async def test_a_chart_or_a_bundle_that_fails_costs_only_itself(world, monkeypatch) -> None:
+    harness = Harness()
+    harness.release.set()
+    harness.outputs = SessionOutputs({"a.png": png_bytes(), "b.png": png_bytes()})
+    staged = chats.file_uploads.stage_upload
+
+    async def stage_upload(db: Any, **kw: Any) -> Any:
+        if kw["display_filename"] == "a.png":
+            raise RuntimeError("the database failed")
+        return await staged(db, **kw)
+
+    monkeypatch.setattr(chats.file_uploads, "stage_upload", stage_upload)
+    agent_chats = AgentChats(world.deps, drive=harness)
+    row = await agent_chats.start(world.caller, agent_name="helper", message="hi", wait=True)
+    assert row.status == "idle", "the reply stands"
+    assert [c.display_filename for c in await agent_chats.charts(row)] == ["b.png"]
+
+    async def delete_uploads(db: Any, **_: Any) -> None:
+        raise RuntimeError("the database failed")
+
+    monkeypatch.setattr(chats.file_uploads, "delete_uploads", delete_uploads)
+    row = await agent_chats.continue_(
+        row.tenant_id, row.id, account_id=world.account.id, message="more", wait=True
+    )
+    assert (row.status, row.error) == ("failed", "the database failed"), "never left running"
+
+
+async def test_an_expired_bundle_ends_only_a_conversation_that_never_got_it(world) -> None:
+    harness = Harness()
+    harness.release.set()
+    now = {"at": NOW}
+    tries = {"left": 1}
+
+    async def drive(deps: TurnDeps, request: DriveRequest) -> TurnState:
+        if tries["left"]:
+            tries["left"] -= 1
+            await request.on_session("session-1")
+            raise RuntimeError("the provider failed")
+        return await harness(deps, request)
+
+    agent_chats = AgentChats(world.deps, drive=drive, clock=lambda: now["at"])
+    tenant_id = world.account.tenant_id
+    agent = world.current["admission"].agent.id
+    owner = str(derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent))
+    async with world.deps.sessionmaker.begin() as db:
+        bundle = await conversations.put_bundle(
+            db,
+            tenant_id=tenant_id,
+            agent_id=owner,
+            sha256="a" * 64,
+            content=b"x",
+            expires_at=NOW + timedelta(hours=1),
+        )
+    row = await agent_chats.start(
+        world.caller, agent_name="helper", message="read", bundle_id=bundle.id, wait=True
+    )
+    assert row.status == "failed" and row.session_id is not None, "its session got the bundle"
+    now["at"] = NOW + timedelta(days=2)
+    row = await agent_chats.continue_(
+        tenant_id, row.id, account_id=world.account.id, message="again", wait=True
+    )
+    assert (row.status, harness.requests[-1].files) == ("idle", ()), "it goes on, as on Claude"
+
+
+async def test_a_message_is_admitted_for_its_live_sender_on_the_key_agent(
+    world, monkeypatch
+) -> None:
+    from daimon.core.helpers import person_asked
+
+    from .turn.test_selfhosted_host import agent_chat_request
+
+    grant = SimpleNamespace(human_invocation=False, asked_by=None)
+    world.current["admission"] = replace(
+        world.current["admission"], request=agent_chat_request("plain")[0], grant=grant
+    )
+    facts: list[dict[str, Any]] = []
+
+    async def admit(deps: Any, **kw: Any) -> Admission:
+        facts.append(kw)
+        return world.current["admission"]
+
+    monkeypatch.setattr(chats, "admit", admit)
+    harness = Harness()
+    harness.release.set()
+    agent_chats = AgentChats(world.deps, drive=harness)
+    person = replace(world.caller, signed_in_person=True)
+    agent = world.current["admission"].agent.id
+    row = await agent_chats.start(
+        person, agent_name="helper", agent_id=agent, message="hi", wait=True
+    )
+    key = replace(world.caller, platform="slack", external_user_id="U2")
+    await agent_chats.continue_(
+        row.tenant_id, row.id, account_id=world.account.id, message="more", sender=key, wait=True
+    )
+    assert [f["own_agent_id"] for f in facts] == [agent, agent], "by the key's agent, not a name"
+    assert [(f["platform"], f["external_user_id"]) for f in facts] == [
+        ("discord", "ann"),
+        ("slack", "U2"),
+    ], "each message is admitted for whoever sent it"
+    assert [r.caller.external_user_id for r in harness.requests] == ["ann", "ann"], (
+        "on the opener's session"
+    )
+    assert [person_asked(r.admission) for r in harness.requests] == [True, False], (
+        "a signed-in person's message runs workers; an agent key's does not"
+    )

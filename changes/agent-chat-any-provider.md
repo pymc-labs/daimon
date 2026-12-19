@@ -12,3 +12,8 @@
   expires, and it arrives as a file in the agent's uploads folder, up to
   10 MiB. A conversation started with one gets no keys, connectors, memory,
   repositories, helpers or other skills, as on Claude.
+  A conversation stays with its agent's key when the agent moves provider, and
+  then answers that the agent changed. A reply cut short by a restart goes on
+  by itself, as does a message queued behind it. Idle conversations and their
+  charts go with the team's conversation history. A signed-in person's message
+  runs the agent's workers; an agent key's does not.

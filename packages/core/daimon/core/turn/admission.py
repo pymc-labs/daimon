@@ -467,6 +467,8 @@ class AdmitRequest:
     personless_account_id: uuid.UUID | None = None
     #: An agent chat conversation started with a report bundle (`isolated_chat`).
     isolated_chat: bool = False
+    #: An agent chat message a signed-in person sent, not an agent's key (`helpers.person_asked`).
+    signed_in_person: bool = False
 
 
 @dataclass
@@ -839,6 +841,7 @@ async def admit(
     dm_source_channel_id: str | None = None,
     dm_agent_name: str | None = None,
     own_agent_name: str | None = None,
+    own_agent_id: str | None = None,
     billing_exempt: ExemptReason | None = None,
     personless_account_id: uuid.UUID | None = None,
     routine_thread_id: str | None = None,
@@ -876,7 +879,8 @@ async def admit(
     is not the one the turn runs on (a web person linked to a platform account).
     `helper` admits a helper's turn as its agent (`admit_helper`), and
     `own_agent_name` a turn as a named agent rather than the channel's (a routine's
-    fire, an agent chat), `billing_exempt` a turn no person pays for (no spend gate),
+    fire, an agent chat), by its record `own_agent_id` when the caller knows it,
+    `billing_exempt` a turn no person pays for (no spend gate),
     `personless_account_id` the account a caller with no person behind it runs under, as
     the principal `external_user_id` names without reading or recording one,
     `routine_thread_id` the thread it posts to, whose kept provider it runs on, and
@@ -904,6 +908,7 @@ async def admit(
                 dm_source_channel_id=dm_source_channel_id,
                 dm_agent_name=dm_agent_name,
                 own_agent_name=own_agent_name,
+                own_agent_id=own_agent_id,
                 billing_exempt=billing_exempt,
                 personless_account_id=personless_account_id,
                 routine_thread_id=routine_thread_id,
@@ -1052,6 +1057,7 @@ async def admit_impl(
     dm_source_channel_id: str | None = None,
     dm_agent_name: str | None = None,
     own_agent_name: str | None = None,
+    own_agent_id: str | None = None,
     billing_exempt: ExemptReason | None = None,
     personless_account_id: uuid.UUID | None = None,
     routine_thread_id: str | None = None,
@@ -1097,6 +1103,7 @@ async def admit_impl(
         dm_source_channel_id=dm_source_channel_id,
         dm_agent_name=dm_agent_name,
         own_agent_name=own_agent_name,
+        own_agent_id=own_agent_id,
         billing_exempt=billing_exempt,
         personless_account_id=personless_account_id,
         routine_thread_id=routine_thread_id,
@@ -1144,6 +1151,7 @@ async def _admit_gates(
     dm_source_channel_id: str | None = None,
     dm_agent_name: str | None = None,
     own_agent_name: str | None = None,
+    own_agent_id: str | None = None,
     billing_exempt: ExemptReason | None = None,
     personless_account_id: uuid.UUID | None = None,
     routine_thread_id: str | None = None,
@@ -1384,7 +1392,7 @@ async def _admit_gates(
             if thread_id is not None:
                 raise ValueError("An own-agent override requires a fresh scope")
             config = config.model_copy(
-                update={"agent_name": own_agent_name, "responder_ma_agent_id": None}
+                update={"agent_name": own_agent_name, "responder_ma_agent_id": own_agent_id}
             )
         # Feature-disabled turns retain the existing channel read and skip all
         # agent preference, materialization and thread-pinning work.

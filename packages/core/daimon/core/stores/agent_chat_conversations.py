@@ -454,6 +454,23 @@ async def heartbeat(
     )
 
 
+async def list_stale(
+    session: AsyncSession, *, stale_before: datetime, limit: int
+) -> list[AgentChatConversationRow]:
+    """Every team's running turns whose runner was last seen before `stale_before`, the
+    longest silent first: the ones a `heartbeat` claim may take."""
+    rows = await session.scalars(
+        select(AgentChatConversation)
+        .where(
+            AgentChatConversation.status == "running",
+            AgentChatConversation.runner_seen_at < stale_before,
+        )
+        .order_by(AgentChatConversation.runner_seen_at)
+        .limit(limit)
+    )
+    return [AgentChatConversationRow.model_validate(row) for row in rows]
+
+
 async def set_session(
     session: AsyncSession, *, tenant_id: uuid.UUID, conversation_id: uuid.UUID, session_id: str
 ) -> None:
