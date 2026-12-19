@@ -15,7 +15,7 @@ from daimon.core.stores.domain import SelfHostedModelRow, SelfHostedSetupRow
 from mux.contracts.resources import EnvironmentSpec
 from mux.drivers.selfhosted import HarnessConfig
 from mux.errors import ScopeViolation
-from sqlalchemy import delete, func, insert, or_, select
+from sqlalchemy import Select, delete, func, insert, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +23,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 async def get_setup(session: AsyncSession, *, tenant_id: uuid.UUID) -> SelfHostedSetupRow | None:
     row = await session.get(SelfHostedSetup, tenant_id)
     return None if row is None else SelfHostedSetupRow.model_validate(row)
+
+
+def setup_tenant_ids() -> Select[tuple[uuid.UUID]]:
+    """Every team with a setup, as a subquery for another store's filter."""
+    return select(SelfHostedSetup.tenant_id)
 
 
 async def upsert_setup(session: AsyncSession, setup: SelfHostedSetupRow) -> None:
