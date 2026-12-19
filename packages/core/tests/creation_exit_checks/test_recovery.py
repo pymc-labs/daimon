@@ -401,6 +401,7 @@ async def test_original_body_and_exit_errors(bounded_engine, mode, monkeypatch, 
     body = BodyFault("original body")
     original_traceback = None
     observed = []
+    original_calls = []
     db = None
 
     async def run():
@@ -416,8 +417,10 @@ async def test_original_body_and_exit_errors(bounded_engine, mode, monkeypatch, 
 
     def fail_after(original, name):
         async def exit_after(receiver, *triple):
-            await original(receiver, *triple)
             session = receiver if name == "session" else receiver.session
+            if session is db:
+                original_calls.append(name)
+            await original(receiver, *triple)
             if session is db and mode in {name, "both"}:
                 trace = triple[2]
                 while trace is not None and trace is not original_traceback:
@@ -440,10 +443,13 @@ async def test_original_body_and_exit_errors(bounded_engine, mode, monkeypatch, 
     )
     assert observed and all(has_body and has_traceback for _, has_body, has_traceback in observed)
     if not baseline():
-        expected = ["transaction", "session"] if mode == "both" else [mode]
-        assert [name for name, _, _ in observed] == expected
-        assert result.error is body and isinstance(body.__cause__, ReleaseFailed)
-        assert result.status == ("ORDINARY" if baseline() else "STOPPED")
+        assert result.status == "STOPPED"
+        assert result.error is body
+        assert isinstance(body.__cause__, ReleaseFailed)
+        assert observed == [
+            (name, True, True) for name in ("transaction", "session") if mode in {name, "both"}
+        ]
+        assert original_calls == ["transaction", "session"]
         assert_permanent(guarded)
 
 
