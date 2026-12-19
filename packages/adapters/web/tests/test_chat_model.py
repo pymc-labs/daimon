@@ -45,7 +45,13 @@ def test_the_header_model_follows_the_provider_the_chat_is_on() -> None:
 
 def test_a_refusal_card_offers_the_way_back_only_to_an_admin() -> None:
     """An admin gets the Switch back action; anyone else is told who can help."""
-    for cause in ("channel_pin", "provider_not_allowed", "provider_not_configured", None):
+    causes = (
+        "channel_pin",
+        "provider_not_allowed",
+        "provider_not_configured",
+        "selfhosted_pin_agent",
+    )
+    for cause in (*causes, None):
         admin = backend_refusal(_denied(cause), agent="Scout", admin=True)
         member = backend_refusal(_denied(cause), agent="Scout", admin=False)
         assert admin.action == "switch_back_to_claude", f"{cause}: an admin can switch back"

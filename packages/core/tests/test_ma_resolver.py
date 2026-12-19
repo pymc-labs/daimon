@@ -1081,6 +1081,35 @@ async def test_resolve_environment_finds_the_record_selfhosted_init_made_on_a_ke
     assert out == made.ref.id
 
 
+async def test_a_keyless_team_seeds_its_defaults_once_before_names_it_lacks_miss(
+    db_session, db_session_factory, resolver_cache: ResolverCache
+) -> None:
+    from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+    from daimon.testing.factories import make_tenant
+
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    client = build_fake_anthropic(MARouter().dispatch)
+    client.api_key = ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+    applied: list[None] = []
+
+    async def apply() -> None:
+        applied.append(None)
+
+    for _ in range(2):
+        with pytest.raises(MAResolverMissError):
+            await resolve_agent(
+                client,
+                tenant_id=tenant.id,
+                daimon_tag="missing",
+                apply_callable=apply,
+                cache=resolver_cache,
+                records=db_session_factory,
+            )
+
+    assert len(applied) == 1, "a name still missing after a seed misses without seeding again"
+
+
 async def test_resolve_agent_takes_the_record_a_name_holds_over_a_live_managed_agent(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],

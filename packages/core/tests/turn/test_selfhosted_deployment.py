@@ -72,10 +72,19 @@ def test_a_turn_without_its_own_offered_model_refuses_before_io(case):
         build_selfhosted_runtime(request)
 
 
-@pytest.mark.parametrize("resource", ["agent", "environment"])
-def test_a_channel_turn_runs_only_the_setups_agent_and_environment(resource):
+@pytest.mark.parametrize("agent", ["sh_agent_other", "dm_agent_other"])
+def test_a_channel_pin_refuses_another_record_agent_in_words(agent):
+    """Only the harness's own agent runs on a channel's pin; another record is refused."""
     request = facts()
-    setattr(request.admission, resource, SimpleNamespace(id=f"sh_{resource}_other"))
+    request.admission.agent = SimpleNamespace(id=agent)
+    with pytest.raises(AdmissionDenied) as denied:
+        build_selfhosted_runtime(request)
+    assert (denied.value.cause, denied.value.provider) == ("selfhosted_pin_agent", "selfhosted")
+
+
+def test_a_channel_turn_runs_only_the_setups_environment():
+    request = facts()
+    request.admission.environment = SimpleNamespace(id="sh_environment_other")
     with pytest.raises(ScopeViolation):
         build_selfhosted_runtime(request)
 

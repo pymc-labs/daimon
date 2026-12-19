@@ -101,6 +101,8 @@ class ResolverCache(TTLCache[_CacheKey, str]):
             tuple[uuid.UUID, uuid.UUID], str
         ](4096, 86400, timer=timer)
         self.derived_agent_listings: dict[uuid.UUID, asyncio.Task[_DerivedAgents]] = {}
+        # Keyless teams whose defaults were seeded lately: a name still missing is a miss.
+        self.seeded: TTLCache[uuid.UUID, bool] = TTLCache[uuid.UUID, bool](4096, ttl, timer=timer)
 
 
 async def _retrieve_shared[Resource: (BetaManagedAgentsAgent, BetaEnvironment)](
@@ -578,9 +580,11 @@ async def _resolve(
         if record := await named_record(records, scope, kind, daimon_tag):
             return record.ref.id
         if not anthropic_configured(client):
-            await apply_callable()
-            if record := await named_record(records, scope, kind, daimon_tag):
-                return record.ref.id
+            if tenant_id not in cache.seeded:
+                await apply_callable()
+                cache.seeded[tenant_id] = True
+                if record := await named_record(records, scope, kind, daimon_tag):
+                    return record.ref.id
             raise MAResolverMissError(kind=kind, tenant_id=tenant_id, daimon_tag=daimon_tag)
 
     # 1. cached_id liveness probe

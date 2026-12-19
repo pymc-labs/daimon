@@ -155,10 +155,12 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
     served = request.target_spec if agent_origin else None
     if agent_origin and served is None:
         raise AdmissionDenied(reason="backend_unsupported")
-    if not agent_origin and (
-        request.admission.agent.id != setup.agent_id
-        or request.admission.environment.id != setup.environment_id
-    ):
+    if not agent_origin and request.admission.agent.id != setup.agent_id:
+        # Another of Daimon's own agents: the pin runs only the harness's, refused in words.
+        raise AdmissionDenied(
+            reason="backend_unsupported", cause="selfhosted_pin_agent", provider=revision.backend
+        )
+    if not agent_origin and request.admission.environment.id != setup.environment_id:
         raise ScopeViolation(request.thread_id, "self-hosted setup differs from admitted resources")
     from daimon.core.config import load_settings
     from daimon.core.selfhosted_models import harness_matches
