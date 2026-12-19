@@ -39,6 +39,8 @@ An OpenAI, Gemini or self-hosted agent that has them gets short open equivalents
 (`defaults/skills/open-*`, built on python-docx, python-pptx, openpyxl, pypdf,
 pdfplumber and reportlab) instead.
 
+<a id="what-is-not-supported-yet"></a>
+
 ### What a provider does not carry
 
 - **Self-hosted:** web search on a model whose gateway has no search tool, and
@@ -138,6 +140,8 @@ replies with no Anthropic request. Thread titles and
 participation checks use a small model from that provider. An agent still on Anthropic gets a card offering a copy on
 another provider, or asking whoever runs Daimon to add the Anthropic key.
 OpenAI and Gemini memory shows as needing setup.
+
+<a id="what-daimon-adds-on-openai-and-gemini"></a>
 
 ## What Daimon adds on other providers
 
