@@ -50,6 +50,9 @@ _NO_RULE: dict[tuple[str, str], str] = {
         "the checkpoint gate turns built-ins, search included, off"
     ),
     ("core/daimon/core/turn/hosted_codec.py", "display_event"): "renders a stored event",
+    ("core/daimon/core/turn/hosted_io.py", "_steer"): (
+        "joins the running reply, whose first message already decided the rule"
+    ),
 }
 
 #: Sends the walk must reach: agent chat, the scheduler, wakes and continuations.
