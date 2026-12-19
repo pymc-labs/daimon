@@ -1691,8 +1691,13 @@ async def test_personal_key_authenticates_bindings_before_reporting_eligibility(
     db_session,
     issued_personal_key,
 ):
-    from daimon.core.mcp_auth import inspect_personal_read_key, personal_key_configuration
-    from sqlalchemy import text
+    from daimon.core._models import PlatformPrincipal
+    from daimon.core.mcp_auth import (
+        inspect_personal_read_key,
+        personal_key_configuration,
+        verify_personal_read_key,
+    )
+    from sqlalchemy import delete, insert, text
 
     issued, settings = issued_personal_key
     secret, _ = personal_key_configuration(settings)
@@ -1722,6 +1727,33 @@ async def test_personal_key_authenticates_bindings_before_reporting_eligibility(
     ):
         token = pyjwt.encode(changed, secret, algorithm="HS256")
         assert await inspect_personal_read_key(db_session, settings=settings, token=token) is None
+
+    # These IDs sort before the generated version-4 UUID of the original principal.
+    await db_session.execute(
+        insert(PlatformPrincipal).values(
+            [
+                dict(
+                    id=uuid.UUID(int=index),
+                    tenant_id=owner.tenant_id,
+                    account_id=owner.account_id,
+                    platform="discord",
+                    external_id=external_id,
+                )
+                for index, external_id in enumerate(("1002", "1003"))
+            ]
+        )
+    )
+    assert (
+        await inspect_personal_read_key(db_session, settings=settings, token=issued.token) == "link"
+    )
+    assert await verify_personal_read_key(db_session, settings=settings, token=issued.token) is None
+
+    await db_session.execute(
+        delete(PlatformPrincipal).where(PlatformPrincipal.id == owner.principal_id)
+    )
+    assert (
+        await inspect_personal_read_key(db_session, settings=settings, token=issued.token) is None
+    )
 
 
 async def test_personal_key_checks_original_signed_json_and_algorithm(

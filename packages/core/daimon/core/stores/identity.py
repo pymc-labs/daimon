@@ -318,7 +318,6 @@ async def read_personal_key_identity(
         .outerjoin(WorkspaceMemberSync, WorkspaceMemberSync.tenant_id == Tenant.id)
         .where(Tenant.id == tenant_id)
         .order_by(PlatformPrincipal.id)
-        .limit(2)
     )
     rows = (await read_persisted_columns(session, statement, reject_new=True)).all()
     identities = [_PersonalKeyIdentity(*row) for row in rows]
