@@ -130,7 +130,6 @@ from daimon.core.session_exit import (
     finish_door_recovery,
     ordinary_factory,
     preserving,
-    release_failed,
 )
 from daimon.core.session_ports_compat import (
     SessionProjectionError,
@@ -328,8 +327,6 @@ async def _open_github_router(
             scope=scope,
         )
     except Exception as exc:
-        if release_failed(session_factory):
-            raise
         _log.warning(
             "session.github_router_unavailable",
             tenant_id=str(tenant_id),

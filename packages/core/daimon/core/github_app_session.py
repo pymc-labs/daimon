@@ -47,7 +47,7 @@ from daimon.core.mux_compat import (
     store_credential,
     update_credential,
 )
-from daimon.core.session_exit import preserving, release_failed
+from daimon.core.session_exit import preserving
 from daimon.core.session_snapshot import SessionSnapshot, TokenScope, token_scope_parts
 from daimon.core.stores.github_access import (
     MAX_AGENT_INSTALLATIONS,
@@ -771,13 +771,9 @@ async def prepare_app_access(
                         turn_origin_id=current_origin_id.get(),
                     )
             except GitHubTokenRowClosedError:
-                if release_failed(sessionmaker):
-                    raise
                 await revoke_token(client, token)
                 raise
             except Exception:
-                if release_failed(sessionmaker):
-                    raise
                 await revoke_token(client, token)
                 raise
             credential_name = installation_credential_name(installation_id, chunk)
@@ -798,8 +794,6 @@ async def prepare_app_access(
             if any(row.token_id == pending.token_id for row in stale):
                 raise ValueError("GitHub access changed during token mint")
     except Exception:
-        if release_failed(sessionmaker):
-            raise
         with preserving(sessionmaker):
             if pending_token_id is not None:
                 try:
