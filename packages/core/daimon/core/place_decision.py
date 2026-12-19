@@ -226,6 +226,8 @@ class Placed:
     """The rule of each tool of the operation's server that has one here (`rule_for`)."""
     release: Release
     reason: str
+    standing: Literal["member", "guest"] | None = None
+    all_readers_internal: bool = False
     private_coverage: Unknown = Unknown.NOT_COLLECTED
     """Why a private answer would cover more (its history, what is elsewhere): not built yet."""
 
@@ -388,6 +390,8 @@ async def _decide_on(
         await _restrictions(session, place.decided(found), workspace, operation),
         Release(base.rev, None if raw is None else raw.generation),
         found.reason,
+        standing=found.standing,
+        all_readers_internal=found.all_readers_internal,
     )
 
 

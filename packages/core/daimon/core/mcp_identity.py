@@ -37,9 +37,10 @@ from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url, same_as
 from daimon.core.stores.domain import ContinuationReason, TurnOriginRow
 from daimon.core.token_exchange import SUBJECT_TOKEN_TTL
 from daimon.core.turn_origin import origin_place
+from daimon_door import Document, Read, digest, document_text, key_id
 
 if TYPE_CHECKING:
-    from daimon.core.config import McpIdentitySettings
+    from daimon.core.config import DoorServer, McpIdentitySettings
     from daimon.core.fire.subject import RoutineFacts
     from daimon.core.signed_room import SignedRoom
     from daimon.core.stores.domain import WatchRow
@@ -737,6 +738,7 @@ class IdentitySigner:
         key: Ed25519PrivateKey,
         *,
         door_names: frozenset[str],
+        doors: tuple[DoorServer, ...] = (),
         ttl: timedelta = TOKEN_TTL,
     ) -> None:
         def encode(payload: dict[str, str | int]) -> str:
@@ -744,6 +746,45 @@ class IdentitySigner:
                 raise ReservedAudience("reserved identity audience")
             return pyjwt.encode(payload, key, algorithm="EdDSA", headers={"typ": "JWT"})
 
+        def encode_door(
+            server: DoorServer, workspace: str, now: datetime, document: Document | None
+        ) -> tuple[str, str | None, str]:
+            """Bind the audience bytes and return only a digest for call correlation."""
+            if (
+                server not in doors
+                or server.workspaces is None
+                or workspace not in server.workspaces
+                or (
+                    document is not None
+                    and (document.server != server.name or not isinstance(document.operation, Read))
+                )
+            ):
+                raise ReservedAudience("receiver registration differs")
+            issued = int(now.timestamp())
+            jti = uuid.uuid4().hex
+            payload: dict[str, str | int] = {
+                "iss": server.issuer,
+                "aud": server.audience,
+                "ws": workspace,
+                "iat": issued,
+                "exp": issued + 120,
+                "jti": jti,
+            }
+            text = None if document is None else document_text(document)
+            if text is not None:
+                payload["aud_sha"] = digest(text)
+            return (
+                pyjwt.encode(
+                    payload,
+                    key,
+                    algorithm="EdDSA",
+                    headers={"kid": key_id(key.public_key()), "typ": "JWT"},
+                ),
+                text,
+                digest(jti),
+            )
+
+        self.door_token = encode_door
         self._encode = encode
         self._door_names = door_names
         self._ttl = ttl
@@ -788,7 +829,11 @@ def identity_signer(identity: McpIdentitySettings) -> IdentitySigner | None:
     key = identity.signing_key
     if key is None:
         return None
-    return IdentitySigner(load_signing_key(key.get_secret_value()), door_names=identity.door_names)
+    return IdentitySigner(
+        load_signing_key(key.get_secret_value()),
+        door_names=identity.door_names,
+        doors=identity.doors,
+    )
 
 
 def matching_turn(

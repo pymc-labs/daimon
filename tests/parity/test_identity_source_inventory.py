@@ -1,4 +1,4 @@
-"""Review where the MCP identity key is read and signers are built."""
+"""Review key access, signer construction and receiver signing and transport entry points."""
 
 import ast
 from collections import Counter
@@ -10,12 +10,13 @@ _CLI = "adapters/cli/daimon/adapters/cli/commands/mcp.py"
 _MCP = "adapters/mcp/daimon/adapters/mcp/server.py"
 _WEB = "adapters/web/daimon/adapters/web"
 _BUILDERS = {"IdentitySigner", "identity_signer"}
+_RECEIVER_ENTRIES = {"door_token", "buffer_door_reply"}
 _KEY = "mcp_identity.signing_key"
 
 
 def _sites(source: str) -> Counter[tuple[str, str]]:
     found: Counter[tuple[str, str]] = Counter()
-    if not any(word in source for word in (*_BUILDERS, "signing_key")):
+    if not any(word in source for word in (*_BUILDERS, *_RECEIVER_ENTRIES, "signing_key")):
         return found
 
     def visit(node: ast.AST, scope: tuple[str, ...]) -> None:
@@ -25,12 +26,12 @@ def _sites(source: str) -> Counter[tuple[str, str]]:
         match node:
             # A renamed import can hide a later call from the direct spelling checks.
             case ast.alias(name=name, asname=str()):
-                if name in _BUILDERS or name == "load_signing_key":
+                if name in _BUILDERS | _RECEIVER_ENTRIES or name == "load_signing_key":
                     found[owner, name] += 1
             case ast.Name(id="load_signing_key") | ast.Attribute(attr="load_signing_key"):
                 found[owner, "load_signing_key"] += 1
             case ast.Call(func=ast.Name(id=name) | ast.Attribute(attr=name)):
-                if name in _BUILDERS:
+                if name in _BUILDERS | _RECEIVER_ENTRIES:
                     found[owner, name] += 1
             case ast.Attribute(value=ast.Attribute(attr="mcp_identity"), attr="signing_key"):
                 found[owner, _KEY] += 1
@@ -55,6 +56,9 @@ def test_identity_source_inventory() -> None:
     assert actual == {
         _CLI: {(public, _KEY): 1, (public, "load_signing_key"): 1},
         _MCP: {("_validate_settings", _KEY): 1, ("create_mcp_app", factory): 1},
+        "adapters/mcp/daimon/adapters/mcp/door_transport.py": {
+            ("buffer_door_reply", "door_token"): 1
+        },
         f"{_WEB}/nodes/data_server.py": {("DataServerNode.from_settings", _KEY): 1},
         f"{_WEB}/runtime.py": {("build_runtime", factory): 1},
         f"{_CORE}/config.py": {("McpIdentitySettings._readable_key", "load_signing_key"): 1},
@@ -86,3 +90,10 @@ def test_identity_key_sites() -> None:
         "def outer():\n    def inner():\n        identity_signer(s)\n        identity_signer(s)"
     )
     assert _sites(source) == {("outer.inner", "identity_signer"): 2}
+
+
+def test_receiver_entry_sites() -> None:
+    for name in sorted(_RECEIVER_ENTRIES):
+        assert _sites(f"signer.{name}(declaration)\nsigner.{name}(declaration)") == {("", name): 2}
+        assert _sites(f"from receiver import {name} as send\nsend(declaration)") == {("", name): 1}
+        assert _sites(f"def {name}(declaration): pass") == {}

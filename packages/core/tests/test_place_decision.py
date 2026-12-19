@@ -936,3 +936,66 @@ async def test_a_decision_is_an_ordinary_frozen_value_holding_nothing_to_resolve
         found.restrictions[0].rule = "allow"  # type: ignore[misc]
     with pytest.raises(ValueError, match="names no tool"):
         Operation(AGENT, "tools", TOOLS, "delete", listing=True)
+
+
+@pytest.mark.parametrize(
+    ("case", "standing", "internal"),
+    [
+        ("member", "member", True),
+        ("guest", "guest", True),
+        ("outsider", None, False),
+        ("empty", None, False),
+        ("stale", None, False),
+        ("missing_thread", "member", False),
+    ],
+)
+async def test_public_thread_receiver_requires_positive_space_evidence(
+    world: World, committing_sessionmaker: Sessions, case: str, standing: str | None, internal: bool
+) -> None:
+    team, other = "710000000000000001", "710000000000000004"
+    thread_id = "720000000000000004"
+    roles = {**FACTS.roles, other: 0}
+    members, channels = FACTS.members, FACTS.channels[:-1]
+    if case != "missing_thread":
+        channels = (*channels, raw_facts.Channel(thread_id, 11, GENERAL))
+    if case == "outsider":
+        roles[FACTS.guild_id] = 1024
+        members = (*members, raw_facts.Member("730000000000000008", ()))
+    if case == "empty":
+        members = ()
+    facts = dataclasses.replace(FACTS, roles=roles, channels=channels, members=members)
+    north = {"member_roles": [team], "rooms": [GENERAL], "mcp_servers": ["tools"]}
+    if case == "guest":
+        north.update(member_roles=[other], guest_roles=[team])
+    policy = {
+        **from_yaml_spaces({"north": north, "south": {"member_roles": [team]}}),
+        "internal_role_ids": [team],
+    }
+    async with committing_sessionmaker.begin() as s:
+        await _switch(s, world.tenant_id, "on")
+        await set_access_policy(
+            s, tenant_id=world.tenant_id, policy=TenantAccessPolicy.model_validate(policy)
+        )
+        await put_named_spaces(
+            s, tenant_id=world.tenant_id, rooms={"north": (GENERAL,), "south": ()}
+        )
+        generation = await audience_facts.publish_facts(
+            s, tenant_id=world.tenant_id, rooms={}, now=NOW, fresh_until=NOW + timedelta(minutes=3)
+        )
+        await raw_facts.replace_raw_facts(
+            s, tenant_id=world.tenant_id, facts=facts, generation=generation, now=NOW
+        )
+    found = await _decide(
+        committing_sessionmaker,
+        dataclasses.replace(world.turn, thread_id=thread_id, public_thread=True, held=GENERAL),
+        at=NOW + timedelta(minutes=4) if case == "stale" else NOW,
+    )
+    if standing is None:
+        assert not isinstance(found, Placed) or found.standing is None, found
+        assert not isinstance(found, Placed) or not found.all_readers_internal, found
+    else:
+        assert isinstance(found, Placed), found
+        assert found.standing == standing and found.all_readers_internal is internal, found
+        assert [(space.name, space.servers) for space in found.spaces] == [("north", ("tools",))], (
+            found
+        )
