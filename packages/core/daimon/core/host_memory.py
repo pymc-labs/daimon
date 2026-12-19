@@ -5,20 +5,20 @@ same shared, personal and channel stores a Claude session mounts, through the ho
 The store follows the turn's credential (`choose_store`), never an argument
 that could name another place or person. One memory per agent
 (`memory_store.keeps_daimon_memory`): a Claude, OpenAI or Gemini agent reaches its
-Anthropic stores on every model, a self-hosted one included; an agent that lives on
+Anthropic stores on every model, a self-hosted one included, as records a self-hosted
+operation reaches with a key (`anthropic_guard.require_anthropic_key`); an agent that lives on
 self-hosted gets the same stores kept by Daimon and never calls Anthropic.
 """
 
 from __future__ import annotations
 
 import uuid
-from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import Final, Literal
 
 import structlog
 from anthropic import AsyncAnthropic
-from daimon.core.anthropic_guard import anthropic_allowed, anthropic_configured
+from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.channel_audience import audience_mode
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.memory_resource import (
@@ -240,9 +240,6 @@ class HostMemory:
             resource_scope(tenant_id=str(place.tenant_id)),
         )
 
-    def _on_store(self) -> AbstractContextManager[None]:
-        return nullcontext() if self._place.daimon_memory else anthropic_allowed()
-
     def _writable(self) -> None:
         if self._place.read_only:
             raise HostMemoryError("Memory is read-only here.")
@@ -256,56 +253,52 @@ class HostMemory:
 
     async def view(self, path: str) -> str:
         """A file's content, or the paths under a directory."""
-        with self._on_store():
-            path, store = check_path(path), await self._store()
-            records = await store.records()
-            exact = next((r for r in records if r.path == path), None)
-            if exact is not None:
-                content = await store.read(exact)
-                if content is None:
-                    raise HostMemoryError(f"No memory at {path}.")
-                return content
-            prefix = path if path.endswith("/") else f"{path}/"
-            listed = [r.path for r in records if r.path.startswith(prefix)]
-            return "\n".join(listed) if listed else f"No memories under {prefix}"
+        path, store = check_path(path), await self._store()
+        records = await store.records()
+        exact = next((r for r in records if r.path == path), None)
+        if exact is not None:
+            content = await store.read(exact)
+            if content is None:
+                raise HostMemoryError(f"No memory at {path}.")
+            return content
+        prefix = path if path.endswith("/") else f"{path}/"
+        listed = [r.path for r in records if r.path.startswith(prefix)]
+        return "\n".join(listed) if listed else f"No memories under {prefix}"
 
     async def create(self, path: str, content: str) -> str:
         self._writable()
-        with self._on_store():
-            path, content, store = check_path(path), check_content(content), await self._store()
-            try:
-                if any(r.path == path for r in await store.records()) or not await store.create(
-                    path, content
-                ):
-                    raise HostMemoryError(f"A memory already exists at {path}.")
-            except MemoryWriteRefused as exc:
-                raise HostMemoryError(str(exc)) from exc
+        path, content, store = check_path(path), check_content(content), await self._store()
+        try:
+            if any(r.path == path for r in await store.records()) or not await store.create(
+                path, content
+            ):
+                raise HostMemoryError(f"A memory already exists at {path}.")
+        except MemoryWriteRefused as exc:
+            raise HostMemoryError(str(exc)) from exc
         return f"Saved {path}."
 
     async def str_replace(self, path: str, old: str, new: str) -> str:
         self._writable()
         changed = f"The memory at {path} changed meanwhile; view it and retry."
-        with self._on_store():
-            path, store = check_path(path), await self._store()
-            record = await self._record(store, path)
-            if (current := await store.read(record)) is None:
+        path, store = check_path(path), await self._store()
+        record = await self._record(store, path)
+        if (current := await store.read(record)) is None:
+            raise HostMemoryError(changed)
+        content = check_content(replace_once(current, old, new))
+        try:
+            if not await store.update(record, content):
                 raise HostMemoryError(changed)
-            content = check_content(replace_once(current, old, new))
-            try:
-                if not await store.update(record, content):
-                    raise HostMemoryError(changed)
-            except MemoryWriteRefused as exc:
-                raise HostMemoryError(str(exc)) from exc
+        except MemoryWriteRefused as exc:
+            raise HostMemoryError(str(exc)) from exc
         return f"Updated {path}."
 
     async def delete(self, path: str) -> str:
         self._writable()
-        with self._on_store():
-            path, store = check_path(path), await self._store()
-            try:
-                deleted = await store.delete(await self._record(store, path))
-            except MemoryWriteRefused as exc:
-                raise HostMemoryError(str(exc)) from exc
-            if not deleted:
-                raise HostMemoryError(f"The memory at {path} changed meanwhile; view it and retry.")
+        path, store = check_path(path), await self._store()
+        try:
+            deleted = await store.delete(await self._record(store, path))
+        except MemoryWriteRefused as exc:
+            raise HostMemoryError(str(exc)) from exc
+        if not deleted:
+            raise HostMemoryError(f"The memory at {path} changed meanwhile; view it and retry.")
         return f"Deleted {path}."

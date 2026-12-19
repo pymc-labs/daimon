@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 import pytest
 from anthropic import AsyncAnthropic
+from daimon.core import memory_store
 from daimon.core._models import ErasedAccount
 from daimon.core.anthropic_guard import (
     ANTHROPIC_UNCONFIGURED_PLACEHOLDER,
@@ -194,18 +196,29 @@ async def test_host_memory_when_daimon_record_then_daimons_own_store_and_no_anth
 
 
 async def test_host_memory_when_claude_record_answers_self_hosted_then_its_anthropic_store(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """One memory per agent: a self-hosted reply of a Claude-record agent writes its
-    Anthropic store, under the turn's guard, and Daimon's store stays empty."""
+    Anthropic store, a record it reaches with the key while model calls stay refused, and
+    Daimon's store stays empty."""
     tenant = await make_tenant(db_session)
     await db_session.commit()
     state = FakeMemoryStoreState()
     client = build_fake_anthropic(make_fake_memory_store_handler(state))
     place = _place(tenant.id)
+    guarded: list[bool] = []
+    real_create = memory_store.create_memory
+
+    async def create(*args: Any, **kwargs: Any) -> Any:
+        guarded.append(anthropic_disabled())
+        return await real_create(*args, **kwargs)
+
+    monkeypatch.setattr(memory_store, "create_memory", create)
     with without_anthropic():
         await HostMemory(client, db_session_factory, place, "shared").create("/a.md", "x")
-        assert anthropic_disabled(), "the guard is back after the call"
+    assert guarded == [True], "the store is written with model calls still refused"
     store_id = await get_memory_store_id(db_session, tenant_id=tenant.id, agent_id=place.agent_id)
     assert store_id is not None and len(state.memories[store_id]) == 1, "its Anthropic store"
     assert (
