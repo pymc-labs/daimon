@@ -22,6 +22,7 @@ from daimon.core.door_registration import DoorRegistration, eligible_door_regist
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
 from daimon.core.mux_backend import resource_scope
+from daimon.core.session_snapshot import session_mcp_servers
 from daimon.core.stores import (
     agent_mcp_credentials,
     connector_tokens,
@@ -29,7 +30,7 @@ from daimon.core.stores import (
     mcp_oauth_flows,
 )
 from daimon.core.stores.spaces import named_space_id, put_named_spaces
-from daimon.core.tool_safety import ToolSafetyPolicy
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy
 from daimon.testing.db import statements
 from daimon.testing.factories import (
     make_account,
@@ -311,9 +312,7 @@ async def test_selection_checks_saved_hidden_and_effective_connections(
     saved = ma_agent(
         name="reader",
         tenant_id=TENANT,
-        mcp_servers=[{**SERVER, "name": "elsewhere", "url": address}]
-        if where in {"saved", "healed"}
-        else [],
+        mcp_servers=[{**SERVER, "name": "elsewhere", "url": address}] if where == "saved" else [],
         tools=[{**TOOLSET, "configs": []}] if where == "saved-toolset" else [],
     )
     effective = ma_agent(
@@ -322,15 +321,28 @@ async def test_selection_checks_saved_hidden_and_effective_connections(
         else [],
         tools=[{**TOOLSET, "configs": []}] if where == "effective-toolset" else [],
     )
+    effective_servers = effective.mcp_servers
+    if where == "healed":
+        inputs["agent"] = ma_agent(
+            name="reader",
+            mcp_servers=[{**SERVER, "name": DAIMON_SERVER_NAME, "url": address}],
+        )
+        effective_servers = session_mcp_servers(
+            inputs["agent"],
+            frozenset(),
+            tool_safety=ToolSafetyPolicy(enabled=True),
+            public_url="https://host.example/mcp",
+        )
+        assert tuple(server.url for server in effective_servers) == ("https://host.example/mcp",)
     assert door_conflicts(
         REGISTRATION,
         saved=saved,
-        servers=effective.mcp_servers,
+        servers=effective_servers,
         tools=effective.tools,
         connections=DoorConnections(frozenset(), frozenset()),
         hidden=frozenset({"reports"}) if where == "hidden" else frozenset(),
         vault_urls=(address,) if where == "vault" else (),
-    ) is (where not in {"ordinary", "admitted", "admitted-toolset"}), (
+    ) is (where not in {"ordinary", "admitted", "admitted-toolset", "healed"}), (
         "names and both addresses must be proved distinct"
     )
 
@@ -342,7 +354,7 @@ async def test_selection_checks_saved_hidden_and_effective_connections(
             else [],
             tools=[{**TOOLSET, "configs": []}] if where == "admitted-toolset" else [],
         )
-    inputs["servers"] = effective.mcp_servers
+    inputs["servers"] = effective_servers
     inputs["tools"] = effective.tools
     if where == "hidden":
         inputs["hidden"] = frozenset({"reports"})
@@ -379,10 +391,15 @@ async def test_selection_checks_applicable_database_connections(db_session) -> N
     )
     settings = _settings(
         reports={"url": "https://service.example/reports"},
-        additional=tuple(
-            _second_receiver(name=name, audience=name, url=f"https://service.example/{name}")
-            for name in labels
-            if name != "reports"
+        additional=(
+            *(
+                _second_receiver(name=name, audience=name, url=f"https://service.example/{name}")
+                for name in labels
+                if name != "reports"
+            ),
+            _second_receiver(
+                name="sign-in", audience="sign-in", url="https://service.example/sign-in/reports"
+            ),
         ),
     )
     inputs = _selection_inputs(settings=settings)
@@ -839,7 +856,9 @@ async def test_selection_requires_personal_owner_and_current_saved_agent(
         case "service":
             inputs["scope"] = resource_scope(tenant_id=str(TENANT))
         case "platform-scope":
-            inputs["scope"] = Scope.platform(reason="example")
+            inputs["scope"] = Scope.platform(reason="example").model_copy(
+                update={"tenant_id": str(TENANT), "account_id": str(ACCOUNT)}
+            )
         case "legacy-scope":
             inputs["scope"] = inputs["scope"].model_copy(update={"legacy_call_site": "example"})
         case "scope-tenant":
@@ -877,6 +896,7 @@ async def test_selection_requires_personal_owner_and_current_saved_agent(
         ]
     if case == "missing-stamp":
         del saved_body["metadata"][MA_METADATA_KEY_TENANT]
+        saved_body["metadata"]["tenant_id"] = str(TENANT)
     if case == "archive":
         saved_body["archived_at"] = NOW.isoformat()
     if case == "stale":
@@ -1349,6 +1369,7 @@ def _assert_selection_transaction(seen, *, checkout):
         ("commit", checkout, 6),
         ("checkin", checkout, checkout - 1),
     ], seen
+    assert sum(kind == "checkout" for kind, _, _ in seen) == checkout, seen
     assert max(count for kind, _, count in seen if kind == "checkout") == checkout, seen
     assert seen[-1] == ("checkin", 1, 0), seen
 
