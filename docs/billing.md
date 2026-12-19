@@ -6,7 +6,7 @@ Daimon records model usage and checks each tenant's balance before work runs. Ad
 
 The unit is one model call, not one turn. A turn can make several calls. Daimon records and debits each call once, including calls made after a stream disconnects or an interruption. Calls that use a model for media or classification are metered too.
 
-A self-hosted request is billed the cost its gateway reports, plus the infrastructure cost set in `daimon selfhosted init`. A reported cost above ten times the model's price when the turn was admitted bills that bound instead. The request logs a warning, and `daimon usage turns` counts it under `capped_calls`.
+A self-hosted request on a model priced by report is billed the cost its gateway reports, and on any other model its listed rates, plus the infrastructure cost set in `daimon selfhosted init`. A reported cost above ten times what the listed rates allow, as admitted, bills that bound instead. The request logs a warning, and `daimon usage turns` counts it under `capped_calls`.
 
 With no cost reported, the price when the turn was admitted bills: cache writes with no listed rate at the input rate. A search with no listed rate stays pending, or bills 0.05 USD in an estimate. Every spend that holds such an estimate is marked "(estimate)" wherever it is shown. A free model bills only the infrastructure cost.
 

@@ -188,9 +188,10 @@ web_search_price = "0.01"
   [long job](long-jobs.md) stops at its own limit.
   The daily limits above stop a team's turns on one model, and
   all teams' turns, for the day.
-- **Billing.** A request bills the gateway's reported cost plus
-  infrastructure; a free model bills only infrastructure. A report above ten
-  times the model's price bills that bound. Unreported requests bill an
+- **Billing.** A request bills the gateway's reported cost (the listed rates, on a model not
+  priced by report) plus infrastructure; a free model bills only
+  infrastructure. A report above ten times what the listed rates allow bills
+  that bound. Unreported requests bill an
   estimate, replaced by a gateway record within a day; own keys add provider charges.
   [Billing](billing.md#what-is-metered) has the rest.
 - **Commands.** A command stops after 300 seconds, or its turn's limit, and at
