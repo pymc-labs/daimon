@@ -532,48 +532,15 @@ class _SdkTypes:
         return self.shape(module, declaration)
 
     def fields(self, owner):
-        module, name = owner.split(".")
-        declaration = self.symbols[module, name]
-        assert isinstance(declaration, ast.ClassDef), f"Missing TypedDict {owner}"
+        bases, declarations = _sdk_local_declaration(self, owner)
         fields = {}
-        for base in declaration.bases:
-            shape = self.shape(module, base)
-            if shape != ("TypedDict",):
-                assert shape[0] == "object", f"Unsupported base of {owner}: {shape}"
-                for key, field in self.fields(shape[1]).items():
-                    previous = fields.get(key)
-                    assert previous is None or previous == field, (
-                        f"Conflicting bases: {owner}.{key}"
-                    )
-                    fields[key] = field
-        total = next(
-            (ast.literal_eval(kw.value) for kw in declaration.keywords if kw.arg == "total"),
-            True,
-        )
-        for node in declaration.body:
-            if not isinstance(node, ast.AnnAssign):
-                continue
-            key = node.target.id
-            annotation = node.annotation
-            optional = not total
-            if (
-                isinstance(annotation, ast.Subscript)
-                and isinstance(annotation.value, ast.Name)
-                and annotation.value.id in {"Required", "NotRequired"}
-            ):
-                optional = annotation.value.id == "NotRequired"
-                annotation = annotation.slice
-            shape = self.shape(module, annotation)
-            previous = fields.get(key)
-            if previous is not None and previous.owner == owner:
-                assert (previous.shape, previous.optional) == (shape, optional) or (
-                    owner == "channel.ThreadChannel"
-                    and key in {"owner_id", "rate_limit_per_user", "last_message_id"}
-                    and previous.shape == shape
-                    and not previous.optional
-                    and optional
-                ), f"Conflicting SDK declaration: {owner}.{key}:{node.lineno}"
-            fields[key] = _SdkField(owner, node.lineno, shape, optional)
+        for base in bases:
+            for key, field in self.fields(base).items():
+                previous = fields.get(key)
+                assert previous is None or previous == field, f"Conflicting bases: {owner}.{key}"
+                fields[key] = field
+        for key, field in declarations:
+            fields[key] = field
         return fields
 
 
@@ -744,6 +711,81 @@ _SDK_RELATIONSHIP_EDGES = {
     ("voice", "member"): ("member", "object", ""),
 }
 
+# Canonical decision IDs and lists whose SDK declarations also allow integers.
+_SDK_CANONICAL_FIELDS = {
+    ("activity", "id"): "application_id",
+    ("activity_emoji", "id"): "id",
+    ("application", "id"): "guild_id id",
+    ("assignment_role", "id"): "id",
+    ("attachment", "id"): "id",
+    ("audit", "id"): "id",
+    ("audit_options", "id"): "application_id channel_id id message_id",
+    ("automod_execution", "id"): "alert_system_message_id channel_id message_id rule_id user_id",
+    ("automod_metadata", "id"): "channel_id",
+    ("automod_rule", "id"): "creator_id id",
+    ("automod_rule", "ids"): "exempt_channels exempt_roles",
+    ("bulk_messages", "id"): "channel_id",
+    ("bulk_messages", "ids"): "ids",
+    ("channel", "id"): "id",
+    ("channel_mention", "id"): "guild_id id",
+    ("chunk", "ids"): "not_found",
+    ("command_data", "id"): "id target_id",
+    ("command_permissions", "id"): "application_id id",
+    ("command_target", "id"): "id",
+    ("emoji", "ids"): "roles",
+    ("forum_tag", "id"): "id",
+    ("guild", "id"): "id owner_id",
+    ("guild_product_purchase", "id"): "listing_id",
+    ("integration", "id"): "application_id id",
+    ("integration_delete", "id"): "application_id id",
+    ("interaction", "id"): "application_id channel_id id",
+    ("interaction", "ids"): "entitlement_sku_ids",
+    (
+        "interaction_metadata",
+        "id",
+    ): "id interacted_message_id original_response_message_id target_message_id",
+    ("invite", "id"): "channel_id",
+    ("legacy_interaction", "id"): "id",
+    ("member", "ids"): "roles",
+    ("message", "id"): "application_id channel_id id webhook_id",
+    ("message", "ids"): "mention_roles",
+    ("message_reference", "id"): "channel_id guild_id message_id",
+    ("onboarding_option", "id"): "id",
+    ("onboarding_option", "ids"): "channel_ids role_ids",
+    ("onboarding_prompt", "id"): "id",
+    ("overwrite", "id"): "id",
+    ("pins", "id"): "channel_id",
+    ("poll_vote", "id"): "channel_id message_id user_id",
+    ("reaction", "id"): "channel_id message_author_id message_id user_id",
+    ("role", "id"): "id",
+    ("role_event", "id"): "role_id",
+    ("scheduled", "id"): "id",
+    ("scheduled_user", "id"): "guild_scheduled_event_id user_id",
+    ("sound", "id"): "sound_id user_id",
+    ("stage", "id"): "channel_id id",
+    ("sticker", "id"): "id",
+    ("sticker_item", "id"): "id",
+    ("subscription", "id"): "id user_id",
+    ("subscription", "ids"): "entitlement_ids sku_ids",
+    ("team", "id"): "id owner_id",
+    ("team_member", "id"): "team_id",
+    ("thread_member", "id"): "id user_id",
+    ("thread_members", "id"): "id",
+    ("thread_members", "ids"): "removed_member_ids",
+    ("thread_metadata", "id"): "archiver_id",
+    ("thread_sync", "ids"): "channel_ids",
+    (
+        "triggering_metadata",
+        "id",
+    ): "id interacted_message_id original_response_message_id target_message_id",
+    ("typing", "id"): "channel_id user_id",
+    ("user", "id"): "id",
+    ("voice", "id"): "user_id",
+    ("voice_effect", "id"): "channel_id user_id",
+    ("webhooks", "id"): "channel_id",
+    ("welcome_channel", "id"): "channel_id",
+}
+
 _SDK_PROTECTED_VALIDATORS = {
     "activity": "application_id flags id name type",
     "activity_emoji": "id name",
@@ -778,7 +820,7 @@ _SDK_PROTECTED_VALIDATORS = {
     "emoji": "id name roles",
     "entitlement": "application_id guild_id id sku_id type user_id",
     "forum_tag": "id name",
-    "guild": "id name owner_id permissions",
+    "guild": "id member_count name owner_id permissions",
     "guild_product_purchase": "listing_id",
     "install_request": "permissions",
     "integration": "application_id id name role_id type",
@@ -812,7 +854,7 @@ _SDK_PROTECTED_VALIDATORS = {
     "team": "id name owner_id",
     "team_member": "permissions role team_id",
     "thread_member": "flags id user_id",
-    "thread_members": "id removed_member_ids",
+    "thread_members": "id member_count removed_member_ids",
     "thread_metadata": "archived archiver_id",
     "thread_sync": "channel_ids",
     "triggering_metadata": "id interacted_message_id original_response_message_id target_message_id type",
@@ -922,331 +964,6 @@ _SDK_EXTENSIONS = {
         "message": (True, ("object", "message.Message")),
     },
 }
-
-_DESCRIPTIVE_CONTAINERS = (
-    (
-        "guild._BaseGuildPreview",
-        "guild",
-        "incidents_data",
-        "guild.IncidentData",
-        "Incident timestamps",
-    ),
-    (
-        "activity.PartialPresenceUpdate",
-        "presence",
-        "client_status",
-        "activity.ClientStatus",
-        "Client availability",
-    ),
-    (
-        "activity.Activity",
-        "activity",
-        "timestamps",
-        "activity.ActivityTimestamps",
-        "Activity times",
-    ),
-    (
-        "activity.Activity",
-        "activity",
-        "assets",
-        "activity.ActivityAssets",
-        "Activity display assets",
-    ),
-    (
-        "activity.Activity",
-        "activity",
-        "secrets",
-        "activity.ActivitySecrets",
-        "Activity invitation data",
-    ),
-    (
-        "user.PartialUser",
-        "user",
-        "avatar_decoration_data",
-        "user._UserSKU",
-        "Avatar decoration",
-    ),
-    ("user.PartialUser", "user", "collectibles", "user.UserCollectibles", "Profile decorations"),
-    (
-        "user.UserCollectibles",
-        "user.collectibles",
-        "nameplate",
-        "user.NameplateCollectible",
-        "Nameplate decoration",
-    ),
-    (
-        "member.Member",
-        "member",
-        "avatar_decoration_data",
-        "user._UserSKU",
-        "Avatar decoration",
-    ),
-    (
-        "member._OptionalMemberWithUser",
-        "member",
-        "avatar_decoration_data",
-        "user._UserSKU",
-        "Avatar decoration",
-    ),
-    (
-        "gateway.GuildMemberUpdateEvent",
-        "member",
-        "avatar_decoration_data",
-        "user._UserSKU",
-        "Avatar decoration",
-    ),
-    ("role.Role", "role", "colors", "role.RoleColours", "Role display colors"),
-    ("role.Role", "role", "tags", "role.RoleTags", "Role management references"),
-    ("role.Role", "assignment_role", "colors", "role.RoleColours", "Role display colors"),
-    ("role.Role", "assignment_role", "tags", "role.RoleTags", "Role management references"),
-    (
-        "message.Reaction",
-        "message_reaction",
-        "count_details",
-        "message.ReactionCountDetails",
-        "Reaction counts",
-    ),
-    (
-        "message.Message",
-        "message",
-        "role_subscription_data",
-        "message.RoleSubscriptionData",
-        "Role subscription display",
-    ),
-    ("message.Message", "message", "call", "message.CallMessage", "Call display"),
-    (
-        "scheduled_event.ExternalScheduledEvent",
-        "scheduled",
-        "entity_metadata",
-        "scheduled_event.EntityMetadata",
-        "Event location",
-    ),
-    (
-        "automod._AutoModerationRuleKeyword",
-        "automod_rule",
-        "trigger_metadata",
-        "automod._AutoModerationTriggerMetadataKeyword",
-        "Trigger filters and limits",
-    ),
-    (
-        "automod._AutoModerationRuleKeywordPreset",
-        "automod_rule",
-        "trigger_metadata",
-        "automod._AutoModerationTriggerMetadataKeywordPreset",
-        "Trigger presets and limits",
-    ),
-)
-
-_NO_ACCESS_FIELDS = (
-    ("message.Message", "message", "content", "str", False, "Message text"),
-    ("message.Message", "message", "timestamp", "str", False, "Message creation time"),
-    ("message.Message", "message", "edited_timestamp", "str?", False, "Message edit time"),
-    (
-        "message.ReactionCountDetails",
-        "message_reaction.count_details",
-        "burst",
-        "int",
-        False,
-        "Burst reaction count",
-    ),
-    (
-        "message.ReactionCountDetails",
-        "message_reaction.count_details",
-        "normal",
-        "int",
-        False,
-        "Ordinary reaction count",
-    ),
-    (
-        "message.RoleSubscriptionData",
-        "message.role_subscription_data",
-        "role_subscription_listing_id",
-        "str|int",
-        False,
-        "Subscription listing reference",
-    ),
-    (
-        "message.RoleSubscriptionData",
-        "message.role_subscription_data",
-        "tier_name",
-        "str",
-        False,
-        "Subscription display name",
-    ),
-    (
-        "message.RoleSubscriptionData",
-        "message.role_subscription_data",
-        "total_months_subscribed",
-        "int",
-        False,
-        "Subscription duration",
-    ),
-    (
-        "message.RoleSubscriptionData",
-        "message.role_subscription_data",
-        "is_renewal",
-        "bool",
-        False,
-        "Subscription purchase detail",
-    ),
-    (
-        "message.CallMessage",
-        "message.call",
-        "participants",
-        "(str|int)[]",
-        False,
-        "Call participant references",
-    ),
-    ("message.CallMessage", "message.call", "ended_timestamp", "str?", True, "Call end time"),
-    (
-        "guild.IncidentData",
-        "guild.incidents_data",
-        "invites_disabled_until",
-        "str?",
-        True,
-        "Invite incident timestamp",
-    ),
-    (
-        "guild.IncidentData",
-        "guild.incidents_data",
-        "dms_disabled_until",
-        "str?",
-        True,
-        "Direct-message incident timestamp",
-    ),
-    (
-        "scheduled_event.EntityMetadata",
-        "scheduled.entity_metadata",
-        "location",
-        "str",
-        False,
-        "Event location",
-    ),
-    (
-        "activity.ActivityTimestamps",
-        "activity.timestamps",
-        "start",
-        "int",
-        True,
-        "Activity start time",
-    ),
-    ("activity.ActivityTimestamps", "activity.timestamps", "end", "int", True, "Activity end time"),
-    (
-        "activity.ActivityAssets",
-        "activity.assets",
-        "large_image",
-        "str",
-        True,
-        "Activity image identifier",
-    ),
-    (
-        "activity.ActivityAssets",
-        "activity.assets",
-        "small_image",
-        "str",
-        True,
-        "Activity image identifier",
-    ),
-    (
-        "activity.ActivityAssets",
-        "activity.assets",
-        "large_text",
-        "str",
-        True,
-        "Activity image caption",
-    ),
-    (
-        "activity.ActivityAssets",
-        "activity.assets",
-        "small_text",
-        "str",
-        True,
-        "Activity image caption",
-    ),
-    ("activity.ActivityAssets", "activity.assets", "large_url", "str", True, "Activity image URL"),
-    ("activity.ActivityAssets", "activity.assets", "small_url", "str", True, "Activity image URL"),
-    ("user.Collectible", "user.collectibles.nameplate", "label", "str", False, "Nameplate label"),
-    (
-        "user.Collectible",
-        "user.collectibles.nameplate",
-        "expires_at",
-        "str?",
-        False,
-        "Nameplate expiry",
-    ),
-    (
-        "user.NameplateCollectible",
-        "user.collectibles.nameplate",
-        "palette",
-        "str",
-        False,
-        "Nameplate colors",
-    ),
-    *(
-        (
-            "activity.ActivitySecrets",
-            "activity.secrets",
-            key,
-            "str",
-            True,
-            "Activity invitation data",
-        )
-        for key in ("join", "spectate", "match")
-    ),
-    *(
-        (
-            "activity.ClientStatus",
-            "presence.client_status",
-            key,
-            "literal('idle','dnd','online','offline')",
-            True,
-            "Client availability",
-        )
-        for key in ("desktop", "mobile", "web")
-    ),
-    *(
-        ("components.OptionBase", context, key, shape, optional, reason)
-        for context in ("component_option", "group_option")
-        for key, shape, optional, reason in (
-            ("label", "str", False, "Displayed option label"),
-            ("value", "str", False, "Displayed option value"),
-            ("description", "str", True, "Displayed option description"),
-            ("default", "bool", True, "Displayed default choice"),
-        )
-    ),
-    *(
-        ("user._UserSKU", context, key, shape, False, reason)
-        for context in (
-            "user.avatar_decoration_data",
-            "member.avatar_decoration_data",
-            "user.collectibles.nameplate",
-        )
-        for key, shape, reason in (
-            ("asset", "str", "Profile decoration asset"),
-            ("sku_id", "str|int", "Profile decoration SKU"),
-        )
-    ),
-    *(
-        ("role.RoleColours", context, key, shape, False, "Role display color")
-        for context in ("role.colors", "assignment_role.colors")
-        for key, shape in (
-            ("primary_color", "int"),
-            ("secondary_color", "int?"),
-            ("tertiary_color", "int?"),
-        )
-    ),
-    *(
-        ("role.RoleTags", context, key, shape, True, reason)
-        for context in ("role.tags", "assignment_role.tags")
-        for key, shape, reason in (
-            ("integration_id", "str|int", "Role management integration reference"),
-            ("subscription_listing_id", "str|int", "Role management subscription reference"),
-            ("premium_subscriber", "null", "Premium role marker"),
-            ("available_for_purchase", "null", "Purchasable role marker"),
-            ("guild_connections", "null", "Role connection marker"),
-        )
-    ),
-)
 
 _REVIEWED_ACCESS_ADJACENT = {
     ("guild.Guild", "guild", "owner"),
@@ -1375,101 +1092,6 @@ _UNSUPPORTED_WIRE_EXTENSIONS = (
 
 _ALL_UNSUPPORTED_FIELDS = (*_UNSUPPORTED_FIELDS, *_UNSUPPORTED_WIRE_EXTENSIONS)
 
-_WIRE_DIFFERENCES = (
-    (
-        "user.PartialUser",
-        "user",
-        "primary_guild",
-        ("object", "user.PrimaryGuild"),
-        "nullable",
-        "Profiles may explicitly omit a primary guild with null",
-        ("primary-null", "primary-string"),
-    ),
-    (
-        "interactions._BaseInteraction",
-        "interaction",
-        "authorizing_integration_owners",
-        ("map", ("literal", "0", "1"), ("union", ("str",), ("int",))),
-        "object",
-        "Installation ID values require canonical strings",
-        ("installation-owner", "installation-bad"),
-    ),
-    (
-        "interactions._MessageInteractionMetadata",
-        "interaction_metadata",
-        "authorizing_integration_owners",
-        ("map", ("literal", "0", "1"), ("union", ("str",), ("int",))),
-        "object",
-        "Metadata uses the same installation map",
-        ("metadata-installation-owner-direct", "metadata-installation-owner-bad-direct"),
-    ),
-    (
-        "interactions._MessageInteractionMetadata",
-        "triggering_metadata",
-        "authorizing_integration_owners",
-        ("map", ("literal", "0", "1"), ("union", ("str",), ("int",))),
-        "object",
-        "Triggering metadata uses the same installation map",
-        ("metadata-installation-owner-triggering", "metadata-installation-owner-bad-triggering"),
-    ),
-    (
-        "channel.VoiceChannelEffect",
-        "voice_effect",
-        "sound_id",
-        ("union", ("int",), ("str",)),
-        "nonnegative integer or canonical string",
-        "Default sounds may use integers",
-        ("voice-effect-default-sound", "voice-effect-sound-invalid-0"),
-    ),
-    (
-        "components.SelectDefaultValues",
-        "default_selection",
-        "id",
-        ("int",),
-        "canonical string",
-        "Selection IDs use canonical strings",
-        ("component-default", "default-selection-positive-integer"),
-    ),
-    (
-        "user.PrimaryGuild",
-        "primary_guild",
-        "identity_guild_id",
-        ("union", ("int",), ("null",)),
-        "nullable canonical string",
-        "Primary guild IDs use canonical strings",
-        ("primary-string", "primary-int"),
-    ),
-    (
-        "channel.StageInstance",
-        "stage",
-        "guild_scheduled_event_id",
-        ("union", ("int",), ("null",)),
-        "nullable canonical string",
-        "Scheduled event references use canonical strings",
-        ("stage-event-reference", "stage-event-integer"),
-    ),
-)
-
-
-def _sdk_shape_label(shape):
-    match shape:
-        case ("union", first, ("null",)):
-            return f"{_sdk_shape_label(first)}?"
-        case ("union", *variants):
-            return "|".join(_sdk_shape_label(variant) for variant in variants)
-        case ("array", child) | ("map", _, child):
-            label = _sdk_shape_label(child)
-            if child[0] == "union":
-                label = f"({label})"
-            return label + ("[]" if shape[0] == "array" else "{}")
-        case ("object", owner):
-            return owner
-        case ("literal", *values):
-            return "literal(" + ",".join(repr(value) for value in values) + ")"
-        case (primitive,):
-            return primitive
-    raise AssertionError(f"Unresolved SDK shape {shape}")
-
 
 def _sdk_member_binding(dispatch, node):
     parent = node.parent
@@ -1478,63 +1100,6 @@ def _sdk_member_binding(dispatch, node):
     if parent.kind == "voice" and parent.parent is not None and parent.parent.kind == "guild":
         return "guild.voice.member"
     return f"{parent.kind}.member"
-
-
-def _sdk_owned_field(dispatch, node, key):
-    kind = node.kind
-    if key == "guild_id" or key in signed_events._FIELDS.get(kind, {}):
-        return True
-    if node.parent is None and key in signed_events._DISPATCH_RULES[dispatch].required:
-        return True
-    if key == "permissions" and kind in {"member", "channel"} and node.context == "summary":
-        return True
-    if key == "owner_id" and kind == "channel":
-        return node.data.get("type") in {3, 10, 11, 12}
-    return kind == "snapshot" and key == "message"
-
-
-def _sdk_exemption_issues(occurrences):
-    groups = (
-        _NO_ACCESS_FIELDS,
-        _DESCRIPTIVE_CONTAINERS,
-        _REVIEWED_ACCESS_ADJACENT,
-        _UNSUPPORTED_FIELDS,
-    )
-    identities = [row[:3] for group in groups for row in group]
-    issues = []
-    if len(identities) != len(set(identities)):
-        issues.append("Duplicate or overlapping SDK exemption identities")
-    ordinary = {row[:3] for group in groups[:2] for row in group}
-    leaves = {row[:3]: row[3:5] for row in _NO_ACCESS_FIELDS}
-    consumed = set()
-    for dispatch, path, field, node, key in occurrences:
-        identity = (field.owner, node.kind, key)
-        if identity not in ordinary:
-            continue
-        consumed.add(identity)
-        if identity in leaves and leaves[identity] != (
-            _sdk_shape_label(field.shape),
-            field.optional,
-        ):
-            issues.append(
-                f"{path} ({field.owner}, {field.location}): stale exemption shape or presence"
-            )
-        if (
-            key in signed_events._RECOGNIZED_KEYS
-            or key in _RECOGNITION_KEYS
-            or key in {"owner", "bot_id", "pending"}
-            or _sdk_owned_field(dispatch, node, key)
-            or key in signed_events._CHILDREN.get(node.kind, {})
-            or key in signed_events._NAMED_OBJECTS
-            or signed_events._child(node, key) is not None
-        ):
-            issues.append(
-                f"{path} ({field.owner}, {field.location}): exemption shadows an owned, recognized or reserved key"
-            )
-    for identity in ordinary - consumed:
-        issues.append(f"Stale SDK exemption {identity}")
-    assert all(row[-1] and "*" not in row[:3] for group in groups[:2] for row in group)
-    return sorted(set(issues))
 
 
 def _installed_sdk():
@@ -1552,7 +1117,7 @@ def _sdk_object_variants(shape, trail=()):
                 yield from _sdk_object_variants(values, (*trail, "{}"))
 
 
-def _sdk_roots(sdk, dispatches, *, preserve_declared=False):
+def _sdk_roots(sdk, dispatches):
     gateway_names = {
         name.removesuffix("Event").replace("_", "").upper(): name
         for module, name in sdk.symbols
@@ -1564,13 +1129,8 @@ def _sdk_roots(sdk, dispatches, *, preserve_declared=False):
         else:
             module, name = "gateway", gateway_names[dispatch.replace("_", "")]
         shape = sdk.resolve(module, name)
-        if dispatch in {"CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE"}:
-            expansion = sdk.resolve("channel", "Channel")
-            shape = sdk.union(shape, expansion) if preserve_declared else expansion
-        elif dispatch == "THREAD_CREATE":
-            shape = sdk.union(shape, sdk.resolve("threads", "ForumThread"))
-        elif dispatch == "VOICE_STATE_UPDATE":
-            shape = sdk.union(shape, sdk.resolve("voice", "VoiceState"))
+        if dispatch in _SDK_TABLE_ROOTS:
+            shape = sdk.union(shape, sdk.resolve(*_SDK_TABLE_ROOTS[dispatch]))
         yield dispatch, shape
 
 
@@ -4503,7 +4063,7 @@ def _sdk_shape_contract(bases, fields):
 def _sdk_inventory(sdk, dispatches):
     paths = {}
     root_types = set()
-    for dispatch, shape in _sdk_roots(sdk, dispatches, preserve_declared=True):
+    for dispatch, shape in _sdk_roots(sdk, dispatches):
         if dispatch == "RESUMED":
             assert shape == ("null",), (dispatch, shape)
         for owner, trail in _sdk_object_variants(shape):
@@ -4579,6 +4139,7 @@ def _sdk_carrying_types(graph, seeds):
 def _assert_sdk_type_inventory(sdk, dispatches):
     declarations, graph, paths, _SDK_ACCESS_TYPES = _sdk_inventory(sdk, dispatches)
     assert len(_SDK_ACCESS_TYPES) == 127
+    assert _SDK_EXTENSIONS.keys() <= declarations.keys()
     assert _SDK_ACCESS_TYPES.keys() <= declarations.keys()
     descriptive = _SDK_DESCRIPTIVE_TYPES.keys()
     assert not (direct := descriptive & _SDK_ACCESS_TYPES.keys()), (
@@ -4612,7 +4173,7 @@ def _assert_sdk_type_inventory(sdk, dispatches):
     }
     for owner in sorted(carrying):
         bases, fields = declarations[owner]
-        assert _sdk_shape_contract(bases, fields) == _SDK_CARRYING_SHAPES[owner], (
+        assert repr(_sdk_shape_contract(bases, fields)) == repr(_SDK_CARRYING_SHAPES[owner]), (
             f"Reviewed carrying declaration changed at {paths[owner]}",
             tuple((key, field.location) for key, field in fields),
         )
@@ -4623,8 +4184,8 @@ def _assert_sdk_type_inventory(sdk, dispatches):
             for key, field in fields
             if _sdk_descriptive_boundary_field(key, field.shape)
         )
-        assert _sdk_shape_contract(bases, protected) == _SDK_DESCRIPTIVE_BOUNDARIES.get(
-            owner, ((), ())
+        assert repr(_sdk_shape_contract(bases, protected)) == repr(
+            _SDK_DESCRIPTIVE_BOUNDARIES.get(owner, ((), ()))
         ), (
             f"Protected name or object relationship changed at {paths[owner]}",
             tuple((key, field.location) for key, field in protected),
@@ -4640,14 +4201,444 @@ def _sdk_descriptive_boundary_field(key, shape):
     )
 
 
-def test_sdk_type_families_have_reviewed_declarations():
+def test_sdk_dispatch_payload_paths_have_explicit_meanings():
     client = discord.Client(intents=discord.Intents.default())
     dispatches = set(client._connection.parsers)
     assert len(dispatches) == 74
+    assert {
+        dispatch: (rule.kind, rule.context)
+        for dispatch, rule in signed_events._DISPATCH_RULES.items()
+    } == _SDK_DISPATCH_BINDINGS
     assert dispatches == set(signed_events._DISPATCH_RULES) == set(_DISPATCH_CASES)
     sdk = _installed_sdk()
     _assert_sdk_type_inventory(sdk, dispatches)
-    _assert_sdk_protected_occurrences(sdk, dispatches)
+    occurrences = _assert_sdk_protected_occurrences(sdk, dispatches)
+    _assert_sdk_wire_rules(sdk, occurrences)
+    _assert_sdk_wire_permission_extensions(sdk, dispatches)
+
+
+_SDK_INTERACTION_RECEIVERS = (
+    "interactions.ApplicationCommandInteraction",
+    "interactions.MessageComponentInteraction",
+    "interactions.ModalSubmitInteraction",
+    "interactions.PingInteraction",
+)
+_SDK_TRIGGERING_RECEIVERS = (
+    "interactions.MessageApplicationCommandMessageInteractionMetadata",
+    "interactions.MessageComponentMessageInteractionMetadata",
+    "interactions.UserApplicationCommandMessageInteractionMetadata",
+    "interactions._ApplicationCommandMessageInteractionMetadata",
+)
+_SDK_USER_RECEIVERS = ("member.UserWithMember", "user.PartialUser", "user.User")
+_SDK_SNOWFLAKE = ("union", ("str",), ("int",))
+_SDK_NULLABLE_SNOWFLAKE = (*_SDK_SNOWFLAKE, ("null",))
+_SDK_INSTALLATION_MAP = ("map", ("literal", "0", "1"), _SDK_SNOWFLAKE)
+_SDK_THREAD_TYPES = {10, 11, 12}
+
+
+# Each row groups all incoming bindings that share the same wire contract.
+# Null discriminator means the rule is invariant within the listed receivers.
+@dataclass(frozen=True)
+class _SdkWireRule:
+    owner: str
+    receivers: tuple
+    binding: str
+    key: str
+    discriminator: object
+    optional: bool
+    shape: tuple
+    wire: str
+    reason: str
+    witnesses: tuple = ()
+
+    @property
+    def identities(self):
+        return tuple(
+            (self.owner, receiver, self.binding, self.key, self.discriminator)
+            for receiver in self.receivers
+        )
+
+
+_WIRE_DIFFERENCES = (
+    _SdkWireRule(
+        "user.PartialUser",
+        _SDK_USER_RECEIVERS,
+        "user",
+        "primary_guild",
+        None,
+        True,
+        ("object", "user.PrimaryGuild"),
+        "nullable",
+        "Profiles may explicitly omit a primary guild with null",
+        ("primary-null", "primary-string", "primary-scalar"),
+    ),
+    _SdkWireRule(
+        "interactions._BaseInteraction",
+        _SDK_INTERACTION_RECEIVERS,
+        "interaction",
+        "authorizing_integration_owners",
+        None,
+        False,
+        _SDK_INSTALLATION_MAP,
+        "installation_owners",
+        "Installation owners require canonical IDs",
+        ("installation-owner", "installation-bad", "installation-owner-inner-conflict"),
+    ),
+    _SdkWireRule(
+        "interactions._MessageInteractionMetadata",
+        (*_SDK_TRIGGERING_RECEIVERS, "interactions.ModalSubmitMessageInteractionMetadata"),
+        "interaction_metadata",
+        "authorizing_integration_owners",
+        None,
+        False,
+        _SDK_INSTALLATION_MAP,
+        "installation_owners",
+        "Direct metadata uses the same installation map",
+        (
+            "metadata-installation-owner-direct",
+            "metadata-installation-owner-bad-direct",
+            "metadata-installation-owner-key-direct",
+            "metadata-installation-owner-conflict-direct",
+        ),
+    ),
+    _SdkWireRule(
+        "interactions._MessageInteractionMetadata",
+        _SDK_TRIGGERING_RECEIVERS,
+        "triggering_metadata",
+        "authorizing_integration_owners",
+        None,
+        False,
+        _SDK_INSTALLATION_MAP,
+        "installation_owners",
+        "Triggering metadata uses the same installation map",
+        (
+            "metadata-installation-owner-triggering",
+            "metadata-installation-owner-bad-triggering",
+            "metadata-installation-owner-key-triggering",
+            "metadata-installation-owner-conflict-triggering",
+        ),
+    ),
+    _SdkWireRule(
+        "channel.VoiceChannelEffect",
+        ("channel.VoiceChannelEffect",),
+        "voice_effect",
+        "sound_id",
+        None,
+        True,
+        ("union", ("int",), ("str",)),
+        "nonnegative integer or canonical string",
+        "Default sounds may use integers",
+        ("voice-effect-default-sound", "voice-effect-guild-sound", "voice-effect-sound-invalid-0"),
+    ),
+    _SdkWireRule(
+        "components.SelectDefaultValues",
+        ("components.SelectDefaultValues",),
+        "default_selection",
+        "id",
+        None,
+        False,
+        ("int",),
+        "canonical string",
+        "Picker defaults use canonical resource IDs",
+        ("component-default", "default-selection-positive-integer"),
+    ),
+    *(
+        _SdkWireRule(
+            owner,
+            (owner,),
+            binding,
+            key,
+            None,
+            False,
+            ("union", ("int",), ("null",)),
+            "nullable canonical string",
+            "Supplied resource references use canonical strings",
+            witnesses,
+        )
+        for owner, binding, key, witnesses in (
+            (
+                "user.PrimaryGuild",
+                "primary_guild",
+                "identity_guild_id",
+                ("primary-string", "primary-null-id", "primary-int"),
+            ),
+            (
+                "channel.StageInstance",
+                "stage",
+                "guild_scheduled_event_id",
+                ("stage-event-reference", "stage-event-integer"),
+            ),
+        )
+    ),
+    _SdkWireRule(
+        "appinfo.AppInfo",
+        ("appinfo.AppInfo",),
+        "application",
+        "team",
+        None,
+        True,
+        ("object", "team.Team"),
+        "nullable",
+        "Application reports can explicitly omit a team with null",
+        tuple(
+            f"application-team-{context}-{label}"
+            for context in ("integration", "invite", "message")
+            for label in (
+                "absent",
+                "null",
+                "valid",
+                "boolean",
+                "array",
+                "scalar",
+                "invalid-id",
+                "conflicting-id",
+                "contradictory-profile",
+                "changed-role",
+                "foreign",
+            )
+        ),
+    ),
+    _SdkWireRule(
+        "emoji.PartialEmoji",
+        ("emoji.Emoji",),
+        "emoji",
+        "id",
+        None,
+        False,
+        _SDK_NULLABLE_SNOWFLAKE,
+        "canonical string",
+        "Guild emoji requires an ID; display emoji can be unidentified",
+        (
+            "guild-emoji-id-valid",
+            "guild-emoji-id-missing",
+            "guild-emoji-id-null",
+            "guild-emoji-id-number",
+        ),
+    ),
+    *(
+        _SdkWireRule(
+            "components.SelectMenu",
+            ("components.SelectMenu",),
+            "component",
+            "options",
+            number,
+            True,
+            ("array", ("object", "components.SelectOption")),
+            "component options" if number == 3 else "unowned presentation options",
+            "The select discriminator determines whether options have a typed edge",
+            ("picker-message", "picker-option-bad-emoji")
+            if number == 3
+            else (f"picker-untyped-{number}-plain", f"picker-untyped-{number}-emoji"),
+        )
+        for number in (3, 5, 6, 7, 8)
+    ),
+    *(
+        _SdkWireRule(
+            "channel.ThreadChannel",
+            ("channel.ThreadChannel",),
+            "channel",
+            key,
+            None,
+            True,
+            shape,
+            "required then optional",
+            "The final declaration allows omission",
+        )
+        for key, shape in (
+            ("owner_id", _SDK_SNOWFLAKE),
+            ("rate_limit_per_user", ("int",)),
+            ("last_message_id", _SDK_NULLABLE_SNOWFLAKE),
+        )
+    ),
+    _SdkWireRule(
+        "interactions._BaseInteraction",
+        _SDK_INTERACTION_RECEIVERS,
+        "interaction",
+        "entitlement_sku_ids",
+        None,
+        True,
+        ("array", _SDK_SNOWFLAKE),
+        "canonical unique IDs",
+        "Interaction product references use unique canonical strings",
+        tuple(
+            f"interaction-skus-{label}"
+            for label in (
+                "absent",
+                "empty",
+                "canonical",
+                "null",
+                "boolean",
+                "scalar",
+                "numeric",
+                "leading-zero",
+                "duplicate",
+                "changed-role",
+                "foreign",
+            )
+        ),
+    ),
+    _SdkWireRule(
+        "poll.PollAnswerWithID",
+        ("poll.PollAnswerWithID",),
+        "poll_answer",
+        "answer_id",
+        None,
+        False,
+        ("int",),
+        "optional nonnegative integer",
+        "Partial poll reports can omit the answer ID",
+        (
+            "poll-answer-null-emoji",
+            "poll-answer-id-zero",
+            "poll-answer-id-one",
+            "poll-answer-id-two",
+            "poll-answer-id-boolean",
+            "poll-answer-id-negative",
+            "poll-answer-id-string",
+            "poll-answer-id-null",
+            "poll-answer-id-live-role",
+            "poll-answer-id-foreign",
+        ),
+    ),
+)
+
+
+def _sdk_wire_identity(occurrence, duplicates):
+    node, field, key = occurrence.node, occurrence.field, occurrence.key
+    kind = node.kind
+    if kind == "session":
+        return None
+    discriminator = None
+    if field.owner == "components.SelectMenu" and key == "options":
+        discriminator = node.data["type"]
+    elif not (
+        (field.owner, key) in duplicates
+        or (kind, key)
+        in {
+            ("user", "primary_guild"),
+            ("application", "team"),
+            ("interaction", "entitlement_sku_ids"),
+            ("voice_effect", "sound_id"),
+            ("default_selection", "id"),
+            ("primary_guild", "identity_guild_id"),
+            ("stage", "guild_scheduled_event_id"),
+            ("emoji", "id"),
+            ("poll_answer", "answer_id"),
+        }
+        or (
+            kind in {"interaction", "interaction_metadata", "triggering_metadata"}
+            and key == "authorizing_integration_owners"
+        )
+    ):
+        return None
+    return field.owner, occurrence.receiver, kind, key, discriminator
+
+
+def _assert_sdk_wire_rules(sdk, occurrences):
+    declared = {}
+    for rule in _WIRE_DIFFERENCES:
+        assert rule.reason
+        for identity in rule.identities:
+            assert identity not in declared, f"Duplicate wire identity {identity}"
+            declared[identity] = rule
+    duplicates = set()
+    for owner in _SDK_CARRYING_SHAPES.keys() | _SDK_DESCRIPTIVE_TYPES.keys():
+        _, local = _sdk_local_declaration(sdk, owner)
+        seen = set()
+        for key, _ in local:
+            if key in seen:
+                duplicates.add((owner, key))
+            seen.add(key)
+    expected_ids = {
+        (kind, representation, key)
+        for (kind, representation), keys in _SDK_CANONICAL_FIELDS.items()
+        for key in keys.split()
+    }
+    id_bindings = {(kind, key): representation for kind, representation, key in expected_ids}
+    assert len(expected_ids) == len(id_bindings)
+    reached_ids = set()
+    groups = {}
+    observed_defaults = set()
+    for occurrence in occurrences:
+        node, field, key = occurrence.node, occurrence.field, occurrence.key
+        binding = node.kind, key
+        location = occurrence.path, field.location
+        representation = id_bindings.get(binding)
+        if representation is not None:
+            shape, validator = (
+                (_SDK_SNOWFLAKE, signed_events._id)
+                if representation == "id"
+                else (("array", _SDK_SNOWFLAKE), signed_events._ids)
+            )
+            if field.shape == shape:
+                assert signed_events._FIELDS[node.kind][key] is validator, location
+                reached_ids.add((node.kind, representation, key))
+        identity = _sdk_wire_identity(occurrence, duplicates)
+        if identity is None:
+            continue
+        assert identity in declared, (location, "Missing wire rule", identity)
+        rule = declared[identity]
+        assert (field.optional, field.shape) == (rule.optional, rule.shape), (
+            location,
+            identity,
+            field,
+            rule,
+        )
+        groups.setdefault(identity, rule)
+        if binding == ("default_selection", "id"):
+            observed_defaults.add((occurrence.incoming[0], occurrence.incoming[4]))
+    assert reached_ids == expected_ids, expected_ids - reached_ids
+    assert groups.keys() == declared.keys(), {
+        "unreached wire rules": declared.keys() - groups.keys(),
+    }
+    assert duplicates == {
+        (rule.owner, rule.key) for rule in groups.values() if rule.wire == "required then optional"
+    }
+
+    assert observed_defaults == {
+        ("components.UserSelectComponent", 5),
+        ("components.RoleSelectComponent", 6),
+        ("components.MentionableSelectComponent", 7),
+        ("components.ChannelSelectComponent", 8),
+        *(("components.SelectMenu", value) for value in (3, 5, 6, 7, 8)),
+    }
+    for rule in set(groups.values()):
+        if rule.wire == "required then optional":
+            _, local = _sdk_local_declaration(sdk, rule.owner)
+            local_declarations = [field for key, field in local if key == rule.key]
+            assert [(field.optional, field.shape) for field in local_declarations] == [
+                (False, rule.shape),
+                (True, rule.shape),
+            ], (rule.owner, rule.key, tuple(field.location for field in local_declarations))
+            assert sdk.fields(rule.owner)[rule.key] == local_declarations[-1]
+
+    assert signed_events._FIELDS["default_selection"]["id"] is signed_events._id
+    assert signed_events._FIELDS["emoji"]["id"] is signed_events._id
+    expected_witnesses = {name for rule in set(groups.values()) for name in rule.witnesses}
+    assert _wire_effect_witnesses(expected_witnesses).keys() == expected_witnesses
+
+
+def _assert_sdk_wire_permission_extensions(sdk, dispatches):
+    identities = [row[:3] for row in _ALL_UNSUPPORTED_FIELDS]
+    names = [row[5] for row in _ALL_UNSUPPORTED_FIELDS]
+    assert len(identities) == len(set(identities)) and len(names) == len(set(names))
+    assert {row[:3] for row in _UNSUPPORTED_WIRE_EXTENSIONS} == {
+        ("gateway.GuildMemberUpdateEvent", "member", "permissions"),
+        ("threads.ThreadMember", "thread_member.member", "permissions"),
+    }
+    roots = dict(_sdk_roots(sdk, dispatches))
+    assert roots["GUILD_MEMBER_UPDATE"] == ("object", "gateway.GuildMemberUpdateEvent")
+    assert roots["THREAD_MEMBERS_UPDATE"] == ("object", "gateway.ThreadMembersUpdate")
+    assert sdk.fields("gateway.ThreadMembersUpdate")["added_members"].shape == (
+        "array",
+        ("object", "threads.ThreadMember"),
+    )
+    for owner, _, key, *_ in _UNSUPPORTED_WIRE_EXTENSIONS:
+        assert key not in sdk.fields(owner), (owner, key)
+    assert "member" not in sdk.fields("threads.ThreadMember")
+    assert signed_events._child(
+        _sdk_node("thread_member", "added"), "member"
+    ) == signed_events._Edge("member")
 
 
 @dataclass(frozen=True)
@@ -4656,7 +4647,7 @@ class _SdkOccurrence:
     path: str
     receiver: str
     field: _SdkField
-    node: object
+    node: signed_events._Node
     key: str
     incoming: tuple
 
@@ -4683,7 +4674,7 @@ def _sdk_node(kind, context="", parent=None, key="", value=None):
 def _sdk_occurrence_walk(sdk, dispatches):
     pending = deque(
         (dispatch, dispatch, owner, None, "", *_SDK_DISPATCH_BINDINGS[dispatch], ())
-        for dispatch, shape in _sdk_roots(sdk, dispatches, preserve_declared=True)
+        for dispatch, shape in _sdk_roots(sdk, dispatches)
         for owner, _ in _sdk_object_variants(shape)
     )
     visits = []
@@ -4692,7 +4683,6 @@ def _sdk_occurrence_walk(sdk, dispatches):
     recorded = set()
     issues = set()
     audit_fields = _sdk_audit_fields(sdk)
-    assert dict.fromkeys(dispatches).keys() <= _SDK_DISPATCH_BINDINGS.keys()
     while pending:
         dispatch, path, owner, parent, incoming_key, kind, context, incoming = pending.popleft()
         fields = {} if owner == "message.SnapshotEnvelope" else dict(sdk.fields(owner))
@@ -4701,8 +4691,7 @@ def _sdk_occurrence_walk(sdk, dispatches):
             context = "session"
         for value in _sdk_discriminators(fields):
             node = _sdk_node(kind, context, parent, incoming_key, value)
-            if parent is None or parent.parent is None:
-                visits.append((dispatch, path, owner, value))
+            visits.append((dispatch, path, owner, value))
             root_dispatch = dispatch if parent is None else None
             semantic_identity = (root_dispatch, owner, kind, context, value, incoming)
             if semantic_identity not in recorded:
@@ -4715,6 +4704,8 @@ def _sdk_occurrence_walk(sdk, dispatches):
             # through recursive messages.
             enclosing = (parent.kind, parent.context, incoming_key) if parent else ()
             identity = (root_dispatch, owner, kind, context, value, enclosing)
+            if parent is not None and parent.kind == "audit_change":
+                identity += (incoming,)
             if kind in {"member", "voice"}:
                 identity += (_sdk_member_binding(dispatch, node),)
             if identity in seen:
@@ -4861,13 +4852,15 @@ def _assert_sdk_protected_occurrences(sdk, dispatches):
                 key == "permissions" and kind in {"member", "channel"} and node.context == "summary"
             )
             or (
-                key == "owner_id" and kind == "channel" and node.data.get("type") in {3, 10, 11, 12}
+                key == "owner_id"
+                and kind == "channel"
+                and node.data.get("type") in {3, *_SDK_THREAD_TYPES}
             )
             or (key == "member_count" and kind in {"guild", "thread_members"})
             or (
                 key == "member_count"
                 and kind == "channel"
-                and node.data.get("type") in {10, 11, 12}
+                and node.data.get("type") in _SDK_THREAD_TYPES
             )
             or (kind, key) == ("snapshot", "message")
         ):
@@ -4890,182 +4883,7 @@ def _assert_sdk_protected_occurrences(sdk, dispatches):
     )
     expected_unsupported = {row[:3]: {((row[3],), row[4])} for row in _UNSUPPORTED_FIELDS}
     assert unsupported == expected_unsupported, (unsupported, expected_unsupported)
-
-
-def _sdk_payload_walk(sdk, dispatches):
-    pending = deque()
-    visits = []
-    occurrences = []
-    issues = set()
-    seen = set()
-    audit_fields = _sdk_audit_fields(sdk)
-    unsupported = {row[:3]: row[3:5] for row in _UNSUPPORTED_FIELDS}
-    wire = {row[:3]: row[3:5] for row in _WIRE_DIFFERENCES}
-    for dispatch, shape in _sdk_roots(sdk, dispatches):
-        rule = signed_events._DISPATCH_RULES[dispatch]
-        for owner, trail in _sdk_object_variants(shape):
-            assert not trail, f"Expected object at {dispatch}"
-            pending.append((dispatch, dispatch, owner, rule.kind, rule.context, None))
-    descriptive = {
-        (owner, kind, key): child for owner, kind, key, child, _ in _DESCRIPTIVE_CONTAINERS
-    }
-    ordinary = {row[:3]: row[3:5] for row in _NO_ACCESS_FIELDS}
-    while pending:
-        dispatch, path, owner, kind, context, parent = pending.popleft()
-        fields = {} if owner == "message.SnapshotEnvelope" else dict(sdk.fields(owner))
-        fields.update(_sdk_extension_fields(sdk, owner))
-        if kind == "session":
-            context = "session"
-        for value in _sdk_discriminators(fields):
-            visits.append((dispatch, path, owner, value))
-            audit_target = (
-                parent.parent.data.get("action_type")
-                if parent is not None and parent.kind == "audit_change"
-                else None
-            )
-            binding = (dispatch, owner, kind, context, value, audit_target)
-            if binding in seen:
-                continue
-            seen.add(binding)
-            node = signed_events._Node(
-                {} if value is None else {"type": value},
-                kind,
-                context,
-                parent,
-                "",
-                None,
-                0,
-            )
-            for key, field in fields.items():
-                shape = _sdk_component_types(sdk, field.shape, owner, key)
-                identity = (field.owner, kind, key)
-                children = tuple(_sdk_object_variants(shape))
-                location = f"{path}.{key}"
-                occurrences.append((dispatch, location, field, node, key))
-                edge = signed_events._child(node, key)
-                expected = _SDK_EXPECTED_EDGES.get((kind, key))
-                if kind == "component" and key == "options":
-                    if value == 3:
-                        expected = ("component_option", "array", "")
-                    elif value in {21, 22}:
-                        expected = ("group_option", "array", "")
-                    elif owner == "components.SelectMenu":
-                        if edge is not None:
-                            issues.add(
-                                f"{location} ({field.owner}, {field.location}): expected no edge for {value}, got {edge}"
-                            )
-                        continue
-                actual = (edge.kind, edge.shape, edge.context) if edge is not None else None
-                if expected is not None and actual != expected:
-                    suffix = (
-                        "[]" if expected[1] == "array" else "{}" if expected[1] == "map" else ""
-                    )
-                    issues.add(
-                        f"{location}{suffix} ({field.owner}, {field.location}): expected {expected}, got {actual}"
-                    )
-                if kind == "audit" and key == "changes":
-                    for action, (target, properties) in _SDK_AUDIT_KEYS_BY_ACTION.items():
-                        for property_name in properties:
-                            change_node = _sdk_audit_value_node(action, property_name)
-                            for side, value_field in audit_fields[property_name].items():
-                                route = _SDK_AUDIT_EDGES.get((target, property_name))
-                                for child_owner, trail in _sdk_object_variants(value_field.shape):
-                                    audit_path = (
-                                        f"{location}[][{action}:{property_name}].{side}"
-                                        + "".join(trail)
-                                    )
-                                    if route is None:
-                                        if property_name not in {"colors", "trigger_metadata"}:
-                                            issues.add(
-                                                f"{audit_path} ({value_field.owner}, {value_field.location}): unclassified relationship to {child_owner}"
-                                            )
-                                            continue
-                                        value_kind, value_context = f"audit.{property_name}", ""
-                                    else:
-                                        value_kind, _, value_context = route
-                                    pending.append(
-                                        (
-                                            dispatch,
-                                            audit_path,
-                                            child_owner,
-                                            value_kind,
-                                            value_context,
-                                            change_node,
-                                        )
-                                    )
-                    continue
-                if children:
-                    for child_owner, trail in children:
-                        child_path = location + "".join(trail)
-                        if context == "session" or kind == "snapshot" and key == "message":
-                            child_kind, child_context = "session", "session"
-                        elif expected is not None or actual is not None:
-                            child_kind, route_shape, child_context = expected or actual
-                            sdk_shape = (
-                                "array"
-                                if trail == ("[]",)
-                                else "map"
-                                if trail == ("{}",)
-                                else "object"
-                            )
-                            nullable = ("null",) in sdk.variants(shape)
-                            if sdk_shape == "object" and nullable:
-                                sdk_shape = "nullable"
-                            if route_shape != sdk_shape and wire.get(identity) != (
-                                field.shape,
-                                route_shape,
-                            ):
-                                issues.add(
-                                    f"{child_path} ({field.owner}, {field.location}): SDK {sdk_shape}, routed as {route_shape}"
-                                )
-                        elif descriptive.get(identity) == child_owner:
-                            child_kind, child_context = f"{kind}.{key}", ""
-                        else:
-                            issues.add(
-                                f"{child_path} ({field.owner}, {field.location}): unclassified relationship to {child_owner}"
-                            )
-                            continue
-                        pending.append(
-                            (dispatch, child_path, child_owner, child_kind, child_context, node)
-                        )
-                        if child_kind == "application" and child_owner in {
-                            "appinfo.PartialAppInfo",
-                            "message.MessageApplication",
-                            "integration.IntegrationApplication",
-                        }:
-                            pending.append(
-                                (
-                                    dispatch,
-                                    child_path,
-                                    "appinfo.AppInfo",
-                                    child_kind,
-                                    child_context,
-                                    node,
-                                )
-                            )
-                    continue
-                if identity in wire:
-                    sdk_shape, _ = wire[identity]
-                    if field.shape != sdk_shape:
-                        issues.add(
-                            f"{location} ({field.owner}, {field.location}): expected SDK shape {sdk_shape}, got {field.shape}"
-                        )
-                if identity in wire and edge is not None and edge.kind == "installation_owners":
-                    continue
-                if context == "session" or _sdk_owned_field(dispatch, node, key):
-                    continue
-                if identity in _REVIEWED_ACCESS_ADJACENT:
-                    continue
-                if ordinary.get(identity) == (_sdk_shape_label(shape), field.optional):
-                    continue
-                if key == "permissions" and kind == "member":
-                    member_binding = (field.owner, _sdk_member_binding(dispatch, node), key)
-                    if unsupported.get(member_binding) == (shape[0], field.optional):
-                        continue
-                issues.add(
-                    f"{location} ({field.owner}, {field.location}): unclassified {shape}, optional={field.optional}"
-                )
-    return visits, occurrences, sorted(issues)
+    return occurrences
 
 
 # The SDK declares a flat union of changes. The target determines each key's meaning.
@@ -5076,7 +4894,8 @@ _SDK_AUDIT_KEYS_BY_ACTION = {
             (1,),
             "guild",
             (
-                ("A", "id guild_id owner_id"),
+                ("G", "id guild_id"),
+                ("A", "owner_id"),
                 (
                     "C",
                     "name description preferred_locale vanity_url_code icon_hash splash_hash discovery_splash_hash banner_hash region afk_timeout default_message_notifications verification_level explicit_content_filter mfa_level widget_enabled afk_channel_id widget_channel_id system_channel_id rules_channel_id public_updates_channel_id",
@@ -5087,26 +4906,28 @@ _SDK_AUDIT_KEYS_BY_ACTION = {
             (10, 11, 12),
             "channel",
             (
-                ("A", "type name flags permission_overwrites"),
+                ("A", "type name permission_overwrites"),
+                ("F", "flags"),
                 (
                     "C",
                     "topic rtc_region position bitrate user_limit rate_limit_per_user video_quality_mode default_auto_archive_duration default_thread_rate_limit_per_user nsfw available_tags default_reaction_emoji",
                 ),
             ),
         ),
-        ((13, 14, 15), "overwrite", (("A", "id type allow deny"),)),
+        ((13, 14, 15), "overwrite", (("I", "id type"), ("O", "allow deny"))),
         (
             (20, 22, 24, 28),
             "member",
             (("C", "nick avatar_hash banner_hash flags mute deaf communication_disabled_until"),),
         ),
         ((21,), "prune", (("U", "prune_delete_days"),)),
-        ((25,), "member", (("A", "$add $remove"),)),
+        ((25,), "member", (("M", "$add $remove"),)),
         (
             (30, 31, 32),
             "role",
             (
-                ("A", "permissions flags"),
+                ("A", "permissions"),
+                ("F", "flags"),
                 ("C", "name icon_hash unicode_emoji color position hoist mentionable colors tags"),
             ),
         ),
@@ -5114,7 +4935,9 @@ _SDK_AUDIT_KEYS_BY_ACTION = {
             (110, 111, 112),
             "thread",
             (
-                ("A", "type owner_id flags archived"),
+                ("I", "type owner_id"),
+                ("F", "flags"),
+                ("A", "archived"),
                 ("C", "name auto_archive_duration rate_limit_per_user locked applied_tags"),
             ),
         ),
@@ -5191,12 +5014,387 @@ _SDK_AUDIT_KEYS_BY_ACTION = {
     )
     for action in actions
 }
-_SDK_AUDIT_KEYS_BY_ACTION[24][1].update({"$add": "A", "$remove": "A"})
+_SDK_AUDIT_KEYS_BY_ACTION[24][1].update({"$add": "M", "$remove": "M"})
 for _action in (10, 12, 20, 22, 28, 30, 32, 110, 112):
-    _SDK_AUDIT_KEYS_BY_ACTION[_action][1].update({"id": "A", "guild_id": "A"})
+    _properties = _SDK_AUDIT_KEYS_BY_ACTION[_action][1]
+    _properties.update({"id": "I", "guild_id": "G"})
+    for _key in _properties.keys() & {
+        "type",
+        "name",
+        "permission_overwrites",
+        "permissions",
+        "archived",
+    }:
+        _properties[_key] = "S"
 for _action, (_kind, _properties) in _SDK_AUDIT_KEYS_BY_ACTION.items():
     if any(meaning in {"V", "D"} for meaning in _properties.values()):
-        _properties.setdefault("guild_id", "A")
+        _properties.setdefault("guild_id", "G")
+
+
+_AUDIT_SIDES = ("old_value", "new_value")
+_STRUCTURAL_AUDIT_SIDES = {
+    10: "new_value",
+    12: "old_value",
+    20: "old_value",
+    22: "old_value",
+    28: "new_value",
+    30: "new_value",
+    32: "old_value",
+    110: "new_value",
+    112: "old_value",
+}
+# The audit wire declaration flattens several unrelated target types.
+_AUDIT_TYPE_VALUES = {
+    "channel": ((0, 2, 4, 5, 13, 15, 16), (10, 11, 12, 1, None)),
+    "thread": ((10, 11, 12), (0, 5, 13, None)),
+    "overwrite": ((0, 1, "0", "1"), (2, "00", None)),
+    "webhook": ((1, 2, 3), (0, 4, None)),
+    "sticker": ((1, 2), (0, 3, None)),
+    "onboarding_prompt": ((0, 1), (2, None)),
+    "integration": (("discord",), (0, None)),
+}
+_AUDIT_NULLABLE_NAMES = {("guild", "region"), ("channel", "rtc_region"), ("member", "nick")}
+_SDK_AUDIT_EXTENSIONS = {
+    1: {"roles": "A", "members": "I", "channels": "I", "threads": "I"},
+    10: {"parent_id": "S"},
+    11: {"parent_id": "A"},
+    12: {"parent_id": "S"},
+    **{action: {"roles": "A", "user": "I", "bot": "A"} for action in (20, 22, 24, 28)},
+    110: {
+        "parent_id": "I",
+        "thread_metadata": "S",
+        "member": "E",
+        "members": "E",
+        "newly_created": "C",
+    },
+    111: {"parent_id": "I", "thread_metadata": "A"},
+    112: {"parent_id": "I", "thread_metadata": "S"},
+    **{
+        action: {"actions": "E", "$add_keyword_filter": "V", "$remove_keyword_filter": "V"}
+        for action in (140, 141, 142)
+    },
+}
+
+_SDK_AUDIT_WIRE_DIFFERENCES = {
+    (action, key, side): rule
+    for action, (target, properties) in _SDK_AUDIT_KEYS_BY_ACTION.items()
+    for key in (*properties, *({"enable_emoticons"} if target == "integration" else ()))
+    for side in _AUDIT_SIDES
+    for rule in (
+        {
+            "type": "target type",
+            "tags": "role mapping" if target == "role" else "sticker text",
+            "communication_disabled_until": "nullable timestamp",
+            "enabled_emoticons": "descriptive SDK spelling",
+            "enable_emoticons": "boolean wire spelling",
+        }.get(key, "nullable text" if (target, key) in _AUDIT_NULLABLE_NAMES else "supplied side"),
+    )
+}
+
+
+def _audit_rows_for_tag(action, target, key, tag, reviewed):
+    payload, base = _AUDIT_CASES[action]
+    target_id = payload.get("target_id")
+    allowed = _STRUCTURAL_AUDIT_SIDES.get(action)
+    wrong = "old_value" if allowed == "new_value" else "new_value"
+
+    def report(change, expected):
+        return {**payload, "changes": [change]}, expected
+
+    def sides(valid, invalid, expected=N, *, pair=False):
+        for side in _AUDIT_SIDES:
+            if pair:
+                yield report({"key": key, side: valid}, U)
+                other = "new_value" if side == "old_value" else "old_value"
+                yield report({"key": key, side: invalid, other: valid}, U)
+            else:
+                yield report({"key": key, side: valid}, expected)
+                yield report({"key": key, side: invalid}, U)
+
+    if tag == "G":
+        if allowed:
+            yield report({"key": key, allowed: "1"}, base)
+            yield report({"key": key, wrong: "1"}, U)
+            yield report(_change(key, "1", "1"), U)
+        else:
+            yield report(_change(key, "1", "1"), N)
+            for side in _AUDIT_SIDES:
+                yield report({"key": key, side: "1"}, U if action == 1 else N)
+        yield report({"key": key}, U)
+        for side in _AUDIT_SIDES:
+            for value in ("21", "01", None):
+                yield report({"key": key, side: value}, GU)
+        return
+
+    if allowed and tag in {"S", "F", "I"}:
+        value, invalid = {
+            "id": (target_id, "04"),
+            "owner_id": ("2", "02"),
+            "type": (11 if target == "thread" else 0, 99),
+            "name": ("room", False),
+            "permissions": ("1024", False),
+            "permission_overwrites": ([W], [{"id": "04", "type": 0, "allow": "0", "deny": "0"}]),
+            "flags": (0, 2 if target == "role" else 131072),
+            "archived": (False, 1),
+        }[key]
+        yield report({"key": key, allowed: value}, base)
+        yield report({"key": key, allowed: invalid}, U)
+        yield report({"key": key, allowed: None}, U)
+        # Cosmetic name handling for these actions has its own serialized assertions.
+        if (action, key) not in {(30, "name"), (32, "name"), (112, "name")}:
+            yield report({"key": key, wrong: value}, U)
+            yield report(_change(key, value, value), U)
+        if key == "id":
+            yield report({"key": key, allowed: "29"}, U)
+        if key == "flags":
+            yield report({"key": key, allowed: 1 if target == "role" else 16}, base)
+            yield report({"key": key, allowed: True}, U)
+        if action == 110:
+            yield {**payload, "target_id": "10", "changes": [{"key": key, allowed: value}]}, U
+            if key == "archived":
+                yield report({"key": key, allowed: True}, U)
+        if action == 112 and key == "type":
+            yield report({"key": key, allowed: 12}, U)
+        return
+
+    if target == "overwrite":
+        if tag == "I":
+            valid, invalid = ("4", "5") if key == "id" else (0, 1)
+            for value in (valid, "0") if key == "type" else (valid,):
+                for change in (
+                    _change(key, old=value),
+                    _change(key, new=value),
+                    _change(key, value, value),
+                ):
+                    yield {**payload, "changes": [*payload["changes"], change]}, base
+            for side in _AUDIT_SIDES:
+                for value in (invalid, None):
+                    yield (
+                        {**payload, "changes": [*payload["changes"], {"key": key, side: value}]},
+                        U,
+                    )
+        elif tag == "O":
+            if action == 14:
+                old = "1024" if key == "allow" else "0"
+                yield report(_change(key, old, old), N)
+                yield report(_change(key, old, "0" if key == "allow" else "1024"), Y)
+                yield report(_change(key, old=old), U)
+                yield report(_change(key, new=old), U)
+            else:
+                side = "new_value" if action == 13 else "old_value"
+                yield payload, Y
+                yield report({"key": key, side: "1024" if key == "allow" else "0"}, U)
+        else:
+            raise AssertionError((action, target, key, tag))
+        return
+
+    if tag in {"A", "I", "F"}:
+        yield from reviewed[action, key]
+        valid, invalid = {
+            (1, "owner_id"): ("2", "02"),
+            (11, "type"): (0, 99),
+            (11, "name"): ("room", False),
+            (11, "permission_overwrites"): (
+                [W],
+                [{"id": "04", "type": 0, "allow": "0", "deny": "0"}],
+            ),
+            (11, "flags"): (0, 131072),
+            (31, "permissions"): ("1024", True),
+            (31, "flags"): (0, 2),
+            (111, "type"): (11, 12),
+            (111, "owner_id"): ("2", "02"),
+            (111, "flags"): (0, 131072),
+            (111, "archived"): (False, None),
+        }[action, key]
+        yield report(_change(key, valid, valid), N)
+        yield from sides(valid, invalid, pair=True)
+        for side in _AUDIT_SIDES:
+            if key in {"flags", "type", "owner_id"}:
+                other = "new_value" if side == "old_value" else "old_value"
+                for malformed in (True, None):
+                    yield report({"key": key, side: malformed, other: valid}, U)
+        if (action, key) == (111, "type"):
+            yield report(_change(key, 12, 12), U)
+            yield report(_change(key, 11, 99), U)
+        if (action, key) == (111, "owner_id"):
+            yield {**payload, "target_id": "14", "changes": [_change(key, "2", "3")]}, U
+        return
+
+    if tag == "M":
+        for change, expected in (
+            (_change(key, new=[{"id": "5"}]), Y),
+            (_change(key, old=[{"id": "5"}]), U),
+            (_change(key, [{"id": "5"}], [{"id": "5"}]), U),
+            (_change(key, new=[]), U),
+            (_change(key, new=[{"id": "5"}, {"id": "5"}]), U),
+            (_change(key, new=[{"id": "99"}]), U),
+            (_change(key, new=[{"id": "1"}]), U),
+            (_change(key, new=[{"id": "05"}]), U),
+        ):
+            yield report(change, expected)
+        other = "$remove" if key == "$add" else "$add"
+        yield (
+            {
+                **payload,
+                "changes": [_change(key, new=[{"id": "5"}]), _change(other, new=[{"id": "5"}])],
+            },
+            U,
+        )
+        return
+
+    if tag == "C":
+        cosmetic_action = {"guild": 1, "channel": 11, "member": 24, "role": 31, "thread": 111}[
+            target
+        ]
+        for example, expected in reviewed[cosmetic_action, key]:
+            change = example["changes"][0]
+            if action == 110 and "old_value" in change:
+                yield report(change, U)
+            else:
+                yield report(change, base if expected == N else expected)
+        return
+
+    if tag == "V":
+        values = {
+            "id": "20",
+            "channel_id": "6",
+            "user_id": "2",
+            "code": "sample",
+            "max_uses": 1,
+            "max_age": 60,
+            "flags": 0,
+            "temporary": False,
+            "inviter_id": "2",
+            "type": _AUDIT_TYPE_VALUES.get(target, ((None,), ()))[0][0],
+            "name": "item",
+            "application_id": "20",
+            "available": True,
+            "enabled": True,
+            "topic": "topic",
+            "description": "description",
+            "entity_type": 2,
+            "sound_id": "20",
+            "emoji_name": "example",
+            "title": "title",
+            "single_select": False,
+            "required": False,
+            "in_onboarding": True,
+            "default_channel_ids": ["6"],
+        }
+        if key == "type":
+            valid, invalid = _AUDIT_TYPE_VALUES[target]
+            for side in _AUDIT_SIDES:
+                for value in valid:
+                    yield report({"key": key, side: value}, N)
+                for value in invalid:
+                    yield report({"key": key, side: value}, U)
+        else:
+            yield from sides(values[key], {})
+        return
+
+    if tag == "D":
+        value = {
+            "avatar_hash": "asset",
+            "expire_behavior": 1,
+            "enabled_emoticons": True,
+            "privacy_level": 2,
+            "tags": "example",
+            "asset": "asset",
+            "available": True,
+            "status": 1,
+            "volume": 0.5,
+            "trigger_metadata": {"keyword_filter": ["example"]},
+        }[key]
+        for side in _AUDIT_SIDES:
+            yield report({"key": key, side: value}, N)
+            for nested, verdict in (({"role": X}, Y), ({"role": BAD}, U), ({"guild_id": "21"}, GU)):
+                yield report({"key": key, side: nested}, verdict)
+        return
+
+    if tag == "E":
+        dynamic = key == "<target_id>"
+        key = "4" if dynamic else key
+        value = (
+            K
+            if dynamic
+            else []
+            if key == "prompts"
+            else [{"id": "31", "role_ids": ["4"], "channel_ids": []}]
+        )
+        yield from sides(value, False)
+        if dynamic:
+            for side in _AUDIT_SIDES:
+                yield report({"key": "04", side: K}, U)
+                for bad in ({"id": "5"}, {"type": 4}, {"permission": 1}):
+                    yield report({"key": "4", side: {**K, **bad}}, U)
+        return
+
+    if tag == "U":
+        for side in _AUDIT_SIDES:
+            yield report({"key": key, side: 1}, U)
+        return
+    raise AssertionError((action, target, key, tag))
+
+
+def _sdk_audit_reviewed_cases():
+    reviewed = {}
+    for case, payload, verdict in [*_AUTHORITY_CASES, *_cosmetic_change_cases()]:
+        if (
+            case.startswith(("missing-projection-", "unknown-target-"))
+            or payload.get("target_id") is None
+        ):
+            continue
+        changes = payload.get("changes", ())
+        if len(changes) == 1:
+            identity = payload["action_type"], changes[0]["key"]
+            reviewed.setdefault(identity, []).append((payload, verdict))
+    return reviewed
+
+
+def _assert_sdk_audit_wire_shapes(fields):
+    consumed = set()
+    for action, (kind, properties) in _SDK_AUDIT_KEYS_BY_ACTION.items():
+        for key in properties:
+            for side, field in fields[key].items():
+                identity = (action, key, side)
+                rule = _SDK_AUDIT_WIRE_DIFFERENCES[identity]
+                assert not field.optional, (identity, field.location)
+                shape = {
+                    "nullable text": ("bool",),
+                    "nullable timestamp": ("int",),
+                    "descriptive SDK spelling": ("bool",),
+                    "role mapping": ("str",),
+                    "sticker text": ("str",),
+                }.get(rule)
+                if shape is not None:
+                    assert field.shape == shape, (identity, field.location, field.shape)
+                if rule == "target type":
+                    assert field.shape == (
+                        "union",
+                        ("literal", 0, 1, 2, 3, 4, 5, 6, 13, 15, 16),
+                        ("literal", 10, 11, 12),
+                    ), (
+                        identity,
+                        field.location,
+                        field.shape,
+                    )
+                    assert kind in _AUDIT_TYPE_VALUES, identity
+                assert identity not in consumed
+                consumed.add(identity)
+
+    for action in (80, 81, 82):
+        assert "enable_emoticons" not in fields
+        payload, _ = _AUDIT_CASES[action]
+        for side in _AUDIT_SIDES:
+            identity = (action, "enable_emoticons", side)
+            assert _SDK_AUDIT_WIRE_DIFFERENCES[identity] == "boolean wire spelling"
+            for value, verdict in ((True, N), (1, U)):
+                _assert_effect(
+                    AUDIT, {**payload, "changes": [{"key": identity[1], side: value}]}, verdict
+                )
+            consumed.add(identity)
+    assert consumed == _SDK_AUDIT_WIRE_DIFFERENCES.keys()
+
 
 _SDK_AUDIT_EDGES = {
     ("channel", "permission_overwrites"): ("overwrite", "array", "audit"),
@@ -5208,6 +5406,67 @@ _SDK_AUDIT_EDGES = {
     ("onboarding", "prompts"): ("onboarding_prompt", "array", ""),
     ("command_target", "<target_id>"): ("command_target", "object", ""),
 }
+
+
+_SDK_AUDIT_EXTENSION_EDGES = {
+    (1, "roles"): ("role", "array", "audit_inventory"),
+    (1, "members"): ("member", "array", ""),
+    (1, "channels"): ("channel", "array", ""),
+    (1, "threads"): ("channel", "array", "active_thread"),
+    **{(action, "user"): ("user", "object", "audit_member") for action in (20, 22, 24, 28)},
+    **{
+        (action, "thread_metadata"): ("thread_metadata", "object", "") for action in (110, 111, 112)
+    },
+    (110, "member"): ("thread_member", "object", "audit_target"),
+    (110, "members"): ("thread_member", "array", "audit_target"),
+    **{(action, "actions"): ("automod_action", "array", "") for action in (140, 141, 142)},
+}
+
+
+def _assert_sdk_audit_extensions(fields, reviewed):
+    members = [B0, {"user": {"id": "3", "bot": True}, "roles": ["4"]}]
+    for action, properties in _SDK_AUDIT_EXTENSIONS.items():
+        payload, base = _AUDIT_CASES[action]
+        target = payload["target_id"]
+        allowed = _STRUCTURAL_AUDIT_SIDES.get(action)
+        fixtures = {
+            "roles": RS if action == 1 else ["4"],
+            "members": members if action == 1 else [_AUDIT_THREAD_MEMBER],
+            "channels": [C6],
+            "threads": [T10],
+            "parent_id": "8" if action in (10, 11, 12) else "6",
+            "user": {"id": target, "bot": target == "3"},
+            "bot": target == "3",
+            "thread_metadata": {"archived": False},
+            "newly_created": True,
+            "member": _AUDIT_THREAD_MEMBER,
+            "actions": [{"type": 1}],
+            "$add_keyword_filter": ["example"],
+            "$remove_keyword_filter": ["example"],
+        }
+        for key, tag in properties.items():
+            assert tag in {"A", "I", "S", "E", "C", "V"} and key not in fields
+            for side in _AUDIT_SIDES:
+                edge = signed_events._child(_sdk_audit_value_node(action, key), side)
+                actual = (edge.kind, edge.shape, edge.context) if edge is not None else None
+                assert actual == _SDK_AUDIT_EXTENSION_EDGES.get((action, key)), (action, key, side)
+            value = fixtures[key]
+            if allowed is not None:
+                rows = [({"key": key, allowed: value}, base)]
+                wrong = "old_value" if allowed == "new_value" else "new_value"
+                rows.append(({"key": key, wrong: value}, U))
+            elif tag in {"V", "E"}:
+                rows = [({"key": key, side: value}, N) for side in _AUDIT_SIDES]
+                rows.extend(({"key": key, side: False}, U) for side in _AUDIT_SIDES)
+            else:
+                rows = [(_change(key, value, value), N)]
+            for change, expected in rows:
+                try:
+                    _assert_effect(AUDIT, {**payload, "changes": [change]}, expected)
+                except AssertionError as error:
+                    raise AssertionError((action, key, tag, change, expected)) from error
+            for example, verdict in reviewed.get((action, key), ()):
+                _assert_effect(AUDIT, example, verdict)
 
 
 @cache
@@ -5257,6 +5516,8 @@ def test_sdk_audit_change_keys_have_target_meanings():
     assert all(set(sides) == {"old_value", "new_value"} for sides in fields.values())
 
     routing_errors = []
+    exercised = set()
+    reviewed = _sdk_audit_reviewed_cases()
     for action, (kind, properties) in _SDK_AUDIT_KEYS_BY_ACTION.items():
         rule = signed_events._AUDIT_RULES[action]
         assert rule.kind == kind, (action, kind, rule)
@@ -5271,6 +5532,21 @@ def test_sdk_audit_change_keys_have_target_meanings():
                     assert key in signed_events._AUDIT_COSMETIC[kind], (action, key, side)
                 elif meaning == "V":
                     assert key in signed_events._AUDIT_RESOURCE_FIELDS[kind], (action, key, side)
+            witnesses = list(_audit_rows_for_tag(action, kind, key, meaning, reviewed))
+            assert witnesses, (action, key, meaning)
+            for payload, expected in witnesses:
+                try:
+                    _assert_effect(AUDIT, payload, expected)
+                except AssertionError as error:
+                    raise AssertionError((action, key, meaning, payload, expected)) from error
+            exercised.add((action, key, meaning))
+    assert exercised == {
+        (action, key, tag)
+        for action, (_, properties) in _SDK_AUDIT_KEYS_BY_ACTION.items()
+        for key, tag in properties.items()
+    }
+    _assert_sdk_audit_wire_shapes(fields)
+    _assert_sdk_audit_extensions(fields, reviewed)
 
     for action, key, value, expected in (
         (11, "permissions", "8", U),
@@ -5289,31 +5565,24 @@ def test_sdk_audit_change_keys_have_target_meanings():
             _assert_effect(AUDIT, {**payload, "changes": [{"key": key, side: value}]}, expected)
     assert not routing_errors, "\n".join(map(str, routing_errors))
 
-    for action, key, sdk_shape, valid, invalid in (
-        (1, "region", ("bool",), ("x", None), (True,)),
-        (11, "rtc_region", ("bool",), ("x", None), (True,)),
-        (24, "nick", ("bool",), ("x", None), (True,)),
-        (24, "communication_disabled_until", ("int",), (Z, None), (1, "bad")),
-        (31, "tags", ("str",), ({"bot_id": "3"},), ("x",)),
-        (91, "tags", ("str",), ("x",), ()),
-        (81, "enabled_emoticons", ("bool",), (True,), ()),
-    ):
+    for action, key in ((13, "guild_id"), (31, "guild_id"), (25, "guild_id")):
         payload, _ = _AUDIT_CASES[action]
-        for side, field in fields[key].items():
-            assert field.shape == sdk_shape, (action, key, side, field.location)
-            for values, expected in ((valid, N), (invalid, U)):
-                for value in values:
-                    _assert_effect(
-                        AUDIT, {**payload, "changes": [{"key": key, side: value}]}, expected
-                    )
-    payload, _ = _AUDIT_CASES[81]
-    for side in ("old_value", "new_value"):
-        for value, expected in ((True, N), (1, U)):
-            _assert_effect(
-                AUDIT,
-                {**payload, "changes": [{"key": "enable_emoticons", side: value}]},
-                expected,
-            )
+        for side in _AUDIT_SIDES:
+            _assert_effect(AUDIT, {**payload, "changes": [{"key": key, side: "21"}]}, GU)
+    payload, _ = _AUDIT_CASES[1]
+    _assert_effect(AUDIT, {**payload, "changes": [_change("member_count", 2, 2)]}, U)
+
+
+@pytest.mark.parametrize("action", (30, 32, 112))
+@pytest.mark.parametrize("form", ("opposite", "paired"))
+def test_audit_structural_name_requires_the_action_side(action, form):
+    payload, _ = _AUDIT_CASES[action]
+    if form == "paired":
+        change = _change("name", "room", "renamed")
+    else:
+        side = "old_value" if _STRUCTURAL_AUDIT_SIDES[action] == "new_value" else "new_value"
+        change = {"key": "name", side: "room"}
+    _assert_effect(AUDIT, {**payload, "changes": [change]}, U)
 
 
 def test_sdk_message_components_cover_concrete_types():
@@ -5341,7 +5610,13 @@ def test_sdk_message_components_cover_concrete_types():
     }
     sdk = _installed_sdk()
     dispatches = {"MESSAGE_CREATE", "MESSAGE_UPDATE"}
-    visits, occurrences, _ = _sdk_payload_walk(sdk, dispatches)
+    visits = []
+    occurrences = []
+    for dispatch in sorted(dispatches):
+        reached, fields, issues = _sdk_occurrence_walk(sdk, {dispatch})
+        assert not issues, sorted(issues)
+        visits.extend(reached)
+        occurrences.extend(fields)
     numbers = sdk.resolve("components", "ComponentType")
     assert numbers[0] == "literal"
     assert set(numbers[1:]) == {number for number, _ in expected}
@@ -5350,7 +5625,8 @@ def test_sdk_message_components_cover_concrete_types():
         concrete = {
             (number, owner)
             for _, path, owner, number in visits
-            if path == f"{dispatch}.components[]" and owner != "components.SelectMenu"
+            if path == f"{dispatch}.components[]"
+            and owner not in {"components.SelectMenu", "components.ComponentBase"}
         }
         if concrete != expected:
             missing[dispatch] = {"missing": expected - concrete, "extra": concrete - expected}
@@ -5372,11 +5648,11 @@ def test_sdk_message_components_cover_concrete_types():
         ):
             parents = [
                 node
-                for root, path, _, node, field in occurrences
-                if root == dispatch
-                and path == f"{dispatch}.components[].{key}"
-                and field == key
-                and node.data.get("type") in numbers
+                for occurrence in occurrences
+                if occurrence.dispatch == dispatch
+                and occurrence.path == f"{dispatch}.components[].{key}"
+                and occurrence.key == key
+                and (node := occurrence.node).data.get("type") in numbers
             ]
             assert {node.data["type"] for node in parents} == numbers
             assert all(signed_events._child(node, key) == expected_edge for node in parents)
@@ -5390,15 +5666,6 @@ def test_sdk_message_components_cover_concrete_types():
 def test_registry_rejects_duplicate_registration(groups):
     with pytest.raises(ValueError, match="duplicate rule: a"):
         signed_events._registry(*groups)
-
-
-def test_sdk_dispatch_payload_paths_have_explicit_meanings():
-    client = discord.Client(intents=discord.Intents.default())
-    dispatches = set(client._connection.parsers)
-    assert dispatches == set(signed_events._DISPATCH_RULES) == set(_DISPATCH_CASES)
-    _, occurrences, issues = _sdk_payload_walk(_installed_sdk(), dispatches)
-    issues.extend(_sdk_exemption_issues(occurrences))
-    assert not issues, "\n".join(issues)
 
 
 def _frame(name, payload):
@@ -5830,6 +6097,7 @@ _RECOGNITION_KEYS = {
     "owner_id",
     "member",
     "members",
+    "member_count",
     "added_members",
     "removed_member_ids",
     "user",
@@ -5917,12 +6185,6 @@ _RECOGNITION_CASES = [
 
 def test_recognized_key_inventory():
     assert signed_events._RECOGNIZED_KEYS == _RECOGNITION_KEYS
-
-
-def test_sdk_exemptions_do_not_shadow_owned_fields():
-    _, occurrences, _ = _sdk_payload_walk(_installed_sdk(), set(_DISPATCH_CASES))
-    issues = _sdk_exemption_issues(occurrences)
-    assert not issues, "\n".join(issues)
 
 
 @pytest.mark.parametrize(
@@ -6406,15 +6668,6 @@ def test_sdk_unsupported_fields_return_unknown(entry):
     ],
 )
 def test_sdk_access_adjacent_fields_have_reviewed_meanings(case, name, payload, expected):
-    _, occurrences, _ = _sdk_payload_walk(_installed_sdk(), set(_DISPATCH_CASES))
-    reached = {
-        (field.owner, node.kind, key)
-        for _, _, field, node, key in occurrences
-        if key in {"owner", "bot_id", "pending"}
-        and node.context != "session"
-        and (field.owner, node.kind, key) != ("appinfo.AppInfo", "application", "owner")
-    }
-    assert reached == set(_REVIEWED_ACCESS_ADJACENT), case
     _assert_effect(name, payload, expected)
 
 
@@ -7407,6 +7660,14 @@ def _new_exemption_cases():
                 verdict,
                 "1",
             )
+
+    for label, payload, verdict in (
+        ("valid", {"id": "20"}, N),
+        ("missing", {}, U),
+        ("null", {"id": None}, U),
+        ("number", {"id": 20}, U),
+    ):
+        yield f"guild-emoji-id-{label}", "GUILD_EMOJIS_UPDATE", {"emojis": [payload]}, verdict, "1"
 
     entitlement = {**INTERACTION_PAYLOAD, "entitlements": [{"id": "21", "user_id": None}]}
     yield "interaction-entitlement-null-user", INTERACTION, entitlement, N, "1"
@@ -9611,3 +9872,21 @@ def test_reference_ids_preserve_the_receiving_scope(name, payload, expected, gui
 def test_walk_includes_independent_objects_in_the_gateway_envelope(field, expected):
     frame = {"op": 0, "t": MESSAGE, "s": 2, "d": {"guild_id": "1", **D}, "future": [[field]]}
     assert classify_frame(json.dumps(frame), {1: _projection(), 21: P21}) == expected
+
+
+def _wire_effect_witnesses(labels):
+    cases = {}
+    groups = (
+        ((case, name, payload, expected, "1") for case, name, payload, expected in _EXEMPTIONS),
+        _extend_exemption_cases(),
+        _new_exemption_cases(),
+        _bad_reference_ids(),
+        ((case, name, payload, expected, "1") for case, name, payload, expected in _EVENT_FIELDS),
+    )
+    for group in groups:
+        for case, name, payload, expected, guild in group:
+            if case not in labels:
+                continue
+            assert case not in cases, f"Duplicate wire witness {case}"
+            cases[case] = (name, payload, expected, guild)
+    return cases
