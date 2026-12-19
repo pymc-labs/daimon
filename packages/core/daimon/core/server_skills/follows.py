@@ -6,12 +6,12 @@ from datetime import datetime
 from typing import Literal
 
 from daimon.core.agent_editing import AgentActor, AgentEditDeps, AgentEditError
+from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.agent_target import ChangeRecorder, load_target, require_setup
 from daimon.core.server_skills.anthropic import PROVIDER, ManagedAgentsTarget
 from daimon.core.server_skills.selfhosted import SELFHOSTED, SelfHostedTarget
 from daimon.core.server_skills.sync import SkillTarget, TargetError
 from daimon.core.skill_library_files import skill_lock
-from daimon.core.skills.selfhosted import is_selfhosted_agent
 from daimon.core.stores import server_skills as store
 from daimon.core.stores.domain import ServerSkillStatus
 from pydantic import BaseModel
@@ -29,12 +29,13 @@ class SkillFollow(BaseModel):
 
 
 def _provider_of(agent_id: str) -> str:
-    """Where an agent's skills live: Daimon's catalog for a self-hosted record."""
-    return SELFHOSTED if is_selfhosted_agent(agent_id) else PROVIDER
+    """Where an agent's skills live: Daimon's catalog for any record Daimon keeps, which
+    the catalog target alone lists (`SelfHostedTarget.attached`)."""
+    return SELFHOSTED if agent_id.startswith(DAIMON_ID_PREFIXES) else PROVIDER
 
 
 def _target_of(deps: AgentEditDeps, agent_id: str) -> SkillTarget:
-    if is_selfhosted_agent(agent_id):
+    if _provider_of(agent_id) == SELFHOSTED:
         return SelfHostedTarget(deps.session_factory, deps.client)
     return ManagedAgentsTarget(deps.client)
 

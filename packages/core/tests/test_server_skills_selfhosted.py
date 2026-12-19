@@ -94,12 +94,14 @@ async def _team(factory: Factory) -> tuple[uuid.UUID, AgentActor]:
     return tenant.id, actor
 
 
-async def _agent(factory: Factory, actor: AgentActor, name: str, pin: SkillRef) -> str:
+async def _agent(
+    factory: Factory, actor: AgentActor, name: str, pin: SkillRef, provider: str = "selfhosted"
+) -> str:
     created = await SelfHostedAgents(factory).create(
         actor.scope(),
         AgentSpec(
             name=name,
-            model=ModelRef(provider="selfhosted", id="gpt-6-luna"),
+            model=ModelRef(provider=provider, id="gpt-6-luna"),
             skills=(pin,),
             metadata={MA_METADATA_KEY_ACCOUNT: str(actor.account_id)},
         ),
@@ -246,10 +248,12 @@ async def test_claude_does_not_serve_a_skill_daimon_keeps_itself() -> None:
     assert (claude.serves(mine), claude.serves(theirs)) == (False, True)
 
 
+@pytest.mark.parametrize("provider", ["selfhosted", "openai"])
 async def test_following_moves_a_self_hosted_agent_by_its_own_provider(
-    db_session_factory: Factory,
+    db_session_factory: Factory, provider: str
 ) -> None:
-    """The editor's follow state and an applied update read the catalog deployment."""
+    """The editor's follow state and an applied update read the catalog deployment, for any
+    record Daimon keeps: the catalog target is the one that lists them."""
     client, requests = keyless()
     tenant, actor = await _team(db_session_factory)
     deps = AgentEditDeps(client=client, session_factory=db_session_factory, public_url=None)
@@ -264,7 +268,11 @@ async def test_following_moves_a_self_hosted_agent_by_its_own_provider(
             scope, skill_id="sh_skill_1", bundle=bundle_from_files(files), version=version
         )
     agent_id = await _agent(
-        db_session_factory, actor, "held", SkillRef(id="sh_skill_1", version="1", source="custom")
+        db_session_factory,
+        actor,
+        "held",
+        SkillRef(id="sh_skill_1", version="1", source="custom"),
+        provider=provider,
     )
     async with db_session_factory.begin() as session:
         await store.put_deployment(
@@ -289,3 +297,5 @@ async def test_following_moves_a_self_hosted_agent_by_its_own_provider(
     await apply_held_update(deps, actor=actor, agent_id=agent_id, skill_id="sh_skill_1")
     assert [p.version for p in await _pins(db_session_factory, actor, agent_id)] == ["2"]
     assert requests == []
+    attached = await SelfHostedTarget(db_session_factory, client).attached(mirror)
+    assert [a.agent_id for a in attached] == [agent_id], "one target lists the record"
