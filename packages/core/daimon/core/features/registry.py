@@ -974,8 +974,9 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment",),
         binds="turn",
         doc=(
-            "On an OpenAI, Gemini or self-hosted agent, a tool that needs approval posts an "
-            "Approve card and runs once the person presses it. Off refuses them there."
+            "On an OpenAI or Gemini agent, a tool needing approval posts an Approve card; "
+            "Off refuses it. Self-hosted agents always ask; Off refuses only relayed connector "
+            "asks."
         ),
         platforms=_CALL_GATE_PLATFORMS,
         authority=_ADMIN,

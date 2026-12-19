@@ -20,9 +20,9 @@ in one conversation.
 | Memory across replies | Yes | Through Daimon, needs an Anthropic key | Through Daimon, needs an Anthropic key | Through Daimon, in Daimon's own database |
 | Memory and web fetch with nobody in the conversation | Only where the routine's sandbox tools are on | Same | Same | Same |
 | Web fetch | Yes | Through Daimon | Through Daimon | Through Daimon |
-| Web search | Yes | Yes | Yes, through Google Search | Where the model's gateway has a search tool, which the model lists show; Daimon runs none of its own; unattended, only in routines with sandbox tools |
+| Web search | Yes | Yes | Yes, through Google Search | Where the gateway has a search tool, as the model list shows; Daimon runs none; unattended, only in routines with sandbox tools |
 | Output files | Yes | Yes | Yes | Yes, from harness 0.2.0 |
-| Watches a shared video | No, it gets the link | No, it gets the link | Yes, up to 14 MB a message, from Discord, Slack, Teams, the web chat and from another agent | If the model lists video, as on Gemini |
+| Watches a shared video | No, it gets the link | No, it gets the link | Yes, up to 14 MB a message, from Discord, Slack, Teams, the web chat or another agent | If the model lists video, as on Gemini |
 | [Eval sandboxes](evals.md#sandboxes) | Yes | Yes | Yes | Yes |
 | A message sent while it replies | Waits for the next reply | Waits for the next reply | Waits for the next reply | Its asker's is taken into the reply with its files, marked 👀 |
 | Reasoning effort | Yes | Low, medium, high | None | Low, medium, high, if the model lists it |
@@ -36,8 +36,7 @@ A provider that cannot meet a channel's requirements refuses the reply.
 
 Anthropic's built-in Word, PowerPoint, Excel and PDF skills run only on Anthropic.
 An OpenAI, Gemini or self-hosted agent that has them gets short open equivalents
-(`defaults/skills/open-*`, built on python-docx, python-pptx, openpyxl, pypdf,
-pdfplumber and reportlab) instead.
+(`defaults/skills/open-*`) instead.
 
 <a id="what-is-not-supported-yet"></a>
 
@@ -128,7 +127,7 @@ OpenAI, Gemini or the default self-hosted model keeps the agent's name, owner,
 channels and rules. Custom and office skills come along; others are named. `--to
 anthropic` makes it a Claude agent again with the same owner, threads,
 routines, settings and grants. Memory moves only to or from self-hosted; the
-receipt names it. Both are safe to re-run, and refused while the agent has
+receipt names it. Both are safe to re-run, refused while the agent has
 queued wakes, pending approvals or running jobs.
 
 ## Run without an Anthropic key
@@ -168,7 +167,8 @@ OpenAI and Gemini memory shows as needing setup.
   call runs once. An unattended reply runs only what its rules allow. An agent's
   `ask` and channel tool rules use the same card, and a built-in tool a channel
   or thread switches off leaves the reply. Turn the card off with the
-  `host_call_gate` feature; an `ask` rule then refuses the call.
+  `host_call_gate` feature; OpenAI and Gemini then refuse an `ask` rule's call.
+  Self-hosted still asks.
 - **Copies of itself.** `ask_helper` with `self` starts a copy per ask; a
   self-hosted reply runs them as its [workers](helpers.md#run-helpers-in-parallel).
 - **Effort.** OpenAI takes low, medium or high, kept with the model or set for one

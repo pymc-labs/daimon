@@ -81,6 +81,7 @@ from pydantic import (
 )
 
 if TYPE_CHECKING:
+    from daimon.core.config import Settings
     from daimon.core.neutral_resources import NeutralResourceHost
     from daimon.core.stores.domain import (
         BackendAgent,
@@ -467,6 +468,24 @@ async def capture_preparation_source(
     )
     mark("capabilities")
     return captured
+
+
+def asks_before_gated_calls(
+    provider: str, settings: Settings | None, request: ProviderPreparationRequest
+) -> bool:
+    """Whether a gated Daimon tool call gets an Approve card on this turn.
+
+    The self-hosted loop asks itself, as on Claude, whatever `host_call_gate` says. On OpenAI
+    and Gemini the card needs the switch on for every platform the agent answers on.
+    """
+    from daimon.core.features.snapshot import deployment_on_everywhere
+
+    return provider == LOOP.provider or (
+        settings is not None
+        and deployment_on_everywhere(
+            settings, "host_call_gate", request.answers_on or (request.platform,)
+        )
+    )
 
 
 def carries_caller_resources(request: ProviderPreparationRequest, preview: bool) -> bool:
@@ -896,13 +915,7 @@ async def _capture_source_capabilities(
                 # An agent marked isolated has no Daimon tools, as Claude hides its server;
                 # its own memory stays, as Claude mounts the store (`SessionToolset`).
                 hidden = hidden | (catalogue - set(HOST_MEMORY_TOOLS))
-            # The self-hosted loop asks before a gated call itself, as on Claude.
-            if profile.provider == LOOP.provider or (
-                settings is not None
-                and deployment_on_everywhere(
-                    settings, "host_call_gate", request.answers_on or (request.platform,)
-                )
-            ):
+            if asks_before_gated_calls(profile.provider, settings, request):
                 carded |= gated
             permissions = {
                 # A carded tool runs (Daimon posts its card) unless the agent
