@@ -1145,6 +1145,7 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
         "watch_credentials": "owner_account_id FK cascade; watches.delete_for_account deletes keys",
         "selfhosted_resource_operations": "account UUID stored as account_id text",
         "long_job": "accounts.id FK cascade; cancellation audit cascades from the job",
+        "agent_chat_conversation": "accounts.id FK cascade; its charts are swept once no conversation holds them",
         "neutral_agent_revisions": "accounts.delete_account deletes rows (no FK)",
         "neutral_skill_versions": "accounts.delete_account deletes rows (no FK)",
         # Keyed to the asker: a shared thread's framing quoting another participant
