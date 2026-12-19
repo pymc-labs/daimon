@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import functools
 import uuid
 from collections.abc import Awaitable, Callable
 from urllib.parse import urlsplit
@@ -32,7 +33,7 @@ from daimon.core.mcp_oauth.flow import (
 )
 from daimon.core.mcp_oauth.models import ClientRegistration, TokenResponse
 from daimon.core.mcp_server_url import same_mcp_url
-from daimon.core.session_exit import preserving, release_failed
+from daimon.core.session_exit import finish_door_recovery, is_protected
 from daimon.core.stores import agent_mcp_credentials as agent_tokens_store
 from daimon.core.stores import connector_tokens as store
 from daimon.core.stores.domain import ConnectorTokenRow, McpOAuthFlowRow
@@ -259,64 +260,147 @@ async def refresh_connector_token(
     if row is None or row.refresh_owner != "daimon" or row.refresh_token_encrypted is None:
         raise ConnectorReconnectRequiredError("the connector grant cannot be refreshed")
     now = clock()
-    async with session_factory() as session, session.begin():
-        claim = await store.claim_refresh(
+    read_at = row.updated_at
+
+    async def take_claim(session: AsyncSession) -> ConnectorTokenRow | None:
+        return await store.claim_refresh(
             session,
             tenant_id=tenant_id,
             token_id=token_id,
-            read_at=row.updated_at,
+            read_at=read_at,
             stale_before=now - REFRESH_LEASE,
             now=now,
         )
+
+    claim: ConnectorTokenRow | None = None
+    if is_protected(session_factory):
+        try:
+            async with session_factory() as session, session.begin():
+                claim = await take_claim(session)
+        except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+            if claim is not None:
+                await finish_door_recovery(
+                    session_factory,
+                    functools.partial(
+                        _release_interrupted_claim, session_factory, claim, clock=clock
+                    ),
+                )
+            raise
+    else:
+        async with session_factory() as session, session.begin():
+            claim = await take_claim(session)
+
     if claim is None:
         return await _await_other_refresh(
             session_factory, row, tenant_id=tenant_id, clock=clock, sleep=sleep, wait_s=wait_s
         )
-    try:
-        tokens = await _request_refresh(claim, fernet=fernet, http_factory=http_factory)
-    except McpOAuthTokenRefusedError as err:
-        if release_failed(session_factory):
-            raise
-        with preserving(session_factory):
-            if err.error_code != "invalid_grant":
-                await _release(session_factory, claim, clock=clock)
-                raise
-            async with session_factory() as session, session.begin():
-                await store.delete_connector_token(
-                    session, tenant_id=tenant_id, token_id=token_id, read_at=claim.updated_at
+    held = claim
+
+    async def delete_refused() -> None:
+        async with session_factory() as session, session.begin():
+            await store.delete_connector_token(
+                session,
+                tenant_id=tenant_id,
+                token_id=token_id,
+                read_at=held.updated_at,
+            )
+
+    async def release_claim() -> None:
+        await _release(session_factory, held, clock=clock)
+
+    async def finish_claim(action: Callable[[], Awaitable[None]]) -> None:
+        async def perform() -> None:
+            try:
+                await action()
+            except Exception as error:
+                _log.warning(
+                    "connector_token.refresh_failed",
+                    token_id=str(held.id),
+                    error_type=type(error).__name__,
                 )
-        raise ConnectorReconnectRequiredError("the server refused the grant") from err
-    except BaseException:
-        if release_failed(session_factory):
-            raise
-        with preserving(session_factory):
-            await _release(session_factory, claim, clock=clock)
+
+        await finish_door_recovery(session_factory, perform)
+
+    try:
+        tokens = await _request_refresh(held, fernet=fernet, http_factory=http_factory)
+    except McpOAuthTokenRefusedError as err:
+        if err.error_code == "invalid_grant":
+            if is_protected(session_factory):
+                await finish_claim(delete_refused)
+            else:
+                await delete_refused()
+            raise ConnectorReconnectRequiredError("the server refused the grant") from err
+
+        if is_protected(session_factory):
+            await finish_claim(release_claim)
+        else:
+            await release_claim()
         raise
-    assert claim.refresh_token_encrypted is not None  # checked on the row it claimed
+    except BaseException:
+        if is_protected(session_factory):
+            await finish_claim(release_claim)
+        else:
+            await release_claim()
+        raise
+    assert held.refresh_token_encrypted is not None  # checked on the row it claimed
     now = clock()
-    async with session_factory() as session, session.begin():
-        written = await store.update_refreshed_token(
+
+    async def replace_token(session: AsyncSession) -> ConnectorTokenRow | None:
+        assert held.refresh_token_encrypted is not None
+        return await store.update_refreshed_token(
             session,
             tenant_id=tenant_id,
             token_id=token_id,
-            read_at=claim.updated_at,
+            read_at=held.updated_at,
             access_token_encrypted=encrypt_token(fernet, tokens.access_token),
             refresh_token_encrypted=(
                 encrypt_token(fernet, tokens.refresh_token)
                 if tokens.refresh_token
-                else claim.refresh_token_encrypted
+                else held.refresh_token_encrypted
             ),
-            scope=tokens.scope or claim.scope,
+            scope=tokens.scope or held.scope,
             expires_at=_expiry(tokens, now),
             now=now,
         )
-        if written is None:  # a reconnect or disconnect landed meanwhile; it wins
-            written = await store.get_connector_token_by_id(
-                session, tenant_id=tenant_id, token_id=token_id
-            )
+
+    written: ConnectorTokenRow | None = None
+    if is_protected(session_factory):
+        try:
+            async with session_factory() as session, session.begin():
+                written = await replace_token(session)
+                if written is None:
+                    claim = None
+                    written = await store.get_connector_token_by_id(
+                        session, tenant_id=tenant_id, token_id=token_id
+                    )
+        except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+            if claim is not None and written is None:
+                await finish_claim(release_claim)
+            raise
+    else:
+        async with session_factory() as session, session.begin():
+            written = await replace_token(session)
+            if written is None:
+                written = await store.get_connector_token_by_id(
+                    session, tenant_id=tenant_id, token_id=token_id
+                )
+
     if written is None:
         raise ConnectorReconnectRequiredError("the connector grant was removed")
     return written
+
+
+async def _release_interrupted_claim(
+    session_factory: async_sessionmaker[AsyncSession], claim: ConnectorTokenRow, *, clock: Clock
+) -> None:
+    try:
+        await _release(session_factory, claim, clock=clock)
+    except Exception as error:
+        _log.warning(
+            "connector_token.refresh_failed",
+            token_id=str(claim.id),
+            error_type=type(error).__name__,
+        )
 
 
 async def _release(
