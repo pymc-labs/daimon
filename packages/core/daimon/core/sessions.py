@@ -128,6 +128,7 @@ from daimon.core.session_exit import (
     check_release,
     creation_sessions,
     finish_door_recovery,
+    is_protected,
     ordinary_factory,
     preserving,
 )
@@ -318,7 +319,10 @@ async def _open_github_router(
                     dt.datetime.now(dt.UTC) + github_router_sessions.GITHUB_ROUTER_SESSION_TTL
                 ),
             )
-        record_id = record.id
+            if is_protected(session_factory):
+                record_id = record.id
+        if not is_protected(session_factory):
+            record_id = record.id
         await add_github_router_credential(
             anthropic,
             vault_id=vault_id,
@@ -326,6 +330,13 @@ async def _open_github_router(
             bearer=bearer,
             scope=scope,
         )
+    except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+        if is_protected(session_factory) and record_id is not None:
+            await finish_door_recovery(
+                session_factory,
+                functools.partial(_close_github_router_session, session_factory, record_id),
+            )
+        raise
     except Exception as exc:
         _log.warning(
             "session.github_router_unavailable",
@@ -334,8 +345,14 @@ async def _open_github_router(
             error_type=type(exc).__name__,
         )
         if record_id is not None:
-            with preserving(session_factory):
-                await _close_github_router_session(session_factory, record_id)
+            if is_protected(session_factory):
+                await finish_door_recovery(
+                    session_factory,
+                    functools.partial(_close_github_router_session, session_factory, record_id),
+                )
+            else:
+                with preserving(session_factory):
+                    await _close_github_router_session(session_factory, record_id)
         return None
     return record_id
 

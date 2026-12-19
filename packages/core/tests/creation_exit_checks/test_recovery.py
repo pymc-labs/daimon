@@ -43,6 +43,7 @@ from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn.admission import Admission
 from daimon.testing.builders import plain_turn_deps
 from daimon.testing.crypto import make_fernet
+from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.shared_helpers import vault_obj
@@ -56,6 +57,7 @@ from ..github_app_setup import seed_app_permission_groups
 from .evidence import (
     assert_permanent,
     baseline,
+    join,
     observe,
     retire_stranded_record,
     select_fresh,
@@ -328,6 +330,309 @@ async def test_masked_release_failure_stops_recovery(bounded_engine, record_prop
     assert len(actions) == 1
 
 
+async def app_creator_args(source):
+    tenant, agent_id = await seed_app_permission_groups(source)
+    async with source.begin() as setup:
+        tenant_row = await get_tenant(setup, tenant)
+        assert tenant_row is not None
+        account_id = (await make_account(setup, tenant=tenant_row)).id
+    return {
+        "tenant_id": tenant,
+        "agent_uuid": agent_id,
+        "account_id": account_id,
+        "fernet": make_fernet(),
+        "mcp_settings": McpSettings(
+            public_url=HttpUrl("https://example.test/mcp"), jwt_secret=SecretStr("x" * 32)
+        ),
+        "github_mcp_router": True,
+    }
+
+
+@pytest.fixture
+def app_creation_script(bounded_engine, monkeypatch):
+    from mux.testing.isolated_sdk import build_async_anthropic
+
+    source = async_sessionmaker(bounded_engine)
+    requests, archives, accepted, chat_jtis = [], [], [], []
+    public_url = "https://example.test/mcp"
+    router_url = github_router_url(public_url)
+    vault = vault_obj("vlt_test", "example", "2026-04-24T00:00:00Z")
+
+    async def run(args, at_request, *, stale=False, reject=False):
+        async def http(request):
+            method, path = request.method, request.url.path
+            requests.append((method, path))
+            if (method, path) == ("POST", "/v1/vaults"):
+                return httpx.Response(200, json=vault)
+            if path == "/v1/vaults/vlt_test/archive" and method == "POST":
+                await at_request("archive")
+                archives.append(path)
+                return httpx.Response(200, json=vault)
+            credential = {
+                "id": "vcrd_test",
+                "type": "credential",
+                "vault_id": "vlt_test",
+                "auth": {"type": "static_bearer", "mcp_server_url": router_url},
+                "created_at": "2026-04-24T00:00:00Z",
+                "archived_at": None,
+                "metadata": {},
+            }
+            if path == "/v1/vaults/vlt_test/credentials":
+                if method == "GET":
+                    await at_request("listing")
+                    return httpx.Response(
+                        200, json={"data": [credential] if stale else [], "next_page": None}
+                    )
+                assert method == "POST"
+                payload = json.loads(request.content)
+                url = payload["auth"]["mcp_server_url"]
+                if url == router_url:
+                    if reject:
+                        return httpx.Response(400, json={"error": {"message": "refused"}})
+                    accepted.append(path)
+                    await at_request("accepted_post")
+                else:
+                    assert url == public_url
+                    chat_jtis.append(uuid.UUID(payload["metadata"]["daimon_chat_jti"]))
+                    await at_request("chat_post")
+                credential["auth"]["mcp_server_url"] = url
+                return httpx.Response(200, json=credential)
+            if (method, path) == ("DELETE", "/v1/vaults/vlt_test/credentials/vcrd_test"):
+                await at_request("stale_delete")
+                return httpx.Response(200, json={"id": "vcrd_test", "type": "credential_deleted"})
+            pytest.fail(f"unexpected provider request {method} {path}")
+
+        async def app_mode(*args, **kwargs):
+            return True
+
+        monkeypatch.setattr(sessions, "_session_app_mode", app_mode)
+        agent = ma_agent(
+            mcp_servers=[{"name": "github", "type": "url", "url": GITHUB_COPILOT_MCP_URL}]
+        )
+        with creation_sessions(source) as guarded:
+            async with build_async_anthropic(
+                transport=httpx.MockTransport(http),
+                api_key="test",
+                base_url="https://example.test",
+                headers={},
+                max_retries=0,
+            ) as client:
+                await sessions.create_session(
+                    client,
+                    agent=agent,
+                    environment=ma_environment(),
+                    session_factory=guarded,
+                    tool_safety=OPEN_TOOL_SAFETY,
+                    **args,
+                )
+
+    return source, run, requests, archives, accepted, chat_jtis
+
+
+class HeldOperation:
+    def __init__(self):
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.cancelled = asyncio.Event()
+        self.interruption = None
+
+    async def hold(self):
+        self.entered.set()
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError as error:
+            self.interruption = error
+            self.cancelled.set()
+            raise
+
+
+async def wait_for_event_or_caller(event, caller):
+    waiter = asyncio.create_task(event.wait())
+    try:
+        async with asyncio.timeout(2):
+            await asyncio.wait((waiter, caller), return_when=asyncio.FIRST_COMPLETED)
+        return event.is_set()
+    finally:
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+
+
+@pytest.mark.parametrize("bounded_engine", [1], indirect=True)
+@pytest.mark.parametrize(
+    ("point", "interrupt"),
+    [
+        pytest.param(point, interrupt, id=f"{point}-{interrupt.__name__}")
+        for point in ("before_commit", "after_commit", "session_close")
+        for interrupt in (asyncio.CancelledError, KeyboardInterrupt, SystemExit)
+    ]
+    + [
+        ("listing", asyncio.CancelledError),
+        ("stale_delete", asyncio.CancelledError),
+        ("accepted_post", asyncio.CancelledError),
+        ("rejected_post", asyncio.CancelledError),
+        ("failed_exit", None),
+    ],
+)
+async def test_protected_router_open_cancellation_closes_committed_record(
+    bounded_engine, monkeypatch, app_creation_script, point, interrupt
+):
+    source, create_session, requests, archives, accepted, _ = app_creation_script
+    args = await app_creator_args(source)
+    original_create = github_router_sessions.create
+    async with source.begin() as db:
+        unrelated, _ = await original_create(
+            db,
+            tenant_id=args["tenant_id"],
+            agent_id=args["agent_uuid"],
+            account_id=args["account_id"],
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+    routers, closes = [], []
+    router_db = None
+    router_transaction_finished = False
+    original_exit = AsyncSessionTransaction.__aexit__
+    original_close = AsyncSession.close
+    close_local = github_router_sessions.close_local
+    first, cleanup = HeldOperation(), HeldOperation()
+    fault = ExitFault("router transaction exit")
+    injected = interrupt("first") if interrupt is not None else None
+    deferred = asyncio.Event()
+    delivered = []
+    shield = asyncio.shield
+    caller = None
+
+    async def capture(db, **kwargs):
+        nonlocal router_db
+        result = await original_create(db, **kwargs)
+        router_db = db
+        routers.append(result)
+        return result
+
+    async def transaction_exit(transaction, *triple):
+        nonlocal router_transaction_finished
+        matches = transaction.session is router_db
+        if matches and point == "before_commit":
+            await first.hold()
+        await original_exit(transaction, *triple)
+        if matches and point == "after_commit":
+            await first.hold()
+        if matches:
+            router_transaction_finished = True
+        if matches and point == "failed_exit":
+            raise fault
+
+    async def session_close(db):
+        await original_close(db)
+        if db is router_db and point == "session_close":
+            await first.hold()
+
+    async def close_router(db, *, router_session_id):
+        closes.append(router_session_id)
+        await close_local(db, router_session_id=router_session_id)
+        if point != "rejected_post":
+            await cleanup.hold()
+        else:
+            await first.hold()
+
+    async def at_request(name):
+        if name == point:
+            await first.hold()
+
+    async def intercept(awaitable):
+        try:
+            if (
+                asyncio.current_task() is caller
+                and point in {"before_commit", "after_commit", "session_close"}
+                and router_db is not None
+                and (point != "session_close" or router_transaction_finished)
+                and not first.release.is_set()
+                and not deferred.is_set()
+                and interrupt is not asyncio.CancelledError
+            ):
+                await first.entered.wait()
+                deferred.set()
+                raise injected
+            return await shield(awaitable)
+        except asyncio.CancelledError as error:
+            if asyncio.current_task() is caller:
+                delivered.append(error)
+                deferred.set()
+            raise
+
+    monkeypatch.setattr(github_router_sessions, "create", capture)
+    monkeypatch.setattr(github_router_sessions, "close_local", close_router)
+    monkeypatch.setattr(AsyncSessionTransaction, "__aexit__", transaction_exit)
+    monkeypatch.setattr(AsyncSession, "close", session_close)
+    monkeypatch.setattr(asyncio, "shield", intercept)
+
+    async def invoke():
+        try:
+            await create_session(
+                args, at_request, stale=point == "stale_delete", reject=point == "rejected_post"
+            )
+        except (asyncio.CancelledError, KeyboardInterrupt, SystemExit, ExitFault) as error:
+            return error
+        pytest.fail("creation returned")
+
+    caller = asyncio.create_task(invoke())
+    if point == "failed_exit":
+        assert await join(caller) is fault
+    else:
+        try:
+            assert await wait_for_event_or_caller(first.entered, caller)
+            if interrupt is asyncio.CancelledError:
+                assert caller.cancel("first")
+            if point in {"before_commit", "after_commit", "session_close", "rejected_post"}:
+                deferred_or_cancelled = await wait_for_event_or_caller(deferred, caller)
+                assert deferred_or_cancelled, "the held database operation received cancellation"
+                assert not first.cancelled.is_set()
+            first.release.set()
+            if point != "rejected_post" and await wait_for_event_or_caller(cleanup.entered, caller):
+                deferred.clear()
+                assert caller.cancel("second")
+                assert await wait_for_event_or_caller(deferred, caller), (
+                    "the compensating SQL received cancellation"
+                )
+                assert not cleanup.cancelled.is_set()
+                assert not caller.done()
+                assert archives == []
+        finally:
+            first.release.set()
+            cleanup.release.set()
+            error = await join(caller)
+        assert isinstance(error, interrupt)
+        if injected is not None and interrupt is not asyncio.CancelledError:
+            assert error is injected
+        elif first.interruption is not None:
+            assert error is first.interruption
+        else:
+            assert error is delivered[0]
+
+    ((created, bearer),) = routers
+    observer = sibling_nullpool_engine(bounded_engine)
+    try:
+        async with async_sessionmaker(observer)() as db:
+            row = await github_router_sessions.get(db, router_session_id=created.id)
+            assert row is not None
+            if point == "accepted_post":
+                assert await github_router_sessions.verify(db, bearer=bearer) is None
+            assert (row.closed_at is None) is (point == "failed_exit"), (
+                "the committed router's close state differs from the exit outcome"
+            )
+            other = await github_router_sessions.get(db, router_session_id=unrelated.id)
+            assert other == unrelated
+    finally:
+        await observer.dispose()
+    assert ("POST", "/v1/sessions") not in requests
+    if point == "failed_exit":
+        assert closes == [] and archives == [] and accepted == []
+        assert ("GET", "/v1/vaults/vlt_test/credentials") not in requests
+    else:
+        assert closes == [created.id]
+        assert archives == ["/v1/vaults/vlt_test/archive"]
+    assert len(accepted) == int(point == "accepted_post")
+
+
 @pytest.mark.parametrize("bounded_engine", [1], indirect=True)
 @pytest.mark.parametrize("mode", ["app_vault", "relay_vault"])
 async def test_vault_recovery_does_not_archive_after_failed_release(
@@ -579,19 +884,9 @@ async def exercise_registration(
             tenant = (await make_tenant(setup)).id
         agent_id = uuid.UUID(int=42)
     else:
-        tenant, agent_id = await seed_app_permission_groups(source)
-        async with source.begin() as setup:
-            tenant_row = await get_tenant(setup, tenant)
-            assert tenant_row is not None, "the seeded App grant must have a tenant"
-            account_id = (await make_account(setup, tenant=tenant_row)).id
-        creator_args = {
-            "account_id": account_id,
-            "fernet": make_fernet(),
-            "mcp_settings": McpSettings(
-                public_url=HttpUrl("https://example.test/mcp"), jwt_secret=SecretStr("x" * 32)
-            ),
-            "github_mcp_router": True,
-        }
+        creator_args = await app_creator_args(source)
+        tenant = creator_args.pop("tenant_id")
+        agent_id = creator_args.pop("agent_uuid")
     boundary = ExitStack()
     guarded = boundary.enter_context(creation_sessions(source)) if public_exit else protect(source)
     fault = ExitFault("App registration exit" if preparation_error is None else "router close exit")

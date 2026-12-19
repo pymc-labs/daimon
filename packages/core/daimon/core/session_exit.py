@@ -325,6 +325,10 @@ def protect(sessions: Sessions) -> Sessions:
     return _Factory(sessions, _State())
 
 
+def is_protected(sessions: Sessions | None) -> bool:
+    return isinstance(sessions, _Factory)
+
+
 def release_failed(sessions: Sessions | None) -> bool:
     return isinstance(sessions, _Factory) and sessions.state.failed
 
