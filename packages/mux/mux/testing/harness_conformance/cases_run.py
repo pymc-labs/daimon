@@ -36,6 +36,32 @@ def ended_data(events: list[Event]) -> dict[str, JsonValue]:
     return dict(events[-1].data)
 
 
+async def billed_by_estimate(ctx: CaseContext, start: Event) -> None:
+    """An unfinished request whose start recorded ``estimated_input_tokens`` is billed: once, by
+    that estimate, or by it and then one measured record where the fake gateway holds generations
+    to look up. The usage may land after ``turn_ended``, so it is awaited."""
+    sent, request_id = start.data.get("estimated_input_tokens"), start.data["request_id"]
+    if sent is None:
+        return
+
+    def billed(events: list[Event]) -> list[dict[str, JsonValue]]:
+        return [e.data for e in events if e.type == "usage" and e.data["request_id"] == request_id]
+
+    events = await ctx.client.wait_for(
+        ctx.session_id, start.turn_id, lambda seen: bool(billed(seen)), what="the estimate"
+    )
+    first, *rest = usage = billed(events)
+    check(
+        first.get("estimated") is True and first["input_tokens"] == sent,
+        f"not billed by its estimate of {sent} input tokens: {usage}",
+    )
+    lookup = bool(ctx.target.model.generations) and len(rest) == 1
+    check(
+        not rest or (lookup and rest[0].get("estimated") is not True),
+        f"billed more than its estimate: {usage}",
+    )
+
+
 async def start_slow_turn(
     ctx: CaseContext, seconds: int, *more: Step, open_events: bool = False
 ) -> TurnRequest:
@@ -126,7 +152,8 @@ async def steer_restart(ctx: CaseContext) -> None:
 
 async def deadline(ctx: CaseContext) -> None:
     """A turn past its deadline ends as interrupted, and the unfinished request is reported:
-    ``usage_unavailable``, then at most its estimate, never a measured usage."""
+    ``usage_unavailable``, then at most its estimate (surely when its start recorded one), never
+    a measured usage."""
     ctx.script(say("never delivered", delay_s=60))
     request = ctx.turn_request(deadline_s=2)
     await ctx.start(request)
@@ -146,6 +173,7 @@ async def deadline(ctx: CaseContext) -> None:
         ),
         f"an unfinished request has a measured or second usage: {[e.data for e in usage]}",
     )
+    await billed_by_estimate(ctx, start)
 
 
 async def command_limit(ctx: CaseContext) -> None:

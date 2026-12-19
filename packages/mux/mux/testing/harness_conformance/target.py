@@ -28,6 +28,8 @@ from .client import HarnessClient
 class ModelScripter(Protocol):
     """The fake model as the kit drives it; ``FakeModelServer`` satisfies this."""
 
+    generations: dict[str, dict[str, Any]]  # what its gateway answers a usage lookup with
+
     def script(self, steps: Sequence[Step], *, conversation: str = ...) -> None: ...
 
     def requests_for(self, conversation: str | None = None) -> list[RecordedRequest]: ...

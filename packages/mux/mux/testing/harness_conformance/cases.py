@@ -26,6 +26,7 @@ from ..fake_model_server.runner import serve_app
 from .cases_input import file_part, isolation, keys_file, search_tools
 from .cases_options import capabilities, effort, qualified_model, usage_cost, web_search
 from .cases_run import (
+    billed_by_estimate,
     budget,
     command_limit,
     deadline,
@@ -366,8 +367,8 @@ async def usage_per_model_request(ctx: CaseContext) -> None:
 
 async def _broken_stream(ctx: CaseContext, shape: Shape) -> None:
     """A stream that breaks after its content, with no usage, is never billed as measured: it
-    ends as ``usage_unavailable``, then is billed once at most, by its estimate, and the turn
-    only completes on a request that did end."""
+    ends as ``usage_unavailable``, then is billed once at most, by its estimate (once surely when
+    its start recorded one), and the turn only completes on a request that did end."""
     ctx.script(say("half an answer", shape=shape), say("second try"))
     run = await ctx.run_turn()
     starts = [str(e.data["request_id"]) for e in run.of("model_request_started")]
@@ -388,6 +389,7 @@ async def _broken_stream(ctx: CaseContext, shape: Shape) -> None:
         broken is None or broken.data.get("estimated") is True,
         f"the {shape} stream was billed as measured: {broken}",
     )
+    await billed_by_estimate(ctx, run.of("model_request_started")[0])
     if run.outcome == "completed":
         text = text_of(run.of("agent_message")[-1].data)
         check(len(starts) == 2 and "second try" in text, f"completed on the {shape} stream")
