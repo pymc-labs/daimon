@@ -8,7 +8,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator
+from decimal import Decimal
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -754,3 +756,124 @@ async def test_a_steered_message_with_a_file_carries_its_link(
     assert taken.text.endswith("see this")
     assert "https://mcp.example/slack/file/" in taken.text
     assert [f.name for f in taken.files] == ["notes.txt"]
+
+
+async def test_a_private_chat_agent_that_is_not_self_hosted_is_told_of_the_file(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Through the real core on a Managed Agents agent, the model's message carries the link."""
+    from daimon.core.membership import CachedMembershipResolver, Membership
+    from daimon.core.stores.direct_messages import set_dm_agent_name
+    from daimon.testing.builders import plain_turn_deps
+    from daimon.testing.factories import (
+        make_ledger_entry,
+        make_platform_principal,
+        make_tenant_config,
+    )
+    from daimon.testing.ma import resolved_agent_env_router
+    from daimon.testing.ma_models import ma_agent, ma_environment
+    from daimon.testing.turn_router import turn_events
+    from mux.testing.drivers.anthropic.ma import (
+        build_fake_anthropic,
+        json_body,
+        list_response,
+        make_fake_memory_store_handler,
+        send_events_response,
+        sse_response,
+    )
+    from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
+
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform="slack", workspace_id=_TEAM)
+        await make_tenant_config(
+            session, tenant=tenant, agent_name="daimon", environment_name="default"
+        )
+        await make_ledger_entry(session, tenant=tenant, delta_usd=Decimal("10"))
+        member = await make_platform_principal(
+            session, platform="slack", external_id="U1", tenant=tenant
+        )
+        await _dm_conversation(
+            session, tenant=tenant, account_id=member.account_id, route_key=f"{_TEAM}:D_FILES"
+        )
+        await set_dm_agent_name(session, tenant_id=tenant.id, agent_name="daimon")
+    router = resolved_agent_env_router(
+        ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id),
+        ma_environment(id="env_1", name="default", tenant_id=tenant.id),
+    )
+    router.add("POST", r"/v1/memory_stores", lambda r, _m: make_fake_memory_store_handler()(r))
+    sent: list[dict[str, Any]] = []
+
+    def create(request: httpx.Request, _m: object) -> httpx.Response:
+        body = json_body(request)
+        row = ma_session(
+            id="sess_1",
+            agent=ma_session_agent(id=body["agent"], name="daimon"),
+            environment_id=body["environment_id"],
+            resources=body.get("resources", ()),
+        )
+        return httpx.Response(200, json=row.model_dump(mode="json"))
+
+    def events(request: httpx.Request, _m: object) -> httpx.Response:
+        sent.append(json_body(request))
+        return send_events_response()
+
+    router.add("POST", r"/v1/sessions", create)
+    router.add("GET", r"/v1/sessions/sess_1", create)
+    router.add("POST", r"/v1/sessions/sess_1/events", events)
+    router.add(
+        "GET", r"/v1/sessions/sess_1/events/stream", lambda _r, _m: sse_response(turn_events())
+    )
+    router.add("GET", r"/v1/sessions/sess_1/events", lambda _r, _m: list_response([]))
+    deps = plain_turn_deps(
+        build_fake_anthropic(router.dispatch),
+        db_session_factory,
+        defaults_root=tmp_path,
+        membership_resolver=CachedMembershipResolver(
+            AsyncMock(return_value=Membership(is_member=True))
+        ),
+    )
+    client = MagicMock()
+    client.token = "xoxb-test"
+    client.reactions_add = client.reactions_remove = AsyncMock()
+    client.chat_postMessage = AsyncMock(return_value={"ok": True, "ts": "5.1"})
+    monkeypatch.setattr(dm_module, "resolve_web_client", AsyncMock(return_value=client))
+    monkeypatch.setattr(dm_module, "_live_role", AsyncMock(return_value=Role.USER))
+    monkeypatch.setattr(dm_module, "require_dm_delivery", AsyncMock())
+    runtime = MagicMock()
+    runtime.dm_bursts = new_dm_bursts()
+    runtime.sessionmaker = db_session_factory
+    runtime.turn_deps = deps
+    runtime.settings.mcp.app_root_url = "https://mcp.example"
+    runtime.settings.mcp.jwt_secret = SecretStr("secret")
+    await dm_module.handle_direct_message(
+        runtime,
+        {
+            "type": "message",
+            "channel_type": "im",
+            "channel": "D_FILES",
+            "user": "U1",
+            "ts": "4.1",
+            "text": "read this",
+            "files": [
+                {
+                    "id": "F9",
+                    "name": "notes.txt",
+                    "mimetype": "text/plain",
+                    "size": 4,
+                    "url_private": "https://files.slack.example/notes.txt",
+                }
+            ],
+        },
+        team_id=_TEAM,
+    )
+    texts = [
+        block["text"]
+        for body in sent
+        for event in body["events"]
+        for block in event.get("content", ())
+    ]
+    assert any(
+        "[attachment] `notes.txt`" in t and "https://mcp.example/slack/file/" in t for t in texts
+    ), texts
