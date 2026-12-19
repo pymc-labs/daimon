@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from secrets import randbits
@@ -18,6 +19,7 @@ from daimon.core.config import McpSettings
 from daimon.core.stores.discord_gateway_lease import GatewayLease
 from daimon.core.stores.worker_ownership import OWNER_LOSS_GRACE_S
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
+from daimon.testing.db import wipe_schema
 from daimon.testing.discord_builders import discord_runtime
 from discord.ext import commands
 from sqlalchemy import text
@@ -27,9 +29,10 @@ from .harness import make_bot
 
 
 @pytest.fixture
-def lock_key() -> int:
+async def lock_key(db_clean: None, db_engine: AsyncEngine, db_schema: str) -> AsyncIterator[int]:
     """Advisory locks are database-wide, even with separate xdist schemas."""
-    return randbits(30)
+    yield randbits(30)
+    await wipe_schema(db_engine, db_schema)
 
 
 @asynccontextmanager
@@ -68,18 +71,9 @@ async def _lock_granted(engine: AsyncEngine, lock_key: int) -> bool:
         )
 
 
-async def _reset(engine: AsyncEngine) -> None:
-    async with async_sessionmaker(engine)() as session:
-        await session.execute(text("DELETE FROM discord_gateway_lease"))
-        # Earlier tests that fail-stop leave heartbeats behind, as production does.
-        await session.execute(text("DELETE FROM discord_worker_heartbeats"))
-        await session.commit()
-
-
 async def test_first_process_takes_the_lease_immediately(
     db_nullpool_engine: AsyncEngine, lock_key: int
 ) -> None:
-    await _reset(db_nullpool_engine)
     async with _process(db_nullpool_engine, lock_key) as (lease, _):
         waited_ms = await asyncio.wait_for(lease.acquire(asyncio.Event()), timeout=3)
         assert waited_ms < 1000
@@ -97,7 +91,6 @@ async def test_first_process_takes_the_lease_immediately(
 async def test_second_process_waits_for_a_clean_release_then_goes_at_once(
     db_nullpool_engine: AsyncEngine, lock_key: int
 ) -> None:
-    await _reset(db_nullpool_engine)
     async with (
         _process(db_nullpool_engine, lock_key) as (old, _),
         _process(db_nullpool_engine, lock_key) as (new, _),
@@ -122,7 +115,6 @@ async def test_second_process_waits_for_a_clean_release_then_goes_at_once(
 async def test_unclean_holder_loss_makes_the_successor_wait_for_liveness_to_expire(
     db_nullpool_engine: AsyncEngine, lock_key: int
 ) -> None:
-    await _reset(db_nullpool_engine)
     dead_key = randbits(30)
     factory = async_sessionmaker(db_nullpool_engine)
     async with factory() as session:
@@ -170,7 +162,6 @@ async def test_unclean_holder_loss_makes_the_successor_wait_for_liveness_to_expi
 async def test_cancelled_wait_leaves_the_lease_alone(
     db_nullpool_engine: AsyncEngine, lock_key: int
 ) -> None:
-    await _reset(db_nullpool_engine)
     dead_key = randbits(30)
     factory = async_sessionmaker(db_nullpool_engine)
     async with factory() as session:
@@ -232,7 +223,6 @@ async def _kill_owner_backend(engine: AsyncEngine, owner_key: int) -> None:
 async def test_holder_keeps_the_lease_across_a_brief_connection_loss(
     db_nullpool_engine: AsyncEngine, lock_key: int
 ) -> None:
-    await _reset(db_nullpool_engine)
     async with _process(db_nullpool_engine, lock_key, probe_interval_s=0.2) as (lease, lost):
         await lease.acquire(asyncio.Event())
         await _kill_owner_backend(db_nullpool_engine, lease.owner_key)
@@ -254,7 +244,6 @@ async def test_lease_taken_during_a_connection_loss_fails_the_old_holder_stop(
         return await original_confirm(lease, connection)
 
     monkeypatch.setattr(GatewayLease, "confirm_after_reconnect", confirm_after_thief)
-    await _reset(db_nullpool_engine)
     async with _process(db_nullpool_engine, lock_key, probe_interval_s=0.3) as (lease, lost):
         await lease.acquire(asyncio.Event())
         await _kill_owner_backend(db_nullpool_engine, lease.owner_key)
@@ -421,7 +410,6 @@ async def test_empty_lease_row_waits_for_an_unrecorded_live_owner(
     db_nullpool_engine: AsyncEngine, lock_key: int
 ) -> None:
     """A process from before the lease is connected without ever recording itself."""
-    await _reset(db_nullpool_engine)
     legacy_key = randbits(30)
     factory = async_sessionmaker(db_nullpool_engine)
     async with factory() as session:
@@ -459,7 +447,6 @@ async def test_recorded_lease_still_waits_for_a_live_pre_lease_owner(
     db_nullpool_engine: AsyncEngine, lock_key: int
 ) -> None:
     """After a rollback to pre-lease code, a cleanly released row is left behind."""
-    await _reset(db_nullpool_engine)
     legacy_key = randbits(30)
     factory = async_sessionmaker(db_nullpool_engine)
     async with factory() as session:
@@ -497,7 +484,6 @@ async def test_own_unreleased_row_is_retaken_at_once(
     db_nullpool_engine: AsyncEngine, lock_key: int
 ) -> None:
     """A take that committed but lost its acknowledgement must not wait on itself."""
-    await _reset(db_nullpool_engine)
     async with _process(db_nullpool_engine, lock_key) as (lease, _):
         async with async_sessionmaker(db_nullpool_engine)() as session:
             await session.execute(
@@ -515,7 +501,6 @@ async def test_leaving_the_runtime_without_release_frees_the_successor_at_once(
     db_nullpool_engine: AsyncEngine, lock_key: int
 ) -> None:
     """bot.start raising or any runtime exit: the heartbeat row goes, so no liveness wait."""
-    await _reset(db_nullpool_engine)
     async with _process(db_nullpool_engine, lock_key) as (old, _):
         await old.acquire(asyncio.Event())
     async with _process(db_nullpool_engine, lock_key) as (new, _):
@@ -527,7 +512,6 @@ async def test_taking_the_lease_overwrites_an_earlier_holders_clean_release(
     db_nullpool_engine: AsyncEngine, lock_key: int
 ) -> None:
     """A stale released_at must not let a third process connect beside the holder."""
-    await _reset(db_nullpool_engine)
     factory = async_sessionmaker(db_nullpool_engine)
     async with factory() as session:
         await session.execute(
@@ -636,7 +620,6 @@ async def test_reconnect_commits_advance_before_gateway_retake(
     db_nullpool_engine: AsyncEngine, lock_key: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     engine = db_nullpool_engine
-    await _reset(engine)
     reached_retake, allow_retake = asyncio.Event(), asyncio.Event()
     original_scalar = AsyncConnection.scalar
 
@@ -699,7 +682,6 @@ async def test_reconnect_requires_the_same_unreleased_acquisition(
     db_nullpool_engine, lock_key, monkeypatch, before, after
 ):
     engine = db_nullpool_engine
-    await _reset(engine)
     original_scalar = AsyncConnection.scalar
     async with (
         _process(engine, lock_key, probe_interval_s=60) as (lease, _),

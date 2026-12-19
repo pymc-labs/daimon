@@ -1,16 +1,19 @@
 """A lost owner connection fails stop; recovery waits out its live turns."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
+from functools import partial
 from secrets import randbits
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
+import aiohttp
 import discord
 import pytest
 from asyncpg import CannotConnectNowError  # pyright: ignore[reportMissingTypeStubs]
+from daimon.adapters.discord import bot as bot_module
 from daimon.adapters.discord import runtime as runtime_module
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.runtime import hold_worker_owner
@@ -23,17 +26,20 @@ from daimon.core.stores.thread_sessions import (
 )
 from daimon.core.stores.worker_ownership import owner_is_alive
 from daimon.testing.builders import new_thread_session
+from daimon.testing.db import build_test_engine, wipe_schema
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.factories import make_tenant
+from discord.gateway import DiscordWebSocket, KeepAliveHandler
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker
 
 
 @pytest.fixture
-def owner_key() -> int:
+async def owner_key(db_clean: None, db_engine: AsyncEngine, db_schema: str) -> AsyncIterator[int]:
     """Advisory locks are database-wide, even with separate xdist schemas."""
-    return randbits(30)
+    yield randbits(30)
+    await wipe_schema(db_engine, db_schema)
 
 
 async def test_transient_owner_connection_loss_does_not_cancel_worker(
@@ -312,14 +318,21 @@ async def test_sustained_owner_loss_drains_without_cancellation(
 
 
 @pytest.mark.parametrize("construction_error", [None, RuntimeError, asyncio.CancelledError])
+@pytest.mark.usefixtures("db_clean")
 async def test_runtime_tolerates_observer_construction_failure(
-    db_nullpool_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, construction_error
+    db_nullpool_engine: AsyncEngine,
+    db_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+    construction_error,
 ) -> None:
     from pathlib import Path
 
     from daimon.adapters.discord.runtime import build_runtime
     from daimon.core.config import Settings
 
+    monkeypatch.setattr(
+        runtime_module, "build_engine", partial(build_test_engine, schema=db_schema)
+    )
     settings = Settings.model_validate(
         {
             "database": {
@@ -347,6 +360,34 @@ async def test_runtime_tolerates_observer_construction_failure(
             assert observer.issued == 1, "the runtime observer received initial owner acquisition"
         bot = DaimonBot(runtime=runtime, intents=discord.Intents.default())
         assert bot.runtime.signed_observer is observer, "the bot kept the same observer"
+        if observer is not None:
+            assert bot._connection._update_references is observer._state_wrapper, (
+                "the SDK state callback is the observer's wrapper"
+            )
+            transport = AsyncMock(spec=aiohttp.ClientWebSocketResponse)
+            transport.receive.return_value = aiohttp.WSMessage(
+                aiohttp.WSMsgType.TEXT, '{"op":10,"d":{"heartbeat_interval":45000}}', ""
+            )
+            await bot._async_setup_hook()
+            monkeypatch.setattr(bot.http, "ws_connect", AsyncMock(return_value=transport))
+            monkeypatch.setattr(KeepAliveHandler, "start", lambda self: None)
+            socket = await DiscordWebSocket.from_client(bot, initial=True)
+            assert socket.log_receive is observer._receive_wrapper, (
+                "the SDK socket callback is the observer's wrapper"
+            )
+
+            original_callback = None
+
+            def fail_install(bot, _observer):
+                nonlocal original_callback
+                original_callback = bot._connection._update_references
+                raise RuntimeError("observer installation failed")
+
+            monkeypatch.setattr(bot_module, "install_signed_observer", fail_install)
+            fallback_bot = DaimonBot(runtime=runtime, intents=discord.Intents.default())
+            assert fallback_bot._connection._update_references == original_callback, (
+                "an installation exception preserves the original state callback"
+            )
         engine = runtime.sessionmaker.kw["bind"]
         # The context-provider warmup borrows a turn-pool connection at startup;
         # stop it so only a misplaced owner connection could still be checked out.
@@ -444,7 +485,7 @@ async def test_connection_loss_cannot_recover_live_card(
 
 
 @pytest.fixture
-def owner_probe(monkeypatch):
+def owner_probe(monkeypatch, db_clean):
     probe = asyncio.Event()
     waits = []
 
@@ -510,7 +551,8 @@ async def test_owner_observation_follows_probe_discard_and_verified_restore(
         gateway_lock_key=owner_key + (1 << 30),
         signed_observer=observer,
     ) as lease:
-        await lease.acquire(lost)
+        waited_ms = await lease.acquire(lost)
+        assert waited_ms < 1000, "the owner acquires the gateway lease promptly"
         await _terminate_owner(engine, owner_key)
         probe.set()
         await asyncio.wait_for(recovered.wait(), timeout=3)
