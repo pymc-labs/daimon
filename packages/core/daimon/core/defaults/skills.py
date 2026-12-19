@@ -24,6 +24,7 @@ from anthropic.types.beta import (
     BetaManagedAgentsSkillParams,
     SkillListResponse,
 )
+from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.defaults.ma_index import (
     find_skill_by_display_title,
     list_skills_lenient,
@@ -178,7 +179,8 @@ async def resolve_custom_skill_titles(
     Agent responses carry opaque custom skill ids (``skill_...``); the
     human-readable display titles only live on the skills list. One LIST call,
     skipped entirely -- and the truncation flag reported as False -- when no
-    agent references a custom skill.
+    agent references a custom skill held at Anthropic (a skill in Daimon's own
+    catalog is not listed there) or the install has no Anthropic key.
 
     A skill whose display_title carries ``tenant_id``'s prefix maps to the bare
     name. A skill attached to ``agents`` whose title carries no tenant prefix at
@@ -189,8 +191,16 @@ async def resolve_custom_skill_titles(
     "these are the skills" must say out loud rather than present a partial list
     as complete.
     """
-    attached = {sk.skill_id for agent in agents for sk in agent.skills if sk.type == "custom"}
-    if not attached:
+    # Late: `skills.selfhosted` reaches back into this module.
+    from daimon.core.skills.selfhosted import is_selfhosted_skill
+
+    attached = {
+        sk.skill_id
+        for agent in agents
+        for sk in agent.skills
+        if sk.type == "custom" and not is_selfhosted_skill(sk.skill_id)
+    }
+    if not attached or not anthropic_configured(client):
         return {}, False
     rows, truncated = await list_skills_lenient(client)
     titles: dict[str, str] = {}
