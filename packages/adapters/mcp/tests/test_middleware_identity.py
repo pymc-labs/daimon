@@ -1228,17 +1228,17 @@ async def test_selfhosted_mcp_dispatch_blocks_legacy_helpers_and_preserves_neutr
     sessionmaker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from typing import cast
-
-    from anthropic import AsyncAnthropic
     from daimon.core.anthropic_guard import require_anthropic_allowed
     from daimon.core.mux_backend import managed_agents
     from fastmcp.exceptions import ToolError
     from mcp.shared.exceptions import McpError
+    from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 
-    class NoAnthropic:
-        def __getattribute__(self, name: str) -> object:
-            raise AssertionError(f"selfhosted tool accessed Anthropic.{name}")
+    # A keyed install with no Claude agent: agent records stay reachable, any other
+    # request to Anthropic fails the test.
+    records = MARouter()
+    records.add_agent_list()
+    no_model = build_fake_anthropic(records.dispatch)
 
     import re
     from datetime import UTC, datetime
@@ -1314,7 +1314,7 @@ async def test_selfhosted_mcp_dispatch_blocks_legacy_helpers_and_preserves_neutr
     )
     runtime = McpRuntime(
         session_factory=sessionmaker,
-        client=cast(AsyncAnthropic, NoAnthropic()),
+        client=no_model,
         settings=Settings(
             database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@localhost/d")),
             crypto=CryptoSettings(keys=(SecretStr(key),)),
@@ -1366,7 +1366,7 @@ async def test_selfhosted_mcp_dispatch_blocks_legacy_helpers_and_preserves_neutr
 
     @mcp.tool
     async def legacy_resource() -> str:  # pyright: ignore[reportUnusedFunction]
-        managed_agents(cast(AsyncAnthropic, NoAnthropic()))
+        _ = managed_agents(no_model).sessions
         return "unexpected"
 
     register_channel_tools(mcp, runtime)
@@ -1378,12 +1378,12 @@ async def test_selfhosted_mcp_dispatch_blocks_legacy_helpers_and_preserves_neutr
 
     @mcp.resource("test://anthropic")
     async def provider_resource() -> str:  # pyright: ignore[reportUnusedFunction]
-        managed_agents(cast(AsyncAnthropic, NoAnthropic()))
+        _ = managed_agents(no_model).sessions
         return "unexpected"
 
     @mcp.prompt
     async def provider_prompt() -> str:  # pyright: ignore[reportUnusedFunction]
-        managed_agents(cast(AsyncAnthropic, NoAnthropic()))
+        _ = managed_agents(no_model).sessions
         return "unexpected"
 
     async with Client(mcp) as client:
@@ -1437,7 +1437,9 @@ async def test_selfhosted_mcp_dispatch_blocks_legacy_helpers_and_preserves_neutr
                 assert post.kwargs["json"]["text"] == "requested report\nrequested by someone", (  # pyright: ignore[reportUnknownMemberType]
                     "a post outside the requester's conversation says who asked"
                 )
-                assert "username" not in post.kwargs["json"]  # pyright: ignore[reportUnknownMemberType]
+                assert post.kwargs["json"]["username"] == "local-agent", (  # pyright: ignore[reportUnknownMemberType]
+                    "a self-hosted agent's post carries its name, as on every model"
+                )
                 if with_file:
                     uploaded = http.requests[("POST", URL("https://files.slack.com/upload/test"))][
                         0
