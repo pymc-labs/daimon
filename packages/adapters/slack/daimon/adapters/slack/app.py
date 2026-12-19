@@ -242,6 +242,7 @@ from daimon.adapters.slack.tool_confirmation import (
 )
 from daimon.adapters.slack.vision import (
     SlackFile,
+    video_attachments,
     workspace_files,
 )
 from daimon.adapters.slack.watch_access import require_watch_post_access
@@ -2089,7 +2090,8 @@ class SlackApp:
         return Attached(
             "\n".join(part for part in (prefix, str(event.get("text") or "")) if part),
             images,
-            files=workspace_files(files, token=token, http_client=http),
+            video_attachments(files, token=token, http_client=http),
+            workspace_files(files, token=token, http_client=http),
         )
 
     async def _orchestrate(
@@ -3295,6 +3297,11 @@ class SlackApp:
                         reseed_user_message=_reseed_user_message,
                         recovery_lifecycle=_recovery_lifecycle,
                         image_blocks=image_blocks or None,
+                        video_attachments=video_attachments(
+                            files,
+                            token=web_client.token or "",
+                            http_client=self.runtime.http_client,
+                        ),
                         workspace_files=workspace_files(
                             files,
                             token=web_client.token or "",

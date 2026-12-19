@@ -21,7 +21,7 @@ in one conversation.
 | Web fetch | Yes | Through Daimon | Through Daimon | Through Daimon |
 | Web search | Yes | Yes | Yes, through Google Search | If the model lists it with a search price; unattended, only in routines with sandbox tools |
 | Output files | Yes | Yes | Yes | Yes, from harness 0.2.0 |
-| Watches a shared video | No, it gets the link | No, it gets the link | Yes, up to 14 MB a message, from Discord and from another agent | If the model lists video, as on Gemini |
+| Watches a shared video | No, it gets the link | No, it gets the link | Yes, up to 14 MB a message, from Discord, Slack, Teams, the web chat and from another agent | If the model lists video, as on Gemini |
 | [Eval sandboxes](evals.md#sandboxes) | Yes | Yes | Yes | Yes |
 | A message sent while it replies | Waits for the next reply | Waits for the next reply | Waits for the next reply | Its asker's is taken into the reply with its files, marked 👀 |
 | Reasoning effort | Yes | Low, medium, high | None | Low, medium, high, if the model lists it |

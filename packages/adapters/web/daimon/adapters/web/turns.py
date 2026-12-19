@@ -22,6 +22,7 @@ from daimon.adapters.web.credential_cards import WebCredentialCards
 from daimon.adapters.web.files import (
     attachment_files,
     attachment_prompt,
+    attachment_videos,
     keep_output,
     seal_attachment,
 )
@@ -613,6 +614,12 @@ class WebTurns:
                 reseed_user_message=reseed,
                 recovery_lifecycle=lambda fresh: self._recover(thread.id, fresh, lifecycle),
                 image_blocks=images or None,
+                video_attachments=attachment_videos(
+                    self.sessionmaker,
+                    tenant_id=tenant_id,
+                    person_id=thread.person_id,
+                    files=message.blocks.attachments,
+                ),
                 workspace_files=attachment_files(
                     self.sessionmaker,
                     tenant_id=tenant_id,

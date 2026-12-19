@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timedelta
 from functools import partial
 from typing import Literal
@@ -20,6 +20,7 @@ from cryptography.fernet import InvalidToken, MultiFernet
 from daimon.core.media.attachments import AttachedFile, attachment_lines
 from daimon.core.media.filenames import attachment_disposition
 from daimon.core.media.files import WorkspaceFile
+from daimon.core.media.video import VideoAttachment, looks_like_video
 from daimon.core.media.vision import (
     MAX_DOWNSCALE_SOURCE_BYTES,
     MAX_VISION_IMAGES,
@@ -109,14 +110,12 @@ def download(name: str, data: bytes) -> Response:
     )
 
 
-def attachment_files(
+def _readers(
     sessionmaker: async_sessionmaker[AsyncSession],
-    *,
     tenant_id: uuid.UUID,
     person_id: uuid.UUID,
-    files: Sequence[WebAttachment],
-) -> tuple[WorkspaceFile, ...]:
-    """The message's files, each read (as its own person's upload) only if the agent keeps files."""
+) -> Callable[[str], Callable[[], Awaitable[bytes | None]]]:
+    """For an upload's handle, a read of its bytes as its own person's upload."""
 
     async def read(handle_id: str) -> bytes | None:
         async with sessionmaker() as session:
@@ -126,7 +125,35 @@ def attachment_files(
         upload = held.get(handle_id)
         return upload.content if upload is not None else None
 
-    return tuple(WorkspaceFile(f.name, f.size, partial(read, f.id)) for f in files)
+    return lambda handle_id: partial(read, handle_id)
+
+
+def attachment_files(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    person_id: uuid.UUID,
+    files: Sequence[WebAttachment],
+) -> tuple[WorkspaceFile, ...]:
+    """The message's files, each read (as its own person's upload) only if the agent keeps files."""
+    reader = _readers(sessionmaker, tenant_id, person_id)
+    return tuple(WorkspaceFile(f.name, f.size, reader(f.id)) for f in files)
+
+
+def attachment_videos(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    person_id: uuid.UUID,
+    files: Sequence[WebAttachment],
+) -> tuple[VideoAttachment, ...]:
+    """The message's files that may be clips, read only if the turn's backend watches them."""
+    reader = _readers(sessionmaker, tenant_id, person_id)
+    return tuple(
+        VideoAttachment(f.name, f.size, reader(f.id))
+        for f in files
+        if looks_like_video(f.name, None)
+    )
 
 
 async def attachment_prompt(

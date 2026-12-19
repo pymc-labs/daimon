@@ -1446,7 +1446,8 @@ class TeamsApp:
             return Attached(
                 attachments.prefix + inbound.text,
                 attachments.image_blocks,
-                files=attachments.files,
+                attachments.videos,
+                attachments.files,
             )
 
         return load
@@ -2177,6 +2178,7 @@ class TeamsApp:
                 reseed_user_message=reseed,
                 recovery_lifecycle=recovery_lifecycle,
                 image_blocks=attachments.image_blocks or None,
+                video_attachments=attachments.videos,
                 workspace_files=attachments.files,
                 deadline=deadline,
                 **turn_hooks(

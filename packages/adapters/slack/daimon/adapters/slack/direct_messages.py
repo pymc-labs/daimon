@@ -13,7 +13,6 @@ from typing import Any, cast
 import aiohttp
 import anthropic
 import structlog
-from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
 from cryptography.fernet import InvalidToken
 from daimon.adapters.slack.agent_post import post_as_agent
 from daimon.adapters.slack.attachments import attachments_for_turn, proxy_context
@@ -26,6 +25,7 @@ from daimon.adapters.slack.runtime import SlackRuntime, admission_refusal_messag
 from daimon.adapters.slack.user_groups import user_group_lookup
 from daimon.adapters.slack.vision import (
     SlackFile,
+    video_attachments,
     workspace_files,
 )
 from daimon.adapters.slack.workflow_asks import claim_event
@@ -68,7 +68,6 @@ from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.handoff_context import TranscriptTurn
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import MAResolverMissError
-from daimon.core.media.files import WorkspaceFile
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.direct_messages import DirectMessageRow, dm_enabled, get_conversation
 from daimon.core.stores.domain import Role
@@ -459,27 +458,30 @@ async def handle_direct_message(
 
 async def _media(
     runtime: SlackRuntime, token: str, files: list[SlackFile], team_id: str
-) -> tuple[str, list[BetaManagedAgentsImageBlockParam], tuple[WorkspaceFile, ...]]:
-    """A private chat's files as a turn takes them: the signed link lines, the inlined
-    images, and every file as a working file."""
+) -> Attached:
+    """A private chat's files as a turn takes them: the signed link lines (as the text),
+    the inlined images, the clips, and every file as a working file."""
     prefix, images = await attachments_for_turn(
         files,
         token=token,
         http_client=runtime.http_client,
         proxy=proxy_context(runtime.settings, team_id),
     )
-    return prefix, images, workspace_files(files, token=token, http_client=runtime.http_client)
+    return Attached(
+        prefix,
+        images,
+        video_attachments(files, token=token, http_client=runtime.http_client),
+        workspace_files(files, token=token, http_client=runtime.http_client),
+    )
 
 
 async def _attached(runtime: SlackRuntime, event: dict[str, Any], team_id: str) -> Attached:
     """A message with files as a new reply takes it, for a running reply to take instead."""
     client = await resolve_web_client(runtime, team_id=team_id)
     files = [cast("SlackFile", f) for f in event.get("files") or ()]
-    prefix, images, saved = await _media(
-        runtime, (client.token if client else None) or "", files, team_id
-    )
-    text = "\n".join(part for part in (prefix, str(event.get("text") or "")) if part)
-    return Attached(text, images, files=saved)
+    media = await _media(runtime, (client.token if client else None) or "", files, team_id)
+    text = "\n".join(part for part in (media.text, str(event.get("text") or "")) if part)
+    return Attached(text, media.images, media.videos, media.files)
 
 
 async def _answer_burst(
@@ -621,7 +623,8 @@ def _answerer(
         try:
             # Read per group: one queued behind a running turn must not run on a stale role.
             role = await _live_role(client, user_id=user_id, team_id=team_id)
-            prefix, images, saved = await _media(runtime, client.token or "", files, team_id)
+            media = await _media(runtime, client.token or "", files, team_id)
+            prefix = media.text
 
             async def reseed_prefix() -> str:
                 return prefix
@@ -641,8 +644,9 @@ def _answerer(
                 role=role,
                 on_agent=on_agent,
                 groups=groups,
-                image_blocks=images or None,
-                workspace_files=saved,
+                image_blocks=list(media.images) or None,
+                video_attachments=media.videos,
+                workspace_files=media.files,
                 history_notes=[f"[attachment: {f['name']}]" for f in files],
             )
             if reply is not None:

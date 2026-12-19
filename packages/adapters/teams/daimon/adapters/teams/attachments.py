@@ -34,6 +34,7 @@ from daimon.core.errors import DaimonError
 from daimon.core.media.attachments import AttachedFile, attachment_line
 from daimon.core.media.filenames import sanitize_title
 from daimon.core.media.files import MAX_FILE_BYTES, WorkspaceFile
+from daimon.core.media.video import MAX_INLINE_VIDEO_BYTES, VideoAttachment, looks_like_video
 from daimon.core.media.vision import (
     MAX_DOWNSCALE_SOURCE_BYTES,
     MAX_VISION_IMAGE_DIMENSION,
@@ -143,6 +144,7 @@ class PreparedAttachments:
     image_blocks: list[BetaManagedAgentsImageBlockParam]
     prefix: str  # `[attachment]` lines, newline-terminated, for the user message
     files: tuple[WorkspaceFile, ...] = ()  # every readable file, for a self-hosted workspace
+    videos: tuple[VideoAttachment, ...] = ()  # shared files that may be clips
 
 
 def _sharepoint_url(value: object) -> str | None:
@@ -347,11 +349,13 @@ async def prepare_attachments(
             return is_bot_framework, await bot_token()
         return is_sharepoint_host, None
 
-    def reader(file: InboundFile) -> Callable[[], Awaitable[bytes | None]]:
+    def reader(
+        file: InboundFile, max_bytes: int = MAX_FILE_BYTES
+    ) -> Callable[[], Awaitable[bytes | None]]:
         async def read() -> bytes | None:
             is_allowed, token = await access(file)
             return await fetch_bytes(
-                http, file.url, is_allowed=is_allowed, token=token, max_bytes=MAX_FILE_BYTES
+                http, file.url, is_allowed=is_allowed, token=token, max_bytes=max_bytes
             )
 
         return read
@@ -360,6 +364,11 @@ async def prepare_attachments(
         WorkspaceFile(file.name, None, reader(file))
         for file in files
         if file.kind not in ("refused", "unreachable") and file.url
+    )
+    videos = tuple(
+        VideoAttachment(file.name, None, reader(file, MAX_INLINE_VIDEO_BYTES))
+        for file in files
+        if file.kind == "shared_file" and file.url and looks_like_video(file.name, None)
     )
     blocks: list[BetaManagedAgentsImageBlockParam] = []
     lines: list[str] = []
@@ -428,4 +437,5 @@ async def prepare_attachments(
         image_blocks=blocks,
         prefix="".join(f"{line}\n" for line in lines),
         files=workspace,
+        videos=videos,
     )

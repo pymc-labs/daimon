@@ -247,3 +247,22 @@ async def test_history_images_follow_the_messages_own_and_a_miss_is_admitted() -
     assert len(prepared.image_blocks) == 1
     assert "1 image(s) from earlier messages are attached" in prepared.prefix
     assert "1 could not be fetched" in prepared.prefix
+
+
+async def test_a_shared_clip_is_offered_as_video_and_a_document_is_not() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == DOWNLOAD_URL and "Authorization" not in request.headers
+        return httpx.Response(200, content=b"bytes")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        prepared = await _prepare_attachments(
+            http,
+            [
+                InboundFile("shared_file", "clip.mp4", DOWNLOAD_URL),
+                InboundFile("shared_file", "report.pdf", DOWNLOAD_URL),
+            ],
+        )
+        [offered] = prepared.videos
+        assert offered.name == "clip.mp4"
+        assert await offered.read() == b"bytes"
+    assert DOWNLOAD_URL in prepared.prefix, "the clip keeps its download line"
