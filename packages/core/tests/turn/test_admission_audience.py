@@ -15,6 +15,7 @@ from daimon.core.audience_facts import RoomFacts
 from daimon.core.channel_audience import ChannelAudience
 from daimon.core.channel_audience import audience_mode as _real_audience_mode
 from daimon.core.features.snapshot import CACHE, FeaturePlace
+from daimon.core.membership import CachedMembershipResolver, Membership, MembershipResolver
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts, retire_facts
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import Role, TenantRow
@@ -87,9 +88,12 @@ async def _admit(
     thread_id: str | None = None,
     is_dm: bool = False,
     channel_id: str = ROOM,
+    membership_resolver: MembershipResolver | None = None,
     **fields: object,
 ) -> Admission:
     deps = _deps(sessionmaker=factory, defaults_root=tmp_path, router=_admittable_router(tenant))
+    if membership_resolver is not None:
+        deps = replace(deps, membership_resolver=membership_resolver)
     return await admit_chat(
         deps,
         tenant,
@@ -103,6 +107,111 @@ async def _admit(
         is_dm=is_dm,
         **fields,
     )
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("open", None),
+        ("role-present", None),
+        ("role-missing", "invoker_not_allowed"),
+        ("writers-first", "writers_none"),
+        ("elsewhere", "runs_elsewhere"),
+        ("own-only", "own_agents_only"),
+        ("at-home", None),
+        ("held-admin", "invoker_not_allowed"),
+    ],
+)
+async def test_public_permission_matches_ordinary_discord_admission(
+    db_session,
+    db_session_factory,
+    tmp_path,
+    case,
+    reason,
+):
+    from daimon.core.access_policy import ChannelRule
+    from daimon.core.authz import AgentRef, build_subject, build_turn_place
+    from daimon.core.turn.admission import require_public_discord_permission
+
+    role_id = "700000000000000001"
+    agent_rule = {
+        "role-present": AgentRule(invoker_role_ids=(role_id,)),
+        "role-missing": AgentRule(invoker_role_ids=(role_id,)),
+        "elsewhere": AgentRule(runs_in=("7101",)),
+        "at-home": AgentRule(runs_in=(ROOM,)),
+    }.get(case)
+    channel_rule = {
+        "writers-first": ChannelRule(writers="none"),
+        "own-only": ChannelRule(readers="own", writers="own"),
+        "at-home": ChannelRule(readers="own", writers="own"),
+    }.get(case)
+    policy = TenantAccessPolicy(
+        agent_rules={} if agent_rule is None else {"daimon": agent_rule},
+        channel_rules={} if channel_rule is None else {ROOM: channel_rule},
+        invoker_user_ids=("8100",) if case in {"held-admin", "writers-first"} else (),
+    )
+    tenant = await _seed_admittable_tenant(db_session, policy=policy)
+    await _mode(db_session, tenant, "on")
+    await _facts(db_session, tenant, {ROOM: CONTAINED if case == "held-admin" else OPEN})
+    roles = (role_id,) if case == "role-present" else ()
+
+    async def fetch_membership(tenant_id, guild_id, user_id):
+        assert (tenant_id, guild_id, user_id) == (tenant.id, tenant.external_id, USER)
+        return Membership(is_member=True, role_ids=roles)
+
+    async def ordinary():
+        if case == "held-admin":
+            deps = _deps(
+                sessionmaker=db_session_factory,
+                defaults_root=tmp_path,
+                router=_admittable_router(tenant),
+            )
+            return await admit_chat(
+                deps,
+                tenant,
+                platform="discord",
+                external_user_id=USER,
+                channel_id=ROOM,
+                thread_id=THREAD,
+                now=_NOW,
+                role=Role.ADMIN,
+                verified_membership=True,
+                role_ids=roles,
+                public_thread=True,
+            )
+        return await _admit(
+            db_session_factory,
+            tmp_path,
+            tenant,
+            thread_id=THREAD,
+            role_ids=roles,
+            verified_membership=True,
+            membership_resolver=CachedMembershipResolver(fetch_membership),
+            public_thread=True,
+        )
+
+    subject = build_subject(
+        is_admin=False,
+        platform_user_id=USER,
+        role_ids=roles,
+        verified_membership=True,
+        membership_fresh=True,
+    )
+    agent = AgentRef.of("daimon")
+    place = build_turn_place(channel_id=ROOM, thread_id=THREAD)
+    if reason is None:
+        assert (await ordinary()).grant is not None
+        assert (
+            require_public_discord_permission(policy, subject=subject, agent=agent, place=place)
+            is None
+        )
+    else:
+        with pytest.raises(AdmissionDenied) as before:
+            await ordinary()
+        assert before.value.reason == reason
+        with pytest.raises(AdmissionDenied) as shared:
+            require_public_discord_permission(policy, subject=subject, agent=agent, place=place)
+        assert shared.value.reason == reason
 
 
 async def test_a_contained_room_holds_the_turn_and_writes_no_permanent_mark(
