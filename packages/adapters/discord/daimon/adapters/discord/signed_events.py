@@ -778,6 +778,12 @@ _CHILDREN: dict[str, dict[str, _Edge]] = {
         "threads": _Edge("channel", "array", "active_thread"),
         "presences": _Edge("presence", "array"),
         "voice_states": _Edge("voice", "array"),
+        "emojis": _Edge("emoji", "array"),
+        "stickers": _Edge("sticker", "array"),
+        "soundboard_sounds": _Edge("sound", "array"),
+        "stage_instances": _Edge("stage", "array"),
+        "guild_scheduled_events": _Edge("scheduled", "array"),
+        "welcome_screen": _Edge("welcome_screen"),
     },
     "chunk": {
         "members": _Edge("member", "array", "chunk"),
@@ -807,6 +813,7 @@ _CHILDREN: dict[str, dict[str, _Edge]] = {
         "activity": _Edge("message_activity"),
         "application": _Edge("application"),
         "sticker_items": _Edge("sticker_item", "array"),
+        "purchase_notification": _Edge("purchase_notification"),
         "resolved": _Edge("resolved"),
     },
     "interaction": {
@@ -818,7 +825,11 @@ _CHILDREN: dict[str, dict[str, _Edge]] = {
         "entitlements": _Edge("entitlement", "array"),
     },
     "legacy_interaction": {"member": _Edge("member")},
-    "interaction_metadata": {"triggering_interaction_metadata": _Edge("triggering_metadata")},
+    "interaction_metadata": {
+        "triggering_interaction_metadata": _Edge("triggering_metadata"),
+        "authorizing_integration_owners": _Edge("installation_owners"),
+    },
+    "triggering_metadata": {"authorizing_integration_owners": _Edge("installation_owners")},
     "resolved": {
         "users": _Edge("user", "map"),
         "members": _Edge("member", "map", "summary"),
@@ -830,12 +841,16 @@ _CHILDREN: dict[str, dict[str, _Edge]] = {
     "reaction": {"emoji": _Edge("reaction_emoji"), "member": _Edge("member")},
     "message_reaction": {"emoji": _Edge("reaction_emoji")},
     "voice": {"member": _Edge("member")},
+    "voice_effect": {"emoji": _Edge("component_emoji", "nullable")},
     "typing": {"member": _Edge("member")},
     "presence": {
         "user": _Edge("user", context="presence"),
         "activities": _Edge("activity", "array"),
     },
-    "activity": {"party": _Edge("activity_party")},
+    "activity": {
+        "party": _Edge("activity_party"),
+        "emoji": _Edge("activity_emoji", "nullable"),
+    },
     "embed": {
         "author": _Edge("embed_author"),
         "provider": _Edge("embed_provider"),
@@ -843,7 +858,7 @@ _CHILDREN: dict[str, dict[str, _Edge]] = {
         "image": _Edge("embed_media"),
         "thumbnail": _Edge("embed_media"),
         "video": _Edge("embed_media"),
-        "footer": _Edge("embed_media"),
+        "footer": _Edge("embed_footer"),
     },
     "component": {
         "components": _Edge("component", "array"),
@@ -856,13 +871,14 @@ _CHILDREN: dict[str, dict[str, _Edge]] = {
         "emoji": _Edge("component_emoji"),
     },
     "component_item": {"media": _Edge("component_media")},
+    "component_option": {"emoji": _Edge("component_emoji")},
     "poll": {
         "results": _Edge("poll_results"),
         "answers": _Edge("poll_answer", "array"),
         "question": _Edge("poll_media"),
     },
     "poll_answer": {"poll_media": _Edge("poll_media")},
-    "poll_media": {"emoji": _Edge("component_emoji")},
+    "poll_media": {"emoji": _Edge("component_emoji", "nullable")},
     "poll_results": {"answer_counts": _Edge("answer_count", "array")},
     "command_data": {
         "options": _Edge("command_option", "array"),
@@ -873,6 +889,7 @@ _CHILDREN: dict[str, dict[str, _Edge]] = {
     "command_permissions": {"permissions": _Edge("command_target", "array")},
     "application": {
         "bot": _Edge("user", context="application_bot"),
+        "owner": _Edge("user"),
         "team": _Edge("team", "nullable"),
         "install_params": _Edge("install_request"),
         "integration_types_config": _Edge("oauth_config", "map"),
@@ -887,7 +904,13 @@ _CHILDREN: dict[str, dict[str, _Edge]] = {
     "automod_execution": {"action": _Edge("automod_action")},
     "automod_action": {"metadata": _Edge("automod_metadata")},
     "audit": {"changes": _Edge("audit_change", "array"), "options": _Edge("audit_options")},
-    "onboarding_prompt": {"options": _Edge("onboarding_option", "array")},
+    "onboarding_prompt": {"options": _Edge("onboarding_option", "array", "nested")},
+    "onboarding_option": {"emoji": _Edge("component_emoji")},
+    "invite": {"target_application": _Edge("application")},
+    "purchase_notification": {
+        "guild_product_purchase": _Edge("guild_product_purchase", "nullable")
+    },
+    "welcome_screen": {"welcome_channels": _Edge("welcome_channel", "array")},
 }
 
 _NAMED_OBJECTS = {
@@ -932,6 +955,7 @@ def _audit_value_edge(node: _Node) -> _Edge | None:
             "threads": _Edge("channel", "array", "active_thread"),
         }.get(key)
     if rule.kind in {"channel", "thread"}:
+        thread_context = "audit_target" if node.parent.data.get("action_type") == 110 else ""
         return {
             "permission_overwrites": _Edge("overwrite", "array", "audit")
             if rule.kind == "channel"
@@ -939,8 +963,12 @@ def _audit_value_edge(node: _Node) -> _Edge | None:
             "thread_metadata": _Edge("thread_metadata") if rule.kind == "thread" else None,
             "available_tags": _Edge("forum_tag", "array"),
             "default_reaction_emoji": _Edge("reaction_reference", "nullable"),
-            "member": _Edge("thread_member") if rule.kind == "thread" else None,
-            "members": _Edge("thread_member", "array") if rule.kind == "thread" else None,
+            "member": _Edge("thread_member", context=thread_context)
+            if rule.kind == "thread"
+            else None,
+            "members": _Edge("thread_member", "array", thread_context)
+            if rule.kind == "thread"
+            else None,
         }.get(key)
     if rule.kind == "member":
         return {
@@ -953,11 +981,19 @@ def _audit_value_edge(node: _Node) -> _Edge | None:
     if rule.kind == "onboarding" and key == "prompts":
         return _Edge("onboarding_prompt", "array")
     if rule.kind == "onboarding_prompt" and key == "options":
-        return _Edge("onboarding_option", "array")
+        return _Edge("onboarding_option", "array", "stored")
     return None
 
 
 def _child(node: _Node, key: str) -> _Edge | None:
+    if node.kind == "component" and key == "options":
+        component_type = node.data.get("type")
+        if type(component_type) is int:
+            if component_type == 3:
+                return _Edge("component_option", "array")
+            if component_type in {21, 22}:
+                return _Edge("group_option", "array")
+        return None
     if node.kind == "channel":
         data = node.data
         channel_type = data.get("type")
@@ -1174,13 +1210,17 @@ def _resolve(
         if scope.source is not None:
             parent = guilds[scope.source.scope]
             guild = str(parent) if parent is not None else None
+            reference = scope.source.data.get("message_reference")
+            source_guild = guild
+            if isinstance(reference, dict) and "guild_id" in reference:
+                source_guild = _id(_object(reference)["guild_id"])
             try:
                 ref = _reference(scope.source.data["message_reference"])
             except (KeyError, ValueError):
+                _require(source_guild == guild)
                 if "message_reference" in scope.source.data:
                     issues.add(index)
             else:
-                source_guild = _id(ref["guild_id"]) if "guild_id" in ref else guild
                 assert scope.message is not None
                 matches = scope.message.get("channel_id") == ref["channel_id"] and (
                     "message_id" not in ref or scope.message.get("id") == ref["message_id"]
@@ -1196,6 +1236,13 @@ def _resolve(
             _require(projections[guild_number].guild_id == guild)
         guilds.append(guild_number)
     return guilds
+
+
+def _voice_effect_sound_id(value: object) -> None:
+    if type(value) is int:
+        _integer(value)
+    else:
+        _id(value)
 
 
 def _answer_id(value: object) -> None:
@@ -1447,16 +1494,18 @@ _FIELDS: dict[str, dict[str, _Validator]] = {
         "badge": _nullable(_string),
     },
     "activity": {
+        "id": _nonempty,
         "type": _one_of(*(kind.value for kind in ActivityType)),
         "name": _string,
         "flags": _integer,
         "application_id": _id,
     },
     "activity_party": {"id": _string},
+    "activity_emoji": {"id": _id, "name": _nonempty, "animated": _boolean},
     "message_activity": {"type": _one_of(1, 2, 3, 5), "party_id": _string},
     "voice": {"user_id": _id, "channel_id": _nullable(_id)},
     "voice_server": {"endpoint": _nullable(_string)},
-    "voice_effect": {"channel_id": _id, "user_id": _id, "sound_id": _id},
+    "voice_effect": {"channel_id": _id, "user_id": _id, "sound_id": _voice_effect_sound_id},
     "attachment": {"id": _id, "flags": _integer},
     "embed": {
         "type": _one_of_strings("rich", "image", "video", "gifv", "article", "link", "poll_result"),
@@ -1493,6 +1542,13 @@ _FIELDS: dict[str, dict[str, _Validator]] = {
         "topic": _string,
     },
     "invite": _INVITE_FIELDS,
+    "purchase_notification": {"type": _one_of(0)},
+    "guild_product_purchase": {"listing_id": _id, "product_name": _string},
+    "welcome_channel": {
+        "channel_id": _id,
+        "emoji_id": _nullable(_id),
+        "emoji_name": _nullable(_string),
+    },
     "webhooks": {"channel_id": _id},
     "webhook": {
         "id": _id,
@@ -1518,7 +1574,7 @@ _FIELDS: dict[str, dict[str, _Validator]] = {
         "guild_id": _id,
         "sku_id": _id,
         "application_id": _id,
-        "user_id": _id,
+        "user_id": _nullable(_id),
         "type": _one_of(*(kind.value for kind in EntitlementType)),
     },
     "subscription": {"id": _id, "user_id": _id, "sku_ids": _ids, "entitlement_ids": _ids},
@@ -1648,6 +1704,12 @@ def _user(node: _Node, projection: CertifiedProjection | None) -> Decision:
             return "no"
     if node.field == "mentions" and "member" in node.data:
         return "no"
+    return _compare_profile(user_id, bot, projection)
+
+
+def _compare_profile(
+    user_id: str, bot: bool | None, projection: CertifiedProjection | None
+) -> Decision:
     if projection is not None and bot is not None:
         old = projection.members.get(user_id)
         if (old is not None and old[0] != bot) or (user_id == projection.bot_user_id and not bot):
@@ -1663,6 +1725,10 @@ def _thread_member_identity(
     outer_thread = None
     if node.parent is not None and node.context in {"singular", "thread", "added"}:
         outer_thread = _id(node.parent.data["id"])
+    if node.context == "audit_target":
+        change = node.parent
+        assert change is not None and change.parent is not None
+        outer_thread = _id(change.parent.data["target_id"])
     if node.context == "singular":
         if projection is None:
             raise ValueError("missing authenticated member")
@@ -1727,6 +1793,8 @@ def _member_identity(
 def _member(node: _Node, projection: CertifiedProjection | None) -> Decision:
     user_id, bot = _member_identity(node, projection)
     if node.context in {"add", "remove", "unban"} and "roles" not in node.data:
+        if node.context == "unban" and "member" not in node.data:
+            return _compare_profile(user_id, bot, projection)
         return "no"
     roles = _member_roles(node.data["roles"], projection)
     if node.context in {"add", "remove"}:
@@ -2594,20 +2662,26 @@ def _judge(
         case "reaction_emoji":
             if data["id"] is None:
                 _nonempty(data["name"])
-        case (
-            "emoji"
-            | "attachment"
-            | "sticker"
-            | "sticker_item"
-            | "onboarding_prompt"
-            | "onboarding_option"
-        ):
+        case "emoji" | "attachment" | "sticker" | "sticker_item" | "onboarding_prompt":
             _id(data["id"])
+        case "onboarding_option":
+            if "id" not in data:
+                _require(node.context == "nested" and "emoji" not in data)
+                _require({"channel_ids", "role_ids", "title", "description"} <= data.keys())
+                _supplied(data, {"emoji_id": _id, "emoji_name": _string})
+        case "activity_emoji":
+            _nonempty(data["name"])
+        case "welcome_channel":
+            _id(data["channel_id"])
+        case "stage":
+            _id(data["id"])
+            _id(data["channel_id"])
         case "sound":
             _id(data["sound_id"])
             if "user" in data and "user_id" in data:
                 _require(_id(_object(data["user"])["id"]) == data["user_id"])
         case "scheduled":
+            _id(data["id"])
             entity_type = data.get("entity_type")
             if entity_type in (1, 2):
                 _id(data["channel_id"])

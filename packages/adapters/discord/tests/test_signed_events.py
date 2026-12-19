@@ -28,6 +28,8 @@ from daimon.adapters.discord.signed_events import (
 )
 from daimon.core import signed_contents
 from discord.gateway import DiscordWebSocket, KeepAliveHandler
+from hypothesis import given
+from hypothesis import strategies as st
 
 HELLO = '{"op":10,"d":{"heartbeat_interval":45000}}'
 UNCACHED = '{"op":0,"t":"GUILD_MEMBER_UPDATE","s":2,"d":{"guild_id":"1","user":{"id":"2"}}}'
@@ -1064,6 +1066,25 @@ def test_walk_finds_authority_under_any_wrapper(name, payload, path, report, exp
     _assert_effect(name, dict(reversed(value.items())), expected)
 
 
+@given(st.lists(st.tuples(st.booleans(), st.booleans())), st.booleans())
+def test_walk_preserves_effect_under_generated_wrappers(wrappers, reverse):
+    """The report and its scope determine the verdict regardless of its position."""
+    for report, sibling, expected in (
+        ({"role": X}, {"caption": "x"}, Y),
+        ({"role": X}, {"role": BAD}, U),
+        ({"role": BAD}, {"guild_id": "21"}, GU),
+    ):
+        nested = report
+        for array, child_first in wrappers:
+            if array:
+                nested = [nested, None] if child_first else [None, nested]
+            else:
+                items = [("future", nested), ("caption", False)]
+                nested = dict(items if child_first else reversed(items))
+        items = [("future", nested), ("sibling", sibling)]
+        _assert_effect(MESSAGE, {**D, **dict(reversed(items) if reverse else items)}, expected)
+
+
 _SPECIAL = [
     ("role-update-member", "GUILD_ROLE_UPDATE", {"role": R4, "member": B}, Y),
     (
@@ -1079,6 +1100,25 @@ _SPECIAL = [
         U,
     ),
     ("chunk-role", "GUILD_MEMBERS_CHUNK", {**CHUNK, "role": X}, Y),
+    *[
+        (case, "GUILD_BAN_REMOVE", payload, expected)
+        for case, payload, expected in (
+            ("unban-bot-false", {"user": {"id": "3", "bot": False}}, U),
+            ("unban-bot-omitted-complete", {"user": U3}, U),
+            ("unban-human-claims-bot", {"user": {"id": "2", "bot": True}}, U),
+            ("unban-bot-matching", {"user": BOT}, N),
+            ("unban-partial", {"user": {"id": "3"}}, N),
+            ("unban-unknown-profile", {"user": {"id": "40", "bot": True}}, N),
+            ("unban-joined-bot-change", {"user": U3, "roles": ["4"]}, Y),
+            ("unban-child-explicit-wins", {"user": U3, "member": {"user": BOT, "roles": ["4"]}}, N),
+            ("unban-child-bot-change", {"user": U3, "member": {"roles": ["4"]}}, Y),
+            (
+                "unban-child-conflicting-bots",
+                {"user": {"id": "3", "bot": False}, "member": {"user": BOT, "roles": ["4"]}},
+                U,
+            ),
+        )
+    ],
     ("unban-direct", "GUILD_BAN_REMOVE", B, Y),
     ("unban-child", "GUILD_BAN_REMOVE", {"user": {"id": "2"}, "member": B}, Y),
     ("unban-child-equal", "GUILD_BAN_REMOVE", {"user": {"id": "2"}, "member": B0}, N),
@@ -1647,11 +1687,11 @@ _EXEMPTIONS = [
         N,
     ),
     ("emoji-name", REACTION, {**_REACTION, "emoji": {"id": None, "name": "⭐"}}, N),
-    ("integration-type", INTEGRATION, {"id": "20", "type": "twitch"}, N),
+    ("integration-type", INTEGRATION, {"id": "20", "type": "provider-a"}, N),
     (
         "integration-account",
         INTEGRATION,
-        {"id": "20", "type": "twitch", "account": {"id": "provider-a", "name": "a"}},
+        {"id": "20", "type": "provider-a", "account": {"id": "provider-a", "name": "a"}},
         N,
     ),
     ("application-flags", INTEGRATION, _app({"name": "a", "flags": 131072}), N),
@@ -1681,7 +1721,7 @@ _EXEMPTIONS = [
         N,
     ),
     ("audit-invite-flags", AUDIT, _audit(40, None, _change("flags", new=16)), N),
-    ("audit-integration-type", AUDIT, _audit(81, "20", _change("type", new="twitch")), N),
+    ("audit-integration-type", AUDIT, _audit(81, "20", _change("type", new="provider-a")), N),
     ("audit-webhook-type", AUDIT, _audit(51, "20", _change("type", new=1)), N),
     ("audit-sticker-type", AUDIT, _audit(91, "20", _change("type", new=2)), N),
     ("audit-prompt-type", AUDIT, _audit(164, "30", _change("type", new=0)), N),
@@ -1936,6 +1976,393 @@ def _extend_exemption_cases():
             yield f"{case}-{field}-unbound", MESSAGE, {**D, "future": {field: owner[field]}}, U, "1"
 
 
+def _new_exemption_cases():
+    picker = {"label": "High", "value": "high"}
+    emoji = {"id": None, "name": "⭐"}
+
+    def component(component_type, options):
+        row = {"custom_id": "choice", "options": options}
+        if component_type is not MISSING:
+            row["type"] = component_type
+        return {**D, "components": [{"type": 1, "components": [row]}]}
+
+    def reports(case, name, payload, path):
+        target = payload
+        for part in path:
+            target = target[part]
+        assert isinstance(target, dict), f"{case} needs an established object at {path}"
+        for suffix, report, expected in (
+            ("live-role", {"role": X}, Y),
+            ("bad-role", {"role": BAD}, U),
+            ("foreign", {"guild_id": "21"}, GU),
+        ):
+            yield (
+                f"{case}-{suffix}",
+                name,
+                _at(payload, (*path, "future"), [[report]]),
+                expected,
+                "1",
+            )
+
+    picker_message = component(3, [{**picker, "emoji": emoji}])
+    option_path = ("components", 0, "components", 0, "options", 0)
+    picker_interaction = {
+        **INTERACTION_PAYLOAD,
+        "type": 3,
+        "channel_id": "6",
+        "message": picker_message,
+    }
+    yield "picker-message", MESSAGE, picker_message, N, "1"
+    yield "picker-interaction", INTERACTION, picker_interaction, N, "1"
+    yield (
+        "picker-custom-emoji",
+        MESSAGE,
+        _at(
+            picker_message, (*option_path, "emoji"), {"id": "30", "name": "wave", "animated": False}
+        ),
+        N,
+        "1",
+    )
+    yield "picker-option-bad-array", MESSAGE, component(3, {}), U, "1"
+    yield (
+        "picker-option-bad-emoji",
+        MESSAGE,
+        component(3, [{**picker, "emoji": {"id": "030", "name": "wave"}}]),
+        U,
+        "1",
+    )
+    yield "picker-option-unbound", MESSAGE, {**D, "future": {**picker, "emoji": emoji}}, U, "1"
+    yield from reports("picker-message", MESSAGE, picker_message, (*option_path, "emoji"))
+    yield from reports(
+        "picker-interaction", INTERACTION, picker_interaction, ("message", *option_path, "emoji")
+    )
+
+    for kind in (21, 22):
+        group = component(kind, [picker])
+        yield f"group-{kind}-plain", MESSAGE, group, N, "1"
+        yield f"group-{kind}-emoji", MESSAGE, component(kind, [{**picker, "emoji": emoji}]), U, "1"
+        yield f"group-{kind}-array", MESSAGE, component(kind, {}), U, "1"
+        yield f"group-{kind}-row", MESSAGE, component(kind, [False]), U, "1"
+        yield from reports(f"group-{kind}", MESSAGE, group, option_path)
+    for kind in (MISSING, 2, 5, 6, 7, 8, 23, 99):
+        case = f"picker-untyped-{'missing' if kind is MISSING else kind}"
+        yield f"{case}-plain", MESSAGE, component(kind, [picker]), N, "1"
+        yield f"{case}-emoji", MESSAGE, component(kind, [{**picker, "emoji": emoji}]), U, "1"
+    for label, kind in (("bool", True), ("float", 3.0), ("string", "3"), ("null", None)):
+        yield f"picker-invalid-type-{label}", MESSAGE, component(kind, [picker]), U, "1"
+    option = {"name": "x", "type": 3, "value": "x", "emoji": emoji}
+    yield (
+        "picker-command-option-emoji",
+        INTERACTION,
+        {**INTERACTION_PAYLOAD, "data": {"options": [option]}},
+        U,
+        "1",
+    )
+
+    for case, key, row in (
+        ("guild-emojis", "emojis", {"id": "20", "name": "wave", "roles": []}),
+        ("guild-stickers", "stickers", {"id": "20", "name": "s", "type": 2, "guild_id": "1"}),
+        ("guild-sounds", "soundboard_sounds", {"sound_id": "20", "name": "s", "emoji_id": None}),
+        (
+            "guild-stages",
+            "stage_instances",
+            {"id": "20", "channel_id": "6", "guild_id": "1", "topic": "a"},
+        ),
+        (
+            "guild-scheduled",
+            "guild_scheduled_events",
+            {"id": "20", "name": "a", "entity_type": 2, "channel_id": "6"},
+        ),
+    ):
+        yield from reports(case, GUILD, {**Q, key: [row]}, (key, 0))
+
+    for case, key, row in (
+        ("guild-stage-missing-id", "stage_instances", {"channel_id": "6"}),
+        ("guild-stage-missing-channel", "stage_instances", {"id": "20"}),
+        ("guild-scheduled-missing-id", "guild_scheduled_events", {"name": "a"}),
+    ):
+        yield case, GUILD, {**Q, key: [row]}, U, "1"
+
+    for label, id_value, expected in (("reference", "21", N), ("integer", 21, U)):
+        yield (
+            f"stage-event-{label}",
+            "STAGE_INSTANCE_UPDATE",
+            {
+                "id": "20",
+                "channel_id": "6",
+                "guild_scheduled_event_id": id_value,
+            },
+            expected,
+            "1",
+        )
+
+    for label, activity, expected in (
+        ("unicode", {"emoji": {"name": "⭐"}}, N),
+        ("null-emoji", {"emoji": None}, N),
+        ("custom-id", {"id": "custom", "type": 4, "name": "Custom Status"}, N),
+        ("bad-id", {"id": False}, U),
+        ("bad-emoji-name", {"emoji": {"name": False}}, U),
+        ("emoji-empty", {"emoji": {}}, U),
+    ):
+        yield f"activity-{label}", PRESENCE, {"user": U2, "activities": [activity]}, expected, "1"
+    yield from reports(
+        "activity-unicode",
+        PRESENCE,
+        {"user": U2, "activities": [{"emoji": {"name": "⭐"}}]},
+        ("activities", 0, "emoji"),
+    )
+
+    voice_effect = {**V, "emoji": {"id": None, "name": "🔥"}}
+    yield "voice-effect-emoji", "VOICE_CHANNEL_EFFECT_SEND", voice_effect, N, "1"
+    yield "voice-effect-emoji-null", "VOICE_CHANNEL_EFFECT_SEND", {**V, "emoji": None}, N, "1"
+    yield from reports("voice-effect-emoji", "VOICE_CHANNEL_EFFECT_SEND", voice_effect, ("emoji",))
+
+    welcome = {"channel_id": "6", "description": "Start", "emoji_id": None, "emoji_name": "⭐"}
+    welcome_screen = {**Q, "welcome_screen": {"welcome_channels": [welcome]}}
+    welcome_path = ("welcome_screen", "welcome_channels", 0)
+    yield "guild-welcome-screen", GUILD, welcome_screen, N, "1"
+    yield (
+        "guild-welcome-screen-bad-channel",
+        GUILD,
+        _at(welcome_screen, (*welcome_path, "channel_id"), "06"),
+        U,
+        "1",
+    )
+    yield "guild-welcome-channel-empty", GUILD, _at(welcome_screen, welcome_path, {}), U, "1"
+    yield from reports("guild-welcome-screen", GUILD, welcome_screen, welcome_path)
+    yield from reports("guild-welcome-object", GUILD, welcome_screen, ("welcome_screen",))
+
+    invite = {
+        "channel_id": "6",
+        "code": "x",
+        "target_application": {"id": "20", "name": "app", "flags": 0},
+    }
+    yield "invite-target-application", "INVITE_CREATE", invite, N, "1"
+    yield (
+        "invite-target-application-bad-id",
+        "INVITE_CREATE",
+        _at(invite, ("target_application", "id"), "020"),
+        U,
+        "1",
+    )
+    yield from reports(
+        "invite-target-application", "INVITE_CREATE", invite, ("target_application",)
+    )
+
+    purchase = {
+        **D,
+        "purchase_notification": {
+            "type": 0,
+            "guild_product_purchase": {"listing_id": "21", "product_name": "x"},
+        },
+    }
+    product_path = ("purchase_notification", "guild_product_purchase")
+    yield "purchase-notification", MESSAGE, purchase, N, "1"
+    yield "purchase-notification-null-product", MESSAGE, _at(purchase, product_path, None), N, "1"
+    yield (
+        "purchase-notification-bad-type",
+        MESSAGE,
+        _at(purchase, ("purchase_notification", "type"), False),
+        U,
+        "1",
+    )
+    yield (
+        "purchase-notification-bad-listing",
+        MESSAGE,
+        _at(purchase, (*product_path, "listing_id"), "021"),
+        U,
+        "1",
+    )
+    yield (
+        "purchase-notification-bad-name",
+        MESSAGE,
+        _at(purchase, (*product_path, "product_name"), False),
+        U,
+        "1",
+    )
+    yield from reports("purchase-notification", MESSAGE, purchase, ("purchase_notification",))
+    yield from reports("purchase-product", MESSAGE, purchase, product_path)
+
+    for label, path, metadata in (
+        ("direct", ("interaction_metadata",), {"id": "24", "type": 2, "user": U2}),
+        (
+            "triggering",
+            ("interaction_metadata", "triggering_interaction_metadata"),
+            {**_MODAL, "triggering_interaction_metadata": {"id": "25", "type": 2, "user": U2}},
+        ),
+    ):
+        message = {**D, "interaction_metadata": metadata}
+        owners_path = (*path, "authorizing_integration_owners")
+        yield (
+            f"metadata-installation-owner-{label}",
+            MESSAGE,
+            _at(message, owners_path, {"0": "21"}),
+            N,
+            "1",
+        )
+        yield (
+            f"metadata-installation-owner-bad-{label}",
+            MESSAGE,
+            _at(message, owners_path, {"0": "021"}),
+            U,
+            "1",
+        )
+        yield (
+            f"metadata-installation-owner-key-{label}",
+            MESSAGE,
+            _at(message, owners_path, {"2": "21"}),
+            U,
+            "1",
+        )
+        yield (
+            f"metadata-installation-owner-conflict-{label}",
+            MESSAGE,
+            _at(message, owners_path, {"0": {"future": {"guild_id": "21"}}}),
+            GU,
+            "1",
+        )
+        yield from reports(
+            f"metadata-installation-owner-{label}",
+            MESSAGE,
+            _at(message, owners_path, {"0": "21"}),
+            path,
+        )
+
+    for label, poll, path in (
+        ("question", {"question": {"emoji": None}}, ("poll", "question", "emoji")),
+        (
+            "answer",
+            {"answers": [{"poll_media": {"emoji": None}}]},
+            ("poll", "answers", 0, "poll_media", "emoji"),
+        ),
+    ):
+        payload = {**D, "poll": poll}
+        yield f"poll-{label}-null-emoji", MESSAGE, payload, N, "1"
+        yield from reports(f"poll-{label}-emoji", MESSAGE, _at(payload, path, emoji), path)
+
+    entitlement = {**INTERACTION_PAYLOAD, "entitlements": [{"id": "21", "user_id": None}]}
+    yield "interaction-entitlement-null-user", INTERACTION, entitlement, N, "1"
+    yield (
+        "interaction-entitlement-bad-user",
+        INTERACTION,
+        _at(entitlement, ("entitlements", 0, "user_id"), "02"),
+        U,
+        "1",
+    )
+    yield "application-owner-matching", "INTEGRATION_CREATE", _app({"owner": BOT}), N, "1"
+    yield "application-owner-contradiction", "INTEGRATION_CREATE", _app({"owner": U3}), U, "1"
+    yield from reports(
+        "application-owner", "INTEGRATION_CREATE", _app({"owner": BOT}), ("application", "owner")
+    )
+
+    footer = {**D, "embeds": [{"footer": {"text": "x"}}]}
+    yield "embed-footer", MESSAGE, footer, N, "1"
+    yield "embed-footer-flags", MESSAGE, _at(footer, ("embeds", 0, "footer", "flags"), 0), U, "1"
+    yield from reports("embed-footer", MESSAGE, footer, ("embeds", 0, "footer"))
+
+
+def _onboarding_option_cases():
+    creation = {"channel_ids": ["6"], "role_ids": ["4"], "title": "x", "description": None}
+    emoji = {"id": None, "name": "⭐"}
+    stored = {"id": "31", "emoji": emoji}
+    for side in ("old", "new"):
+
+        def direct(option, action=164, *, side=side):
+            return _audit(action, "30", _change("options", **{side: [option]}))
+
+        def nested(option, action=167, *, side=side):
+            prompt = {"id": "30", "type": 0, "options": [option]}
+            return _audit(action, "20", _change("prompts", **{side: [prompt]}))
+
+        yield f"onboarding-direct-no-id-{side}", AUDIT, direct(creation), U, "1"
+        yield f"onboarding-nested-no-id-{side}", AUDIT, nested(creation), N, "1"
+        for action in (163, 165):
+            yield (
+                f"onboarding-direct-no-id-{action}-{side}",
+                AUDIT,
+                direct(creation, action),
+                U,
+                "1",
+            )
+        yield f"onboarding-nested-no-id-166-{side}", AUDIT, nested(creation, 166), N, "1"
+        yield (
+            f"onboarding-nested-empty-lists-{side}",
+            AUDIT,
+            nested({**creation, "channel_ids": [], "role_ids": []}),
+            N,
+            "1",
+        )
+        for key, bad in (
+            ("channel_ids", [False]),
+            ("role_ids", [False]),
+            ("title", False),
+            ("description", False),
+        ):
+            yield (
+                f"onboarding-nested-missing-{key}-{side}",
+                AUDIT,
+                nested(_without(creation, key)),
+                U,
+                "1",
+            )
+            yield (
+                f"onboarding-nested-bad-{key}-{side}",
+                AUDIT,
+                nested({**creation, key: bad}),
+                U,
+                "1",
+            )
+        for label, value in (("null", None), ("empty", {}), ("full", emoji)):
+            yield (
+                f"onboarding-nested-forbidden-emoji-{label}-{side}",
+                AUDIT,
+                nested({**creation, "emoji": value}),
+                U,
+                "1",
+            )
+        yield (
+            f"onboarding-nested-creation-emoji-{side}",
+            AUDIT,
+            nested({**creation, "emoji_id": "32", "emoji_name": "x", "emoji_animated": False}),
+            N,
+            "1",
+        )
+        for key, bad in (
+            ("emoji_id", "032"),
+            ("emoji_name", False),
+            ("emoji_animated", 1),
+            ("id", "031"),
+        ):
+            yield (
+                f"onboarding-nested-bad-{key}-{side}",
+                AUDIT,
+                nested({**creation, key: bad}),
+                U,
+                "1",
+            )
+            yield (
+                f"onboarding-nested-bad-{key}-null-{side}",
+                AUDIT,
+                nested({**creation, key: None}),
+                U,
+                "1",
+            )
+        yield f"onboarding-stored-direct-{side}", AUDIT, direct(stored), N, "1"
+        yield f"onboarding-stored-nested-{side}", AUDIT, nested(stored), N, "1"
+        yield f"onboarding-option-emoji-{side}", AUDIT, direct(stored), N, "1"
+        yield f"onboarding-prompt-emoji-{side}", AUDIT, nested(stored), N, "1"
+        for case, route in (("option", direct), ("prompt", nested)):
+            for label, report, expected in (
+                ("live-role", {"role": X}, Y),
+                ("bad-role", {"role": BAD}, U),
+                ("foreign", {"guild_id": "21"}, GU),
+            ):
+                payload = route({**stored, "emoji": {**emoji, "future": [[report]]}})
+                yield f"onboarding-{case}-emoji-{side}-{label}", AUDIT, payload, expected, "1"
+    yield "onboarding-create-option", AUDIT, nested(creation), N, "1"
+    yield "onboarding-create-option-bad-id", AUDIT, nested({**creation, "id": "031"}), U, "1"
+
+
 @pytest.mark.parametrize(
     ("name", "payload", "expected", "guild"),
     _cases(
@@ -1944,13 +2371,24 @@ def _extend_exemption_cases():
             for case, name, payload, expected in _EXEMPTIONS
         ]
         + list(_extend_exemption_cases())
+        + list(_new_exemption_cases())
+        + list(_onboarding_option_cases())
     ),
 )
 def test_exemptions_are_narrow(name, payload, expected, guild):
     _assert_effect(name, payload, expected, guild=guild)
 
 
+_CUSTOM_STATUS = {
+    "user": U2,
+    "activities": [{"id": "custom", "type": 4, "name": "Custom Status", "emoji": {"name": "⭐"}}],
+}
+
+
 _ORDINARY = [
+    ("presence-custom-status", PRESENCE, _CUSTOM_STATUS),
+    ("guild-custom-status", GUILD, {**Q, "presences": [_CUSTOM_STATUS]}),
+    ("chunk-custom-status", "GUILD_MEMBERS_CHUNK", {**CHUNK, "presences": [_CUSTOM_STATUS]}),
     (
         "plain-message",
         MESSAGE,
@@ -2058,7 +2496,52 @@ _EMPTY_ROLES_PROJECTION = {
         _projection().categories,
     )
 }
+_GUILD_RESOURCE_ROWS = {
+    "emojis": [{"id": "20", "name": "wave", "roles": []}],
+    "stickers": [{"id": "20", "name": "s", "type": 2, "guild_id": "1"}],
+    "soundboard_sounds": [{"sound_id": "20", "name": "s", "emoji_id": None}],
+    "stage_instances": [{"id": "20", "channel_id": "6", "guild_id": "1", "topic": "a"}],
+    "guild_scheduled_events": [{"id": "20", "name": "a", "entity_type": 2, "channel_id": "6"}],
+}
+_GUILD_INVENTORY = {**Q, "name": "renamed", "roles": RS}
+
+
 _MEMBER_CASES = [
+    *[
+        (f"guild-{label}", GUILD, {**_GUILD_INVENTORY, key: _GUILD_RESOURCE_ROWS[key]}, N)
+        for label, key in (
+            ("emojis", "emojis"),
+            ("stickers", "stickers"),
+            ("sounds", "soundboard_sounds"),
+            ("stages", "stage_instances"),
+            ("scheduled", "guild_scheduled_events"),
+        )
+    ],
+    ("guild-resources-together", GUILD, {**_GUILD_INVENTORY, **_GUILD_RESOURCE_ROWS}, N),
+    (
+        "guild-resources-role-change",
+        GUILD,
+        {**_GUILD_INVENTORY, **_GUILD_RESOURCE_ROWS, "roles": [RS[0], X, RS[2]]},
+        Y,
+    ),
+    (
+        "guild-resource-bad-roles",
+        GUILD,
+        _at({**_GUILD_INVENTORY, **_GUILD_RESOURCE_ROWS}, ("emojis", 0, "roles"), [False]),
+        U,
+    ),
+    (
+        "guild-resource-bot-conflict",
+        GUILD,
+        _at({**_GUILD_INVENTORY, **_GUILD_RESOURCE_ROWS}, ("soundboard_sounds", 0, "user"), U3),
+        U,
+    ),
+    (
+        "guild-resource-foreign",
+        GUILD,
+        _at({**_GUILD_INVENTORY, **_GUILD_RESOURCE_ROWS}, ("stickers", 0, "guild_id"), "21"),
+        GU,
+    ),
     ("presence-bot-id", PRESENCE, {"user": {"id": "3"}}, N),
     ("presence-bot-name", PRESENCE, {"user": {"id": "3", "username": "bot"}}, N),
     ("presence-complete-omission", PRESENCE, {"user": U3}, N),
@@ -2730,9 +3213,16 @@ def _cosmetic_change_cases():
     for action, target, keys, valid, invalid, nullable in definitions:
         for key in keys.split():
             yield f"{action}-{key}-valid", _audit(action, target, _change(key, new=valid)), N
+            yield f"{action}-{key}-valid-old", _audit(action, target, _change(key, old=valid)), N
+            yield (
+                f"{action}-{key}-invalid-old",
+                _audit(action, target, _change(key, old=invalid)),
+                U,
+            )
             yield f"{action}-{key}-invalid", _audit(action, target, _change(key, new=invalid)), U
             if nullable:
                 yield f"{action}-{key}-null", _audit(action, target, _change(key, new=None)), N
+                yield f"{action}-{key}-null-old", _audit(action, target, _change(key, old=None)), N
 
 
 @pytest.mark.parametrize(
@@ -2748,7 +3238,40 @@ def test_audit_existing_authority_and_reversals(payload, expected, projections):
     _assert_effect(AUDIT, payload, expected, projections=projections)
 
 
+_AUDIT_THREAD_MEMBER = {"id": "13", "user_id": "3"}
+
+
 _AUDIT_CREATION = [
+    *[
+        (
+            f"create-{key}-{label}",
+            _audit(110, "13", _change(key, new=[row] if key == "members" else row)),
+            expected,
+        )
+        for key in ("member", "members")
+        for label, row, expected in (
+            ("matching", _AUDIT_THREAD_MEMBER, N),
+            ("wrong-thread", {**_AUDIT_THREAD_MEMBER, "id": "10"}, U),
+            ("missing-thread", _without(_AUDIT_THREAD_MEMBER, "id"), U),
+            ("member-changed", {**_AUDIT_THREAD_MEMBER, "member": JBOT["member"]}, Y),
+            ("foreign", {**_AUDIT_THREAD_MEMBER, "guild_id": "21"}, GU),
+        )
+    ],
+    (
+        "create-members-second-wrong-thread",
+        _audit(
+            110,
+            "13",
+            _change(
+                "members",
+                new=[
+                    _AUDIT_THREAD_MEMBER,
+                    {**_AUDIT_THREAD_MEMBER, "id": "10"},
+                ],
+            ),
+        ),
+        U,
+    ),
     (
         "audit-real-thread-creation",
         _audit(
@@ -3039,6 +3562,18 @@ def test_audit_resource_meanings(payload, expected):
 
 
 _EVENT_FIELDS = [
+    ("voice-effect-default-sound", "VOICE_CHANNEL_EFFECT_SEND", {**V, "sound_id": 1}, N),
+    ("voice-effect-zero-sound", "VOICE_CHANNEL_EFFECT_SEND", {**V, "sound_id": 0}, N),
+    ("voice-effect-guild-sound", "VOICE_CHANNEL_EFFECT_SEND", {**V, "sound_id": "21"}, N),
+    *[
+        (
+            f"voice-effect-sound-invalid-{index}",
+            "VOICE_CHANNEL_EFFECT_SEND",
+            {**V, "sound_id": sound_id},
+            U,
+        )
+        for index, sound_id in enumerate((False, -1, 1.5, None, "01", "-1"))
+    ],
     ("integration-null-INTEGRATION_CREATE", "INTEGRATION_CREATE", {"id": "20", "role_id": None}, N),
     ("integration-null-INTEGRATION_UPDATE", INTEGRATION, {"id": "20", "role_id": None}, N),
     ("integration-role-omitted", INTEGRATION, {"id": "20"}, N),
@@ -3244,7 +3779,59 @@ _AUDIT_ROLE_SCOPE = _audit(1, "1", _change("roles", RS, [RS[0], {**R4, "guild_id
 _AUDIT_OVERWRITE_SCOPE = _audit(
     11, "6", _change("permission_overwrites", [W], [{**W, "guild_id": "21"}])
 )
+_REFERENCE_BINDINGS = (
+    (
+        "foreign-malformed-channel",
+        _at(_FOREIGN_LIVE, ("message_reference", "channel_id"), "031"),
+        GU,
+    ),
+    (
+        "foreign-malformed-message",
+        _at(_FOREIGN_LIVE, ("message_reference", "message_id"), "030"),
+        GU,
+    ),
+    ("foreign-malformed-type", _at(_FOREIGN_LIVE, ("message_reference", "type"), False), GU),
+    (
+        "foreign-malformed-guild-live",
+        _at(_FOREIGN_LIVE, ("message_reference", "guild_id"), "021"),
+        GU,
+    ),
+    (
+        "foreign-missing-channel",
+        {
+            **_FOREIGN_LIVE,
+            "message_reference": _without(_FOREIGN_LIVE["message_reference"], "channel_id"),
+        },
+        GU,
+    ),
+    (
+        "local-malformed-channel",
+        _at(
+            _at(_FOREIGN_LIVE, ("message_reference", "guild_id"), "1"),
+            ("message_reference", "channel_id"),
+            "031",
+        ),
+        U,
+    ),
+    (
+        "pointer-malformed-channel",
+        _at(_FOREIGN_POINTER, ("message_reference", "channel_id"), "031"),
+        U,
+    ),
+)
+
+
 _SCOPE_CASES = [
+    *[(case, MESSAGE, payload, expected) for case, payload, expected in _REFERENCE_BINDINGS],
+    *[
+        (
+            f"{case}-malformed-sibling-reversed",
+            MESSAGE,
+            dict(reversed({**payload, "role": BAD}.items())),
+            expected,
+        )
+        for case, payload, expected in _REFERENCE_BINDINGS
+    ],
     ("interaction-guild", INTERACTION, {**INTERACTION_PAYLOAD, "guild": {"id": "21"}}, GU),
     ("interaction-guild-control", INTERACTION, {**INTERACTION_PAYLOAD, "guild": {"id": "1"}}, N),
     (
