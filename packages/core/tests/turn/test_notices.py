@@ -347,8 +347,8 @@ def test_dm_refusal_keeps_the_pinned_agent_separate_from_the_bot_name() -> None:
         (
             "network_limits",
             "selfhosted",
-            "This server limits internet access, and a self-hosted model runs in another"
-            " environment.",
+            "This server limits internet access, and a self-hosted model runs on its host's"
+            " network.",
             "Ask an admin to pick an environment with open internet access for this server, or to"
             ' say "switch churn-explorer to Anthropic".',
         ),

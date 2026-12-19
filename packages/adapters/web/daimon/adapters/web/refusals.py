@@ -110,7 +110,7 @@ def backend_refusal(err: AdmissionDenied, *, agent: str | None, admin: bool) -> 
             )
         case "network_limits":
             return _refusal(
-                f"This chat limits internet access, and {named} runs in another environment.",
+                f"This chat limits internet access, and {named} runs on its host's network.",
                 _NO_ANSWER,
                 "Switch back to Claude, or pick an environment with open internet access."
                 if admin

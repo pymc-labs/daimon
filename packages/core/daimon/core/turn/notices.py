@@ -322,7 +322,7 @@ _BACKEND_REFUSALS: dict[BackendRefusalCause, _Copy] = {
         'Ask {who} to turn those tools back on, or to say "switch {agent_mid} to {default}".',
     ),
     "network_limits": _Copy(
-        "This {scope} limits internet access, and {provider} runs in another environment.",
+        "This {scope} limits internet access, and {provider} runs on its host's network.",
         "Ask {who} to pick an environment with open internet access for this {scope}, or to"
         ' say "switch {agent_mid} to {default}".',
     ),
