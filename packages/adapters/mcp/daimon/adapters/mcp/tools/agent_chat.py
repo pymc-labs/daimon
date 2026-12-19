@@ -2177,7 +2177,7 @@ def _elsewhere(handle: str) -> bool:
 
 
 def _denied_text(denied: AdmissionDenied, nothing: str) -> str:
-    why = denied.detail or "this turn is not allowed. Ask an admin."
+    why = denied.detail or "this reply is not allowed. Ask an admin."
     return f"This agent cannot run here: {why} {nothing}"
 
 

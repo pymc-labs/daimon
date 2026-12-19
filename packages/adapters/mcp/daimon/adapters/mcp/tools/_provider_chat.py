@@ -59,7 +59,7 @@ READ_ONLY = (
     "Answer it in chat. Nothing was sent."
 )
 UNMEASURED = (
-    "A model request since this turn started is not measured yet and has no estimate, "
+    "A model request since this reply started is not measured yet and has no estimate, "
     "so its cost is not known. It is usually measured within minutes; one never measured "
     "stays unknown. Nothing was summed."
 )

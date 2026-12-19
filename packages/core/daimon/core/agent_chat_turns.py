@@ -69,7 +69,7 @@ log = structlog.get_logger(__name__)
 
 HANDLE_PREFIX = "chat_"
 BUNDLE_EXPIRED = "The report bundle expired. Upload it again and start a new conversation."
-RESTARTED = "The service restarted during this turn. Use continue_turn to go on."
+RESTARTED = "The service restarted during this reply. Use continue_turn to go on."
 AGENT_CHANGED = "This agent changed since this conversation started. Start a new one."
 FAILED = "Something went wrong. Send your message again."
 HEARTBEAT_S = 10.0
