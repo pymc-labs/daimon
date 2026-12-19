@@ -58,3 +58,40 @@ async def test_a_shared_clip_is_offered_as_video_read_with_the_bot_token():
         assert (offered.name, offered.media_type) == ("clip.mp4", "video/mp4")
         assert await offered.read() == b"bytes"
     assert seen[0].headers["Authorization"] == "Bearer xoxb-1"
+
+
+async def test_a_clip_in_a_steered_channel_message_reaches_a_model_that_watches_video():
+    """The loader a running reply uses takes a message's clips as a new reply does."""
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from daimon.adapters.slack.app import SlackApp
+    from daimon.core.media.video import native_video_blocks
+    from pydantic import SecretStr
+
+    clip: SlackFile = {**FILE, "id": "F2", "mimetype": "video/mp4", "name": "clip.mp4"}
+    mp4 = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 16
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, content=mp4)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        mcp = SimpleNamespace(app_root_url="https://mcp.example", jwt_secret=SecretStr("s"))
+        app = SimpleNamespace(
+            runtime=SimpleNamespace(settings=SimpleNamespace(mcp=mcp), http_client=http)
+        )
+        taken = await SlackApp._attached(  # pyright: ignore[reportPrivateUsage]
+            cast(Any, app),
+            {"text": "watch this", "files": [FILE, clip]},
+            "T1",
+            cast(Any, SimpleNamespace(token="xoxb-1")),
+        )
+        assert [v.name for v in taken.videos] == ["clip.mp4"], "the clip is offered, the csv is not"
+        assert "clip.mp4" in taken.text and "/slack/file/" in taken.text, "its link line stays"
+        assert not seen, "nothing is read for a model that cannot watch"
+        assert (await native_video_blocks("anthropic.managed_agents", taken.videos)).blocks == ()
+        watched = await native_video_blocks("selfhosted.loop", taken.videos)
+    assert watched.names == ("clip.mp4",)
+    assert seen[0].headers["Authorization"] == "Bearer xoxb-1"
