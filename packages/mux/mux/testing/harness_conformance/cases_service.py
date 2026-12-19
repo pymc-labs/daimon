@@ -118,7 +118,9 @@ async def complete(ctx: CaseContext) -> None:
 
 
 async def complete_restart(ctx: CaseContext) -> None:
-    """A completion cut off by a restart reads as lost and is never run again."""
+    """A completion cut off by a restart may have been billed, so it is settled, never run
+    again: ``completed`` with no text and its usage, the estimate of what it sent where the
+    gateway holds no record of it. The settled answer may land just after the restart."""
     if ctx.target.restart is None:
         raise SkipCase("no restart hook supplied by the caller")
     provider = ctx.providers()[0]
@@ -130,10 +132,25 @@ async def complete_restart(ctx: CaseContext) -> None:
     if new_url:
         ctx.target.base_url = ctx.client.base_url = new_url
     await asyncio.gather(pending, return_exceptions=True)
-    fetched = await ctx.client.complete_state(request.request_id)
-    check(fetched.status_code == 200, f"fetch after the restart answered {fetched.status_code}")
-    lost = CompleteResponse.model_validate(fetched.json())
-    check(lost.state == "lost" and lost.usage is None, f"after the restart: {lost}")
+    try:
+        async with asyncio.timeout(ctx.target.timeout_s):
+            while True:
+                fetched = await ctx.client.complete_state(request.request_id)
+                status = fetched.status_code
+                check(status == 200, f"fetch after the restart answered {status}")
+                settled = CompleteResponse.model_validate(fetched.json())
+                if settled.state != "running":
+                    break
+                await asyncio.sleep(0.1)
+    except TimeoutError:
+        raise AssertionError("the cut completion was never settled") from None
+    usage = settled.usage
+    check(settled.state == "completed" and not settled.text, f"after the restart: {settled}")
+    if usage is None:
+        raise AssertionError(f"a settled completion has no usage: {settled}")
+    estimate = usage.estimated is True and usage.input_tokens > 0 and usage.output_tokens == 0
+    record = bool(ctx.target.model.generations) and usage.estimated is not True
+    check(estimate or record, f"billed neither by its estimate nor a record: {usage}")
     again = await ctx.client.complete(request)
-    check(CompleteResponse.model_validate(again.json()).state == "lost", "the repeat ran again")
-    check(len(ctx.model_requests()) == 1, "the model was called again for a lost completion")
+    check(again.json() == fetched.json(), f"the repeat answered {again.json()}")
+    check(len(ctx.model_requests()) == 1, "the model was called again for a cut completion")
