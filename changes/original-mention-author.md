@@ -1,1 +1,0 @@
-- **Original mention evidence.** Keep the author of a verified Discord mention and check read evidence against the current execution lease.
