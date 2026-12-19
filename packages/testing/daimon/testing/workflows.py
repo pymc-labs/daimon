@@ -15,7 +15,7 @@ from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores import workflow_runs, workflows
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.direct_messages import set_dm_enabled
-from daimon.core.stores.domain import Platform, Role
+from daimon.core.stores.domain import Platform, Role, TenantRow
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.workflows import engine, runs, service
@@ -259,7 +259,7 @@ async def make_world(
     home: str | None = None,
     workspace_id: str | None = None,
     spec_fields: dict[str, Any] | None = None,
-    tenant: Tenant | None = None,
+    tenant: TenantRow | None = None,
     **settings: Any,  # noqa: ANN401 - WorkflowSettings fields
 ) -> World:
     """A published workflow of a new owner's, in `tenant` or a new one."""

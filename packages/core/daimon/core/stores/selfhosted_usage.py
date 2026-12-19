@@ -33,7 +33,6 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-
 #: A receipt's mark that its request's measured cost is in its conversation's.
 COUNTED = "counted_in_conversation"
 
