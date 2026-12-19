@@ -30,7 +30,6 @@ from sqlalchemy.util import await_only
 
 from .evidence import (
     assert_permanent,
-    baseline,
     join,
     observe,
     retire_stranded_record,
@@ -255,7 +254,7 @@ async def run_fault(engine, db_schema, mode, monkeypatch, record_property):
             f"after fixture connection close count={settled}/{reserved}, fresh={fresh_after}",
         )
 
-        if mode == "rollback" and not baseline():
+        if mode == "rollback":
             assert result.error is body_fault
         if mode not in {"terminated_mid_body", "automatic_invalidation"}:
             assert exits, "the instrumented exit must have raised"
@@ -269,22 +268,22 @@ async def run_fault(engine, db_schema, mode, monkeypatch, record_property):
                 isinstance(error, IntegrityError) and error.orig.sqlstate == "23505"
                 for error in exits
             )
-        elif not baseline() and mode != "rollback":
+        elif mode != "rollback":
             assert result.error is fault
         if mode in {"automatic_invalidation", "terminated_mid_body"}:
             assert statement_errors == [(result.error, 1)], "statement reconnected or error changed"
             assert isinstance(result.error, DBAPIError) and result.error.connection_invalidated
             assert not exits
-            assert result.status == ("ORDINARY" if baseline() else "RELEASED")
+            assert result.status == "RELEASED"
             assert release_failed(factory) is False
             assert ordinary_factory(factory) is source
             async with ordinary_factory(factory).begin() as recovery:
                 assert await recovery.scalar(text("SELECT 1")) == 1
         if mode == "checkin":
-            assert result.status == ("ORDINARY" if baseline() else "STOPPED")
+            assert result.status == "STOPPED"
             assert product_acquisitions == 1, "no replacement slot after the checkin listener fault"
         if mode == "noop_connection_invalidate":
-            assert result.status == ("ORDINARY" if baseline() else "STOPPED")
+            assert result.status == "STOPPED"
     finally:
         if connection is not None and not connection.closed:
             async with asyncio.timeout(2):
@@ -408,9 +407,7 @@ async def test_same_task_reentrant_checkout_keeps_outer_proxy(
     if connection is not None:
         await connection.close()
     result.record(record_property, f"nested={len(nested)}, invalidations={invalidated}")
-    assert result.status == ("ORDINARY" if baseline() else "STOPPED")
-    if baseline():
-        assert result.error is fault
+    assert result.status == "STOPPED"
     assert len(nested) == 1 and not invalidated
     assert nested[0].is_detached and db_engine.pool.checkedout() == reserved
 
@@ -440,7 +437,7 @@ async def test_child_task_does_not_enter_parent_capture(bounded_engine, db_engin
         record_property,
         f"children={len(children)}, child pool delta={db_engine.pool.checkedout() - reserved}",
     )
-    assert result.status == ("ORDINARY" if baseline() else "RELEASED") and result.error is None
+    assert result.status == "RELEASED" and result.error is None
     assert len(children) == 1 and children[0].done()
     assert db_engine.pool.checkedout() == reserved
 
@@ -481,11 +478,7 @@ async def test_failed_checkin_cannot_be_repaired_by_invalidating_again(
     result.record(
         record_property, f"broken check-ins={len(entries)}, subsequent invalidations={calls}"
     )
-    assert (
-        result.status == ("ORDINARY" if baseline() else "STOPPED")
-        and len(entries) == 1
-        and not calls
-    )
+    assert result.status == "STOPPED" and len(entries) == 1 and not calls
     assert_permanent(factory, clone)
 
 
@@ -533,9 +526,8 @@ async def test_connection_and_proxy_invalidation_both_fail(
         count = engine.pool.checkedout()
         state = raw.is_valid, raw.is_detached
         assert_permanent(factory, clone)
-        if not baseline():
-            with pytest.raises(ReleaseFailed):
-                await finish_door_recovery(factory, forbidden)
+        with pytest.raises(ReleaseFailed):
+            await finish_door_recovery(factory, forbidden)
         assert not await select_fresh(engine)
     await connection.close()
     assert await select_fresh(engine)
@@ -544,10 +536,6 @@ async def test_connection_and_proxy_invalidation_both_fail(
         f"actual guarded maker stopped, reachable proxy valid/detached={state}, "
         f"operations={calls}, checkouts={count}, same original error={result.error is fault}",
     )
-    assert (
-        result.status == ("ORDINARY" if baseline() else "STOPPED")
-        and result.error is fault
-        and count == 1
-    )
-    assert (fault.__cause__ is None) if baseline() else isinstance(fault.__cause__, ReleaseFailed)
+    assert result.status == "STOPPED" and result.error is fault and count == 1
+    assert isinstance(fault.__cause__, ReleaseFailed)
     assert calls == ["close"]

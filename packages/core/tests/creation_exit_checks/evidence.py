@@ -27,12 +27,7 @@ from structlog.testing import capture_logs
 
 INTERRUPTS = (asyncio.CancelledError, KeyboardInterrupt, SystemExit)
 WARNING = "session.door_db_release_failed"
-BASELINE = ContextVar("ordinary_exit_baseline", default=False)
 EVIDENCE = ContextVar("exit_evidence", default=None)
-
-
-def baseline():
-    return BASELINE.get()
 
 
 async def wait(event):
@@ -90,7 +85,7 @@ class Result:
     def record(self, record_property, extra=""):
         record_property("outcome", self.status)
         record_property("detail", self.detail + (f". {extra}" if extra else ""))
-        assert self.status in {"RELEASED", "STOPPED", "ORDINARY"}, self.detail
+        assert self.status in {"RELEASED", "STOPPED"}, self.detail
 
 
 @contextmanager
@@ -255,7 +250,7 @@ async def observe(
     reached=lambda: True,
 ):
     """Measure observed completion and work started after an exit failure."""
-    clone = None if baseline() else on_engine(guarded, engine)
+    clone = on_engine(guarded, engine)
     with capture_logs() as logs:
         error = None
         with observe_exits(engine, guarded) as (trace, events, subjects, peak):
@@ -277,13 +272,7 @@ async def observe(
         warnings = [item["error_type"] for item in logs if item["event"] == WARNING]
         failed_exit = any(" exit raised " in entry for entry in trace)
         actions = []
-        if (
-            not baseline()
-            and permitted
-            and error is not None
-            and not isinstance(error, INTERRUPTS)
-            and recover
-        ):
+        if permitted and error is not None and not isinstance(error, INTERRUPTS) and recover:
             events.append(("next", "archive"))
             actions.append("archive")
             events.append(("forward", "fallback"))
@@ -330,8 +319,6 @@ async def observe(
             status = "STOPPED"
         else:
             status = "ERROR"
-        if baseline():
-            status = "ORDINARY"
 
         fresh = await select_fresh(engine, limit=fresh_limit)
         surfaced = type(error).__name__ if error is not None else "normal return"
@@ -355,8 +342,6 @@ async def observe(
 
 
 def assert_permanent(*factories):
-    if baseline():
-        return
     for factory in factories:
         for attempt in (factory, factory.begin, lambda factory=factory: ordinary_factory(factory)):
             with pytest.raises(ReleaseFailed):

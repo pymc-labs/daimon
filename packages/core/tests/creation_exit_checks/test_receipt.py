@@ -1,6 +1,5 @@
 """Replay projection faults from the scripted SDK 200 replies."""
 
-import inspect
 import uuid
 
 import httpx
@@ -8,7 +7,6 @@ import pytest
 from daimon.core import session_ports_compat as compat
 from mux.drivers.anthropic import single_attempt_mutation
 from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
-from pydantic import ValidationError
 
 IDENTITY = {
     "daimon_tenant": str(uuid.UUID(int=1)),
@@ -47,10 +45,6 @@ async def test_identity_arrives_before_projection_failure(mutation, repository):
     run = compat.create_session_record
     seen = []
     error = None
-    # The same evidence assertion runs on the original ordinary entry before the callback exists.
-    options = (
-        {"on_receipt": seen.append} if "on_receipt" in inspect.signature(run).parameters else {}
-    )
     resources = {
         "type": "github_repository",
         "url": "https://github.com/example/repo",
@@ -80,7 +74,7 @@ async def test_identity_arrives_before_projection_failure(mutation, repository):
                     },
                     resources=[resources] if repository else None,
                     vault_ids=["vlt_receiver", "vlt_caller"],
-                    **options,
+                    on_receipt=seen.append,
                 )
             except Exception as failure:
                 error = failure
@@ -91,8 +85,6 @@ async def test_identity_arrives_before_projection_failure(mutation, repository):
         assert request["resources"] == [resources]
     else:
         assert "resources" not in request
-    if isinstance(error, ValidationError):
-        print([(item["loc"], item["type"]) for item in error.errors()])
     assert [receipt.session_id for receipt in seen] == ["sess_1"], (
         "matching identity must reach the ownership check"
     )

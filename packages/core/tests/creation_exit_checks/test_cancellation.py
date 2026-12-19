@@ -49,6 +49,7 @@ async def test_cancellation_waits_for_real_exit(
     factory = protect(async_sessionmaker(engine))
     entered = asyncio.Event()
     proceed = asyncio.Event()
+    held_cancelled = asyncio.Event()
     delivered = {message: asyncio.Event() for message in messages}
     interceptions = {}
     holds = []
@@ -82,6 +83,7 @@ async def test_cancellation_waits_for_real_exit(
         try:
             await wait(proceed)
         except asyncio.CancelledError as error:
+            held_cancelled.set()
             note_delivery(error)
             raise
         holds.append("finished")
@@ -140,6 +142,9 @@ async def test_cancellation_waits_for_real_exit(
             for message in messages:
                 assert caller.cancel(message)
                 await wait(delivered[message])
+                assert not held_cancelled.is_set(), (
+                    "the caller interrupted the actual database exit"
+                )
                 assert not caller.done(), "cancellation escaped before the held exit finished"
                 assert not observed
         finally:

@@ -57,7 +57,6 @@ from ..github_app_setup import seed_app_permission_groups
 from .evidence import (
     HeldOperation,
     assert_permanent,
-    baseline,
     join,
     observe,
     retire_stranded_record,
@@ -277,8 +276,6 @@ async def exercise_helper(
         f"HTTP masks={len(http_masks)}, "
         f"fixture pool count={stranded}, fresh after fault removal={fresh}",
     )
-    if baseline():
-        return
     assert result.status == "STOPPED", result.detail
     assert len(acquisitions) == target, "no new checkout may follow the failed exit"
     expected_actions = [("DELETE", "/installation/token")] if helper == "revoke_app" else []
@@ -326,8 +323,6 @@ async def test_masked_release_failure_stops_recovery(bounded_engine, record_prop
     result.record(
         record_property, f"HTTP actions={actions}, mask propagated={result.error is mask}"
     )
-    if baseline():
-        return
     assert result.status == "STOPPED" and result.error is mask
     assert len(actions) == 1
 
@@ -865,13 +860,13 @@ async def test_vault_recovery_does_not_archive_after_failed_release(
         if connection is not None:
             async with asyncio.timeout(2):
                 await connection.close()
-    if not baseline() and calls:
+    if calls:
         result.status = "UNSAFE"
     result.record(
         record_property,
         f"direct handler archive at checkout counts={calls}, fixture close count={engine.pool.checkedout()}",
     )
-    assert result.status == ("ORDINARY" if baseline() else "STOPPED")
+    assert result.status == "STOPPED"
 
 
 @pytest.mark.parametrize("bounded_engine", [1], indirect=True)
@@ -924,15 +919,14 @@ async def test_original_body_and_exit_errors(bounded_engine, mode, monkeypatch, 
         f"exit name and body/traceback identities={observed}, original body surfaced={result.error is body}",
     )
     assert observed and all(has_body and has_traceback for _, has_body, has_traceback in observed)
-    if not baseline():
-        assert result.status == "STOPPED"
-        assert result.error is body
-        assert isinstance(body.__cause__, ReleaseFailed)
-        assert observed == [
-            (name, True, True) for name in ("transaction", "session") if mode in {name, "both"}
-        ]
-        assert original_calls == ["transaction", "session"]
-        assert_permanent(guarded)
+    assert result.status == "STOPPED"
+    assert result.error is body
+    assert isinstance(body.__cause__, ReleaseFailed)
+    assert observed == [
+        (name, True, True) for name in ("transaction", "session") if mode in {name, "both"}
+    ]
+    assert original_calls == ["transaction", "session"]
+    assert_permanent(guarded)
 
 
 @pytest.mark.parametrize("bounded_engine", [2], indirect=True)
@@ -1019,7 +1013,7 @@ async def test_independent_attempts_share_pool_without_sharing_state(
         f"observer registrations={len(installed)}, healthy attempt released, remaining count={strand}",
     )
     assert len(set(pids)) == 2 and not installed
-    assert result.status == ("ORDINARY" if baseline() else "STOPPED")
+    assert result.status == "STOPPED"
 
 
 @pytest.mark.parametrize("bounded_engine", [1], indirect=True)
@@ -1167,8 +1161,6 @@ async def exercise_registration(
         record_property("app_vault_archives", archive_app.await_count)
         record_property("later_provider_requests", repr(later_requests))
         record_property("provider_requests", repr(sent))
-        if baseline():
-            return
         assert cleanup == (0, []), f"App vault archives and later provider requests: {cleanup}"
         assert [(method, path) for method, path, _ in sent] == [
             ("POST", "/v1/vaults"),
@@ -1185,11 +1177,7 @@ async def exercise_registration(
         assert result.error is preparation_error, "the original preparation error must survive"
         assert len(http_masks) == int(mask), "the HTTP mask must run only when requested"
         return
-    if (
-        not baseline()
-        and (orphaned or faulted)
-        and any(path.endswith("/archive") for _, path, _ in sent)
-    ):
+    if (orphaned or faulted) and any(path.endswith("/archive") for _, path, _ in sent):
         result.status = "UNSAFE"
     if orphaned:
         record_property("reclaim", await retire_stranded_record(engine, orphaned[0]))
@@ -1198,12 +1186,10 @@ async def exercise_registration(
         f"real App registration={registered}, provider HTTP and checkout count={sent}",
     )
     assert registered == [session_id]
-    if baseline():
-        return
     archive_app.assert_not_called()
     if public_exit:
         assert faulted == [None] and result.error is fault
-    assert result.status == ("ORDINARY" if baseline() else "STOPPED")
+    assert result.status == "STOPPED"
     assert sent == [("POST", "/v1/sessions", 0)]
 
 
@@ -1263,8 +1249,6 @@ async def exercise_vault(
                     "metadata": {},
                 },
             )
-        if baseline() and request.url.path == "/v1/vaults/vlt_test/archive":
-            return httpx.Response(200, json=vault_obj("vlt_test", "test", "2026-04-24T00:00:00Z"))
         pytest.fail(f"unexpected provider request {request.method} {request.url.path}")
 
     faulted = []
@@ -1324,8 +1308,6 @@ async def exercise_vault(
     result.record(
         record_property, f"HTTP actions={actions}, SQL at fault/end={sql_at_fault}/{len(sql)}"
     )
-    if baseline():
-        return
     if public_exit:
         assert faulted == [None] and result.error is fault
     assert result.status == "STOPPED" and sql_at_fault == [len(sql)] and sql
@@ -1465,8 +1447,6 @@ async def exercise_primary(engine, monkeypatch, record_property, *, public_exit=
             f"HTTP exit saw={masking}; checkouts from creation={attempted}; {actions}"
         )
         record_property(mode, observations[-1])
-        if baseline():
-            return
         assert result.status == "STOPPED" and result.error is original
         assert isinstance(original.__cause__, ReleaseFailed)
         assert attempted == ["checkout"] and masking == (["ReleaseFailed"] if mask else [])
@@ -1532,8 +1512,6 @@ async def test_guard_remains_closed_inside_recovery(bounded_engine, record_prope
         expected = [phase]
         if phase == "app_revocation":
             expected.append(("DELETE", "/installation/token"))
-        if baseline():
-            return
         assert result.status == "STOPPED" and actions == expected and checkouts == ["checkout"]
         assert_permanent(guarded)
 
@@ -1597,8 +1575,6 @@ async def exercise_app_revocation(engine, failed_on, monkeypatch, record_propert
     record_property("provider_requests", repr(requests))
     record_property("bookkeeping_transactions", len(bookkeeping))
     record_property("http_masks", len(http_masks))
-    if baseline():
-        return
     delete = ("DELETE", "/installation/token")
     expected_requests = [delete] if failed_on == 1 else [delete, delete]
     assert (requests, len(bookkeeping)) == (expected_requests, failed_on), (
@@ -1951,10 +1927,6 @@ async def test_real_exit_failure_stops_every_cleanup_owner(
         "fence_actions" if owner == "fence_retry" else "provider_requests", repr(events)
     )
     record_property("http_masks", len(http_masks))
-    if baseline():
-        result.record(record_property)
-        assert len(faulted) == 1, "the intended exit must fail once"
-        return
     if owner == "memory":
         async with source() as db:
             binding = await get_memory_store_id(db, tenant_id=tenant_id, agent_id=agent_id)

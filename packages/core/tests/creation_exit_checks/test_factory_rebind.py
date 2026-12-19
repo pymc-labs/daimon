@@ -7,11 +7,10 @@ from daimon.core.db import build_session_factory, read_only_snapshot
 from daimon.core.place_decision import _own_factory
 from daimon.core.session_exit import on_engine, ordinary_factory, protect
 from sqlalchemy import event, text
-from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session
 
-from .evidence import assert_permanent, baseline, observe, select_fresh
+from .evidence import assert_permanent, observe, select_fresh
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
@@ -84,7 +83,7 @@ async def test_rebind_retains_protection(
         record_property,
         f"maker.begin uses the guarded class={maker_class}, fixture close count={db_engine.pool.checkedout()}/{reserved}",
     )
-    assert result.status == ("ORDINARY" if baseline() else "STOPPED")
+    assert result.status == "STOPPED"
 
 
 @pytest.mark.parametrize("bounded_engine", [1], indirect=True)
@@ -120,12 +119,6 @@ async def test_refuses_custom_session_begin_before_acquiring(db_engine, record_p
             raise AssertionError("custom begin must not run")
 
     source = async_sessionmaker(db_engine, class_=CustomSession)
-    if baseline():
-        with pytest.raises(AssertionError, match="custom begin must not run"):
-            async with source.begin():
-                pytest.fail("custom begin fault was bypassed")
-        record_property("detail", "ordinary maker reached custom begin before checkout")
-        return
     with pytest.raises(TypeError, match="unsupported session transaction implementation"):
         protect(source)
     record_property(
@@ -151,13 +144,6 @@ async def test_rebind_preserves_or_refuses_custom_factory_begin(db_engine, recor
         with pytest.raises(ExitFailure, match="^custom factory begin$"):
             async with guarded.begin():
                 pytest.fail("the source factory's custom begin was bypassed")
-        if baseline():
-            async with _own_factory(guarded).begin() as session:
-                assert await session.scalar(text("SELECT 1")) == 1
-            record_property(
-                "detail", "ordinary custom begin raised; engine rebind ran one normal query"
-            )
-            return
         with pytest.raises((ExitFailure, TypeError)):
             async with _own_factory(guarded).begin() as session:
                 assert await session.scalar(text("SELECT 1")) == 1
@@ -174,7 +160,7 @@ async def test_refuses_custom_factory_call_before_checkout(bounded_engine, recor
             return super().__call__(**kw)
 
     try:
-        guarded = protect(CustomFactory(bounded_engine))
+        protect(CustomFactory(bounded_engine))
     except TypeError as error:
         assert not calls and bounded_engine.pool.checkedout() == 0
         record_property(
@@ -182,12 +168,7 @@ async def test_refuses_custom_factory_call_before_checkout(bounded_engine, recor
             f"Refused at protection with {error!s}, without invoking custom call or checking out",
         )
         return
-    async with asyncio.timeout(2), guarded.begin() as session:
-        assert await session.scalar(text("SELECT 1")) == 1
-    assert bounded_engine.pool.checkedout() == 0 and await select_fresh(bounded_engine)
-    record_property("outcome", "RELEASED")
-    record_property("detail", f"Factory accepted and returned the checkout, calls={calls}")
-    assert baseline(), "custom factory was invoked instead of being refused at protection"
+    pytest.fail("custom factory was invoked instead of being refused at protection")
 
 
 @pytest.mark.parametrize("mode", ["custom_router", "multiple_binds", "local_bind_override"])
@@ -209,19 +190,12 @@ async def test_refuses_custom_sync_routing(bounded_engine, mode, record_property
     try:
         guarded = protect(source)
         local_options = {"bind": bounded_engine} if mode == "local_bind_override" else {}
-        session = guarded(**local_options)
+        guarded(**local_options)
     except TypeError as error:
         assert not route_calls and bounded_engine.pool.checkedout() == 0
         record_property("detail", f"Rejected bind at setup with {error!s}, no checkout")
         return
-    async with asyncio.timeout(2), session:
-        assert await session.scalar(text("SELECT 1")) == 1
-    assert bounded_engine.pool.checkedout() == 0 and await select_fresh(bounded_engine)
-    record_property("outcome", "RELEASED")
-    record_property(
-        "detail", f"Binding accepted and real query returned, routing calls={route_calls}"
-    )
-    assert baseline(), "custom binding was accepted instead of being refused"
+    pytest.fail("custom binding was accepted instead of being refused")
 
 
 async def test_borrowed_connection_survives_success(
@@ -275,10 +249,10 @@ async def borrowed_case(db_engine, db_session_factory, fault, monkeypatch, recor
     )
     assert not invalidations
     if fault:
-        assert result.status == ("ORDINARY" if baseline() else "STOPPED")
+        assert result.status == "STOPPED"
         assert_permanent(guarded)
     else:
-        assert result.status == ("ORDINARY" if baseline() else "RELEASED")
+        assert result.status == "RELEASED"
 
 
 @pytest.mark.parametrize("bounded_engine", [1], indirect=True)
@@ -355,7 +329,7 @@ async def test_borrowed_outer_transaction_survives_reset(
         record_property,
         f"same close error={result.error is fault}, sentinel=42, owner changes={actions}",
     )
-    assert result.status == ("ORDINARY" if baseline() else "STOPPED") and not actions
+    assert result.status == "STOPPED" and not actions
 
 
 @pytest.mark.parametrize("bounded_engine", [1], indirect=True)
@@ -374,14 +348,9 @@ async def test_refuses_overlapping_attempt_contexts(bounded_engine, record_prope
         async with asyncio.timeout(1), factory() as first:
             assert await first.scalar(text("SELECT 1")) == 1
             for second in (factory, clone):
-                if baseline():
-                    with pytest.raises(PoolTimeout):
-                        async with second.begin() as overlapping:
-                            await overlapping.scalar(text("SELECT 1"))
-                else:
-                    with pytest.raises(RuntimeError, match="creation session still active"):
-                        async with second.begin():
-                            pytest.fail("overlapping context entered")
+                with pytest.raises(RuntimeError, match="creation session still active"):
+                    async with second.begin():
+                        pytest.fail("overlapping context entered")
                 counts.append(engine.pool.checkedout())
             assert checkouts == [1]
         counts.append(engine.pool.checkedout())
@@ -392,6 +361,6 @@ async def test_refuses_overlapping_attempt_contexts(bounded_engine, record_prope
     record_property(
         "detail",
         f"counts after both refusals, first exit, clone exit={counts + [engine.pool.checkedout()]}; "
-        f"{'pool refused overlapping queries' if baseline() else 'guard refused before acquisition'}",
+        "guard refused before acquisition",
     )
     assert counts == [1, 1, 0] and checkouts == [1, 1] and engine.pool.checkedout() == 0

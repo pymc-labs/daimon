@@ -17,7 +17,7 @@ from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, AsyncSessionTransaction, async_sessionmaker
 
-from .evidence import baseline, join, observe, wait
+from .evidence import join, observe, wait, wait_for_event_or_caller
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
@@ -83,7 +83,7 @@ async def test_statement_rejection_recovers_after_observed_rollback(
             result = await observe(engine, factory, run)
         result.record(record_property, f"SQLSTATE={code}; driver sequence={trace}")
         assert isinstance(result.error, DBAPIError) and result.error.orig.sqlstate == code
-        assert result.status == ("ORDINARY" if baseline() else verdict)
+        assert result.status == verdict
         if mode != "deferred":
             assert trace == ["ROLLBACK"]
     finally:
@@ -161,9 +161,6 @@ async def test_entry_unwind_failure_closes_attempt(
         await subject.close()
     result.record(record_property, f"entered SQL then cancelled; original triples={exits}")
     assert result.error is cancellation[0]
-    if baseline():
-        assert not exits  # The ordinary context never reached its exit after entry raised.
-        return
     assert exits == [("transaction", True), ("session", True)]
     assert result.status == ("RELEASED" if fault_at == "none" else "STOPPED")
 
@@ -203,10 +200,6 @@ async def test_explicit_commit_failure_cannot_be_swallowed(
                 with pytest.raises(ExitFault) as caught:
                     await db.commit()
                 assert caught.value is fault
-                if baseline():
-                    assert await db.scalar(text("SELECT 1")) == 1
-                    blocked.append("ordinary same-session query ran after the caught error")
-                    return
                 with pytest.raises(ReleaseFailed):
                     await db.scalar(text("SELECT 1"))
                 blocked.append("same session")
@@ -228,9 +221,6 @@ async def test_explicit_commit_failure_cannot_be_swallowed(
             rows = await check.scalar(text("SELECT count(*) FROM exit_commit"))
         result.record(record_property, f"{resolution} produced {rows} rows; blocked={blocked}")
         assert rows == (1 if resolution == "commit" else 0)
-        if baseline():
-            assert blocked == ["ordinary same-session query ran after the caught error"]
-            return
         assert result.status == "STOPPED" and result.error is fault
         assert blocked == ["same session", "clone", "restore", "recovery"]
     finally:
@@ -252,6 +242,7 @@ async def test_cancellation_during_recovery_then_database_exit_failure(
     factory = boundary.enter_context(creation_sessions(async_sessionmaker(engine)))
     held, proceed, first, second = (asyncio.Event() for _ in range(4))
     trace = []
+    held_cancelled = asyncio.Event()
     interruptions = []
     fault = ExitFault("later database exit")
     original_exit = AsyncSession.__aexit__
@@ -275,7 +266,11 @@ async def test_cancellation_during_recovery_then_database_exit_failure(
 
     async def recover():
         held.set()
-        await wait(proceed)
+        try:
+            await wait(proceed)
+        except asyncio.CancelledError:
+            held_cancelled.set()
+            raise
         async with factory() as db:
             assert await db.scalar(text("SELECT 1")) == 1
             trace.append("SQL")
@@ -295,23 +290,22 @@ async def test_cancellation_during_recovery_then_database_exit_failure(
         try:
             await wait(held)
             assert task.cancel("first")
-            if not baseline():
-                await wait(first)
-                assert task.cancel("second")
-                await wait(second)
-                assert not task.done()
-            else:
-                await join(task)
+            assert await wait_for_event_or_caller(first, task), (
+                "the caller interrupted held recovery before SQL"
+            )
+            assert not held_cancelled.is_set()
+            assert task.cancel("second")
+            assert await wait_for_event_or_caller(second, task), (
+                "the caller interrupted held recovery before SQL"
+            )
+            assert not held_cancelled.is_set()
+            assert not task.done()
         finally:
             proceed.set()
-        result = await join(task)
+            result = await join(task)
     result.record(
         record_property, f"cancel args={[e.args for e in interruptions]}; actions={trace}"
     )
-    if baseline():
-        assert isinstance(result.error, asyncio.CancelledError)
-        assert not trace  # Direct ordinary cleanup was cancelled before it did SQL.
-        return
     assert result.error is interruptions[0] and result.error.args == ("first",)
     assert result.status == ("STOPPED" if fail_exit else "RELEASED")
     assert trace == (
@@ -385,7 +379,7 @@ async def test_availability_during_healthy_attempt(bounded_engine, monkeypatch, 
         f"holder={reserved}, during exit={during_exit}, between transactions={counts}, "
         f"checkout sequence (includes fresh probe)={peaks}, after holder={engine.pool.checkedout()}",
     )
-    assert result.status == ("ORDINARY" if baseline() else "RELEASED")
+    assert result.status == "RELEASED"
     assert during_exit == reserved + 1 and counts == [0, 0]
     assert peaks == ([1] if reserved else []) + [reserved + 1] * 4
     assert engine.pool.checkedout() == 0

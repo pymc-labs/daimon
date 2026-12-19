@@ -19,7 +19,6 @@ from sqlalchemy.util import await_only, greenlet_spawn
 
 from .evidence import (
     assert_permanent,
-    baseline,
     join,
     observe,
     retire_stranded_record,
@@ -137,7 +136,7 @@ async def test_explicit_commit_after_transaction_detaches(
     else:
         expected = fault if fault_at == "close_error" else delivered[0]
         assert commit_error == [expected], "the body caught a different fault"
-    assert result.status in {"RELEASED", "STOPPED", "ORDINARY"}, result.detail
+    assert result.status == "STOPPED", result.detail
 
 
 @pytest.mark.parametrize("placement", ["new", "recycled", "pre_ping"])
@@ -299,11 +298,7 @@ async def test_cancelled_retained_exit_loses_later_close_failure(
         f"inner close={type(fault).__name__}, after late failure={stranded}, "
         f"pool invalidations={invalidations}, fixture cleanup checkouts={engine.pool.checkedout()}",
     )
-    assert (
-        result.status == ("ORDINARY" if baseline() else "STOPPED")
-        and stranded == 1
-        and not invalidations
-    ), result.detail
+    assert result.status == "STOPPED" and stranded == 1 and not invalidations, result.detail
 
 
 async def test_reset_interrupt_with_secondary_invalidation_error(
@@ -375,9 +370,7 @@ async def test_reset_interrupt_with_secondary_invalidation_error(
         record_property,
         f"same cancellation={result.error is delivered[0]}, transitions={transitions}",
     )
-    assert (
-        result.status == ("ORDINARY" if baseline() else "STOPPED") and result.error is delivered[0]
-    )
+    assert result.status == "STOPPED" and result.error is delivered[0]
     assert transitions == [("library invalidate", True)]
 
 

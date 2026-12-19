@@ -6935,11 +6935,14 @@ async def test_receiver_repeated_cancellation_finishes_recovery(
     from daimon.core.stores.mcp_tokens import get_mcp_token
     from daimon.core.turn import prepare
 
+    from .creation_exit_checks.evidence import wait_for_event_or_caller
+
     deps, create, transport, vaults, _ = await _receiver_creation_world(
         committing_sessionmaker, monkeypatch
     )
     read, cleanup, proceed, deferred = (asyncio.Event() for _ in range(4))
     calls = []
+    held_cancelled = asyncio.Event()
     original_read = prepare.get_personal_memory_store_id
     original_close = prepare.close_for_ma_session
     original_shield = asyncio.shield
@@ -6955,8 +6958,12 @@ async def test_receiver_repeated_cancellation_finishes_recovery(
         await original_close(db, **kwargs)
         calls.append("router")
         cleanup.set()
-        async with asyncio.timeout(2):
-            await proceed.wait()
+        try:
+            async with asyncio.timeout(2):
+                await proceed.wait()
+        except asyncio.CancelledError:
+            held_cancelled.set()
+            raise
 
     async def shield(awaitable):
         try:
@@ -6978,7 +6985,10 @@ async def test_receiver_repeated_cancellation_finishes_recovery(
                 assert task.cancel("first")
                 await cleanup.wait()
                 assert task.cancel("second")
-                await deferred.wait()
+                assert await wait_for_event_or_caller(deferred, task), (
+                    "the caller interrupted router-close SQL"
+                )
+                assert not held_cancelled.is_set()
                 assert not task.done()
                 assert not transport.paths("POST", "/archive") and not vaults.archived
             finally:
@@ -6996,6 +7006,223 @@ async def test_receiver_repeated_cancellation_finishes_recovery(
                 assert row is not None and row.revoked_at is not None
     finally:
         await deps.anthropic.close()
+
+
+@pytest.mark.parametrize("point", ["client_exit", "stale_delivery"])
+async def test_protected_app_mint_cancellation_finishes_known_tokens(
+    committing_sessionmaker, monkeypatch, point
+):
+    from daimon.core import github_app_session, sessions
+    from daimon.core._models import GitHubAppSessionVault, GitHubIssuedToken, TenantGitHubRepo
+    from daimon.core.config import GithubAppSettings
+    from daimon.core.stores import github_access, github_app_installations
+    from daimon.core.stores.mcp_tokens import get_mcp_token
+    from daimon.testing.crypto import make_fernet
+    from daimon.testing.db import sibling_nullpool_engine
+    from pydantic import SecretStr
+    from sqlalchemy import update
+
+    from .creation_exit_checks.evidence import HeldOperation, join, wait_for_event_or_caller
+
+    primary, delete, archive = HeldOperation(), HeldOperation(), HeldOperation()
+    started, completed = [], []
+    deferred = asyncio.Event()
+    shield = asyncio.shield
+    caller = None
+
+    async def hold_archive(request):
+        if (
+            request.method == "POST"
+            and request.url.path == "/v1/vaults/vlt_0/archive"
+            and point == "client_exit"
+            and delete.entered.is_set()
+        ):
+            await archive.hold()
+
+    deps, create, transport, vaults, _ = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch, before_request=hold_archive
+    )
+    tenant = create.keywords["tenant_id"]
+    agent = derive_agent_uuid(tenant_id=tenant, ma_agent_id=_AGENT_ID)
+    config = GithubAppSettings(app_id="123", private_key=SecretStr("fixture"))
+    deps = replace(deps, fernet=make_fernet(), agent_github_app=config)
+    async with committing_sessionmaker.begin() as db:
+        db.add(
+            TenantGitHubRepo(
+                tenant_id=tenant,
+                repo_id=101,
+                owner_id=1,
+                installation_id=771,
+                repo_full_name="example/repo",
+                max_access="write",
+                authorized_by_github_user_id=2,
+                status="active",
+                version=1,
+            )
+        )
+        await db.flush()
+        await github_app_installations.upsert_github_app(
+            db,
+            installation_id=771,
+            account_id=1,
+            account_login="example",
+            account_type="Organization",
+            repository_selection="selected",
+            suspended_at=None,
+        )
+        await github_access.stage_grant(
+            db,
+            tenant_id=tenant,
+            agent_id=agent,
+            repo_id=101,
+            baseline_access="write",
+            ceiling_access="write",
+            granted_by_account_id=None,
+            is_working_repo=False,
+        )
+
+    observer = sibling_nullpool_engine(committing_sessionmaker.kw["bind"])
+    sibling = async_sessionmaker(observer)
+    original_delivery = github_app_session.set_session_id
+    original_stale = github_app_session.select_stale_tokens
+    slot_from_request = vaults._slot
+    delivery_started = False
+    grant_changed = False
+
+    def slot(vault_id, credential_id, body):
+        auth = body["auth"]
+        if auth["type"] == "environment_variable":
+            return {
+                "id": f"{vault_id}_{credential_id}",
+                "type": "vault_credential",
+                "vault_id": vault_id,
+                "metadata": {},
+                "auth": {
+                    "type": "environment_variable",
+                    "injection_location": {"body": False, "header": False},
+                    "secret_name": auth["secret_name"],
+                    "networking": auth["networking"],
+                },
+                "created_at": _NOW.isoformat(),
+                "archived_at": None,
+            }
+        return slot_from_request(vault_id, credential_id, body)
+
+    async def deliver(db, **kwargs):
+        nonlocal delivery_started
+        await original_delivery(db, **kwargs)
+        delivery_started = True
+
+    async def stale(db, **kwargs):
+        nonlocal grant_changed
+        if point == "stale_delivery" and delivery_started and not grant_changed:
+            async with sibling.begin() as writer:
+                await writer.execute(
+                    update(TenantGitHubRepo)
+                    .where(TenantGitHubRepo.tenant_id == tenant, TenantGitHubRepo.repo_id == 101)
+                    .values(version=2)
+                )
+            grant_changed = True
+        return await original_stale(db, **kwargs)
+
+    class AppClient(httpx.AsyncClient):
+        def __init__(self):
+            super().__init__(transport=httpx.MockTransport(self.respond))
+            self.minted = False
+
+        async def respond(self, request):
+            if request.method == "POST":
+                assert request.url.path == "/app/installations/771/access_tokens"
+                assert not self.minted
+                self.minted = True
+                started.append("mint")
+                completed.append("mint")
+                return httpx.Response(201, json={"token": "token-1"})
+            assert (request.method, request.url.path) == ("DELETE", "/installation/token")
+            assert request.headers["Authorization"] == "Bearer token-1"
+            started.append("delete")
+            if point == "client_exit":
+                await delete.hold()
+            completed.append("delete")
+            return httpx.Response(204)
+
+        async def __aexit__(self, *triple):
+            await super().__aexit__(*triple)
+            if point == "client_exit" and self.minted:
+                await primary.hold()
+
+    async def intercept(awaitable):
+        try:
+            return await shield(awaitable)
+        except asyncio.CancelledError:
+            if asyncio.current_task() is caller:
+                deferred.set()
+            raise
+
+    monkeypatch.setattr(sessions, "httpx", SimpleNamespace(AsyncClient=AppClient))
+    monkeypatch.setattr(github_app_session, "build_app_jwt", lambda *args, **kwargs: "fixture")
+    monkeypatch.setattr(github_app_session, "set_session_id", deliver)
+    monkeypatch.setattr(github_app_session, "select_stale_tokens", stale)
+    monkeypatch.setattr(vaults, "_slot", slot)
+    monkeypatch.setattr(asyncio, "shield", intercept)
+
+    async def invoke():
+        try:
+            await create.func(deps, *create.args[1:], **create.keywords)
+        except (ValueError, asyncio.CancelledError) as error:
+            return error
+        pytest.fail("creation returned")
+
+    async def interrupt_cleanup(held, message):
+        assert await wait_for_event_or_caller(held.entered, caller), "App cleanup never started"
+        deferred.clear()
+        assert caller.cancel(message)
+        assert await wait_for_event_or_caller(deferred, caller)
+        assert not held.cancelled.is_set() and not caller.done()
+        held.release.set()
+
+    try:
+        caller = asyncio.create_task(invoke())
+        try:
+            if point == "client_exit":
+                assert await wait_for_event_or_caller(primary.entered, caller)
+                assert caller.cancel("client exit")
+                if await wait_for_event_or_caller(delete.entered, caller):
+                    await interrupt_cleanup(delete, "deleting token")
+                    await interrupt_cleanup(archive, "archiving vault")
+        finally:
+            primary.release.set()
+            delete.release.set()
+            archive.release.set()
+            error = await join(caller)
+        if point == "client_exit":
+            assert error is primary.interruption
+            assert transport.creates == 0
+            assert vaults.archived == ["vlt_0"]
+        else:
+            assert (
+                isinstance(error, ValueError)
+                and str(error) == "GitHub access changed during session delivery"
+            )
+            assert grant_changed and transport.creates == 1
+            assert vaults.archived == ["vlt_0", "vlt_2"]
+        assert started == completed == ["mint", "delete"], "the minted token must be deleted once"
+        (slot,) = [
+            slot for slot in vaults.credentials["vlt_0"] if "daimon_chat_jti" in slot["metadata"]
+        ]
+        async with sibling() as db:
+            (issued,) = await db.scalars(select(GitHubIssuedToken))
+            assert issued.status == "revoked"
+            if point == "stale_delivery":
+                registered = await db.get(GitHubAppSessionVault, issued.session_id)
+                assert registered is not None and registered.closed_at is None
+            else:
+                assert issued.session_id.startswith("pending:")
+            chat = await get_mcp_token(db, jti=uuid.UUID(slot["metadata"]["daimon_chat_jti"]))
+            assert chat is not None and chat.revoked_at is not None
+    finally:
+        await deps.anthropic.close()
+        await observer.dispose()
 
 
 @pytest.mark.parametrize("phase", ["registration", "delivery"])

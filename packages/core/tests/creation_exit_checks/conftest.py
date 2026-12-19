@@ -1,4 +1,3 @@
-import os
 from collections.abc import AsyncIterator
 
 import pytest
@@ -27,37 +26,14 @@ async def bounded_engine(
 
 
 @pytest.fixture(autouse=True)
-def exit_evidence(request, monkeypatch, record_property):
-    from .evidence import BASELINE, EVIDENCE
+def exit_evidence(record_property):
+    from .evidence import EVIDENCE
 
-    ordinary = os.environ.get("DAIMON_EXIT_ORDINARY_BASELINE") == "1"
     observations = []
     recorded = EVIDENCE.set(observations)
-    mode = BASELINE.set(ordinary)
-    if ordinary:
-        from contextlib import nullcontext
-
-        from sqlalchemy.ext.asyncio import async_sessionmaker
-
-        def rebind(source, engine):
-            return async_sessionmaker(class_=source.class_, **{**source.kw, "bind": engine})
-
-        async def recover(_factory, action):
-            await action()
-
-        replacements = {
-            "protect": lambda factory: factory,
-            "creation_sessions": nullcontext,
-            "on_engine": rebind,
-            "finish_door_recovery": recover,
-        }
-        for name, substitute in replacements.items():
-            if hasattr(request.module, name):
-                monkeypatch.setattr(request.module, name, substitute)
     try:
         yield
     finally:
         for verdict, detail in observations:
             record_property("boundary", f"{verdict}: {detail}")
         EVIDENCE.reset(recorded)
-        BASELINE.reset(mode)

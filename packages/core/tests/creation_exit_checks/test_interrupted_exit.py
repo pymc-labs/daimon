@@ -9,7 +9,7 @@ from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession, AsyncSessionTransaction, async_sessionmaker
 from sqlalchemy.util import await_only
 
-from .evidence import assert_permanent, baseline, join, observe, select_fresh, wait
+from .evidence import assert_permanent, join, observe, select_fresh, wait
 
 pytestmark = [
     pytest.mark.asyncio(loop_scope="session"),
@@ -65,7 +65,7 @@ async def test_interrupt_during_drain_waits_for_exit(
             result = await join(caller)
     result.record(record_property)
     assert result.error is initial
-    assert closed and result.status == ("ORDINARY" if baseline() else "RELEASED")
+    assert closed and result.status == "RELEASED"
 
 
 async def test_retained_exit_cancelled_before_start(bounded_engine, monkeypatch, record_property):
@@ -102,7 +102,7 @@ async def test_retained_exit_cancelled_before_start(bounded_engine, monkeypatch,
             patch.setattr(asyncio, "create_task", create)
             patch.setattr(AsyncSession, "__aexit__", session_exit)
             result = await observe(engine, factory, run, finished=lambda: bool(exits))
-        assert len(exits) == int(baseline())
+        assert not exits
         assert_permanent(factory, clone)
     finally:
         if session is not None:
@@ -112,7 +112,7 @@ async def test_retained_exit_cancelled_before_start(bounded_engine, monkeypatch,
         record_property,
         f"original exits={len(exits)}, fixture close count={engine.pool.checkedout()}",
     )
-    assert result.status == ("ORDINARY" if baseline() else "STOPPED")
+    assert result.status == "STOPPED"
 
 
 async def test_exit_child_cancelled_while_closing(bounded_engine, monkeypatch, record_property):
@@ -178,7 +178,7 @@ async def test_exit_child_cancelled_while_closing(bounded_engine, monkeypatch, r
         f"invalidations while held={invalidations}, only harness joined close, "
         f"final count={engine.pool.checkedout()}, fresh={await select_fresh(engine)}",
     )
-    assert result.status == ("ORDINARY" if baseline() else "STOPPED")
+    assert result.status == "STOPPED"
     assert not invalidations
     assert closed
 
@@ -217,7 +217,7 @@ async def test_failed_close_direct_invalidation_paused(
         record_property,
         f"direct invalidations={invalidations}, fixture close count={engine.pool.checkedout()}",
     )
-    assert result.status == ("ORDINARY" if baseline() else "STOPPED")
+    assert result.status == "STOPPED"
     assert not invalidations
 
 
@@ -438,7 +438,7 @@ async def test_cancelled_inner_close_is_distinct_from_cancelled_waiter(
         f"inner cancelled={inner.cancelled()}, caller matches inner={result.error is cancelled[0]}, "
         f"caller matches waiter={result.error is waiter_errors[0]}, waiter cancelling={waiter.cancelling()}",
     )
-    assert result.status == ("ORDINARY" if baseline() else "STOPPED")
+    assert result.status == "STOPPED"
     assert inner.cancelled() and not waiter.cancelling() and result.error is waiter_errors[0]
 
 
@@ -480,10 +480,5 @@ async def test_prestart_cancel_during_recovery(bounded_engine, monkeypatch, reco
         record_property,
         f"same caller cancellation={result.error is caller_cancel}, invoked={invoked}",
     )
-    assert (
-        result.status == ("ORDINARY" if baseline() else "STOPPED") and result.error is caller_cancel
-    )
-    if baseline():
-        assert not cancelled and invoked == ["recovery"]
-    else:
-        assert len(cancelled) == 1 and cancelled[0].cancelled() and not invoked
+    assert result.status == "STOPPED" and result.error is caller_cancel
+    assert len(cancelled) == 1 and cancelled[0].cancelled() and not invoked
