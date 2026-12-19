@@ -44,6 +44,7 @@ from daimon.adapters.scheduler.boundary import scheduler_step
 from daimon.adapters.scheduler.daimon_actions import DaimonActionsClient, daimon_action_handlers
 from daimon.adapters.scheduler.settings import SchedulerSettings
 from daimon.core import selfhosted_models, tenant_retirement
+from daimon.core.agent_chat_turns import AgentChats
 from daimon.core.billing import BillingConfig, load_billing_config
 from daimon.core.bot_access import bot_access_blocked, bot_access_wait_on
 from daimon.core.channel_backend import (
@@ -408,6 +409,13 @@ async def _build_fire(
         await fire_turn(routine_subject(row), store, deps())
 
     return _fire
+
+
+@scheduler_step
+async def _reattach_agent_chats(chats: AgentChats) -> None:
+    """Go on with the agent chat turns whose process stopped, and the follow-ups queued
+    behind them, which otherwise wait for someone to read their conversation."""
+    await chats.reattach_stale()
 
 
 @scheduler_step
@@ -1653,6 +1661,7 @@ async def run(
         billing_config=billing_config,
         legacy_anthropic=legacy_anthropic,
     )
+    agent_chats = AgentChats(dm_turn_deps)
     discord_dm = (
         discord_owner_dm(settings.discord.bot_token.get_secret_value())
         if settings.discord is not None
@@ -1826,6 +1835,7 @@ async def run(
 
         async def housekeeping() -> None:
             await _send_held_owner_notices(sm, held_dm)
+            await _reattach_agent_chats(agent_chats)
             await _sweep_long_jobs(long_jobs)
             await _drain_pending_usage(
                 sm,
@@ -1914,6 +1924,8 @@ async def run(
         dm_tasks = dm_turn_deps.running_turns.tasks()
         if dm_tasks:
             await asyncio.wait(dm_tasks, timeout=60)
+        with contextlib.suppress(TimeoutError):  # one left running is claimed again later
+            await asyncio.wait_for(agent_chats.wait(), timeout=60)
         dm_turn_deps.running_turns.begin_shutdown()
         await long_jobs.close()
         await dispatcher.close()
