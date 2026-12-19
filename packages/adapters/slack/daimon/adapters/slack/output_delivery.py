@@ -258,10 +258,13 @@ def _build_skip_notice(
     thread_ts: str | None,
     max_bytes: int,
     mention: _SweepMention | None = None,
+    may_post: Callable[[], Awaitable[bool]] | None = None,
 ) -> Callable[[SkippedFile], Awaitable[None]]:
     async def on_skip(skipped: SkippedFile) -> None:
         pending = mention.pending if mention is not None else None
         await authorize_output()
+        if may_post is not None and not await may_post():
+            raise OutputPostingUnavailable("recipient_revoked")
         await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
             channel=channel_id,
             thread_ts=thread_ts,
@@ -335,6 +338,7 @@ async def deliver_session_outputs(
         thread_ts=thread_ts,
         max_bytes=SLACK_MAX_BYTES_PER_FILE,
         mention=mention,
+        may_post=may_post,
     )
     try:
         await sweep_outputs(
