@@ -189,7 +189,7 @@ def _register(state: FakeSessionsState, agent: BetaManagedAgentsAgent) -> None:
         "model": {"id": agent.model.id},
         "system": agent.system,
         "description": None,
-        "metadata": {},
+        "metadata": dict(agent.metadata or {}),
         "mcp_servers": [server.model_dump(mode="json") for server in agent.mcp_servers],
         "tools": [tool.model_dump(mode="json") for tool in agent.tools],
         "skills": [],
@@ -5535,3 +5535,744 @@ async def test_a_reused_held_session_gets_its_hold_back_on_a_credential_minted_w
         refreshed["auth"]["token"], "s" * 32, algorithms=["HS256"], options={"verify_exp": False}
     )
     assert parse_hold_claim(claims[HOLD_CLAIM]) == _HELD
+
+
+_RECEIVER_GUILD = "700000000000000001"
+_RECEIVER_TEAM = "710000000000000001"
+_RECEIVER_ROOM = "720000000000000001"
+_RECEIVER_THREAD = "720000000000000004"
+_RECEIVER_USER = "730000000000000001"
+
+
+class _ReceiverVaults(_FakeVaults):
+    def __init__(self) -> None:
+        super().__init__()
+        self.archived: list[str] = []
+        self.empty_proof = "good"
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        parts = request.url.path.strip("/").split("/")
+        if parts[:2] == ["v1", "vaults"] and len(parts) == 3 and request.method == "GET":
+            vault_id = parts[2]
+            if vault_id not in self.names:
+                return not_found_response("unknown vault")
+            relay = self.names[vault_id].startswith("daimon-relay:")
+            return httpx.Response(
+                200,
+                json={
+                    "id": vault_id,
+                    "type": "vault",
+                    "display_name": (
+                        "foreign"
+                        if relay and self.empty_proof == "foreign"
+                        else self.names[vault_id]
+                    ),
+                    "metadata": None,
+                    "archived_at": _NOW.isoformat() if vault_id in self.archived else None,
+                    "created_at": _NOW.isoformat(),
+                },
+            )
+        if parts[:2] == ["v1", "vaults"] and len(parts) == 4 and parts[3] == "archive":
+            self.archived.append(parts[2])
+            return httpx.Response(
+                200,
+                json={
+                    "id": parts[2],
+                    "type": "vault",
+                    "display_name": self.names[parts[2]],
+                    "metadata": None,
+                    "archived_at": _NOW.isoformat(),
+                    "created_at": _NOW.isoformat(),
+                },
+            )
+        if (
+            parts[:2] == ["v1", "vaults"]
+            and len(parts) == 4
+            and parts[3] == "credentials"
+            and request.method == "GET"
+            and self.names[parts[2]].startswith("daimon-relay:")
+            and self.empty_proof == "later-slot"
+        ):
+            if request.url.params.get("page") is None:
+                return httpx.Response(200, json={"data": [], "next_page": "second"})
+            occupied = self._slot(
+                parts[2], "occupied", {"auth": {"mcp_server_url": "https://service.example/item"}}
+            )
+            return httpx.Response(200, json={"data": [occupied], "next_page": None})
+        return super().handler(request)
+
+    @staticmethod
+    def _slot(vault_id: str, credential_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        slot = _FakeVaults._slot(vault_id, f"{vault_id}_{credential_id}", body)
+        slot["auth"].pop("token")
+        return slot
+
+
+async def _receiver_creation_world(
+    committing_sessionmaker,
+    monkeypatch,
+    *,
+    management=False,
+    empty_proof="good",
+    response_edit=None,
+):
+    from daimon.core import sessions
+    from daimon.core._models import FeatureValue
+    from daimon.core.access_policy import TenantAccessPolicy
+    from daimon.core.authz import AgentRef, Place, Subject, Surface
+    from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
+    from daimon.core.config import Settings
+    from daimon.core.continuity.continuation import ContinuationRequest
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.spaces import from_yaml_spaces
+    from daimon.core.stores import audience_facts, discord_raw_facts, watches
+    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.core.stores.spaces import put_named_spaces
+    from daimon.core.stores.thread_sessions import mark_dead
+    from daimon.core.turn.admission import AdmissionGrant
+    from daimon.testing.factories import make_platform_principal, make_thread_session
+
+    monkeypatch.setattr(sessions, "_door_now", lambda: _NOW)
+    settings = Settings.model_validate(
+        {
+            "database": {"url": "postgresql+asyncpg://example.invalid/example"},
+            "mcp": {"public_url": _PUBLIC_URL, "jwt_secret": "local-test-value" * 3},
+            "mcp_identity": {
+                "servers": [
+                    {
+                        "name": label,
+                        "url": f"https://service.example/{label}",
+                        "issuer": "example",
+                        "audience": label,
+                        "agents": ["reader"],
+                        "workspaces": [f"discord:{_RECEIVER_GUILD}"],
+                        "channel_scoped": False,
+                        "door": {"tools": [["summary", "read"]]},
+                    }
+                    for label in ("reports", "totals")
+                ]
+            },
+        }
+    )
+    candidates = eligible_door_registrations(settings)
+    assert len(candidates) == 2
+    transport = _Transport()
+    vaults = _ReceiverVaults()
+    vaults.empty_proof = empty_proof
+    if response_edit is not None:
+        provider_session = make_fake_sessions_handler(transport.state)
+
+        def edit_created(request):
+            if (request.method, request.url.path) != ("POST", "/v1/sessions"):
+                raise NotHandled
+            response = provider_session(request)
+            if transport.creates == 1:
+                body = response.json()
+                response_edit(body)
+                return httpx.Response(200, json=body)
+            return response
+
+        transport.extra_handlers.append(edit_created)
+    transport.extra_handlers.append(vaults.handler)
+    async with committing_sessionmaker.begin() as db:
+        tenant = await make_tenant(db, workspace_id=_RECEIVER_GUILD)
+        account = await make_account(db, tenant=tenant, id=uuid.UUID(int=42))
+        await make_platform_principal(
+            db, tenant=tenant, platform="discord", external_id=_RECEIVER_USER, account=account
+        )
+        agent = ma_agent(
+            id=_AGENT_ID,
+            name="reader",
+            tenant_id=tenant.id,
+            mcp_servers=(
+                [{"type": "url", "name": "daimon-mcp", "url": _PUBLIC_URL}] if management else []
+            ),
+            tools=[
+                {
+                    "type": "custom",
+                    "name": "ordinary",
+                    "description": "Read an item",
+                    "input_schema": {"type": "object"},
+                }
+            ],
+        )
+        _register(transport.state, agent)
+        db.add(
+            FeatureValue(
+                tenant_id=tenant.id, tier="workspace", key="spaces", value="on", surface="cli"
+            )
+        )
+        policy = from_yaml_spaces(
+            {
+                "team": {
+                    "member_roles": [_RECEIVER_TEAM],
+                    "rooms": [_RECEIVER_ROOM],
+                    "mcp_servers": ["reports", "totals"],
+                }
+            }
+        )
+        await set_access_policy(
+            db,
+            tenant_id=tenant.id,
+            policy=TenantAccessPolicy.model_validate(
+                {**policy, "internal_role_ids": [_RECEIVER_TEAM]}
+            ),
+        )
+        await put_named_spaces(db, tenant_id=tenant.id, rooms={"team": (_RECEIVER_ROOM,)})
+        facts = discord_raw_facts.RawFacts(
+            _RECEIVER_GUILD,
+            "730000000000000009",
+            {_RECEIVER_GUILD: 0, _RECEIVER_TEAM: DISCORD_VIEW_CHANNEL | DISCORD_READ_HISTORY},
+            (
+                discord_raw_facts.Channel(_RECEIVER_ROOM, 0),
+                discord_raw_facts.Channel(_RECEIVER_THREAD, 11, _RECEIVER_ROOM),
+            ),
+            (discord_raw_facts.Member(_RECEIVER_USER, (_RECEIVER_GUILD, _RECEIVER_TEAM)),),
+        )
+        generation = await audience_facts.publish_facts(
+            db, tenant_id=tenant.id, rooms={}, now=_NOW, fresh_until=_NOW + timedelta(minutes=3)
+        )
+        await discord_raw_facts.replace_raw_facts(
+            db, tenant_id=tenant.id, facts=facts, generation=generation, now=_NOW
+        )
+        previous = await make_thread_session(
+            db,
+            tenant=tenant,
+            account=account,
+            channel_id=_RECEIVER_ROOM,
+            thread_id=_RECEIVER_THREAD,
+            ma_agent_id=agent.id,
+            ma_session_id="sess_previous",
+        )
+        watch_id, _ = await watches.wake_link(
+            db,
+            ContinuationRequest(
+                tenant_id=tenant.id,
+                platform="discord",
+                parent_channel_id=_RECEIVER_ROOM,
+                thread_id=_RECEIVER_THREAD,
+                requester_account_id=account.id,
+                requester_external_user_id=_RECEIVER_USER,
+                target_ma_agent_id=agent.id,
+                target_name="reader",
+                requested_work=None,
+                reason="watch_fired",
+                idempotency_key=uuid.uuid4(),
+            ),
+            server="reports",
+            lifetime=None,
+            now=_NOW,
+        )
+        await mark_dead(db, id=previous.id)
+
+    place = Place(channel_id=_RECEIVER_THREAD, parent_channel_id=_RECEIVER_ROOM, public_thread=True)
+    admission = replace(
+        _admission(account=account, agent=agent),
+        config=ResolvedConfig(
+            agent_name="reader", environment_name="default", responder_ma_agent_id=agent.id
+        ),
+        origin_channel_id=_RECEIVER_ROOM,
+        origin_thread_id=_RECEIVER_THREAD,
+        budget_channel_id=_RECEIVER_ROOM,
+        grant=AdmissionGrant(
+            tenant_id=tenant.id,
+            subject=Subject(platform_user_id=_RECEIVER_USER),
+            surface=Surface.CHANNEL,
+            turn_place=place,
+            agent=AgentRef.of(agent.name),
+            run_place=place,
+            channel_id=_RECEIVER_ROOM,
+            thread_id=_RECEIVER_THREAD,
+            is_dm=False,
+            public_thread=True,
+            human_invocation=True,
+            platform="discord",
+        ),
+    )
+    deps = replace(
+        _deps(committing_sessionmaker, transport),
+        settings=settings,
+        mcp=settings.mcp,
+        public_url=_PUBLIC_URL,
+        membership_resolver=FixtureMembershipResolver(_RECEIVER_USER),
+    )
+    create = partial(
+        create_fresh_session,
+        deps,
+        admission,
+        tenant_id=tenant.id,
+        platform="discord",
+        thread_id=_RECEIVER_THREAD,
+        session_account_id=account.id,
+        door_candidates=candidates,
+    )
+    return deps, create, transport, vaults, watch_id
+
+
+async def test_fresh_personal_creation_records_verified_mount(committing_sessionmaker, monkeypatch):
+    from daimon.core.session_snapshot import fingerprint_identity, fingerprint_mutable
+    from daimon.core.stores import watches
+    from daimon.core.stores.mcp_tokens import get_mcp_token
+
+    deps, create, transport, vaults, watch_id = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch
+    )
+    try:
+        fresh = await create()
+        mount = fresh.snapshot.door_mount
+        assert mount is not None, "the admitted personal session must carry the verified mount"
+        assert [slot.name for slot in mount.slots] == ["reports", "totals"]
+        assert [slot.credential_id for slot in mount.slots] == ["vlt_1_vcrd_0", "vlt_1_vcrd_1"]
+        assert fresh.snapshot.vault_id == "vlt_0"
+        assert fresh.snapshot.chat_session_id
+        assert mount.relay_vault_id == "vlt_1" and mount.execution_vault_id is None
+        assert transport.creates == 1 and not vaults.archived
+        async with committing_sessionmaker() as db:
+            row = await get_thread_session_by_id(db, id=fresh.mapping_id)
+            assert row is not None and row.effective_config == fresh.snapshot
+            assert row.ma_session_id == fresh.ma_session_id
+            assert row.identity_fingerprint == fingerprint_identity(fresh.snapshot)
+            assert row.mutable_fingerprint == fingerprint_mutable(fresh.snapshot)
+            watch = await watches.get_watch(db, watch_id)
+            assert watch is not None and watch.session_id == fresh.ma_session_id
+            for slot in mount.slots:
+                token = await get_mcp_token(db, jti=uuid.UUID(slot.first_jti))
+                assert token is not None and token.revoked_at is None
+    finally:
+        await deps.anthropic.close()
+
+
+class _MappingExitError(Exception):
+    pass
+
+
+@pytest.mark.parametrize("mounted", [True, False], ids=["mounted", "ordinary"])
+@pytest.mark.parametrize(
+    "resolution", ["commit-reply-lost", "rollback-reply-lost", "acknowledged-close-failed"]
+)
+async def test_mounted_commit_failure_preserves_both_outcomes(
+    committing_sessionmaker, monkeypatch, resolution, mounted
+):
+    from daimon.core._models import ThreadSession
+    from daimon.core.session_exit import ReleaseFailed
+    from daimon.core.stores import watches
+    from daimon.core.stores.mcp_tokens import get_mcp_token
+    from daimon.testing.db import sibling_nullpool_engine
+    from sqlalchemy.orm import Session
+
+    deps, create, transport, vaults, watch_id = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch
+    )
+    if not mounted:
+        create.keywords.pop("door_candidates")
+    observer = sibling_nullpool_engine(committing_sessionmaker.kw["bind"])
+    fault = _MappingExitError(resolution)
+    mapping_ids = []
+    attempts = []
+    original_commit = AsyncSession.commit
+    original_close = AsyncSession.close
+
+    def before_flush(db, *_):
+        for row in db.new:
+            if isinstance(row, ThreadSession):
+                assert row.id is not None
+                db.info["created_mapping"] = row.id
+                mapping_ids.append(row.id)
+
+    async def commit(db):
+        if not db.info.get("created_mapping"):
+            await original_commit(db)
+            return
+        attempts.append("commit")
+        if resolution == "rollback-reply-lost":
+            await db.rollback()
+        else:
+            await original_commit(db)
+        if resolution != "acknowledged-close-failed":
+            raise fault
+
+    async def close(db):
+        mapping = db.info.get("created_mapping")
+        await original_close(db)
+        if mapping is not None and resolution == "acknowledged-close-failed":
+            attempts.append("close")
+            raise fault
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(AsyncSession, "commit", commit)
+            patch.setattr(AsyncSession, "close", close)
+            event.listen(Session, "before_flush", before_flush)
+            try:
+                with pytest.raises(_MappingExitError) as caught:
+                    await create()
+            finally:
+                event.remove(Session, "before_flush", before_flush)
+        assert caught.value is fault
+        assert isinstance(fault.__cause__, ReleaseFailed) == mounted
+        assert len(mapping_ids) == 1
+        assert attempts == (
+            ["commit", "close"] if resolution == "acknowledged-close-failed" else ["commit"]
+        )
+        assert transport.creates == 1
+        assert not transport.paths("POST", "/archive") and not vaults.archived
+        session_id = next(iter(transport.state.sessions))
+        credential_ids = [
+            slot["metadata"]["daimon_chat_jti"] for slot in vaults.credentials.get("vlt_1", ())
+        ]
+        assert len(credential_ids) == (2 if mounted else 0)
+        async with AsyncSession(observer) as db:
+            row = await get_thread_session_by_id(db, id=mapping_ids[0])
+            watch = await watches.get_watch(db, watch_id)
+            assert watch is not None
+            if resolution == "rollback-reply-lost":
+                assert row is None and watch.session_id == "sess_previous"
+            else:
+                assert row is not None and row.ma_session_id == watch.session_id == session_id
+                assert row.effective_config is not None
+                assert (row.effective_config.door_mount is not None) == mounted
+            for jti in credential_ids:
+                token = await get_mcp_token(db, jti=uuid.UUID(jti))
+                assert token is not None and token.revoked_at is None
+    finally:
+        await deps.anthropic.close()
+        await observer.dispose()
+
+
+@pytest.mark.parametrize("management", [False, True])
+async def test_receiver_grant_does_not_enable_management(
+    committing_sessionmaker, monkeypatch, management
+):
+    deps, create, transport, _, _ = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch, management=management
+    )
+    try:
+        fresh = await create()
+        mount = fresh.snapshot.door_mount
+        assert mount is not None
+        native = transport.state.sessions[fresh.ma_session_id]
+        assert fresh.snapshot.vault_id == "vlt_0"
+        assert (
+            native.metadata["daimon_chat_session_id"] == fresh.snapshot.chat_session_id
+            and fresh.snapshot.chat_session_id
+        )
+        management_servers = [
+            server for server in native.agent.mcp_servers if server.name == "daimon-mcp"
+        ]
+        if management:
+            assert mount.execution_vault_id == "vlt_1"
+            assert native.vault_ids == ["vlt_2", "vlt_1", "vlt_0"]
+            assert len(management_servers) == 1
+            assert fresh.snapshot.chat_session_id in management_servers[0].url
+        else:
+            assert mount.execution_vault_id is None
+            assert native.vault_ids == ["vlt_1", "vlt_0"]
+            assert not management_servers
+    finally:
+        await deps.anthropic.close()
+
+
+async def test_receiver_uncertain_mapping_commit_preserves_winner(
+    committing_sessionmaker, monkeypatch
+):
+    from daimon.core._models import ThreadSession
+    from daimon.core.session_exit import ReleaseFailed
+    from daimon.core.stores import watches
+    from daimon.core.stores.mcp_tokens import get_mcp_token
+    from daimon.testing.db import sibling_nullpool_engine
+    from sqlalchemy.orm import Session
+
+    deps, create, transport, vaults, watch_id = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch
+    )
+    observer = sibling_nullpool_engine(committing_sessionmaker.kw["bind"])
+    fault = _MappingExitError("mapping acknowledgement lost")
+    mapping_ids = []
+    intervening_actions = []
+    commit_started = asyncio.Event()
+    release_commit = asyncio.Event()
+    original_commit = AsyncSession.commit
+
+    def before_flush(db, *_):
+        for row in db.new:
+            if isinstance(row, ThreadSession):
+                db.info["created_mapping"] = row.id
+                mapping_ids.append(row.id)
+
+    async def commit(db):
+        if not db.info.get("created_mapping"):
+            await original_commit(db)
+            return
+        intervening_actions.append("commit")
+        commit_started.set()
+        async with asyncio.timeout(2):
+            await release_commit.wait()
+        await original_commit(db)
+        raise fault
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(AsyncSession, "commit", commit)
+            event.listen(Session, "before_flush", before_flush)
+            try:
+                operation = asyncio.create_task(create())
+                async with asyncio.timeout(2):
+                    try:
+                        await commit_started.wait()
+                        async with AsyncSession(observer) as db:
+                            assert await get_thread_session_by_id(db, id=mapping_ids[0]) is None
+                            watch = await watches.get_watch(db, watch_id)
+                            assert watch is not None and watch.session_id == "sess_previous"
+                        assert not transport.paths("POST", "/archive") and not vaults.archived
+                    finally:
+                        release_commit.set()
+                    with pytest.raises(_MappingExitError) as caught:
+                        await operation
+            finally:
+                event.remove(Session, "before_flush", before_flush)
+        assert caught.value is fault and isinstance(fault.__cause__, ReleaseFailed)
+        assert intervening_actions == ["commit"] and len(mapping_ids) == 1
+        assert transport.creates == 1
+        assert not transport.paths("POST", "/archive") and not vaults.archived
+        async with AsyncSession(observer) as db:
+            row = await get_thread_session_by_id(db, id=mapping_ids[0])
+            assert row is not None and row.effective_config is not None
+            mount = row.effective_config.door_mount
+            assert mount is not None
+            watch = await watches.get_watch(db, watch_id)
+            assert watch is not None and watch.session_id == row.ma_session_id
+            for slot in mount.slots:
+                token = await get_mcp_token(db, jti=uuid.UUID(slot.first_jti))
+                assert token is not None and token.revoked_at is None
+    finally:
+        await deps.anthropic.close()
+        await observer.dispose()
+
+
+@pytest.mark.parametrize("empty_proof", ["foreign", "later-slot"])
+async def test_receiver_empty_vault_precedes_bearer_delivery(
+    committing_sessionmaker, monkeypatch, empty_proof
+):
+    deps, create, transport, vaults, _ = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch, empty_proof=empty_proof
+    )
+    try:
+        with capture_logs() as logs:
+            fresh = await create()
+        assert fresh.snapshot.door_mount is None
+        assert transport.creates == 1
+        assert not transport.paths("POST", "/vlt_1/credentials")
+        assert "vlt_1" not in vaults.archived
+        assert [event["stage"] for event in logs if event["event"] == "session.door_fallback"] == [
+            "vault_empty"
+        ]
+    finally:
+        await deps.anthropic.close()
+
+
+@pytest.mark.parametrize("identity", ["missing", "foreign", "padded"])
+async def test_receiver_archive_requires_attempt_ownership(
+    committing_sessionmaker, monkeypatch, identity
+):
+    def edit(response):
+        if identity == "missing":
+            response["metadata"].pop("daimon_account")
+        elif identity == "foreign":
+            response["metadata"]["daimon_tenant"] = "foreign"
+        else:
+            response["id"] = " sess_padded"
+
+    deps, create, transport, vaults, _ = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch, response_edit=edit
+    )
+    try:
+        with (
+            capture_logs() as logs,
+            pytest.raises(ValueError, match="receiver session ownership uncertain"),
+        ):
+            await create()
+        assert transport.creates == 1
+        assert not transport.paths("POST", "/sessions/") and vaults.archived == ["vlt_1"]
+        assert sum(event["event"] == "session.door_creation_uncertain" for event in logs) == 1
+    finally:
+        await deps.anthropic.close()
+
+
+@pytest.mark.parametrize(
+    "evidence", ["ordinary-tool", "generated-default", "environment", "projection", "reordered"]
+)
+async def test_receiver_create_requires_complete_provider_evidence(
+    committing_sessionmaker, monkeypatch, evidence
+):
+    def edit(response):
+        agent = response["agent"]
+        if evidence == "ordinary-tool":
+            agent["tools"] = [tool for tool in agent["tools"] if tool.get("name") != "ordinary"]
+        elif evidence == "generated-default":
+            del agent["tools"][-1]["default_config"]
+        elif evidence == "environment":
+            response["environment_id"] = "env_other"
+        elif evidence == "projection":
+            response["metadata"]["daimon_origin_thread"] = ["invalid"]
+            agent["version"] = -1
+        else:
+            agent["tools"].reverse()
+            agent["mcp_servers"].reverse()
+            response["vault_ids"].reverse()
+
+    deps, create, transport, vaults, _ = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch, response_edit=edit
+    )
+    try:
+        with capture_logs() as logs:
+            fresh = await create()
+        if evidence == "reordered":
+            assert fresh.snapshot.door_mount is not None and fresh.snapshot.vault_id == "vlt_0"
+            assert transport.creates == 1 and not vaults.archived
+        else:
+            assert fresh.snapshot.door_mount is None and transport.creates == 2
+            original_id = next(iter(transport.state.sessions))
+            assert transport.paths("POST", "/sessions/") == [f"/v1/sessions/{original_id}/archive"]
+            assert vaults.archived == ["vlt_1"]
+            assert [
+                event["stage"] for event in logs if event["event"] == "session.door_fallback"
+            ] == ["verify"]
+    finally:
+        await deps.anthropic.close()
+
+
+@pytest.mark.parametrize("resolution", ["commit-error", "rollback-error", "interrupted-success"])
+async def test_receiver_mint_commit_loss_stops_or_revokes_after_observed_exit(
+    committing_sessionmaker, monkeypatch, resolution
+):
+    from daimon.core import door_creation
+    from daimon.core.session_exit import ReleaseFailed
+    from daimon.core.stores.mcp_tokens import get_mcp_token
+    from daimon.testing.db import sibling_nullpool_engine
+    from sqlalchemy.ext.asyncio import AsyncSessionTransaction
+
+    deps, create, transport, vaults, _ = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch
+    )
+    observer = sibling_nullpool_engine(committing_sessionmaker.kw["bind"])
+    mint = door_creation.mint_door_mcp_token
+    original_exit = AsyncSessionTransaction.__aexit__
+    reached, release, cancellation_observed = (asyncio.Event() for _ in range(3))
+    original_shield = asyncio.shield
+    jtis = []
+    calls = []
+    task = None
+    fault = _MappingExitError("mint exit acknowledgement lost")
+
+    async def record_mint(db, **kwargs):
+        result = await mint(db, **kwargs)
+        db.info["minting_receivers"] = True
+        jtis.append(result.facts.jti)
+        return result
+
+    async def finish(transaction, *triple):
+        if not transaction.session.info.get("minting_receivers"):
+            await original_exit(transaction, *triple)
+            return
+        calls.append("exit entered")
+        reached.set()
+        async with asyncio.timeout(2):
+            await release.wait()
+        if resolution == "rollback-error":
+            await original_exit(transaction, type(fault), fault, None)
+        else:
+            await original_exit(transaction, *triple)
+        calls.append("exit finished")
+        if resolution != "interrupted-success":
+            raise fault
+
+    async def shield(awaitable):
+        try:
+            return await original_shield(awaitable)
+        except asyncio.CancelledError:
+            if asyncio.current_task() is task:
+                cancellation_observed.set()
+            raise
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(door_creation, "mint_door_mcp_token", record_mint)
+            patch.setattr(AsyncSessionTransaction, "__aexit__", finish)
+            patch.setattr(asyncio, "shield", shield)
+            task = asyncio.create_task(create())
+            async with asyncio.timeout(2):
+                try:
+                    await reached.wait()
+                    assert len(jtis) == 2 and transport.creates == 0
+                    assert list(vaults.credentials) == ["vlt_0"]
+                    async with AsyncSession(observer) as db:
+                        for jti in jtis:
+                            assert await get_mcp_token(db, jti=jti) is None
+                    if resolution == "interrupted-success":
+                        assert task.cancel("caller interrupted")
+                        await cancellation_observed.wait()
+                        assert not task.done() and calls == ["exit entered"]
+                finally:
+                    release.set()
+
+                if resolution == "interrupted-success":
+                    with pytest.raises(asyncio.CancelledError) as caught:
+                        await task
+                    assert caught.value.args == ("caller interrupted",)
+                else:
+                    with pytest.raises(_MappingExitError) as caught:
+                        await task
+                    assert caught.value is fault and isinstance(fault.__cause__, ReleaseFailed)
+
+        assert calls == ["exit entered", "exit finished"]
+        assert transport.creates == 0 and list(vaults.credentials) == ["vlt_0"]
+        async with AsyncSession(observer) as db:
+            for jti in jtis:
+                row = await get_mcp_token(db, jti=jti)
+                if resolution == "rollback-error":
+                    assert row is None
+                else:
+                    assert row is not None
+                    assert (row.revoked_at is not None) == (resolution == "interrupted-success")
+    finally:
+        await deps.anthropic.close()
+        await observer.dispose()
+
+
+async def test_receiver_connection_budget(committing_sessionmaker, monkeypatch):
+    deps, create, transport, _, _ = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch
+    )
+    engine = committing_sessionmaker.kw["bind"]
+    observed = []
+
+    async def mounted_create(deps, admission, **kwargs):
+        return await create_fresh_session(
+            deps, admission, **kwargs, door_candidates=create.keywords["door_candidates"]
+        )
+
+    def checkout(*_):
+        active = engine.pool.checkedout()
+        observed.append(active)
+        assert active <= 2, "creation attempted a third checkout"
+
+    event.listen(engine.pool, "checkout", checkout)
+    try:
+        prepared = await prepare_session_for_turn(
+            deps,
+            create.args[1],
+            ops=replace(_OPS, create_fresh=mounted_create),
+            tenant_id=create.keywords["tenant_id"],
+            platform="discord",
+            external_user_id=_RECEIVER_USER,
+            thread_id=_RECEIVER_THREAD,
+            session_account_id=create.keywords["session_account_id"],
+            reuse_existing=True,
+            now=lambda: _NOW,
+        )
+        assert isinstance(prepared, PreparedTurn)
+        assert prepared.snapshot.door_mount is not None and transport.creates == 1
+        assert max(observed) == 2 and engine.pool.checkedout() == 0
+    finally:
+        event.remove(engine.pool, "checkout", checkout)
+        await deps.anthropic.close()
