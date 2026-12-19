@@ -18,11 +18,11 @@ from daimon.testing.factories import make_account, make_tenant
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
 from mux.profiles import PROFILES
+from sqlalchemy import text
 
 if TYPE_CHECKING:
     from daimon.core.turn.admission import Admission
-    from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 PROVIDER_PROFILES = (
     "openai.persistent_workspace",
