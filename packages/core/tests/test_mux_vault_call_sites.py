@@ -492,3 +492,201 @@ async def test_env_upload_call_site_keeps_multipart_filename_type_bytes_and_ttl(
         == dict(new.requests[0].protocol_headers)["anthropic-beta"]
     )
     assert queued == ["file"]
+
+
+def _credential_script(*responses):
+    return script(
+        ("GET", "/v1/vaults/vault/credentials", status, body) for status, body in responses
+    )
+
+
+@pytest.mark.parametrize(
+    ("responses", "cursors", "expected"),
+    [
+        (
+            [(200, {"data": [], "next_page": "2"}), (200, page([static("last", SERVER)]))],
+            [None, "2"],
+            ["last"],
+        ),
+        (
+            [
+                (200, {"data": [static("first", SERVER)], "next_page": "2"}),
+                (200, {"data": [], "next_page": "3"}),
+                (200, page([static("last", SERVER)])),
+            ],
+            [None, "2", "3"],
+            ["first", "last"],
+        ),
+        ([(200, {"data": []})], [None], []),
+        ([(200, {})], [None], ValueError),
+        ([(200, page(None))], [None], ValueError),
+        ([(200, page({}))], [None], ValueError),
+        ([(200, page("rows"))], [None], ValueError),
+        ([(200, {"data": [], "next_page": 2})], [None], ValueError),
+        ([(200, {"data": [], "next_page": " 2"})], [None], ValueError),
+        ([(200, {"data": [], "next_page": ""})], [None], ValueError),
+        ([(200, {"data": [], "has_more": True})], [None], ValueError),
+        (
+            [(200, {"data": [], "next_page": "2"}), (200, {"data": [], "next_page": "2"})],
+            [None, "2"],
+            ValueError,
+        ),
+        (
+            [(200, {"data": [], "next_page": "2"}), (503, {"error": {"type": "overloaded_error"}})],
+            [None, "2"],
+            "http-error",
+        ),
+    ],
+    ids=[
+        "empty-first",
+        "empty-intermediate",
+        "terminal",
+        "missing-data",
+        "null-data",
+        "mapping-data",
+        "string-data",
+        "numeric-cursor",
+        "padded-cursor",
+        "blank-cursor",
+        "contradictory-cursor",
+        "repeated-cursor",
+        "late-error",
+    ],
+)
+async def test_complete_credential_walk_checks_every_page(responses, cursors, expected):
+    from anthropic import APIStatusError
+    from daimon.core.mux_compat import list_credentials
+
+    transport = _credential_script(*responses)
+    async with transport.client() as client:
+        walk = list_credentials(client, "vault", scope=SCOPE, require_complete=True)
+        if expected is ValueError:
+            with pytest.raises(ValueError, match="^invalid credential listing evidence$"):
+                _ = [item async for item in walk]
+        elif expected == "http-error":
+            with pytest.raises(APIStatusError) as failure:
+                _ = [item async for item in walk]
+            assert failure.value.status_code == 503
+            assert failure.value.request.url.params.get("page") == "2"
+        else:
+            assert [item.id async for item in walk] == expected, "all supplied pages are read"
+    transport.assert_consumed()
+    assert [
+        (req.method, req.path, dict(req.query).get("page"), req.body) for req in transport.requests
+    ] == [("GET", "/v1/vaults/vault/credentials", cursor, b"") for cursor in cursors]
+
+    if expected == ["last"]:
+        ordinary = _credential_script(responses[0])
+        async with ordinary.client() as client:
+            assert [item async for item in list_credentials(client, "vault", scope=SCOPE)] == []
+        ordinary.assert_consumed()
+        assert len(ordinary.requests) == 1, "ordinary listing stops on the empty first page"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "environment",
+        "nested",
+        "top-level",
+        "null",
+        "bearer-secret",
+        "oauth-secret",
+        "conflicting",
+        "matching",
+        "unknown",
+        "missing-auth",
+    ],
+)
+async def test_complete_credential_walk_rejects_mixed_auth_before_projection(change, caplog):
+    from daimon.core.mux_compat import list_credentials
+    from pydantic import ValidationError
+
+    marker = "example-unexpected-private-material"
+    if change in {"bearer-secret", "oauth-secret", "conflicting", "matching"}:
+        row = static("credential", SERVER)
+    else:
+        row = environment("credential", "EXAMPLE")
+    row["auth"]["unexpected_material"] = marker
+    match change:
+        case "nested":
+            row["auth"]["mcp_server_url"] = SERVER
+        case "top-level":
+            row["mcp_server_url"] = SERVER
+        case "null":
+            row["auth"]["mcp_server_url"] = None
+        case "bearer-secret":
+            row["auth"]["secret_name"] = None
+        case "oauth-secret":
+            row["auth"].update(type="mcp_oauth", secret_name="EXAMPLE")
+        case "conflicting":
+            row["mcp_server_url"] = "https://example.test/other"
+        case "matching":
+            row["mcp_server_url"] = SERVER
+        case "unknown":
+            row["auth"] = {"type": "unknown"}
+        case "missing-auth":
+            del row["auth"]
+
+    transport = _credential_script((200, page([row])))
+    async with transport.client() as client:
+        walk = list_credentials(client, "vault", scope=SCOPE, require_complete=True)
+        if change in {"environment", "matching"}:
+            (result,) = [item async for item in walk]
+            assert result.id == "credential"
+            assert marker not in repr(result)
+            assert marker not in result.model_dump_json()
+        elif change in {"unknown", "missing-auth"}:
+            with pytest.raises(ValidationError if change == "unknown" else AttributeError):
+                _ = [item async for item in walk]
+        else:
+            with pytest.raises(ValueError, match="^invalid credential listing evidence$") as exc:
+                _ = [item async for item in walk]
+            assert marker not in str(exc.value)
+    transport.assert_consumed()
+    assert marker not in caplog.text
+
+
+@pytest.mark.parametrize("wire_enabled", [False, "false", 0])
+async def test_saved_agent_selection_uses_returned_scalar_types(wire_enabled):
+    from daimon.core.door_selection import _agent_arrays, _saved_agent_matches
+    from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
+    from daimon.core.mux_compat import retrieve_agent
+    from daimon.testing.ma_models import ma_agent, ma_agent_payload
+
+    scope = resource_scope(tenant_id=str(ACCOUNT), account_id=str(AGENT))
+    tool = {
+        "type": "mcp_toolset",
+        "mcp_server_name": "other",
+        "default_config": {"enabled": False, "permission_policy": {"type": "always_ask"}},
+        "configs": [],
+    }
+    admitted = ma_agent(name="reader", tenant_id=ACCOUNT, version=1, tools=[tool])
+    payload = ma_agent_payload(name="reader", tenant_id=ACCOUNT, version=1, tools=[tool])
+    payload["version"] = True
+    payload["tools"][0]["default_config"]["enabled"] = wire_enabled
+    transport = script([("GET", "/v1/agents/ag_test", 200, payload)])
+    async with transport.client() as client:
+        saved = await retrieve_agent(client, admitted.id, scope=scope, records=None)
+    transport.assert_consumed()
+    assert [(req.method, req.path, req.query, req.body) for req in transport.requests] == [
+        ("GET", "/v1/agents/ag_test", (("beta", "true"),), b"")
+    ]
+    assert saved.metadata[MA_METADATA_KEY_TENANT] == str(ACCOUNT)
+    assert saved.tools[0].default_config.enabled is False
+    assert type(saved.version) is int and saved.version == 1
+    assert _agent_arrays(saved) == _agent_arrays(admitted)
+    assert _saved_agent_matches(saved, agent=admitted, tenant_id=ACCOUNT)
+    assert not _saved_agent_matches(
+        saved.model_copy(update={"version": True}), agent=admitted, tenant_id=ACCOUNT
+    )
+    for malformed in ("false", 0):
+        unchecked = saved.tools[0].model_copy(
+            update={
+                "default_config": saved.tools[0].default_config.model_copy(
+                    update={"enabled": malformed}
+                )
+            }
+        )
+        with pytest.raises(ValueError, match="^invalid receiver array evidence$"):
+            _agent_arrays(saved.model_copy(update={"tools": [unchecked]}))
