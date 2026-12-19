@@ -8,6 +8,7 @@ against an oracle written without the module, on a small profile by default; set
 from __future__ import annotations
 
 import ast
+import json
 import os
 import re
 from collections.abc import Callable, Iterable, Mapping
@@ -603,6 +604,78 @@ def test_the_policy_file_refuses_unknown_top_level_keys_and_old_names() -> None:
             spaces.from_yaml_spaces({"a": {"member_roles": [ACME], old: []}})
 
 
+@pytest.mark.parametrize(
+    ("attachments", "message"),
+    [
+        ("{records: null}", "['records'] must be a JSON object of finite values"),
+        ("{records: []}", "['records'] must be a JSON object of finite values"),
+        ("{records: {v: .nan}}", "['records'] must be a JSON object of finite values"),
+        ("{archive: {v: .inf}, records: {}}", "['archive'] must be a JSON object of finite values"),
+        ("{records: {v: 2026-12-19}}", "['records'] must be a JSON object of finite values"),
+        ("{records: {v: {1: bad}}}", "['records'] must be a JSON object of finite values"),
+        ("{1: {}}", " must use text server names"),
+        ('{" records ": {}, records: {}}', " names 'records' twice"),
+        ("{' ': {}}", " holds an empty entry"),
+        ("records", " must be a list or a mapping"),
+    ],
+)
+def test_invalid_server_attachments_name_the_space_and_problem(
+    attachments: str, message: str
+) -> None:
+    with pytest.raises(ValueError) as err:
+        spaces.from_yaml_spaces(
+            {"north": {"member_roles": [ACME], "mcp_servers": yaml.safe_load(attachments)}}
+        )
+    assert str(err.value) == "space 'north' mcp_servers" + message
+
+
+@pytest.mark.parametrize(
+    ("attachment_field", "names", "written"),
+    [
+        ({}, (), []),
+        ({"mcp_servers": None}, (), []),
+        ({"mcp_servers": []}, (), []),
+        ({"mcp_servers": {}}, (), []),
+        ({"mcp_servers": ["b", "a", " b "]}, ("b", "a"), ["b", "a"]),
+        ({"mcp_servers": (7, " 7 ", "a")}, ("7", "a"), ["7", "a"]),
+        ({"mcp_servers": {"b": {}, "a": {}}}, ("b", "a"), ["b", "a"]),
+        (
+            {"mcp_servers": {" b ": {}, "a": {"enabled": False}}},
+            ("b", "a"),
+            {"b": {}, "a": {"enabled": False}},
+        ),
+        ({"mcp_servers": {"a": {"x": None}}}, ("a",), {"a": {"x": None}}),
+    ],
+)
+def test_server_attachments_round_trip(
+    attachment_field: dict[str, object],
+    names: tuple[str, ...],
+    written: list[str] | dict[str, Any],
+) -> None:
+    compiled = spaces.load_yaml_spaces_doc(
+        {"spaces": {"north": {"member_roles": [ACME], **attachment_field}}}
+    ).policy
+    spec = spaces.spaces_of(compiled)["north"]
+    assert tuple(spec.server_settings) == spec.mcp_servers == names
+    for form in (compiled["spaces"]["north"], spec.to_json()):
+        assert json.dumps(form["mcp_servers"]) == json.dumps(written)
+        assert "server_settings" not in form
+
+
+def test_server_blocks_are_independent_of_input_and_serialized_copies() -> None:
+    settings = {"records": {"nested": [{"enabled": False, "limit": 0, "folders": [], "tags": {}}]}}
+    spec = spaces.spaces_of(
+        {"spaces": {"north": {"member_roles": [ACME], "mcp_servers": settings}}}
+    )["north"]
+    first = spec.to_json()["mcp_servers"]
+    settings["records"]["nested"][0]["enabled"] = True
+    assert first["records"]["nested"][0]["enabled"] is False
+    first["records"]["nested"][0]["limit"] = 9
+    assert spec.to_json()["mcp_servers"] == {
+        "records": {"nested": [{"enabled": False, "limit": 0, "folders": [], "tags": {}}]}
+    }
+
+
 def test_compiling_resolves_names_and_reading_the_stored_form_back_changes_nothing() -> None:
     policy = spaces.from_yaml_spaces(
         {
@@ -661,6 +734,7 @@ def test_a_policy_file_of_the_production_shape_decides_every_kind_of_place() -> 
         "acme-agent",
     )
     assert globex.mcp_servers == ("globex-hub",)
+    assert globex.server_settings == {"globex-hub": {}}
     assert doc.policy["excluded_room_ids"] == [EXCLUDED]
 
     people = {
@@ -1100,13 +1174,21 @@ def test_a_file_may_keep_or_remove_an_old_setting_never_add_or_change_one(
 
 def test_an_old_setting_a_file_keeps_is_written_as_stored() -> None:
     stored = spaces.spaces_of(SAVED_OLD_ROW)
+    configured = spaces.spaces_of(
+        {
+            "spaces": {
+                "alpha": {**stored["alpha"].to_json(), "mcp_servers": {"records": {"keep": False}}}
+            }
+        }
+    )["alpha"]
     filed = {
-        "alpha": replace(stored["alpha"], carried_settings={"drive": {"personal_access": True, "folders": ["f-1"]}}),
+        "alpha": replace(configured, carried_settings={"drive": {"personal_access": True, "folders": ["f-1"]}}),
         "beta": replace(stored["beta"], carried_settings={"drive": {}, "meetings": []}),
         "gamma": replace(stored["beta"], name="gamma", carried_settings={"meetings": ["m-new"]}),
     }  # fmt: skip
     kept = spaces.with_stored_carried(filed, stored)
     assert kept["alpha"].carried_settings == {"drive": OLD["drive"]}
+    assert kept["alpha"].to_json()["mcp_servers"] == {"records": {"keep": False}}
     assert kept["beta"].carried_settings == {
         "drive": EMPTY_OLD["drive"],
         "meetings": [],

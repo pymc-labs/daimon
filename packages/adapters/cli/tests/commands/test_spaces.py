@@ -57,6 +57,7 @@ from daimon.testing.factories import make_account, make_tenant, make_tenant_gith
 from hypothesis import given
 from hypothesis import strategies as st
 from rich.console import Console
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 GUILD = "1300000000000000001"
@@ -82,6 +83,8 @@ spaces:
     member_roles: ["{SOUTH_ROLE}"]
     rooms: ["{SOUTH_ROOM}"]
 """
+
+RECORDS = {"drive": {"folders": [{"shared": False}]}, "meetings": ["101", "102"]}
 
 
 @dataclass(frozen=True)
@@ -363,15 +366,26 @@ async def test_a_room_kept_for_an_agent_cannot_be_pinned_to_a_space(
     assert await _revision(w) == 0
 
 
+@pytest.mark.parametrize("configured", [False, True], ids=["list", "mapping"])
 async def test_export_reads_back_as_no_change(
-    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path, configured: bool
 ) -> None:
     w = await _world(schema_sessionmaker)
-    path = _file(tmp_path)
+    doc = yaml.safe_load(FILE)
+    attachments = {"records": RECORDS, "archive": {}} if configured else ["records", "archive"]
+    doc["spaces"]["north"]["mcp_servers"] = attachments
+    path = _file(tmp_path, yaml.safe_dump(doc, sort_keys=False))
     first = await _check(w, path)
-    await _apply(w, path, _base(first), stage_only=True)
+    applied = await _apply(w, path, _base(first), stage_only=True)
     exported = await spaces_export(sessions=w.sessions, selector=w.selector)
     assert "example-org/north-tools" in exported and f"'{SOUTH_ROOM}'" in exported
+    actual = yaml.safe_load(exported)["spaces"]["north"]["mcp_servers"]
+    assert json.dumps(actual, sort_keys=True) == json.dumps(attachments, sort_keys=True)
+    if configured:
+        assert (
+            'Space "north" changes the settings for "records" (drive, meetings). '
+            "The server decides what these settings open."
+        ) in applied
     again = await _check(w, _file(tmp_path, exported))
     assert "- Nothing: the Spaces are as stored." in again
     assert _proposal(again) == _proposal(first)
@@ -398,6 +412,11 @@ async def test_export_reads_back_as_no_change(
         (
             "spaces:\n  north:\n    member_roles: ['1']\n    member_roles: ['2']\n",
             "names 'member_roles' twice in one place (line 4)",
+        ),
+        (
+            "spaces:\n  north:\n    member_roles: ['1']\n    mcp_servers:\n"
+            "      records:\n        drive:\n          folders: []\n          folders: [other]\n",
+            "names 'folders' twice in one place (line 8)",
         ),
     ],
 )
@@ -427,6 +446,104 @@ async def test_apply_is_bound_to_the_policy_the_check_showed(
     assert await _revision(w) == 0
     await _apply(w, path, shown, stage_only=True)
     assert await _revision(w) == 1
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ({"drive": {"folders": [{"shared": False}]}}, {"drive": {"folders": [{"shared": 0}]}}),
+        ({}, {"optional": None}),
+    ],
+    ids=["nested-type", "null-presence"],
+)
+async def test_apply_refuses_a_server_settings_edit_after_check(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    before: dict[str, object],
+    after: dict[str, object],
+) -> None:
+    w = await _world(schema_sessionmaker)
+    doc = yaml.safe_load(FILE)
+    north = doc["spaces"]["north"]
+    north["mcp_servers"] = {"records": before, "archive": {"enabled": False}}
+    path = _file(tmp_path, yaml.safe_dump(doc))
+    shown = _base(await _check(w, path))
+    north["mcp_servers"]["records"] = after
+    path.write_text(yaml.safe_dump(doc))
+    with pytest.raises(SpacesRefused, match="differs from what the check showed"):
+        await _apply(w, path, shown, stage_only=True)
+    async with w.sessions() as session:
+        assert (await space_store.space_ids(session, tenant_id=w.tenant)).named == {}
+        assert await space_store.room_pins(session, tenant_id=w.tenant) == {}
+    assert await _revision(w) == 0
+
+
+async def test_check_reports_nested_setting_keys_without_values_or_attachment_changes(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    w = await _world(schema_sessionmaker)
+    doc = yaml.safe_load(FILE)
+    north = doc["spaces"]["north"]
+    north["mcp_servers"] = {"records": RECORDS, "archive": {}}
+    path = _file(tmp_path, yaml.safe_dump(doc, sort_keys=False))
+    original = await _check(w, path)
+    await _apply(w, path, _base(original), stage_only=True)
+
+    north["mcp_servers"] = {
+        "archive": {},
+        "records": {"meetings": ["101", "102"], "drive": {"folders": [{"shared": False}]}},
+    }
+    path.write_text(yaml.safe_dump(doc, sort_keys=False))
+    reordered = await _check(w, path)
+    assert "- Nothing: the Spaces are as stored." in reordered
+    assert _proposal(reordered) == _proposal(original)
+
+    north["mcp_servers"]["records"] = {
+        "meetings": ["102", "101"],
+        "drive": {"folders": [{"shared": 0}]},
+    }
+    path.write_text(yaml.safe_dump(doc, sort_keys=False))
+    changed = await _check(w, path)
+    assert [line for line in changed.splitlines() if 'for "records"' in line] == [
+        '- Space "north" changes the settings for "records" (drive, meetings). '
+        "The server decides what these settings open."
+    ]
+    assert 'The Space "north", tool servers:' not in changed
+    assert "- Changes to the Spaces: 1." in changed
+    assert _proposal(changed) != _proposal(original)
+
+    north["mcp_servers"]["records"]["meetings"] = ["101", "102"]
+    path.write_text(yaml.safe_dump(doc, sort_keys=False))
+    assert _proposal(await _check(w, path)) != _proposal(changed), "list order affects the proposal"
+
+
+async def test_check_reports_settings_when_attachments_or_spaces_change(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    w = await _world(schema_sessionmaker)
+    doc = yaml.safe_load(FILE)
+    north, south = doc["spaces"].values()
+    north["mcp_servers"] = {"records": {"old": None}}
+    south["mcp_servers"] = {"archive": {"enabled": False}}
+    path = _file(tmp_path, yaml.safe_dump(doc))
+    await _apply(w, path, _base(await _check(w, path)), stage_only=True)
+
+    north["mcp_servers"] = []
+    del doc["spaces"]["south"]
+    doc["spaces"]["east"] = {"member_roles": [SOUTH_ROLE], "mcp_servers": {"notes": {"scope": []}}}
+    path.write_text(yaml.safe_dump(doc, sort_keys=False))
+    report = await _check(w, path)
+    assert 'The Space "north", tool servers: removes records.' in report
+    assert 'Adds the Space "east":' in report
+    assert 'Stops naming the Space "south":' in report
+    assert [line for line in report.splitlines() if "changes the settings for" in line] == [
+        '- Space "north" changes the settings for "records" (old). '
+        "The server decides what these settings open.",
+        '- Space "east" changes the settings for "notes" (scope). '
+        "The server decides what these settings open.",
+        '- Space "south" changes the settings for "archive" (enabled). '
+        "The server decides what these settings open.",
+    ]
 
 
 async def test_space_order_is_part_of_what_the_check_showed(
@@ -697,7 +814,10 @@ async def test_space_order_survives_storage_and_export(
     """The stored JSON keeps no key order, and the first Space's key wins: "south" before
     "north" must come back in that order, though both sort and store the other way."""
     w = await _world(schema_sessionmaker)
-    north, south = FILE.split("  south:\n")
+    file_with_servers = FILE.replace(
+        "  north:\n", "  north:\n    mcp_servers: [archive, records]\n"
+    )
+    north, south = file_with_servers.split("  south:\n")
     head, north_block = north.split("spaces:\n")
     path = _file(tmp_path, f"{head}spaces:\n  south:\n{south}{north_block}")
     first = await _check(w, path)
@@ -711,6 +831,11 @@ async def test_space_order_survives_storage_and_export(
     again = await _check(w, _file(tmp_path, exported, "exported.yaml"))
     assert "- Nothing: the Spaces are as stored." in again
     assert _proposal(again) == _proposal(first)
+    reordered = await _check(
+        w, _file(tmp_path, exported.replace("- archive\n    - records", "- records\n    - archive"))
+    )
+    assert 'The Space "north", tool servers: changes their order.' in reordered
+    assert _proposal(reordered) != _proposal(again)
 
 
 async def test_chat_is_compared_with_the_audience_holds_room_facts(
@@ -801,7 +926,10 @@ async def test_a_room_put_in_a_room_set_after_the_check_is_refused_under_the_loc
     """Apply's plan reads the pins before the rooms are locked; the write reads them again
     under the lock. Needs a test database at migration 0263_named_space_pins_stay."""
     w = await _world(schema_sessionmaker)
-    path = _file(tmp_path)
+    path = _file(
+        tmp_path,
+        FILE.replace("  north:\n", "  north:\n    mcp_servers: {records: {keep: false}}\n"),
+    )
     base = _base(await _check(w, path))
     reads: list[None] = []
 
@@ -812,7 +940,16 @@ async def test_a_room_put_in_a_room_set_after_the_check_is_refused_under_the_loc
     monkeypatch.setattr(space_store, "room_pins", pins)
     with pytest.raises(SpacesRefused, match="pinned to the agent after the check"):
         await _apply(w, path, base, stage_only=True)
-    assert await _revision(w) == 0, "the whole write rolled back"
+    assert await _base_of(w) == PolicyBase(0, "none"), "the whole policy write rolled back"
+    async with w.sessions() as session:
+        assert (await space_store.space_ids(session, tenant_id=w.tenant)).named == {}
+        assert (
+            await session.scalar(
+                text("SELECT count(*) FROM cli_principals WHERE tenant_id = :tenant"),
+                {"tenant": w.tenant},
+            )
+            == 0
+        )
 
 
 # ---- Old settings: kept or removed by a file, never added or changed --------------------------
@@ -982,6 +1119,8 @@ def test_the_earlier_release_reader_refuses_what_that_release_refused() -> None:
     ):
         with pytest.raises(ValueError):
             earlier_release_reads(broken)
+    with pytest.raises(ValueError, match="mcp_servers must be a list"):
+        earlier_release_reads({**space, "mcp_servers": {"notes": {"keep": False}}})
 
 
 def test_every_order_of_up_to_four_applies_by_either_release_keeps_every_old_setting() -> None:
@@ -1029,17 +1168,26 @@ def stored_policies(draw: st.DrawFn) -> dict[str, Any]:
         if kept == "some":
             old = {k: v for k, v in old.items() if draw(st.booleans())}
         stored[f"space-{n}"] = {**_SPACE, "member_roles": [role], **old}
+    if draw(st.booleans()):
+        selected = draw(st.sampled_from(tuple(stored)))
+        stored[selected]["mcp_servers"] = {
+            "notes": {},
+            "records": {
+                "scope": draw(_names_drawn),
+                "options": [draw(st.booleans()), draw(st.integers()), None],
+            },
+        }
     return {"spaces": stored, "excluded_room_ids": []}
 
 
 @given(stored=stored_policies())
 def test_export_then_apply_stores_every_stored_shape_unchanged(stored: dict[str, Any]) -> None:
-    """Every old setting is kept by its presence, empty or not; the earlier release reads
-    the result."""
+    """Export and reapply preserve stored values and types. Lists still read on rollback."""
     again = this_release_applies(stored)
     assert _as_stored(again) == _as_stored(stored)
     for space in again["spaces"].values():
-        earlier_release_reads(space)
+        if isinstance(space["mcp_servers"], list):
+            earlier_release_reads(space)
 
 
 async def _saved(w: World, policy: Mapping[str, Any]) -> None:

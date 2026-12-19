@@ -61,6 +61,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Collection, Iterable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Final, Literal, NamedTuple, Protocol, cast
@@ -85,6 +86,8 @@ from daimon.core.channel_visibility import (
     discord_channel_permissions,
 )
 from daimon.core.permissions import home_of, limited_ids, readable_from
+from daimon_door import JsonValue
+from daimon_door._json import json_value
 from pydantic import ValidationError
 
 #: The one open Space of a workspace that names none.
@@ -187,6 +190,11 @@ class SpaceSpec:
     carried_settings: Mapping[str, object] = field(default_factory=dict[str, object], hash=False)
     """The `CARRIED_KEYS` the Space holds, as stored, empty or not: Daimon reads none of them
     and they open nothing. Kept so that saving the Spaces again writes them back unchanged."""
+    server_settings: Mapping[str, Mapping[str, JsonValue]] = field(
+        default_factory=dict[str, Mapping[str, JsonValue]],
+        hash=False,
+        repr=False,
+    )
 
     @property
     def pinned(self) -> bool:
@@ -203,11 +211,12 @@ class SpaceSpec:
 
     def to_json(self) -> dict[str, Any]:
         """The stored form: the YAML's own keys, so reading it back is the same check."""
+        blocks = {name: dict(self.server_settings.get(name, {})) for name in self.mcp_servers}
         return {
             "rooms": list(self.rooms),
             "member_roles": list(self.member_roles),
             "guest_roles": list(self.guest_roles),
-            "mcp_servers": list(self.mcp_servers),
+            "mcp_servers": deepcopy(blocks) if any(blocks.values()) else list(self.mcp_servers),
             "repos_read": list(self.repos_read),
             "repos_write": list(self.repos_write),
             "agent": self.agent,
@@ -282,8 +291,32 @@ def _discord_ids(value: object, *, where: str, strict: bool) -> tuple[str, ...]:
     return tuple(dict.fromkeys(ids))
 
 
-def _names(value: object, *, where: str) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(_text(entry, where=where) for entry in _entries(value, where=where)))
+def _server_settings(value: object, *, where: str) -> dict[str, dict[str, JsonValue]]:
+    if value is None:
+        return {}
+    if isinstance(value, list | tuple):
+        entries = _entries(cast("list[object] | tuple[object, ...]", value), where=where)
+        names = dict.fromkeys(_text(entry, where=where) for entry in entries)
+        return {name: {} for name in names}
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{where} must be a list or a mapping")
+
+    blocks: dict[str, dict[str, JsonValue]] = {}
+    for key, raw_block in cast("Mapping[object, object]", value).items():
+        if not isinstance(key, str):
+            raise ValueError(f"{where} must use text server names")
+        name = _text(key, where=where)
+        if name in blocks:
+            raise ValueError(f"{where} names {name!r} twice")
+        error = f"{where}[{name!r}] must be a JSON object of finite values"
+        try:
+            block = json_value(raw_block)
+        except ValueError:
+            raise ValueError(error) from None
+        if not isinstance(block, dict):
+            raise ValueError(error)
+        blocks[name] = block
+    return blocks
 
 
 def _repo_id_map(repo_ids: Mapping[str, object] | None) -> dict[str, str]:
@@ -398,12 +431,13 @@ def _space(
     if not members and not guests:
         raise ValueError(f"{at} names no member_roles or guest_roles: nobody could use it")
     agent = raw.get("agent")
+    blocks = _server_settings(raw.get("mcp_servers"), where=f"{at} mcp_servers")
     return SpaceSpec(
         name=name,
         rooms=_discord_ids(raw.get("rooms"), where=f"{at} rooms", strict=strict_ids),
         member_roles=members,
         guest_roles=guests,
-        mcp_servers=_names(raw.get("mcp_servers"), where=f"{at} mcp_servers"),
+        mcp_servers=tuple(blocks),
         repos_read=_repos(
             raw.get("repos_read"),
             where=f"{at} repos_read",
@@ -418,6 +452,7 @@ def _space(
         ),
         agent=None if agent is None else _text(agent, where=f"{at} agent"),
         carried_settings={key: raw[key] for key in CARRIED_KEYS if key in raw},
+        server_settings=blocks,
     )
 
 

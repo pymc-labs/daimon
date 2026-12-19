@@ -29,9 +29,10 @@ record made by hand is only a value: nothing accepts one as permission.
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Final, Literal
@@ -131,8 +132,9 @@ class OpenSpace:
     name: str
     servers: tuple[str, ...]
     """The tool servers the Space attaches."""
-    settings: Unknown = Unknown.NOT_COLLECTED
-    """Each server's own settings in this Space: no policy stores them yet."""
+    settings: str | None = field(default=None, repr=False)
+    """The operation server's settings as JSON. `None` means unattached and `"{}"` means
+    attached with no settings."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -380,7 +382,7 @@ async def _decide_on(
         kind,
         Destination(caller.platform, caller.kind, room, caller.thread_id, caller.public_thread),
         None if caller.person is None else Person(caller.person, discord),
-        _open_spaces(facts, found),
+        _open_spaces(facts, found, operation.server),
         calculation.history(),
         spaces.signed_room_of(found),
         _readers(caller, found),
@@ -489,12 +491,29 @@ async def _restrictions(
     )
 
 
-def _open_spaces(facts: dict[str, Any], found: Audience) -> tuple[OpenSpace, ...]:
+def _open_spaces(
+    facts: dict[str, Any], found: Audience, server: str
+) -> tuple[OpenSpace, ...]:
     named = spaces.spaces_of(facts["policy"])
-    return tuple(
-        OpenSpace(name, tuple(named[name].mcp_servers) if name in named else ())
-        for name in found.spaces
-    )
+    opened: list[OpenSpace] = []
+    for name in found.spaces:
+        spec = named.get(name)
+        if spec is None:
+            opened.append(OpenSpace(name, ()))
+            continue
+        block = spec.server_settings.get(server)
+        opened.append(
+            OpenSpace(
+                name,
+                spec.mcp_servers,
+                None
+                if block is None
+                else json.dumps(
+                    block, sort_keys=True, separators=(",", ":"), allow_nan=False
+                ),
+            )
+        )
+    return tuple(opened)
 
 
 def _history(found: Audience) -> History:

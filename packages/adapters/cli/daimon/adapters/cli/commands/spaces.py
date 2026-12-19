@@ -59,6 +59,7 @@ from daimon.core.spaces import (
     Call,
     SpacesDocument,
     SpaceSpec,
+    _same,  # pyright: ignore[reportPrivateUsage]
     canonical_policy_sha256,
     carried_added_or_changed,
     decide,
@@ -79,6 +80,7 @@ from daimon.core.stores.audience_facts import read_status
 from daimon.core.stores.discord_raw_facts import StoredRawFacts, read_raw_facts
 from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.tenants import get_tenant
+from daimon_door import JsonValue
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -257,12 +259,18 @@ def _space_changes(
     before: Mapping[str, SpaceSpec], after: Mapping[str, SpaceSpec], names: _Names
 ) -> list[str]:
     lines: list[str] = []
+    settings: list[str] = []
     for name, sp in after.items():
         old = before.get(name)
+        settings += _settings_changes(
+            name, {} if old is None else old.server_settings, sp.server_settings
+        )
         if old is None:
             lines.append(f'Adds the Space "{name}": {_describe(sp)}.')
             continue
         for item in dataclasses.fields(SpaceSpec):
+            if item.name == "server_settings":
+                continue
             was, now = getattr(old, item.name), getattr(sp, item.name)
             if item.name == "carried_settings":
                 # Compared by type as well as value, which `==` is not (`True == 1`).
@@ -277,25 +285,32 @@ def _space_changes(
             else:
                 added = [names.show(item.name, x) for x in now if x not in was]
                 gone = [names.show(item.name, x) for x in was if x not in now]
+                if (
+                    item.name == "mcp_servers"
+                    and not (added or gone)
+                    and (any(old.server_settings.values()) or any(sp.server_settings.values()))
+                ):
+                    continue
                 said = [f"adds {', '.join(added)}"] if added else []
                 said += [f"removes {', '.join(gone)}"] if gone else []
                 lines.append(
                     f'The Space "{name}", {_LABELS[item.name][1]}: '
                     f"{'; '.join(said) or 'changes their order'}."
                 )
-    for name in before:
+    for name, old in before.items():
         if name not in after:
             lines.append(
                 f'Stops naming the Space "{name}": its rooms are no longer pinned and it '
                 "opens nothing. The keys and grants kept in it stay there."
             )
+            settings += _settings_changes(name, old.server_settings, {})
     kept = [n for n in after if n in before]
     if kept != [n for n in before if n in after]:
         lines.append(
             f"Changes the order of the Spaces to {', '.join(kept)}: where two hold a key for "
             "one tool server, the first one's is used."
         )
-    return lines
+    return lines + settings
 
 
 def _carried_changes(
@@ -307,6 +322,27 @@ def _carried_changes(
     said += [f"changes {k}" for k in differ if k in stored]
     said += [f"removes {k}" for k in stored if k not in filed]
     return [f'The Space "{name}", old settings: {"; ".join(said)}.'] if said else []
+
+
+def _settings_changes(
+    name: str,
+    before: Mapping[str, Mapping[str, JsonValue]],
+    after: Mapping[str, Mapping[str, JsonValue]],
+) -> list[str]:
+    lines: list[str] = []
+    for server in dict.fromkeys((*after, *before)):
+        was, now = before.get(server, {}), after.get(server, {})
+        changed_keys = [
+            key
+            for key in sorted(was.keys() | now.keys())
+            if key not in was or key not in now or not _same(was[key], now[key])
+        ]
+        if changed_keys:
+            lines.append(
+                f'Space "{name}" changes the settings for "{server}" ('
+                f"{', '.join(changed_keys)}). The server decides what these settings open."
+            )
+    return lines
 
 
 def _carried_problems(before: Mapping[str, SpaceSpec], after: Mapping[str, SpaceSpec]) -> list[str]:
