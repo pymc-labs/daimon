@@ -392,7 +392,7 @@ async def read_stamp_in(
     grant: str,
     lease: Lease,
 ) -> ReadStamp | None:
-    """Observe committed read evidence inside the caller's transaction."""
+    """Read evidence as seen by the caller's transaction, including its own flushed writes."""
     slot = lease.slot
     if (
         slot.account_id is None
