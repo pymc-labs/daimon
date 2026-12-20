@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import sys
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import replace
@@ -12,6 +13,7 @@ from datetime import UTC, datetime
 import httpx
 import jwt
 import pytest
+from daimon.adapters.mcp import door_transport
 from daimon.adapters.mcp.door_transport import (
     BufferedDoorReply,
     DoorRequest,
@@ -1004,6 +1006,236 @@ async def test_direct_bad_protocol_stops_before_signing(monkeypatch):
     assert await buffer_door_reply(
         request, REGISTRATION, signer, "discord:19", NOW, None, transport=wire
     ) == BufferedDoorReply(400)
+
+
+class _IntSubclass(int):
+    pass
+
+
+class _FloatSubclass(float):
+    pass
+
+
+class _StringSubclass(str):
+    pass
+
+
+class _DictSubclass(dict):
+    pass
+
+
+class _ListSubclass(list):
+    pass
+
+
+_INT_DIGIT_LIMIT = sys.get_int_max_str_digits()
+
+
+@pytest.mark.parametrize(
+    ("case", "value"),
+    [
+        ("nan", float("nan")),
+        ("positive-infinity", float("inf")),
+        ("negative-infinity", float("-inf")),
+        ("string-value", "\ud800"),
+        ("string-key", {"\ud800": None}),
+        ("numeric-key", {1: None}),
+        ("tuple", (7,)),
+        ("cycle", None),
+        ("deep", None),
+        ("bytes", b"example"),
+        ("int-subclass", _IntSubclass(1)),
+        ("float-subclass", _FloatSubclass(1)),
+        ("str-subclass", _StringSubclass("example")),
+        ("dict-subclass", _DictSubclass()),
+        ("list-subclass", _ListSubclass()),
+        ("key-subclass", {_StringSubclass("count"): 7}),
+        ("root-subclass", None),
+        ("discarded-field", _IntSubclass(1)),
+        ("invalid-id", "\ud800"),
+        ("boolean-id", True),
+        ("invalid-client-name", "\ud800"),
+        *(
+            [
+                ("positive-over-limit", 10**_INT_DIGIT_LIMIT),
+                ("negative-over-limit", -(10**_INT_DIGIT_LIMIT)),
+            ]
+            if _INT_DIGIT_LIMIT
+            else []
+        ),
+    ],
+    ids=[
+        "nan",
+        "positive-infinity",
+        "negative-infinity",
+        "string-value",
+        "string-key",
+        "numeric-key",
+        "tuple",
+        "cycle",
+        "deep",
+        "bytes",
+        "int-subclass",
+        "float-subclass",
+        "str-subclass",
+        "dict-subclass",
+        "list-subclass",
+        "key-subclass",
+        "root-subclass",
+        "discarded-field",
+        "invalid-id",
+        "boolean-id",
+        "invalid-client-name",
+        *(["positive-over-limit", "negative-over-limit"] if _INT_DIGIT_LIMIT else []),
+    ],
+)
+async def test_direct_invalid_json_stops_before_signing(case, value, monkeypatch):
+    document = DOCUMENT
+    body = json.loads(CALL)
+    if case == "cycle":
+        value = []
+        value.append(value)
+    if case == "deep":
+        for _ in range(sys.getrecursionlimit() + 1):
+            value = [value]
+    nested = [value]
+    if case == "invalid-client-name":
+        body = INIT | {"params": INIT_PARAMS | {"clientInfo": {"name": value, "version": "1"}}}
+        document = None
+    elif case == "discarded-field":
+        body = {"jsonrpc": "2.0", "id": 9, "method": "ping", "params": {"ignored": nested}}
+        document = None
+    else:
+        body["params"]["arguments"]["nested"] = nested
+        if case in ("invalid-id", "boolean-id"):
+            body["id"] = value
+        if case == "root-subclass":
+            body = _DictSubclass(body)
+
+    signer = _test_signer()
+    monkeypatch.setattr(
+        signer, "door_token", lambda *_: pytest.fail("invalid JSON reached signing")
+    )
+    wire = httpx.MockTransport(lambda _: pytest.fail("invalid JSON reached the receiver"))
+    request = DoorRequest(body, "2025-06-18")
+    with capture_logs() as logs:
+        reply = await buffer_door_reply(
+            request, REGISTRATION, signer, "discord:19", NOW, document, transport=wire
+        )
+    assert reply == BufferedDoorReply(400)
+    assert request.body is body
+    if case in ("cycle", "deep"):
+        assert body["params"]["arguments"]["nested"] is nested
+        assert nested[0] is value
+        if case == "cycle":
+            assert value[0] is value
+    assert not [event for event in logs if event["event"] == "door.read_signed"]
+
+
+async def test_direct_json_preserves_valid_argument_bytes():
+    exponent = _INT_DIGIT_LIMIT - 1 if _INT_DIGIT_LIMIT else 5000
+    magnitude = 10**exponent
+    numerals = b"1" + b"0" * exponent
+    inner = ["é", None, {"_meta": "business"}]
+    args = {
+        "values": [True, False, 0, 1, 1.0, -0.0, sys.float_info.max, magnitude, -magnitude],
+        "left": inner,
+        "right": inner,
+    }
+    encoded_args = (
+        b'{"values":[true,false,0,1,1.0,-0.0,1.7976931348623157e+308,'
+        + numerals
+        + b",-"
+        + numerals
+        + b'],"left":["\xc3\xa9",null,{"_meta":"business"}],'
+        b'"right":["\xc3\xa9",null,{"_meta":"business"}]}'
+    )
+    body = json.loads(CALL)
+    body["params"]["arguments"] = args
+    original = deepcopy(body)
+    seen = []
+
+    def respond(request):
+        seen.append(request.content)
+        return httpx.Response(200, content=RESULT, headers={"content-type": JSON})
+
+    wire = httpx.MockTransport(respond)
+    reply = await buffer_door_reply(
+        DoorRequest(body, "2025-06-18"),
+        REGISTRATION,
+        _test_signer(),
+        "discord:19",
+        NOW,
+        DOCUMENT,
+        transport=wire,
+    )
+    assert reply.status == 200
+    assert len(seen) == 1
+    assert b'"arguments":' + encoded_args + b',"_meta":' in seen[0]
+    assert body == original
+    assert args["left"] is args["right"] is inner
+
+    deep = b"[" * 128 + b"null" + b"]" * 128
+    wire_body = CALL.replace(b'{"count":7}', b'{"depth":' + deep + b"}")
+    async with _mounted_sender(wire) as (client, _):
+        response = await client.post(PATH, content=wire_body)
+    assert (response.status_code, response.content) == (200, RESULT)
+    assert len(seen) == 2
+    assert b'"arguments":{"depth":' + deep + b'},"_meta":' in seen[1]
+
+
+@pytest.mark.parametrize(
+    ("sign_by", "after_validation", "status"),
+    [
+        pytest.param(10.0, 10.0, 503, id="equal"),
+        pytest.param(float("nan"), 9.0, 503, id="nan"),
+        pytest.param(10.0, 9.999, 200, id="before"),
+    ],
+)
+async def test_sender_checks_deadline_after_validation(
+    sign_by, after_validation, status, monkeypatch
+):
+    clock = 9.0
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: clock)
+    real_request_body = door_transport._request_body
+
+    def validate(body):
+        nonlocal clock
+        normalized = real_request_body(body)
+        clock = after_validation
+        return normalized
+
+    monkeypatch.setattr(door_transport, "_request_body", validate)
+    signer = _test_signer()
+    real_sign = signer.door_token
+    signatures = []
+    posts = []
+
+    def sign(*args):
+        assert status == 200, "expired signing authority reached the signer"
+        signatures.append(clock)
+        return real_sign(*args)
+
+    def respond(request):
+        posts.append(request)
+        return httpx.Response(200, content=RESULT, headers={"content-type": JSON})
+
+    monkeypatch.setattr(signer, "door_token", sign)
+    with capture_logs() as logs:
+        reply = await buffer_door_reply(
+            DoorRequest(json.loads(CALL), "2025-06-18"),
+            REGISTRATION,
+            signer,
+            "discord:19",
+            NOW,
+            DOCUMENT,
+            transport=httpx.MockTransport(respond),
+            sign_by=sign_by,
+        )
+    assert reply.status == status
+    count = int(status == 200)
+    assert len(signatures) == len(posts) == count
+    assert len([event for event in logs if event["event"] == "door.read_signed"]) == count
 
 
 @pytest.mark.parametrize(
