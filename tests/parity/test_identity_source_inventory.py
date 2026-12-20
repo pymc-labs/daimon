@@ -66,6 +66,7 @@ def test_identity_source_inventory() -> None:
         "adapters/mcp/daimon/adapters/mcp/door_transport.py": {
             ("buffer_door_reply", "door_token"): 1
         },
+        "adapters/scheduler/daimon/adapters/scheduler/main.py": {("run", factory): 1},
         f"{_WEB}/nodes/data_server.py": {("DataServerNode.from_settings", _KEY): 1},
         f"{_WEB}/runtime.py": {("build_runtime", factory): 1},
         f"{_CORE}/config.py": {("McpIdentitySettings._readable_key", "load_signing_key"): 1},
@@ -80,6 +81,7 @@ def test_identity_source_inventory() -> None:
         f"{_CORE}/erasure_fanout.py": {
             ("exchange_erasure", "erasure_request"): 1,
         },
+        f"{_CORE}/erasure_queue.py": {("sweep_erasure", "exchange_erasure"): 1},
     }
 
 

@@ -20,6 +20,7 @@ from daimon.core._models import ErasedAccount, ErasureWork
 from daimon.core.config import DoorServer, McpIdentitySettings, Settings
 from daimon.core.door_registration import erasure_destination, erasure_receivers
 from daimon.core.erasure_fanout import exchange_erasure
+from daimon.core.erasure_queue import sweep_erasure
 from daimon.core.mcp_identity import IdentitySigner, ReservedAudience, encode_seed, identity_signer
 from daimon.core.purge import purge_account
 from daimon.core.stores import accounts, erasure_work
@@ -27,6 +28,8 @@ from daimon.core.stores.erasure_work import ErasureWorkRow
 from daimon.testing.factories import make_account, make_tenant
 from daimon_door import Door, MemorySpentIds, Refused, digest, key_id
 from sqlalchemy import event, select, update
+from sqlalchemy.exc import PendingRollbackError, ProgrammingError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -137,9 +140,31 @@ async def _pending(sessions, request_id=REQUEST):
         return await erasure_work.get_pending(session, request_id=request_id)
 
 
-async def _dispatch(sessions, settings, *, signer, request_id=REQUEST) -> bool:
+async def _allow_dispatch() -> bool:
+    return True
+
+
+async def _dispatch(
+    sessions, settings, *, signer, request_id=REQUEST, may_dispatch=_allow_dispatch
+) -> bool:
     return await exchange_erasure(
-        sessions, settings=settings, signer=signer, request_id=request_id, clock=_clock
+        sessions,
+        settings=settings,
+        signer=signer,
+        request_id=request_id,
+        clock=_clock,
+        may_dispatch=may_dispatch,
+    )
+
+
+async def _pass(sessions, settings, *, stopping=lambda: False) -> bool:
+    return await sweep_erasure(
+        sessions,
+        settings=settings,
+        signer=identity_signer(settings.mcp_identity),
+        clock=_clock,
+        stopping=stopping,
+        may_dispatch=_allow_dispatch,
     )
 
 
@@ -270,9 +295,9 @@ class _ReceiverRecords:
     deletions: list[str] = field(default_factory=list)
 
 
-def _door(key: Ed25519PrivateKey) -> Door:
+def _door(key: Ed25519PrivateKey, name: str = "records") -> Door:
     return Door(
-        "records",
+        name,
         [key.public_key()],
         workspace=WORKSPACE,
         issuer="daimon",
@@ -797,15 +822,14 @@ async def test_changed_body_and_spent_token_are_refused(sessions, pending, key, 
     assert reused.value.code == "already_used"
 
 
-async def test_lost_erase_answer_replays_the_first_result(sessions, erase_work, key, wire) -> None:
-    settings = _settings(_declaration(), key=key)
+async def test_pass_restarts_after_an_erase_reply_is_lost(sessions, erase_work, key, wire) -> None:
     records = _ReceiverRecords()
+    settings = _settings(_declaration(), key=key)
     wire.replies.append(_receiver(_door(key), records, lose_reply=True))
     with capture_logs() as logs:
-        assert not await _dispatch(
-            sessions, settings, signer=identity_signer(settings.mcp_identity)
-        )
+        assert not await _pass(sessions, settings)
     _assert_warning(logs, erase_work, "unreachable")
+    assert wire.requests[0].content == ERASE_BODY, "the first erase uses the recorded identity"
     assert records.answers == {str(REQUEST): ERASE}
     assert records.deletions == [str(ACCOUNT)]
     assert await _pending(sessions) == erase_work
@@ -819,7 +843,9 @@ async def test_lost_erase_answer_replays_the_first_result(sessions, erase_work, 
         return _reply(replies[-1], status=reply.status_code)
 
     wire.replies.append(replay)
-    assert await _dispatch(sessions, settings, signer=identity_signer(settings.mcp_identity))
+    restarted_settings = _settings(_declaration(), key=key)
+    restarted_sessions = async_sessionmaker(sessions.kw["bind"], expire_on_commit=False)
+    assert await _pass(restarted_sessions, restarted_settings)
     assert await _pending(sessions) == "missing"
     first, second = wire.requests
     assert first.content == second.content == ERASE_BODY
@@ -1374,6 +1400,13 @@ async def test_no_database_checkout_survives_the_exchange(
     checked_out, statements = observe_pool
     statements.clear()
     observed = []
+    dispatch_checks = []
+
+    async def may_dispatch() -> bool:
+        assert checked_out == set(), "the fresh read must close before ownership is checked"
+        assert len(statements) == 1, "check dispatch after the fresh work read"
+        dispatch_checks.append(True)
+        return True
 
     def outside_transaction():
         assert checked_out == set(), "DNS, HTTP and cleanup must run without a DB checkout"
@@ -1391,7 +1424,10 @@ async def test_no_database_checkout_survives_the_exchange(
         )
     )
     settings = _settings(_declaration(), key=key)
-    assert await _dispatch(sessions, settings, signer=identity_signer(settings.mcp_identity))
+    assert await _dispatch(
+        sessions, settings, signer=identity_signer(settings.mcp_identity), may_dispatch=may_dispatch
+    )
+    assert dispatch_checks == [True]
     assert len(observed) == 5, "observe resolution, transport entry, two chunks and client close"
     lookup, apply = statements
     assert lookup.startswith("SELECT") and "EXISTS" in lookup and "FOR UPDATE" not in lookup
@@ -1571,3 +1607,317 @@ async def test_exchange_failure_logs_are_closed(sessions, pending, key, wire, mo
     _assert_warning(logs, pending, "signer_missing")
     assert wire.requests == []
     assert await _pending(sessions) == pending
+
+
+async def _seed_request(sessions, account: int, *, route=ROUTE, live: bool = False):
+    async with sessions.begin() as session:
+        await make_account(session, id=UUID(int=account))
+        work = await erasure_work.ensure_work(session, account_id=UUID(int=account), **route)
+        if not live:
+            await accounts.delete_account(session, account_id=work.account_id)
+    return work
+
+
+async def test_pass_visits_each_snapshot_request_once(sessions, pending, key, wire) -> None:
+    route = {**OTHER_ROUTE, "origin": "https://other.example:9443"}
+    second = await _seed_request(sessions, 2)
+    separate = await _seed_request(sessions, 3, route=route)
+    await _seed_request(sessions, 4, live=True)
+    acknowledged = await _seed_request(sessions, 5)
+    async with sessions.begin() as session:
+        assert (
+            await erasure_work.acknowledge(
+                session, work=acknowledged, local_user="example-operator"
+            )
+            == "recorded"
+        )
+
+    settings = _settings(
+        _declaration(),
+        _declaration(
+            name="records-other", audience="records-other", url="https://other.example:9443/mcp"
+        ),
+        key=key,
+    )
+    records = _ReceiverRecords()
+    answer = _receiver(_door(key), records)
+    other_answer = _receiver(_door(key, "records-other"), records)
+
+    async def insert_during_http(request):
+        await _seed_request(sessions, 6)
+        return await answer(request)
+
+    wire.replies.extend((insert_during_http, other_answer, answer))
+    assert await _pass(sessions, settings)
+    assert wire.requests[0].content == PREVIEW_BODY
+    assert [json.loads(request.content) for request in wire.requests[1:]] == [
+        {
+            "v": 1,
+            "op": "preview",
+            "request_id": "4a5d3e60-e25c-50d3-8bee-8765ee58bf39",
+            "person": {
+                "account_id": "00000000-0000-0000-0000-000000000003",
+                "chat_users": [],
+                "emails": [],
+                "github_ids": [],
+            },
+        },
+        {
+            "v": 1,
+            "op": "preview",
+            "request_id": "b528a884-09dd-59a8-9a2b-813ada110a62",
+            "person": {
+                "account_id": "00000000-0000-0000-0000-000000000002",
+                "chat_users": [],
+                "emails": [],
+                "github_ids": [],
+            },
+        },
+    ]
+    assert [r.headers["host"] for r in wire.requests] == [
+        "records.example",
+        "other.example:9443",
+        "records.example",
+    ]
+    for work in (pending, separate, second):
+        assert await _pending(sessions, work.request_id) == replace(work, op="erase")
+
+    wire.replies.extend((answer, other_answer, answer, answer))
+    assert await _pass(sessions, settings)
+    assert [
+        (body["request_id"], body["op"])
+        for body in map(lambda request: json.loads(request.content), wire.requests[3:])
+    ] == [
+        ("3732b570-4f02-562a-86b0-cf1b31cef65b", "erase"),
+        ("4a5d3e60-e25c-50d3-8bee-8765ee58bf39", "erase"),
+        ("9885c42e-002c-5c3d-91ef-8aaf86f6bcda", "preview"),
+        ("b528a884-09dd-59a8-9a2b-813ada110a62", "erase"),
+    ]
+    for work in (pending, separate, second):
+        assert await _pending(sessions, work.request_id) == "missing"
+
+
+@pytest.mark.parametrize("failure", ["timeout", "busy", "refused", "malformed", "corrupt"])
+async def test_one_failed_receiver_cannot_starve_the_next(
+    sessions, pending, key, wire, failure
+) -> None:
+    later = await _seed_request(
+        sessions, 3, route={**OTHER_ROUTE, "origin": "https://other.example:9443"}
+    )
+    settings = _settings(
+        _declaration(),
+        _declaration(
+            name="records-other", audience="records-other", url="https://other.example:9443/mcp"
+        ),
+        key=key,
+    )
+    if failure == "corrupt":
+        async with sessions.begin() as session:
+            await session.execute(
+                update(TABLE).where(TABLE.c.request_id == REQUEST).values(issuer="wrong")
+            )
+    else:
+        wire.queue(
+            {
+                "timeout": httpx.ReadTimeout(SECRET_TEXT),
+                "busy": _reply(b"", status=503),
+                "refused": _reply(b"", status=403),
+                "malformed": _reply(b"{}"),
+            }[failure]
+        )
+    wire.replies.append(_receiver(_door(key, "records-other"), _ReceiverRecords()))
+    assert not await _pass(sessions, settings)
+    assert [r.headers["host"] for r in wire.requests] == (
+        ["other.example:9443"]
+        if failure == "corrupt"
+        else ["records.example", "other.example:9443"]
+    )
+    assert await _pending(sessions, later.request_id) == replace(later, op="erase")
+    async with sessions() as session:
+        assert (
+            await session.scalar(select(TABLE.c.op).where(TABLE.c.request_id == REQUEST))
+            == "preview"
+        )
+
+
+@pytest.mark.parametrize("transition", ["acknowledge", "erase"])
+async def test_pass_rechecks_work_after_discovery(
+    sessions, pending, key, wire, monkeypatch, transition
+) -> None:
+    later = await _seed_request(sessions, 2)
+    if transition == "erase":
+        async with sessions.begin() as session:
+            assert await erasure_work.apply_answer(session, work=later, body=PREVIEW)
+        later = replace(later, op="erase")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    answer = _receiver(_door(key), _ReceiverRecords())
+    signed = _watch_encoding(monkeypatch)
+
+    async def held(request):
+        entered.set()
+        await release.wait()
+        return await answer(request)
+
+    wire.replies.append(held)
+    settings = _settings(_declaration(), key=key)
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        attempt = group.create_task(_pass(sessions, settings))
+        await entered.wait()
+        async with sessions.begin() as session:
+            if transition == "acknowledge":
+                assert (
+                    await erasure_work.acknowledge(
+                        session, work=later, local_user="example-operator"
+                    )
+                    == "recorded"
+                )
+            else:
+                assert await erasure_work.apply_answer(session, work=later, body=ERASE)
+        release.set()
+
+    assert [request.content for request in wire.requests] == [PREVIEW_BODY]
+    assert signed == [True], "classified work must never reach signing"
+    assert not attempt.result(), "the skipped request did not advance in this pass"
+    assert await _pending(sessions, later.request_id) == (
+        "acknowledged" if transition == "acknowledge" else "missing"
+    )
+
+
+@pytest.mark.parametrize(
+    "change", ["removed", "opt-out", "renamed", "workspace", "issuer", "origin"]
+)
+async def test_removed_receiver_waits_for_exact_restoration(
+    sessions, erase_work, key, wire, change
+) -> None:
+    changes = {
+        "opt-out": {"door": {"tools": [], "erasure": False}},
+        "renamed": {"name": "replacement", "audience": "replacement"},
+        "workspace": {"workspaces": ["discord:2"]},
+        "issuer": {"issuer": "other"},
+        "origin": {"url": "https://other.example:9443/mcp"},
+    }
+    declarations = () if change == "removed" else (_declaration(**changes[change]),)
+    with capture_logs() as logs:
+        assert not await _pass(sessions, _settings(*declarations, key=key))
+    _assert_warning(logs, erase_work, "registration_missing")
+    assert wire.requests == []
+    assert await _pending(sessions) == erase_work
+    wire.replies.append(_receiver(_door(key), _ReceiverRecords()))
+    assert await _pass(sessions, _settings(_declaration(), key=key))
+    assert [request.content for request in wire.requests] == [ERASE_BODY]
+    assert await _pending(sessions) == "missing"
+
+
+class _DatabaseRefusal(Exception):
+    def __init__(self, sqlstate):
+        super().__init__(SECRET_TEXT)
+        self.sqlstate = sqlstate
+
+
+@pytest.mark.parametrize(
+    ("phase", "error"),
+    [
+        ("checkout", ConnectionRefusedError(SECRET_TEXT)),
+        ("checkout", PoolTimeoutError(SECRET_TEXT)),
+        ("read", ProgrammingError("SELECT", {}, _DatabaseRefusal("42501"))),
+        ("read", ProgrammingError("SELECT", {}, _DatabaseRefusal("08P01"))),
+        ("read", _DatabaseRefusal("42501")),
+        ("read", _DatabaseRefusal("08P01")),
+        ("close", PendingRollbackError(SECRET_TEXT)),
+    ],
+    ids=[
+        "raw-refusal",
+        "pool-timeout",
+        "wrapped-42501",
+        "wrapped-08P01",
+        "direct-42501",
+        "direct-08P01",
+        "close",
+    ],
+)
+async def test_pass_discovery_failure_sends_nothing_and_recovers(
+    sessions, pending, key, wire, phase, error
+) -> None:
+    class FailingSession(AsyncSession):
+        async def execute(self, *args, **kwargs):
+            if phase == "read":
+                raise error
+            return await super().execute(*args, **kwargs)
+
+        async def __aexit__(self, *exc):
+            await super().__aexit__(*exc)
+            if phase == "close":
+                raise error
+
+    def refuse_checkout(*_args):
+        raise error
+
+    failing = async_sessionmaker(sessions.kw["bind"], class_=FailingSession)
+    settings = _settings(_declaration(), key=key)
+    engine = sessions.kw["bind"].sync_engine
+    with capture_logs() as logs:
+        if phase == "checkout":
+            event.listen(engine, "checkout", refuse_checkout)
+        try:
+            assert not await _pass(failing, settings)
+        finally:
+            if phase == "checkout":
+                event.remove(engine, "checkout", refuse_checkout)
+    assert logs == [
+        {
+            "event": "scheduler.erasure_discovery_failed",
+            "reason": "store_failed",
+            "log_level": "warning",
+        }
+    ]
+    assert wire.requests == []
+    assert await _pending(sessions) == pending
+    wire.replies.append(_receiver(_door(key), _ReceiverRecords()))
+    assert await _pass(sessions, settings)
+    assert await _pending(sessions) == replace(pending, op="erase")
+
+
+async def test_dispatch_requires_ownership_after_work_read(
+    sessions, pending, key, wire, monkeypatch, observe_pool
+) -> None:
+    checked_out, statements = observe_pool
+    checked_ownership = []
+    signed = _watch_encoding(monkeypatch)
+
+    async def lost_ownership():
+        assert not checked_out and len(statements) == 1, "the fresh read finished before the probe"
+        checked_ownership.append(True)
+        return False
+
+    settings = _settings(_declaration(), key=key)
+    with capture_logs() as logs:
+        assert not await _dispatch(
+            sessions,
+            settings,
+            signer=identity_signer(settings.mcp_identity),
+            may_dispatch=lost_ownership,
+        )
+    assert checked_ownership == [True]
+    assert signed == wire.requests == logs == []
+    assert await _pending(sessions) == pending
+
+
+@pytest.mark.parametrize("later_request", [False, True])
+async def test_pass_stops_between_requests(sessions, pending, key, wire, later_request) -> None:
+    later = await _seed_request(sessions, 2) if later_request else None
+    stop = asyncio.Event()
+    answer = _receiver(_door(key), _ReceiverRecords())
+
+    async def finish_then_stop(request):
+        stop.set()
+        return await answer(request)
+
+    wire.replies.append(finish_then_stop)
+    assert await _pass(sessions, _settings(_declaration(), key=key), stopping=stop.is_set) is (
+        not later_request
+    )
+    assert [request.content for request in wire.requests] == [PREVIEW_BODY]
+    assert await _pending(sessions) == replace(pending, op="erase")
+    if later is not None:
+        assert await _pending(sessions, later.request_id) == later

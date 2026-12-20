@@ -11,6 +11,7 @@ import asyncio
 import functools
 import json
 import os
+import signal
 import types
 import unittest.mock
 import uuid
@@ -26,6 +27,8 @@ import pytest
 import structlog.testing
 from anthropic import AsyncAnthropic, NotFoundError
 from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from daimon.adapters.scheduler import main as scheduler_main
 from daimon.adapters.scheduler.main import (
     _build_fire,  # pyright: ignore[reportPrivateUsage]  # test seam for balance gate + debit binding
     _close_github_app_sessions,  # pyright: ignore[reportPrivateUsage]  # vault cleanup retry
@@ -42,11 +45,13 @@ from daimon.adapters.scheduler.main import (
     _usage_sweep_once,  # pyright: ignore[reportPrivateUsage]  # --once usage pass
     _validate_mcp_settings,
 )
+from daimon.core import erasure_fanout
 from daimon.core.config import Settings
 from daimon.core.github_app_session import AppSessionAccess, GitHubTokenMintUnavailable
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
+from daimon.core.mcp_identity import encode_seed
 from daimon.core.pricing import MODEL_PRICING, ModelRates
 from daimon.core.promo_codes import build_promo_code_terms
 from daimon.core.rule_views import RoutineOrigin
@@ -54,6 +59,7 @@ from daimon.core.scheduler import run_one_tick
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores import (
+    erasure_work,
     github_issued_tokens,
     spend_allowances,
     tenant_ledger,
@@ -75,8 +81,8 @@ from daimon.testing.factories import (
     make_tenant,
 )
 from sqlalchemy import event, text
-from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.exc import ProgrammingError, SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
 # Routine fires collect generated files; skip the real 6 s settle wait.
 pytestmark = pytest.mark.usefixtures("instant_routine_file_settle")
@@ -3945,8 +3951,9 @@ async def test_once_reattach_pass_waits_for_the_turns_it_resumes() -> None:
 
 
 @pytest.mark.usefixtures("db_clean")
+@pytest.mark.parametrize("erasure_complete", [True, False])
 async def test_once_runs_every_sweep_before_it_waits_for_resumed_chat_turns(
-    db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+    db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, erasure_complete: bool
 ) -> None:
     """The providers start before the resumed turns, and billing sweeps do not wait for them."""
     from daimon.adapters.scheduler import main as scheduler
@@ -3973,10 +3980,19 @@ async def test_once_runs_every_sweep_before_it_waits_for_resumed_chat_turns(
     async def headless_usage(*_args: object, **_kwargs: object) -> None:
         calls.append("headless_usage")
 
+    async def workflow(*_args: object) -> None:
+        calls.append("workflows")
+
+    async def receiver(*_args: object, **_kwargs: object) -> bool:
+        calls.append("receiver")
+        return erasure_complete
+
     monkeypatch.setattr(TurnDeps, "start_context_providers", providers)
     monkeypatch.setattr(scheduler, "_reattach_agent_chats", reattach)
     monkeypatch.setattr(scheduler, "_drain_pending_usage", pending_usage)
     monkeypatch.setattr(scheduler, "_sweep_headless_usage", headless_usage)
+    monkeypatch.setattr(scheduler, "_workflows_once", workflow)
+    monkeypatch.setattr(scheduler, "sweep_erasure", receiver)
 
     async def client_for(_settings: Settings) -> AsyncAnthropic:
         return AsyncAnthropic(
@@ -3989,14 +4005,15 @@ async def test_once_runs_every_sweep_before_it_waits_for_resumed_chat_turns(
             ),
         )
 
-    async with asyncio.timeout(60):
-        await scheduler.run(
+    async with asyncio.timeout(4):
+        exit_code = await scheduler.run(
             ["--once"], _anthropic_factory=client_for, _engine_override=db_committing_engine
         )
 
     assert calls[0] == "providers", "the providers start before any resumed turn"
-    assert calls[-1] == "reattach+wait", "the wait for resumed turns comes last"
-    assert {"pending_usage", "headless_usage"} <= set(calls[:-1])
+    assert calls[-3:] == ["workflows", "receiver", "reattach+wait"]
+    assert {"pending_usage", "headless_usage"} <= set(calls[:-3])
+    assert exit_code == (0 if erasure_complete else 1)
 
 
 async def test_only_a_routine_answering_its_owner_alone_reads_their_personal_memory(
@@ -5559,3 +5576,758 @@ async def test_pending_expires_without_waiter(
         sum(entry.get("event") == "write_proofs.sweep_discovery_skipped" for entry in logs)
         == discovery_skips
     )
+
+
+_RECEIVER_PREVIEW = b'{"v":1,"op":"preview","erased":false,"counts":{}}'
+_RECEIVER_REQUEST = "3732b570-4f02-562a-86b0-cf1b31cef65b"
+_RECEIVER_BODY = (
+    b'{"op":"preview","person":{"account_id":"00000000-0000-0000-0000-000000000001",'
+    b'"chat_users":[],"emails":[],"github_ids":[]},'
+    b'"request_id":"3732b570-4f02-562a-86b0-cf1b31cef65b","v":1}'
+)
+_MISSING_JWT = (
+    "DAIMON_MCP__JWT_SECRET is required for the scheduler — "
+    "routine fires bind the daimon-mcp vault per-account using this secret."
+)
+_MISSING_URL = (
+    "DAIMON_MCP__PUBLIC_URL is required for the scheduler — "
+    "routine fires bind the daimon-mcp vault per-account"
+)
+_LIMITED_MESSAGE = (
+    "Routine dispatch is unavailable because its MCP configuration "
+    "is incomplete. Receiver erasure cleanup is still running."
+)
+_SECRET_DB_ERROR = "synthetic-private-input"
+_DISCOVERY_WARNING = {
+    "event": "scheduler.erasure_discovery_failed",
+    "reason": "store_failed",
+    "log_level": "warning",
+}
+
+
+@pytest.fixture
+def receiver_startup(db_clean, db_nullpool_engine, monkeypatch):
+    def configure(*, missing=None, enrolled=True, signing=True, usage=False, interval=0):
+        _isolate_settings_env(monkeypatch)
+        monkeypatch.delenv("DAIMON_ANTHROPIC__API_KEY")
+        settings = Settings(
+            _env_file=None,
+            mcp={
+                "jwt_secret": None if missing in ("jwt", "both") else "a" * 32,
+                "public_url": None
+                if missing in ("url", "both")
+                else "https://management.example/mcp",
+            },
+            mcp_identity={
+                "signing_key": encode_seed(Ed25519PrivateKey.generate()) if signing else None,
+                "servers": [
+                    {
+                        "name": "records",
+                        "url": "https://records.example/mcp",
+                        "issuer": "daimon",
+                        "audience": "records",
+                        "workspaces": ["discord:1"],
+                        "door": {"tools": [], "erasure": True},
+                    }
+                ]
+                if enrolled
+                else [],
+            },
+            observability={"health_interval_s": 0},
+        )
+        key = uuid.uuid4().int >> 65
+        monkeypatch.setenv("DAIMON_SCHEDULER__ADVISORY_LOCK_KEY", str(key))
+        monkeypatch.setenv("DAIMON_SCHEDULER__HEALTH_PORT", "0")
+        monkeypatch.setenv("DAIMON_SCHEDULER__TICK_INTERVAL_S", str(interval))
+        monkeypatch.setenv("DAIMON_SCHEDULER__USAGE_SWEEP_ENABLED", str(usage))
+        monkeypatch.setattr(scheduler_main, "load_settings", lambda: settings)
+        monkeypatch.setattr(scheduler_main, "configure_logging", lambda _level: None)
+        monkeypatch.setattr(scheduler_main, "init_sentry", lambda **_kwargs: None)
+
+        handlers = {}
+        event_loop = asyncio.get_running_loop()
+        monkeypatch.setattr(event_loop, "add_signal_handler", handlers.__setitem__)
+        monkeypatch.setattr(
+            event_loop, "remove_signal_handler", lambda sig: handlers.pop(sig, None)
+        )
+        monkeypatch.setattr(scheduler_main, "mark_shutting_down", lambda: None)
+
+        async def run(*argv, engine=db_nullpool_engine, client=None):
+            async with asyncio.timeout(4):
+                return await scheduler_main.run(
+                    list(argv),
+                    _anthropic_factory=client or _receiver_test_provider,
+                    _engine_override=engine,
+                )
+
+        return SimpleNamespace(
+            run=run,
+            settings=settings,
+            key=key,
+            handlers=handlers,
+            engine=db_nullpool_engine,
+            sessions=async_sessionmaker(db_nullpool_engine, expire_on_commit=False),
+        )
+
+    return configure
+
+
+async def _receiver_test_provider(settings: Settings) -> AsyncAnthropic:
+    return AsyncAnthropic(
+        api_key=settings.anthropic.resolved_api_key(),
+        max_retries=0,
+        http_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _request: httpx.Response(200, json={"data": [], "has_more": False})
+            )
+        ),
+    )
+
+
+async def _receiver_work(startup, account=1, *, live=False, acknowledged=False):
+    account_id = uuid.UUID(int=account)
+    async with startup.sessions.begin() as session:
+        await make_account(session, id=account_id)
+        work = await erasure_work.ensure_work(
+            session,
+            account_id=account_id,
+            workspace="discord:1",
+            server="records",
+            issuer="daimon",
+            origin="https://records.example:443",
+        )
+        if not live:
+            await delete_account(session, account_id=account_id)
+        if acknowledged:
+            assert (
+                await erasure_work.acknowledge(session, work=work, local_user="example-operator")
+                == "recorded"
+            )
+    return work
+
+
+async def _receiver_state(startup, work):
+    async with startup.sessions() as session:
+        return await erasure_work.get_pending(session, request_id=work.request_id)
+
+
+def _forbid_receiver_calls(*_args, **_kwargs):
+    pytest.fail("this startup must not reach that operation")
+
+
+async def test_receiver_pass_runs_once_without_a_provider_key(receiver_startup, monkeypatch):
+    startup = receiver_startup()
+    work = await _receiver_work(startup)
+    assert startup.settings.anthropic.api_key is None
+    requests = []
+
+    async def exchange(*, target, ca_certificate, token, body):
+        requests.append((target, body))
+        return _RECEIVER_PREVIEW
+
+    monkeypatch.setattr(erasure_fanout, "_exchange", exchange)
+    assert await startup.run("--once") == 0
+    assert requests == [("https://records.example:443/daimon/v1/erasure", _RECEIVER_BODY)]
+    assert (await _receiver_state(startup, work)).op == "erase"
+
+
+async def test_receiver_loop_retries_only_after_the_existing_pause(receiver_startup, monkeypatch):
+    startup = receiver_startup(missing="jwt", interval=713)
+    work = await _receiver_work(startup)
+    paused = asyncio.Event()
+    release = asyncio.Event()
+    original_wait = asyncio.wait_for
+    waits = []
+    requests = []
+
+    async def controlled_wait(awaitable, timeout):
+        if timeout != 713:
+            return await original_wait(awaitable, timeout)
+        waits.append(timeout)
+        if len(waits) == 1:
+            try:
+                paused.set()
+                await release.wait()
+            finally:
+                awaitable.close()
+            raise TimeoutError
+        return await awaitable
+
+    async def exchange(*, body, **_kwargs):
+        requests.append(body)
+        if len(requests) == 1:
+            raise httpx.ReadTimeout("receiver unavailable")
+        startup.handlers[signal.SIGTERM]()
+        return _RECEIVER_PREVIEW
+
+    monkeypatch.setattr(asyncio, "wait_for", controlled_wait)
+    monkeypatch.setattr(erasure_fanout, "_exchange", exchange)
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        process = tasks.create_task(startup.run())
+        await paused.wait()
+        assert requests == [_RECEIVER_BODY], "the second exchange must wait for the pause"
+        assert await _receiver_state(startup, work) == work
+        release.set()
+    assert process.result() == 0
+    assert waits and waits[0] == 713
+    assert requests == [_RECEIVER_BODY, _RECEIVER_BODY]
+    assert (await _receiver_state(startup, work)).op == "erase"
+
+
+@pytest.mark.parametrize("usage", [True, False])
+async def test_slow_receiver_does_not_delay_other_scheduler_work(
+    receiver_startup, monkeypatch, usage
+):
+    startup = receiver_startup(usage=usage)
+    work = await _receiver_work(startup)
+    entered = asyncio.Event()
+    stopped = asyncio.Event()
+    dispatching = asyncio.Event()
+    checked = {}
+    waited_for = ["dispatch", "housekeeping", "github", "privacy", "compute", "catalog", "usage"]
+    observed = {name: asyncio.Event() for name in waited_for}
+    acquire = scheduler_main._acquire_advisory_lock
+
+    async def acquire_and_observe(*args):
+        connection = await acquire(*args)
+        checked["owner"] = connection
+        return connection
+
+    async def exchange(**_kwargs):
+        owner = checked["owner"]
+        assert not owner.in_transaction(), "ownership query must finish before HTTP"
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            assert not owner.closed, "receiver must end before its ownership is released"
+            stopped.set()
+
+    def observe(name):
+        async def step(*_args, **_kwargs):
+            await entered.wait()
+            observed[name].set()
+            if name == "dispatch":
+                await dispatching.wait()
+
+        return step
+
+    for name, step in zip(
+        waited_for,
+        (
+            "_run_one_tick_step",
+            "_send_held_owner_notices",
+            "_refresh_github_app_sessions",
+            "_sweep_privacy_deletes",
+            "_sweep_compute",
+            "_sweep_selfhosted_catalogs",
+            "_sweep_headless_usage",
+        ),
+        strict=True,
+    ):
+        monkeypatch.setattr(scheduler_main, step, observe(name))
+    monkeypatch.setattr(scheduler_main, "_acquire_advisory_lock", acquire_and_observe)
+    monkeypatch.setattr(erasure_fanout, "_exchange", exchange)
+
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        process = tasks.create_task(startup.run())
+        for name in waited_for if usage else waited_for[:-1]:
+            await observed[name].wait()
+        if not usage:
+            assert not observed["usage"].is_set()
+        async with startup.sessions.begin() as session:
+            assert (
+                await erasure_work.acknowledge(session, work=work, local_user="example-operator")
+                == "recorded"
+            ), "operator can commit while HTTP is in flight"
+        startup.handlers[signal.SIGTERM]()
+        dispatching.set()
+
+    assert process.result() == 0
+    assert stopped.is_set() and checked["owner"].closed
+    assert await _receiver_state(startup, work) == "acknowledged"
+
+
+@pytest.mark.parametrize("missing", ["jwt", "url", "both"])
+@pytest.mark.parametrize("eligibility", ["enrolled", "pending", "live", "acknowledged", "empty"])
+async def test_limited_startup_requires_enrollment_or_outstanding_work(
+    receiver_startup, monkeypatch, missing, eligibility
+):
+    startup = receiver_startup(missing=missing, enrolled=eligibility == "enrolled")
+    if eligibility not in ("enrolled", "empty"):
+        await _receiver_work(
+            startup,
+            live=eligibility == "live",
+            acknowledged=eligibility == "acknowledged",
+        )
+    monkeypatch.setattr(erasure_fanout, "_exchange", _forbid_receiver_calls)
+    reads = []
+    discover = erasure_work.pending_ids
+
+    async def observe(session):
+        reads.append(True)
+        return await discover(session)
+
+    monkeypatch.setattr(erasure_work, "pending_ids", observe)
+    detail = _MISSING_URL if missing == "url" else _MISSING_JWT
+    with structlog.testing.capture_logs() as logs:
+        if eligibility in ("enrolled", "pending"):
+            assert await startup.run("--once") == (0 if eligibility == "enrolled" else 1)
+        else:
+            with pytest.raises(RuntimeError) as refusal:
+                await startup.run("--once")
+            assert str(refusal.value) == detail
+    if eligibility in ("enrolled", "pending"):
+        assert [entry for entry in logs if entry["event"] == "scheduler.erasure_only"] == [
+            {
+                "event": "scheduler.erasure_only",
+                "message": _LIMITED_MESSAGE,
+                "detail": detail,
+                "log_level": "warning",
+            },
+        ]
+    else:
+        assert all(entry["event"] != "scheduler.erasure_only" for entry in logs)
+    assert len(reads) == (2 if eligibility == "pending" else 1)
+
+
+@pytest.mark.parametrize("once", [True, False])
+async def test_limited_startup_runs_only_receiver_work(receiver_startup, monkeypatch, once):
+    startup = receiver_startup(missing="jwt")
+    work = await _receiver_work(startup)
+    from daimon.core.turn.deps import TurnDeps
+
+    for name in (
+        "AsyncAnthropic",
+        "open_legacy_client",
+        "build_turn_deps",
+        "AgentChats",
+        "LongJobExecutor",
+        "_sweep_selfhosted_catalogs",
+        "runtime_health",
+        "_run_loops",
+        "drain_owner_notices",
+        "drain_outcomes",
+        "drain_ops_events",
+    ):
+        monkeypatch.setattr(scheduler_main, name, _forbid_receiver_calls)
+    monkeypatch.setattr(TurnDeps, "start_context_providers", _forbid_receiver_calls)
+    monkeypatch.setattr(scheduler_main.workflows, "WorkflowEngine", _forbid_receiver_calls)
+    requests = []
+
+    async def exchange(*, body, **_kwargs):
+        assert signal.SIGTERM in startup.handlers
+        requests.append(body)
+        if not once:
+            startup.handlers[signal.SIGTERM]()
+        return _RECEIVER_PREVIEW
+
+    monkeypatch.setattr(erasure_fanout, "_exchange", exchange)
+    assert await startup.run(*(["--once"] if once else []), client=_forbid_receiver_calls) == 0
+    assert requests == [_RECEIVER_BODY]
+    assert startup.handlers == {}
+    assert (await _receiver_state(startup, work)).op == "erase"
+    async with startup.engine.connect() as connection:
+        assert await connection.scalar(
+            text("SELECT pg_try_advisory_lock(:key)"), {"key": startup.key}
+        )
+
+
+@pytest.mark.parametrize("limited", [False, True])
+async def test_missing_signer_does_not_disable_the_scheduler(
+    receiver_startup, monkeypatch, limited
+):
+    startup = receiver_startup(missing="url" if limited else None, signing=False)
+    work = await _receiver_work(startup)
+    monkeypatch.setattr(erasure_fanout, "_exchange", _forbid_receiver_calls)
+    routine = unittest.mock.AsyncMock()
+    monkeypatch.setattr(scheduler_main, "_run_one_tick_step", routine)
+    with structlog.testing.capture_logs() as logs:
+        assert await startup.run("--once") == 1
+    assert routine.await_count == (0 if limited else 1)
+    assert [entry for entry in logs if entry["event"] == "erasure.exchange_failed"] == [
+        {
+            "event": "erasure.exchange_failed",
+            "request_id": _RECEIVER_REQUEST,
+            "server": "records",
+            "op": "preview",
+            "reason": "signer_missing",
+            "log_level": "warning",
+        }
+    ]
+    assert await _receiver_state(startup, work) == work
+
+
+@pytest.mark.parametrize(
+    "phase",
+    [
+        "normal-acquire",
+        "limited-acquire",
+        pytest.param("eligibility", id="failed_eligibility_read_is_not_an_empty_queue"),
+    ],
+)
+async def test_receiver_start_failure_is_closed_and_nonzero(receiver_startup, monkeypatch, phase):
+    startup = receiver_startup(
+        missing=None if phase == "normal-acquire" else "jwt",
+        enrolled=phase != "eligibility",
+    )
+
+    async def fail(*_args):
+        raise ConnectionRefusedError(_SECRET_DB_ERROR)
+
+    if phase == "eligibility":
+        monkeypatch.setattr(erasure_work, "pending_ids", fail)
+        monkeypatch.setattr(scheduler_main, "_acquire_advisory_lock", _forbid_receiver_calls)
+    else:
+        monkeypatch.setattr(scheduler_main, "_acquire_advisory_lock", fail)
+    monkeypatch.setattr(scheduler_main, "start_liveness_responder", _forbid_receiver_calls)
+    with structlog.testing.capture_logs() as logs:
+        assert await startup.run("--once", client=_forbid_receiver_calls) == 1
+
+    report = {
+        "event": "scheduler.erasure_start_failed",
+        "reason": "store_failed",
+        "log_level": "error",
+    }
+    if phase != "normal-acquire":
+        report["detail"] = _MISSING_JWT
+    assert [entry for entry in logs if entry["event"].startswith("scheduler.")] == [report]
+    assert _SECRET_DB_ERROR not in repr(logs)
+
+
+@pytest.mark.parametrize("limited", [False, True])
+async def test_receiver_once_discovery_failure_is_closed_and_nonzero(
+    receiver_startup, monkeypatch, limited
+):
+    startup = receiver_startup(missing="jwt" if limited else None)
+    work = await _receiver_work(startup)
+
+    async def refuse(_session):
+        raise ProgrammingError("SELECT ...", None, Exception(_SECRET_DB_ERROR))
+
+    monkeypatch.setattr(erasure_work, "pending_ids", refuse)
+    monkeypatch.setattr(erasure_fanout, "_exchange", _forbid_receiver_calls)
+    with structlog.testing.capture_logs() as logs:
+        assert await startup.run("--once") == 1
+    assert [entry for entry in logs if entry["event"] == _DISCOVERY_WARNING["event"]] == [
+        _DISCOVERY_WARNING,
+    ]
+    assert not any(entry["event"] == "scheduler.step.failed" for entry in logs)
+    assert _SECRET_DB_ERROR not in repr(logs)
+    assert await _receiver_state(startup, work) == work
+
+
+@pytest.mark.parametrize("error", [RuntimeError, PermissionError, FileNotFoundError, OSError])
+async def test_receiver_discovery_propagates_unrelated_errors(receiver_startup, monkeypatch, error):
+    startup = receiver_startup(missing="jwt")
+
+    async def unrelated(_session):
+        raise error(_SECRET_DB_ERROR)
+
+    monkeypatch.setattr(erasure_work, "pending_ids", unrelated)
+    with pytest.raises(error, match=_SECRET_DB_ERROR):
+        await startup.run("--once")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionRefusedError(_SECRET_DB_ERROR),
+        ProgrammingError("SELECT ...", None, Exception(_SECRET_DB_ERROR)),
+    ],
+    ids=["refusal", "programming"],
+)
+async def test_receiver_discovery_refusal_does_not_stop_normal_loops(
+    receiver_startup, monkeypatch, error
+):
+    startup = receiver_startup()
+    work = await _receiver_work(startup)
+    discover = erasure_work.pending_ids
+    failed = asyncio.Event()
+    ticked = asyncio.Event()
+    exchanged = asyncio.Event()
+
+    async def discovery(session):
+        if not failed.is_set():
+            failed.set()
+            raise error
+        if exchanged.is_set():
+            startup.handlers[signal.SIGTERM]()
+        await ticked.wait()
+        return await discover(session)
+
+    async def tick(*_args, **_kwargs):
+        await failed.wait()
+        ticked.set()
+
+    async def exchange(**_kwargs):
+        exchanged.set()
+        return _RECEIVER_PREVIEW
+
+    monkeypatch.setattr(erasure_work, "pending_ids", discovery)
+    monkeypatch.setattr(scheduler_main, "_run_one_tick_step", tick)
+    monkeypatch.setattr(erasure_fanout, "_exchange", exchange)
+    with structlog.testing.capture_logs() as logs:
+        assert await startup.run() == 0
+    assert [entry for entry in logs if entry["event"] == _DISCOVERY_WARNING["event"]] == [
+        _DISCOVERY_WARNING,
+    ]
+    assert (await _receiver_state(startup, work)).op == "erase"
+
+
+@pytest.mark.parametrize("approval_complete", [False, True])
+@pytest.mark.parametrize("receiver_complete", [False, True])
+async def test_receiver_once_preserves_existing_recovery_exit(
+    receiver_startup, monkeypatch, approval_complete, receiver_complete
+):
+    startup = receiver_startup()
+    work = await _receiver_work(startup)
+    phases = []
+
+    async def recover(_sessions):
+        phases.append("approval")
+        return approval_complete
+
+    async def receive(**_kwargs):
+        phases.append("receiver")
+        return _RECEIVER_PREVIEW
+
+    async def reattach(_chats, *, wait):
+        assert wait
+        phases.append("reattach")
+
+    def fail_commit(_session):
+        raise ConnectionRefusedError(_SECRET_DB_ERROR)
+
+    apply = erasure_work.apply_answer
+
+    async def apply_then_lose_commit(session, **kwargs):
+        advanced = await apply(session, **kwargs)
+        event.listen(session.sync_session, "before_commit", fail_commit, once=True)
+        return advanced
+
+    if not receiver_complete:
+        monkeypatch.setattr(erasure_work, "apply_answer", apply_then_lose_commit)
+    monkeypatch.setattr(scheduler_main, "_sweep_write_proofs", recover)
+    monkeypatch.setattr(scheduler_main, "_reattach_agent_chats", reattach)
+    monkeypatch.setattr(erasure_fanout, "_exchange", receive)
+    assert await startup.run("--once") == (0 if approval_complete and receiver_complete else 1)
+    assert phases == ["approval", "receiver", "reattach"]
+    assert (await _receiver_state(startup, work)).op == (
+        "erase" if receiver_complete else "preview"
+    )
+
+
+@pytest.mark.parametrize("limited", [True, False])
+@pytest.mark.parametrize("loss", ["transfer", "terminated"])
+async def test_lost_lock_stops_receiver_dispatch(receiver_startup, monkeypatch, limited, loss):
+    startup = receiver_startup(missing="jwt" if limited else None)
+    first = await _receiver_work(startup)
+    second = await _receiver_work(startup, 2)
+    ownership = []
+    replacement = None
+    posts = []
+    acquire = scheduler_main._acquire_advisory_lock
+
+    async def acquire_and_observe(*args):
+        owner = await acquire(*args)
+        ownership.append(owner)
+        return owner
+
+    async def exchange(*, body, **_kwargs):
+        nonlocal replacement
+        posts.append(json.loads(body)["request_id"])
+        if len(posts) == 1:
+            if loss == "transfer":
+                assert await ownership[0].scalar(
+                    text("SELECT pg_advisory_unlock(:key)"),
+                    {"key": startup.key},
+                )
+                await ownership[0].rollback()
+                replacement = await acquire(startup.engine, startup.key)
+                assert replacement is not None
+            else:
+                backend = await ownership[0].scalar(text("SELECT pg_backend_pid()"))
+                await ownership[0].rollback()
+                async with startup.engine.connect() as other:
+                    assert await other.scalar(
+                        text("SELECT pg_terminate_backend(:pid, 500)"),
+                        {"pid": backend},
+                    )
+        else:
+            startup.handlers[signal.SIGTERM]()
+        return _RECEIVER_PREVIEW
+
+    monkeypatch.setattr(scheduler_main, "_acquire_advisory_lock", acquire_and_observe)
+    monkeypatch.setattr(erasure_fanout, "_exchange", exchange)
+    try:
+        with structlog.testing.capture_logs() as logs:
+            code = await startup.run(*(["--once"] if not limited else []))
+        assert posts == [_RECEIVER_REQUEST], "the old scheduler must not send a second POST"
+        assert code == 1 and len(ownership) == 1 and ownership[0].closed
+        assert [entry for entry in logs if entry["event"] == "scheduler.erasure_lock_lost"] == [
+            {"event": "scheduler.erasure_lock_lost", "log_level": "error"},
+        ]
+        assert (await _receiver_state(startup, first)).op == "erase"
+        assert await _receiver_state(startup, second) == second
+    finally:
+        if replacement is not None:
+            await replacement.close()
+
+
+async def test_receiver_lock_loss_skips_new_chat_claims(receiver_startup, monkeypatch):
+    startup = receiver_startup()
+    work = await _receiver_work(startup)
+    from daimon.core.agent_chat_turns import AgentChats
+
+    waited = []
+    actual_wait = AgentChats.wait
+
+    async def wait(chats):
+        waited.append(True)
+        await actual_wait(chats)
+
+    async def no_ownership(_connection, _key):
+        return False
+
+    monkeypatch.setattr(scheduler_main, "_holds_scheduler_lock", no_ownership)
+    monkeypatch.setattr(scheduler_main, "_reattach_agent_chats", _forbid_receiver_calls)
+    monkeypatch.setattr(erasure_fanout, "_exchange", _forbid_receiver_calls)
+    monkeypatch.setattr(AgentChats, "wait", wait)
+    assert await startup.run("--once") == 1
+    assert waited == [True]
+    assert await _receiver_state(startup, work) == work
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "listener",
+        "normal-setup",
+        "acquire-commit",
+        "cancel",
+        "contention",
+        "unlock",
+    ],
+)
+async def test_receiver_shutdown_releases_resources(receiver_startup, monkeypatch, failure):
+    startup = receiver_startup(missing=None if failure == "normal-setup" else "jwt")
+    held = None
+    acquire = scheduler_main._acquire_advisory_lock
+    handlers = startup.handlers
+    tracked = []
+    listeners = []
+    providers = []
+    discarded = []
+    disposed = []
+    in_flight = asyncio.Event()
+    exchange_ended = asyncio.Event()
+    actual_listen = scheduler_main.start_liveness_responder
+
+    async def track_acquire(*args):
+        connection = await acquire(*args)
+        if connection is not None:
+            tracked.append(connection)
+        return connection
+
+    async def track_listener(port):
+        if failure == "listener":
+            raise RuntimeError("listener failed")
+        server = await actual_listen(port)
+        listeners.append(server)
+        return server
+
+    async def track_provider(settings):
+        client = await _receiver_test_provider(settings)
+        providers.append(client)
+        return client
+
+    def fail_setup(*_args):
+        raise RuntimeError("setup failed")
+
+    async def exchange(**_kwargs):
+        in_flight.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            assert tracked and not tracked[0].closed
+            exchange_ended.set()
+
+    original_commit = AsyncConnection.commit
+
+    async def fail_commit(connection):
+        if not tracked:
+            tracked.append(connection)
+            raise ConnectionRefusedError(_SECRET_DB_ERROR)
+        await original_commit(connection)
+
+    def refuse_unlock(_connection, _cursor, statement, _params, _context, _many):
+        if "pg_advisory_unlock" in statement:
+            raise ProgrammingError(statement, None, Exception(_SECRET_DB_ERROR))
+
+    def observe_invalidation(*_args):
+        discarded.append(True)
+
+    def observe_disposal(_engine):
+        disposed.append(True)
+
+    monkeypatch.setattr(scheduler_main, "_acquire_advisory_lock", track_acquire)
+    monkeypatch.setattr(scheduler_main, "start_liveness_responder", track_listener)
+    if failure == "listener":
+        monkeypatch.setattr(scheduler_main, "build_engine", lambda *_a, **_kw: startup.engine)
+    if failure == "normal-setup":
+        monkeypatch.setattr(scheduler_main, "parse_deployment_default", fail_setup)
+    elif failure == "acquire-commit":
+        monkeypatch.setattr(AsyncConnection, "commit", fail_commit)
+    elif failure == "contention":
+        held = await acquire(startup.engine, startup.key)
+        assert held is not None
+    elif failure == "unlock":
+        event.listen(startup.engine.sync_engine, "before_cursor_execute", refuse_unlock)
+    elif failure == "cancel":
+        await _receiver_work(startup)
+        monkeypatch.setattr(erasure_fanout, "_exchange", exchange)
+
+    event.listen(startup.engine.sync_engine, "invalidate", observe_invalidation)
+    event.listen(startup.engine.sync_engine, "engine_disposed", observe_disposal)
+    try:
+        with structlog.testing.capture_logs() as logs:
+            if failure in ("listener", "normal-setup"):
+                with pytest.raises(RuntimeError, match="failed"):
+                    await startup.run(
+                        "--once",
+                        engine=None if failure == "listener" else startup.engine,
+                        client=track_provider,
+                    )
+            elif failure == "cancel":
+                async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+                    task = tasks.create_task(startup.run())
+                    await in_flight.wait()
+                    task.cancel()
+                assert task.cancelled() and exchange_ended.is_set()
+            else:
+                expected = 0 if failure == "unlock" else 1
+                assert await startup.run("--once", client=track_provider) == expected
+        if failure == "unlock":
+            assert [
+                entry for entry in logs if entry["event"] == "scheduler.erasure_cleanup_failed"
+            ] == [
+                {"event": "scheduler.erasure_cleanup_failed", "log_level": "error"},
+            ]
+    finally:
+        event.remove(startup.engine.sync_engine, "invalidate", observe_invalidation)
+        event.remove(startup.engine.sync_engine, "engine_disposed", observe_disposal)
+        if held is not None:
+            await held.close()
+        if failure == "unlock":
+            event.remove(startup.engine.sync_engine, "before_cursor_execute", refuse_unlock)
+    assert handlers == {}
+    assert all(not listener.is_serving() for listener in listeners)
+    assert all(client.is_closed() for client in providers)
+    assert all(connection.closed for connection in tracked)
+    assert disposed == ([True] if failure == "listener" else [])
+    assert discarded == ([True] if failure in ("acquire-commit", "unlock") else [])
+    async with startup.engine.connect() as connection:
+        assert await connection.scalar(
+            text("SELECT pg_try_advisory_lock(:key)"), {"key": startup.key}
+        )
