@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from collections.abc import Iterator
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
 from typing import Any
@@ -48,6 +49,8 @@ from mux.testing.drivers.anthropic.ma import build_fake_anthropic, make_fake_ma_
 from pydantic import HttpUrl, SecretStr
 from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
+from structlog.typing import EventDict
 
 from .conftest import (
     AAD_OBJECT_ID,
@@ -290,6 +293,41 @@ def _card_text(card: dict[str, Any]) -> list[str]:
     return [item["text"] for item in card["body"] if item.get("type") == "TextBlock"]
 
 
+type FailureTrace = tuple[MagicMock, list[EventDict]]
+
+
+@pytest.fixture
+def failure_trace(monkeypatch: pytest.MonkeyPatch) -> Iterator[FailureTrace]:
+    request_id = MagicMock(side_effect=["example-ab12cd", "other-654321"])
+    monkeypatch.setattr(panel_module, "bound_request_id", request_id)
+    with capture_logs() as logs:
+        yield request_id, logs
+
+
+def _assert_failure(
+    card: dict[str, Any],
+    message: str,
+    trace: FailureTrace,
+    *,
+    phase: str,
+    error_type: str,
+) -> None:
+    request_id, logs = trace
+    lines = _card_text(card)
+    assert lines == ["🔒 Privacy", message, "Ref AB12CD"]
+    request_id.assert_called_once_with()
+    rendered = [entry for entry in logs if entry["event"] == "error.rendered"]
+    assert len(rendered) == 1
+    assert rendered[0] == {
+        "event": "error.rendered",
+        "log_level": "warning",
+        "rid": "example-ab12cd",
+        "ref": lines[2].removeprefix("Ref "),
+        "phase": phase,
+        "error_type": error_type,
+    }
+
+
 def _card_actions(card: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {
         action["title"]: action
@@ -334,13 +372,13 @@ async def test_delete_asks_for_the_typed_name_and_refuses_a_mismatch(
     db_session_factory: async_sessionmaker[AsyncSession],
     teams_api_fake: TeamsApiFake,
     monkeypatch: pytest.MonkeyPatch,
+    failure_trace: FailureTrace,
     variant: str,
     case: str,
     error: Exception | None,
 ) -> None:
     account_id = str(await _account(db_session_factory, AAD_OBJECT_ID))
     await _connect_microsoft(db_session_factory)
-    monkeypatch.setattr(panel_module, "bound_request_id", lambda: "example-123456")
     purge = AsyncMock(side_effect=AssertionError("inline control invoked purge"))
     monkeypatch.setattr(panel_module, "purge_account", purge)
     if variant == "old":
@@ -399,7 +437,13 @@ async def test_delete_asks_for_the_typed_name_and_refuses_a_mismatch(
             with monkeypatch.context() as inject:
                 inject.setattr(panel_module, "deletion_scope", AsyncMock(side_effect=error))
                 failed = await inline_card(case, typo_action)
-                assert _card_text(failed) == ["🔒 Privacy", _SCOPE_FAILURE, "Ref 123456"]
+                _assert_failure(
+                    failed,
+                    _SCOPE_FAILURE,
+                    failure_trace,
+                    phase="teams.privacy.preview",
+                    error_type=type(error).__name__,
+                )
                 back = _assert_back_only(failed)
                 panel = await inline_card("refresh", back)
                 assert {
@@ -432,11 +476,11 @@ async def test_a_forwarded_confirmation_deletes_nothing(
     db_session_factory: async_sessionmaker[AsyncSession],
     teams_api_fake: TeamsApiFake,
     monkeypatch: pytest.MonkeyPatch,
+    failure_trace: FailureTrace,
     confirm_name: str,
 ) -> None:
     victim = str(await _account(db_session_factory, AAD_OBJECT_ID))
     clicker = str(await _account(db_session_factory, OTHER_AAD_OBJECT_ID))
-    monkeypatch.setattr(panel_module, "bound_request_id", lambda: "example-123456")
     preview = AsyncMock(side_effect=AssertionError("stale confirmation read the preview"))
     purge = AsyncMock(side_effect=AssertionError("stale confirmation invoked purge"))
     monkeypatch.setattr(panel_module, "purge_account", purge)
@@ -455,7 +499,13 @@ async def test_a_forwarded_confirmation_deletes_nothing(
         preview.assert_not_awaited()
         stale = response["value"]
         assert_card_renders(stale)
-        assert _card_text(stale) == ["🔒 Privacy", _STALE_FAILURE, "Ref 123456"]
+        _assert_failure(
+            stale,
+            _STALE_FAILURE,
+            failure_trace,
+            phase="teams.privacy.confirm",
+            error_type="StalePurgeConfirmation",
+        )
         response = await post_activity(
             service,
             _privacy_invoke("refresh", user=OTHER_AAD_OBJECT_ID, action=_assert_back_only(stale)),
@@ -598,16 +648,17 @@ async def test_teams_binding_changes_before_background_purge(
             _OUTCOME_UNKNOWN,
         ),
     ],
+    ids=["recording", "uncertain", "exhausted", "stale", "domain", "provider"],
 )
 async def test_teams_deletion_outcome_edits_original_activity(
     db_session_factory: async_sessionmaker[AsyncSession],
     teams_api_fake: TeamsApiFake,
     monkeypatch: pytest.MonkeyPatch,
+    failure_trace: FailureTrace,
     error: Exception,
     message: str,
 ) -> None:
     account = await _account(db_session_factory, AAD_OBJECT_ID)
-    monkeypatch.setattr(panel_module, "bound_request_id", lambda: "example-123456")
     purge = AsyncMock(side_effect=error)
     monkeypatch.setattr(panel_module, "purge_account", purge)
     async with _running(db_session_factory, teams_api_fake) as service:
@@ -622,7 +673,13 @@ async def test_teams_deletion_outcome_edits_original_activity(
         assert edit.url.endswith("/activities/m-7")
         assert_teams_accepts(edit)
         card = edit.body["attachments"][0]["content"]
-        assert _card_text(card) == ["🔒 Privacy", message, "Ref 123456"]
+        _assert_failure(
+            card,
+            message,
+            failure_trace,
+            phase="teams.privacy.purge",
+            error_type=type(error).__name__,
+        )
         back = _assert_back_only(card)
         if isinstance(error, AccountPurgeUncertain):
             refreshed = await post_activity(service, _privacy_invoke("refresh", action=back))
@@ -655,6 +712,7 @@ async def test_teams_deletion_outcome_edits_original_activity(
 async def test_background_delete_preserves_pause_faults_and_delivery(
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
+    failure_trace: FailureTrace,
     case: str,
     error: BaseException | None,
 ) -> None:
@@ -673,7 +731,6 @@ async def test_background_delete_preserves_pause_faults_and_delivery(
         side_effect=error if case == "purge" else None,
     )
     monkeypatch.setattr(panel_module, "purge_account", purge)
-    monkeypatch.setattr(panel_module, "bound_request_id", lambda: "example-123456")
     confirmation = ChatConfirmation(TENANT, "teams", AAD_OBJECT_ID)
 
     async def invoke() -> None:
@@ -687,6 +744,10 @@ async def test_background_delete_preserves_pause_faults_and_delivery(
         await invoke()
 
     assert purge.await_count == int(case != "pause")
+    if case != "purge" or isinstance(error, asyncio.CancelledError):
+        request_id, logs = failure_trace
+        request_id.assert_not_called()
+        assert not [entry for entry in logs if entry["event"] == "error.rendered"]
     if isinstance(error, asyncio.CancelledError):
         ctx.send.assert_not_awaited()
         return
@@ -705,7 +766,13 @@ async def test_background_delete_preserves_pause_faults_and_delivery(
             "Ask the team running Daimon if you need it deleted now.",
         ]
     else:
-        assert _card_text(card) == ["🔒 Privacy", _OUTCOME_UNKNOWN, "Ref 123456"]
+        _assert_failure(
+            card,
+            _OUTCOME_UNKNOWN,
+            failure_trace,
+            phase="teams.privacy.purge",
+            error_type=type(error).__name__,
+        )
     _assert_back_only(card)
 
 

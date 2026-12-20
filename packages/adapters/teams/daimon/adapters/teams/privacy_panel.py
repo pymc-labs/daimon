@@ -74,11 +74,20 @@ STALE = "Could not verify your account, so nothing was deleted. Please send priv
 DELETING = "⏳ Deleting… this may take a moment."
 
 
-def _deletion_failure(message: str, *, rid: str) -> AdaptiveCard:
+def _deletion_failure(message: str, *, rid: str, phase: str, error_type: str) -> AdaptiveCard:
+    """Record the reference shown on this card without logging the person or message."""
+    ref = short_ref(rid)
+    log.warning(
+        "error.rendered",
+        rid=rid,
+        ref=ref,
+        phase=phase,
+        error_type=error_type,
+    )
     return text_card(
         "🔒 Privacy",
         message,
-        f"Ref {short_ref(rid)}",
+        f"Ref {ref}",
         back=back(),
     )
 
@@ -166,8 +175,14 @@ class PrivacyPanel:
         if account_id is None:
             return replace_card(no_data_card(bot))
         if op == "confirm_delete" and str(data.get("account")) != str(account_id):
-            log.warning("teams.privacy.account_mismatch", account_id=str(account_id))
-            return replace_card(_deletion_failure(STALE, rid=bound_request_id()))
+            return replace_card(
+                _deletion_failure(
+                    STALE,
+                    rid=bound_request_id(),
+                    phase="teams.privacy.confirm",
+                    error_type=StalePurgeConfirmation.__name__,
+                )
+            )
         if op == "export":
             preview = await collect_purge_preview(
                 sm=self._runtime.sessionmaker, account_id=account_id
@@ -192,14 +207,14 @@ class PrivacyPanel:
                         providers=providers,
                     )
             except PrivacyReadFailed as error:
-                rid = bound_request_id()
-                log.warning(
-                    "teams.privacy.preview_failed",
-                    rid=rid,
-                    phase="preview",
-                    error_type=type(error.__cause__).__name__,
+                return replace_card(
+                    _deletion_failure(
+                        str(error),
+                        rid=bound_request_id(),
+                        phase="teams.privacy.preview",
+                        error_type=type(error.__cause__).__name__,
+                    )
                 )
-                return replace_card(_deletion_failure(str(error), rid=rid))
             return replace_card(
                 confirm_card(
                     preview,
@@ -246,17 +261,20 @@ class PrivacyPanel:
                 **result.db.model_dump(),
             )
             card = post_delete_card(result, bot=bot)
-        except StalePurgeConfirmation:
-            card = _deletion_failure(STALE, rid=bound_request_id())
-        except (AccountPurgeFailed, ErasureRecordingFailed, AccountPurgeUncertain) as exc:
-            rid = bound_request_id()
-            log.warning(
-                "teams.privacy.purge_refused",
-                rid=rid,
-                phase="purge",
+        except StalePurgeConfirmation as exc:
+            card = _deletion_failure(
+                STALE,
+                rid=bound_request_id(),
+                phase="teams.privacy.purge",
                 error_type=type(exc).__name__,
             )
-            card = _deletion_failure(str(exc), rid=rid)
+        except (AccountPurgeFailed, ErasureRecordingFailed, AccountPurgeUncertain) as exc:
+            card = _deletion_failure(
+                str(exc),
+                rid=bound_request_id(),
+                phase="teams.privacy.purge",
+                error_type=type(exc).__name__,
+            )
         except (DaimonError, anthropic.APIError) as exc:
             rid = bound_request_id()
             log.error(
@@ -268,13 +286,20 @@ class PrivacyPanel:
                 exc_info=exc,
             )
             capture_exception_with_scope(exc)
-            card = _deletion_failure(DELETION_RESULT_UNAVAILABLE, rid=rid)
-        except Exception:
+            card = _deletion_failure(
+                DELETION_RESULT_UNAVAILABLE,
+                rid=rid,
+                phase="teams.privacy.purge",
+                error_type=type(exc).__name__,
+            )
+        except Exception as exc:
             await edit_origin_card(
                 ctx,
                 _deletion_failure(
                     DELETION_RESULT_UNAVAILABLE,
                     rid=bound_request_id(),
+                    phase="teams.privacy.purge",
+                    error_type=type(exc).__name__,
                 ),
             )
             raise
