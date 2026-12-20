@@ -41,7 +41,7 @@ from daimon.core.config import (
 )
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.db import build_engine, build_session_factory
-from daimon.core.db_transient import is_database_io_failure
+from daimon.core.db_transient import database_failure_fields, is_database_io_failure
 from daimon.core.defaults.loader import parse_deployment_default
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.direct_messages import run_dm_routine
@@ -1421,20 +1421,22 @@ async def _settle_promo_credit(sm: async_sessionmaker[AsyncSession]) -> None:
         log.exception("scheduler.promo_credit_settle.failed")
 
 
+_MISSING_JWT = (
+    "DAIMON_MCP__JWT_SECRET is required for the scheduler — "
+    "routine fires bind the daimon-mcp vault per-account using this secret."
+)
+_MISSING_URL = (
+    "DAIMON_MCP__PUBLIC_URL is required for the scheduler — "
+    "routine fires bind the daimon-mcp vault per-account"
+)
+
+
 def _validate_mcp_settings(settings: Settings) -> None:
-    """Single-tenant deployments require both ``settings.mcp.jwt_secret`` and
-    ``settings.mcp.public_url`` so each routine fire can bind the daimon-mcp
-    vault per-account. Surface a clear error at boot rather than failing per fire."""
+    """Routine fires require the signing secret and public MCP URL."""
     if settings.mcp.jwt_secret is None:
-        raise RuntimeError(
-            "DAIMON_MCP__JWT_SECRET is required for the scheduler — "
-            "routine fires bind the daimon-mcp vault per-account using this secret."
-        )
+        raise RuntimeError(_MISSING_JWT)
     if settings.mcp.public_url is None:
-        raise RuntimeError(
-            "DAIMON_MCP__PUBLIC_URL is required for the scheduler — "
-            "routine fires bind the daimon-mcp vault per-account"
-        )
+        raise RuntimeError(_MISSING_URL)
 
 
 async def _repeat_until_stopped(
@@ -1700,9 +1702,10 @@ async def run(
         except Exception as error:
             if error is routine_error or not is_database_io_failure(error):
                 raise
-            fields = {"reason": "store_failed"}
+            fields = database_failure_fields(error)
+            fields["reason"] = "store_failed"
             if routine_error is not None:
-                fields["detail"] = str(routine_error)
+                fields["detail"] = _MISSING_JWT if settings.mcp.jwt_secret is None else _MISSING_URL
             log.error("scheduler.erasure_start_failed", **fields)
             return 1
         if lock_conn is None:

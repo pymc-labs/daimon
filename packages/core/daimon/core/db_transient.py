@@ -1,4 +1,4 @@
-"""Classify database failures that another try may clear."""
+"""Recognize database failures and decide which may clear on retry."""
 
 from __future__ import annotations
 
@@ -105,11 +105,80 @@ def _combined_refusals(error: BaseException) -> bool:
 
 
 def is_database_io_failure(error: BaseException) -> bool:
-    """Recognize failures of a database-only operation, including permanent failures."""
-    from sqlalchemy.exc import SQLAlchemyError
-
-    return (
-        isinstance(error, SQLAlchemyError)
-        or sqlstate(error) is not None
-        or database_failure_passes(error, during_database_io=True)
+    """Only for operations whose sole I/O is database I/O."""
+    from asyncpg import (  # pyright: ignore[reportMissingTypeStubs]
+        InterfaceError,
+        InternalClientError,
+        PostgresError,
     )
+    from sqlalchemy.exc import (
+        DBAPIError,
+        DisconnectionError,
+        PendingRollbackError,
+        SQLAlchemyError,
+        StatementError,
+    )
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+    pending = [error]
+    seen: set[int] = set()
+    while pending:
+        item = pending.pop()
+        if not isinstance(item, Exception) or id(item) in seen:
+            return False
+        seen.add(id(item))
+
+        if isinstance(item, ExceptionGroup):
+            members = cast(ExceptionGroup[Exception], item).exceptions
+            if not members:
+                return False
+            pending.extend(members)
+        elif isinstance(
+            item, (DBAPIError, DisconnectionError, PoolTimeoutError, PendingRollbackError)
+        ):
+            continue
+        elif isinstance(item, StatementError):
+            if item.orig is None:
+                return False
+            pending.append(item.orig)
+        elif isinstance(item, SQLAlchemyError):
+            return False
+        elif isinstance(item, (OSError, PostgresError, InterfaceError, InternalClientError)):
+            continue
+        elif sqlstate(item) is None:
+            return False
+    return True
+
+
+def database_failure_fields(error: BaseException) -> dict[str, object]:
+    """Report at most 32 entries, including the root, in member order."""
+    remaining = 32
+
+    def visit(item: BaseException) -> dict[str, object]:
+        nonlocal remaining
+        remaining -= 1
+        fields: dict[str, object] = {"error_type": type(item).__qualname__}
+        if isinstance(item, BaseExceptionGroup):
+            children: list[dict[str, object]] = []
+            for child in cast(BaseExceptionGroup[BaseException], item).exceptions:
+                if not remaining:
+                    break
+                children.append(visit(child))
+            if children:
+                fields["members"] = children
+            return fields
+
+        code = sqlstate(item)
+        if code is not None and _SQLSTATE.fullmatch(code):
+            fields["sqlstate"] = code
+        orig = getattr(item, "orig", None)
+        for source in (item, orig, getattr(orig, "__cause__", None)):
+            if isinstance(source, OSError) and isinstance(source.errno, int):
+                fields["errno"] = source.errno
+                break
+        return fields
+
+    try:
+        return visit(error)
+    except Exception:
+        return {"error_type": type(error).__qualname__}
