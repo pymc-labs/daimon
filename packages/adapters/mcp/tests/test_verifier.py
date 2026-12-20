@@ -276,6 +276,22 @@ async def test_verifier_admits_a_token_signed_for_the_agents_pre_conversion_id(
         assert result is None, f"marker {marker!r} must not admit a token for another id"
 
 
+async def test_conversion_lookup_does_not_turn_database_failure_into_missing_marker(monkeypatch):
+    from daimon.adapters.mcp.auth.verifier import agent_converted_from
+    from daimon.testing.db import fail_agent_checkout
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+    error = PoolTimeoutError()
+    checkouts = fail_agent_checkout(monkeypatch, "owns", error)
+    read = agent_converted_from(None, async_sessionmaker())
+
+    with pytest.raises(PoolTimeoutError) as raised:
+        await read(uuid.uuid4(), "dm_agent_converted")
+
+    assert checkouts == ["owns"]
+    assert raised.value is error
+
+
 async def test_verifier_accepts_no_jti_token_at_explicit_legacy_cutoff(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:

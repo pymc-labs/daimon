@@ -23,7 +23,6 @@ from daimon.core.anthropic_guard import (
     require_anthropic_allowed,
     require_anthropic_key,
 )
-from daimon.core.db_transient import is_database_io_failure
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
 from mux.contracts.ids import Page, PageRequest, ResourceRef, Revision, Scope, SkillRef
 from mux.contracts.ports import Artifacts, Events, Sessions, Skills, SkillVersions, Usage
@@ -208,16 +207,6 @@ async def _merged_walk[R: (Agent, Environment)](
         cursor = local.next_cursor
 
 
-async def _local_read[T](operation: Awaitable[T]) -> T:
-    """Classify failures while the database is the only source of I/O."""
-    try:
-        return await operation
-    except Exception as error:
-        if not is_database_io_failure(error):
-            raise
-        raise ProviderError("upstream", retryable=False) from None
-
-
 class RoutedAgents(AnthropicAgents):
     """`Agents` and `AgentVersions`; MA calls are the parent's, unchanged.
 
@@ -263,10 +252,9 @@ class RoutedAgents(AnthropicAgents):
         return await super().create(scope, spec, key=key)
 
     async def retrieve(self, scope: Scope, ref: ResourceRef) -> Agent:
-        local = await _local_read(_local_ref(self._store, self._grant, scope, ref))
+        local = await _local_ref(self._store, self._grant, scope, ref)
         if local is not None:
-            stored = await _local_read(self._store.retrieve(scope, local))
-            return _agent(scope, stored)
+            return _agent(scope, await self._store.retrieve(scope, local))
         require_anthropic_key(self._ma_client)
         return await super().retrieve(scope, ref)
 
@@ -337,7 +325,7 @@ class RoutedAgents(AnthropicAgents):
         return _merged_walk(
             scope,
             remote=lambda: super(RoutedAgents, self).walk(scope, filters=filters),
-            owned=lambda local: _local_read(self._store.list(scope, filters=filters, page=local)),
+            owned=lambda local: self._store.list(scope, filters=filters, page=local),
             wrap=_agent,
             authorize=lambda: _authorize(self._grant, scope, "agent", None),
             client=self._ma_client,

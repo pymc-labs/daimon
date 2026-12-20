@@ -236,9 +236,15 @@ async def test_a_later_dm_turn_over_its_source_budget_tells_the_member(
     assert "thread_ts" not in client.chat_postMessage.await_args.kwargs
 
 
-async def test_excluded_workspace_dm_skips_agent_identity_lookup(
-    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("excluded", [True, False])
+async def test_dm_uses_ordinary_identity_when_excluded_or_lookup_fails(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    excluded: bool,
 ) -> None:
+    from daimon.testing.db import fail_agent_checkout
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session, platform="slack")
         account = await make_account(session, tenant=tenant)
@@ -250,8 +256,10 @@ async def test_excluded_workspace_dm_skips_agent_identity_lookup(
     client.chat_postMessage = AsyncMock()
     monkeypatch.setattr(dm_module, "resolve_web_client", AsyncMock(return_value=client))
     monkeypatch.setattr(dm_module, "_live_role", AsyncMock(return_value=Role.USER))
-    find_agent = AsyncMock()
+    find_agent = AsyncMock(wraps=dm_module.find_agent_by_daimon_tag)
     monkeypatch.setattr(dm_module, "find_agent_by_daimon_tag", find_agent)
+    monkeypatch.setattr(dm_module, "debounce_seconds", AsyncMock(return_value=0))
+    checkouts = fail_agent_checkout(monkeypatch, "list", PoolTimeoutError())
 
     async def reply(*_args: Any, **kwargs: Any) -> SimpleNamespace:
         await kwargs["on_agent"]("analyst")
@@ -262,7 +270,8 @@ async def test_excluded_workspace_dm_skips_agent_identity_lookup(
     runtime.dm_bursts = new_dm_bursts()
     runtime.sessionmaker = db_session_factory
     runtime.settings.agent_identity.enabled = True
-    runtime.settings.agent_identity.excluded_slack_team_ids = [_TEAM]
+    runtime.anthropic = None
+    runtime.settings.agent_identity.excluded_slack_team_ids = [_TEAM] if excluded else []
     await dm_module.handle_direct_message(
         runtime,
         {
@@ -275,8 +284,15 @@ async def test_excluded_workspace_dm_skips_agent_identity_lookup(
         },
         team_id=_TEAM,
     )
-    find_agent.assert_not_awaited()
+    if excluded:
+        find_agent.assert_not_awaited()
+        assert checkouts == []
+    else:
+        find_agent.assert_awaited_once()
+        assert checkouts == ["list"]
+    client.chat_postMessage.assert_awaited_once()
     kwargs = client.chat_postMessage.await_args.kwargs
+    assert kwargs["text"] == "done"
     assert "username" not in kwargs and "icon_url" not in kwargs
 
 

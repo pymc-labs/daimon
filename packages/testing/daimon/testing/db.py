@@ -1299,3 +1299,32 @@ async def committing_sessionmaker(
     already pinned to the worker schema.
     """
     return async_sessionmaker(bind=db_engine, expire_on_commit=False)
+
+
+def fail_agent_checkout(
+    monkeypatch: pytest.MonkeyPatch,
+    operation: Literal["list", "owns", "retrieve"],
+    error: Exception,
+) -> list[str]:
+    """Fail only this agent read's checkout, without opening a connection."""
+    from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+
+    original: Callable[..., Awaitable[object]] = getattr(SelfHostedAgents, operation)
+    checkouts: list[str] = []
+
+    def refuse() -> None:
+        checkouts.append(operation)
+        raise error
+
+    async def read(store: SelfHostedAgents, *args: object, **kwargs: object) -> object:
+        engine = create_async_engine("postgresql+asyncpg://")
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(engine.sync_engine.pool, "connect", refuse)
+                patch.setattr(store, "sessionmaker", async_sessionmaker(engine))
+                return await original(store, *args, **kwargs)
+        finally:
+            await engine.dispose()
+
+    monkeypatch.setattr(SelfHostedAgents, operation, read)
+    return checkouts

@@ -259,6 +259,60 @@ async def switched_request(owned, request):
         )
 
 
+@pytest.mark.parametrize("switched_request", [{"record": True}], indirect=True)
+async def test_local_agent_pool_timeout_reports_preparation_busy(switched_request, monkeypatch):
+    from daimon.testing.db import fail_agent_checkout
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+    request, _, _, _, _, _, _, constructions, targets, _ = switched_request
+    error = PoolTimeoutError()
+    checkouts = fail_agent_checkout(monkeypatch, "retrieve", error)
+
+    with pytest.raises(AdmissionDenied) as refused:
+        await read_preparation_counterpart(request)
+
+    assert checkouts == ["retrieve"]
+    assert refused.value.cause == "preparation_busy"
+    assert refused.value.__cause__ is error
+    assert not constructions and not targets
+
+
+@pytest.mark.parametrize("switched_request", [{"record": True}], indirect=True)
+async def test_local_agent_driver_timeout_refuses_source_preview(switched_request, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from daimon.core.defaults import ma_index
+    from daimon.core.scope import DeploymentDefault
+    from daimon.core.turn.admission import capture_agent_source
+    from daimon.testing.db import fail_agent_checkout
+
+    request, _, source, actor, *_ = switched_request
+    deps = replace(
+        request.deps,
+        deployment_default=DeploymentDefault(agent_name=source.name, environment_name="test-env"),
+    )
+    monkeypatch.setattr(
+        ma_index,
+        "find_environment_by_daimon_tag",
+        AsyncMock(return_value=request.admission.environment),
+    )
+    error = TimeoutError()
+    checkouts = fail_agent_checkout(monkeypatch, "retrieve", error)
+
+    with pytest.raises(AgentBackendRefused) as refused:
+        await capture_agent_source(
+            deps,
+            source,
+            account_id=request.admission.account_id,
+            subject=actor.subject,
+            external_user_id=request.external_user_id,
+        )
+
+    assert checkouts == ["retrieve"]
+    assert (refused.value.reason, refused.value.detail) == ("source_unavailable", None)
+    assert refused.value.__cause__ is error
+
+
 async def test_real_preparation_uses_its_channel_revision_after_latest_setting_changes(
     switched_request,
 ):

@@ -6,6 +6,7 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from traceback import walk_tb
 from typing import Literal, assert_never, cast
 
 import structlog
@@ -36,6 +37,7 @@ from daimon.core.ma_resolver import ResolverCache, find_agent_by_derived_uuid_ca
 from daimon.core.mcp_auth import DoorTokenFacts, confirm_door_token_in, verify_door_mcp_token
 from daimon.core.mcp_identity import IdentitySigner
 from daimon.core.stores import UnflushedReadState, mux_state
+from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon_door import Document, JsonValue
 from mux.errors import ProviderError, ScopeViolation
 from pydantic import ValidationError
@@ -57,6 +59,12 @@ __all__ = ["build_door_handler"]
 log = structlog.get_logger(__name__)
 
 _CONTRADICTORY_DATA = (ValidationError, UnflushedReadState, MultipleResultsFound)
+# Only these resolver operations perform local database I/O.
+_LOCAL_AGENT_READS = (
+    SelfHostedAgents.list.__code__,
+    SelfHostedAgents.owns.__code__,
+    SelfHostedAgents.retrieve.__code__,
+)
 
 
 def _refuse(
@@ -148,6 +156,10 @@ async def _verify_discovery(
 
 
 def _resolver_database_failure(error: Exception) -> bool:
+    local_read = any(
+        any(frame.f_code is code for code in _LOCAL_AGENT_READS)
+        for frame, _ in walk_tb(error.__traceback__)
+    )
     pending: list[BaseException] = [error]
     seen: set[int] = set()
     while pending:
@@ -174,7 +186,7 @@ def _resolver_database_failure(error: Exception) -> bool:
             return False
         elif isinstance(item, (PostgresError, InterfaceError, InternalClientError)):
             continue
-        elif sqlstate(item) is None:
+        elif sqlstate(item) is None and not (local_read and isinstance(item, OSError)):
             return False
     return True
 
