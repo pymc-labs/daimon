@@ -308,7 +308,7 @@ async def test_a_member_cannot_add_a_signed_connection(world: World) -> None:
 DOOR = {
     "name": "ledger", "url": "https://ledger.example.com/mcp", "issuer": "daimon",
     "audience": "ledger", "agents": ["helper"], "workspaces": ["discord:g-1"],
-    "door": {"tools": [["summary", "read"]]}, "direct_calls": True,
+    "door": {"tools": [["summary", "read"]]},
 }  # fmt: skip
 
 

@@ -196,7 +196,7 @@ async def test_an_admin_is_offered_the_signed_servers_open_to_their_workspace(
     door = {
         "name": "ledger", "url": "https://ledger.example.com/mcp", "issuer": "i",
         "audience": "ledger", "agents": ["helper"], "workspaces": ["discord:g-1"],
-        "door": {"tools": [["summary", "read"]]}, "direct_calls": True,
+        "door": {"tools": [["summary", "read"]]},
     }  # fmt: skip
     identity = McpIdentitySettings(servers=[*servers, door])  # pyright: ignore[reportArgumentType]
     deps = replace(scene.deps, upstream=replace(scene.deps.upstream, identity=identity))

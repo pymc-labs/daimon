@@ -2536,7 +2536,8 @@ class SignedIdentityServer(BaseModel):
     agent_chat_requester: bool = False
     # True: people's coding tools may call this server through Daimon, each call signed for
     # that person (`daimon.core.connections.signing`). Off by default; a signed server only.
-    direct_calls: bool = False
+    # Left out of a dump while off, so a door's registration digest keeps its bytes.
+    direct_calls: bool = Field(default=False, exclude_if=lambda value: value is False)
 
     @model_validator(mode="after")
     def _wake_needs_requester(self) -> SignedIdentityServer:
@@ -2687,7 +2688,7 @@ class DoorServer(SignedIdentityServer):
             raise ValueError("invalid door audience")
         if self.workspaces is None or len(self.workspaces) != 1:
             raise ValueError("invalid door workspace")
-        if self.requester_meta or self.agent_chat_requester or self.wake_tools:
+        if self.requester_meta or self.agent_chat_requester or self.wake_tools or self.direct_calls:
             raise ValueError("invalid door registration")
         return self
 

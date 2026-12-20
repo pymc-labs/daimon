@@ -1528,6 +1528,7 @@ def test_declared_door_partitions_with_original_order_and_revalidation(
         ({"requester_meta": True}, "registration"),
         ({"agent_chat_requester": True}, "registration"),
         ({"wake_tools": ["x"]}, "registration"),
+        ({"direct_calls": True}, "registration"),
         ({"routine_claims": True}, "registration"),
         *[
             pytest.param({"door": {"tools": [], field: value}}, field, id=f"{field}-{value!r}")
