@@ -1142,6 +1142,8 @@ async def reply_to_dm_result(
                 # A Private answer has no source on its follow-ups either.
                 dm_no_source=conversation.private_answer,
                 now=now,
+                # Its pin reads what its preparation will (`bind_session` below).
+                reuse_existing=platform != "slack",
             )
             if admission.account_id != conversation.account_id:
                 raise DirectMessageAccessRevoked(

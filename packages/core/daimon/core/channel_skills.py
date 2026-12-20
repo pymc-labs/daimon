@@ -729,10 +729,13 @@ def fit_attached(identity: SessionIdentity, admission: Admission) -> FitSkills:
     dropped = [s.skill_id for s in fit.over]
     if dropped:
         _log.warning("channel_skills.attached_over_cap", dropped=dropped, cap=AGENT_SKILL_CAP)
-    return FitSkills(
-        tuple(s for s in skills if s.skill_id not in dropped),
-        (*admission.skills_left_out, *fit.over),
+    # A conversation without the platform's and capabilities' skills misses none of them.
+    left = tuple(
+        s
+        for s in admission.skills_left_out
+        if identity.carries_platform or s.skill_id not in admission.platform_skill_ids
     )
+    return FitSkills(tuple(s for s in skills if s.skill_id not in dropped), (*left, *fit.over))
 
 
 def _log_over_cap(event: str, key: tuple[str, ...], fit: FitSkills, **fields: object) -> None:

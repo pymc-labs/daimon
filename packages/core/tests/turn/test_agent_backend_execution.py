@@ -16,6 +16,7 @@ from daimon.core.turn.runtime_manifest import (
 from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
 from mux.contracts.ids import ModelRef, ResourceRef, Revision
 from mux.contracts.resources import Agent, AgentSpec
+from mux.state.memory import MemoryStateStore
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .conformance_support import patch_hosted
@@ -83,6 +84,7 @@ def request_for(row: AgentRevision, runtime: TurnRuntime) -> ProviderPreparation
     )
     deps = replace(
         deps_for_pinned_mux(None, async_sessionmaker[AsyncSession]()),
+        state_store=MemoryStateStore(),
         channel_backends=True,
         agent_backends=True,
         turn_runtimes={config.profile: runtime},

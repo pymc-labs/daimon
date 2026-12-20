@@ -2014,6 +2014,7 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
     """Prepare scoped source intent; native output verification remains mandatory."""
     from daimon.core.channel_backend import AgentBackendRefused
     from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.turn.prepare import with_recorded
 
     revision = request.admission.backend_revision
     if (
@@ -2079,6 +2080,8 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
                     if setting != provisional:
                         # Changed since admission read it; the next message runs the new one.
                         raise AgentBackendRefused("revision_busy")
+        # What the conversation continued recorded; its skills shape the source captured below.
+        request = await with_recorded(request)
     timeout = remaining_s(request.deadline, now=request.now(), refuse_expired=True)
     owned = request.admission.agent.id.startswith("dm_agent_")
     # A Daimon record on the self-hosted loop with no setting of its own (born there, or
@@ -2197,7 +2200,8 @@ async def read_preparation_counterpart(
 
     try:
         selected = await prepare_source(request)
-        request = replace(request, deadline=selected.deadline)
+        # The source is captured again below with what the conversation recorded.
+        request = replace(request, admission=selected.admission, deadline=selected.deadline)
         source, revision = selected.source, selected.admission.backend_revision
         if source is None or revision is None:
             raise AdmissionDenied(reason="backend_unsupported")

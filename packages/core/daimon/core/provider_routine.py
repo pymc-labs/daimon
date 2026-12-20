@@ -148,6 +148,8 @@ async def admit_provider_routine(
     origin_place: RoutineOrigin | None = None,
     refusal: str = SHELL_NEEDS_SANDBOX,
     step: Callable[[Admission], Admission] | None = None,
+    scope_id: str | None = None,
+    reuse_existing: bool = False,
     model: str | None = None,
 ) -> Admission:
     """Admit the fire as its owner, for the routine's agent, on the place's provider:
@@ -159,7 +161,8 @@ async def admit_provider_routine(
     as `headless_runner` places a Claude fire (`at_fire_place`). `step` applies a workflow
     step's skills and `model` its own model (`step_revision`). Each of these changes the
     prepared target, so the native counterpart admission pinned is read again for the fire
-    as it runs (`counterpart_pin`).
+    as it runs (`counterpart_pin`), in the fire's own scope (`scope_id`, `reuse_existing`, as
+    `run_provider_routine` binds).
     """
     admission = await admit(
         deps,
@@ -196,8 +199,9 @@ async def admit_provider_routine(
         tenant_id=row.tenant_id,
         platform=platform,
         external_user_id=owner,
-        thread_id=routine_scope_channel(row),
+        thread_id=scope_id or routine_scope_thread(row.id),
         now=datetime.now(UTC),
+        reuse_existing=reuse_existing,
     )
     return replace(admission, backend_counterpart=pinned)
 

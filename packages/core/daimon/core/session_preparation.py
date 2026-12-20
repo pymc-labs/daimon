@@ -1017,7 +1017,11 @@ async def _prepare_session_for_turn_locked(
         # A live session keeps the identity features it was created with; a new one
         # (`/new`, a hand-over) is built with this place's current values.
         keeps = not fresh_start and not handed_over
-        values = recorded.identity_features if recorded is not None and keeps else None
+        values = (
+            SessionIdentity.frozen(recorded.identity_features)
+            if recorded is not None and keeps
+            else None
+        )
         built_with = session_identity(admission, deps.mcp, values)
         # Only the desired snapshot is trimmed: a session created from `admission` trims
         # its own and tells its agent what was left out (`create_ma_session`).
