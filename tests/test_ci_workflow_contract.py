@@ -862,7 +862,10 @@ def test_every_harness_step_skips_without_a_harness_and_gates_before_promotion()
     position = names.index("Refresh harness VM")
     assert names.index("Register the IAP SSH key") < position
     assert names.index("Wait for staging IAP SSH key registration") < position
-    assert position < names.index("Refresh worker VM containers (recreate in place)")
+    # After Daimon's own services roll, before the gates and the records.
+    assert names.index("Refresh worker VM containers (recreate in place)") < position
+    assert names.index("Wait for notebook-host VM refresh") < position
+    assert position < names.index("Health gate") < names.index(_RECORD_STEP)
     run = refresh["run"]
     skip = run.index('echo "harness config unchanged: nothing to recreate"')
     # First, a bounded wait for the VM's startup script (Docker, registry login).
