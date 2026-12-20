@@ -71,6 +71,7 @@ async def _post_form(
         # The name is what people read on the button; the exact address finds the connection
         # again when the card is pressed, never anything typed.
         target=conn.name,
+        watch_server=None,
         mcp_server_url=conn.url,
         agent_id=derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=str(ma_agent.id)),
         ma_agent=ma_agent,

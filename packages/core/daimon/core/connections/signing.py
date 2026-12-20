@@ -27,7 +27,7 @@ from daimon.core.mcp_identity import (
     IdentityClaims,
     IdentitySigner,
     SigningKeyError,
-    load_signing_key,
+    identity_signer,
 )
 from daimon.core.mcp_tool_call import Limits, McpToolSession
 
@@ -130,16 +130,16 @@ async def signed_client(
     transport under the signing, for tests.
     """
     claims = direct_claims(server, person)
-    if identity.signing_key is None:
-        raise DirectCallRefused(NO_DIRECT_CALLS)
     try:
-        key = load_signing_key(identity.signing_key.get_secret_value())
+        signer = identity_signer(identity)
     except SigningKeyError:
         raise DirectCallRefused(NO_DIRECT_CALLS) from None
+    if signer is None:
+        raise DirectCallRefused(NO_DIRECT_CALLS)
     transport = SignedTransport(
         wire if wire is not None else httpx.AsyncHTTPTransport(verify=_trust(server)),
         origin=httpx.URL(server.url),
-        signer=IdentitySigner(key),
+        signer=signer,
         claims=claims,
         clock=clock,
     )

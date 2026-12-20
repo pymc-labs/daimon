@@ -187,7 +187,7 @@ async def test_a_signed_request_goes_only_to_the_servers_own_address() -> None:
     transport = SignedTransport(
         httpx.MockTransport(inner),
         origin=httpx.URL(URL),
-        signer=IdentitySigner(KEY),
+        signer=IdentitySigner(KEY, door_names=frozenset()),
         claims=IdentityClaims(iss="i", aud="a", agent=NIL_AGENT),
         clock=lambda: NOW,
     )
