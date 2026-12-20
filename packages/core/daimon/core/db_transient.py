@@ -6,7 +6,7 @@ import errno
 import re
 import socket
 from ipaddress import ip_address
-from typing import Final
+from typing import Final, cast
 
 _SQLSTATE: Final = re.compile(r"^[0-9A-Z]{5}$")
 #: Codes a retry can clear: a serialization failure or deadlock, a lock not granted, a
@@ -84,7 +84,7 @@ def _refused_address(part: str) -> bool:
 
 def _combined_refusals(error: BaseException) -> bool:
     if isinstance(error, ExceptionGroup):
-        members: tuple[BaseException, ...] = error.exceptions
+        members = cast(ExceptionGroup[Exception], error).exceptions
         return error.message == "create_connection failed" and all(
             isinstance(part, ConnectionRefusedError) and part.errno == errno.ECONNREFUSED
             for part in members
