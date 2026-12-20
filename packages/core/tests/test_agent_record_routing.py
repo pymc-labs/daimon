@@ -378,6 +378,7 @@ SESSION_PORTS = frozenset(
         "Artifacts",
         "SessionReads",
         "SessionWalk",
+        "SessionCreate",
         "SessionTools",
         "SessionResources",
         "EventHistoryWalk",
