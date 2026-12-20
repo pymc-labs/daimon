@@ -197,6 +197,7 @@ AFTER_MERGE_COLUMNS = {
     ("turn_origins", "door_release_revision"),
     ("turn_origins", "direct_mention_user_id"),
     ("turn_origins", "door_release_evidence"),
+    ("turn_origins", "private_answer_withheld"),
     ("mcp_tokens", "client"),
     ("thread_model_settings", "provider"),
     ("thread_model_settings", "effort"),
@@ -384,7 +385,11 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
         compared_tables = compared_tables - {"web_logins", "web_login_accounts"}
     else:
         # 0187 folds progress_plan_scopes (no longer modelled) into feature_values.
-        compared_tables = compared_tables | {"feature_values", "discord_signed_evidence"}
+        compared_tables = compared_tables | {
+            "feature_values",
+            "discord_signed_evidence",
+            "erasure_work",
+        }
     if expected not in (LONG_JOBS_HEAD, ADMINS_HEAD, *TOP):
         compared_tables = {name for name in compared_tables if not name.startswith("long_job")}
     if expected not in TOP:

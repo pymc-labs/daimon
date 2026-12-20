@@ -24,6 +24,8 @@ from daimon.core.channel_visibility import (
     DiscordOverwrite,
 )
 from daimon.core.db import read_only_snapshot
+from daimon.core.door_registration import DoorRegistration
+from daimon.core.door_release import release_disposition, release_for_read, release_still_matches
 from daimon.core.member_reloads import MemberState
 from daimon.core.permissions import ChannelPermissions
 from daimon.core.place_decision import (
@@ -67,6 +69,7 @@ from daimon.core.stores.workspace_members import replace_members
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS
 from daimon.testing.db import statements
 from daimon.testing.factories import make_account, make_tenant
+from daimon_door import digest
 from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -375,6 +378,7 @@ async def test_committed_room_is_independently_consumable(
         "receiver": "tools",
         "asker_id": ASKER,
         "asker_standing": "member",
+        "asker_platform_admin": False,
         "space_name": "north",
         "room_claim": "team",
         "viewers": (
@@ -401,6 +405,138 @@ async def test_committed_room_is_independently_consumable(
         {THREAD: GENERAL},
     )
     assert result.policy.automatic_unknown_narrow and not result.policy.automatic_facts_missing
+
+    registration = DoorRegistration(
+        name="tools",
+        digest=digest("registration"),
+        local_url=OPERATION.server_url,
+        upstream_url="https://receiver.example/mcp",
+    )
+    released = release_for_read(result, registration=registration, operation=OPERATION)
+    assert released[0] == room.revision
+    value = released[1].model_dump(mode="json")
+    assert value == {
+        "v": 1,
+        "thread_type": 11,
+        "category_id": CATEGORY,
+        "viewer_ids": sorted([ASKER, OTHER, OWNER]),
+        "policy_digest": base.digest,
+        "receivers": [
+            {
+                "name": "tools",
+                "registration_digest": digest("registration"),
+                "space_name": "north",
+                "operation_agent": "agent_example",
+                "tool_key": "tools/read",
+                "rooms": [f"discord:{GUILD}:{GENERAL}"],
+                "open_threads": [f"discord:{GUILD}:{THREAD}"],
+            }
+        ],
+    }
+    assert release_disposition((room.revision, json.dumps(value))) == released
+    assert (
+        release_still_matches(
+            released,
+            receiver=released[1].receivers[0],
+            evidence=result,
+            registration=registration,
+            operation=OPERATION,
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize("rule", ["ask", "deny"])
+async def test_confirmed_room_cannot_release_a_restricted_tool_from_other_tool_evidence(
+    certified_room: CertifiedRoom, monkeypatch: pytest.MonkeyPatch, rule: str
+) -> None:
+    room = certified_room
+    monkeypatch.setattr(signed_evidence, "_monotonic", lambda: 100.0)
+    monkeypatch.setattr(discord_signed_evidence, "_monotonic", lambda: 101.0)
+    registration = DoorRegistration(
+        name="tools",
+        digest=digest("registration"),
+        local_url=OPERATION.server_url,
+        upstream_url="https://receiver.example/mcp",
+    )
+    op_a = replace(OPERATION, tool="read_a")
+    op_b = replace(OPERATION, tool="read_b")
+
+    candidate_b = await room.read(operation=op_b)
+    assert isinstance(candidate_b, EvidenceCandidate)
+    async with room.outer(5) as outer:
+        original = await confirm_signed_evidence(outer, candidate=candidate_b)
+    assert isinstance(original, SignedEvidence)
+    released_b = release_for_read(original, registration=registration, operation=op_b)
+
+    await _set_tool(room, "tools/read_b", rule)
+    candidate_a = await room.read(operation=op_a)
+    assert isinstance(candidate_a, EvidenceCandidate)
+    async with room.outer(5) as outer:
+        current = await confirm_signed_evidence(outer, candidate=candidate_a)
+    assert isinstance(current, SignedEvidence)
+    assert (current.policy_rev, current.policy_digest) == (
+        original.policy_rev,
+        original.policy_digest,
+    )
+    assert Restriction("tools/read_b", rule, "chat") in current.restrictions
+    released_a = release_for_read(current, registration=registration, operation=op_a)
+    assert released_a[1].receivers[0].tool_key == "tools/read_a"
+    with pytest.raises(ValueError, match="^invalid receiver release$"):
+        release_for_read(current, registration=registration, operation=op_b)
+    assert (
+        release_still_matches(
+            released_b,
+            receiver=released_b[1].receivers[0],
+            evidence=current,
+            registration=registration,
+            operation=op_b,
+        )
+        is False
+    )
+    assert await room.read(operation=op_b) == EvidenceRefused("policy_denied")
+
+
+@pytest.mark.parametrize(
+    ("asker", "role_bits", "overwrite_bits", "expected"),
+    [
+        (ASKER, 0, 0, False),
+        (OWNER, 0, 0, True),
+        (ASKER, 8, 0, True),
+        (ASKER, 32, 0, True),
+        (ASKER, 1, 0, False),
+        (ASKER, 0, 32, False),
+    ],
+)
+async def test_certified_asker_platform_admin_uses_guild_permissions(
+    certified_room: CertifiedRoom,
+    asker: str,
+    role_bits: int,
+    overwrite_bits: int,
+    expected: bool,
+) -> None:
+    room = certified_room
+    raw = room.raw
+    parent = raw.channels[1]
+    raw = replace(
+        raw,
+        roles={**raw.roles, TEAM: VR | role_bits},
+        channels=(
+            raw.channels[0],
+            replace(
+                parent, overwrites=(*parent.overwrites, Overwrite(MEMBER, ASKER, overwrite_bits, 0))
+            ),
+            *raw.channels[2:],
+        ),
+    )
+    await room.republish(raw, _ordinary(raw))
+    candidate = await room.read(caller=replace(room.caller, asker_user_id=asker))
+    assert isinstance(candidate, EvidenceCandidate), candidate
+    async with room.outer(5) as outer:
+        confirmed = await confirm_signed_evidence(outer, candidate=candidate)
+    assert isinstance(confirmed, SignedEvidence), confirmed
+    assert candidate.facts.asker_platform_admin is expected
+    assert confirmed.asker_platform_admin is expected
 
 
 @pytest.mark.parametrize(
@@ -591,6 +727,7 @@ async def test_two_guilds_do_not_share_evidence(certified_room: CertifiedRoom) -
     [
         "bot bit",
         "role",
+        "manage server",
         "overwrite",
         "category",
         "thread parent",
@@ -615,6 +752,11 @@ async def test_complete_digest_detects_independent_changes(
         updates = {
             "bot bit": ("discord_member_facts SET is_bot=true", "user_id", NONVIEWER),
             "role": ("discord_role_facts SET permissions=0", "role_id", TEAM),
+            "manage server": (
+                "discord_role_facts SET permissions=permissions | 32",
+                "role_id",
+                TEAM,
+            ),
             "overwrite": ("discord_overwrite_facts SET deny=0", "channel_id", SMALL),
             "category": (
                 "discord_signed_evidence SET categories='{}'",
@@ -754,6 +896,7 @@ async def _set_tool(installation: CertifiedRoom, key: str, value: str | None, **
     ("case", "reason"),
     [
         ("marker", "synchronizing"),
+        ("marker with incomplete mirror", "synchronizing"),
         ("marker with deny", "policy_denied"),
         ("missing nonviewer", "audience_changed"),
         ("extra nonviewer", "audience_changed"),
@@ -773,6 +916,11 @@ async def test_mirror_compares_every_human(
         await room.write("DELETE FROM workspace_member_syncs WHERE tenant_id=:tenant")
         if case == "marker with deny":
             await _set_tool(room, "tools/read", "deny")
+        elif case == "marker with incomplete mirror":
+            await room.write(
+                "DELETE FROM workspace_members WHERE tenant_id=:tenant AND platform_user_id=:user",
+                user=NONVIEWER,
+            )
     elif case == "missing nonviewer":
         await room.write(
             "DELETE FROM workspace_members WHERE tenant_id=:tenant AND platform_user_id=:user",
@@ -1128,13 +1276,23 @@ async def test_spaces_switch_and_attachment(
         assert result == EvidenceRefused(reason)
 
 
-@pytest.mark.parametrize("case", ["permissions", "absent asker", "bot asker", "missing owner"])
+@pytest.mark.parametrize(
+    "case", ["permissions", "absent asker", "bot asker", "missing owner", "unknown role"]
+)
 async def test_every_viewer_is_counted(certified_room: CertifiedRoom, case: str) -> None:
     room = certified_room
     if case == "missing owner":
         await room.write(
             "DELETE FROM discord_member_facts WHERE tenant_id=:tenant AND user_id=:owner",
             owner=OWNER,
+        )
+        assert await room.read() == EvidenceRefused("invalid")
+        return
+    if case == "unknown role":
+        await room.write(
+            "UPDATE discord_member_facts SET role_ids=ARRAY['99'] "
+            "WHERE tenant_id=:tenant AND user_id=:asker",
+            asker=ASKER,
         )
         assert await room.read() == EvidenceRefused("invalid")
         return

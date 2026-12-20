@@ -191,6 +191,22 @@ async def lock_personal_key(
     return await _read_personal_key(session, jti=jti, lock=True)
 
 
+async def read_locked_door_token(
+    session: AsyncSession,
+    *,
+    jti: uuid.UUID,
+) -> McpTokenRow | None:
+    columns = McpToken.__table__.c
+    statement = (
+        select(*(columns[name] for name in McpTokenRow.model_fields))
+        .where(columns.jti == jti)
+        .with_for_update(read=True)
+    )
+    result = await read_persisted_columns(session, statement, reject_new=True)
+    row = result.mappings().one_or_none()
+    return None if row is None else McpTokenRow.model_validate(row)
+
+
 async def lock_operator_token_family(session: AsyncSession, *, root: uuid.UUID) -> None:
     """Serialize renewal, revocation and scope changes of one renewal family.
 

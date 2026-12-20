@@ -3,13 +3,14 @@
 import asyncio
 import uuid
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 
 import pytest
-from daimon.core._models import PlatformPrincipal, ThreadLease, TurnOrigin
-from daimon.core.stores import UnflushedReadState, mux_state, turn_origins
+from daimon.core._models import Account, PlatformPrincipal, ThreadLease, TurnOrigin
+from daimon.core.purge import purge_account
+from daimon.core.stores import UnflushedReadState, mux_state, tenants, turn_origins
 from daimon.core.stores.domain import PlatformPrincipalRow, ReadStamp, Role, TurnOriginRow
 from daimon.core.stores.turn_origins import (
     bind_origin_session,
@@ -24,7 +25,8 @@ from daimon.core.stores.turn_origins import (
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.state.lease import Lease, Slot, StaleFence
-from sqlalchemy import Select, Update, delete, event, func, inspect, select, update
+from sqlalchemy import Select, Update, delete, event, func, inspect, select, text, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from ..conftest import OriginClock, OriginClockFactory, wait_for_origin_lock
@@ -1830,49 +1832,61 @@ async def test_ordinary_origin_reads_do_not_load_signed_columns(
     fixture = origin_binding
     async with fixture.clock.sessions.begin() as db:
         assert await fixture.bind(db) == fixture.stamp
+
+    async def check_ordinary_reads() -> None:
+        async with fixture.clock.sessions.begin() as db:
+            queries: list[str] = []
+            connection = await db.connection()
+
+            def capture(conn, cursor, statement, params, context, many):
+                queries.append(statement)
+
+            event.listen(connection.sync_connection, "before_cursor_execute", capture)
+            try:
+                target = fixture.target
+                now = fixture.clock.now()
+                scope = dict(
+                    tenant_id=target.tenant_id,
+                    account_id=target.account_id,
+                    platform="discord",
+                    now=now,
+                )
+                active = await get_active_origin(db, origin_id=target.id, **scope)
+                live = await turn_origins.get_live_origin(
+                    db, origin_id=target.id, tenant_id=target.tenant_id, platform="discord", now=now
+                )
+                session = await get_session_origin(db, chat_session_id=fixture.grant, **scope)
+                listed = await list_active_origins(db, **scope)
+                assert active == live == session and active in listed
+                assert await _read_execution_origin(db, fixture) == active
+                changed = await turn_origins.update_origin_target(
+                    db,
+                    origin_id=target.id,
+                    configuration_target_ma_agent_id="agent-2",
+                    configuration_target_name="example",
+                )
+                assert changed.configuration_target_ma_agent_id == "agent-2"
+                model = await db.get(TurnOrigin, target.id)
+                fields = {
+                    "direct_mention_user_id",
+                    "door_release_evidence",
+                    "private_answer_withheld",
+                }
+                assert set(changed.model_dump()).isdisjoint(fields)
+                assert fields <= inspect(model).unloaded
+                count = len(queries)
+                for field in fields:
+                    with pytest.raises(InvalidRequestError):
+                        getattr(model, field)
+                assert len(queries) == count
+                assert not any(field in sql for sql in queries for field in fields)
+            finally:
+                event.remove(connection.sync_connection, "before_cursor_execute", capture)
+
+    await check_ordinary_reads()
     async with fixture.clock.sessions.begin() as db:
-        queries: list[str] = []
-        connection = await db.connection()
-
-        def capture(conn, cursor, statement, params, context, many):
-            queries.append(statement)
-
-        event.listen(connection.sync_connection, "before_cursor_execute", capture)
-        try:
-            target = fixture.target
-            now = fixture.clock.now()
-            scope = dict(
-                tenant_id=target.tenant_id,
-                account_id=target.account_id,
-                platform="discord",
-                now=now,
-            )
-            active = await get_active_origin(db, origin_id=target.id, **scope)
-            live = await turn_origins.get_live_origin(
-                db, origin_id=target.id, tenant_id=target.tenant_id, platform="discord", now=now
-            )
-            session = await get_session_origin(db, chat_session_id=fixture.grant, **scope)
-            listed = await list_active_origins(db, **scope)
-            assert active == live == session and active in listed
-            changed = await turn_origins.update_origin_target(
-                db,
-                origin_id=target.id,
-                configuration_target_ma_agent_id="agent-2",
-                configuration_target_name="example",
-            )
-            assert changed.configuration_target_ma_agent_id == "agent-2"
-            model = await db.get(TurnOrigin, target.id)
-            fields = {"direct_mention_user_id", "door_release_evidence"}
-            assert set(changed.model_dump()).isdisjoint(fields)
-            assert fields <= inspect(model).unloaded
-            count = len(queries)
-            for field in fields:
-                with pytest.raises(InvalidRequestError):
-                    getattr(model, field)
-            assert len(queries) == count
-            assert not any(field in sql for sql in queries for field in fields)
-        finally:
-            event.remove(connection.sync_connection, "before_cursor_execute", capture)
+        await _set_withheld(db, fixture.target.id, True)
+    await check_ordinary_reads()
     assert await fixture.stored_evidence(fixture.target.id) == ("101", None)
 
 
@@ -2005,3 +2019,549 @@ async def test_execution_origin_refreshes_after_cached_read(
             )
         else:
             assert found == "missing"
+
+
+_RELEASE_EVIDENCE = {
+    "v": 1,
+    "thread_type": 11,
+    "category_id": "601",
+    "viewer_ids": ["101"],
+    "policy_digest": "example",
+    "receivers": [],
+}
+
+
+@pytest.fixture
+async def released_origin(execution_origin_binding: _OriginBinding) -> ReadStamp:
+    fixture = execution_origin_binding
+    async with fixture.clock.sessions.begin() as db:
+        assert await fixture.bind(db) == fixture.stamp, "the release needs a live binding"
+        await db.execute(
+            update(TurnOrigin)
+            .where(TurnOrigin.id == fixture.target.id)
+            .values(door_release_evidence=_RELEASE_EVIDENCE)
+        )
+    async with fixture.clock.sessions() as db:
+        stamp = await fixture.read_stamp(db)
+        assert stamp is not None, "the release needs a valid original stamp"
+        return stamp
+
+
+async def _withheld_row(db: AsyncSession, origin_id: uuid.UUID):
+    return (
+        await db.execute(
+            select(TurnOrigin.id, TurnOrigin.private_answer_withheld).where(
+                TurnOrigin.id == origin_id
+            )
+        )
+    ).one_or_none()
+
+
+async def _set_withheld(db: AsyncSession, origin_id: uuid.UUID, value: bool) -> None:
+    await db.execute(
+        update(TurnOrigin)
+        .where(TurnOrigin.id == origin_id)
+        .values({TurnOrigin.private_answer_withheld: value})
+    )
+
+
+async def _delete_withheld_origin(db: AsyncSession, origin_id: uuid.UUID):
+    return (
+        await db.execute(
+            delete(TurnOrigin)
+            .where(TurnOrigin.id == origin_id)
+            .returning(TurnOrigin.id, turn_origins.private_answer_withheld_at_cleanup())
+            .execution_options(synchronize_session=False)
+        )
+    ).one_or_none()
+
+
+def _withheld_release(fixture: _OriginBinding, stamp: ReadStamp) -> dict:
+    target = fixture.target
+    return {
+        "tenant_id": target.tenant_id,
+        "account_id": target.account_id,
+        "parent_channel_id": target.parent_channel_id,
+        "thread_id": target.thread_id,
+        "stamp": stamp,
+        "release_revision": 7,
+        "release_evidence": _RELEASE_EVIDENCE,
+    }
+
+
+async def test_withheld_mark_belongs_to_one_origin(
+    execution_origin_binding: _OriginBinding, released_origin: ReadStamp
+) -> None:
+    fixture = execution_origin_binding
+    origin_id, other_id = fixture.target.id, fixture.predecessor.id
+    sessions = fixture.clock.sessions
+    read_origin = text("SELECT * FROM turn_origins WHERE id = :id")
+    params = {"id": origin_id}
+    release = _withheld_release(fixture, released_origin)
+    async with sessions() as db:
+        assert await _withheld_row(db, origin_id) == (origin_id, None)
+        assert await _withheld_row(db, other_id) == (other_id, None)
+        before = dict((await db.execute(read_origin, params)).mappings().one())
+    async with sessions.begin() as db:
+        assert await turn_origins.mark_private_answer_withheld(db, **release) is True
+    async with sessions() as db:
+        assert (await db.execute(read_origin, params)).mappings().one() == {
+            **before,
+            "private_answer_withheld": True,
+        }
+        assert await _withheld_row(db, other_id) == (other_id, None)
+    async with sessions.begin() as db:
+        assert await turn_origins.mark_private_answer_withheld(db, **release) is False
+    # A later negative result has no write to make.
+    async with sessions() as db:
+        assert await _withheld_row(db, origin_id) == (origin_id, True)
+        assert await _withheld_row(db, other_id) == (other_id, None)
+
+
+@pytest.mark.parametrize(
+    "mismatch",
+    [
+        ("missing", {}, {"origin_id": uuid.UUID(int=1)}, {}),
+        ("tenant", {"tenant_id": uuid.UUID(int=1)}, {}, {}),
+        ("account", {"account_id": uuid.UUID(int=1)}, {}, {}),
+        ("platform", {}, {}, {"platform": "cli"}),
+        ("parent", {"parent_channel_id": "other-parent"}, {}, {}),
+        ("thread", {"thread_id": "other-thread"}, {}, {}),
+        ("original-message", {}, {}, {"platform_message_id": "other-message"}),
+        ("withdrawn", {}, {}, {"direct_mention_message_id": None}),
+        ("other-mention", {}, {}, {"direct_mention_message_id": "other-message"}),
+        ("author", {}, {"author_id": "other-user"}, {}),
+        ("grant", {}, {"grant": "other-grant"}, {}),
+        ("holder", {}, {"holder": "other-worker"}, {}),
+        ("fence", {}, {"fence": 2}, {}),
+        ("revision", {"release_revision": 8}, {}, {}),
+        ("no-evidence", {}, {}, {"door_release_evidence": None}),
+        ("evidence", {"release_evidence": {**_RELEASE_EVIDENCE, "viewer_ids": ["102"]}}, {}, {}),
+        ("expired", {}, {}, {"expires_at": _ORIGIN_INSTANT}),
+        ("exact", {}, {}, {}),
+    ],
+    ids=lambda mismatch: mismatch[0],
+)
+async def test_withheld_mark_requires_the_exact_released_origin(
+    execution_origin_binding: _OriginBinding,
+    released_origin: ReadStamp,
+    mismatch: tuple[str, dict, dict, dict],
+) -> None:
+    case, input_change, stamp_change, persisted_change = mismatch
+    fixture = execution_origin_binding
+    origin_id, other_id = fixture.target.id, fixture.predecessor.id
+    release = _withheld_release(fixture, replace(released_origin, **stamp_change)) | input_change
+    sessions = fixture.clock.sessions
+    if persisted_change:
+        async with sessions.begin() as db:
+            await db.execute(
+                update(TurnOrigin).where(TurnOrigin.id == origin_id).values(**persisted_change)
+            )
+    async with sessions.begin() as db:
+        changed = await turn_origins.mark_private_answer_withheld(db, **release)
+        assert changed is (case == "exact"), f"unexpected transition for {case}"
+    async with sessions() as db:
+        expected = True if case == "exact" else None
+        assert await _withheld_row(db, origin_id) == (origin_id, expected)
+        assert await _withheld_row(db, other_id) == (other_id, None)
+
+
+async def test_withheld_mark_follows_the_callers_transaction(
+    execution_origin_binding: _OriginBinding, released_origin: ReadStamp
+) -> None:
+    fixture = execution_origin_binding
+    origin_id = fixture.target.id
+    sessions = fixture.clock.sessions
+    release = _withheld_release(fixture, released_origin)
+    async with sessions() as writer, sessions() as reader:
+        assert await turn_origins.mark_private_answer_withheld(writer, **release) is True
+        assert await _withheld_row(writer, origin_id) == (origin_id, True)
+        assert await _withheld_row(reader, origin_id) == (origin_id, None)
+        await writer.rollback()
+    async with sessions() as db:
+        assert await _withheld_row(db, origin_id) == (origin_id, None)
+
+    with pytest.raises(DBAPIError) as failed:
+        async with sessions.begin() as db:
+            await db.execute(text("SET TRANSACTION READ ONLY"))
+            await turn_origins.mark_private_answer_withheld(db, **release)
+    assert failed.value.orig.sqlstate == "25006", "the read-only write error must propagate"
+    async with sessions() as db:
+        assert await _withheld_row(db, origin_id) == (origin_id, None)
+
+    async with sessions.begin() as db:
+        assert await turn_origins.mark_private_answer_withheld(db, **release) is True
+    async with sessions() as db:
+        assert await _withheld_row(db, origin_id) == (origin_id, True)
+
+
+async def _create_withheld_test_origin(
+    db: AsyncSession,
+    clock: OriginClock,
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    message_id: str = "message-3",
+) -> TurnOriginRow:
+    return await create_origin(
+        db,
+        tenant_id=tenant_id,
+        account_id=account_id,
+        platform="discord",
+        parent_channel_id="parent",
+        thread_id="thread",
+        responder_ma_agent_id="agent-1",
+        responder_name="example",
+        configuration_target_ma_agent_id=None,
+        configuration_target_name=None,
+        role=Role.USER,
+        sender_foreign=False,
+        shared_channel=False,
+        platform_message_id=message_id,
+        direct_mention_message_id=message_id,
+        direct_mention_user_id="101",
+        mention_check=lambda: True,
+        public_thread=True,
+        now=clock.now(),
+        expires_at=clock.now() + timedelta(hours=1),
+    )
+
+
+async def test_withheld_mark_survives_other_origin_writes(
+    execution_origin_binding: _OriginBinding, released_origin: ReadStamp
+) -> None:
+    fixture = execution_origin_binding
+    origin_id = fixture.target.id
+    sessions = fixture.clock.sessions
+    release = _withheld_release(fixture, released_origin)
+    async with sessions.begin() as db:
+        assert await turn_origins.mark_private_answer_withheld(db, **release) is True
+
+    writes = (
+        partial(
+            turn_origins.update_origin_target,
+            origin_id=origin_id,
+            configuration_target_ma_agent_id="agent-2",
+            configuration_target_name="example",
+        ),
+        partial(turn_origins.mark_serving_helpers, origin_id=origin_id),
+        partial(turn_origins.mark_reach_read, origin_id=origin_id),
+        partial(
+            turn_origins.request_thread_archive,
+            origin_id=origin_id,
+            thread_id=fixture.target.thread_id,
+            now=fixture.clock.now(),
+        ),
+        fixture.bind,
+    )
+    for write in writes:
+        async with sessions.begin() as db:
+            await write(db)
+        async with sessions() as db:
+            assert await _withheld_row(db, origin_id) == (origin_id, True)
+
+    async with sessions.begin() as db:
+        successor = await _create_withheld_test_origin(
+            db,
+            fixture.clock,
+            tenant_id=fixture.target.tenant_id,
+            account_id=fixture.target.account_id,
+        )
+        assert await fixture.read_stamp(db) == released_origin, "displace a still-bound origin"
+        assert (
+            await bind_origin_session(
+                db,
+                origin_id=successor.id,
+                chat_session_id=fixture.grant,
+                lease=fixture.lease,
+                human_invocation=True,
+                attended=True,
+                direct_mention_message_id="message-3",
+                direct_mention_user_id="101",
+                mention_check=lambda: True,
+            )
+            == fixture.stamp
+        )
+    async with sessions() as db:
+        assert (
+            await db.scalar(select(TurnOrigin.chat_session_id).where(TurnOrigin.id == origin_id))
+            is None
+        ), "the replacement must displace the marked binding"
+        assert await _withheld_row(db, origin_id) == (origin_id, True)
+        assert await _withheld_row(db, successor.id) == (successor.id, None)
+    async with sessions.begin() as db:
+        assert await turn_origins.mark_private_answer_withheld(db, **release) is False
+    async with sessions() as db:
+        assert await _withheld_row(db, successor.id) == (successor.id, None)
+
+    async with sessions.begin() as db:
+        assert await fixture.bind(db) == fixture.stamp
+    async with sessions() as db:
+        assert await _withheld_row(db, origin_id) == (origin_id, True)
+    async with sessions.begin() as db:
+        await bind_origin_session(
+            db, origin_id=origin_id, chat_session_id=None, expected_binding=fixture.stamp
+        )
+    async with sessions() as db:
+        assert (
+            await db.scalar(select(TurnOrigin.chat_session_id).where(TurnOrigin.id == origin_id))
+            is None
+        ), "the expected binding must actually be cleared"
+        assert await _withheld_row(db, origin_id) == (origin_id, True)
+
+
+@pytest.mark.parametrize(
+    ("case", "stored", "projected"),
+    [
+        pytest.param("live", True, True, id="live-positive"),
+        pytest.param("live", None, False, id="live-null"),
+        pytest.param("live", False, False, id="live-false"),
+        pytest.param("withdrawn", True, False, id="withdrawn"),
+        pytest.param("expired", True, False, id="expired"),
+        pytest.param("unbound", True, True, id="unbound"),
+        pytest.param("missing", None, None, id="missing"),
+    ],
+)
+async def test_withheld_cleanup_reads_the_deleted_row(
+    execution_origin_binding: _OriginBinding,
+    released_origin: ReadStamp,
+    case: str,
+    stored: bool | None,
+    projected: bool | None,
+) -> None:
+    fixture = execution_origin_binding
+    origin_id = released_origin.origin_id
+    sessions = fixture.clock.sessions
+    async with sessions.begin() as db:
+        if stored is not None:
+            await _set_withheld(db, origin_id, stored)
+        if case == "withdrawn":
+            await revoke_origin_read_stamp(db, origin_id=origin_id, expected_binding=fixture.stamp)
+        if case == "unbound":
+            await bind_origin_session(
+                db, origin_id=origin_id, chat_session_id=None, expected_binding=fixture.stamp
+            )
+        if case == "missing":
+            await turn_origins.delete_origin(db, origin_id=origin_id)
+    if case == "expired":
+        await fixture.clock.set(fixture.target.expires_at)
+
+    expected = None if projected is None else (origin_id, projected)
+    if case == "live" and stored is True:
+        async with sessions() as db:
+            assert await _delete_withheld_origin(db, origin_id) == expected
+            await db.rollback()
+        async with sessions() as db:
+            assert await _withheld_row(db, origin_id) == (origin_id, True)
+    async with sessions.begin() as db:
+        assert await _delete_withheld_origin(db, origin_id) == expected
+    async with sessions() as db:
+        assert await _withheld_row(db, origin_id) is None
+
+
+@pytest.mark.parametrize("order", ["mark-commits", "cleanup-first", "mark-rolls-back"])
+async def test_withheld_mark_and_cleanup_serialize(
+    execution_origin_binding: _OriginBinding, released_origin: ReadStamp, order: str
+) -> None:
+    fixture = execution_origin_binding
+    origin_id = released_origin.origin_id
+    sessions = fixture.clock.sessions
+    release = _withheld_release(fixture, released_origin)
+    async with sessions() as first, sessions() as second, asyncio.TaskGroup() as tasks:
+        blocker = (await first.execute(select(func.pg_backend_pid()))).scalar_one()
+        waiter = (await second.execute(select(func.pg_backend_pid()))).scalar_one()
+        if order == "cleanup-first":
+            assert await _delete_withheld_origin(first, origin_id) == (origin_id, False)
+            mark = tasks.create_task(turn_origins.mark_private_answer_withheld(second, **release))
+            await wait_for_origin_lock(sessions, blocker=blocker, waiter=waiter)
+            await first.commit()
+            assert await mark is False, "a late mark cannot recreate a deleted origin"
+        else:
+            assert await turn_origins.mark_private_answer_withheld(first, **release) is True
+            cleanup = tasks.create_task(_delete_withheld_origin(second, origin_id))
+            await wait_for_origin_lock(sessions, blocker=blocker, waiter=waiter)
+            if order == "mark-commits":
+                await first.commit()
+                assert await cleanup == (origin_id, True)
+            else:
+                await first.rollback()
+                assert await cleanup == (origin_id, False)
+        await second.commit()
+    async with sessions() as db:
+        assert await _withheld_row(db, origin_id) is None
+
+
+async def test_stop_preserves_the_mark_but_withdraws_its_use(
+    execution_origin_binding: _OriginBinding, released_origin: ReadStamp
+) -> None:
+    fixture = execution_origin_binding
+    origin_id = released_origin.origin_id
+    sessions = fixture.clock.sessions
+    release = _withheld_release(fixture, released_origin)
+    async with sessions.begin() as db:
+        assert await turn_origins.mark_private_answer_withheld(db, **release) is True
+    async with sessions.begin() as db:
+        await revoke_origin_read_stamp(db, origin_id=origin_id, expected_binding=fixture.stamp)
+    async with sessions() as db:
+        stopped = (
+            await db.execute(
+                select(
+                    TurnOrigin.private_answer_withheld,
+                    TurnOrigin.direct_mention_user_id,
+                    TurnOrigin.platform_message_id,
+                    TurnOrigin.door_release_revision,
+                    TurnOrigin.door_release_evidence,
+                    TurnOrigin.direct_mention_message_id,
+                ).where(TurnOrigin.id == origin_id)
+            )
+        ).one()
+        assert stopped == (True, "101", "message-1", 7, _RELEASE_EVIDENCE, None)
+    async with sessions.begin() as db:
+        assert await _delete_withheld_origin(db, origin_id) == (origin_id, False)
+
+    other_id = fixture.predecessor.id
+    async with sessions.begin() as db:
+        assert (
+            await bind_origin_session(
+                db,
+                origin_id=other_id,
+                chat_session_id=fixture.grant,
+                lease=fixture.lease,
+                human_invocation=True,
+                attended=True,
+                direct_mention_message_id="message-2",
+                direct_mention_user_id="101",
+                mention_check=lambda: True,
+            )
+            == fixture.stamp
+        )
+        await db.execute(
+            update(TurnOrigin)
+            .where(TurnOrigin.id == other_id)
+            .values(door_release_revision=7, door_release_evidence=_RELEASE_EVIDENCE)
+        )
+    async with sessions() as db:
+        stamp = await read_stamp_in(
+            db, origin_id=other_id, grant=fixture.grant, lease=fixture.lease
+        )
+        assert stamp is not None, "the second origin qualified before Stop"
+    async with sessions.begin() as db:
+        await revoke_origin_read_stamp(db, origin_id=other_id, expected_binding=fixture.stamp)
+    async with sessions.begin() as db:
+        assert (
+            await turn_origins.mark_private_answer_withheld(db, **_withheld_release(fixture, stamp))
+            is False
+        )
+    async with sessions() as db:
+        assert await _withheld_row(db, other_id) == (other_id, None)
+
+
+async def test_withheld_mark_expires_with_the_origin(
+    execution_origin_binding: _OriginBinding, released_origin: ReadStamp
+) -> None:
+    fixture = execution_origin_binding
+    sessions = fixture.clock.sessions
+    origin_id = released_origin.origin_id
+    async with sessions.begin() as db:
+        assert (
+            await turn_origins.mark_private_answer_withheld(
+                db, **_withheld_release(fixture, released_origin)
+            )
+            is True
+        )
+    await fixture.clock.set(fixture.target.expires_at)
+
+    async with sessions() as db:
+        expired = (
+            await db.execute(
+                select(TurnOrigin.id, turn_origins.private_answer_withheld_at_cleanup()).where(
+                    TurnOrigin.id == origin_id
+                )
+            )
+        ).one()
+        assert expired == (origin_id, False), "expiry closes use before physical removal"
+        assert await _withheld_row(db, origin_id) == (origin_id, True)
+    async with sessions.begin() as db:
+        successor = await _create_withheld_test_origin(
+            db,
+            fixture.clock,
+            tenant_id=fixture.target.tenant_id,
+            account_id=fixture.target.account_id,
+        )
+    async with sessions() as db:
+        assert await _withheld_row(db, origin_id) is None
+        assert await _withheld_row(db, successor.id) == (successor.id, None)
+
+
+async def test_account_purge_removes_only_its_withheld_origins(
+    execution_origin_binding: _OriginBinding,
+) -> None:
+    fixture = execution_origin_binding
+    sessions = fixture.clock.sessions
+    account_id = fixture.target.account_id
+    async with sessions.begin() as db:
+        other_tenant = await make_tenant(db)
+        original_tenant = await tenants.get_tenant(db, fixture.target.tenant_id)
+        assert original_tenant is not None, "the neighbor must be in the account's original tenant"
+        neighbor = await make_account(db, tenant=original_tenant)
+        separate = await make_account(db, tenant=other_tenant)
+        cross_tenant, same_tenant_survivor, separate_survivor = [
+            await _create_withheld_test_origin(
+                db, fixture.clock, tenant_id=tenant_id, account_id=owner_id
+            )
+            for tenant_id, owner_id in (
+                (other_tenant.id, account_id),
+                (fixture.target.tenant_id, neighbor.id),
+                (other_tenant.id, separate.id),
+            )
+        ]
+        for origin_id in (
+            fixture.target.id,
+            fixture.predecessor.id,
+            cross_tenant.id,
+            same_tenant_survivor.id,
+            separate_survivor.id,
+        ):
+            await _set_withheld(db, origin_id, True)
+    await fixture.release()
+
+    for _ in range(2):
+        await purge_account(sm=sessions, account_id=account_id)
+        async with sessions() as db:
+            assert await db.get(Account, account_id) is None
+            assert await _withheld_row(db, fixture.target.id) is None
+            assert await _withheld_row(db, fixture.predecessor.id) is None
+            assert await _withheld_row(db, cross_tenant.id) is None
+            for survivor in (same_tenant_survivor, separate_survivor):
+                assert await _withheld_row(db, survivor.id) == (survivor.id, True)
+
+
+async def test_tenant_deletion_removes_its_withheld_origins(
+    origin_clock: OriginClockFactory,
+) -> None:
+    async with origin_clock(_ORIGIN_INSTANT) as clock:
+        sessions = clock.sessions
+        async with sessions.begin() as db:
+            departing = await make_tenant(db)
+            remaining = await make_tenant(db)
+            departing_account = await make_account(db, tenant=departing)
+            remaining_account = await make_account(db, tenant=remaining)
+            local, cross_tenant, survivor = [
+                await _create_withheld_test_origin(
+                    db, clock, tenant_id=tenant_id, account_id=account_id
+                )
+                for tenant_id, account_id in (
+                    (departing.id, departing_account.id),
+                    (departing.id, remaining_account.id),
+                    (remaining.id, remaining_account.id),
+                )
+            ]
+            for origin in (local, cross_tenant, survivor):
+                await _set_withheld(db, origin.id, True)
+        async with sessions.begin() as db:
+            await tenants.delete_tenant(db, tenant_id=departing.id)
+        async with sessions() as db:
+            assert await db.get(Account, remaining_account.id) is not None
+            assert await _withheld_row(db, local.id) is None
+            assert await _withheld_row(db, cross_tenant.id) is None
+            assert await _withheld_row(db, survivor.id) == (survivor.id, True)

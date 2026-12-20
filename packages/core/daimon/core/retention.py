@@ -29,6 +29,7 @@ from daimon.core.stores import (
     agent_chat_conversations,
     agent_posts,
     delivered_files,
+    erasure_work,
     file_uploads,
     mux_erasure,
     retention,
@@ -119,8 +120,30 @@ async def _security_audit(sm: async_sessionmaker[AsyncSession], days: int, now: 
                 if removed < BATCH:
                     break
 
+    global_failure: Exception | None = None
+    global_reason = "Receiver acknowledgement retention failed"
     try:
-        await _each_tenant(sm, tenant)
+        try:
+            while True:
+                async with sm() as session, session.begin():
+                    removed = await erasure_work.prune_acknowledgements(
+                        session, older_than=cutoff, limit=BATCH
+                    )
+                totals["erasure_acknowledgements.deleted"] += removed
+                if removed < BATCH:
+                    break
+        except Exception as exc:
+            # A global prune failure must leave the tenant prunes a chance to finish.
+            global_failure = exc
+
+        try:
+            await _each_tenant(sm, tenant)
+        except Incomplete as exc:
+            if global_failure is not None:
+                raise Incomplete(f"{exc}. {global_reason}") from exc
+            raise
+        if global_failure is not None:
+            raise Incomplete(global_reason) from global_failure
     finally:
         for event, count in totals.items():
             if count:

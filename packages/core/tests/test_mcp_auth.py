@@ -1127,6 +1127,254 @@ async def test_receiver_token_tracks_current_read_permissions(db_session: AsyncS
                 )
 
 
+@pytest.fixture
+async def issued_receiver(db_committing_engine, db_clean):
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False, autoflush=True)
+    async with sessions.begin() as writer:
+        settings, _, issued, _, _ = await _issue_receiver(writer)
+    return sessions, settings, issued.facts
+
+
+_REGISTRY_START = dt.datetime(2026, 12, 19, tzinfo=dt.UTC)
+_REGISTRY_LIVE = _REGISTRY_START + dt.timedelta(seconds=1)
+
+
+@pytest.mark.parametrize(
+    ("elapsed", "monotonic_end", "expected"),
+    [
+        (dt.timedelta(seconds=1), 100.0, 3699.0),
+        (dt.timedelta(minutes=59, seconds=59, microseconds=999999), 100.0, 100.000001),
+        (dt.timedelta(minutes=59, seconds=59, microseconds=999999), 100.000001, None),
+        (dt.timedelta(hours=1), 100.0, None),
+        (dt.timedelta(hours=1, microseconds=1), 100.0, None),
+        (dt.timedelta(microseconds=-1), 100.0, None),
+    ],
+    ids=["live", "last-microsecond", "elapsed", "expiry", "expired", "before-issuance"],
+)
+async def test_confirm_door_token_in_uses_live_database_expiry(
+    issued_receiver, origin_clock, monkeypatch, elapsed, monotonic_end, expected
+):
+    from daimon.core import mcp_auth
+    from sqlalchemy import text
+
+    sessions, settings, facts = issued_receiver
+    confirm = mcp_auth.confirm_door_token_in
+    samples = iter((100.0, monotonic_end))
+    monkeypatch.setattr(mcp_auth, "_monotonic", lambda: next(samples))
+    async with origin_clock(_REGISTRY_START + elapsed), sessions() as reader:
+        await reader.begin()
+        assert await confirm(reader, settings=settings, facts=facts) == expected
+        assert reader.in_transaction()
+        assert await reader.scalar(text("SELECT 1")) == 1
+        await reader.rollback()
+
+
+@pytest.mark.parametrize("operation", ["update", "delete", "insert", "unrelated"])
+async def test_confirm_door_token_in_refuses_unflushed_tokens_without_sql(
+    issued_receiver, origin_clock, monkeypatch, operation
+):
+    from daimon.core import mcp_auth
+    from daimon.core._models import McpToken, Tenant
+    from daimon.core.stores import UnflushedReadState
+    from daimon.testing.db import statements
+    from sqlalchemy import event
+
+    sessions, settings, facts = issued_receiver
+    confirm = mcp_auth.confirm_door_token_in
+    monkeypatch.setattr(mcp_auth, "_monotonic", lambda: 100.0)
+    async with origin_clock(_REGISTRY_LIVE), sessions() as reader:
+        original = await reader.get(McpToken, facts.jti)
+        assert original is not None
+        original_label = original.label
+        other_jti = uuid.uuid4()
+        match operation:
+            case "update":
+                original.label = "changed"
+                pending, state = original, "dirty"
+            case "delete":
+                await reader.delete(original)
+                pending, state = original, "deleted"
+            case "insert":
+                pending = McpToken(
+                    jti=other_jti,
+                    account_id=original.account_id,
+                    tenant_id=original.tenant_id,
+                    agent_id=original.agent_id,
+                )
+                reader.add(pending)
+                state = "new"
+            case _:
+                pending = Tenant(id=uuid.uuid4(), platform="discord", external_id="other")
+                reader.add(pending)
+                state = "new"
+        flushes = []
+
+        def observe_flush(*_args):
+            flushes.append(True)
+
+        event.listen(reader.sync_session, "before_flush", observe_flush)
+        try:
+            with statements(sessions.kw["bind"]) as sql:
+                if operation == "unrelated":
+                    assert await confirm(reader, settings=settings, facts=facts) == 3699.0
+                    assert not any(
+                        stmt.lstrip().startswith(("INSERT", "UPDATE", "DELETE")) for stmt in sql
+                    ), sql
+                else:
+                    with pytest.raises(UnflushedReadState) as error:
+                        await confirm(reader, settings=settings, facts=facts)
+                    assert (
+                        str(error.value)
+                        == f"unflushed {operation} on mcp_tokens before a persisted read"
+                    )
+                    assert sql == []
+            assert not flushes
+            assert pending in getattr(reader, state) and reader.in_transaction()
+        finally:
+            event.remove(reader.sync_session, "before_flush", observe_flush)
+        await reader.rollback()
+        async with sessions() as independent:
+            committed = await get_mcp_token(independent, jti=facts.jti)
+            assert committed is not None and committed.label == original_label
+            assert await get_mcp_token(independent, jti=other_jti) is None
+            if operation == "unrelated":
+                assert await independent.get(Tenant, pending.id) is None
+
+
+@pytest.mark.parametrize("commit", [True, False], ids=["commit", "rollback"])
+async def test_confirm_door_token_in_locks_before_reading_authority(
+    issued_receiver, origin_clock, monkeypatch, commit
+):
+    import asyncio
+
+    from daimon.core import mcp_auth
+    from daimon.core._models import McpToken
+    from daimon.testing.db import statements
+    from sqlalchemy import text, update
+
+    from .conftest import wait_for_origin_lock
+
+    sessions, settings, facts = issued_receiver
+    confirm = mcp_auth.confirm_door_token_in
+    monkeypatch.setattr(mcp_auth, "_monotonic", lambda: 100.0)
+    async with origin_clock(_REGISTRY_LIVE), sessions() as writer, sessions() as reader:
+        pid = text("SELECT pg_backend_pid()")
+        writer_pid = await writer.scalar(pid)
+        reader_pid = await reader.scalar(pid)
+        await writer.execute(
+            update(McpToken).where(McpToken.jti == facts.jti).values(revoked_at=_REGISTRY_LIVE)
+        )
+        with statements(sessions.kw["bind"]) as sql:
+            async with asyncio.TaskGroup() as tasks:
+                confirmation = tasks.create_task(confirm(reader, settings=settings, facts=facts))
+                try:
+                    await wait_for_origin_lock(sessions, blocker=writer_pid, waiter=reader_pid)
+                    observed = [stmt for stmt in sql if "pg_blocking_pids" not in stmt]
+                    assert len(observed) == 1, observed
+                    assert "FROM mcp_tokens" in observed[0] and "FOR SHARE" in observed[0], observed
+                    projection = observed[0].removeprefix("SELECT ").split("\nFROM ", 1)[0].strip()
+                    assert projection.replace("mcp_tokens.", "").split(", ") == [
+                        "jti",
+                        "account_id",
+                        "tenant_id",
+                        "kind",
+                        "agent_id",
+                        "scopes",
+                        "label",
+                        "created_at",
+                        "expires_at",
+                        "revoked_at",
+                        "max_issued_usd",
+                        "issued_usd",
+                        "platform",
+                        "channel_id",
+                        "surface",
+                        "purpose",
+                        "client",
+                        "renewal_root",
+                        "eval_item_id",
+                    ], observed
+
+                finally:
+                    if commit:
+                        await writer.commit()
+                    else:
+                        await writer.rollback()
+        assert confirmation.result() == (None if commit else 3699.0)
+
+
+async def test_confirm_door_token_in_ignores_a_stale_orm_object(
+    issued_receiver, origin_clock, monkeypatch
+):
+    from daimon.core import mcp_auth
+    from daimon.core._models import McpToken
+    from daimon.core.stores.mcp_tokens import revoke_mcp_token
+
+    sessions, settings, facts = issued_receiver
+    confirm = mcp_auth.confirm_door_token_in
+    monkeypatch.setattr(mcp_auth, "_monotonic", lambda: 100.0)
+    async with origin_clock(_REGISTRY_LIVE), sessions() as reader:
+        cached = await reader.get(McpToken, facts.jti)
+        assert cached is not None and cached.revoked_at is None
+        async with sessions.begin() as writer:
+            assert await revoke_mcp_token(writer, jti=facts.jti, now=_REGISTRY_LIVE) is not None
+        assert await confirm(reader, settings=settings, facts=facts) is None
+        assert cached.revoked_at is None
+
+
+async def test_confirm_door_token_in_shares_the_lock_until_the_caller_finishes(
+    issued_receiver, origin_clock, monkeypatch
+):
+    import asyncio
+
+    from daimon.core import mcp_auth
+    from daimon.core.stores.mcp_tokens import revoke_mcp_token
+    from sqlalchemy import text
+
+    from .conftest import wait_for_origin_lock
+
+    sessions, settings, facts = issued_receiver
+    confirm = mcp_auth.confirm_door_token_in
+    monkeypatch.setattr(mcp_auth, "_monotonic", lambda: 100.0)
+    async with (
+        origin_clock(_REGISTRY_LIVE),
+        sessions() as first,
+        sessions() as second,
+        sessions() as writer,
+    ):
+        pid = text("SELECT pg_backend_pid()")
+        first_pid = await first.scalar(pid)
+        second_pid = await second.scalar(pid)
+        writer_pid = await writer.scalar(pid)
+        assert await confirm(first, settings=settings, facts=facts) == 3699.0
+        try:
+            async with asyncio.timeout(1):
+                assert await confirm(second, settings=settings, facts=facts) == 3699.0
+        except TimeoutError:
+            pytest.fail("the second reader blocked on the first reader's lock")
+        async with asyncio.TaskGroup() as tasks:
+            revoker = tasks.create_task(revoke_mcp_token(writer, jti=facts.jti, now=_REGISTRY_LIVE))
+            try:
+                try:
+                    await wait_for_origin_lock(sessions, blocker=first_pid, waiter=writer_pid)
+                except TimeoutError:
+                    assert not revoker.done(), (
+                        "the revoker completed while both readers held their transactions"
+                    )
+                    raise
+                await first.rollback()
+                await wait_for_origin_lock(sessions, blocker=second_pid, waiter=writer_pid)
+
+            finally:
+                await first.rollback()
+                await second.rollback()
+        assert revoker.result() is not None
+        await writer.commit()
+        async with sessions() as reader:
+            await reader.begin()
+            assert await confirm(reader, settings=settings, facts=facts) is None
+
+
 @pytest.mark.parametrize(
     ("claim", "replacement"),
     [
@@ -1438,6 +1686,7 @@ async def test_active_origin_refuses_receiver_token_before_opening_a_transaction
         current_execution_origin_id.reset(context)
 
 
+@pytest.mark.parametrize("check", ["verify", "confirm"])
 @pytest.mark.parametrize(
     "change",
     [
@@ -1461,10 +1710,13 @@ async def test_active_origin_refuses_receiver_token_before_opening_a_transaction
 )
 async def test_receiver_verification_requires_exact_registry_facts(
     db_session: AsyncSession,
+    monkeypatch,
     change: str,
+    check: str,
 ) -> None:
+    from daimon.core import mcp_auth
     from daimon.core._models import McpToken, Tenant
-    from daimon.core.mcp_auth import verify_door_mcp_token
+    from daimon.core.stores import mux_state
     from daimon.testing.eval_world import eval_case, make_running_item
     from daimon.testing.factories import make_account, make_tenant
     from sqlalchemy import delete, update
@@ -1518,7 +1770,17 @@ async def test_receiver_verification_requires_exact_registry_facts(
             case _:
                 pytest.fail("unknown registry mutation")
         await db_session.execute(update(McpToken).where(row).values(**changes))
-    observed = await verify_door_mcp_token(
+    if check == "confirm":
+        confirm = mcp_auth.confirm_door_token_in
+
+        async def live_clock(_session):
+            return now
+
+        monkeypatch.setattr(mux_state, "database_clock", live_clock)
+        assert await confirm(db_session, settings=settings, facts=issued.facts) is None
+        return
+
+    observed = await mcp_auth.verify_door_mcp_token(
         db_session,
         settings=settings,
         registration=registration,
@@ -1527,6 +1789,44 @@ async def test_receiver_verification_requires_exact_registry_facts(
         now=now,
     )
     assert observed is None
+
+
+@pytest.mark.parametrize(
+    "change", ["root", "shift", "authenticated-expiry", "revoked", "malformed"]
+)
+async def test_confirm_door_token_in_requires_the_original_registry_facts(
+    issued_receiver, origin_clock, monkeypatch, change
+):
+    from dataclasses import replace
+
+    from daimon.core import mcp_auth
+    from daimon.core._models import McpToken
+    from pydantic import ValidationError
+    from sqlalchemy import update
+
+    sessions, settings, facts = issued_receiver
+    confirm = mcp_auth.confirm_door_token_in
+    monkeypatch.setattr(mcp_auth, "_monotonic", lambda: 100.0)
+    second = dt.timedelta(seconds=1)
+    mutations = {
+        "root": {"renewal_root": uuid.uuid4()},
+        "shift": {"created_at": _REGISTRY_START - second, "expires_at": facts.expires_at - second},
+        "revoked": {"revoked_at": _REGISTRY_LIVE},
+        "malformed": {"kind": "operator", "agent_id": None, "scopes": [None]},
+    }
+    if change == "authenticated-expiry":
+        facts = replace(facts, expires_at=facts.expires_at + second)
+    else:
+        async with sessions.begin() as writer:
+            await writer.execute(
+                update(McpToken).where(McpToken.jti == facts.jti).values(**mutations[change])
+            )
+    async with origin_clock(_REGISTRY_LIVE), sessions.begin() as reader:
+        if change == "malformed":
+            with pytest.raises(ValidationError, match=r"scopes"):
+                await confirm(reader, settings=settings, facts=facts)
+        else:
+            assert await confirm(reader, settings=settings, facts=facts) is None
 
 
 @pytest.mark.parametrize(
