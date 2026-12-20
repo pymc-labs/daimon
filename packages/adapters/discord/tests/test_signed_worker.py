@@ -60,7 +60,7 @@ async def test_frozen_then_dead_worker_leaves_gateway_work_and_release_unchanged
         stderr=asyncio.subprocess.STDOUT,
     )
     try:
-        async with asyncio.timeout(45):
+        async with asyncio.timeout(55):
             output, _ = await child.communicate()
     except TimeoutError:
         child.kill()

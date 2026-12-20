@@ -23,6 +23,7 @@ from daimon.adapters.discord.signed_events import (
     signed_hook_current,
 )
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.discord_gateway_lease import DISCORD_GATEWAY_LOCK_KEY
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.workspace_members import replace_members
@@ -456,8 +457,7 @@ async def test_signed_worker_case(
                 owner_key=owner_key,
                 ownership_lost=lost,
                 probe_interval_s=0,
-                # Advisory locks are database-wide, even with separate test schemas.
-                gateway_lock_key=randbits(30),
+                gateway_lock_key=DISCORD_GATEWAY_LOCK_KEY,
                 signed_observer=observer,
             ) as lease,
         ):
@@ -733,7 +733,17 @@ async def test_signed_worker_case(
                 {
                     "mode": mode,
                     "ordinary": dict(ordinary),
-                    "owner_sql": owner_sql,
+                    # Other tests briefly hold the database-wide gateway key, so
+                    # the number of repeated lock attempts before acquisition varies.
+                    "owner_sql": [
+                        statement
+                        for index, statement in enumerate(owner_sql)
+                        if not (
+                            index
+                            and statement == owner_sql[index - 1]
+                            and "pg_try_advisory_lock" in statement
+                        )
+                    ],
                     "http": [(r.method, r.path, r.query) for r in d.api.seen],
                     "answers": posts,
                     "peak": peak,
