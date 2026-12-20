@@ -332,7 +332,20 @@ def test_comparison_revalidates_models_and_requires_complete_entry(released, evi
 
 
 def test_candidate_is_not_confirmed_evidence(released, evidence):
-    proof = StoredProof(evidence.tenant_id, 3, 2, 1, "20", bytes(32), (), NOW, NOW)
+    proof = StoredProof(
+        tenant_id=evidence.tenant_id,
+        certification=3,
+        generation=2,
+        holder_owner_key=1,
+        bot_user_id="20",
+        contents_sha256=bytes(32),
+        scan_facts_json=(
+            '{"v":2,"categories":{"210":"200"},"category_nsfw":{"200":false},'
+            '"room_nsfw":{"210":false},"unknown_threads":[],"nsfw_level":0,"preview_features":[]}'
+        ),
+        scan_started_at=NOW,
+        confirmed_at=NOW,
+    )
     candidate = EvidenceCandidate(evidence, proof, NOW, evidence.valid_until, 10.0)
     for unconfirmed in (candidate, EvidenceRefused("policy_denied"), None, object()):
         assert _matches(released, unconfirmed) is False
