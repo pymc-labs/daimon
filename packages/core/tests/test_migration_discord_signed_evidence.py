@@ -109,12 +109,8 @@ async def test_migration_creates_and_drops_the_owned_sequence_and_both_row_shape
             "confirmed_at": original_rows[0].confirmed_at,
         }
         current_object = {
-            "v": 2,
+            "v": 3,
             "categories": {"20": "100"},
-            "category_nsfw": {"100": False},
-            "room_nsfw": {"20": False},
-            "unknown_threads": [],
-            "nsfw_level": 0,
             "preview_features": [],
         }
         assert (

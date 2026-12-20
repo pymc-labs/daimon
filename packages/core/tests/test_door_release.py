@@ -339,10 +339,7 @@ def test_candidate_is_not_confirmed_evidence(released, evidence):
         holder_owner_key=1,
         bot_user_id="20",
         contents_sha256=bytes(32),
-        scan_facts_json=(
-            '{"v":2,"categories":{"210":"200"},"category_nsfw":{"200":false},'
-            '"room_nsfw":{"210":false},"unknown_threads":[],"nsfw_level":0,"preview_features":[]}'
-        ),
+        scan_facts_json='{"v":3,"categories":{"210":"200"},"preview_features":[]}',
         scan_started_at=NOW,
         confirmed_at=NOW,
     )

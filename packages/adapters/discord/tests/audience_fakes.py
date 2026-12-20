@@ -149,7 +149,6 @@ class RestServer:
                 "type": 0,
                 "name": "planning",
                 "parent_id": None,
-                "nsfw": False,
                 "permission_overwrites": rest_internal_only(),
             },
             {
@@ -157,7 +156,6 @@ class RestServer:
                 "type": 0,
                 "name": "guest",
                 "parent_id": None,
-                "nsfw": False,
                 "permission_overwrites": guest,
             },
         ]
@@ -187,7 +185,6 @@ class RestServer:
                 "id": str(self.guild_id),
                 "owner_id": str(self.owner_id),
                 "features": [],
-                "nsfw_level": 0,
                 "roles": [{"id": str(i), "permissions": str(p)} for i, p in self.roles.items()],
             }
         if route == "channels":
