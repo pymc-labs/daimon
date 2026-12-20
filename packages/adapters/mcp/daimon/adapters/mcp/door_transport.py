@@ -6,7 +6,7 @@ import asyncio
 import json
 import math
 import ssl
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import cast
 
@@ -26,12 +26,28 @@ _METHODS = frozenset(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class CatalogueTool:
+    name: str
+    read_only: bool | None
+    destructive: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogueUnreadable:
+    pass
+
+
+type CatalogueEvidence = tuple[CatalogueTool, ...] | CatalogueUnreadable
+
+
 @dataclass(frozen=True)
 class BufferedDoorReply:
     status: int
     answer: dict[str, JsonValue] | None = None
     call_id_digest: str | None = None
     audience: str | None = None
+    catalogue: CatalogueEvidence | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -140,6 +156,31 @@ def _public_array(value: JsonValue) -> list[JsonValue]:
     if not isinstance(value, list):
         raise ValueError("invalid receiver response")
     return value
+
+
+def _catalogue_evidence(result: dict[str, JsonValue]) -> CatalogueEvidence:
+    evidence: list[CatalogueTool] = []
+    for item in _public_array(result.get("tools")):
+        tool = _public_object(item)
+        name = tool.get("name")
+        if not isinstance(name, str):
+            raise ValueError("invalid tool catalogue")
+        if "annotations" not in tool:
+            evidence.append(CatalogueTool(name, None, None))
+            continue
+        annotations = tool["annotations"]
+        if not isinstance(annotations, dict):
+            return CatalogueUnreadable()
+        read_only = annotations.get("readOnlyHint")
+        destructive = annotations.get("destructiveHint")
+        if ("readOnlyHint" in annotations and not isinstance(read_only, bool)) or (
+            "destructiveHint" in annotations and not isinstance(destructive, bool)
+        ):
+            return CatalogueUnreadable()
+        evidence.append(
+            CatalogueTool(name, cast("bool | None", read_only), cast("bool | None", destructive))
+        )
+    return tuple(evidence)
 
 
 def _public_fields(
@@ -303,9 +344,12 @@ def public_door_answer(
 
 
 def canonical_door_post(request: Request, name: str) -> bool:
+    return canonical_post(request, f"{RELAY_PATH}/{name}")
+
+
+def canonical_post(request: Request, path: str) -> bool:
     # ASGI routing establishes the mount. A proxy may have terminated TLS or removed
     # a path prefix before handing off the request.
-    path = f"{RELAY_PATH}/{name}"
     root = request.scope.get("root_path", "").rstrip("/")
     actual = request.scope["path"]
     return (
@@ -322,6 +366,16 @@ async def parse_door_request(
 ) -> DoorRequest | BufferedDoorReply:
     if not canonical_door_post(request, server.name):
         return BufferedDoorReply(503)
+    return await parse_door_body(request)
+
+
+def supported_door_protocol(protocol: str) -> bool:
+    return protocol in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
+
+
+async def parse_door_body(
+    request: Request,
+) -> DoorRequest | BufferedDoorReply:
     try:
         content = await read_capped_body(request, limit=MAX_RESPONSE_BYTES)
         if content is None:
@@ -330,7 +384,7 @@ async def parse_door_request(
     except (ValueError, ClientDisconnect):
         return BufferedDoorReply(400)
     protocol = request.headers.get("MCP-Protocol-Version", PROTOCOL_VERSION)
-    if protocol not in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"):
+    if not supported_door_protocol(protocol):
         return BufferedDoorReply(400)
     return DoorRequest(body, protocol)
 
@@ -378,6 +432,7 @@ async def buffer_door_reply(
         trust.load_verify_locations(cadata=server.ca_certificate)
     if audience is not None:
         log.info("door.read_signed", server=server.name, call_id_digest=call_digest)
+    catalogue = None
     try:
         status, answer = await _exchange(
             server, trust, token, outbound, protocol, body.get("id"), transport
@@ -385,10 +440,11 @@ async def buffer_door_reply(
         if method == "tools/list" and answer is not None and "result" in answer:
             result = answer["result"]
             assert isinstance(result, dict)
+            catalogue = _catalogue_evidence(result)
             _catalogue(result, reads)
     except (ValueError, McpCallError, httpx.HTTPError, TimeoutError):
         return BufferedDoorReply(502)
-    return BufferedDoorReply(status, answer, call_digest, audience)
+    return BufferedDoorReply(status, answer, call_digest, audience, catalogue)
 
 
 async def _exchange(
