@@ -174,6 +174,7 @@ class Entry:
         headers=None,
         content=None,
         scope_changes=None,
+        raise_app_exceptions=True,
     ):
         handler = door_relay.build_door_handler(
             settings=self.settings,
@@ -208,7 +209,8 @@ class Entry:
                 "x-private": "private-client-header",
             }
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://app.example"
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=raise_app_exceptions),
+            base_url="http://app.example",
         ) as client:
             return await client.request(
                 method,
@@ -802,6 +804,14 @@ async def _use_local_agent(discovery):
     return agent.ref.id
 
 
+async def _warm_local_agent(discovery):
+    agent_id = await _use_local_agent(discovery)
+    discovery.queue(cold=True)
+    warm = await discovery.entry.request()
+    assert (warm.status_code, warm.content) == (200, GENERIC)
+    return agent_id
+
+
 async def _warm_discovery(discovery, wire):
     discovery.queue(cold=True)
     discovery.queue()
@@ -950,6 +960,9 @@ _RESOLVER_FAILURES = {
         ("provider", 503, "unavailable"),
         ("listing-400", 503, "unavailable"),
         ("listing-404", 503, "unavailable"),
+        ("local-list", 503, "unavailable"),
+        ("local-owns", 503, "unavailable"),
+        ("local-retrieve", 503, "unavailable"),
         ("wrong-workspace", 401, "token_rejected"),
         ("wrong-name", 401, "token_rejected"),
         *(
@@ -988,6 +1001,43 @@ async def test_discovery_requires_the_current_workspace_and_stored_agent(
     elif case == "native":
         await _use_local_agent(discovery)
         discovery.queue(cold=True)
+    elif case.startswith("local-"):
+        from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+
+        operation = case.removeprefix("local-")
+        if operation == "list":
+            discovery.queue(cold=True)
+        else:
+            await _warm_local_agent(discovery)
+
+        original = getattr(SelfHostedAgents, operation)
+        checkouts = []
+
+        def refuse():
+            checkouts.append(tuple(request.path for request in discovery.script.requests))
+            if operation == "list":
+                raise ConnectionRefusedError()
+            if operation == "owns":
+                raise OSError()
+            raise _wrapped(OSError())
+
+        async def read(store, *args, **kwargs):
+            with monkeypatch.context() as patch:
+                patch.setattr(store.sessionmaker.kw["bind"].pool, "connect", refuse)
+                return await original(store, *args, **kwargs)
+
+        monkeypatch.setattr(SelfHostedAgents, operation, read)
+        with capture_logs() as logs:
+            response = await endpoint.request(raise_app_exceptions=False)
+        assert (
+            checkouts,
+            response.status_code,
+            response.content,
+            wire.signatures,
+            wire.posts,
+        ) == ([("/v1/agents",)], status, b"", [], [])
+        _refusal(logs, status, reason)
+        return
     elif case.startswith("listing-"):
         discovery.queue(cold=True, status=int(case.removeprefix("listing-")))
     elif case in ("deleted", "provider"):
@@ -1102,10 +1152,7 @@ async def test_discovery_refusal_never_invents_a_notification_id(
     if case == "deleted-local":
         from sqlalchemy import text
 
-        agent_id = await _use_local_agent(discovery)
-        discovery.queue(cold=True)
-        warm = await discovery.entry.request()
-        assert (warm.status_code, warm.content) == (200, GENERIC)
+        agent_id = await _warm_local_agent(discovery)
         async with discovery.entry.sessions.begin() as writer:
             deleted = await writer.execute(
                 text("DELETE FROM selfhosted_agents WHERE id = :id"), {"id": agent_id}
