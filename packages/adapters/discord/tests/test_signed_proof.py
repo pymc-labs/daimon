@@ -395,18 +395,71 @@ async def test_completed_mirror_write_between_reports_invalidates(installation):
     )
 
 
-async def test_renew_rereads_eligibility_after_its_frozen_clock(installation):
+@pytest.mark.parametrize("change", ["off", "unreadable", "rooms", "rooms_with_retry"])
+async def test_renew_rereads_eligibility_after_its_frozen_clock(installation, monkeypatch, change):
     case = installation
-    first = await case.confirm(await case.publish(await case.take()))
-    await case.switch("off")
-    await case.advance(3)
-    await case.advance(3)
-    assert (await case.withdrawn()).certification == first.certification, (
-        "renewal withdraws the proof after Spaces switches off"
-    )
-    assert not any("SET confirmed_at" in statement for statement in case.sql), (
-        "renewal rereads eligibility instead of reusing the earlier pass"
-    )
+    first = await _fresh(case)
+    guild = case.driver._guilds[TENANT]
+    old = guild.offered
+    assert old is not None
+    refusals = _record_refusals(monkeypatch)
+
+    async def unreadable(session, *, tenant_id):
+        raise proof.AccessPolicyUnreadable(tenant_id=tenant_id)
+
+    if change == "rooms_with_retry":
+        await case.step_to(4.5)
+
+        async def fail_sample(session, **kwargs):
+            raise ConnectionError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(proof, "sample", fail_sample)
+            assert (await case.take()).allocation is old.allocation
+            await case.steps.idle()
+            assert guild.allocate_due == 5.5
+
+    if change == "off":
+        await case.switch("off")
+        expected = ("ineligible", "spaces_not_on")
+    elif change == "unreadable":
+        monkeypatch.setattr(proof, "load_access_policy_and_revision", unreadable)
+        expected = ("policy", "unreadable")
+    else:
+        async with case.sessions.begin() as session:
+            await set_access_policy(
+                session,
+                tenant_id=TENANT,
+                policy=TenantAccessPolicy(
+                    internal_role_ids=ROLES[0], team_role_ids=ROLES[1], team_room_ids=("1",)
+                ),
+            )
+        expected = ("policy", "tuples_changed")
+
+    await case.step_to(5.0)
+    assert (await case.withdrawn()).certification == first.certification
+    assert ("renew", *expected, None) in refusals
+    assert not any("SET confirmed_at" in statement for statement in case.sql)
+    assert guild.proof is None and fake.GUILD not in case.driver._projections
+    assert guild.withdraw_through is None
+    assert guild.taken is None
+    if change in ("off", "unreadable"):
+        assert guild.offered is None and guild.allocate_due == 10.0
+        return
+    if change == "rooms_with_retry":
+        assert guild.offered is None and guild.allocate_due == 5.5
+        await case.step_to(5.5)
+
+    fresh = guild.offered
+    assert fresh is not None, f"missing offer at {case.clock.now}, due={guild.allocate_due}"
+    assert fresh.sampled_at == (5.5 if change == "rooms_with_retry" else 5.0)
+    assert fresh.allocation.k > old.allocation.k
+    assert fresh.allocation.epoch == guild.epoch > old.allocation.epoch
+    assert guild.roles == (ROLES[0], ROLES[1], ("1",))
+    assert guild.allocate_due == 0.0
+    ticket = case.handle.take_ready_allocation(fake.GUILD, TENANT)
+    assert ticket is not None and ticket.allocation is fresh.allocation
+    case.handle.abandon(ticket)
 
 
 async def test_stored_policy_tuples_match_ordinary_publication(installation):
@@ -2705,6 +2758,124 @@ async def test_withdrawal_precedes_allocation_wait_and_keeps_its_own_retry(
     assert guild.withdraw_through is None
     assert guild.withdraw_due == proof._NEVER
     assert guild.allocate_due == 10.0
+
+
+async def test_withdrawal_timeouts_share_turns_and_keep_intake_running(monkeypatch):
+    clock = Clock()
+    servers = (4000, 4001, 4002)
+    handle = ActiveHandle(7, clock=clock, guilds=servers)
+    handle.ownership_restored()
+    inbox = handle.bind(asyncio.get_running_loop())
+    driver = proof.SignedProof(worker.WorkerConfig("", (), True, 7), inbox, async_sessionmaker())
+    await driver._drain()
+    start = driver.processed
+    for guild in driver._guilds.values():
+        guild.submitted = guild.G
+        driver._retire(guild, "writer", "raw_failed")
+
+    frame = '{"op":11,"d":null}'.ljust(2048)
+    calls = []
+    intake = []
+    maintain = driver._maintain
+    turns = 0
+
+    @asynccontextmanager
+    async def session():
+        yield None
+
+    async def withdraw(session, *, tenant_id, certification):
+        calls.append((clock.now, driver._guilds[tenant_id].G, certification))
+        intake.append(driver.processed - start)
+        if len(calls) <= 90:
+            for _ in range(100):
+                handle.frame(frame)
+            clock.now += 2.0
+            raise TimeoutError
+        clock.now += 1.0
+
+    async def step():
+        nonlocal turns
+        turns += 1
+        inbox.worker_at = handle.gateway_at = clock.now
+        await maintain()
+        if turns == 93:
+            inbox.stop()
+        return 0.0
+
+    monkeypatch.setattr(driver, "_session", session)
+    monkeypatch.setattr(driver, "_watchdog", lambda: None)
+    monkeypatch.setattr(driver, "_maintain", step)
+    monkeypatch.setattr(proof, "withdraw", withdraw)
+    try:
+        await driver.run()
+        failures = [(2.0 * i, g, g) for i, g in enumerate(servers * 30)]
+        recovery = [(180.0 + i, g, g) for i, g in enumerate(servers)]
+        assert calls == failures + recovery
+        assert intake == [0, 0, 0, *range(300, 9001, 100), 9000, 9000]
+        assert not inbox.lost and driver.processed == handle.issued
+        for guild in driver._guilds.values():
+            assert guild.withdraw_through is None and guild.withdraw_due == proof._NEVER
+    finally:
+        handle.stop()
+
+
+async def test_overdue_retries_and_busy_servers_share_the_lane(monkeypatch):
+    clock = Clock()
+    clock.now = 1.0
+    servers = range(4000, 4006)
+    handle = ActiveHandle(7, clock=clock, guilds=servers)
+    handle.ownership_restored()
+    inbox = handle.bind(asyncio.get_running_loop())
+    driver = proof.SignedProof(worker.WorkerConfig("", (), True, 7), inbox, async_sessionmaker())
+    await driver._drain()
+    driver._gateway = proof.GatewayState(frozenset(servers), True, "40", True, True, True, 0)
+    a, b, renewing, empty, comparing, refreshing = driver._guilds.values()
+    for guild in driver._guilds.values():
+        guild.allocate_due = proof._NEVER
+    for guild in (a, b):
+        guild.withdraw_through = guild.G
+        guild.withdraw_due = 1.0
+
+    # Only the scheduler runs. Leave every positive duty runnable after its turn.
+    renewing.proof = object()
+    renewing.renew_due = empty.allocate_due = 1.0
+    comparing.candidate = object()
+    refreshing.offered = object()
+    refreshing.allocate_due = refreshing.refresh_due = 1.0
+    calls = []
+
+    async def retry(t, cutoff):
+        calls.append(("withdraw", cutoff))
+        clock.now += 2.0
+        driver._guilds[t].withdraw_due = clock.now + 1.0
+
+    async def renew(server, tenant, current):
+        calls.append(("renew", server))
+
+    async def allocate(server, tenant):
+        calls.append(("allocate", server))
+
+    async def qualify(guild):
+        calls.append(("qualify", guild.G))
+
+    monkeypatch.setattr(driver, "_withdraw", retry)
+    monkeypatch.setattr(driver, "_renew", renew)
+    monkeypatch.setattr(driver, "_allocate", allocate)
+    monkeypatch.setattr(driver, "_qualify", qualify)
+    try:
+        for _ in range(12):
+            inbox.worker_at = handle.gateway_at = clock.now
+            await driver._maintain()
+        assert calls[2::3] == [
+            ("renew", 4002),
+            ("allocate", 4003),
+            ("qualify", 4004),
+            ("allocate", 4005),
+        ]
+        assert calls[0::3] == [("withdraw", 4000)] * 4
+        assert calls[1::3] == [("withdraw", 4001)] * 4
+    finally:
+        handle.stop()
 
 
 async def test_all_active_notice_kinds_have_defined_payloads(installation, monkeypatch):

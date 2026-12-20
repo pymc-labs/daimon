@@ -373,6 +373,8 @@ class SignedProof:
         self._deadline = _NEVER
         self._phase: Phase = "service"
         self._failure_cause = "eligibility"
+        self._retried: set[UUID] = set()
+        self._waiting: dict[tuple[UUID, str], None] = {}
 
     async def run(self) -> None:
         self._watchdog()
@@ -1365,7 +1367,8 @@ class SignedProof:
             if refusal.reason in ("ineligible", "policy"):
                 guild.roles = None
                 self._invalidate(guild.t, refusal.reason, refusal.cause)
-                self._defer(guild, SIGNED_REFRESH_S)
+                if (refusal.reason, refusal.cause) != ("policy", "tuples_changed"):
+                    self._defer(guild, SIGNED_REFRESH_S)
             elif refusal.reason == "owner" or previous is not None or guild.submitted is not None:
                 self._invalidate(guild.t, refusal.reason, refusal.cause)
             if refusal.reason in ("owner", "clock"):
@@ -1468,20 +1471,41 @@ class SignedProof:
         if self._stopping():
             return worker.SIGNED_IDLE_S
 
-        for guild in self._guilds.values():
-            cutoff = guild.withdraw_through
-            if cutoff is not None and guild.withdraw_due <= at:
-                await self._withdraw(guild.t, cutoff)
-                return 0.0
+        pending = min(
+            (
+                guild
+                for guild in self._guilds.values()
+                if guild.withdraw_through is not None and guild.withdraw_due <= at
+            ),
+            key=lambda guild: guild.withdraw_due,
+            default=None,
+        )
+        # New losses always go first. Before repeating a round of overdue
+        # retries, give one other runnable duty a turn.
+        next_at = _NEVER
+        if pending is None or (pending.withdraw_due != 0.0 and pending.t in self._retried):
+            self._retried.clear()
+            if not self._lost and now is not None and healthy:
+                next_at = await self._positive_turn(now)
+                if next_at is None:
+                    return self._rest()
+        if pending is None:
+            return self._rest(next_at)
 
-        if self._lost or now is None or not healthy:
-            return self._rest()
+        cutoff = pending.withdraw_through
+        assert cutoff is not None
+        if pending.withdraw_due != 0.0:
+            self._retried.add(pending.t)
+        await self._withdraw(pending.t, cutoff)
+        return 0.0
 
+    async def _positive_turn(self, now: float) -> float | None:
+        """Return the next deadline if idle, or None after doing work."""
         if self._service_gap is not None:
             if self._service_request is None and self._owner_key is not None:
                 with suppress(_Refused):
                     self._service_request = self._request_report()
-            return self._rest()
+            return _NEVER
 
         state = self._gateway
         head = self.inbox.head()
@@ -1492,38 +1516,51 @@ class SignedProof:
             or self.processed != head.issued
             or state.socket_epoch != head.socket_epoch
         ):
-            return self._rest()
+            return _NEVER
 
         runnable = [
             guild for guild in self._guilds.values() if _gateway_cause(state, guild.G) is None
         ]
         next_at = _NEVER
+        ready: dict[tuple[UUID, str], None] = {}
 
         for guild in runnable:
             if guild.proof is not None and guild.quiet:
                 if guild.renew_due <= now:
-                    await self._renew(guild.G, guild.t, guild.proof)
-                    return self._rest()
+                    ready[guild.t, "renew"] = None
                 next_at = min(next_at, guild.renew_due)
 
         for guild in runnable:
             if guild.offered is None and not self._blocked(guild):
                 if guild.allocate_due <= now:
-                    await self._allocate(guild.G, guild.t)
-                    return self._rest()
+                    ready[guild.t, "allocate"] = None
                 next_at = min(next_at, guild.allocate_due)
 
         for guild in runnable:
             if guild.candidate is not None and guild.quiet:
-                await self._qualify(guild)
-                return self._rest()
+                ready[guild.t, "qualify"] = None
 
         for guild in runnable:
             if guild.offered is not None and not self._blocked(guild):
                 due = max(guild.allocate_due, guild.refresh_due)
                 if due <= now:
-                    await self._allocate(guild.G, guild.t)
-                    return self._rest()
+                    ready[guild.t, "allocate"] = None
                 next_at = min(next_at, due)
 
-        return self._rest(next_at)
+        # Keep only positions. Recheck all prerequisites on every turn.
+        self._waiting = {key: None for key in self._waiting if key in ready}
+        self._waiting.update(ready)
+        if not self._waiting:
+            return next_at
+
+        t, duty = next(iter(self._waiting))
+        del self._waiting[t, duty]
+        guild = self._guilds[t]
+        if duty == "renew":
+            assert guild.proof is not None
+            await self._renew(guild.G, t, guild.proof)
+        elif duty == "qualify":
+            await self._qualify(guild)
+        else:
+            await self._allocate(guild.G, t)
+        return None
