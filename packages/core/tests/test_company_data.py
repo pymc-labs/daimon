@@ -39,13 +39,13 @@ _KEY_BLOCK = (
     "Connection: https://app.example.test/base/personal/discord/mcp-identity/19/records"
 )
 _EMPTY = "You have no company-data connections available."
-_INTRO = "Connect as yourself to search company data your workspace lets you see."
+_INTRO = "Connect as yourself to search company data you’re allowed to see."
 _ACTIONS = (
     "Use `list_company_data` to see your connections and `check_company_data` to check one.\n"
     "To change company data, ask in a Daimon chat where you can approve it."
 )
 _PROFILE = "Create a company-data key in Profile. It expires after 30 days. Keep it private."
-_SIGN_IN = "Sign in with your workspace account when your coding tool asks."
+_SIGN_IN = "When your coding tool asks, sign in with the account you use on this server."
 
 
 def test_company_listing_names_only_supplied_authorized_connections() -> None:
@@ -60,7 +60,7 @@ def test_company_listing_names_only_supplied_authorized_connections() -> None:
     )
     assert company_listing((other_workspace, _HUB), incomplete=False) == (
         f"{_HUB_BLOCK}\n\n"
-        "Workspace 2 (discord:2)\n"
+        "Server 2 (discord:2)\n"
         "files\n"
         "Available tools: files_open\n"
         "Connection: https://hub.example.test/base/discord/mcp-identity/2/files"

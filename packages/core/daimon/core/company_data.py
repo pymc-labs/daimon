@@ -75,7 +75,7 @@ def _ordered_connections_with_reads(
 
 
 def _workspace_name(connection: CompanyConnection) -> str:
-    return connection.workspace_name or f"Workspace {connection.workspace_id}"
+    return connection.workspace_name or f"Server {connection.workspace_id}"
 
 
 def _connection_block(connection: CompanyConnection) -> str:
@@ -120,7 +120,7 @@ def company_instructions(
     if not visible:
         return _EMPTY
     parts = [
-        "Connect as yourself to search company data your workspace lets you see.",
+        "Connect as yourself to search company data you’re allowed to see.",
         *(_connection_block(connection) for connection in visible),
         "Use `list_company_data` to see your connections and `check_company_data` to check one.\n"
         "To change company data, ask in a Daimon chat where you can approve it.",
@@ -131,5 +131,5 @@ def company_instructions(
             "Create a company-data key in Profile. It expires after 30 days. Keep it private."
         )
     if "hub" in entrances:
-        parts.append("Sign in with your workspace account when your coding tool asks.")
+        parts.append("When your coding tool asks, sign in with the account you use on this server.")
     return "\n\n".join(parts)
