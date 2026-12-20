@@ -33,8 +33,10 @@ from collections.abc import Collection, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, cast
+from uuid import UUID
 
 from daimon.core._models import McpToken
+from daimon.core.admin_actions import BILLING_PANEL_TOKEN_LABEL
 from daimon.core.stores import check_persisted_read, read_persisted_columns
 from daimon.core.stores.domain import McpTokenKind, McpTokenPurpose, McpTokenRow, McpTokenSurface
 from sqlalchemy import (
@@ -127,17 +129,15 @@ async def personal_key_time(session: AsyncSession) -> datetime:
     return cast("datetime", checked_at).astimezone(UTC)
 
 
-async def _read_personal_key(
+async def _read_timed_personal_key(
     session: AsyncSession,
-    *,
+    *eligibility: ColumnElement[bool],
     jti: uuid.UUID,
     lock: bool,
 ) -> tuple[McpTokenRow, datetime] | None:
     credentials = select(*(McpToken.__table__.c[name] for name in McpTokenRow.model_fields)).where(
         McpToken.jti == jti,
         McpToken.kind == "cli",
-        McpToken.purpose == "internal",
-        McpToken.label == "company-data-read",
         McpToken.revoked_at.is_(None),
         McpToken.agent_id.is_(None),
         func.cardinality(McpToken.scopes) == 0,
@@ -148,12 +148,8 @@ async def _read_personal_key(
         McpToken.eval_item_id.is_(None),
         McpToken.renewal_root.is_(None),
         McpToken.max_issued_usd.is_(None),
-        McpToken.issued_usd == 0,
-        McpToken.skill_bytes_read == 0,
-        McpToken.skill_calls == 0,
         McpToken.expires_at.is_not(None),
-        McpToken.created_at == func.date_trunc("second", McpToken.created_at),
-        McpToken.expires_at == McpToken.created_at + text("interval '2592000 seconds'"),
+        *eligibility,
     )
     credentials = check_persisted_read(session, credentials, reject_new=True)
     if lock:
@@ -178,6 +174,26 @@ async def _read_personal_key(
     )
 
 
+async def _read_personal_key(
+    session: AsyncSession,
+    *,
+    jti: uuid.UUID,
+    lock: bool,
+) -> tuple[McpTokenRow, datetime] | None:
+    return await _read_timed_personal_key(
+        session,
+        McpToken.purpose == "internal",
+        McpToken.label == "company-data-read",
+        McpToken.issued_usd == 0,
+        McpToken.skill_bytes_read == 0,
+        McpToken.skill_calls == 0,
+        McpToken.created_at == func.date_trunc("second", McpToken.created_at),
+        McpToken.expires_at == McpToken.created_at + text("interval '2592000 seconds'"),
+        jti=jti,
+        lock=lock,
+    )
+
+
 async def read_personal_key(session: AsyncSession, *, jti: uuid.UUID) -> McpTokenRow | None:
     reading = await _read_personal_key(session, jti=jti, lock=False)
     return reading[0] if reading is not None else None
@@ -189,6 +205,28 @@ async def lock_personal_key(
     jti: uuid.UUID,
 ) -> tuple[McpTokenRow, datetime] | None:
     return await _read_personal_key(session, jti=jti, lock=True)
+
+
+_ORDINARY_CLI_ELIGIBILITY = (
+    McpToken.purpose.is_(None),
+    McpToken.label.is_distinct_from(BILLING_PANEL_TOKEN_LABEL),
+)
+
+
+async def read_personal_cli_key(
+    session: AsyncSession,
+    *,
+    jti: UUID,
+) -> tuple[McpTokenRow, datetime] | None:
+    return await _read_timed_personal_key(session, *_ORDINARY_CLI_ELIGIBILITY, jti=jti, lock=False)
+
+
+async def lock_personal_cli_key(
+    session: AsyncSession,
+    *,
+    jti: UUID,
+) -> tuple[McpTokenRow, datetime] | None:
+    return await _read_timed_personal_key(session, *_ORDINARY_CLI_ELIGIBILITY, jti=jti, lock=True)
 
 
 async def read_locked_door_token(
