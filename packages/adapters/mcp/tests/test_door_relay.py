@@ -29,8 +29,9 @@ from daimon.core.config import DoorServer, Settings
 from daimon.core.door_decision import ReadRefused
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
 from daimon.core.ma_resolver import new_resolver_cache
-from daimon.core.mcp_auth import DoorAuthority, mint_door_mcp_token
+from daimon.core.mcp_auth import DoorAuthority, mint_chat_mcp_token, mint_door_mcp_token
 from daimon.core.mcp_identity import IdentitySigner, RelayBinding, generate_signing_key
 from daimon.core.mcp_rpc import MAX_RESPONSE_BYTES
 from daimon.core.stores import UnflushedReadState, mux_state
@@ -39,7 +40,6 @@ from daimon.testing.db import statements
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon_door import Door, MemorySpentIds
-from mux.errors import ProviderError
 from mux.testing.drivers.anthropic.ma import list_response
 from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
 from mux.testing.isolated_sdk import build_async_anthropic
@@ -422,7 +422,7 @@ async def discovery(sessions, origin_clock, wire):
             def queue(*, cold=False, status=200, **changes):
                 response = (
                     list_response([payload | changes])
-                    if cold
+                    if cold and status == 200
                     else httpx.Response(status, json=payload | changes)
                 )
                 script.queue(ScriptedReply("GET", "/v1/agents" if cold else AGENT_PATH, response))
@@ -548,17 +548,27 @@ async def test_door_handler_refuses_unavailable_routes_before_receiving(
 )
 async def test_door_handler_requires_one_bearer(entry, headers):
     with capture_logs() as logs:
-        response = await entry.request(CALL, headers=headers)
+        response = await entry.request(CALL | {"params": {"name": ""}}, headers=headers)
     assert (response.status_code, response.content) == (401, b"")
     assert not entry.receives
     _refusal(logs, 401, "no_bearer")
 
 
-async def test_rejected_discovery_credential_does_not_reach_provider(discovery, wire):
+@pytest.mark.parametrize("kind", ["invalid", "ordinary"])
+async def test_rejected_discovery_credential_does_not_reach_provider(discovery, wire, kind):
+    token = "rejected-bearer"
+    if kind == "ordinary":
+        authority = discovery.issued.facts.authority
+        async with discovery.entry.sessions.begin() as writer:
+            token, _, _ = await mint_chat_mcp_token(
+                writer,
+                account_id=authority.account_id,
+                agent_id=authority.agent_id,
+                secret=DISCOVERY_SECRET.encode(),
+                now=_at(1),
+            )
     with capture_logs() as logs:
-        response = await discovery.entry.request(
-            headers={"authorization": "bEaReR rejected-bearer"}
-        )
+        response = await discovery.entry.request(headers={"authorization": f"bEaReR {token}"})
     assert (response.status_code, response.content) == (401, b"")
     assert not wire.calls and not wire.signatures and not discovery.script.requests
     _refusal(logs, 401, "token_rejected")
@@ -766,6 +776,32 @@ async def test_discovery_works_before_the_session_exists(discovery, wire):
         assert secret not in repr(logs)
 
 
+async def _use_local_agent(discovery):
+    from daimon.core.mux_backend import managed_agents, resource_scope
+
+    from packages.core.tests.test_agent_record_routing import _agent_spec
+
+    endpoint = discovery.entry
+    authority = discovery.issued.facts.authority
+    scope = resource_scope(tenant_id=str(authority.tenant_id), account_id=str(authority.account_id))
+    creator = managed_agents(endpoint.provider, scope=scope, records=endpoint.sessions)
+    agent = await creator.agents.create_owned(scope, _agent_spec("reader"), key="local-agent")
+    async with endpoint.sessions.begin() as writer:
+        issued = await mint_door_mcp_token(
+            writer,
+            settings=endpoint.settings,
+            authority=replace(
+                authority,
+                agent_id=derive_agent_uuid(tenant_id=authority.tenant_id, ma_agent_id=agent.ref.id),
+            ),
+            jti=uuid4(),
+            secret=DISCOVERY_SECRET.encode(),
+            now=_at(1),
+        )
+    endpoint.token = issued.token
+    return agent.ref.id
+
+
 async def _warm_discovery(discovery, wire):
     discovery.queue(cold=True)
     discovery.queue()
@@ -912,6 +948,8 @@ _RESOLVER_FAILURES = {
         ),
         ("unreadable-array", 200, "access"),
         ("provider", 503, "unavailable"),
+        ("listing-400", 503, "unavailable"),
+        ("listing-404", 503, "unavailable"),
         ("wrong-workspace", 401, "token_rejected"),
         ("wrong-name", 401, "token_rejected"),
         *(
@@ -947,16 +985,20 @@ async def test_discovery_requires_the_current_workspace_and_stored_agent(
                 declaration.url, ca=declaration.ca_certificate, agents=["other-agent"]
             )
 
+    elif case == "native":
+        await _use_local_agent(discovery)
+        discovery.queue(cold=True)
+    elif case.startswith("listing-"):
+        discovery.queue(cold=True, status=int(case.removeprefix("listing-")))
     elif case in ("deleted", "provider"):
         await _warm_discovery(discovery, wire)
         discovery.queue(status=404 if case == "deleted" else 503)
     else:
         await _warm_discovery(discovery, wire)
         changes = {
-            "moved": {"metadata": {"daimon_tenant_id": str(uuid4())}},
+            "moved": {"metadata": {MA_METADATA_KEY_TENANT: str(uuid4())}},
             "archived": {"archived_at": _at(4).isoformat()},
             "renamed": {"name": "other-agent"},
-            "native": {"id": "dm_agent-example"},
             "invalid-id": {"id": "agent_other"},
             "malformed": {"tools": None},
             "unreadable-array": {},
@@ -1054,18 +1096,21 @@ async def test_discovery_rechecks_authority_before_signing_and_return(
 async def test_discovery_refusal_never_invents_a_notification_id(
     discovery,
     wire,
-    monkeypatch,
     case,
     status,
 ):
     if case == "deleted-local":
+        from sqlalchemy import text
 
-        def deleted(*args, **kwargs):
-            raise ProviderError(
-                "not_found", retryable=False, native_message="private-provider-detail"
+        agent_id = await _use_local_agent(discovery)
+        discovery.queue(cold=True)
+        warm = await discovery.entry.request()
+        assert (warm.status_code, warm.content) == (200, GENERIC)
+        async with discovery.entry.sessions.begin() as writer:
+            deleted = await writer.execute(
+                text("DELETE FROM selfhosted_agents WHERE id = :id"), {"id": agent_id}
             )
-
-        monkeypatch.setattr(discovery.entry.provider, "with_options", deleted)
+            assert deleted.rowcount == 1
     else:
         discovery.queue(cold=True)
         if case == "acknowledged":
@@ -1126,6 +1171,11 @@ async def _check_resolver_failure(
         return await real_find(*args, **kwargs)
 
     monkeypatch.setattr(door_relay, "find_agent_by_derived_uuid_cached", find)
+    monkeypatch.setattr(
+        door_relay,
+        "public_door_answer",
+        lambda *_: pytest.fail("failed discovery reached public projection"),
+    )
     if lookup == 2:
         discovery.queue(cold=True)
         wire.replies.append(_json_reply(PRIVATE_ERROR))
@@ -1619,6 +1669,8 @@ async def test_signed_read_keeps_each_exchange_with_its_own_dispatch(
     api,
     monkeypatch,
 ):
+    from daimon.core import session_fence_retry
+
     from packages.core.tests.test_door_decision import SESSION_PATH
 
     setup = read_setup
@@ -1627,13 +1679,26 @@ async def test_signed_read_keeps_each_exchange_with_its_own_dispatch(
     )
     writing, finish_write, second_release_get = (asyncio.Event() for _ in range(3))
     write = api.record_door_release_in
+    commit = AsyncSession.commit
+    committed = asyncio.Event()
+    winning_db = None
 
     async def observe_write(db, **kwargs):
+        nonlocal winning_db
+        winning_db = db
         written = await write(db, **kwargs)
         assert written
         writing.set()
         await finish_write.wait()
         return written
+
+    async def observe_commit(db):
+        await commit(db)
+        if db is winning_db:
+            committed.set()
+
+    async def wait_for_commit(_delay):
+        await committed.wait()
 
     async def observe_provider(request):
         if writing.is_set() and request.url.path == SESSION_PATH:
@@ -1652,6 +1717,16 @@ async def test_signed_read_keeps_each_exchange_with_its_own_dispatch(
         return _json_reply(second_result)
 
     monkeypatch.setattr(api, "record_door_release_in", observe_write)
+    monkeypatch.setattr(AsyncSession, "commit", observe_commit)
+    monkeypatch.setattr(
+        session_fence_retry,
+        "asyncio",
+        SimpleNamespace(
+            get_running_loop=asyncio.get_running_loop,
+            timeout_at=asyncio.timeout_at,
+            sleep=wait_for_commit,
+        ),
+    )
     setup.interleave = observe_provider
     for _ in range(4):
         setup.queue()
