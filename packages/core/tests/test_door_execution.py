@@ -1006,9 +1006,12 @@ async def test_execution_preserves_programming_failure(
 )
 def test_execution_database_diagnostic(execution_api, error, expected):
     api = execution_api
-    with capture_logs() as logs, pytest.raises(api.ExecutionRefused) as refused:
-        with api._execution_errors():
-            raise error
+    with (
+        capture_logs() as logs,
+        pytest.raises(api.ExecutionRefused) as refused,
+        api._execution_errors(),
+    ):
+        raise error
 
     assert refused.value.reason == "unavailable"
     assert refused.value.__cause__ is None

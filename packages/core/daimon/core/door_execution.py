@@ -488,7 +488,7 @@ class _Attempt:
     permit: AsyncExitStack = field(default_factory=AsyncExitStack)
     sides: list[_Side] = field(default_factory=list[_Side])
     released: bool = False
-    failures: list[dict[str, object]] = field(default_factory=list)
+    failures: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
 
     async def checkout(self, engine: AsyncEngine) -> _Side:
         side = _Side(await engine.connect())
