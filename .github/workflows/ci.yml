@@ -698,8 +698,8 @@ jobs:
           'uv pip install --python /app/.venv/bin/python --no-cache
           pytest==9.0.3 pytest-asyncio==1.3.0 pytest-timeout==2.4.0 pytest-xdist==3.8.0
           hypothesis==6.170.5
-          && exec python -m pytest tests/simulated -p no:cacheprovider -n 4 --dist worksteal
-          --timeout=300 --durations=50'
+          && exec python -m pytest tests/simulated -p daimon.testing.pytest_plugin
+          -p no:cacheprovider -n 4 --dist worksteal --timeout=300 --durations=50'
 
   # Upgrades a database from the latest release and from the parent commit to
   # this tree's head as a role that is not a superuser, with rows in place.

@@ -1255,7 +1255,11 @@ def test_guard_jobs_run_the_checks_in_parallel_and_stay_out_of_the_deploy_gate()
     runs = lambda job: " ".join(s.get("run", "") for s in jobs[job]["steps"])  # noqa: E731
     assert "scripts/ci/image_tls_check.py" in runs("image-smoke")
     assert "daimon:smoke" in runs("image-smoke")
-    assert "tests/simulated" in runs("image-smoke")
+    (smoke,) = pytest_runs(runs("image-smoke"))
+    assert "tests/simulated" in pytest_targets(smoke)
+    assert re.search(r"(?:^|\s)-p\s+daimon\.testing\.pytest_plugin(?=\s|$)", smoke), (
+        "the image imports testing from source and needs the complete pytest plugin"
+    )
     # The tooling added to the image is what the lock pins.
     lock = (_ROOT / "uv.lock").read_text()
     for pin in re.findall(r"\b(pytest[\w-]*|hypothesis)==([\d.]+)", runs("image-smoke")):

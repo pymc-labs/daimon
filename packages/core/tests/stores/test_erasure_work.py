@@ -16,7 +16,7 @@ from daimon.core.stores import accounts, erasure_work, tenants
 from daimon.core.stores import identity as identity_store
 from daimon.core.stores.erasure_work import ErasureWorkRow
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
-from hypothesis import given
+from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from sqlalchemy import insert, select, text, update
 from sqlalchemy.exc import DBAPIError
@@ -544,6 +544,9 @@ async def test_confirmation_and_acknowledgement_have_one_winner(
             assert json.loads(final["acknowledged_by"])[1] == audit_winner
 
 
+# Share the prepared engine. Each example opens its own session and rolls back
+# its entire transaction, including both seeded requests.
+@settings(suppress_health_check=[HealthCheck.function_scoped_fixture])
 @given(
     actions=st.lists(
         st.sampled_from(

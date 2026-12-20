@@ -1161,17 +1161,8 @@ class _ModelRest(fake.RestServer):
         return [model.member_payload(m, s.members[m]) for m in ids]
 
 
-@pytest.fixture
-async def model_tenant(
-    db_clean: None, db_committing_engine: AsyncEngine
-) -> async_sessionmaker[AsyncSession]:
-    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
-    async with factory() as session:
-        await make_tenant(session, platform="discord", workspace_id=model.GUILD)
-        await session.commit()
-    return factory
-
-
+# The pool is shared across examples. Recreate the model tenant for each
+# example so committed audience facts and policy history start empty.
 @settings(
     max_examples=12,
     deadline=None,
@@ -1179,7 +1170,7 @@ async def model_tenant(
 )
 @given(server=model.servers(), policy=model.policies(), data=st.data())
 async def test_through_the_real_sync_no_room_is_left_more_open_than_discord(
-    model_tenant: async_sessionmaker[AsyncSession],
+    db_committing_engine: AsyncEngine,
     server: model.Server,
     policy: model.Policy,
     data: st.DataObject,
@@ -1188,19 +1179,19 @@ async def test_through_the_real_sync_no_room_is_left_more_open_than_discord(
     change and its closing write, and before the read it asks for, every stored room is at
     least as closed as Discord, in the set that was published or because the server was
     withdrawn; after the read, the rows are Discord's."""
-    factory, tenant_id = model_tenant, tenant_of(int(model.GUILD))
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    tenant_id = tenant_of(int(model.GUILD))
     async with factory.begin() as session:
-        for table in ("discord_channel_audience", "discord_audience_state"):
-            await session.execute(
-                text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant_id}
-            )
-        await set_access_policy(
+        await session.execute(text("DELETE FROM tenants WHERE id = :id"), {"id": tenant_id})
+        await make_tenant(session, platform="discord", workspace_id=model.GUILD)
+        revision = await set_access_policy(
             session,
             tenant_id=tenant_id,
             policy=TenantAccessPolicy(
                 internal_role_ids=policy[0], team_role_ids=policy[1], team_room_ids=policy[2]
             ),
         )
+        assert revision == 1, "each generated guild starts with its first policy"
     rest = _ModelRest(server)
     guild = fake.gateway_guild(int(model.GUILD), me=int(model.BOT))
     clock = Clock()

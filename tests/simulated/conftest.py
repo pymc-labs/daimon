@@ -9,7 +9,6 @@ from daimon.testing.db import db_committing_pool as db_committing_pool
 from daimon.testing.db import db_engine as db_engine
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.db import db_schema as db_schema
-from daimon.testing.pytest_plugin import db_preflight as db_preflight
 
 
 @pytest.fixture(autouse=True)
