@@ -1,10 +1,31 @@
 from __future__ import annotations
 
+import asyncio
 import uuid
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Literal
 
 import pytest
-from daimon.core._models import ChannelConfig, PlatformPrincipal, PrincipalLink
+from daimon.core._models import (
+    Account,
+    ChannelConfig,
+    PlatformPrincipal,
+    PrincipalLink,
+    Tenant,
+    WebPerson,
+    WorkspaceMemberSync,
+)
+from daimon.core.evals.eval_tenant import EVAL_TENANT_ID
+from daimon.core.stores import identity, workspace_members
+from daimon.core.stores.domain import (
+    AccountRow,
+    PersonalKeyOwnerFailure,
+    PlatformPrincipalRow,
+    TenantRow,
+)
 from daimon.core.stores.identity import (
+    create_platform_principal,
     delete_for_principal,
     delete_principal_links_for_principal,
     find_platform_principal,
@@ -16,6 +37,8 @@ from daimon.core.stores.identity import (
     list_cli_principals_for_account,
     list_platform_principals_for_account,
     list_principals_by_external_ids,
+    mark_principal_foreign,
+    personal_key_owner,
 )
 from daimon.testing.factories import (
     link_principals,
@@ -23,10 +46,11 @@ from daimon.testing.factories import (
     make_cli_principal,
     make_platform_principal,
     make_tenant,
+    make_web_person,
 )
-from sqlalchemy import func, select, text
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import delete, func, select, text, update
+from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 
 async def test_get_or_create_cli_principal_creates_new_account_when_unseen(
@@ -572,3 +596,242 @@ async def test_list_principals_by_external_ids_is_scoped_to_the_tenant(
         await list_principals_by_external_ids(db_session, tenant_id=tenant.id, external_ids=[])
         == []
     ), "nothing asked, nothing read"
+
+
+@pytest.fixture
+def identity_sessions(
+    db_clean: None, db_committing_engine: AsyncEngine
+) -> async_sessionmaker[AsyncSession]:
+    return async_sessionmaker(db_committing_engine, expire_on_commit=False)
+
+
+_SYNCED_AT = datetime(2026, 12, 13, tzinfo=UTC)
+
+
+async def _make_current_member(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID | None = None,
+    external_id: str = "27",
+) -> tuple[TenantRow, AccountRow, PlatformPrincipalRow]:
+    tenant = await make_tenant(session, workspace_id="219", id=tenant_id)
+    account = await make_account(session, tenant=tenant)
+    principal = await create_platform_principal(
+        session,
+        account_id=account.id,
+        tenant_id=tenant.id,
+        platform="discord",
+        external_id=external_id,
+    )
+    await workspace_members.replace_members(
+        session,
+        tenant_id=tenant.id,
+        members={external_id: False},
+        workspace_name="Example workspace",
+        now=_SYNCED_AT,
+    )
+    return tenant, account, principal
+
+
+async def test_personal_identity_does_not_require_a_web_profile(
+    identity_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    async with identity_sessions.begin() as writer:
+        tenant, account, principal = await _make_current_member(writer)
+    async with identity_sessions() as reader:
+        found = await identity.personal_identity(reader, tenant_id=tenant.id, account_id=account.id)
+        assert found == identity.PersonalIdentity(
+            tenant_id=tenant.id,
+            account_id=account.id,
+            principal_id=principal.id,
+            platform="discord",
+            workspace_id="219",
+            platform_user_id="27",
+        ), "the current platform identity does not depend on a web profile"
+        assert (
+            await personal_key_owner(reader, tenant_id=tenant.id, account_id=account.id) == "link"
+        ), "a dedicated key still requires a web profile"
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("no_principal", "link"),
+        ("two_principals", "link"),
+        ("foreign", "membership"),
+        ("wrong_tenant", "link"),
+        ("malformed_user_id", "link"),
+        ("evaluation", "membership"),
+        ("retired", "membership"),
+        ("suspended", "suspended"),
+        ("active_visitor", "membership"),
+        ("suspended_visitor", "suspended"),
+        ("repeated_visitor", "membership"),
+    ],
+)
+async def test_personal_identity_requires_the_exact_current_principal(
+    identity_sessions: async_sessionmaker[AsyncSession],
+    case: str,
+    reason: PersonalKeyOwnerFailure,
+) -> None:
+    async with identity_sessions.begin() as writer:
+        tenant, account, principal = await _make_current_member(
+            writer,
+            tenant_id=EVAL_TENANT_ID if case == "evaluation" else None,
+            external_id="027" if case == "malformed_user_id" else "27",
+        )
+        if case in {"two_principals", "repeated_visitor"}:
+            await create_platform_principal(
+                writer,
+                account_id=account.id,
+                tenant_id=tenant.id,
+                platform="discord",
+                external_id="28",
+            )
+        if case in {"suspended", "active_visitor", "suspended_visitor", "repeated_visitor"}:
+            person = await make_web_person(writer, tenant=tenant, account=account)
+            kind = "member" if case == "suspended" else "visitor"
+            status = "suspended" if case in {"suspended", "suspended_visitor"} else "active"
+            await writer.execute(
+                update(WebPerson).where(WebPerson.id == person.id).values(kind=kind, status=status)
+            )
+        if case == "no_principal":
+            await delete_for_principal(writer, principal_id=principal.id, kind="platform")
+        if case == "foreign":
+            await mark_principal_foreign(
+                writer, principal_id=principal.id, home_id="other-workspace"
+            )
+        if case == "wrong_tenant":
+            other = await make_tenant(writer, workspace_id="220")
+            await writer.execute(
+                update(Account).where(Account.id == account.id).values(tenant_id=other.id)
+            )
+        if case == "retired":
+            await writer.execute(
+                update(Tenant).where(Tenant.id == tenant.id).values(retired_at=_SYNCED_AT)
+            )
+
+    async with identity_sessions() as reader:
+        assert (
+            await identity.personal_identity(reader, tenant_id=tenant.id, account_id=account.id)
+            == reason
+        ), f"{case} must return its specified refusal"
+
+
+@pytest.mark.parametrize("removed", ["marker", "member"])
+async def test_personal_identity_requires_a_completed_member_sync(
+    identity_sessions: async_sessionmaker[AsyncSession],
+    removed: Literal["marker", "member"],
+) -> None:
+    async with identity_sessions.begin() as writer:
+        tenant, account, _ = await _make_current_member(writer)
+        if removed == "marker":
+            await writer.execute(
+                delete(WorkspaceMemberSync).where(WorkspaceMemberSync.tenant_id == tenant.id)
+            )
+        else:
+            await workspace_members.delete_member(
+                writer, tenant_id=tenant.id, platform_user_id="27"
+            )
+    async with identity_sessions() as reader:
+        assert (
+            await identity.personal_identity(reader, tenant_id=tenant.id, account_id=account.id)
+            == "membership"
+        ), f"missing {removed} must refuse membership"
+
+
+async def test_personal_identity_never_adopts_a_replacement_principal(
+    identity_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    async with identity_sessions.begin() as writer:
+        tenant, account, principal = await _make_current_member(writer)
+    async with identity_sessions.begin() as reader:
+        expected = await identity.personal_identity(
+            reader, tenant_id=tenant.id, account_id=account.id
+        )
+        assert isinstance(expected, identity.PersonalIdentity), "the original identity is current"
+        assert expected.principal_id == principal.id, "discovery must keep the original principal"
+        async with identity_sessions.begin() as writer:
+            await delete_for_principal(writer, principal_id=principal.id, kind="platform")
+            replacement = await create_platform_principal(
+                writer,
+                account_id=account.id,
+                tenant_id=tenant.id,
+                platform="discord",
+                external_id="27",
+            )
+        assert replacement.id != principal.id, "the replacement must have a different principal ID"
+        assert await identity.lock_personal_identity(reader, expected=expected) == "link", (
+            "the lock must refuse a replaced principal even when the external ID matches"
+        )
+
+
+async def test_personal_identity_lock_prevents_a_new_attachment(
+    identity_sessions: async_sessionmaker[AsyncSession],
+    record_property: Callable[[str, object], None],
+) -> None:
+    async with identity_sessions.begin() as writer:
+        tenant, account, _ = await _make_current_member(writer)
+    async with identity_sessions() as reader:
+        expected = await identity.personal_identity(
+            reader, tenant_id=tenant.id, account_id=account.id
+        )
+    assert isinstance(expected, identity.PersonalIdentity), (
+        "discovery must find the seeded identity"
+    )
+
+    locked = asyncio.Event()
+    release = asyncio.Event()
+    holder_pid = None
+
+    async def hold_identity() -> None:
+        nonlocal holder_pid
+        try:
+            async with identity_sessions.begin() as session:
+                holder_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+                assert (
+                    await identity.lock_personal_identity(session, expected=expected) == expected
+                ), "locking must return the original identity"
+                locked.set()
+                await release.wait()
+        finally:
+            locked.set()
+
+    async with identity_sessions() as probe:
+        holder = asyncio.create_task(hold_identity())
+        try:
+            await locked.wait()
+            if holder.done():
+                await holder
+            probe_pid = await probe.scalar(text("SELECT pg_backend_pid()"))
+            assert holder_pid is not None and probe_pid is not None and holder_pid != probe_pid, (
+                "the lock and the probe must use independent database backends"
+            )
+            record_property("lock_backend_pid", holder_pid)
+            record_property("probe_backend_pid", probe_pid)
+            with pytest.raises(DBAPIError) as error:
+                await probe.execute(
+                    text("SELECT id FROM accounts WHERE id = :account_id FOR KEY SHARE NOWAIT"),
+                    {"account_id": account.id},
+                )
+            assert getattr(error.value.orig, "sqlstate", None) == "55P03", (
+                "the account lock must block the foreign-key lock immediately"
+            )
+            await probe.rollback()
+        finally:
+            release.set()
+            await holder
+
+        async with probe.begin():
+            await create_platform_principal(
+                probe,
+                account_id=account.id,
+                tenant_id=tenant.id,
+                platform="discord",
+                external_id="28",
+            )
+    async with identity_sessions() as reader:
+        assert (
+            await identity.personal_identity(reader, tenant_id=tenant.id, account_id=account.id)
+            == "link"
+        ), "fresh discovery must refuse the two attached principals"

@@ -14,8 +14,9 @@ from daimon.core.stores import external_ids as store
 from daimon.core.stores import github_links
 from daimon.core.stores.external_ids import EMAIL, GITHUB, ExternalId
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import event, select
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 NOW = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
 
@@ -310,3 +311,99 @@ async def test_erasing_an_account_removes_its_ties_and_those_held_for_its_chat_i
         )
         == 1
     ), "another person's held tie stays"
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("absent", None),
+        ("other_method", None),
+        ("broken", None),
+        ("imported", "member@example.com"),
+        ("other_user", "contradiction"),
+        ("other_tenant", "contradiction"),
+        ("other_platform", "contradiction"),
+        ("malformed", "contradiction"),
+        ("not_canonical", "contradiction"),
+        ("competing_import", "contradiction"),
+        ("competing_broken", "contradiction"),
+        ("competing_other_method", "contradiction"),
+    ],
+)
+async def test_personal_email_requires_one_matching_import(
+    db_clean: None, db_committing_engine: AsyncEngine, case: str, expected: str | None
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions.begin() as writer:
+        tenant = await make_tenant(writer)
+        account = await make_account(writer, tenant=tenant)
+        tie_tenant = await make_tenant(writer) if case == "other_tenant" else tenant
+        if case != "absent":
+            value = {
+                "malformed": "invalid",
+                "not_canonical": "Member@example.com",
+            }.get(case, "member@example.com")
+            writer.add(
+                AccountExternalId(
+                    tenant_id=tie_tenant.id,
+                    account_id=account.id,
+                    kind=EMAIL,
+                    value=value,
+                    how="admin" if case == "other_method" else store.IMPORTED,
+                    platform="cli" if case == "other_platform" else "discord",
+                    platform_user_id="28" if case == "other_user" else "27",
+                    status="broken" if case == "broken" else "active",
+                )
+            )
+        if case.startswith("competing_"):
+            holder = await make_account(writer, tenant=tenant)
+            writer.add(
+                AccountExternalId(
+                    tenant_id=tenant.id,
+                    account_id=holder.id,
+                    kind=EMAIL,
+                    value="MEMBER@example.com",
+                    how="admin" if case == "competing_other_method" else store.IMPORTED,
+                    status="broken" if case == "competing_broken" else "active",
+                )
+            )
+
+    async with sessions() as reader:
+        evidence = {"tenant_id": tenant.id, "account_id": account.id, "platform_user_id": "27"}
+        if expected == "contradiction":
+            with pytest.raises(store.PersonalEmailUnreadable):
+                await store.personal_email(reader, **evidence)
+        else:
+            assert await store.personal_email(reader, **evidence) == expected, (
+                "the email must be a matching active import or absent"
+            )
+
+
+async def test_personal_email_lookup_failure_is_not_missing_evidence(
+    db_clean: None, db_committing_engine: AsyncEngine
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions.begin() as writer:
+        tenant = await make_tenant(writer)
+        account = await make_account(writer, tenant=tenant)
+
+    failure = OperationalError(None, None, OSError("injected driver failure"))
+
+    def fail_lookup(*_args: object) -> None:
+        raise failure
+
+    evidence = {"tenant_id": tenant.id, "account_id": account.id, "platform_user_id": "27"}
+    engine = db_committing_engine.sync_engine
+    event.listen(engine, "do_execute", fail_lookup)
+    try:
+        async with sessions() as reader:
+            with pytest.raises(OperationalError) as error:
+                await store.personal_email(reader, **evidence)
+            assert error.value is failure, "the failed lookup must propagate the database exception"
+    finally:
+        event.remove(engine, "do_execute", fail_lookup)
+
+    async with sessions() as reader:
+        assert await store.personal_email(reader, **evidence) is None, (
+            "a successful lookup may establish that the tie is absent"
+        )
