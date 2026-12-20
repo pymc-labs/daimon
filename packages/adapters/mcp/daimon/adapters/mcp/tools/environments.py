@@ -93,7 +93,11 @@ async def _get_environment_impl(
     name: str,
 ) -> EnvironmentInfo:
     env = await find_environment_by_daimon_tag(
-        runtime.client, tenant_id=auth.tenant_id, name=name, records=runtime.session_factory
+        runtime.client,
+        tenant_id=auth.tenant_id,
+        name=name,
+        agent_id=None,
+        records=runtime.session_factory,
     )
     if env is None or name in await load_caller_hidden_environments(runtime, auth):
         raise ToolError(f"environment '{name}' not found")
@@ -169,7 +173,11 @@ async def _update_environment_impl(
     if not patch:
         raise ToolError("update_environment: at least one field is required")
     env = await find_environment_by_daimon_tag(
-        runtime.client, tenant_id=auth.tenant_id, name=name, records=runtime.session_factory
+        runtime.client,
+        tenant_id=auth.tenant_id,
+        name=name,
+        agent_id=None,
+        records=runtime.session_factory,
     )
     if env is None or name in await load_caller_hidden_environments(runtime, auth):
         raise ToolError(f"environment '{name}' not found")
@@ -221,7 +229,11 @@ async def _archive_environment_impl(
     """Archive the environment, then clear every pick of it so those channels fall through."""
     _require_admin(auth, action=DelegatedAction.ENVIRONMENTS)
     env = await find_environment_by_daimon_tag(
-        runtime.client, tenant_id=auth.tenant_id, name=name, records=runtime.session_factory
+        runtime.client,
+        tenant_id=auth.tenant_id,
+        name=name,
+        agent_id=None,
+        records=runtime.session_factory,
     )
     if env is None or name in await load_caller_hidden_environments(runtime, auth):
         raise ToolError(f"environment '{name}' not found")

@@ -42,9 +42,7 @@ from daimon.core.admin_actions import DelegatedAction
 from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.defaults.ma_index import (
     find_attach_mount_collision,
-    find_skill_by_display_title,
     list_agents_by_tenant,
-    list_skills_lenient,
 )
 from daimon.core.defaults.metadata import strip_tenant_prefix, tenant_scoped_display_title
 from daimon.core.defaults.report import Action, ResourceOutcome
@@ -55,33 +53,40 @@ from daimon.core.ma import update_agent_with_version_retry
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import update_agent
+from daimon.core.skill_listing import find_library_row, library_rows, reads_catalog
 from daimon.core.skills.attachments import delete_skill_unless_attached, still_attached_message
 from daimon.core.skills.fetch import GitHubFetchError
 from daimon.core.skills.pipeline import run_skill_sync
+from daimon.core.skills.selfhosted import catalog_of, stored_versions
 from daimon.core.stores.seeded_skills import list_seeded_skill_names, load_seeded_skill
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel
 
 
+def _time(at: str) -> datetime.datetime | None:
+    """A listed time; a catalog skill stored before versions recorded one has none."""
+    return datetime.datetime.fromisoformat(at) if at else None
+
+
 class SkillInfo(BaseModel):
     name: str
     id: str
-    created_at: datetime.datetime
+    created_at: datetime.datetime | None
 
     @classmethod
     def from_ma(cls, skill: SkillListResponse, *, display_name: str) -> SkillInfo:
         return cls(
             name=display_name,
             id=skill.id,
-            created_at=datetime.datetime.fromisoformat(skill.created_at),
+            created_at=_time(skill.created_at),
         )
 
 
 class SkillDetail(BaseModel):
     name: str
     id: str
-    created_at: datetime.datetime
+    created_at: datetime.datetime | None
     version_count: int
 
 
@@ -255,6 +260,7 @@ async def _sync_impl(
                 max_tarball_decompressed_bytes=(
                     runtime.settings.github.max_tarball_decompressed_bytes
                 ),
+                sessions=runtime.session_factory,
             )
         except GitHubFetchError as exc:
             # A 404 from an ANONYMOUS fetch is ambiguous: GitHub returns it for
@@ -368,7 +374,9 @@ async def _list_impl(
     auth: AuthIdentity,
     origin_context_id: str | None = None,
 ) -> list[SkillInfo]:
-    rows, _truncated = await list_skills_lenient(runtime.client)
+    rows, _truncated = await library_rows(
+        runtime.client, runtime.session_factory, tenant_id=auth.tenant_id
+    )
     caller = await _skill_view(runtime, auth, origin_context_id)
     owners = await load_skill_owners(runtime, caller, auth.tenant_id)
     result: list[SkillInfo] = []
@@ -395,16 +403,25 @@ async def _get_impl(
     origin_context_id: str | None = None,
 ) -> SkillDetail:
     canonical = tenant_scoped_display_title(tenant_id=auth.tenant_id, name=name)
-    skill = await find_skill_by_display_title(runtime.client, canonical, on_truncation="degrade")
+    skill = await find_library_row(
+        runtime.client, runtime.session_factory, tenant_id=auth.tenant_id, display_title=canonical
+    )
     if skill is None or await _hidden(runtime, auth, skill, origin_context_id):
         raise ToolError(f"skill '{name}' not found in this server's skills")
-    version_count = 0
-    async for _ in walk_skill_versions(runtime.client, skill.id, scope=mcp_scope(auth)):
-        version_count += 1
+    if reads_catalog(runtime.client, skill.id):
+        version_count = len(
+            await stored_versions(
+                catalog_of(runtime.session_factory, auth.tenant_id), mcp_scope(auth), skill.id
+            )
+        )
+    else:
+        version_count = 0
+        async for _ in walk_skill_versions(runtime.client, skill.id, scope=mcp_scope(auth)):
+            version_count += 1
     return SkillDetail(
         name=name,
         id=skill.id,
-        created_at=datetime.datetime.fromisoformat(skill.created_at),
+        created_at=_time(skill.created_at),
         version_count=version_count,
     )
 
@@ -425,7 +442,9 @@ async def _delete_impl(
             "deleted from chat. Use remove_skill to detach it from an agent you own."
         )
     canonical = tenant_scoped_display_title(tenant_id=auth.tenant_id, name=name)
-    skill = await find_skill_by_display_title(runtime.client, canonical, on_truncation="degrade")
+    skill = await find_library_row(
+        runtime.client, runtime.session_factory, tenant_id=auth.tenant_id, display_title=canonical
+    )
     if skill is None or await _hidden(runtime, auth, skill):
         raise ToolError(f"skill '{name}' not found in this server's skills")
     # A skill an agent pins or a channel rule adds is resolved at every session
@@ -438,6 +457,7 @@ async def _delete_impl(
             skill_id=skill.id,
             detach=False,
             scope=resource_scope(tenant_id=str(auth.tenant_id), account_id=str(auth.account_id)),
+            records=runtime.session_factory,
         )
     if not outcome.deleted:
         raise ToolError(

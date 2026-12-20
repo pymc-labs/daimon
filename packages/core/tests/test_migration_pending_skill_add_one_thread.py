@@ -1,6 +1,7 @@
 """The skill-add preview index migrates between agent and thread scope."""
 
 import importlib.util
+import re
 from collections.abc import Callable
 from pathlib import Path
 
@@ -53,11 +54,12 @@ async def test_pending_skill_add_one_thread_migration_round_trip(db_session: Asy
 def test_every_revision_id_fits_alembic_version_column() -> None:
     """alembic_version.version_num is varchar(32); a longer id fails every upgrade."""
     versions = Path(__file__).parents[1] / "alembic/versions"
-    too_long = []
-    for path in versions.glob("*.py"):
-        for line in path.read_text().splitlines():
-            if line.startswith("revision"):
-                revision = line.split("=", 1)[1].strip().strip("\"'")
-                if len(revision) > 32:
-                    too_long.append(revision)
-    assert too_long == []
+    files = list(versions.glob("*.py"))
+    revisions = [
+        match[1]
+        for path in files
+        for line in path.read_text().splitlines()
+        if (match := re.match(r"revision(?:: str)? = [\"'](.*)[\"']$", line))
+    ]
+    assert len(revisions) == len(files), "every migration declares its revision on one line"
+    assert [revision for revision in revisions if len(revision) > 32] == []

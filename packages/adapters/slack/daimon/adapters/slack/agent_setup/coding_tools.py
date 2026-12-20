@@ -54,6 +54,7 @@ from daimon.core.permissions import any_agent_rules
 from daimon.core.roster import RosterAgent
 from daimon.core.slack_mrkdwn import escape_mrkdwn
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
+from daimon.core.stores.domain import is_personal_read_row
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.mcp_tokens import get_mcp_token, revoke_mcp_token
 from slack_sdk.web.async_client import AsyncWebClient
@@ -317,7 +318,12 @@ async def handle_revoke_token_click(
     account_id = await _resolve_actor_account_id(runtime, tenant_id=tenant_id, user_id=user_id)
     async with runtime.sessionmaker() as session:
         row = await get_mcp_token(session, jti=jti)
-    if row is None or row.tenant_id != tenant_id or row.account_id != account_id:
+    if (
+        row is None
+        or is_personal_read_row(row)
+        or row.tenant_id != tenant_id
+        or row.account_id != account_id
+    ):
         log.info("slack.coding_tools.revoke_refused", jti=str(jti))
         await _respond(
             runtime,

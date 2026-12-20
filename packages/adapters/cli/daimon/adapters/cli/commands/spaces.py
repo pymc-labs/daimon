@@ -33,12 +33,17 @@ or a token.
 from __future__ import annotations
 
 import dataclasses
+import json
+import os
+import sys
+import tempfile
 import uuid
-from collections.abc import Mapping
+from collections.abc import Hashable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any, Final, Literal, NamedTuple, cast
+from typing import Annotated, Any, BinaryIO, Final, Literal, NamedTuple, Never, cast
 
 import typer
 import yaml
@@ -47,8 +52,10 @@ from daimon.adapters.cli.flags import GUILD_OPTION, TENANT_OPTION
 from daimon.adapters.cli.runtime import build_runtime
 from daimon.adapters.cli.tenant import TenantSelector, discover_tenant, resolve_tenant_override
 from daimon.core.access_policy import TenantAccessPolicy
-from daimon.core.config import load_settings
+from daimon.core.config import Settings, load_settings
+from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
 from daimon.core.errors import DaimonError
+from daimon.core.observability import redact_text
 from daimon.core.place_decision import room_facts_for
 from daimon.core.spaces import (
     CARRIED_KEYS,
@@ -59,6 +66,7 @@ from daimon.core.spaces import (
     Call,
     SpacesDocument,
     SpaceSpec,
+    _same,  # pyright: ignore[reportPrivateUsage]
     canonical_policy_sha256,
     carried_added_or_changed,
     decide,
@@ -66,6 +74,7 @@ from daimon.core.spaces import (
     spaces_of,
     with_stored_carried,
 )
+from daimon.core.spaces_convert import convert_space
 from daimon.core.stores import spaces as space_store
 from daimon.core.stores.access_policy import (
     PolicyBase,
@@ -79,6 +88,8 @@ from daimon.core.stores.audience_facts import read_status
 from daimon.core.stores.discord_raw_facts import StoredRawFacts, read_raw_facts
 from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.turn.runtime_manifest import ProviderRuntimeConfigurationError
+from daimon_door import JsonValue
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -105,6 +116,13 @@ _FULL = typer.Option(
     "--full", help="List every change, room and person, not only the first few of each."
 )
 _OUTPUT = typer.Option("--output", "-o", help="Write the file here instead of printing it.")
+_CONVERSION_FILE = typer.Argument(metavar="PATH", help="The Spaces file (YAML).")
+_CONVERSION_OUTPUT = typer.Option(
+    "--output", "-o", metavar="PATH", help="Write the file here instead of printing it."
+)
+_SERVER = typer.Option(
+    "--server", metavar="NAME", help="The signed receiver that will hold the old settings."
+)
 
 _SPACES_KEY: Final = "spaces"
 """The Spaces file's key that names the Spaces."""
@@ -127,6 +145,10 @@ _LABELS: Final[Mapping[str, tuple[str, str]]] = {
     "carried_settings": ("old setting", "old settings"),
 }
 _HOLDS: Final = ("mcp_servers", "repos_read", "repos_write", "carried_settings")
+_CONVERSION_INSTRUCTION: Final = (
+    "Old settings open nothing. Keep them unchanged, remove them, or place them on a signed "
+    "receiver with `daimon spaces convert --server NAME`."
+)
 
 
 class SpacesRefused(DaimonError):
@@ -156,6 +178,9 @@ async def _tenant(
 
 # ---- Reading the file ------------------------------------------------------------------------
 
+_YAML_MERGE: Final = "tag:yaml.org,2002:merge"
+_YAML_VALUE: Final = "tag:yaml.org,2002:value"
+
 
 class _Repeated(yaml.YAMLError):
     """A key named twice in one YAML mapping."""
@@ -166,37 +191,48 @@ class _Repeated(yaml.YAMLError):
 
 
 class _EachKeyOnce(yaml.SafeLoader):
-    """`yaml.safe_load`'s loader, refusing a key named twice in one mapping at any depth:
-    PyYAML keeps the last one and drops the others unseen, so a repeated Space, or a second
-    `spaces:` block, would silently lose settings."""
+    """Refuse repeated keys within a mapping while preserving YAML merge precedence."""
+
+    def __init__(self, stream: str | bytes) -> None:
+        super().__init__(stream)
+        self._checked_mappings: set[yaml.MappingNode] = set()
+
+    def flatten_mapping(self, node: yaml.MappingNode) -> None:
+        # PyYAML recurses into each merge source here and mutates nodes shared by aliases.
+        has_merge = False
+        if node not in self._checked_mappings:
+            has_merge = self._check_mapping_keys(node, merged=False)
+            self._checked_mappings.add(node)
+        super().flatten_mapping(node)  # pyright: ignore[reportUnknownMemberType]
+        if has_merge:
+            self._check_mapping_keys(node, merged=True)
+
+    def _check_mapping_keys(self, node: yaml.MappingNode, *, merged: bool) -> bool:
+        seen: dict[Hashable, type[object]] = {}
+        has_merge = False
+        for key_node, _ in node.value:
+            if key_node.tag == _YAML_MERGE:
+                has_merge = True
+                continue
+            # The flattener treats the YAML value indicator (`=`) as a string key.
+            if key_node.tag == _YAML_VALUE:
+                key = cast("object", key_node.value)
+            else:
+                key = cast("object", self.construct_object(key_node, deep=True))  # pyright: ignore[reportUnknownMemberType]
+            if not isinstance(key, Hashable):
+                continue  # PyYAML refuses unhashable keys when constructing the mapping.
+            # Same-type keys can override across merge sources. Python also equates
+            # different YAML keys, such as true and 1, which cannot override each other.
+            previous_type = seen.get(key)
+            if previous_type is not None and (not merged or previous_type is not type(key)):
+                raise _Repeated(key, key_node.start_mark.line + 1)
+            seen[key] = type(key)
+        return has_merge
 
 
-def _mapping_once(loader: yaml.SafeLoader, node: yaml.MappingNode) -> dict[Any, Any]:
-    seen: set[object] = set()
-    for key_node, _ in node.value:
-        if key_node.tag == "tag:yaml.org,2002:merge":
-            continue  # `<<: *anchor` may be overridden by the mapping's own keys
-        key = cast("object", loader.construct_object(key_node, deep=True))  # pyright: ignore[reportUnknownMemberType]
-        try:
-            repeated = key in seen
-        except TypeError:
-            continue  # an unhashable key: `construct_mapping` refuses it below
-        if repeated:
-            raise _Repeated(key, key_node.start_mark.line + 1)
-        seen.add(key)
-    return loader.construct_mapping(node)
-
-
-_EachKeyOnce.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping_once)
-
-
-def _read(path: Path) -> Mapping[str, object]:
+def _read(path: Path, *, encoding: str | None = None) -> Mapping[str, object]:
     try:
-        loader = _EachKeyOnce(path.read_text())
-        try:
-            doc: object = loader.get_single_data()
-        finally:
-            loader.dispose()  # pyright: ignore[reportUnknownMemberType]
+        doc: object = yaml.load(path.read_text(encoding=encoding), Loader=_EachKeyOnce)
     except OSError as err:
         raise SpacesRefused(f"Cannot read {path}: {err.strerror}. Nothing was changed.") from err
     except _Repeated as err:
@@ -257,12 +293,18 @@ def _space_changes(
     before: Mapping[str, SpaceSpec], after: Mapping[str, SpaceSpec], names: _Names
 ) -> list[str]:
     lines: list[str] = []
+    settings: list[str] = []
     for name, sp in after.items():
         old = before.get(name)
+        settings += _settings_changes(
+            name, {} if old is None else old.server_settings, sp.server_settings
+        )
         if old is None:
             lines.append(f'Adds the Space "{name}": {_describe(sp)}.')
             continue
         for item in dataclasses.fields(SpaceSpec):
+            if item.name == "server_settings":
+                continue
             was, now = getattr(old, item.name), getattr(sp, item.name)
             if item.name == "carried_settings":
                 # Compared by type as well as value, which `==` is not (`True == 1`).
@@ -277,25 +319,32 @@ def _space_changes(
             else:
                 added = [names.show(item.name, x) for x in now if x not in was]
                 gone = [names.show(item.name, x) for x in was if x not in now]
+                if (
+                    item.name == "mcp_servers"
+                    and not (added or gone)
+                    and (any(old.server_settings.values()) or any(sp.server_settings.values()))
+                ):
+                    continue
                 said = [f"adds {', '.join(added)}"] if added else []
                 said += [f"removes {', '.join(gone)}"] if gone else []
                 lines.append(
                     f'The Space "{name}", {_LABELS[item.name][1]}: '
                     f"{'; '.join(said) or 'changes their order'}."
                 )
-    for name in before:
+    for name, old in before.items():
         if name not in after:
             lines.append(
                 f'Stops naming the Space "{name}": its rooms are no longer pinned and it '
                 "opens nothing. The keys and grants kept in it stay there."
             )
+            settings += _settings_changes(name, old.server_settings, {})
     kept = [n for n in after if n in before]
     if kept != [n for n in before if n in after]:
         lines.append(
             f"Changes the order of the Spaces to {', '.join(kept)}: where two hold a key for "
             "one tool server, the first one's is used."
         )
-    return lines
+    return lines + settings
 
 
 def _carried_changes(
@@ -307,6 +356,38 @@ def _carried_changes(
     said += [f"changes {k}" for k in differ if k in stored]
     said += [f"removes {k}" for k in stored if k not in filed]
     return [f'The Space "{name}", old settings: {"; ".join(said)}.'] if said else []
+
+
+def _settings_changes(
+    name: str,
+    before: Mapping[str, Mapping[str, JsonValue]],
+    after: Mapping[str, Mapping[str, JsonValue]],
+) -> list[str]:
+    lines: list[str] = []
+    for server in dict.fromkeys((*after, *before)):
+        was, now = before.get(server, {}), after.get(server, {})
+        changed_keys = [
+            key
+            for key in sorted(was.keys() | now.keys())
+            if key not in was or key not in now or not _same(was[key], now[key])
+        ]
+        if changed_keys:
+            shown_keys: list[str] = []
+            for key in changed_keys:
+                printable = key.isprintable()
+                if (
+                    not key
+                    or not printable
+                    or key != key.strip()
+                    or any(c in key for c in ',()"\\')
+                ):
+                    key = json.dumps(key, ensure_ascii=not printable)
+                shown_keys.append(key)
+            lines.append(
+                f'Space "{name}" changes the settings for "{server}" ('
+                f"{', '.join(shown_keys)}). The server decides what these settings open."
+            )
+    return lines
 
 
 def _carried_problems(before: Mapping[str, SpaceSpec], after: Mapping[str, SpaceSpec]) -> list[str]:
@@ -328,7 +409,9 @@ def _carried_problems(before: Mapping[str, SpaceSpec], after: Mapping[str, Space
     return out
 
 
-def _carried_note(after: Mapping[str, SpaceSpec], before: Mapping[str, SpaceSpec]) -> str | None:
+def _carried_note(
+    after: Mapping[str, SpaceSpec], before: Mapping[str, SpaceSpec], *, refused: bool
+) -> str | None:
     """One line on old settings, where the stored Spaces or the file hold any: those the
     file keeps as stored, by Space."""
     kept: list[str] = []
@@ -340,8 +423,10 @@ def _carried_note(after: Mapping[str, SpaceSpec], before: Mapping[str, SpaceSpec
             kept.append(f'"{name}" ({", ".join(same)})')
     if not any(sp.carried_settings for sp in (*after.values(), *before.values())):
         return None
-    held = f" Kept as stored: {', '.join(kept)}." if kept else ""
-    return f"Old settings open nothing. Keep the stored value unchanged or remove it.{held}"
+    held = f"Kept as stored: {', '.join(kept)}." if kept else None
+    if refused:
+        return held
+    return f"{_CONVERSION_INSTRUCTION} {held}" if held else _CONVERSION_INSTRUCTION
 
 
 def _excluded_changes(was: tuple[str, ...], now: tuple[str, ...], names: _Names) -> list[str]:
@@ -617,7 +702,10 @@ async def _plan(
     ] + _repo_problems(doc, after, repos)
     tenant = await get_tenant(session, tenant_id)
     guild = raw.facts.guild_id if raw is not None else tenant.external_id if tenant else None
-    problems += _everyone_problems(after, guild) + _carried_problems(before, after)
+    carried_problems = _carried_problems(before, after)
+    if carried_problems:
+        carried_problems[-1] += f" {_CONVERSION_INSTRUCTION}"
+    problems += _everyone_problems(after, guild) + carried_problems
     missing, facts_checked = _not_found(after, policy.excluded_room_ids, raw, now, names)
     status = await space_store.status_of(session, tenant_id=tenant_id)
     prepared = status is not None and status.prepared_at is not None
@@ -648,7 +736,7 @@ async def _plan(
         None if status is None else status.stale_reason,
         {name: sp.rooms for name, sp in after.items()},
         names,
-        _carried_note(after, before),
+        _carried_note(after, before, refused=bool(carried_problems)),
     )
 
 
@@ -1092,8 +1180,7 @@ async def spaces_check(
         lines += ["To apply:", _command(plan, path)]
     else:
         lines += ["To store these Spaces now:", _command(plan, path)]
-    for line in lines:
-        console.print(line, markup=False, highlight=False)
+    console.file.write("\n".join(lines) + "\n")
     return REFUSES if refuses else 0
 
 
@@ -1180,6 +1267,8 @@ async def spaces_apply(
                 "agent after the check. Nothing was changed."
             ) from err
     lines = [f"- {line}" for line in plan.changes] or ["- Nothing changed in the Spaces."]
+    if plan.carried_note is not None:
+        lines.append(plan.carried_note)
     lines += [f"- Pinned rooms put back as the file says: {line}" for line in plan.drift]
     if plan.warnings:
         lines += ["Stored with these warnings; apply refuses them once the switch is On:"]
@@ -1190,8 +1279,7 @@ async def spaces_apply(
         if stage_only
         else "Rooms and people reach these Spaces from their next message."
     )
-    for line in lines:
-        console.print(line, markup=False, highlight=False)
+    console.file.write("\n".join(lines) + "\n")
     return rev
 
 
@@ -1241,10 +1329,204 @@ async def spaces_export(
         f"# The Spaces of workspace {tenant_id}, at access settings revision {base.rev}.\n"
         "# Add why: and approved_by: before you apply a change.\n"
     )
-    return head + yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)
+    return head + yaml.safe_dump(doc, sort_keys=False, allow_unicode=False)
 
 
 # ---- The commands ----------------------------------------------------------------------------
+
+
+def _conversion_error(message: str, code: int) -> Never:
+    typer.echo(redact_text(message), err=True)
+    raise typer.Exit(code=code)
+
+
+def _conversion_server(settings: Settings, server: str) -> None:
+    door = next((door for door in settings.mcp_identity.doors if door.name == server), None)
+    if door is None:
+        if any(entry.name == server for entry in settings.mcp_identity.ordinary_servers):
+            _conversion_error(
+                f'"{server}" is an ordinary server. Choose a new signed receiver. '
+                "Nothing was written.",
+                3,
+            )
+        _conversion_error(f'There is no signed receiver named "{server}". Nothing was written.', 3)
+    registration = DoorRegistration.from_declaration(door, settings.mcp.public_url)
+    if registration is None or not door.agents:
+        _conversion_error(
+            f'The signed receiver "{server}" is unavailable for Space conversion. '
+            "Check its registration. Nothing was written.",
+            3,
+        )
+    if registration not in eligible_door_registrations(settings):
+        _conversion_error(
+            f'The registered address for "{server}" conflicts with another connection. '
+            "Nothing was written.",
+            3,
+        )
+
+
+def _convert_document(
+    doc: Mapping[str, object], server: str
+) -> tuple[dict[str, object], int, int, int]:
+    try:
+        checked = load_yaml_spaces_doc(doc, strict_repo_ids=False)
+        specs = spaces_of(checked.policy)
+    except ValueError as err:
+        _conversion_error(f"The Spaces file has a problem: {err}. Nothing was written.", 3)
+
+    result = dict(doc)
+    old_count = moved_count = added_count = 0
+    if doc.get(_SPACES_KEY) is not None:
+        # The compiler has checked the mapping and retained its traversal order.
+        original = cast("Mapping[object, Mapping[str, object]]", doc[_SPACES_KEY])
+        converted_spaces: dict[object, dict[str, object]] = {}
+        for (key, raw_space), spec in zip(original.items(), specs.values(), strict=True):
+            try:
+                converted_spaces[key] = convert_space(
+                    spec.name, raw_space, server=server, blocks=spec.server_settings
+                )
+            except ValueError as err:
+                _conversion_error(str(err), 3)
+            old = spec.carried_settings
+            if old:
+                old_count += 1
+            if carried_added_or_changed(
+                {"meetings": [], "drive": {}, "integrations": []},
+                {key: value for key, value in old.items() if value is not None},
+            ):
+                moved_count += 1
+                if server not in spec.mcp_servers:
+                    added_count += 1
+        result[_SPACES_KEY] = converted_spaces
+
+    try:
+        load_yaml_spaces_doc(result, strict_repo_ids=False)
+    except ValueError as err:
+        _conversion_error(f"The Spaces file has a problem: {err}. Nothing was written.", 3)
+    return result, old_count, moved_count, added_count
+
+
+def _publish_conversion(output: Path, data: bytes) -> None:
+    fd, temporary = tempfile.mkstemp(dir=output.parent)
+    published = False
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+        try:
+            os.link(temporary, output)
+        except FileExistsError:
+            _conversion_error(
+                f"{output} already exists. Choose another output file. Nothing was written.", 3
+            )
+        published = True
+    finally:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            if published:
+                _conversion_error(
+                    f"Wrote {output}. Could not remove the temporary file {temporary}. "
+                    "No policy was changed.",
+                    1,
+                )
+            # Keep the original refusal or I/O error when publication also failed.
+
+
+def _write_all(stream: BinaryIO, data: bytes) -> None:
+    remaining = memoryview(data)
+    while remaining:
+        written = stream.write(remaining)
+        if not written:
+            raise OSError("stdout write made no progress")
+        remaining = remaining[written:]
+    stream.flush()
+
+
+@spaces_app.command("convert")
+def spaces_convert_command(
+    ctx: typer.Context,
+    path: Annotated[str, _CONVERSION_FILE],
+    server: Annotated[list[str], _SERVER],
+    output: Annotated[str | None, _CONVERSION_OUTPUT] = None,
+) -> None:
+    """Move old Space settings to one signed receiver. Changes no policy."""
+    if len(server) != 1 or not server[0].strip():
+        raise typer.BadParameter(
+            "Give --server exactly once with the signed receiver's name.", param_hint="--server"
+        )
+    selector = cast("TenantSelector", ctx.obj)
+    if selector.tenant_id is not None or selector.guild_id is not None:
+        ctx.fail("Conversion reads a file. Leave out --tenant and --guild.")
+    name = server[0]
+    try:
+        settings = load_settings()
+    except (OSError, ValueError, ProviderRuntimeConfigurationError):
+        _conversion_error(
+            "Cannot load the server settings. Check the configuration. Nothing was written.", 1
+        )
+    _conversion_server(settings, name)
+    source = Path(path)
+    try:
+        doc = _read(source, encoding="utf-8")
+    except SpacesRefused as err:
+        _conversion_error(str(err), 1 if isinstance(err.__cause__, OSError) else 3)
+    except UnicodeDecodeError:
+        _conversion_error(
+            f"Cannot read {source}: the file is not valid UTF-8. Nothing was changed.", 1
+        )
+    converted, old_count, moved_count, added_count = _convert_document(doc, name)
+    try:
+        data = yaml.safe_dump(converted, sort_keys=False, allow_unicode=False).encode("utf-8")
+    except (yaml.YAMLError, UnicodeError):
+        _conversion_error("Cannot write the converted Spaces file. Nothing was written.", 1)
+    try:
+        yaml.load(data, Loader=_EachKeyOnce)
+    except yaml.YAMLError:
+        _conversion_error(
+            "The Spaces file has a problem: the converted YAML could not be read back. "
+            "Nothing was written.",
+            3,
+        )
+
+    destination = None if output is None else Path(output)
+    if destination is None:
+        stdout = sys.stdout.buffer
+        try:
+            _write_all(stdout, data)
+        except OSError:
+            # A second failed flush during interpreter shutdown would replace the exit code.
+            with suppress(OSError):
+                stdout.close()
+            _conversion_error("Cannot write the converted Spaces file to stdout.", 1)
+    else:
+        try:
+            _publish_conversion(destination, data)
+        except OSError as err:
+            _conversion_error(
+                f"Cannot write {destination}: {err.strerror}. Nothing was written.", 1
+            )
+
+    if moved_count:
+        spaces = "Space" if moved_count == 1 else "Spaces"
+        status = (
+            f'Moved old settings into "{name}" in {moved_count} {spaces}. No policy was changed.'
+        )
+    elif old_count:
+        status = "Removed empty old settings. No server was added. No policy was changed."
+    else:
+        status = "No old settings were found. No policy was changed."
+    if destination is not None:
+        status = f"Wrote {destination}. {status}"
+    typer.echo(status, err=destination is None)
+    if added_count:
+        spaces = "Space" if added_count == 1 else "Spaces"
+        check_path = "FILE" if destination is None else str(destination)
+        typer.echo(
+            f'Added "{name}" to {added_count} {spaces}. '
+            f"Review these attachments with `daimon spaces check {check_path}`.",
+            err=destination is None,
+        )
 
 
 @spaces_app.command("check")
@@ -1257,7 +1539,7 @@ def spaces_check_command(
 ) -> None:
     """Say what apply would change, and who would reach more or less. Changes nothing.
     Exits 3 when apply would refuse."""
-    console = Console()
+    console = Console(emoji=False, highlight=False, soft_wrap=True)
     code = 0
 
     async def run() -> None:
@@ -1289,7 +1571,7 @@ def spaces_apply_command(
     guild: Annotated[str | None, GUILD_OPTION] = None,
 ) -> None:
     """Store the file's Spaces as the next access settings revision."""
-    console = Console()
+    console = Console(emoji=False, highlight=False, soft_wrap=True)
 
     async def run() -> None:
         settings = load_settings()
@@ -1318,7 +1600,7 @@ def spaces_export_command(
     guild: Annotated[str | None, GUILD_OPTION] = None,
 ) -> None:
     """Write the stored Spaces as a Spaces file that check and apply read."""
-    console = Console()
+    console = Console(emoji=False, highlight=False, soft_wrap=True)
 
     async def run() -> None:
         async with build_runtime(load_settings()) as rt:
@@ -1326,9 +1608,9 @@ def spaces_export_command(
                 sessions=rt.sessionmaker, selector=_selector(ctx, tenant, guild)
             )
         if output is None:
-            console.print(text, markup=False, highlight=False, end="")
+            sys.stdout.write(text)
         else:
             output.write_text(text)
-            console.print(f"Wrote {output}.", markup=False, highlight=False)
+            sys.stdout.write(f"Wrote {output}.\n")
 
     run_cli(run(), console=console)

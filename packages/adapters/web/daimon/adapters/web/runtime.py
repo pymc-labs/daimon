@@ -14,7 +14,6 @@ import httpx
 import structlog
 from anthropic import AsyncAnthropic
 from cryptography.fernet import MultiFernet
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from daimon.adapters.web.card_listener import NoticeListener
 from daimon.adapters.web.directory import AgentDirectory
 from daimon.adapters.web.single_process import hold_web_process_lock
@@ -33,8 +32,8 @@ from daimon.core.defaults.loader import (
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.legacy_workspace import open_legacy_client
 from daimon.core.ma_resolver import ResolverCache, new_resolver_cache
+from daimon.core.mcp_identity import IdentitySigner, identity_signer
 from daimon.core.mcp_tool_listing import McpToolLister
-from daimon.core.node_exchange import node_identity_key
 from daimon.core.ops_events import drain_ops_events
 from daimon.core.scope import DeploymentDefault
 from daimon.core.specs import AgentSpec
@@ -89,13 +88,19 @@ class WebRuntime:
     # When skill versions were made, for the agent GitHub panel.
     github_version_times: VersionTimeCache = field(default_factory=VersionTimeCache)
     # Signs who a chat sign-in is, for node token exchanges; None where no node is set.
-    identity_key: Ed25519PrivateKey | None = None
+    identity_signer: IdentitySigner | None = None
     # (person, node kind) whose exchange failed: until when it is not tried again, and why.
     exchange_held: dict[tuple[uuid.UUID, str], tuple[datetime, NodeAccessProblem]] = field(
         default_factory=_no_holds
     )
     # Artifact page calls, on a small pool of their own so a busy page never starves chat.
     page_sessionmaker: async_sessionmaker[AsyncSession] | None = None
+
+    def __post_init__(self) -> None:
+        if self.identity_signer is not None and (
+            self.identity_signer.door_names != self.settings.mcp_identity.door_names
+        ):
+            raise ValueError("identity signer belongs to different settings")
 
     @property
     def pages_db(self) -> async_sessionmaker[AsyncSession]:
@@ -119,6 +124,7 @@ async def build_runtime(settings: Settings) -> AsyncIterator[WebRuntime]:
     """Open the database and HTTP client, and build the runtime around them."""
     if settings.web is None:
         raise ValueError("Web runtime requires configured web settings")
+    _ = settings.mcp_identity.ordinary_servers
     web = settings.web
     keys = tuple(k.get_secret_value() for k in settings.crypto.keys)
     engine = build_engine(
@@ -182,7 +188,9 @@ async def build_runtime(settings: Settings) -> AsyncIterator[WebRuntime]:
                     deployment_default=deployment_default,
                     skill_descriptions=load_skill_descriptions(settings.defaults_root / "skills"),
                     agent_templates=load_agent_templates(settings.defaults_root / "agents"),
-                    identity_key=node_identity_key(settings),
+                    identity_signer=identity_signer(settings.mcp_identity)
+                    if web.nodes.configured()
+                    else None,
                     page_sessionmaker=page_sessionmaker,
                 )
             finally:

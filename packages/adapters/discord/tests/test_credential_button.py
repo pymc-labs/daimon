@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 import daimon.adapters.discord.credential_button as credential_button_mod
 import discord
 import httpx
+import pytest
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.discord.credential_button import CredentialRequestButton
@@ -20,6 +21,7 @@ from daimon.adapters.discord.credential_modals import (
     EnvFileModal,
     McpCredentialModal,
 )
+from daimon.core.config import DoorServer, McpIdentitySettings
 from daimon.core.credential_requests import (
     ENV_FILE_TARGET,
     build_button_label,
@@ -47,6 +49,7 @@ from daimon.testing.ma_models import ma_agent
 from daimon.testing.turn_fakes import deps_for
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic, list_response
 from pydantic import SecretStr
+from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -576,8 +579,10 @@ async def test_wrong_requester_click_does_not_edit() -> None:
 # --- callback (mcp_oauth kind): a private sign-in link, no modal ------------------
 
 
+@pytest.mark.parametrize("reserved", [False, True])
 async def test_callback_mcp_oauth_kind_spends_the_request_and_sends_a_private_sign_in_link(
     db_session_factory: async_sessionmaker[AsyncSession],
+    reserved: bool,
 ) -> None:
     """The OAuth card's click opens no modal: the request is spent atomically,
     a flow row is minted and only the requester gets the start link."""
@@ -609,7 +614,21 @@ async def test_callback_mcp_oauth_kind_spends_the_request_and_sends_a_private_si
         anthropic=build_fake_anthropic(lambda _r: list_response(agents)),
         sessionmaker=db_session_factory,
         settings=SimpleNamespace(
-            mcp=SimpleNamespace(app_root_url="https://d.example", jwt_secret=SecretStr("s" * 32))
+            mcp=SimpleNamespace(app_root_url="https://d.example", jwt_secret=SecretStr("s" * 32)),
+            mcp_identity=McpIdentitySettings(
+                servers=[
+                    DoorServer(
+                        name="notion",
+                        url="https://mcp.notion.com/mcp",
+                        issuer="daimon",
+                        audience="notion",
+                        workspaces=["discord:1"],
+                        door={"tools": []},
+                    )
+                ]
+                if reserved
+                else []
+            ),
         ),
         turn_deps=replace(deps_for(None, None), fernet=make_fernet()),
     )
@@ -626,6 +645,16 @@ async def test_callback_mcp_oauth_kind_spends_the_request_and_sends_a_private_si
     kwargs = interaction.followup.send.call_args.kwargs
     assert kwargs["ephemeral"] is True, "the link is for the requester alone"
     view = kwargs["view"]
+    if reserved:
+        assert "This connection isn’t ready yet. Nothing was changed." in "\n".join(
+            component_text(view.to_components())
+        )
+        async with db_session_factory() as session:
+            spent = await peek_credential_request(session, token=token)
+            flows = await session.scalar(text("SELECT count(*) FROM mcp_oauth_flows"))
+        assert spent is not None and spent.used_at is None
+        assert flows == 0
+        return
     button = next(c for c in view.walk_children() if isinstance(c, discord.ui.Button))
     assert button.url is not None and button.url.startswith(
         "https://d.example/oauth/mcp/start?state="

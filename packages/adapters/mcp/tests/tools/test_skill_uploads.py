@@ -13,8 +13,9 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import anthropic
 import httpx
@@ -32,12 +33,13 @@ from daimon.adapters.mcp.tools.skill_uploads import (
     AddSkillResult,
     _add_skill_impl,  # pyright: ignore[reportPrivateUsage]
 )
+from daimon.core import mcp_identity
 from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
-from daimon.core.config import SignedIdentityServer
+from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.defaults.metadata import tenant_scoped_display_title
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_identity import relay_url
+from daimon.core.mcp_identity import identity_signer, relay_url
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.session_snapshot import SessionSnapshot, desired_snapshot
 from daimon.core.skills.ingest import bundle_from_markdown
@@ -60,6 +62,7 @@ from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.mcp_skills import SkillsServer, skill_md
 from daimon.testing.settings_mock import mock_settings
+from daimon.testing.wire import compare_wire
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import (
     FakeMAState,
@@ -74,6 +77,8 @@ from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
 from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from ..test_identity_relay_callers import fixed_row_ids
 
 ROOM = "111111111111111111"
 USER = "444444444444444444"
@@ -109,7 +114,12 @@ class _World:
         )
 
 
-async def _world(factory: async_sessionmaker[AsyncSession], *, managed: bool = False) -> _World:
+async def _world(
+    factory: async_sessionmaker[AsyncSession],
+    *,
+    managed: bool = False,
+    identity: McpIdentitySettings | None = None,
+) -> _World:
     async with factory.begin() as session:
         tenant = await make_tenant(session)
         account = await make_account(session, tenant=tenant)
@@ -173,14 +183,14 @@ async def _world(factory: async_sessionmaker[AsyncSession], *, managed: bool = F
     settings.mcp.app_root_url = "https://daimon.example"
     settings.mcp.jwt_secret = SecretStr("proxy-secret")
     settings.microsoft_accounts.configured = False
-    settings.mcp_identity.signing_key = None
-    settings.mcp_identity.servers = []
+    settings.mcp_identity = identity or McpIdentitySettings()
     runtime = McpRuntime(
         session_factory=factory,
         client=build_fake_anthropic(
             combine_handlers(skills_handler, sessions_handler, make_fake_ma_handler(state))
         ),
         settings=settings,  # type: ignore[arg-type]
+        identity_signer=identity_signer(settings.mcp_identity),
         deployment_default=DeploymentDefault(),
         fernet=make_fernet(),
     )
@@ -231,9 +241,10 @@ async def _chat_turn(
     live: bool = True,
     responder: str = "agent_helper",
     channel: str | None = None,
+    now: datetime | None = None,
 ) -> tuple[AuthIdentity, str]:
     """A Discord chat turn in ROOM: its caller and verified origin, with a live session."""
-    now = datetime.now(UTC)
+    now = now or datetime.now(UTC)
     async with world.runtime.session_factory.begin() as session:
         origin = await create_origin(
             session,
@@ -1442,6 +1453,13 @@ async def test_a_repo_skill_uses_the_agents_app_grant_for_an_admin(
 
 
 _MCP_URL = "https://skills.example.com/mcp"
+SIGNED_SKILL_WIRE = [
+    json.loads(line)
+    for line in Path(__file__)
+    .parent.parent.joinpath("signed_skill_fetch_wire.jsonl")
+    .read_text()
+    .splitlines()
+]
 
 
 async def _mcp_world(
@@ -1450,9 +1468,10 @@ async def _mcp_world(
     *,
     url: str = _MCP_URL,
     token: str | None = "tok-1",
+    identity: McpIdentitySettings | None = None,
 ) -> tuple[_World, SkillsServer]:
     """`helper` with one MCP server, `docs`, that serves `triage`; reads go to the stub."""
-    world = await _world(factory)
+    world = await _world(factory, identity=identity)
     servers = ma_agent(mcp_servers=[{"type": "url", "name": "docs", "url": url}]).mcp_servers
     world.state.agents["agent_helper"]["mcp_servers"] = [
         server.model_dump(mode="json") for server in servers
@@ -1608,11 +1627,15 @@ async def test_a_server_that_signs_people_in_is_not_read(
     assert server.requests == [], "the server is not asked"
 
 
+@pytest.mark.usefixtures(fixed_row_ids.__name__)
+@pytest.mark.parametrize("mixed", [False, True])
 async def test_a_relay_server_is_asked_for_the_person_and_the_channel(
-    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    mixed: bool,
 ) -> None:
     """Behind the identity relay, the signed token names who asked and where."""
-    key = Ed25519PrivateKey.generate()
+    key = Ed25519PrivateKey.from_private_bytes(b"\x01" * 32)
     pem = key.private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
     ).decode()
@@ -1623,21 +1646,110 @@ async def test_a_relay_server_is_asked_for_the_person_and_the_channel(
         audience="tickets",
     )
     public_url = "https://daimon.example.com/mcp"
+    entries = [
+        tickets.model_dump(),
+        *(
+            [
+                {
+                    "name": "orchard-ledger",
+                    "url": "https://orchard.example/mcp",
+                    "issuer": "daimon",
+                    "audience": "orchard-ledger",
+                    "workspaces": ["discord:1"],
+                    "door": {"tools": []},
+                }
+            ]
+            if mixed
+            else []
+        ),
+    ]
     world, server = await _mcp_world(
-        db_session_factory, monkeypatch, url=relay_url(public_url, "tickets"), token=None
+        db_session_factory,
+        monkeypatch,
+        url=relay_url(public_url, "tickets"),
+        token=None,
+        identity=McpIdentitySettings.model_validate(
+            {"signing_key": SecretStr(pem), "servers": entries}
+        ),
     )
+    server.expected_wire = SIGNED_SKILL_WIRE
     settings = world.runtime.settings
     settings.mcp.public_url = public_url
-    settings.mcp_identity.signing_key = SecretStr(pem)
-    settings.mcp_identity.servers = [tickets]
-    auth, origin = await _chat_turn(world, channel=ROOM)
+    fixed_now = datetime(2027, 1, 1, tzinfo=UTC)
+    auth, origin = await _chat_turn(world, channel=ROOM, now=fixed_now)
 
-    await _mcp_add(world, auth, origin, "triage")
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now
 
-    token = server.requests[0][2]["authorization"].removeprefix("Bearer ")
-    claims = jwt.decode(token, key.public_key(), algorithms=["EdDSA"], audience="tickets")
+    with (
+        patch.object(skill_uploads, "datetime", Clock),
+        patch("daimon.adapters.mcp.tools._channel_policy.datetime", Clock),
+        patch.object(jwt.api_jwt, "datetime", Clock),
+        patch.object(mcp_identity.uuid, "uuid4", return_value=uuid.UUID(int=42)),
+    ):
+        await _mcp_add(world, auth, origin, "triage")
+    assert len(server.raw_requests) == len(SIGNED_SKILL_WIRE), "the complete signed fetch"
+    for request, response, recorded in zip(
+        server.raw_requests, server.raw_responses, SIGNED_SKILL_WIRE, strict=True
+    ):
+        compare_wire(request, recorded, response=response)
+
+    authorizations = [request.headers["authorization"] for request in server.raw_requests]
+    assert len(authorizations) == len(server.requests) == 4 and len(set(authorizations)) == 1, (
+        "one signed token is reused through discovery, listing and resource reads"
+    )
+    token = authorizations[0].removeprefix("Bearer ")
+    with patch.object(jwt.api_jwt, "datetime", Clock):
+        claims = jwt.decode(token, key.public_key(), algorithms=["EdDSA"], audience="tickets")
     assert claims["sub"] == f"discord:{USER}", "the token names the person asking"
     assert claims["channel"] == ROOM, "and the channel they asked in"
     assert claims["agent"] == str(
         derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id="agent_helper")
     ), "and the agent the skill is for"
+
+
+async def test_skill_fetch_cannot_sign_a_forced_reserved_audience(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = Ed25519PrivateKey.from_private_bytes(b"\x01" * 32)
+    pem = key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    ).decode()
+    public_url = "https://daimon.example.com/mcp"
+    identity = McpIdentitySettings.model_validate(
+        {
+            "signing_key": SecretStr(pem),
+            "servers": [
+                {
+                    "name": "tickets",
+                    "url": "https://tickets.example.com/mcp",
+                    "issuer": "daimon",
+                    "audience": "tickets",
+                },
+                {
+                    "name": "orchard-ledger",
+                    "url": "https://orchard.example/mcp",
+                    "issuer": "daimon",
+                    "audience": "orchard-ledger",
+                    "workspaces": ["discord:1"],
+                    "door": {"tools": []},
+                },
+            ],
+        }
+    )
+    world, server = await _mcp_world(
+        db_session_factory,
+        monkeypatch,
+        url=relay_url(public_url, "tickets"),
+        token=None,
+        identity=identity,
+    )
+    world.runtime.settings.mcp.public_url = public_url
+    auth, origin = await _chat_turn(world, channel=ROOM)
+    forced = identity.ordinary_servers[0].model_copy(update={"audience": "orchard-ledger"})
+    monkeypatch.setattr(McpIdentitySettings, "ordinary_servers", property(lambda _self: (forced,)))
+    with pytest.raises(ToolError, match="cannot sign requests"):
+        await _mcp_add(world, auth, origin, "triage")
+    assert server.requests == []

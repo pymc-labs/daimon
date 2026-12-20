@@ -799,7 +799,30 @@ async def test_discord_drain_stops_a_running_dm_and_never_starts_a_queued_one(
 async def test_discord_move_command_seeds_and_runs_a_real_private_turn(
     db_session, db_session_factory, denied
 ):
-    tenant, deps, admission, sent, streams, created = await _setup(db_session, db_session_factory)
+    from daimon.testing.turn_fakes import read_running_origin
+
+    async def observe():
+        row = await read_running_origin(db_session_factory, tenant.id, "discord")
+        assert (row.direct_mention_message_id, row.lease_holder, row.door_release_revision) == (
+            None,
+            None,
+            None,
+        ), "a slash command's private conversation supplies no gateway evidence"
+        async with db_session_factory() as evidence_db:
+            assert (
+                await evidence_db.scalar(
+                    sql_text(
+                        "SELECT direct_mention_user_id IS NULL AND door_release_evidence IS NULL "
+                        "FROM turn_origins WHERE id = :id"
+                    ),
+                    {"id": row.id},
+                )
+                is True
+            )
+
+    tenant, deps, admission, sent, streams, created = await _setup(
+        db_session, db_session_factory, on_event=observe
+    )
     if denied:
         async with db_session_factory.begin() as session:
             await set_access_policy(
@@ -1200,11 +1223,29 @@ async def test_slack_real_turn_registers_destination_for_leak_guard_and_cleans_o
         create_slack_turn_context,
         get_slack_turn_channels,
     )
+    from daimon.testing.turn_fakes import read_running_origin
     from fastmcp.exceptions import ToolError
 
     observed = []
 
     async def observe():
+        row = await read_running_origin(db_session_factory, tenant.id, "slack")
+        assert (row.direct_mention_message_id, row.lease_holder, row.door_release_revision) == (
+            None,
+            None,
+            None,
+        ), "a private reply cannot borrow gateway evidence"
+        async with db_session_factory() as evidence_db:
+            assert (
+                await evidence_db.scalar(
+                    sql_text(
+                        "SELECT direct_mention_user_id IS NULL AND door_release_evidence IS NULL "
+                        "FROM turn_origins WHERE id = :id"
+                    ),
+                    {"id": row.id},
+                )
+                is True
+            )
         runtime = MagicMock(session_factory=db_session_factory)
         async with db_session_factory() as session:
             context_id = await session.scalar(

@@ -524,6 +524,12 @@ async def test_selfhosted_opening_uses_text_title_without_touching_anthropic(
         patch("daimon.adapters.discord.bot.admit", AsyncMock(return_value=admission)),
         patch("daimon.adapters.discord.bot.bind_session", AsyncMock(side_effect=refused)) as bind,
         patch.object(bot, "_wait_for_orphan_recovery", AsyncMock()),
+        # The refusal copy names the previous agent from the team's records, which
+        # a self-hosted reply reads on purpose; only the opening's naming is under test.
+        patch(
+            "daimon.adapters.discord.bot._resolve_agent_display_name",
+            AsyncMock(return_value="the previous agent"),
+        ),
         patch.object(bot, "_place_value", wraps=bot._place_value) as read,  # pyright: ignore[reportPrivateUsage]
     ):
         await bot._orchestrate_observed(message, "12345", tenant.id)  # pyright: ignore[reportPrivateUsage]

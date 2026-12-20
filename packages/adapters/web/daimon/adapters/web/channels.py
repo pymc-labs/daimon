@@ -137,6 +137,9 @@ class BudgetJson(BaseModel):
 class SpendJson(BaseModel):
     month_usd: float
     last_30_days_usd: float
+    month_estimated: bool = False
+    last_30_days_estimated: bool = False
+    """Whether the month's, or the 30 days', spend holds an estimate."""
 
 
 class PathNodeJson(BaseModel):
@@ -316,7 +319,10 @@ def channel_json(row: ChannelRow, *, figures: bool, name: str | None = None) -> 
         tags=list(row.tags),
         budget=_budget(row.budget) if figures else None,
         spend=SpendJson(
-            month_usd=_usd(row.spend.month_usd), last_30_days_usd=_usd(row.spend.recent_usd)
+            month_usd=_usd(row.spend.month_usd),
+            last_30_days_usd=_usd(row.spend.recent_usd),
+            month_estimated=row.spend.month_estimated,
+            last_30_days_estimated=row.spend.recent_estimated,
         )
         if figures
         else None,

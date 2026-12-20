@@ -40,6 +40,7 @@ from daimon.adapters.slack.credential_requests import (
 )
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core import credential_flow, credential_submit
+from daimon.core.config import DoorServer, McpIdentitySettings
 from daimon.core.credential_requests import (
     ENV_FILE_TARGET,
     mint_request_token,
@@ -1252,6 +1253,7 @@ async def _run_mcp_submission(
     agent_gone_after_write: bool = False,
     mcp_server_url: str | None = _MCP_SERVER_URL,
     posted_message_id: str | None = _MESSAGE_TS,
+    reserved: bool = False,
 ) -> tuple[uuid.UUID, str]:
     """Seed a live mcp request and run it; returns `(tenant_id, token)`."""
     tenant_id, fernet_key = await _seed_team(db_session)
@@ -1262,7 +1264,7 @@ async def _run_mcp_submission(
         db_session,
         tenant_id=tenant_id,
         kind="mcp",
-        target="my-server",
+        target="orchard-ledger" if reserved else "my-server",
         mcp_server_url=mcp_server_url,
         agent_id=agent_id,
         posted_message_id=posted_message_id,
@@ -1287,6 +1289,19 @@ async def _run_mcp_submission(
     runtime = replace(
         runtime, turn_deps=replace(runtime.turn_deps, fernet=build_multifernet((fernet_key,)))
     )
+    if reserved:
+        runtime.settings.mcp_identity = McpIdentitySettings(
+            servers=[
+                DoorServer(
+                    name="orchard-ledger",
+                    url="https://orchard.example/mcp",
+                    issuer="daimon",
+                    audience="orchard-ledger",
+                    workspaces=["discord:1"],
+                    door={"tools": []},
+                )
+            ]
+        )
     await run_mcp_credential_submission(
         runtime,
         team_id=_TEAM_ID,
@@ -1298,6 +1313,26 @@ async def _run_mcp_submission(
         dispatch_continuations=_noop_dispatch,
     )
     return tenant_id, token
+
+
+async def test_mcp_submission_issued_before_a_name_was_reserved_saves_nothing(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    tenant_id, token = await _run_mcp_submission(db_session, db_session_factory, reserved=True)
+    async with db_session_factory() as session:
+        row = await peek_credential_request(session, token=token)
+        stored = (
+            await session.execute(text("SELECT count(*) FROM agent_mcp_credentials"))
+        ).scalar_one()
+    assert row is not None and row.used_at is None
+    assert stored == 0
+    assert _ephemeral_texts(fake_slack_web_client) == [
+        "This connection isn’t ready yet. Nothing was changed."
+    ]
+    assert _chat_updates(fake_slack_web_client) == []
+    assert await _pending_continuations(db_session_factory, tenant_id=tenant_id) == []
 
 
 async def test_mcp_missing_server_url_records_write_failed_rather_than_staying_pending(

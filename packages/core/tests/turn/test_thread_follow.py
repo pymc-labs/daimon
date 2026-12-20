@@ -101,11 +101,14 @@ async def test_never_toward_a_provider_that_cant_run_here(prefer):
     assert await follow(("anthropic", None), enabled=("anthropic", "openai")) is None
 
 
-async def test_never_toward_a_self_hosted_model(prefer):
+async def test_toward_a_self_hosted_model_where_the_harness_runs(prefer):
+    """A conversation that already ran moves onto self-hosted as onto any provider."""
     from mux.profiles.selfhosted import LOOP
 
-    prefer(LOOP.provider)
+    prefer(LOOP.provider, "gateway/model-a")
     assert await follow(("anthropic", None)) is None
+    moved = await follow(("anthropic", None), enabled=(*ALL, LOOP.provider))
+    assert moved == admission.ThreadFollow("moved", LOOP.provider, "gateway/model-a")
 
 
 async def test_release_now_moves_only_from_the_generation_it_read():

@@ -26,6 +26,7 @@ from daimon.core.stores.domain import Role
 from fastmcp.exceptions import ToolError
 from pydantic import SecretStr
 from slack_sdk.web.async_client import AsyncWebClient
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..harness import auth_identity
 
@@ -358,6 +359,55 @@ async def test_require_dm_grant_when_the_senders_list_leaves_the_person_out_refu
         await require_dm_grant(runtime, auth, recipient_id="9", groups=unknown)
     with pytest.raises(ToolError, match="may not send"):
         await require_dm_grant(runtime, auth, recipient_id="9", groups=member_roles(["other"]))
+
+
+@pytest.mark.parametrize("keyed", [False, True], ids=["keyless", "keyed"])
+async def test_a_self_hosted_reply_sends_dms_under_its_agents_grant(
+    sessionmaker: async_sessionmaker[AsyncSession], keyed: bool
+) -> None:
+    """With a key the sending agent may be a Claude record; without one, a Daimon record."""
+    from daimon.adapters.mcp.tools._channel_policy import require_dm_grant
+    from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER, without_anthropic
+    from daimon.core.defaults.owned import owned_scope
+    from daimon.core.dm_access import groups_by_members
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.stores import dm_access
+    from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+    from daimon.testing.factories import make_tenant
+    from daimon.testing.ma_models import ma_agent
+    from mux.contracts.ids import ModelRef
+    from mux.contracts.resources import AgentSpec
+    from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
+
+    async with sessionmaker.begin() as session:
+        tenant = await make_tenant(session, workspace_id="111")
+        await dm_access.set_grant(
+            session, tenant_id=tenant.id, agent_name="ada", who="listed",
+            user_ids=["123"], group_ids=[], set_by=None, now=datetime(2026, 1, 1, tzinfo=UTC),
+        )  # fmt: skip
+    router = MARouter()
+    if keyed:
+        agent_id = "agent_ada"
+        ada = ma_agent(id=agent_id, name="ada", tenant_id=tenant.id)
+        router.add_agent_list(ada)
+        router.add_agent(ada)
+    else:
+        spec = AgentSpec(name="ada", model=ModelRef(provider="selfhosted", id="gateway/m"))
+        record = await SelfHostedAgents(sessionmaker).create(
+            owned_scope(tenant.id, None), spec, key="ada"
+        )
+        agent_id = record.ref.id
+    client = build_fake_anthropic(router.dispatch)
+    if not keyed:
+        client.api_key = ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+    runtime, auth = runtime_and_auth()
+    runtime = replace(runtime, session_factory=sessionmaker, client=client)
+    derived = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_id)
+    auth = replace(auth, tenant_id=tenant.id, chat_agent_id=derived, anthropic_disabled=True)
+    with without_anthropic():
+        await require_dm_grant(runtime, auth, recipient_id="123", groups=groups_by_members(None))
+        with pytest.raises(ToolError, match="may not send"):
+            await require_dm_grant(runtime, auth, recipient_id="9", groups=groups_by_members(None))
 
 
 @pytest.mark.parametrize(

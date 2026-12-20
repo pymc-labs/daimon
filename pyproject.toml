@@ -242,7 +242,8 @@ ignore_imports = [
     "daimon.core.** -> mux.drivers.selfhosted.wire",
     # Generic names (`segment`, `usage`) that stay on their submodule.
     "daimon.core.turn.selfhosted_deployment -> mux.drivers.selfhosted.events",
-    "daimon.core.turn.selfhosted_deployment -> mux.drivers.selfhosted.normalize",
+    "daimon.core.turn.selfhosted_late_usage -> mux.drivers.selfhosted.events",
+    "daimon.core.selfhosted_usage -> mux.drivers.selfhosted.normalize",
     # The Gemini records-row contract, for the storage backends that implement it.
     "daimon.core.turn.gemini_state -> mux.drivers.gemini.storage",
     "daimon.core.turn.gemini_retention -> mux.drivers.gemini.storage",
@@ -277,7 +278,7 @@ dev = [
     "pre-commit>=4.0",
     "fastmcp>=3.2.4",
     "pyjwt>=2.12.1",
-    # The checks package, which the example servers' test replays the recorded examples through.
+    # The checks package, which the example servers' test replays the contract's examples through.
     "daimon-door",
     "msal>=1.39.0",
     "google-cloud-secret-manager>=2.25.0",

@@ -98,8 +98,8 @@ const curve = (total: number, days: number): { key: string; name: null; usd: num
 const ap = (value: ChannelApprovals["value"], source: ChannelApprovals["source"], own: ChannelApprovals["own"] = null): ChannelApprovals =>
   ({ available: true, own, value, source, editable: true })
 const PIN_CHOICES: ChannelSettings["pin_choices"] = [
-  { value: "openai:gpt-6-luna", label: "GPT-6 Luna", provider: "openai", price: "~$0.10 input / $0.50 output per million tokens" },
-  { value: "openai:gpt-6-astra", label: "GPT-6 Astra", provider: "openai", price: "~$10.00 input / $50.00 output per million tokens" },
+  { value: "openai:gpt-6-luna", label: "GPT-6 Luna", provider: "openai", group: "OpenAI", price: "~$0.10 input / $0.50 output per million tokens" },
+  { value: "openai:gpt-6-astra", label: "GPT-6 Astra", provider: "openai", group: "OpenAI", price: "~$10.00 input / $50.00 output per million tokens" },
 ]
 const settingsOf = (c: Stored): ChannelSettings => ({
   participation: sw("off", "deployment"),

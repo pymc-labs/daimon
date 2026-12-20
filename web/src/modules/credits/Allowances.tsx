@@ -141,7 +141,7 @@ function Detail({ a }: { a: Allowance }) {
             ? <span key="amount" className="flex items-center gap-2"><Input className="h-8 w-28" inputMode="decimal" aria-label="Amount" value={amount} onChange={(e) => setAmount(e.target.value.replace(/[^\d.]/g, ""))} /><span className="text-muted-foreground">{per.trim()}</span></span>
             : `${usd(a.amount_usd)}${per}`],
           ["Applies to", a.subject.kind === "group" ? `Each of ${a.members} members` : null],
-          ["Used", a.subject.kind === "group" ? null : usd(a.used_usd)],
+          ["Used", a.subject.kind === "group" ? null : usd(a.used_usd, a.used_estimated)],
           ["Agent", a.agent ? <AgentLink key="agent" id={a.agent.id} name={a.agent.name} avatar={a.agent.avatar} /> : "Any agent"],
           ["Expires", a.expires_at ? shortDate(a.expires_at) : "Never"],
         ]} />

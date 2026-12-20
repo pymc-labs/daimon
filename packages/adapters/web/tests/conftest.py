@@ -21,6 +21,7 @@ from daimon.adapters.web.turns import WebTurns
 from daimon.core.billing import BillingConfig
 from daimon.core.config import Settings, WebSettings
 from daimon.core.github_credentials import build_multifernet
+from daimon.core.mcp_identity import IdentitySigner
 from daimon.testing.db import (  # noqa: F401
     db_clean,
     db_committing_engine,
@@ -202,7 +203,11 @@ def web_client() -> WebClientFactory:
                 turns=turns,
                 billing_config=billing_config,
                 stripe=stripe,
-                identity_key=identity_key,
+                identity_signer=IdentitySigner(
+                    identity_key, door_names=settings.mcp_identity.door_names
+                )
+                if identity_key is not None
+                else None,
                 **({"now": now} if now else {}),
             )
             async with httpx.AsyncClient(

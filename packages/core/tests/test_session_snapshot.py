@@ -70,6 +70,7 @@ from daimon.core.session_snapshot import (
 )
 from daimon.core.stores.domain import AgentFileRow
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY, ToolSafetyPolicy
+from pydantic import ValidationError
 
 _snapshot_from_created_session = partial(
     snapshot_from_created_session, env_sha256=None, env_file_id=None
@@ -369,6 +370,66 @@ def test_snapshot_survives_a_json_round_trip() -> None:
     assert fingerprint_identity(restored) == fingerprint_identity(snapshot), (
         "fingerprints computed after a round trip must match, or reload looks like a change"
     )
+
+
+@pytest.fixture
+def door_slot() -> dict[str, object]:
+    return {
+        "name": "item-a",
+        "digest": "digest-1",
+        "local_url": "https://example.org/item-a",
+        "channel_scoped": False,
+        "credential_id": "cred-1",
+        "first_jti": str(uuid.UUID(int=1)),
+    }
+
+
+@pytest.fixture
+def door_slots(door_slot: dict[str, object]) -> list[dict[str, object]]:
+    return [
+        door_slot,
+        {
+            **door_slot,
+            "name": "item b",
+            "local_url": "https://example.org/item-b",
+            "channel_scoped": True,
+            "credential_id": "cred-2",
+            "first_jti": str(uuid.UUID(int=2)),
+        },
+    ]
+
+
+def _receiver_snapshot_fields() -> dict[str, object]:
+    return {
+        **_STORED_BEFORE_ROUTING,
+        "vault_id": "vault-1",
+        "chat_session_id": str(uuid.UUID(int=3)),
+    }
+
+
+def test_door_mount_round_trips_as_creation_facts_only(door_slots: list[dict[str, object]]) -> None:
+    mount = {"relay_vault_id": "vault-2", "slots": door_slots}
+    ordinary = _receiver_snapshot_fields()
+    snapshot = SessionSnapshot.model_validate(
+        {**ordinary, "door_mount": {**mount, "execution_vault_id": None}}
+    )
+    serialized = snapshot.model_dump_json()
+    assert json.loads(serialized) == {**ordinary, "door_mount": mount}, (
+        "retain exact creation facts"
+    )
+    restored = SessionSnapshot.model_validate_json(serialized)
+    assert restored.door_mount is not None, "the reader must retain the mount"
+    assert restored.door_mount.receiver_urls == (
+        "https://example.org/item-a",
+        "https://example.org/item-b",
+    ), "the receiver addresses retain their installation order"
+    with pytest.raises(ValidationError, match="frozen_instance"):
+        restored.door_mount.relay_vault_id = "vault-4"
+    with pytest.raises(ValidationError, match="frozen_instance"):
+        restored.door_mount.slots[0].local_url = "https://example.org/item-c"
+    unmounted = SessionSnapshot.model_validate(ordinary)
+    assert fingerprint_identity(restored) == fingerprint_identity(unmounted), "same identity"
+    assert fingerprint_mutable(restored) == fingerprint_mutable(unmounted), "same mutable state"
 
 
 def test_identity_fingerprint_ignores_handles_and_diagnostics() -> None:
@@ -779,6 +840,69 @@ def test_a_snapshot_recorded_before_dynamic_skills_keeps_its_fingerprint() -> No
     assert fingerprint_identity(loads) != fingerprint_identity(snapshot), "a loadable set counts"
 
 
+@pytest.mark.parametrize(
+    ("target", "field", "value"),
+    [
+        (target, field, value)
+        for target, fields in (
+            ("slot", ("name", "digest", "local_url", "credential_id", "first_jti")),
+            ("mount", ("relay_vault_id", "execution_vault_id")),
+            ("snapshot", ("vault_id",)),
+        )
+        for field in fields
+        for value in ("", " ", " x", "x ", 1)
+    ]
+    + [
+        ("slot", field, value)
+        for field, values in (
+            ("first_jti", (..., "bad-id", "00000000-0000-0000-0000-00000000000A")),
+            ("channel_scoped", (..., 0, 1, "false")),
+            ("expires_at", (100,)),
+        )
+        for value in values
+    ]
+    + [("duplicate", key, ...) for key in ("name", "local_url", "credential_id", "first_jti")]
+    + [
+        ("mount", "slots", []),
+        ("mount", "relay_vault_id", ...),
+        ("mount", "execution_vault_id", "vault-2"),
+        ("mount", "expiry", 100),
+        ("snapshot", "vault_id", None),
+        pytest.param("snapshot", "vault_id", "vault-2", id="ordinary-relay-collision"),
+        ("snapshot", "vault_id", "vault-3"),
+        ("snapshot", "chat_session_id", ...),
+        ("snapshot", "chat_session_id", "bad-id"),
+        ("snapshot", "chat_session_id", "00000000-0000-0000-0000-00000000000A"),
+        ("copied-slot", "credential_id", " "),
+        ("copied-mount", "relay_vault_id", " "),
+    ],
+)
+def test_invalid_door_mount_is_refused(
+    door_slots: list[dict[str, object]], target: str, field: str, value: object
+) -> None:
+    mount = {"relay_vault_id": "vault-2", "execution_vault_id": "vault-3", "slots": door_slots}
+    snapshot = {**_receiver_snapshot_fields(), "door_mount": mount}
+    first, second = door_slots
+    if target.startswith("copied-"):
+        valid = SessionSnapshot.model_validate(snapshot).door_mount
+        assert valid is not None, "validation must retain the mount before copying it"
+        if target == "copied-slot":
+            slot = valid.slots[0].model_copy(update={field: value})
+            mount["slots"] = [slot, valid.slots[1]]
+        else:
+            snapshot["door_mount"] = valid.model_copy(update={field: value})
+    elif target == "duplicate":
+        second[field] = first[field]
+    else:
+        edited = {"slot": first, "mount": mount, "snapshot": snapshot}[target]
+        if value is ...:
+            edited.pop(field)
+        else:
+            edited[field] = value
+    with pytest.raises(ValidationError):
+        SessionSnapshot.model_validate(snapshot)
+
+
 def test_a_snapshot_recorded_with_the_external_flag_still_parses() -> None:
     """Earlier builds recorded `is_external` for someone from another organisation:
     such a row reads as anyone's, so their session is kept and upgraded in place."""
@@ -1108,7 +1232,10 @@ def test_a_snapshot_stored_before_github_routing_hashes_as_it_did() -> None:
         "a direct snapshot is stored exactly as before: no new key"
     )
     assert json.loads(desired.model_dump_json()) == _STORED_BEFORE_ROUTING
-    for snapshot in (stored, desired):
+    explicit_null = SessionSnapshot.model_validate({**_STORED_BEFORE_ROUTING, "door_mount": None})
+    assert json.loads(explicit_null.model_dump_json()) == _STORED_BEFORE_ROUTING, "omit null mounts"
+    for snapshot in (stored, desired, explicit_null):
+        assert snapshot.door_mount is None, "old and explicitly null mounts read as absent"
         assert fingerprint_identity(snapshot) == _IDENTITY_BEFORE_ROUTING
         assert fingerprint_mutable(snapshot) == _MUTABLE_BEFORE_ROUTING
 

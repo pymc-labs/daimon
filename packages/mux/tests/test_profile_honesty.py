@@ -16,6 +16,7 @@ hide behind an unrelated exception.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -694,6 +695,7 @@ class Harness:
         self.events: list[dict[str, Any]] = []
         self.requests: dict[str, dict[str, Any]] = {}
         self.turn: dict[str, Any] = {}
+        self.restored: dict[str, Any] | None = None
 
     def emit(self, type_: str, data: dict[str, Any]) -> None:
         if type_ in ("agent_message", "agent_message_delta"):
@@ -755,6 +757,16 @@ class Harness:
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         body = json.loads(request.content) if request.content else None
+        if path == "/v0/healthz":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "protocol": "daimon-harness/0",
+                    "version": "test",
+                    "capabilities": ["file_parts", "steer", "video", "workspace"],
+                },
+            )
         if path.endswith("/events"):
             session_id = path.split("/")[-2]
             values = [e for e in self.events if e["session_id"] == session_id]
@@ -778,6 +790,14 @@ class Harness:
         if path.endswith("/cancel"):
             self.finish("interrupted")
             return httpx.Response(200, json={"cancelled": True})
+        if path.endswith("/input"):
+            return httpx.Response(202, json={"input_id": body["input_id"], "state": "queued"})
+        if path.endswith("/workspace") and request.method == "GET":
+            archive = {"content_b64": "", "sha256": hashlib.sha256(b"").hexdigest()}
+            return httpx.Response(200, json=archive)
+        if path.endswith("/workspace"):
+            self.restored = body
+            return httpx.Response(200, json={"restored": True})
         if path.endswith("/outputs"):
             output = {"id": "out", "path": "report.txt", "size_bytes": 2, "modified_at": _NOW}
             return httpx.Response(200, json={"outputs": [output], "truncated": False})
@@ -792,6 +812,16 @@ class StaticResource:
 
     async def retrieve(self, scope: Scope, ref: ResourceRef) -> Any:
         return self.value
+
+
+async def _selfhosted_tools(scope: Scope, spec: AgentSpec) -> Any:
+    """Every turn carries one skill bundle."""
+    from types import SimpleNamespace
+
+    from mux.drivers.selfhosted import wire
+
+    skill = wire.InlineSkill(name="probe", files={"SKILL.md": "---\nname: probe\n---\nbody\n"})
+    return SimpleNamespace(mcp_servers=[], skills=[skill])
 
 
 def selfhosted_rig_for(mode: str) -> Callable[[], AbstractAsyncContextManager[Rig]]:
@@ -828,7 +858,8 @@ def selfhosted_rig_for(mode: str) -> Callable[[], AbstractAsyncContextManager[Ri
                 agents=StaticResource(agent),  # type: ignore[arg-type]
                 environments=StaticResource(environment),  # type: ignore[arg-type]
                 authorization=lambda scope, kind, id_: scope == SCOPE,
-                deployment="gpt-6-luna",
+                model="gpt-6-luna",
+                tools_resolver=_selfhosted_tools,
             )
             session = await driver.sessions.create(
                 SCOPE,
@@ -884,6 +915,13 @@ async def _selfhosted_cancel(rig: Rig) -> object:
     return await rig.driver.events.cancel(rig.scope, rig.session, turn_id=sent.turn_id, key="c")
 
 
+async def _selfhosted_steer(rig: Rig) -> object:
+    sent = await _selfhosted_send(rig, MESSAGE)
+    receipt = await rig.driver.events.send(rig.scope, rig.session, (STEER,), key="steer")
+    assert (receipt.status, receipt.turn_id) == ("queued", sent.turn_id), receipt
+    return receipt
+
+
 async def _selfhosted_required_action(rig: Rig) -> object:
     await _selfhosted_send(rig, MESSAGE)
     snapshot = await rig.driver.events.reconcile(rig.scope, rig.session)
@@ -908,9 +946,57 @@ async def _selfhosted_usage(rig: Rig) -> object:
     return observations
 
 
+async def _selfhosted_persistence(rig: Rig) -> object:
+    await _selfhosted_send(rig, MESSAGE)
+    await rig.driver.events.send(rig.scope, rig.session, (MESSAGE,), key="again")
+    assert {body["session_id"] for body in rig.harness.requests.values()} == {rig.session.id}
+    return rig.harness.requests
+
+
+async def _selfhosted_skills(rig: Rig) -> object:
+    await _selfhosted_send(rig, MESSAGE)
+    (body,) = rig.harness.requests.values()
+    assert [skill["name"] for skill in body["skills"]] == ["probe"]
+    return body
+
+
+async def _selfhosted_video(rig: Rig) -> object:
+    """A clip goes out as a file part the model watches."""
+    clip = VideoPart(media_type="video/mp4", data_base64="AAAAGGZ0eXBpc29t")
+    await _selfhosted_send(rig, UserMessage(content=(TextPart(text="watch"), clip)))
+    (body,) = rig.harness.requests.values()
+    assert body["input"][1] == {
+        "type": "file",
+        "media_type": "video/mp4",
+        "filename": "video-1.mp4",
+        "data_b64": "AAAAGGZ0eXBpc29t",
+        "watch": True,
+    }
+    return body
+
+
+async def _selfhosted_workspace(rig: Rig) -> object:
+    """Working files are read from one session and written into a new one."""
+    from mux.contracts.resources import ExportRequirements
+
+    sessions = rig.driver.sessions
+    export = await sessions.export(
+        rig.scope, rig.session, requested=ExportRequirements(), key="export"
+    )
+    spec = await sessions.spec(rig.scope, rig.session)
+    receipt = await sessions.restore(
+        rig.scope, export, spec, accept_losses=frozenset(export.losses), key="successor"
+    )
+    assert receipt.session != rig.session and rig.harness.restored is not None
+    return receipt
+
+
 SELFHOSTED_PROBES: dict[Capability, Probe] = {
+    "thread_workspace_persistence": _selfhosted_persistence,
+    "skills_bundle": _selfhosted_skills,
     "turn_lifecycle": lambda r: _selfhosted_send(r, MESSAGE),
     "cancel": _selfhosted_cancel,
+    "steer": _selfhosted_steer,
     "tool_loop": _selfhosted_tool_loop,
     "required_actions": _selfhosted_required_action,
     "usage_observations": _selfhosted_usage,
@@ -920,6 +1006,8 @@ SELFHOSTED_PROBES: dict[Capability, Probe] = {
     "event_previews": _selfhosted_previews,
     "tool_confirmation": _selfhosted_confirmation,
     "artifacts": _selfhosted_outputs,
+    "video_input": _selfhosted_video,
+    "workspace_export_import": _selfhosted_workspace,
 }
 
 # The rig a profile's probes run against; approval-mode probes pick their own harness.
@@ -934,6 +1022,7 @@ RIG_OVERRIDES: dict[tuple[str, Capability], RigFactory] = {
     ("selfhosted.loop", "required_actions"): selfhosted_rig_for("approval"),
     ("selfhosted.loop", "tool_confirmation"): selfhosted_rig_for("approval"),
     ("selfhosted.loop", "cancel"): selfhosted_rig_for("running"),
+    ("selfhosted.loop", "steer"): selfhosted_rig_for("running"),
 }
 REFUSED: dict[str, dict[Capability, Probe]] = {"anthropic.managed_agents": ANTHROPIC_REFUSED}
 PROBES: dict[str, dict[Capability, Probe]] = {

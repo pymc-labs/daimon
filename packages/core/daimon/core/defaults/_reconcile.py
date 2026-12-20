@@ -256,6 +256,7 @@ async def _reconcile_core(
     dry_run: bool,
     run_preflight: bool,
     public_url: str | None,
+    door_names: frozenset[str],
 ) -> ApplyReport:
     """Shared reconcile spine: load-tree → validate-refs → preflight → passes → sweep.
 
@@ -311,6 +312,7 @@ async def _reconcile_core(
             account_id=account_id,
             dry_run=dry_run,
             public_url=public_url,
+            door_names=door_names,
         )
 
     # Pre-flight: verify MA accepts every unique agent model before any writes.
@@ -417,6 +419,7 @@ async def _reconcile_core(
                     dry_run=dry_run,
                     account_id=account_id,
                     public_url=public_url,
+                    door_names=door_names,
                     skills_view=skills_view if dry_run else None,
                     sessions=session_factory,
                     agents=agents,
@@ -555,6 +558,7 @@ async def _reconcile_owned(
     account_id: uuid.UUID | None,
     dry_run: bool,
     public_url: str | None,
+    door_names: frozenset[str],
 ) -> ApplyReport:
     """No Anthropic key: seed the environments and agents as Daimon records.
 
@@ -580,6 +584,7 @@ async def _reconcile_owned(
                 dry_run=dry_run,
                 account_id=account_id,
                 public_url=public_url,
+                door_names=door_names,
                 sessions=session_factory,
             ),
             kind="agent",

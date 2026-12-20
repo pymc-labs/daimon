@@ -8,6 +8,7 @@ import pytest
 from daimon.adapters.discord.gating import (
     HintCooldown,
     bot_message_answerable,
+    has_explicit_mention,
     is_participation_candidate,
     is_plain_text_mention_candidate,
     should_process_message,
@@ -31,6 +32,22 @@ HUMAN_ID = "222"
 QA_BOT_ID = "333"
 QA_ADMIN_BOT_ID = "555"
 OTHER_BOT_ID = "444"
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("`foo ```bar``` <@111>`", False),
+        ("``foo ```bar``` <@111>``", False),
+        ("````\n```\n<@111>\n```\n````", False),
+        ("```\n`inline` <@111>\n```", False),
+        ("`foo ```bar```` <@111>", False),
+        ("`foo ```bar``` baz` <@!111>", True),
+        ("```\n`inline`\n``` <@111>", True),
+    ],
+)
+def test_explicit_mention_ignores_mixed_backtick_runs_in_code(content: str, expected: bool) -> None:
+    assert has_explicit_mention(content, 111) is expected, content
 
 
 def test_gate_admits_mentioning_human_in_guild() -> None:

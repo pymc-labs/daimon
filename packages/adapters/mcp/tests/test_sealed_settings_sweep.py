@@ -151,10 +151,6 @@ SWEPT: dict[str, tuple[dict[str, Any], str]] = {
         SEALED_REFUSAL,
     ),
     "set_agent_backend": ({"name": NAME, "backend": "openai"}, SEALED_REFUSAL),
-    "set_agent_helpers": (
-        {"agent_id": AGENT, "helpers": [], "origin_context_id": TURN},
-        "No agent called",
-    ),
     "set_agent_owners": (
         {"agent_id": AGENT, "owner": None, "origin_context_id": TURN},
         SEALED_REFUSAL,
@@ -212,13 +208,10 @@ SWEPT: dict[str, tuple[dict[str, Any], str]] = {
 #: refusal. Each is still a refusal that changes nothing; every other swept tool must say
 #: `SEALED_REFUSAL`.
 OTHER_REFUSAL: dict[str, str] = {
-    "set_agent_helpers": (
-        "the isolation view hides a private channel's own agent from anyone outside it, its owner "
-        "included (`sees_agent` has no owner bypass), so the tool finds no such agent"
-    ),
     "set_setup_target": (
-        "the same hiding: a setup target is chosen among the agents the caller sees, and the tool "
-        "only moves the setup thread of the caller's own open channel"
+        "the isolation view hides a private channel's own agent from anyone outside it, its owner "
+        "included (`sees_agent` has no owner bypass): a setup target is chosen among the agents "
+        "the caller sees, and the tool only moves the setup thread of the caller's own open channel"
     ),
     "set_agent_web_access": (
         "an agent kept to its channel takes no web access change from anyone, inside or out "

@@ -18,7 +18,9 @@ Before you do anything else, unpack the bundle:
 mkdir -p /workspace/bundle && tar --no-same-owner --no-same-permissions -xzf /mnt/session/uploads/bundle.tar.gz -C /workspace/bundle
 ```
 
-The archive is mounted read-only at `/mnt/session/uploads/bundle.tar.gz`.
+The archive is mounted read-only at `/mnt/session/uploads/bundle.tar.gz`. Where your
+files live in a home directory instead, it is `~/uploads/bundle.tar.gz`: use that path,
+extract into `~/bundle`, and read `/workspace/bundle` below as that folder.
 Extracting it first, before reading anything or answering anything, is what
 makes every later step in this session cheap — you are not re-reading the
 tarball on every question. Those two flags are there deliberately: the

@@ -73,6 +73,8 @@ def usage_turns_command(
                             "cost_usd",
                             "known_cost_usd",
                             "unpriced_calls",
+                            "estimated_calls",
+                            "capped_calls",
                         ),
                         as_json=as_json,
                     )
@@ -100,6 +102,8 @@ def usage_turns_command(
                             "cache_read_input_tokens",
                             "cache_creation_input_tokens",
                             "cost_usd",
+                            "estimated_calls",
+                            "capped_calls",
                             "billing_posture",
                         ),
                         as_json=as_json,

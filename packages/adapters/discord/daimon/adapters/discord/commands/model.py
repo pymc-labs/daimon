@@ -26,6 +26,7 @@ from daimon.adapters.discord.checks import (
     resolve_tenant_for_interaction,
 )
 from daimon.adapters.discord.errors import generate_request_id, render_error
+from daimon.adapters.discord.model_search import search_button
 from daimon.adapters.discord.reactions import redraw_model_marks
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core import backend_capture, channel_backend
@@ -33,6 +34,7 @@ from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import build_subject
 from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.model_reactions import model_marks, swapped_marks
+from daimon.core.models_catalog import option_value
 from daimon.core.platform_words import DESCRIPTIONS
 from daimon.core.stores.direct_messages import get_conversation
 from daimon.core.stores.identity import get_or_create_platform_principal
@@ -41,7 +43,7 @@ from daimon.core.stores.thread_sessions import last_model_marks, record_model_ma
 from daimon.core.thread_model_flow import (
     NO_AGENT,
     NOTHING_CHANGED,
-    ThreadOption,
+    ThreadOptions,
     thread_options,
     thread_pick_result,
 )
@@ -67,6 +69,7 @@ from daimon.core.thread_models import (
 )
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
+from mux.profiles import open_models
 from sqlalchemy.exc import SQLAlchemyError
 
 import discord
@@ -166,6 +169,7 @@ async def _pick_of(interaction: BotInteraction, place: _Place, *, admin: bool) -
         capture_source=backend_capture.for_agent(
             runtime.turn_deps, account_id=principal.account_id, subject=subject
         ),
+        deployment=runtime.settings,
     )
     return await thread_pick_for(
         service=service,
@@ -266,16 +270,20 @@ class _ModelPicker(discord.ui.View):
         self,
         cog: "ModelCog",
         place: _Place,
-        options: tuple[ThreadOption, ...],
+        options: ThreadOptions,
         shown: BotInteraction,
+        query: str = "",
+        text: str = "",
     ) -> None:
         super().__init__(timeout=_PICKER_TIMEOUT_S)
-        self._cog, self._place, self._latest = cog, place, shown
+        self._cog, self._place, self._latest, self._text = cog, place, shown, text
         models = [
             discord.SelectOption(
-                label=o.label[:100], value=o.value[:100], emoji=_emoji(o.value, effort=False)
+                label=o.label[:100],
+                value=option_value(o.value),
+                emoji=_emoji(o.value, effort=False),
             )
-            for o in options[:_SELECT_MAX]
+            for o in options.options[:_SELECT_MAX]
         ]
         efforts = [
             discord.SelectOption(
@@ -285,6 +293,24 @@ class _ModelPicker(discord.ui.View):
         ]
         self.add_item(_Menu("choice", models))
         self.add_item(_Menu("effort", efforts))
+        if options.more:
+            self.add_item(search_button(query, self._searched))
+        # Only the agent's own default is left: nothing matched the search.
+        self.none_matched = bool(query) and len(options.options) == 1
+
+    async def _searched(self, interaction: BotInteraction, query: str) -> None:
+        """Show the first matches of `query` in the model menu."""
+        # Deferred first: the picker reads the database, past Discord's 3-second limit.
+        await interaction.response.defer()
+        view = await self._cog.picker(interaction, self._place, query, self._text)
+        if view is None:
+            return
+        note = f'No model matches "{query}".' if view.none_matched else ""
+        await interaction.edit_original_response(
+            content=f"{self._text}\n{note}".strip(),
+            view=view,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     async def chose(self, interaction: BotInteraction, kind: str, value: str) -> None:
         self._latest = interaction
@@ -342,7 +368,7 @@ class ModelCog(commands.Cog):
                     platform="discord",
                     thread_id=place.conversation_id,
                 )
-                picker = await self._picker(interaction, place)
+                picker = await self.picker(interaction, place, text=text)
             else:
                 text = await self.switch(interaction, place, choice, effort)
             await interaction.edit_original_response(
@@ -357,8 +383,11 @@ class ModelCog(commands.Cog):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
 
-    async def _picker(self, interaction: BotInteraction, place: _Place) -> "_ModelPicker | None":
-        """The two menus, for someone who may switch this conversation; None otherwise."""
+    async def picker(
+        self, interaction: BotInteraction, place: _Place, query: str = "", text: str = ""
+    ) -> "_ModelPicker | None":
+        """The two menus, for someone who may switch this conversation; None otherwise.
+        A `query` lists the first matches in the model menu."""
         if place.thread is not None and not await may_switch_thread(
             interaction, place.tenant_id, place.thread
         ):
@@ -368,7 +397,8 @@ class ModelCog(commands.Cog):
         if channel_backend.backend_selection_enabled(settings.turn):
             admin = await is_guild_admin(interaction, action=DelegatedAction.AGENT_SETTINGS)
             pick = await _pick_in(interaction, place, admin=admin)
-        return _ModelPicker(self, place, await thread_options(settings, pick), interaction)
+        options = await thread_options(settings, pick, query=query)
+        return _ModelPicker(self, place, options, interaction, query, text)
 
     async def switch(
         self,
@@ -403,13 +433,16 @@ class ModelCog(commands.Cog):
             or not channel_backend.backend_selection_enabled(runtime.settings.turn)
         )
         if legacy:
-            provider = None
+            provider = agent_model = None
             if effort is not None and channel_backend.backend_selection_enabled(
                 runtime.settings.turn
             ):
                 admin = await is_guild_admin(interaction, action=DelegatedAction.AGENT_SETTINGS)
                 pick = await _pick_in(interaction, place, admin=admin)
                 provider = await _agent_provider(pick) if pick is not None else None
+                if pick is not None and provider is not None and open_models(provider):
+                    revision = await pick.service.current(pick.agent)
+                    agent_model = revision.model if revision is not None else None
             change = await choose_thread_model(
                 sessionmaker,
                 tenant_id=place.tenant_id,
@@ -418,6 +451,7 @@ class ModelCog(commands.Cog):
                 choice=choice,
                 effort=effort,
                 agent_provider=provider,
+                agent_model=agent_model,
             )
             return change.note
         assert choice is not None
@@ -481,8 +515,7 @@ class ModelCog(commands.Cog):
         except (DaimonError, SQLAlchemyError, discord.HTTPException):
             return legacy
         offered = [
-            app_commands.Choice(name=f"{c.label} ({c.price})"[:100], value=c.value)
-            for c in picker.choices
-            if typed in c.label.lower() or typed in c.value.lower()
+            app_commands.Choice(name=f"{c.label} ({c.price})"[:100], value=option_value(c.value))
+            for c in picker.limited(_AUTOCOMPLETE_LIMIT - 1, current)
         ]
-        return [*offered, *legacy[-1:]][:_AUTOCOMPLETE_LIMIT]
+        return [*offered, *legacy[-1:]]

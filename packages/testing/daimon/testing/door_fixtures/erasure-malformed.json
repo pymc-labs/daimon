@@ -1,0 +1,28 @@
+{
+  "claims": {
+    "aud": "acme-records",
+    "body_sha": "Vwm1f3_cLMB2epUWbXaJ-OxF9K6OjJ0L-ybyd5V0tnc",
+    "exp": 1797206520,
+    "iat": 1797206400,
+    "iss": "daimon-examples",
+    "jti": "example-v2-036",
+    "op": "erase",
+    "purpose": "erasure"
+  },
+  "expected": {
+    "code": "erasure_malformed",
+    "outcome": "refused",
+    "retryable": false,
+    "stage": "door",
+    "tools_run": 0
+  },
+  "issuer": "daimon-examples",
+  "name": "erasure-malformed",
+  "path": "/daimon/v1/erasure",
+  "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAljwRRY0gFT3BEqo2Oo6yWqc1+PHs7Jogtsdc5yicvXY=\n-----END PUBLIC KEY-----\n",
+  "request_body": "{\"op\":\"erase\",\"person\":{\"account_id\":\"00000000-0000-4000-8000-0000000000a2\",\"chat_users\":[{\"platform\":\"chat\",\"user_id\":\"user-1\"}],\"emails\":[],\"github_ids\":[]},\"v\":1}",
+  "server_name": "acme-records",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJib2R5X3NoYSI6IlZ3bTFmM19jTE1CMmVwVVdiWGFKLU94RjlLNk9qSjBMLXlieWQ1VjB0bmMiLCJleHAiOjE3OTcyMDY1MjAsImlhdCI6MTc5NzIwNjQwMCwiaXNzIjoiZGFpbW9uLWV4YW1wbGVzIiwianRpIjoiZXhhbXBsZS12Mi0wMzYiLCJvcCI6ImVyYXNlIiwicHVycG9zZSI6ImVyYXN1cmUifQ.5tevVn02v3GDEWD5xW0x93UfQgx-vF-L_S1ID-AFuvygcthdBk0NxXy-zL0yob6xuoON6LpXa6Tv1id_TjgXCw",
+  "verify_at": 1797206401,
+  "why": "an erasure request without its request id"
+}

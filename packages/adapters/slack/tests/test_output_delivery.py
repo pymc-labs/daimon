@@ -641,6 +641,47 @@ async def test_delivery_posts_one_oversize_notice_and_keeps_entry_without_upload
     assert deletes == [], "the oversize entry must be kept, not deleted"
 
 
+async def test_an_oversize_notice_is_not_posted_once_access_is_revoked(
+    fake_slack_web_client: Any,
+) -> None:
+    """The access check that guards each upload guards the oversize notice too."""
+    router = MARouter()
+    router.add(
+        "GET",
+        r"/v1/files",
+        lambda request, match: list_response(
+            [
+                file_meta(
+                    id="file_big",
+                    created_at=NOW,
+                    filename="big.bin",
+                    mime_type="application/octet-stream",
+                    size_bytes=SLACK_MAX_BYTES_PER_FILE + 1,
+                ).model_dump(mode="json")
+            ]
+        ),
+    )
+
+    async def revoked() -> bool:
+        return False
+
+    async def sleep(delay: float) -> None:
+        pass
+
+    await deliver_session_outputs(
+        _runtime(build_fake_anthropic(router.dispatch), "sesn_1"),
+        fake_slack_web_client.client,
+        channel_id="D1",
+        thread_ts=None,
+        notice_keys=NoticeKeys(),
+        team_id="T1",
+        sleep=sleep,
+        may_post=revoked,
+    )
+    notices = [_notice_text(c) for c in _post_message_calls(fake_slack_web_client.mock)]
+    assert not any("upload limit" in n for n in notices), "no oversize notice after revocation"
+
+
 async def test_neutral_bytes_reach_actual_slack_sdk_upload_flow(fake_slack_web_client: Any) -> None:
     mock = fake_slack_web_client.mock
     mock.post(

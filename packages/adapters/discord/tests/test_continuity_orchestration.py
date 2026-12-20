@@ -309,6 +309,7 @@ async def test_session_preparation_failed_posts_copy_and_runs_no_turn(
     _ = tenant_id
 
 
+@pytest.mark.parametrize("selfhosted", [False, True])
 @patch("daimon.core.turn.admission.resolve_agent", new_callable=AsyncMock)
 @patch("daimon.core.turn.admission.resolve_environment", new_callable=AsyncMock)
 @patch("daimon.core.turn.admission.resolve_config", new_callable=AsyncMock)
@@ -318,6 +319,7 @@ async def test_responder_changed_without_handoff_posts_offer_and_runs_no_turn(
     mock_resolve_agent: AsyncMock,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    selfhosted: bool,
 ) -> None:
     guild_id = "700000002"
     tenant_id = await _seed_tenant(db_session, guild_id=guild_id)
@@ -335,7 +337,27 @@ async def test_responder_changed_without_handoff_posts_offer_and_runs_no_turn(
     bot = make_bot(runtime)
     message = _make_thread_message(guild_id=int(guild_id))
 
+    from dataclasses import replace
+
+    from daimon.adapters.discord.bot import admit as real_admit
+    from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
+    from mux.contracts.ids import ChannelRef
+
+    async def admitted(*args: Any, **kwargs: Any) -> Any:
+        original = await real_admit(*args, **kwargs)
+        if not selfhosted:
+            return original
+        revision = ConfigRevision.create(
+            ChannelRef(tenant_id=str(tenant_id), platform="discord", channel_id="1"),
+            1,
+            resolve_default(
+                BackendConfig(backend="selfhosted", profile="selfhosted.loop", model="gpt-6-luna")
+            ),
+        )
+        return replace(original, backend_revision=revision, backend_revision_origin="channel")
+
     with (
+        patch("daimon.adapters.discord.bot.admit", side_effect=admitted),
         patch(
             "daimon.adapters.discord.bot.bind_session",
             new_callable=AsyncMock,

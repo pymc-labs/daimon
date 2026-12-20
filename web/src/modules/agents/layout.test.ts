@@ -11,7 +11,7 @@ function randomRing(seed: number, conns: number, view = 1.6) {
   const sizes: Record<string, Size> = { agent: { w: 272, h: 140 + rand() * 80 } }
   const card = (id: string, w = 240) => { sizes[id] = { w, h: 40 + Math.round(rand() * 272) }; return id }
   const groups: Group[] = [
-    { ids: ["github", "keys", "helpers", "tools", "skills"].map((id) => card(id)), at: 60 },
+    { ids: ["github", "keys", "tools", "skills"].map((id) => card(id)), at: 60 },
     { ids: Array.from({ length: conns }, (_, i) => card(`c${i}`, 256)), at: 180 },
     { ids: ["people", "places", "model", "instructions"].map((id) => card(id)), at: 300 },
   ]

@@ -15,6 +15,7 @@ from daimon.adapters.teams.billing_panel import channel_name_text
 from daimon.adapters.teams.card import notice_adaptive_card
 from daimon.adapters.teams.card_actions import button, clip, heading, open_in_web
 from daimon.adapters.teams.channel_settings_card import CHANNEL_DIALOG
+from daimon.adapters.teams.model_search import AGENT_DATASET, SEARCH_LIMIT, typeahead
 from daimon.core.agent_detail_lists import (
     DETAIL_LIST_COLLAPSED_COUNT,
     DetailListName,
@@ -87,8 +88,6 @@ _LIST_HEADINGS: dict[DetailListName, str] = {
     "connections": "Connections",
     "keys": "Keys",
 }
-
-_MODEL_LIMIT = 100
 
 Op = Literal[
     "agents",
@@ -285,18 +284,19 @@ def details_card(
         body.append(_text("\n".join(lines)))
     body += _detail_lists(details, page=page, expanded=expanded)
     if model_picker is not None and model_picker.choices:
-        shown = model_picker.limited(_MODEL_LIMIT)
+        shown = model_picker.limited(SEARCH_LIMIT)
         current = next((c.value for c in shown if c.model == model_picker.current), None)
+        model_pick = ChoiceSetInput(
+            id="model_pick",
+            label="Model",
+            value=current,
+            choices=[Choice(title=model_title(choice), value=choice.value) for choice in shown],
+        )
+        if len(model_picker.choices) > SEARCH_LIMIT:
+            typeahead(model_pick, AGENT_DATASET + details.name)
         body.extend(
             [
-                ChoiceSetInput(
-                    id="model_pick",
-                    label="Model",
-                    value=current,
-                    choices=[
-                        Choice(title=_model_title(choice), value=choice.value) for choice in shown
-                    ],
-                ),
+                model_pick,
                 ActionSet(actions=[_button("Preview", "backend_preview", agent=details.name)]),
             ]
         )
@@ -330,7 +330,7 @@ def details_card(
     return _card(details.name, body, actions)
 
 
-def _model_title(choice: ModelChoice) -> str:
+def model_title(choice: ModelChoice) -> str:
     return f"{choice.label} ({choice.description})" if choice.description else choice.label
 
 

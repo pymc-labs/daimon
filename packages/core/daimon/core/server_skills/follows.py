@@ -6,9 +6,11 @@ from datetime import datetime
 from typing import Literal
 
 from daimon.core.agent_editing import AgentActor, AgentEditDeps, AgentEditError
+from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.agent_target import ChangeRecorder, load_target, require_setup
 from daimon.core.server_skills.anthropic import PROVIDER, ManagedAgentsTarget
-from daimon.core.server_skills.sync import TargetError
+from daimon.core.server_skills.selfhosted import SELFHOSTED, SelfHostedTarget
+from daimon.core.server_skills.sync import SkillTarget, TargetError
 from daimon.core.skill_library_files import skill_lock
 from daimon.core.stores import server_skills as store
 from daimon.core.stores.domain import ServerSkillStatus
@@ -26,6 +28,18 @@ class SkillFollow(BaseModel):
     """The newest version agents can be pinned to."""
 
 
+def _provider_of(agent_id: str) -> str:
+    """Where an agent's skills live: Daimon's catalog for any record Daimon keeps, which
+    the catalog target alone lists (`SelfHostedTarget.attached`)."""
+    return SELFHOSTED if agent_id.startswith(DAIMON_ID_PREFIXES) else PROVIDER
+
+
+def _target_of(deps: AgentEditDeps, agent_id: str) -> SkillTarget:
+    if _provider_of(agent_id) == SELFHOSTED:
+        return SelfHostedTarget(deps.session_factory, deps.client)
+    return ManagedAgentsTarget(deps.client)
+
+
 async def agent_follows(
     deps: AgentEditDeps, *, actor: AgentActor, agent_id: str
 ) -> dict[str, SkillFollow]:
@@ -41,7 +55,7 @@ async def agent_follows(
             session, tenant_id=actor.tenant_id, agent_id=target.agent.id
         )
         for m in mirrors:
-            held = (await store.list_deployments(session, m.id)).get(PROVIDER)
+            held = (await store.list_deployments(session, m.id)).get(_provider_of(agent_id))
             follow = chosen.get(m.skill_id, True)
             status: ServerSkillStatus | Literal["needs_reconfirm", "managed"] = m.status
             if target.managed:
@@ -130,7 +144,7 @@ async def apply_held_update(
             deployed = None if mirror is None else await store.list_deployments(session, mirror.id)
         if mirror is None or deployed is None:
             raise AgentEditError("No such server skill.", kind="not_found")
-        held = deployed.get(PROVIDER)
+        held = deployed.get(_provider_of(agent_id))
         if (
             agent in pinned
             or held_at.get(skill_id) != mirror.digest
@@ -139,7 +153,7 @@ async def apply_held_update(
         ):
             raise AgentEditError("No update is waiting for this agent.", kind="conflict")
         try:
-            await ManagedAgentsTarget(deps.client).repin(mirror, agent, held.version)
+            await _target_of(deps, agent_id).repin(mirror, agent, held.version)
         except TargetError as exc:
             raise AgentEditError(
                 "The update couldn't be applied. Try again.", kind="unavailable"

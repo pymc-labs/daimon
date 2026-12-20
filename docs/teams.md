@@ -267,8 +267,8 @@ Discord and Slack. Only the commercial Microsoft 365 cloud is supported.
 - **Channels with `writers: none`.** No reply, notice or tool post.
 
 A turn shows one status card with a Stop button, then the answer, then a card
-with the summary line and feedback buttons. Messages sent during a turn queue
-and run as one follow-up per author. **Ask a person** appears when
+with the summary and feedback buttons. Messages sent during a turn run
+as one follow-up per author, unless a self-hosted reply takes them. **Ask a person** appears when
 `DAIMON_SUPPORT__TEAMS_ESCALATION_CHANNEL_ID` names a Teams channel.
 
 ### Commands

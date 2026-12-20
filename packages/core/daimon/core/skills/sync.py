@@ -39,8 +39,12 @@ from daimon.core.defaults.report import Action, ResourceOutcome
 from daimon.core.errors import DaimonError
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import create_skill, publish_skill_version
+from daimon.core.skill_listing import catalog_only, find_library_row
 from daimon.core.skill_zip import build_skill_zip
 from daimon.core.skills.discover import DiscoveredSkill
+from daimon.core.skills.ingest import bundle_from_upload
+from daimon.core.skills.selfhosted import add_library_skill, add_library_version
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger(__name__)
 
@@ -57,6 +61,47 @@ def _rename_hint(name: str) -> str:
     return f"Rename it in the repo (e.g. {name}-2), then ask again to import."
 
 
+def _admin_only(name: str) -> _ImportRefusedError:
+    return _ImportRefusedError(
+        f"skill name {name!r} is already taken in this library, "
+        f"and only an admin can replace it. Rename the skill (e.g. "
+        f"{name}-2) and re-sync.",
+        refusal=f"`{name}` is already in this library, and only an admin can replace it. "
+        + _rename_hint(name),
+    )
+
+
+async def _sync_to_catalog(
+    client: AsyncAnthropic,
+    sessions: async_sessionmaker[AsyncSession],
+    skill: DiscoveredSkill,
+    *,
+    canonical: str,
+    tenant_id: uuid.UUID,
+    is_admin: bool,
+) -> ResourceOutcome:
+    """Create or update one skill in the team's catalog library, where there is no Anthropic key."""
+    held = await find_library_row(client, sessions, tenant_id=tenant_id, display_title=canonical)
+    if held is not None and not is_admin:
+        raise _admin_only(skill.spec.name)
+    pkg = build_skill_zip(skill.skill_dir, name=skill.spec.name)
+    try:
+        bundle = bundle_from_upload(pkg.path.read_bytes(), filename="SKILL.zip")
+    finally:
+        pkg.path.unlink(missing_ok=True)
+    scope = resource_scope(tenant_id=str(tenant_id))
+    if held is None:
+        stored = await add_library_skill(sessions, scope, bundle)
+    else:
+        stored = await add_library_version(sessions, scope, held.id, bundle)
+    return ResourceOutcome(
+        kind="skill",
+        name=skill.spec.name,
+        action=Action.CREATED if held is None else Action.UPDATED,
+        anthropic_id=stored.id,
+    )
+
+
 async def sync_skills(
     client: AsyncAnthropic,
     skills: list[DiscoveredSkill],
@@ -64,8 +109,12 @@ async def sync_skills(
     tenant_id: uuid.UUID,
     seeded_skill_names: frozenset[str],
     is_admin: bool,
+    sessions: async_sessionmaker[AsyncSession] | None = None,
 ) -> list[ResourceOutcome]:
     """Create or update each skill in *skills* on MA.
+
+    With no Anthropic key the skills go to the team's catalog library instead, through
+    ``sessions``, which a caller on such an install must pass.
 
     For each skill:
 
@@ -125,19 +174,25 @@ async def sync_skills(
             continue
         try:
             canonical = tenant_scoped_display_title(tenant_id=tenant_id, name=skill.spec.name)
+            if catalog_only(client):
+                if sessions is None:
+                    raise DaimonError("this install keeps skills in its catalog: pass sessions")
+                outcomes.append(
+                    await _sync_to_catalog(
+                        client,
+                        sessions,
+                        skill,
+                        canonical=canonical,
+                        tenant_id=tenant_id,
+                        is_admin=is_admin,
+                    )
+                )
+                continue
             ma_match = await find_skill_by_display_title(client, canonical, on_truncation="raise")
             pkg = build_skill_zip(skill.skill_dir, name=skill.spec.name)
             try:
                 if ma_match is not None and not is_admin:
-                    raise _ImportRefusedError(
-                        f"skill name {skill.spec.name!r} is already taken in this library, "
-                        f"and only an admin can replace it. Rename the skill (e.g. "
-                        f"{skill.spec.name}-2) and re-sync.",
-                        refusal=(
-                            f"`{skill.spec.name}` is already in this library, and only an "
-                            f"admin can replace it. {_rename_hint(skill.spec.name)}"
-                        ),
-                    )
+                    raise _admin_only(skill.spec.name)
                 if ma_match is not None:
                     with pkg.path.open("rb") as fh:
                         await publish_skill_version(

@@ -44,6 +44,8 @@ class SpendLine:
     turns: int
     usd: float
     kind: str | None = None
+    estimated: bool = False
+    """Whether `usd` holds an estimate: a request priced before its usage was read."""
 
 
 @dataclass(frozen=True)
@@ -52,6 +54,7 @@ class MyCredits:
     turns: list[TurnEntry]
     spent_usd: float
     turn_count: int
+    spent_estimated: bool = False
     web_url: WebUrl = None
 
 
@@ -66,6 +69,9 @@ class CreditsOverview:
     daily: list[DailyEntry]
     ledger: list[LedgerEntry]
     funding: Literal["prepaid", "operator_funded"]
+    spent_estimated: bool = False
+    month_estimated: bool = False
+    """Whether the 30 days' spend, and this month's spend and projection, hold an estimate."""
     web_url: WebUrl = None
 
 
@@ -87,7 +93,7 @@ class FeedbackSummary:
 
 
 def _line(entry: credit_report.SpendEntry) -> SpendLine:
-    return SpendLine(entry.id, entry.name, entry.turns, entry.usd, entry.kind)
+    return SpendLine(entry.id, entry.name, entry.turns, entry.usd, entry.kind, entry.estimated)
 
 
 def _labels(runtime: McpRuntime, tenant_id: uuid.UUID) -> credit_report.AgentLabels:
@@ -127,6 +133,7 @@ async def _mine_impl(
         turns=report.turns,
         spent_usd=report.spent_usd,
         turn_count=report.turn_count,
+        spent_estimated=report.spent_estimated,
         web_url=links.credits() if links else None,
     )
 
@@ -150,6 +157,8 @@ async def _overview_impl(runtime: McpRuntime, auth: AuthIdentity) -> CreditsOver
         daily=report.daily,
         ledger=report.ledger,
         funding=report.funding,
+        spent_estimated=report.spent_estimated,
+        month_estimated=report.month_estimated,
         web_url=links.credits() if links else None,
     )
 

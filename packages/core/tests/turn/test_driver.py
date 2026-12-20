@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
-from typing import cast
+from typing import Literal, cast
 
+import pytest
 from anthropic import AsyncAnthropic
 from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
 from daimon.core.errors import TurnError
+from daimon.core.turn import driver
+from daimon.core.turn.io import MuxTurnIO, _MuxStream
 from daimon.core.turn.posture import BillingExempt
 from daimon.core.turn.state import TextBlock, TurnState
 from daimon.core.turn.termination import TerminationReason
@@ -22,6 +25,8 @@ from daimon.testing.turn_fakes import (
 from structlog.testing import capture_logs
 
 from .conftest import (
+    TurnCancelProbe,
+    future_deadline,
     make_agent_message,
     make_end_turn,
     make_requires_action,
@@ -79,6 +84,544 @@ async def test_progress_generation_stops_before_render_cancellation_and_final_re
     )
     assert order == ["progress", "stopped", "cancelled", "final_render"]
     assert len(lc.terminal_success) == 1
+
+
+@pytest.mark.parametrize("phase", ["stream_open", "send_initial"])
+@pytest.mark.parametrize("mode", ["parent", "driver"])
+async def test_parent_cancel_during_setup_stop_join(
+    monkeypatch: pytest.MonkeyPatch,
+    turn_cancel_probe: TurnCancelProbe,
+    phase: str,
+    mode: Literal["parent", "driver"],
+) -> None:
+    probe = turn_cancel_probe
+    fake = FakeAnthropic()
+    events = fake.beta.sessions.events
+    events.stream_scripts = [[]]
+    lifecycle = RecordingLifecycle()
+    stop = asyncio.Event()
+    entered: list[str] = []
+    cancelled: list[str] = []
+
+    async def hold(*_args, **_kwargs) -> None:
+        entered.append(phase)
+        stop.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.append(phase)
+
+    def select(name, task):
+        if name == f"turn.{phase}":
+            probe.arm(task, mode=mode)
+
+    if phase == "stream_open":
+        monkeypatch.setattr(MuxTurnIO, "open_stream", hold)
+    else:
+        probe.install_streams()
+        monkeypatch.setattr(MuxTurnIO, "send", hold)
+    probe.install_timers()
+    probe.install_tasks(select)
+    attempt = run_turn_on_leg(
+        fake,
+        lifecycle=lifecycle,
+        cancel=stop,
+        deadline=future_deadline() if mode == "driver" else None,
+    )
+    if mode == "parent":
+        await probe.assert_outside_cancel(attempt, lifecycle)
+    else:
+        async with asyncio.timeout(5):
+            probe.assert_ceiling(await attempt, lifecycle)
+    assert entered == cancelled == [phase]
+    assert events.sent_events == []
+    if phase == "stream_open":
+        assert probe.opened == []
+    else:
+        assert len(probe.opened) == 1
+        assert probe.close_started == probe.close_finished == [0]
+        assert events.streams[0].closed
+    probe.assert_join(mode=mode)
+    await probe.assert_clean()
+
+
+def _terminal_render_stream(fake: FakeAnthropic) -> None:
+    fake.beta.sessions.events.stream_scripts = [
+        [
+            YieldEvent(make_agent_message(event_id="message", text="answer")),
+            YieldEvent(make_status_idle(event_id="idle", stop_reason=make_end_turn())),
+        ]
+    ]
+
+
+def _gate_stream_read(monkeypatch: pytest.MonkeyPatch, started: asyncio.Event) -> None:
+    read = _MuxStream.__anext__
+
+    async def read_after_start(stream: _MuxStream):
+        await started.wait()
+        return await read(stream)
+
+    monkeypatch.setattr(_MuxStream, "__anext__", read_after_start)
+
+
+async def test_ceiling_during_render_join(
+    monkeypatch: pytest.MonkeyPatch, turn_cancel_probe: TurnCancelProbe
+) -> None:
+    probe = turn_cancel_probe
+    order: list[str] = []
+    render_entered = asyncio.Event()
+
+    class Lifecycle(RecordingLifecycle):
+        stopped = False
+
+        def on_render_stopped(self) -> None:
+            self.stopped = True
+            order.append("stopped")
+
+        async def on_render(self, state: TurnState) -> None:
+            if self.stopped:
+                order.append("final_render")
+                return
+            order.append("progress")
+            render_entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                order.append("cancelled")
+                raise
+
+    def select(name, task):
+        if name == "turn.render_loop":
+            probe.arm(task, mode="driver")
+
+    fake = FakeAnthropic()
+    _terminal_render_stream(fake)
+    lifecycle = Lifecycle()
+    _gate_stream_read(monkeypatch, render_entered)
+    probe.install_timers()
+    probe.install_tasks(select)
+    async with asyncio.timeout(5):
+        state = await run_turn_on_leg(
+            fake, lifecycle=lifecycle, deadline=future_deadline(), render_interval_s=0
+        )
+    assert order == ["progress", "stopped", "cancelled"]
+    probe.assert_ceiling(state, lifecycle)
+    probe.assert_join()
+    await probe.assert_clean()
+
+
+async def test_ceiling_during_silence_join(
+    monkeypatch: pytest.MonkeyPatch, turn_cancel_probe: TurnCancelProbe
+) -> None:
+    probe = turn_cancel_probe
+    watcher_started = asyncio.Event()
+    never = asyncio.Event()
+    release = asyncio.Event()
+    cleanup_finished = asyncio.Event()
+    render_done: list[bool] = []
+
+    async def held_watch(silence, state_cell, *, session_id):
+        loop = asyncio.get_running_loop()
+        watcher_started.set()
+        try:
+            await never.wait()
+        finally:
+            watcher = asyncio.current_task()
+            assert watcher is not None
+
+            def expire_after_render():
+                render_done.append(probe.tasks["turn.render_loop"][0].done())
+                probe.fire(watcher, mode="driver")
+                loop.call_soon(release.set)
+
+            loop.call_soon(expire_after_render)
+            await release.wait()
+            cleanup_finished.set()
+
+    fake = FakeAnthropic()
+    _terminal_render_stream(fake)
+    lifecycle = RecordingLifecycle()
+    monkeypatch.setattr(driver, "_watch_silence", held_watch)
+    _gate_stream_read(monkeypatch, watcher_started)
+    probe.install_timers()
+    probe.install_tasks()
+    async with asyncio.timeout(5):
+        state = await run_turn_on_leg(
+            fake, lifecycle=lifecycle, deadline=future_deadline(), render_interval_s=3600
+        )
+    assert (
+        render_done,
+        cleanup_finished.is_set(),
+        probe.tasks["turn.silence_watch"][0].cancelling(),
+    ) == ([True], True, 1)
+    probe.assert_ceiling(state, lifecycle)
+    probe.assert_join()
+    await probe.assert_clean()
+
+
+async def test_ceiling_during_stopped_stream_read_cleanup(
+    monkeypatch: pytest.MonkeyPatch, turn_cancel_probe: TurnCancelProbe
+) -> None:
+    probe = turn_cancel_probe
+    fake = FakeAnthropic()
+    events = fake.beta.sessions.events
+    events.stream_scripts = [
+        [BlockForever()],
+        [YieldEvent(make_status_idle(event_id="ack", stop_reason=make_end_turn()))],
+    ]
+    stop = asyncio.Event()
+    lifecycle = RecordingLifecycle()
+    read_order: list[str] = []
+    read = _MuxStream.__anext__
+
+    async def stop_during_read(stream: _MuxStream):
+        if read_order:
+            return await read(stream)
+        read_order.append("blocked")
+        stop.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            read_order.append("cancelled")
+
+    def select(name, task):
+        if name == "turn.stream_next" and len(probe.tasks[name]) == 1:
+            probe.arm(task, mode="driver")
+
+    monkeypatch.setattr(_MuxStream, "__anext__", stop_during_read)
+    probe.install_streams()
+    probe.install_tasks(select)
+    probe.install_timers()
+    async with asyncio.timeout(5):
+        state = await run_turn_on_leg(
+            fake, lifecycle=lifecycle, cancel=stop, deadline=future_deadline()
+        )
+    assert read_order == ["blocked", "cancelled"]
+    assert [event["type"] for _, batch in events.sent_events for event in batch] == ["user.message"]
+    probe.assert_ceiling(state, lifecycle)
+    assert probe.close_started == probe.close_finished == [0]
+    assert len(events.streams) == 1 and events.streams[0].closed
+    probe.assert_join()
+    await probe.assert_clean()
+
+
+async def test_ceiling_during_terminal_waiter_cleanup(turn_cancel_probe: TurnCancelProbe) -> None:
+    probe = turn_cancel_probe
+    fake = FakeAnthropic()
+    terminal = make_status_idle(event_id="idle", stop_reason=make_end_turn())
+    fake.beta.sessions.events.stream_scripts = [[YieldEvent(terminal)]]
+    lifecycle = RecordingLifecycle()
+
+    def select(name, task):
+        if name == "turn.cancel_waiter":
+            probe.arm(task, mode="driver")
+
+    probe.install_streams()
+    probe.install_tasks(select)
+    probe.install_timers()
+    async with asyncio.timeout(5):
+        state = await run_turn_on_leg(fake, lifecycle=lifecycle, deadline=future_deadline())
+    assert lifecycle.sse_events == [terminal]
+    probe.assert_ceiling(state, lifecycle)
+    assert state == TurnState(error=state.error, termination=TerminationReason.CEILING)
+    assert probe.close_started == probe.close_finished == [0]
+    assert lifecycle.reconnects == []
+    probe.assert_join()
+    await probe.assert_clean()
+
+
+async def _check_pending_open_cleanup(
+    monkeypatch: pytest.MonkeyPatch, probe: TurnCancelProbe, *, second_cancel: bool
+) -> None:
+    work: list[asyncio.Task[object]] = []
+    cleanup: list[str] = []
+    release = asyncio.Event()
+    lifecycle = RecordingLifecycle()
+
+    async def blocked_open(_io, *, read_timeout_s):
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        parent = probe.parent
+        assert task is not None and parent is not None
+        work.append(task)
+        loop.call_soon(parent.cancel, "first")
+        try:
+            await asyncio.Event().wait()
+        finally:
+            if second_cancel:
+                loop.call_soon(parent.cancel, "second")
+                loop.call_soon(release.set)
+                await release.wait()
+            cleanup.append("finished")
+
+    monkeypatch.setattr(MuxTurnIO, "open_stream", blocked_open)
+    try:
+        await probe.assert_outside_cancel(
+            run_turn_on_leg(FakeAnthropic(), lifecycle=lifecycle, deadline=None),
+            lifecycle,
+            message="second" if second_cancel else "first",
+        )
+        assert cleanup == ["finished"]
+        (child,) = work
+        assert child.done() and child.cancelling() == 1
+        assert probe.parent is not None
+        assert probe.parent.cancelling() == (2 if second_cancel else 1)
+        assert probe.opened == []
+        await probe.assert_clean()
+    finally:
+        # Keep the failing control from leaving a blocked child in the event loop.
+        for child in work:
+            if not child.done():
+                child.cancel()
+                await asyncio.wait([child])
+
+
+async def test_parent_cancel_during_pending_open(
+    monkeypatch: pytest.MonkeyPatch, turn_cancel_probe: TurnCancelProbe
+) -> None:
+    await _check_pending_open_cleanup(monkeypatch, turn_cancel_probe, second_cancel=False)
+
+
+async def test_second_parent_cancel_during_open_cleanup(
+    monkeypatch: pytest.MonkeyPatch, turn_cancel_probe: TurnCancelProbe
+) -> None:
+    await _check_pending_open_cleanup(monkeypatch, turn_cancel_probe, second_cancel=True)
+
+
+@pytest.mark.parametrize("close_behavior", ["normal", "error", "second_cancel"])
+async def test_parent_cancel_after_open_before_handoff(
+    monkeypatch: pytest.MonkeyPatch, turn_cancel_probe: TurnCancelProbe, close_behavior: str
+) -> None:
+    probe = turn_cancel_probe
+    fake = FakeAnthropic()
+    fake.beta.sessions.events.stream_scripts = [[]]
+    lifecycle = RecordingLifecycle()
+    open_stream = MuxTurnIO.open_stream
+
+    async def open_and_cancel(io: MuxTurnIO, *, read_timeout_s: float):
+        stream = probe.track_stream(await open_stream(io, read_timeout_s=read_timeout_s))
+        close = stream.close
+        parent = probe.parent
+        assert parent is not None
+
+        async def close_before_unwind() -> None:
+            await close()
+            if close_behavior == "error":
+                raise OSError("close failed")
+            if close_behavior == "second_cancel":
+                asyncio.get_running_loop().call_soon(parent.cancel, "second")
+                await asyncio.Event().wait()
+
+        monkeypatch.setattr(stream, "close", close_before_unwind)
+        parent.cancel("first")
+        return stream
+
+    monkeypatch.setattr(MuxTurnIO, "open_stream", open_and_cancel)
+    await probe.assert_outside_cancel(
+        run_turn_on_leg(fake, lifecycle=lifecycle, deadline=None),
+        lifecycle,
+        message="second" if close_behavior == "second_cancel" else "first",
+    )
+    assert probe.close_started == probe.close_finished == [0]
+    assert fake.beta.sessions.events.streams[0].closed
+    await probe.assert_clean()
+
+
+class CleanupFatal(BaseException):
+    pass
+
+
+def _record_exception_inspection(
+    monkeypatch: pytest.MonkeyPatch, task: asyncio.Task[object], inspected: list[int]
+) -> None:
+    exception = task.exception
+
+    def record():
+        inspected.append(id(task))
+        return exception()
+
+    monkeypatch.setattr(task, "exception", record)
+
+
+async def test_cancel_and_drain_empty_and_finished(
+    monkeypatch: pytest.MonkeyPatch, turn_cancel_probe: TurnCancelProbe
+) -> None:
+    drain = driver.cancel_and_drain
+    await drain()
+
+    async def succeeds() -> bool:
+        return True
+
+    async def fails() -> None:
+        raise ValueError("abandoned work")
+
+    tasks = [asyncio.create_task(succeeds()), asyncio.create_task(fails())]
+    await asyncio.wait(tasks)
+    inspected: list[int] = []
+    for task in tasks:
+        _record_exception_inspection(monkeypatch, task, inspected)
+    try:
+        await drain(*tasks)
+        assert inspected == [id(task) for task in tasks]
+        assert [task.cancelling() for task in tasks] == [0, 0]
+        await turn_cancel_probe.assert_clean()
+    finally:
+        tasks[1].exception()
+
+
+async def test_cancel_and_drain_mixed_children(
+    monkeypatch: pytest.MonkeyPatch, turn_cancel_probe: TurnCancelProbe
+) -> None:
+    drain = driver.cancel_and_drain
+    started: set[int] = set()
+    cancelled: set[int] = set()
+    finished: set[int] = set()
+    ready = asyncio.Event()
+
+    async def completed() -> int:
+        return 7
+
+    async def pending(outcome: str) -> str:
+        task = asyncio.current_task()
+        assert task is not None
+        identity = id(task)
+        started.add(identity)
+        if len(started) == 3:
+            ready.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.add(identity)
+            if outcome == "raise":
+                raise
+            if outcome == "ordinary":
+                raise StopAsyncIteration from None
+        finally:
+            finished.add(identity)
+        return "finished"
+
+    done = asyncio.create_task(completed())
+    await asyncio.wait([done])
+    children = [
+        asyncio.create_task(pending(outcome)) for outcome in ("raise", "ordinary", "return")
+    ]
+    inspected: list[int] = []
+    _record_exception_inspection(monkeypatch, children[1], inspected)
+    try:
+        async with asyncio.timeout(5):
+            await ready.wait()
+            await drain(done, *children)
+        assert all(child.done() for child in children)
+        assert started == cancelled == finished == {id(child) for child in children}
+        assert [child.cancelling() for child in children] == [1, 1, 1]
+        assert children[0].cancelled()
+        assert children[2].result() == "finished"
+        assert inspected == [id(children[1])]
+        await turn_cancel_probe.assert_clean()
+    finally:
+        if children[1].done() and not children[1].cancelled():
+            children[1].exception()
+
+
+async def _check_parent_cancel_during_drain(
+    probe: TurnCancelProbe, *, fatal: CleanupFatal | None = None
+) -> None:
+    drain = driver.cancel_and_drain
+    started = asyncio.Event()
+    cleaning = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def child_work() -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+            finished.set()
+            if fatal is not None:
+                raise fatal
+
+    child = asyncio.create_task(child_work())
+    async with asyncio.timeout(5):
+        await started.wait()
+        parent = asyncio.create_task(drain(child))
+        await cleaning.wait()
+        parent.cancel("first")
+        loop = asyncio.get_running_loop()
+        if fatal is None:
+            loop.call_soon(parent.cancel, "second")
+        loop.call_soon(release.set)
+        try:
+            if fatal is None:
+                with pytest.raises(asyncio.CancelledError) as caught:
+                    await parent
+                assert caught.value.args == ("second",)
+                assert parent.cancelling() == 2
+            else:
+                with pytest.raises(CleanupFatal) as caught_fatal:
+                    await parent
+                assert caught_fatal.value is fatal
+                assert parent.cancelling() == 1
+            assert finished.is_set()
+            assert child.done() and child.cancelling() == 1
+        finally:
+            await asyncio.wait([child])
+            if not child.cancelled():
+                child.exception()
+    await probe.assert_clean()
+
+
+async def test_cancel_and_drain_preserves_repeated_parent_cancel(
+    turn_cancel_probe: TurnCancelProbe,
+) -> None:
+    await _check_parent_cancel_during_drain(turn_cancel_probe)
+
+
+@pytest.mark.parametrize("count", [1, 2])
+async def test_cancel_and_drain_propagates_fatal_children(
+    turn_cancel_probe: TurnCancelProbe, count: int
+) -> None:
+    drain = driver.cancel_and_drain
+    errors = [CleanupFatal(f"child {index}") for index in range(count)]
+    ready = asyncio.Event()
+    started = 0
+
+    async def fails_in_cleanup(error: CleanupFatal) -> None:
+        nonlocal started
+        started += 1
+        if started == count:
+            ready.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            raise error
+
+    children = [asyncio.create_task(fails_in_cleanup(error)) for error in errors]
+    async with asyncio.timeout(5):
+        await ready.wait()
+        try:
+            if count == 1:
+                with pytest.raises(CleanupFatal) as caught:
+                    await drain(*children)
+                assert caught.value is errors[0]
+            else:
+                with pytest.raises(BaseExceptionGroup) as group:
+                    await drain(*children)
+                assert group.value.message == "turn cleanup"
+                assert group.value.exceptions == tuple(errors)
+        finally:
+            for child in children:
+                if child.done() and not child.cancelled():
+                    child.exception()
+    await turn_cancel_probe.assert_clean()
+
+
+async def test_cancel_and_drain_fatal_during_parent_cancel(
+    turn_cancel_probe: TurnCancelProbe,
+) -> None:
+    await _check_parent_cancel_during_drain(turn_cancel_probe, fatal=CleanupFatal("cleanup"))
 
 
 async def test_run_turn_folds_full_stream_and_returns_terminal_state() -> None:

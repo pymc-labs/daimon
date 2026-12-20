@@ -48,7 +48,7 @@ from daimon.core.evals.chat.surface import EvalSurfaceLifecycle
 from daimon.core.evals.eval_tenant import eval_tenant, item_channel
 from daimon.core.evals.format import Case, Usage
 from daimon.core.evals.runner.gemini import GeminiArms
-from daimon.core.evals.runner.harness import HarnessArms
+from daimon.core.evals.runner.harness import HarnessArms, harness_price
 from daimon.core.evals.runner.item import TurnRequest
 from daimon.core.evals.runner.locks import environment_lock, release_environment
 from daimon.core.evals.runner.openai import OpenAIArms
@@ -536,6 +536,8 @@ class EvalTurns:
             revision = await set_channel_backend(session, channel, BackendConfig(
                 backend=provider, profile=profile, model=live.model,
             ))  # fmt: skip
+            price = await harness_price(session, tenant_id, live.model,
+                                        settings=deps.settings) if harness else None  # fmt: skip
         specs = [ToolSpec(kind="custom", name=t["name"], description=t["description"],
                           input_schema=t["input_schema"]) for t in tools]  # fmt: skip
         if harness:
@@ -545,7 +547,8 @@ class EvalTurns:
             if item.pod.address is None:
                 raise SandboxError(f"eval pod {item.pod.id} has no address for its harness")
             item.runtime = self.harness.runtime(revision, name, system, specs,
-                                                address=item.pod.address, token=token)  # fmt: skip
+                                                address=item.pod.address, token=token,
+                                                price=price)  # fmt: skip
             return item
         if openai:
             agent = await self.openai.agent(scope, name, live.model, system, specs)
@@ -619,6 +622,10 @@ class EvalTurns:
                 channel_id=item.name, thread_id=item.name, role=role, now=datetime.now(UTC),
                 origin="chat", requester_org=RequesterOrg.HOST,
             )  # fmt: skip
+            if item.runtime is not None:
+                # The item's runtime serves its own fork as the harness: the fork is not a
+                # second agent answering behind the channel's pin.
+                admission = replace(admission, selfhosted_harness_id=admission.agent.id)
             prepared = await bind_session(
                 deps, admission, tenant_id=item.tenant_id, platform=platform,
                 external_user_id=requester, thread_id=item.name,

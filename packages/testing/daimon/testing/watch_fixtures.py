@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import runpy
+import uuid
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
+from daimon.core._models import WatchFiring
+from daimon.core.stores.domain import WatchRow
 from daimon.testing.migrations import load_migration
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -240,5 +243,20 @@ async def install_firing_trigger(session: AsyncSession) -> None:
         text(
             f"CREATE OR REPLACE TRIGGER note_watch_firing AFTER INSERT ON {quoted}.watch_firings "
             f"FOR EACH ROW EXECUTE FUNCTION {quoted}.note_watch_firing()"
+        )
+    )
+
+
+def add_firing(
+    session: AsyncSession, wake_key: uuid.UUID, watch: WatchRow, events: list[dict[str, Any]]
+) -> None:
+    """The firing the ingress port records for wake `wake_key`, without the port."""
+    session.add(
+        WatchFiring(
+            wake_key=wake_key,
+            watch_id=watch.id,
+            revision=watch.revision,
+            generation=1,
+            events=events,
         )
     )

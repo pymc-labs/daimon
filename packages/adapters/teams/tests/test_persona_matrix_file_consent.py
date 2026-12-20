@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -119,3 +120,79 @@ async def test_file_consent_persona_matrix(
         await finish_turns(service.turns)
     assert deletes == ["file_1"]
     assert len(uploads) == (1 if action == "accept" else 0)
+
+
+class _SavedFiles:
+    """A self-hosted session's saved files, through the neutral artifacts port."""
+
+    def __init__(self) -> None:
+        self.deleted: list[str] = []
+
+    async def list(self, scope: Any, session: Any, *, page: Any) -> Any:
+        from types import SimpleNamespace
+
+        saved = SimpleNamespace(
+            ref=SimpleNamespace(id="out_1"),
+            filename="file_example.txt",
+            media_type="text/plain",
+            size_bytes=4,
+            max_download_bytes=None,
+        )
+        return SimpleNamespace(data=[] if self.deleted else [saved], has_more=False)
+
+    async def download(self, scope: Any, ref: Any) -> AsyncIterator[bytes]:
+        yield b"text"
+
+    async def delete(self, scope: Any, ref: Any, *, key: str) -> None:
+        self.deleted.append(ref.id)
+
+
+async def test_a_selfhosted_file_in_a_personal_chat_is_offered_then_uploaded_on_accept(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A self-hosted session's saved file takes the 1:1 consent path a Claude file takes."""
+    from daimon.core.output_runtime import ArtifactOutputRuntime
+    from mux.contracts.ids import ResourceRef
+
+    monkeypatch.setattr(output_delivery, "_POLL_DELAYS_S", (0.0,))
+    uploads: list[httpx.Request] = []
+    requester = PERSONAS[0]
+    fake = PersonaTeamsApiFake(active=requester)
+    graph = OwnerGraphFake()
+
+    def upload(request: httpx.Request) -> httpx.Response:
+        uploads.append(request)
+        return httpx.Response(201, json={"id": "item-1"})
+
+    runtime = build_teams_runtime(
+        db_session_factory,
+        http_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda request: upload(request) if request.method == "PUT" else graph(request)
+            )
+        ),
+    )
+    saved = _SavedFiles()
+    run = ResourceRef(provider="selfhosted", kind="session", id="sh_1", account_scope_id="t")
+    async with running_service(runtime, fake) as service:
+        await service.turns.outputs.sweep(
+            make_inbound(user=requester.user_id),
+            ArtifactOutputRuntime(
+                saved,  # type: ignore[arg-type]
+                run,
+                scope=Scope.legacy_host_authorized(call_site="teams_tests"),
+            ),
+        )
+        offer = next(
+            request.body for request in fake.activity_requests if request.body.get("attachments")
+        )
+        card: Any = offer["attachments"][0]
+        assert card["name"] == "file_example.txt", "offered in the 1:1 chat"
+        assert saved.deleted == [], "kept until the person answers"
+        click = _payload("accept", requester)
+        click["value"]["context"] = card["content"]["acceptContext"]
+        await post_activity(service, click)
+        await finish_turns(service.turns)
+    assert saved.deleted == ["out_1"]
+    assert [request.content for request in uploads] == [b"text"]

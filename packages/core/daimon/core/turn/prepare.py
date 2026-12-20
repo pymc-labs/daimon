@@ -25,8 +25,9 @@ import functools
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
 import anthropic as anthropic_pkg
 import structlog
@@ -38,15 +39,26 @@ from anthropic.types.beta.session_create_params import Resource
 from anthropic.types.beta.sessions.beta_managed_agents_github_repository_resource import (
     BetaManagedAgentsGitHubRepositoryResource,
 )
+from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
+from daimon.core.authz import Surface
 from daimon.core.channel_backend import BackendUnsupported, backend_refusal_causes
 from daimon.core.channel_skills import PLATFORM_SKILL_RETRY_AFTER, fit_attached
 from daimon.core.config import get_repo_memory_settings
 from daimon.core.confirmation import confirmed_tools_for_tenant
 from daimon.core.constants import AGENT_SKILL_CAP
+from daimon.core.door_creation import (
+    DoorFallback,
+    SessionMount,
+    door_cleanup_step,
+    revoke_app_chat,
+    revoke_session_doors,
+)
+from daimon.core.door_registration import DoorRegistration
 from daimon.core.features.eval_key import EvalKey
 from daimon.core.github_app_session import AppSessionAccess, token_scopes_for_tokens
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_hold import hold_key
+from daimon.core.media.files import WorkspaceFile
 from daimon.core.memory_resource import memory_scope
 from daimon.core.mux_backend import (
     TurnRuntime,
@@ -60,8 +72,18 @@ from daimon.core.permissions import any_readers_limited
 from daimon.core.pricing import MODEL_PRICING
 from daimon.core.relay_scope import identity_relay_server_names
 from daimon.core.session_compat import DEFAULT_MA_CAPABILITIES, ChangeReason, MaCapabilities
+from daimon.core.session_exit import (
+    ReleaseFailed,
+    check_forward,
+    check_release,
+    creation_sessions,
+    finish_door_recovery,
+    ordinary_factory,
+    release_failed,
+)
 from daimon.core.session_seal import inherited_seal_ids, origin_stamp, seal_ids
 from daimon.core.session_snapshot import (
+    DoorMount,
     MaSkill,
     SessionSnapshot,
     TokenScope,
@@ -85,6 +107,7 @@ from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.agent_memory_stores import get_personal_memory_store_id
 from daimon.core.stores.agent_notices import record_agent_notices
 from daimon.core.stores.domain import BackendAgent, SessionPlace, TransferKind
+from daimon.core.stores.github_router_sessions import close_for_ma_session
 from daimon.core.stores.thread_sessions import (
     create_thread_session,
     get_live_thread_session,
@@ -92,7 +115,12 @@ from daimon.core.stores.thread_sessions import (
     read_session_seals,
     record_session_seals,
 )
-from daimon.core.turn.admission import Admission, reauthorize, restrict_inherited_memory
+from daimon.core.turn.admission import (
+    Admission,
+    is_direct_mention_admission,
+    reauthorize,
+    restrict_inherited_memory,
+)
 from daimon.core.turn.agent_notices import loadable_skills_notice, missing_skills_notice
 from daimon.core.turn.ceiling import ceiling_error, remaining_s, turn_deadline
 from daimon.core.turn.deps import TurnDeps
@@ -109,14 +137,23 @@ from mux.contracts.resources import AgentSpec, SessionSpec
 from mux.drivers.anthropic import SessionReads
 from mux.errors import ScopeViolation
 from mux.profiles import get_profile
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 if TYPE_CHECKING:
+    from daimon.core.door_selection import DoorRequest
+    from daimon.core.selfhosted_models import SelfhostedTurnSetup
     from daimon.core.session_preparation_stages import WorkspaceTransfer
     from daimon.core.stores.neutral_catalog import AgentRevision
     from daimon.core.turn.provider_gate import GateHold
 
 log = structlog.get_logger(__name__)
+
+
+class _DoorCreateKwargs(TypedDict, total=False):
+    door_request: DoorRequest
+    before_door_create: Callable[[], Awaitable[None]]
+    on_mount: Callable[[SessionMount], None]
 
 
 def _delivered_app_snapshot_state(
@@ -156,6 +193,9 @@ class ContinuityOutcome:
     system_blocks: tuple[BetaManagedAgentsSystemContentBlockParam, ...] = ()
     # The replaced session, whose framing may still wait for its first send.
     predecessor_session_id: str | None = None
+    # A moved conversation's files for a self-hosted workspace, sent with the first
+    # message (`daimon.core.media.files`). Held in memory, never stored.
+    files: tuple[WorkspaceFile, ...] = field(default=(), repr=False)
 
     def session_state(self) -> SessionState:
         """This bind as `<turn_controls>` facts.
@@ -214,6 +254,10 @@ class PreparedTurn:
     session_account_id: uuid.UUID
     _record: UsageRecorder | ObservationRecorder
     continuity: ContinuityOutcome = CONTINUED
+    # Sees the observations of a turn no person pays for (`BillingExempt.observe`).
+    observe_unbilled: ObservationRecorder | None = field(
+        default=None, kw_only=True, compare=False, repr=False
+    )
     # Capability decisions follow the session snapshot, including reused sessions.
     session_model_id: str | None = field(default=None, kw_only=True)
     # The configuration the session froze, where the backend records one.
@@ -229,6 +273,8 @@ class PreparedTurn:
     native_chat_session_id: str | None = field(default=None, kw_only=True)
     # The keys file a provider session holds (`provider_env`); Claude's is on its snapshot.
     env_sha256: str | None = field(default=None, kw_only=True)
+    # The admitted model's input kinds, where the backend lists them (self-hosted).
+    model_input: frozenset[str] | None = field(default=None, kw_only=True)
     _scope: Scope | None = field(default=None, kw_only=True, compare=False, repr=False)
     _native_spec: AgentSpec | None = field(default=None, kw_only=True, compare=False, repr=False)
     # The provider created this turn's session without the agent's built-in tools.
@@ -259,6 +305,10 @@ class ProviderPreparationRequest:
     # The tenant's hosted OpenAI environment, created or reused for this turn by
     # `openai_environment.tenant_environment`; the code-default GPT row uses it.
     openai_environment_id: str | None = field(default=None, kw_only=True, compare=False, repr=False)
+    # The tenant's self-hosted setup and the turn's offered model (`prepare_selfhosted_turn`).
+    selfhosted: SelfhostedTurnSetup | None = field(
+        default=None, kw_only=True, compare=False, repr=False
+    )
     # Set by `provider_gate.gated_turn`: where preparation enters its provider key's gate.
     gate: GateHold | None = field(default=None, kw_only=True, compare=False, repr=False)
     # A channel-less preview: every platform the agent answers on. Per-platform
@@ -366,6 +416,7 @@ class CreatedSession:
     # The id its mapping row is written under, chosen before the session exists
     # so the session's signed-identity relay credential can name it.
     mapping_id: uuid.UUID = field(default_factory=uuid.uuid4)
+    app_chat_jti: uuid.UUID | None = None
     # The block naming the skills it loads instead (`loadable_skills_notice`), for its first send.
     skill_notice: str | None = None
     # The notice naming the skills it could not attach (`left_out_notice`), told to its
@@ -409,6 +460,233 @@ async def loadable_notice(
     return loadable_skills_notice([(skill.name, skill.description) for skill in found])
 
 
+def _door_request(
+    deps: TurnDeps,
+    admission: Admission,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    candidates: tuple[DoorRegistration, ...],
+) -> DoorRequest | None:
+    from daimon.core.call_place import CallPlace
+    from daimon.core.door_selection import DoorRequest
+    from daimon.core.mcp_auth import current_eval_item
+
+    settings = deps.settings
+    if (
+        not candidates
+        or settings is None
+        or current_eval_item.get() is not None
+        or deps.mcp.public_url is None
+        or settings.mcp.public_url is None
+        or deps.public_url != str(deps.mcp.public_url)
+        or deps.public_url != str(settings.mcp.public_url)
+        or deps.mcp.jwt_secret is None
+        or settings.mcp.jwt_secret is None
+        or not deps.mcp.jwt_secret.get_secret_value()
+        or deps.mcp.jwt_secret.get_secret_value() != settings.mcp.jwt_secret.get_secret_value()
+    ):
+        return None
+
+    grant = admission.grant
+    if (
+        platform != "discord"
+        or grant is None
+        or grant.platform != platform
+        or grant.tenant_id != tenant_id
+        or grant.surface != Surface.CHANNEL
+        or not grant.thread_id
+        or not is_direct_mention_admission(admission, thread_id=grant.thread_id)
+        or grant.act_for_creator
+        or grant.subject.via_agent_key
+        or grant.subject.operator
+        or grant.is_dm
+        or grant.cold_dm
+        or grant.dm_no_source
+        or grant.dm_source is not None
+        or grant.asked_by is not None
+        or grant.helper_here
+        or grant.helper_owned
+        or admission.private_dm_id is not None
+        or admission.slack_turn_context_id is not None
+        or admission.dm_routine_relay is not None
+        or admission.shared_owner is not None
+        or admission.shared_channel
+        or admission.source_shared
+        or admission.relay_scoped
+        or admission.routine_sandbox_tools
+        or admission.config.thread_binding_kind is not None
+        or admission.config.responder_ma_agent_id != admission.agent.id
+        or admission.agent.id.startswith(DAIMON_ID_PREFIXES)
+        or not isinstance(cast(object, admission.account_id), uuid.UUID)
+        or grant.channel_id != admission.origin_channel_id
+        or grant.thread_id != admission.origin_thread_id
+        or grant.channel_id == grant.thread_id
+        or grant.hold != admission.hold
+        or (
+            grant.hold is not None
+            and (
+                grant.hold.platform != platform
+                or grant.hold.channel_id != grant.channel_id
+                or grant.hold.client
+                or grant.hold.relay
+            )
+        )
+    ):
+        return None
+    asker = grant.subject.platform_user_id
+    if not all(
+        type(value) is str and value and value.strip() == value
+        for value in (asker, grant.channel_id, grant.thread_id, admission.agent.id)
+    ):
+        return None
+    caller = CallPlace(
+        tenant_id,
+        "turn",
+        "discord",
+        "channel",
+        admission.account_id,
+        asker,
+        grant.channel_id,
+        grant.thread_id,
+        public_thread=True,
+        held=admission.hold.channel_id if admission.hold else None,
+        attended=True,
+    )
+    return DoorRequest(settings, candidates, caller)
+
+
+def _unchanged_mount_admission(
+    deps: TurnDeps,
+    built: Admission,
+    current: Admission,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    candidates: tuple[DoorRegistration, ...],
+    request: DoorRequest,
+) -> bool:
+    from daimon.core.door_selection import checked_door_arrays
+
+    current_request = _door_request(
+        deps, current, tenant_id=tenant_id, platform=platform, candidates=candidates
+    )
+    if (
+        current_request is None
+        or current_request.caller != request.caller
+        or not {"mcp_servers", "tools"} <= built.agent.model_fields_set
+        or not {"mcp_servers", "tools"} <= current.agent.model_fields_set
+    ):
+        return False
+
+    try:
+        built_arrays = checked_door_arrays(servers=built.agent.mcp_servers, tools=built.agent.tools)
+        current_arrays = checked_door_arrays(
+            servers=current.agent.mcp_servers, tools=current.agent.tools
+        )
+    except ValueError:
+        return False
+
+    return (
+        current.account_id == built.account_id
+        and current.agent.id == built.agent.id
+        and current.agent.name == built.agent.name
+        and current.agent.version == built.agent.version
+        and current.config.responder_ma_agent_id == built.config.responder_ma_agent_id
+        and current.environment.id == built.environment.id
+        and current_arrays == built_arrays
+        and current.model_override == built.model_override
+        and current.model_effort == built.model_effort
+        and current.grant == built.grant
+        and current.origin_channel_id == built.origin_channel_id
+        and current.origin_thread_id == built.origin_thread_id
+        and current.hold == built.hold
+        and current.budget_channel_id == built.budget_channel_id
+        and current.shared_owner == built.shared_owner
+        and current.shared_channel == built.shared_channel
+        and current.source_shared == built.source_shared
+        and current.source_sealed == built.source_sealed
+        and current.relay_scoped == built.relay_scoped
+        and current.daimon_rule_tools == built.daimon_rule_tools
+        and current.approval_gate == built.approval_gate
+        and current.github == built.github
+        and current.room_readers == built.room_readers
+        and current.toolset == built.toolset
+        and current.identity == built.identity
+        and current.private_dm_id == built.private_dm_id
+        and current.slack_turn_context_id == built.slack_turn_context_id
+        and current.dm_routine_relay == built.dm_routine_relay
+    )
+
+
+async def _discard_door_session(
+    deps: TurnDeps,
+    admission: Admission,
+    *,
+    tenant_id: uuid.UUID,
+    session_id: str,
+    mount: DoorMount,
+    app_chat_jti: uuid.UUID | None,
+) -> None:
+    from daimon.core.mux_compat import archive_vault
+    from daimon.core.turn.run import (
+        _archive_orphaned_session,  # pyright: ignore[reportPrivateUsage]
+    )
+    from mux.drivers.anthropic import single_attempt_mutation
+
+    sessions = deps.sessionmaker
+    check_release(sessions)
+    agent_id = derive_agent_uuid(
+        tenant_id=tenant_id,
+        ma_agent_id=str(admission.agent.id),
+    )
+
+    async def close_router() -> None:
+        async with sessions.begin() as db:
+            await close_for_ma_session(db, ma_session_id=session_id)
+
+    async def revoke() -> None:
+        await revoke_session_doors(
+            sessions,
+            jtis={uuid.UUID(slot.first_jti) for slot in mount.slots},
+            now=dt.datetime.now(dt.UTC),
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+        )
+
+    async def archive_session() -> None:
+        scope = admitted_session_scope(
+            admission,
+            tenant_id=tenant_id,
+            session_id=session_id,
+        )
+        with single_attempt_mutation():
+            await _archive_orphaned_session(
+                deps.anthropic,
+                session_id=session_id,
+                scope=scope,
+            )
+
+    async def archive_relay() -> None:
+        scope = admitted_session_scope(
+            admission,
+            tenant_id=tenant_id,
+            session_id=session_id,
+        )
+        await archive_vault(deps.anthropic, mount.relay_vault_id, scope=scope)
+
+    await door_cleanup_step(sessions, "router", close_router)
+    await door_cleanup_step(sessions, "revoke", revoke)
+    if app_chat_jti is not None:
+        await door_cleanup_step(
+            sessions,
+            "revoke",
+            functools.partial(revoke_app_chat, sessions, app_chat_jti),
+        )
+    await door_cleanup_step(sessions, "session", archive_session)
+    await door_cleanup_step(sessions, "relay_vault", archive_relay)
+
+
 async def create_ma_session(
     deps: TurnDeps,
     admission: Admission,
@@ -417,6 +695,7 @@ async def create_ma_session(
     extra_resources: tuple[Resource, ...] = (),
     predecessor_session_id: str | None = None,
     platform: str,
+    door_candidates: tuple[DoorRegistration, ...] = (),
 ) -> CreatedSession:
     """Create a brand-new MA session and snapshot the configuration it froze.
 
@@ -442,262 +721,421 @@ async def create_ma_session(
     """
     if _admitted_profile(admission) != "anthropic.managed_agents":
         raise AdmissionDenied(reason="backend_unsupported")
-    admission = await reauthorize(deps, admission)
-    seal: set[str] = set(admission.origin_seal_ids)
-    if predecessor_session_id is not None and admission.origin_channel_id is not None:
-        async with deps.sessionmaker() as db:
-            policy = await load_access_policy(db, tenant_id=tenant_id)
-        seal |= await inherited_seal_ids(
-            deps.anthropic,
-            predecessor_session_id=predecessor_session_id,
-            own_thread_id=admission.origin_thread_id or admission.origin_channel_id,
-            tenant_seals_anything=any_readers_limited(policy),
+    original_request = (
+        _door_request(
+            deps,
+            admission,
+            tenant_id=tenant_id,
+            platform=platform,
+            candidates=door_candidates,
         )
-    if predecessor_session_id is not None:
-        async with deps.sessionmaker() as db:
-            seal.update(
-                await read_session_seals(
-                    db, tenant_id=tenant_id, ma_session_id=predecessor_session_id
-                )
-            )
-    if predecessor_session_id is not None:
-        # The predecessor lookup above awaits MA: decide again after it, so a
-        # pin or seal saved during it applies to the successor being built.
+        if door_candidates
+        else None
+    )
+    with (
+        creation_sessions(deps.sessionmaker) if door_candidates else nullcontext(deps.sessionmaker)
+    ) as guarded:
+        if door_candidates:
+            deps = replace(deps, sessionmaker=guarded)
         admission = await reauthorize(deps, admission)
-        seal |= admission.origin_seal_ids
-    admission = await restrict_inherited_memory(deps, admission, frozenset(seal))
-    built = admission
-
-    async def fence() -> None:
-        # `create_session` awaits vault, credential, file and repository work
-        # before `sessions.create`; decide once more immediately before it.
-        # A pin raises `AdmissionDenied`; a seal the session was not built
-        # with makes the turn wait and be prepared again read-only.
-        current = await reauthorize(deps, built)
-        final_seal = set(seal)
+        seal: set[str] = set(admission.origin_seal_ids)
+        if predecessor_session_id is not None and admission.origin_channel_id is not None:
+            async with deps.sessionmaker() as db:
+                policy = await load_access_policy(db, tenant_id=tenant_id)
+            seal |= await inherited_seal_ids(
+                deps.anthropic,
+                predecessor_session_id=predecessor_session_id,
+                own_thread_id=admission.origin_thread_id or admission.origin_channel_id,
+                tenant_seals_anything=any_readers_limited(policy),
+            )
         if predecessor_session_id is not None:
             async with deps.sessionmaker() as db:
-                final_seal.update(
+                seal.update(
                     await read_session_seals(
                         db, tenant_id=tenant_id, ma_session_id=predecessor_session_id
                     )
                 )
-        current = await restrict_inherited_memory(deps, current, frozenset(final_seal))
-        if (
-            final_seal != seal
-            or current.origin_seal_ids != built.origin_seal_ids
-            or current.memory_read_only != built.memory_read_only
-            or current.asks_before_publishing != built.asks_before_publishing
-        ):
-            raise SessionBusyError(
-                pending_reasons=("seal",),
-                retry_after=dt.datetime.now(dt.UTC) + dt.timedelta(seconds=1),
-            )
-
-    agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(admission.agent.id))
-    github_mode = "app"
-    env_sha256 = (
-        await _env_bytes_sha256(deps, tenant_id=tenant_id, agent_uuid=agent_uuid)
-        if admission.toolset.env_file
-        else None
-    )
-    excluded_repo_urls: tuple[str, ...] = ()
-    delivered_app_access: AppSessionAccess | None = None
-
-    def capture_app_access(access: AppSessionAccess) -> None:
-        nonlocal excluded_repo_urls, delivered_app_access
-        excluded_repo_urls = access.excluded_repo_urls
-        delivered_app_access = access
-
-    mapping_id = uuid.uuid4()
-
-    # A new session takes this place's current identity features and keeps them.
-    identity = session_identity(admission, deps.mcp)
-    fit = fit_attached(identity, admission)
-    admission = replace(admission, channel_skills=fit.kept)
-
-    async def create(skills: tuple[MaSkill, ...]) -> BetaManagedAgentsSession:
-        return await create_session(
-            deps.anthropic,
-            agent=admission.agent,
-            environment=admission.environment,
-            mcp_settings=deps.mcp,
-            # A shared thread's session carries no caller's credentials.
-            account_id=None if admission.shared_owner is not None else admission.account_id,
-            # Leaves off every server somebody connected through their own OAuth.
-            hide_personal_for=admission.shared_owner,
-            tenant_id=tenant_id,
-            agent_uuid=agent_uuid,
-            session_factory=deps.sessionmaker,
-            fernet=deps.fernet,
-            github_fallback_pat=deps.github_fallback_pat,
-            github_app_id=deps.github_app_id,
-            github_app_private_key=deps.github_app_private_key,
-            agent_github_app=deps.agent_github_app,
-            github_mcp_router=deps.github_mcp_router,
-            extra_resources=extra_resources,
-            memory_read_only=admission.memory_read_only,
-            # A chat session is keyed on the caller's account, so it belongs to one
-            # person and may carry that person's own memory, unless it is off here.
-            personal_memory=True,
-            tool_safety=deps.tool_safety,
-            legacy_memory_servers=admission.toolset.legacy_memory_servers(
-                get_repo_memory_settings(deps).legacy_servers
-            ),
-            asks_before_publishing=admission.asks_before_publishing,
-            confirmed_tools=await confirmed_tools_for_tenant(deps, tenant_id, admission.agent.id),
-            daimon_rule_tools=admission.daimon_rule_tools,
-            toolset=admission.toolset,
-            slack_turn_context_id=admission.slack_turn_context_id,
-            # A held turn mounts its own channel-bound Daimon credential; a shared
-            # thread has no caller account and so no credential to hold.
-            hold=None if admission.shared_owner is not None else admission.hold,
-            # Held memory is the place's, shared thread or not.
-            memory_hold=admission.hold,
-            private_dm_id=admission.private_dm_id,
-            budget_channel_id=admission.budget_channel_id,
-            origin_channel_id=admission.origin_channel_id,
-            origin_thread_id=admission.origin_thread_id,
-            origin_seal_ids=frozenset(seal),
-            before_create=fence,
-            on_app_access=capture_app_access,
-            channel_skills=identity.extra_skills(skills, admission.platform_skill_ids),
-            model_override=admission.model_override,
-            model_effort=admission.model_effort,
-            system_override=identity.system(admission.agent.system, platform),
-            relay_session_key=mapping_id,
-            # A DM routine's fire, opened DM included; a replacement session keeps it.
-            relay_dm_routine=admission.dm_routine_relay,
-            identity=identity,
-        )
-
-    while True:
-        try:
-            ma_session = await create(admission.channel_skills)
-            break
-        except SkillUnavailable as error:
-            refused = error.skill_id
-            if refused is None or refused not in admission.platform_skill_ids:
-                raise
-            # A skill `defaults/` adds on this platform, not one anybody here can
-            # remove: run without it, and leave it out of new sessions for a while
-            # so the drift check doesn't replace this one on the next turn.
-            if deps.platform_skill_memory.refuse(tenant_id, refused, now=dt.datetime.now(dt.UTC)):
-                log.warning(
-                    "session.platform_skill_refused",
-                    tenant_id=str(tenant_id),
-                    skill_id=refused,
-                    retry_after_s=PLATFORM_SKILL_RETRY_AFTER.total_seconds(),
-                    hint="the provider refused a skill defaults/ adds on this platform; "
-                    "sessions run without it until it is retried",
-                )
-            admission = replace(
+        if predecessor_session_id is not None:
+            # The predecessor lookup above awaits MA: decide again after it, so a
+            # pin or seal saved during it applies to the successor being built.
+            admission = await reauthorize(deps, admission)
+            seal |= admission.origin_seal_ids
+        admission = await restrict_inherited_memory(deps, admission, frozenset(seal))
+        request = (
+            _door_request(
+                deps,
                 admission,
-                channel_skills=tuple(
-                    skill for skill in admission.channel_skills if skill.skill_id != refused
-                ),
-                platform_skill_ids=admission.platform_skill_ids - {refused},
+                tenant_id=tenant_id,
+                platform=platform,
+                candidates=door_candidates,
             )
+            if original_request is not None
+            else None
+        )
+        if (
+            request is not None
+            and original_request is not None
+            and request.caller != original_request.caller
+        ):
+            request = None
 
-    # `create_session` archives its own session on any failure up to its return.
-    # From here until `CreatedSession` is returned no row names the session and
-    # no caller holds its id, so a cancel (Stop, the ceiling) or a database error
-    # in the personal-memory lookup below would leave it live upstream for good.
-    loadable = identity.loadable_skills(
-        admission.agent.skills, admission.channel_skills, admission.platform_skill_ids
-    )
-    try:
-        skill_notice = await loadable_notice(deps, admission, tenant_id, loadable)
-        left_out = await left_out_notice(deps, admission, tenant_id, fit.over)
-        async with deps.sessionmaker() as session:
-            personal_memory_store_id = await get_personal_memory_store_id(
-                session, tenant_id=tenant_id, agent_id=agent_uuid, account_id=admission.account_id
-            )
-        has_repo = any(
-            isinstance(resource, BetaManagedAgentsGitHubRepositoryResource)
-            for resource in ma_session.resources
-        )
-        # App tokens sit in the vault even when no working repo is mounted; record an
-        # issue time only when this session was actually delivered some.
-        (
-            has_app_tokens,
-            token_repo_urls,
-            token_scopes,
-            token_issued_at_by_installation,
-        ) = _delivered_app_snapshot_state(delivered_app_access)
-        snapshot = snapshot_from_created_session(
-            ma_session,
-            env_sha256=env_sha256,
-            # Left to the builder: it reads the id off the session's own `.env`
-            # file resource, which is the same object `upload_env_and_mount`
-            # uploaded a moment ago.
-            env_file_id=None,
-            # `resolve_clone_token` minted the repo credential inside the
-            # `create_session` call above, so "now" is when it was issued.
-            repo_token_issued_at=int(time.time()) if has_repo or has_app_tokens else None,
-            vault_id=(
-                ma_session.vault_ids[-1]
-                if github_mode == "app" and ma_session.vault_ids
-                else next(iter(ma_session.vault_ids), None)
-            ),
-            sent_skills=session_skills(
-                admission.agent,
-                identity.extra_skills(admission.channel_skills, admission.platform_skill_ids),
-                identity=identity,
-            ),
-            loadable_skills=loadable,
-            sent_system=identity.system(admission.agent.system, platform),
-            github_mode=github_mode,
-            personal_memory_store_ids=(
-                () if personal_memory_store_id is None else (personal_memory_store_id,)
-            ),
-            mcp_hold=None if admission.shared_owner is not None else hold_key(admission.hold),
-            memory_scope=memory_scope(admission.hold),
-            identity_features=identity.stored(),
-            model_effort=admission.model_effort,
-        ).model_copy(
-            update={
-                "token_repo_urls": token_repo_urls,
-                "token_scopes": token_scopes,
-                "token_issued_at_by_installation": token_issued_at_by_installation,
-                "unavailable_repos": tuple(
-                    (url, dt.datetime.now(dt.UTC)) for url in excluded_repo_urls
-                ),
-                "unavailable_notice_pending": excluded_repo_urls,
-            }
-        )
-        return CreatedSession(
-            ma_session_id=ma_session.id,
-            snapshot=snapshot,
-            admission=admission,
-            seal_ids=frozenset(seal),
-            mapping_id=mapping_id,
-            skill_notice=skill_notice,
-            left_out=left_out,
-        )
-    except BaseException:
-        from daimon.core.turn.run import (
-            _archive_orphaned_session,  # pyright: ignore[reportPrivateUsage]
-        )
-        from mux.drivers.anthropic import single_attempt_mutation
+        def restore_ordinary() -> None:
+            nonlocal deps
+            check_forward(guarded)
+            source = ordinary_factory(guarded)
+            if deps.sessionmaker is not source:
+                deps = replace(deps, sessionmaker=source)
 
-        try:
-            with single_attempt_mutation():
-                await _archive_orphaned_session(
-                    deps.anthropic,
-                    session_id=ma_session.id,
-                    scope=admitted_session_scope(
-                        admission, tenant_id=tenant_id, session_id=ma_session.id
-                    ),
+        if request is None and door_candidates:
+            restore_ordinary()
+
+        built = admission
+
+        async def check_fence(mounted: bool) -> None:
+            # `create_session` awaits vault, credential, file and repository work
+            # before `sessions.create`; decide once more immediately before it.
+            # A pin raises `AdmissionDenied`; a seal the session was not built
+            # with makes the turn wait and be prepared again read-only.
+            current = await reauthorize(deps, built)
+            final_seal = set(seal)
+            if predecessor_session_id is not None:
+                async with deps.sessionmaker() as db:
+                    final_seal.update(
+                        await read_session_seals(
+                            db, tenant_id=tenant_id, ma_session_id=predecessor_session_id
+                        )
+                    )
+            current = await restrict_inherited_memory(deps, current, frozenset(final_seal))
+            if (
+                final_seal != seal
+                or current.origin_seal_ids != built.origin_seal_ids
+                or current.memory_read_only != built.memory_read_only
+                or current.asks_before_publishing != built.asks_before_publishing
+                or (
+                    mounted
+                    and (
+                        request is None
+                        or not _unchanged_mount_admission(
+                            deps,
+                            built,
+                            current,
+                            tenant_id=tenant_id,
+                            platform=platform,
+                            candidates=door_candidates,
+                            request=request,
+                        )
+                    )
                 )
-        except Exception as cleanup_error:
-            # Preserve the original preparation error if cleanup fails.
-            log.warning(
-                "turn.recovery_orphan_archive_failed",
-                session_id=ma_session.id,
-                error=str(cleanup_error)[:200],
+            ):
+                raise SessionBusyError(
+                    pending_reasons=("seal",),
+                    retry_after=dt.datetime.now(dt.UTC) + dt.timedelta(seconds=1),
+                )
+
+        async def fence() -> None:
+            if request is not None:
+                restore_ordinary()
+            await check_fence(False)
+
+        async def mounted_fence() -> None:
+            check_forward(guarded)
+            await check_fence(True)
+            check_forward(guarded)
+
+        agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(admission.agent.id))
+        github_mode = "app"
+        env_sha256 = (
+            await _env_bytes_sha256(deps, tenant_id=tenant_id, agent_uuid=agent_uuid)
+            if admission.toolset.env_file
+            else None
+        )
+        excluded_repo_urls: tuple[str, ...] = ()
+        delivered_app_access: AppSessionAccess | None = None
+
+        def capture_app_access(access: AppSessionAccess) -> None:
+            nonlocal excluded_repo_urls, delivered_app_access
+            excluded_repo_urls = access.excluded_repo_urls
+            delivered_app_access = access
+
+        mapping_id = uuid.uuid4()
+
+        evidence: SessionMount | None = None
+
+        def capture_mount(value: SessionMount) -> None:
+            nonlocal evidence
+            check_forward(guarded)
+            evidence = value
+
+        # A new session takes this place's current identity features and keeps them.
+        identity = session_identity(admission, deps.mcp)
+        fit = fit_attached(identity, admission)
+        admission = replace(admission, channel_skills=fit.kept)
+
+        async def create(skills: tuple[MaSkill, ...]) -> BetaManagedAgentsSession:
+            nonlocal excluded_repo_urls, delivered_app_access, evidence
+            check_forward(guarded)
+            door_kwargs: _DoorCreateKwargs = {}
+            if request is not None:
+                excluded_repo_urls = ()
+                delivered_app_access = None
+                evidence = None
+                door_kwargs = {
+                    "door_request": request,
+                    "before_door_create": mounted_fence,
+                    "on_mount": capture_mount,
+                }
+            return await create_session(
+                deps.anthropic,
+                agent=admission.agent,
+                environment=admission.environment,
+                mcp_settings=deps.mcp,
+                # A shared thread's session carries no caller's credentials.
+                account_id=None if admission.shared_owner is not None else admission.account_id,
+                # Leaves off every server somebody connected through their own OAuth.
+                hide_personal_for=admission.shared_owner,
+                tenant_id=tenant_id,
+                agent_uuid=agent_uuid,
+                session_factory=deps.sessionmaker,
+                fernet=deps.fernet,
+                github_fallback_pat=deps.github_fallback_pat,
+                github_app_id=deps.github_app_id,
+                github_app_private_key=deps.github_app_private_key,
+                agent_github_app=deps.agent_github_app,
+                github_mcp_router=deps.github_mcp_router,
+                extra_resources=extra_resources,
+                memory_read_only=admission.memory_read_only,
+                # A chat session is keyed on the caller's account, so it belongs to one
+                # person and may carry that person's own memory, unless it is off here.
+                personal_memory=True,
+                tool_safety=deps.tool_safety,
+                legacy_memory_servers=admission.toolset.legacy_memory_servers(
+                    get_repo_memory_settings(deps).legacy_servers
+                ),
+                asks_before_publishing=admission.asks_before_publishing,
+                confirmed_tools=await confirmed_tools_for_tenant(
+                    deps, tenant_id, admission.agent.id
+                ),
+                daimon_rule_tools=admission.daimon_rule_tools,
+                toolset=admission.toolset,
+                slack_turn_context_id=admission.slack_turn_context_id,
+                # A held turn mounts its own channel-bound Daimon credential; a shared
+                # thread has no caller account and so no credential to hold.
+                hold=None if admission.shared_owner is not None else admission.hold,
+                # Held memory is the place's, shared thread or not.
+                memory_hold=admission.hold,
+                private_dm_id=admission.private_dm_id,
+                budget_channel_id=admission.budget_channel_id,
+                origin_channel_id=admission.origin_channel_id,
+                origin_thread_id=admission.origin_thread_id,
+                origin_seal_ids=frozenset(seal),
+                before_create=fence,
+                on_app_access=capture_app_access,
+                channel_skills=identity.extra_skills(skills, admission.platform_skill_ids),
+                model_override=admission.model_override,
+                model_effort=admission.model_effort,
+                system_override=identity.system(admission.agent.system, platform),
+                relay_session_key=mapping_id,
+                # A DM routine's fire, opened DM included; a replacement session keeps it.
+                relay_dm_routine=admission.dm_routine_relay,
+                identity=identity,
+                **door_kwargs,
             )
-        raise
+
+        while True:
+            check_forward(guarded)
+            built = admission
+            try:
+                ma_session = await create(admission.channel_skills)
+                break
+            except DoorFallback as error:
+                if (
+                    request is None
+                    or release_failed(guarded)
+                    or isinstance(error.__cause__, ReleaseFailed)
+                ):
+                    raise
+                check_forward(guarded)
+                await asyncio.sleep(0)
+                check_forward(guarded)
+                restore_ordinary()
+                log.warning("session.door_fallback", stage=error.stage)
+                request = None
+                door_candidates = ()
+                excluded_repo_urls = ()
+                delivered_app_access = None
+                evidence = None
+                continue
+            except SkillUnavailable as error:
+                if release_failed(guarded) or isinstance(error.__cause__, ReleaseFailed):
+                    raise
+                check_forward(guarded)
+                if request is not None:
+                    await asyncio.sleep(0)
+                    check_forward(guarded)
+                refused = error.skill_id
+                if refused is None or refused not in admission.platform_skill_ids:
+                    raise
+                # A skill `defaults/` adds on this platform, not one anybody here can
+                # remove: run without it, and leave it out of new sessions for a while
+                # so the drift check doesn't replace this one on the next turn.
+                if deps.platform_skill_memory.refuse(
+                    tenant_id, refused, now=dt.datetime.now(dt.UTC)
+                ):
+                    log.warning(
+                        "session.platform_skill_refused",
+                        tenant_id=str(tenant_id),
+                        skill_id=refused,
+                        retry_after_s=PLATFORM_SKILL_RETRY_AFTER.total_seconds(),
+                        hint="the provider refused a skill defaults/ adds on this platform; "
+                        "sessions run without it until it is retried",
+                    )
+                admission = replace(
+                    admission,
+                    channel_skills=tuple(
+                        skill for skill in admission.channel_skills if skill.skill_id != refused
+                    ),
+                    platform_skill_ids=admission.platform_skill_ids - {refused},
+                )
+                if request is not None:
+                    check_forward(guarded)
+                    deps = replace(deps, sessionmaker=guarded)
+
+        # `create_session` archives its own session on any failure up to its return.
+        # From here until `CreatedSession` is returned no row names the session and
+        # no caller holds its id, so a cancel (Stop, the ceiling) or a database error
+        # in the personal-memory lookup below would leave it live upstream for good.
+        loadable = identity.loadable_skills(
+            admission.agent.skills, admission.channel_skills, admission.platform_skill_ids
+        )
+        try:
+            if evidence is None and door_candidates:
+                restore_ordinary()
+            check_forward(guarded)
+            skill_notice = await loadable_notice(deps, admission, tenant_id, loadable)
+            left_out = await left_out_notice(deps, admission, tenant_id, fit.over)
+            async with deps.sessionmaker() as session:
+                personal_memory_store_id = await get_personal_memory_store_id(
+                    session,
+                    tenant_id=tenant_id,
+                    agent_id=agent_uuid,
+                    account_id=admission.account_id,
+                )
+            has_repo = any(
+                isinstance(resource, BetaManagedAgentsGitHubRepositoryResource)
+                for resource in ma_session.resources
+            )
+            # App tokens sit in the vault even when no working repo is mounted; record an
+            # issue time only when this session was actually delivered some.
+            (
+                has_app_tokens,
+                token_repo_urls,
+                token_scopes,
+                token_issued_at_by_installation,
+            ) = _delivered_app_snapshot_state(delivered_app_access)
+            snapshot = snapshot_from_created_session(
+                ma_session,
+                env_sha256=env_sha256,
+                # Left to the builder: it reads the id off the session's own `.env`
+                # file resource, which is the same object `upload_env_and_mount`
+                # uploaded a moment ago.
+                env_file_id=None,
+                # `resolve_clone_token` minted the repo credential inside the
+                # `create_session` call above, so "now" is when it was issued.
+                repo_token_issued_at=int(time.time()) if has_repo or has_app_tokens else None,
+                vault_id=(
+                    evidence.ordinary_vault_id
+                    if evidence is not None
+                    else (
+                        ma_session.vault_ids[-1]
+                        if github_mode == "app" and ma_session.vault_ids
+                        else next(iter(ma_session.vault_ids), None)
+                    )
+                ),
+                sent_skills=session_skills(
+                    admission.agent,
+                    identity.extra_skills(admission.channel_skills, admission.platform_skill_ids),
+                    identity=identity,
+                ),
+                loadable_skills=loadable,
+                sent_system=identity.system(admission.agent.system, platform),
+                github_mode=github_mode,
+                personal_memory_store_ids=(
+                    () if personal_memory_store_id is None else (personal_memory_store_id,)
+                ),
+                mcp_hold=None if admission.shared_owner is not None else hold_key(admission.hold),
+                memory_scope=memory_scope(admission.hold),
+                identity_features=identity.stored(),
+                model_effort=admission.model_effort,
+            ).model_copy(
+                update={
+                    "token_repo_urls": token_repo_urls,
+                    "token_scopes": token_scopes,
+                    "token_issued_at_by_installation": token_issued_at_by_installation,
+                    "unavailable_repos": tuple(
+                        (url, dt.datetime.now(dt.UTC)) for url in excluded_repo_urls
+                    ),
+                    "unavailable_notice_pending": excluded_repo_urls,
+                }
+            )
+            if evidence is not None:
+                try:
+                    snapshot = SessionSnapshot.model_validate(
+                        {
+                            **snapshot.model_dump(mode="python"),
+                            "door_mount": evidence.door_mount,
+                            "tools_sha256": evidence.tools_sha256,
+                            "mcp_servers_sha256": evidence.mcp_servers_sha256,
+                        }
+                    )
+                except ValidationError:
+                    raise ValueError("receiver adoption mismatch") from None
+            return CreatedSession(
+                ma_session_id=ma_session.id,
+                snapshot=snapshot,
+                admission=admission,
+                seal_ids=frozenset(seal),
+                mapping_id=mapping_id,
+                app_chat_jti=evidence.app_chat_jti if evidence is not None else None,
+                skill_notice=skill_notice,
+                left_out=left_out,
+            )
+        except BaseException:
+            if release_failed(guarded):
+                raise
+            if evidence is not None:
+                discard = functools.partial(
+                    _discard_door_session,
+                    deps,
+                    admission,
+                    tenant_id=tenant_id,
+                    session_id=ma_session.id,
+                    mount=evidence.door_mount,
+                    app_chat_jti=evidence.app_chat_jti,
+                )
+                await finish_door_recovery(guarded, discard)
+                raise
+            from daimon.core.turn.run import (
+                _archive_orphaned_session,  # pyright: ignore[reportPrivateUsage]
+            )
+            from mux.drivers.anthropic import single_attempt_mutation
+
+            try:
+                with single_attempt_mutation():
+                    await _archive_orphaned_session(
+                        deps.anthropic,
+                        session_id=ma_session.id,
+                        scope=admitted_session_scope(
+                            admission, tenant_id=tenant_id, session_id=ma_session.id
+                        ),
+                    )
+            except Exception as cleanup_error:
+                # Preserve the original preparation error if cleanup fails.
+                log.warning(
+                    "turn.recovery_orphan_archive_failed",
+                    session_id=ma_session.id,
+                    error=str(cleanup_error)[:200],
+                )
+            raise
 
 
 async def insert_mapping(
@@ -779,6 +1217,7 @@ async def create_fresh_session(
     predecessor_id: uuid.UUID | None = None,
     transfer_file_id: str | None = None,
     transfer_kind: TransferKind | None = None,
+    door_candidates: tuple[DoorRegistration, ...] = (),
 ) -> FreshSession:
     """Create a brand-new MA session and commit its `thread_sessions` row.
 
@@ -791,38 +1230,103 @@ async def create_fresh_session(
     records about where that work came from. A first session for a thread
     passes none of them.
     """
-    predecessor_session_id: str | None = None
-    if predecessor_id is not None:
-        async with deps.sessionmaker() as session:
-            predecessor = await get_thread_session_by_id(session, id=predecessor_id)
-        # A lineage row that can't be found still means old work is carried:
-        # inherited_seal_ids seals an unreadable predecessor to this thread.
-        predecessor_session_id = (
-            predecessor.ma_session_id if predecessor is not None else "unknown-predecessor"
-        )
-    created = await create_ma_session(
-        deps,
-        admission,
-        tenant_id=tenant_id,
-        extra_resources=extra_resources,
-        predecessor_session_id=predecessor_session_id,
-        platform=platform,
+    grant = admission.grant
+    forwarded = (
+        door_candidates
+        if door_candidates
+        and grant is not None
+        and session_account_id == admission.account_id
+        and thread_id == admission.origin_thread_id == grant.thread_id
+        else ()
     )
-    async with deps.sessionmaker() as session:
-        fresh = await insert_mapping(
-            session,
-            created,
-            created.admission or admission,
-            tenant_id=tenant_id,
-            platform=platform,
-            thread_id=thread_id,
-            session_account_id=session_account_id,
-            predecessor_id=predecessor_id,
-            transfer_file_id=transfer_file_id,
-            transfer_kind=transfer_kind,
+    original_deps = deps
+    with (
+        creation_sessions(deps.sessionmaker) if forwarded else nullcontext(deps.sessionmaker)
+    ) as guarded:
+        if forwarded:
+            deps = replace(deps, sessionmaker=guarded)
+        predecessor_session_id: str | None = None
+        if predecessor_id is not None:
+            async with deps.sessionmaker() as session:
+                predecessor = await get_thread_session_by_id(session, id=predecessor_id)
+            # A lineage row that can't be found still means old work is carried:
+            # inherited_seal_ids seals an unreadable predecessor to this thread.
+            predecessor_session_id = (
+                predecessor.ma_session_id if predecessor is not None else "unknown-predecessor"
+            )
+        create = (
+            functools.partial(create_ma_session, door_candidates=forwarded)
+            if forwarded
+            else create_ma_session
         )
-        await session.commit()
-    return fresh
+        created = await create(
+            deps,
+            admission,
+            tenant_id=tenant_id,
+            extra_resources=extra_resources,
+            predecessor_session_id=predecessor_session_id,
+            platform=platform,
+        )
+        mount = created.snapshot.door_mount
+        if mount is None:
+            check_forward(guarded)
+            if forwarded:
+                ordinary_factory(guarded)
+                deps = original_deps
+            async with deps.sessionmaker() as session:
+                fresh = await insert_mapping(
+                    session,
+                    created,
+                    created.admission or admission,
+                    tenant_id=tenant_id,
+                    platform=platform,
+                    thread_id=thread_id,
+                    session_account_id=session_account_id,
+                    predecessor_id=predecessor_id,
+                    transfer_file_id=transfer_file_id,
+                    transfer_kind=transfer_kind,
+                )
+                await session.commit()
+            return fresh
+
+        check_forward(guarded)
+        commit_started = False
+        committed = False
+        try:
+            async with guarded() as session:
+                fresh = await insert_mapping(
+                    session,
+                    created,
+                    created.admission or admission,
+                    tenant_id=tenant_id,
+                    platform=platform,
+                    thread_id=thread_id,
+                    session_account_id=session_account_id,
+                    predecessor_id=predecessor_id,
+                    transfer_file_id=transfer_file_id,
+                    transfer_kind=transfer_kind,
+                )
+                commit_started = True
+                await session.commit()
+                committed = True
+        except BaseException:
+            if release_failed(guarded) or committed or commit_started:
+                raise
+            check_release(guarded)
+            discard = functools.partial(
+                _discard_door_session,
+                deps,
+                created.admission or admission,
+                tenant_id=tenant_id,
+                session_id=created.ma_session_id,
+                mount=mount,
+                app_chat_jti=created.app_chat_jti,
+            )
+            await finish_door_recovery(guarded, discard)
+            raise
+
+        check_forward(guarded)
+        return fresh
 
 
 def bind_recorder(
@@ -1305,7 +1809,9 @@ async def bind_session_impl(
         request, runtimes = scope_channel_runtimes(request)
 
         async def _prepare_provider() -> PreparedTurn:
-            if admission.backend_revision_origin == "agent":
+            from daimon.core.turn.runtime_manifest import serves_source
+
+            if serves_source(admission):
                 from daimon.core.turn.runtime_manifest import read_preparation_counterpart
 
                 selected = await read_preparation_counterpart(request)

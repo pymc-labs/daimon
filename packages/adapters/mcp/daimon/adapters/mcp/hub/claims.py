@@ -19,9 +19,10 @@ most the access token's upstream lifetime.
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Mapping, Sequence
-from typing import Any, cast, get_args
+from typing import Any, TypeGuard, cast, get_args
 
 from daimon.adapters.mcp.hub.identity import HubIdentity
 from daimon.core.hub_identity import HubTenant
@@ -78,3 +79,69 @@ def decode_hub_claims(claims: Mapping[str, Any]) -> HubIdentity | None:
     return HubIdentity(
         platform=cast(Platform, platform), platform_user_id=user, tenants=tuple(tenants)
     )
+
+
+_WORKSPACE_ID = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def has_controls(value: str) -> bool:
+    return any(ord(character) < 32 or 127 <= ord(character) <= 159 for character in value)
+
+
+def valid_workspace_id(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and _WORKSPACE_ID.fullmatch(value) is not None
+
+
+def valid_platform_user_id(value: object) -> TypeGuard[str]:
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and value == value.strip()
+        and not has_controls(value)
+    )
+
+
+def _valid_workspace_name(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and bool(value.strip()) and not has_controls(value)
+
+
+def workspace_name(value: object, workspace_id: str) -> str:
+    return value if _valid_workspace_name(value) else workspace_id
+
+
+def decode_personal_claims(claims: Mapping[str, Any]) -> HubIdentity | None:
+    raw = claims.get(UPSTREAM_CLAIMS_KEY)
+    if not isinstance(raw, Mapping):
+        return None
+    raw = cast("Mapping[str, object]", raw)
+    if set(raw) != {"platform", "platform_user_id", "tenants"}:
+        return None
+    platform = raw["platform"]
+    tenants = raw["tenants"]
+    if (
+        not isinstance(platform, str)
+        or platform not in ("discord", "slack")
+        or not valid_platform_user_id(raw["platform_user_id"])
+        or not isinstance(tenants, list)
+        or len(cast("list[object]", tenants)) != 1
+    ):
+        return None
+    entry = cast("list[object]", tenants)[0]
+    if not isinstance(entry, Mapping):
+        return None
+    entry = cast("Mapping[str, object]", entry)
+    if set(entry) != {"tenant_id", "account_id", "workspace_id", "workspace_name"}:
+        return None
+    if not valid_workspace_id(entry["workspace_id"]) or not _valid_workspace_name(
+        entry["workspace_name"]
+    ):
+        return None
+    for value in (entry["tenant_id"], entry["account_id"]):
+        if not isinstance(value, str):
+            return None
+        try:
+            if str(uuid.UUID(value)) != value:
+                return None
+        except ValueError:
+            return None
+    return decode_hub_claims(claims)

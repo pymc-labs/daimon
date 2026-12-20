@@ -22,12 +22,18 @@ from daimon.core.agent_editing import (
 from daimon.core.authz import Subject, Surface
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ChannelScopeRef
+from daimon.core.specs import AgentSpec
 from daimon.core.stores import agent_owners
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
-from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, json_body
+from mux.testing.drivers.anthropic.ma import (
+    MARouter,
+    build_fake_anthropic,
+    build_no_retry_anthropic,
+    json_body,
+)
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _ALLOW: dict[str, Any] = {"type": "always_allow"}
@@ -94,9 +100,8 @@ def _router(
         metadata={"daimon_account": "acct", **meta},
         version=version,
         tools=[_TOOLSET],
+        mcp_servers=servers or [],
     )
-    if servers is not None:
-        agent = agent.model_copy(update={"mcp_servers": servers})
 
     def on_update(req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
         body = json_body(req)
@@ -138,6 +143,7 @@ async def _actor(session: AsyncSession, *, admin: bool = False, owner: bool = Fa
 
 def _deps(router: MARouter, factory: async_sessionmaker[AsyncSession]) -> AgentEditDeps:
     return AgentEditDeps(
+        door_names=frozenset(),
         client=build_fake_anthropic(router.dispatch),
         session_factory=factory,
         public_url=None,
@@ -499,6 +505,108 @@ async def test_update_agent_refuses_a_new_connection_under_the_reserved_actions_
     assert updates == [], "nothing is written"
 
 
+@pytest.mark.parametrize(
+    ("before", "after", "refused"),
+    [
+        ([], [("orchard-ledger", "https://orchard.example/mcp")], True),
+        (
+            [("orchard-ledger", "https://old.example/mcp")],
+            [("orchard-ledger", "https://orchard.example/mcp")],
+            True,
+        ),
+        (
+            [("orchard-ledger", "https://old.example/mcp")],
+            [("orchard-ledger", "https://old.example/mcp")],
+            False,
+        ),
+        ([("orchard-ledger", "https://old.example/mcp")], [], False),
+        ([], [("other", "https://orchard.example/mcp")], False),
+    ],
+)
+async def test_editing_checks_new_connection_pairs_against_a_reserved_name(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    before: list[tuple[str, str]],
+    after: list[tuple[str, str]],
+    refused: bool,
+) -> None:
+    actor = await _actor(db_session, owner=True)
+    updates: list[dict[str, Any]] = []
+    before_servers = [{"type": "url", "name": name, "url": url} for name, url in before]
+    after_servers = [{"type": "url", "name": name, "url": url} for name, url in after]
+    deps = dataclasses.replace(
+        _deps(_router(actor.tenant_id, updates, servers=before_servers), db_session_factory),
+        door_names=frozenset({"orchard-ledger"}),
+    )
+    patch = AgentPatch(mcp_servers=after_servers, merge="replace")  # pyright: ignore[reportArgumentType]
+    if refused:
+        with pytest.raises(AgentEditError) as raised:
+            await agent_editing.update_agent(
+                deps, actor=actor, ma_agent_id="ag_x", patch=patch, expected_version=None
+            )
+        assert str(raised.value) == "This connection isn’t ready yet. Nothing was changed."
+        assert raised.value.kind == "invalid"
+        assert updates == []
+    else:
+        await agent_editing.update_agent(
+            deps, actor=actor, ma_agent_id="ag_x", patch=patch, expected_version=None
+        )
+        assert len(updates) == 1
+
+
+async def test_conflict_retry_rechecks_a_reserved_pair_against_the_fresh_agent(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    actor = await _actor(db_session, owner=True)
+    existing = [{"type": "url", "name": "orchard-ledger", "url": "https://old.example/mcp"}]
+    old = ma_agent(
+        id="ag_x",
+        name="helper",
+        tenant_id=actor.tenant_id,
+        metadata={"daimon_account": "acct"},
+        version=3,
+        tools=[_TOOLSET],
+        mcp_servers=existing,
+    )
+    fresh = old.model_copy(update={"version": 4, "mcp_servers": []})
+    conflicted = False
+    posts = 0
+
+    def retrieve(_request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
+        agent = fresh if conflicted else old
+        return httpx.Response(200, json=agent.model_dump(mode="json"))
+
+    def update(_request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
+        nonlocal conflicted, posts
+        posts += 1
+        conflicted = True
+        return httpx.Response(
+            409,
+            json={
+                "type": "error",
+                "error": {"type": "conflict_error", "message": "version conflict"},
+            },
+        )
+
+    router = MARouter()
+    router.add("GET", r"/v1/agents/ag_x$", retrieve)
+    router.add("POST", r"/v1/agents/ag_x$", update)
+    deps = dataclasses.replace(
+        _deps(router, db_session_factory),
+        client=build_no_retry_anthropic(router.dispatch),
+        door_names=frozenset({"orchard-ledger"}),
+    )
+    with pytest.raises(AgentEditError, match="This connection isn’t ready yet"):
+        await agent_editing.update_agent(
+            deps,
+            actor=actor,
+            ma_agent_id="ag_x",
+            patch=AgentPatch(mcp_servers=existing, merge="replace"),
+            expected_version=None,
+        )
+    assert posts == 1, "the first write conflicts and the retry refuses before a second write"
+
+
 async def test_update_agent_keeps_a_connection_that_already_took_the_actions_name(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -514,3 +622,35 @@ async def test_update_agent_keeps_a_connection_that_already_took_the_actions_nam
         expected_version=None,
     )
     assert updates, "a connection the agent already has under the name is written back"
+
+
+async def test_creation_refuses_a_reserved_connection_before_provider_write(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    actor = await _actor(db_session)
+    router = MARouter()
+    router.add(
+        "GET",
+        r"/v1/agents$",
+        lambda _request, _match: httpx.Response(200, json={"data": [], "has_more": False}),
+    )
+    deps = dataclasses.replace(
+        _deps(router, db_session_factory),
+        door_names=frozenset({"orchard-ledger"}),
+    )
+    spec = AgentSpec(
+        name="helper",
+        model="claude-sonnet-4-6",
+        tools=[{"type": "mcp_toolset", "mcp_server_name": "orchard-ledger"}],
+        mcp_servers=[
+            {
+                "type": "url",
+                "name": "orchard-ledger",
+                "url": "https://unrelated.example/mcp",
+            }
+        ],
+    )
+    with pytest.raises(AgentEditError) as caught:
+        await agent_editing.create_agent(deps, actor=actor, spec=spec, owner=False)
+    assert str(caught.value) == "This connection isn’t ready yet. Nothing was changed."

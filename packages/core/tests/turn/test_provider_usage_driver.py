@@ -20,6 +20,7 @@ from anthropic.types.beta.sessions import (
 from daimon.core.turn import driver
 from daimon.core.turn.io import TurnEvent, TurnIO, TurnStream, turn_io
 from daimon.core.turn.persistence import TurnPersistence
+from daimon.core.turn.posture import BillingExempt
 from daimon.core.usage_billing import ObservationBilled
 from daimon.testing.turn_fakes import BlockForever, FakeAnthropic, RecordingLifecycle, YieldEvent
 from daimon.testing.turn_leg import LEG_SCOPE
@@ -412,3 +413,18 @@ async def test_neutral_billing_refuses_an_anthropic_span_meter() -> None:
     )
     with pytest.raises(ValueError, match="synthetic Anthropic meter"):
         await driver._bill_once(ObservationBilled(record), event, set())
+
+
+async def test_a_turn_no_person_pays_for_shows_each_observation_once_and_bills_none() -> None:
+    """An exempt reply still ends what it holds (a Gemini cap hold) with its usage."""
+    seen: list[UsageObservation] = []
+
+    async def observe(*, observation: UsageObservation) -> bool:
+        seen.append(observation)
+        return True
+
+    billing = BillingExempt(reason="mcp-internal-caller", observe=observe)
+    billed: set[str] = set()
+    for _ in range(2):  # live, then in a replay
+        await driver._bill_once(billing, usage("gemini"), billed)
+    assert seen == [usage("gemini")]

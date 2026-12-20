@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from daimon.adapters.slack.memory import handle_memory_command
 from daimon.adapters.slack.runtime import SlackRuntime
+from daimon.core import memory_view
+from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.agent_memory_stores import insert_memory_store
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_selfhosted_channel_memory, make_tenant
 from daimon.testing.slack_notices import shown_text
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
@@ -316,3 +319,42 @@ async def test_memory_for_a_member_when_slack_lookups_fail_on_the_channel_uses_t
     with patch("daimon.adapters.slack.memory.resolve_web_client", AsyncMock(return_value=web)):
         await handle_memory_command(runtime, _payload())
     assert "/wide.md" in web.chat_postEphemeral.call_args.kwargs["text"]
+
+
+async def test_memory_in_a_self_hosted_channel_shows_the_agents_one_memory(
+    db_session, db_session_factory, monkeypatch
+) -> None:
+    """One memory per agent: a Claude record shows its Anthropic memory even where replies
+    run self-hosted, and an agent that lives on self-hosted shows Daimon's own store."""
+    runtime, web = await _setup(db_session, db_session_factory, seed={"/claude.md": "other"})
+    tenant_id = derive_tenant_uuid(platform="slack", workspace_id=TEAM_ID)
+    agent = await find_agent_by_daimon_tag(
+        runtime.anthropic, tenant_id=tenant_id, name="daimon", records=db_session_factory
+    )
+    assert agent is not None, "the deployment default agent exists"
+    for ma_agent_id, path in ((str(agent.id), "/wrong.md"), ("sh_agent_1", "/kept.md")):
+        await make_selfhosted_channel_memory(
+            db_session,
+            tenant_id=tenant_id,
+            platform="slack",
+            channel_id="C1",
+            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=ma_agent_id),
+            files={path: "self-hosted"},
+        )
+    await db_session.commit()
+
+    async def shown() -> str:
+        with patch("daimon.adapters.slack.memory.resolve_web_client", AsyncMock(return_value=web)):
+            await handle_memory_command(runtime, _payload())
+        return web.chat_postEphemeral.call_args.kwargs["text"]
+
+    text = await shown()
+    assert "/claude.md" in text and "/wrong.md" not in text, "a Claude record's is Anthropic's"
+
+    async def selfhosted_record(*args: Any, **kwargs: Any) -> Any:
+        found = await find_agent_by_daimon_tag(*args, **kwargs)
+        return found and found.model_copy(update={"id": "sh_agent_1"})
+
+    monkeypatch.setattr(memory_view, "find_agent_by_daimon_tag", selfhosted_record)
+    text = await shown()
+    assert "/kept.md" in text and "/claude.md" not in text, "a self-hosted record's is Daimon's"

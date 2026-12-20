@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Literal, cast
 
@@ -41,6 +42,7 @@ from daimon.core.agent_editing import AgentEditError
 from daimon.core.agent_view import SPEND_WINDOW, AgentConfigDoc, McpServer, load_agent_view
 from daimon.core.config import DataServerNodeSettings, Settings, SignedIdentityServer
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
 from daimon.core.mcp_identity import relay_url
 from daimon.core.mcp_server_url import canonical_mcp_url
 from daimon.core.node_exchange import exchange_client
@@ -125,7 +127,7 @@ class DataServerNode:
         server = next(
             (
                 s
-                for s in settings.mcp_identity.servers
+                for s in settings.mcp_identity.ordinary_servers
                 if s.name == config.identity_server and s.auth == "signed"
             ),
             None,
@@ -372,6 +374,23 @@ class DataServerNode:
         deps, actor = change_deps(runtime, caller), actor_of(caller)
         agent = await self._editable(runtime, caller, agent_id)
         await self._attached(runtime, caller, agent_id)
+        reserved = deps.edit.door_names
+        key = None
+        if reserved:
+            taken = {s.name for s in agent.mcp_servers}
+            first = next(_free_relay_keys(self.server.name, taken), None)
+            if (
+                first is not None
+                and first in reserved
+                and not any(self.claims(s.url) for s in agent.mcp_servers)
+            ):
+                key = next(_free_relay_keys(self.server.name, taken | reserved), None)
+                if key is None:
+                    raise HTTPException(status_code=422, detail=DOOR_CONNECTION_REFUSAL)
+                try:
+                    agent_editing.check_connection_limit(len(agent.mcp_servers) + 1, agent.name)
+                except AgentEditError as exc:
+                    raise edit_refusal(exc) from exc
         server_id = await self._server_agent_id(runtime, caller, agent_id)
         if server_id is None or not await self._managed(runtime, caller, server_id):
             try:
@@ -395,7 +414,7 @@ class DataServerNode:
                     deps,
                     actor=actor,
                     ma_agent_id=agent_id,
-                    change=lambda config: self._with_relay(config, relay),
+                    change=lambda config: self._with_relay(config, relay, key, reserved),
                     note=f"Connected {self.label}",
                 )
             except AgentEditError as exc:
@@ -430,11 +449,20 @@ class DataServerNode:
             log.info("web.node.detached", kind=self.kind)
         return await self.status(runtime, caller, agent_id)
 
-    def _with_relay(self, config: AgentConfigDoc, relay: str) -> AgentConfigDoc:
+    def _with_relay(
+        self, config: AgentConfigDoc, relay: str, key: str | None, reserved: frozenset[str]
+    ) -> AgentConfigDoc:
         """`config` with the relay attached; unchanged when a concurrent connect did it. Pure."""
         if any(self.claims(s.url) for s in config.mcp_servers):
             return config
-        return _with_server(config, self.server.name, relay)
+        taken = {s.key for s in config.mcp_servers}
+        if not reserved:
+            key = next(_free_relay_keys(self.server.name, taken))
+        elif key is None or key in taken or key in reserved:
+            key = next(_free_relay_keys(self.server.name, taken | reserved), None)
+            if key is None:
+                raise AgentEditError("Connections changed. Try connecting again.", kind="conflict")
+        return _with_server(config, key, relay)
 
     def _without_servers(self, config: AgentConfigDoc) -> AgentConfigDoc:
         kept = [s for s in config.mcp_servers if not self.claims(s.url)]
@@ -500,10 +528,12 @@ class DataServerNode:
         return router
 
 
-def _with_server(config: AgentConfigDoc, name: str, url: str) -> AgentConfigDoc:
-    """`config` with an MCP server at `url`, keyed `name` or the first free `name-<n>`. Pure."""
-    taken = {s.key for s in config.mcp_servers}
-    key = next(k for k in (name, *(f"{name}-{n}" for n in range(2, 100))) if k not in taken)
+def _free_relay_keys(name: str, taken: set[str]) -> Iterator[str]:
+    return (k for k in (name, *(f"{name}-{n}" for n in range(2, 100))) if k not in taken)
+
+
+def _with_server(config: AgentConfigDoc, key: str, url: str) -> AgentConfigDoc:
+    """`config` with an MCP server at `url`, keyed `key`. Pure."""
     server = McpServer(key=key, name=key, url=url, auth="none", credential=None, tools=[])
     return config.model_copy(update={"mcp_servers": [*config.mcp_servers, server]})
 

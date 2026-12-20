@@ -111,6 +111,8 @@ class WorkflowSummary(BaseModel):
     ticks: list[Tick]
     next_run: str | None
     spend_usd: float
+    #: Whether `spend_usd` holds a request billed at an estimate.
+    spend_estimated: bool = False
     visibility: Literal["private", "shared"]
     mine: bool
     shared_with_me: bool
@@ -294,6 +296,7 @@ def _summary(
     runs: Sequence[RunRow],
     spend: float,
     who: Who,
+    spend_estimated: bool = False,
     next_run: datetime | None = None,
     unreviewed: bool = False,
     origin: tuple[uuid.UUID, Mapping[str, Any]] | None = None,
@@ -319,6 +322,7 @@ def _summary(
         ],
         next_run=iso(next_run) if workflow.status == "active" else None,
         spend_usd=spend,
+        spend_estimated=spend_estimated,
         visibility=workflow.visibility,
         mine=mine,
         shared_with_me=workflow.visibility == "shared" and not mine,
@@ -349,7 +353,10 @@ async def list_summaries(
             seen.append(workflow)
     ids = [w.id for w in seen]
     runs = await reads.recent_runs(session, tenant_id=who.tenant_id, workflow_ids=ids, per=TICKS)
-    spend = await reads.spend_since(session, tenant_id=who.tenant_id, since=_month_start(now))
+    estimated: set[uuid.UUID] = set()
+    spend = await reads.spend_since(
+        session, tenant_id=who.tenant_id, since=_month_start(now), estimated=estimated
+    )
     lives: dict[uuid.UUID, WorkflowVersionRow] = {}
     for workflow in seen:
         for version in (await _versions_of(session, workflow)).values():
@@ -375,6 +382,7 @@ async def list_summaries(
             else None,
             runs=runs.get(w.id, []),
             spend=float(spend.get(w.id, 0)),
+            spend_estimated=w.id in estimated,
             who=who,
             next_run=fires.get(w.id),
             unreviewed=await unreviewed(session, w, lives.get(w.id), default_budget_usd, policy),
@@ -482,8 +490,11 @@ async def workflow_view(
             session, tenant_id=workflow.tenant_id, workflow_ids=[workflow.id], per=TICKS
         )
     ).get(workflow.id, [])
+    estimated: set[uuid.UUID] = set()
     spend = (
-        await reads.spend_since(session, tenant_id=workflow.tenant_id, since=_month_start(now))
+        await reads.spend_since(
+            session, tenant_id=workflow.tenant_id, since=_month_start(now), estimated=estimated
+        )
     ).get(workflow.id, 0)
     latest = await publish_requests.latest_request(
         session, tenant_id=workflow.tenant_id, workflow_id=workflow.id
@@ -525,6 +536,7 @@ async def workflow_view(
         run_as=run_as,
         runs=runs,
         spend=float(spend),
+        spend_estimated=workflow.id in estimated,
         who=who,
         next_run=fires.get(workflow.id),
         unreviewed=await unreviewed(session, workflow, live, default_budget_usd, policy),

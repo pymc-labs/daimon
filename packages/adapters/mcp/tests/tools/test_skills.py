@@ -25,11 +25,15 @@ from daimon.adapters.mcp.tools.skills import (
     _sync_impl,  # pyright: ignore[reportPrivateUsage]
     register_skill_tools,
 )
+from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.defaults.report import Action, ResourceOutcome
+from daimon.core.mux_backend import resource_scope
 from daimon.core.scope import DeploymentDefault
+from daimon.core.skills.ingest import bundle_from_files
+from daimon.core.skills.selfhosted import catalog_of
 from daimon.core.stores.channel_skills import add_channel_skill
 from daimon.core.stores.seeded_skills import record_seeded_skill
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_agent_payload
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
@@ -83,6 +87,31 @@ async def test_list_impl_returns_skill_info_list(
     assert len(result) == 1, "should return one skill"
     assert isinstance(result[0], SkillInfo), "should return SkillInfo items"
     assert result[0].name == "my-skill", "should return bare name stripped of tenant prefix"
+
+
+async def test_list_and_get_show_the_catalog_skills_with_no_anthropic_key(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with db_session_factory() as db, db.begin():
+        tenant = await make_tenant(db)
+        tenant_id, account_id = tenant.id, (await make_account(db, tenant=tenant)).id
+    scope = resource_scope(tenant_id=str(tenant_id), account_id=str(account_id))
+    catalog = catalog_of(db_session_factory, tenant_id)
+    for body in (b"Write.", b"Write more."):
+        files = {"SKILL.md": b"---\nname: notes\ndescription: Notes.\n---\n" + body}
+        await catalog.put_library_skill(
+            scope, skill_id="sh_skill_lib", bundle=bundle_from_files(files)
+        )
+    runtime = _runtime(
+        AsyncAnthropic(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER), db_session_factory
+    )
+    auth = auth_identity(account_id, tenant_id, is_platform_admin=False)
+
+    listed = await _list_impl(runtime, auth)
+    detail = await _get_impl(runtime, auth, "notes")
+
+    assert [(s.name, s.id) for s in listed] == [("notes", "sh_skill_lib")]
+    assert detail.version_count == 2
 
 
 async def test_get_impl_returns_skill_detail_with_version_count(

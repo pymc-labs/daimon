@@ -23,6 +23,7 @@ import aiohttp
 import daimon.adapters.mcp.tools.discord as _discord_mod
 import discord
 import discord.http
+import httpx
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -1289,23 +1290,25 @@ async def test_send_message_into_a_protected_channel_is_refused_and_posts_nothin
 
 
 @pytest.mark.parametrize("provider_guard", ["token", "context"])
-@pytest.mark.parametrize("actor_state", ["active", "archived", "foreign"])
-async def test_selfhosted_send_uses_local_persona_without_anthropic(
+@pytest.mark.parametrize("actor_state", ["active", "archived", "foreign", "claude"])
+async def test_a_self_hosted_send_carries_its_agents_persona(
     monkeypatch, db_session, db_session_factory, provider_guard, actor_state
 ):
-    import time
+    """A self-hosted reply's post carries its agent's name and picture: a Daimon record's on
+    an install with no Anthropic key, and a Claude record's on one with a key."""
     from contextlib import nullcontext
-    from unittest.mock import AsyncMock
 
     from daimon.adapters.mcp.tools.discord import _post_transport
-    from daimon.core.anthropic_guard import without_anthropic
+    from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER, without_anthropic
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.mux_backend import resource_scope
     from daimon.core.stores.agent_avatars import generate_default_png, replace_avatar
     from daimon.core.stores.selfhosted_resources import SelfHostedAgents
     from daimon.testing.factories import make_account
+    from daimon.testing.ma_models import ma_agent
     from mux.contracts.ids import ModelRef
     from mux.contracts.resources import AgentSpec
+    from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
     from pydantic import HttpUrl
 
     tenant = await make_tenant(db_session)
@@ -1328,22 +1331,29 @@ async def test_selfhosted_send_uses_local_persona_without_anthropic(
     )
     if actor_state == "archived":
         await agents.archive(scope, agent.ref, key="archive-persona")
-    actor_id = derive_agent_uuid(tenant_id=owner.id, ma_agent_id=agent.ref.id)
+    claude = ma_agent(id="agent_claude", name="Local Researcher", tenant_id=tenant.id)
+    router = MARouter()
+    router.add_agent_list(claude)
+    router.add_agent(claude)
+
+    def keyless(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"a keyless install reached Anthropic: {request.url.path}")
+
+    client = build_fake_anthropic(router.dispatch if actor_state == "claude" else keyless)
+    if actor_state != "claude":
+        client.api_key = ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+    actor_id = derive_agent_uuid(
+        tenant_id=owner.id, ma_agent_id=claude.id if actor_state == "claude" else agent.ref.id
+    )
     auth = replace(
         _auth(),
         tenant_id=tenant.id,
         chat_agent_id=actor_id,
         anthropic_disabled=provider_guard == "token",
     )
-    # Selfhosted records, including missing/archived ones, must bypass stale remote names.
-    monkeypatch.setitem(
-        _send_mod._actor_names,
-        (tenant.id, actor_id),
-        ("stale name", False, None, time.monotonic() + 600),
+    runtime = replace(
+        _runtime_with_discord_token(session_factory=db_session_factory), client=client
     )
-    forbidden_lookup = AsyncMock(side_effect=AssertionError("Anthropic lookup attempted"))
-    monkeypatch.setattr(_send_mod, "find_agent_by_derived_uuid_cached", forbidden_lookup)
-    runtime = _runtime_with_discord_token(session_factory=db_session_factory)
     runtime.settings.agent_identity.enabled = True
     runtime.settings.mcp.public_url = HttpUrl("https://daimon.example/mcp")
     webhook_posts = []
@@ -1381,8 +1391,7 @@ async def test_selfhosted_send_uses_local_persona_without_anthropic(
     with without_anthropic() if provider_guard == "context" else nullcontext():
         row = await _send_message_impl(runtime, auth, channel_id="222", content="posted")
     assert row.content == "posted"
-    forbidden_lookup.assert_not_awaited()
-    if actor_state == "active":
+    if actor_state in ("active", "claude"):
         assert len(webhook_posts) == 1
         assert webhook_posts[0]["username"] == "Local Researcher"
         assert webhook_posts[0]["avatar_url"] == (

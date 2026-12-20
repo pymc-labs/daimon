@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from daimon.core import model_switch
+from daimon.core.agent_catalog import provider_efforts
 from daimon.core.backend_refusals import refusal_card
 from daimon.core.channel_backend import AgentBackendRefused
 from daimon.core.model_switch import (
@@ -39,6 +40,16 @@ def test_the_select_keeps_the_current_model_within_the_limit() -> None:
     shown = picker.limited()
     assert len(shown) == SELECT_LIMIT, "a Discord select holds 25 options"
     assert choices[39] in shown, "the current model stays in the select"
+
+
+def test_a_query_filters_on_label_or_id_before_the_cap() -> None:
+    """A search finds a model past the cap, by label or id, and drops the current one if no match."""
+    choices = tuple(_choice(i) for i in range(40))
+    picker = ModelPicker(choices=choices, current=choices[0].model)
+    assert [c.id for c in picker.limited(query="MODEL 3")] == [f"m{i}" for i in (3, *range(30, 40))]
+    assert [c.id for c in picker.limited(query="m39")] == ["m39"], "by id, current not forced"
+    assert len(picker.limited(query="model")) == SELECT_LIMIT, "capped after the filter"
+    assert picker.limited(query="nothing") == ()
 
 
 def test_a_short_list_is_shown_whole() -> None:
@@ -73,6 +84,7 @@ def _effort_service(
     preview = SimpleNamespace(allowed=True, setting_revision=4, digest="d", declared_drops=("x",))
     revision = SimpleNamespace(
         backend=backend,
+        model=None,
         profile=None,
         requires=None,
         thread_mode=None,
@@ -84,8 +96,9 @@ def _effort_service(
         current=AsyncMock(return_value=revision),
         preview_settings=AsyncMock(return_value=preview),
         set_settings=AsyncMock(),
+        efforts=AsyncMock(side_effect=lambda _tenant, backend, _model: provider_efforts(backend)),
     )
-    load = AsyncMock(return_value=(SimpleNamespace(), SimpleNamespace()))
+    load = AsyncMock(return_value=(SimpleNamespace(tenant_id=None), SimpleNamespace()))
     monkeypatch.setattr(model_switch, "_load", load)
     return service
 

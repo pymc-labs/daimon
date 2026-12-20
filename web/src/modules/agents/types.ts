@@ -10,7 +10,7 @@ export type Effort = "low" | "medium" | "high" | "xhigh" | "max"
 
 /** `effort` null runs the model's own default. */
 export type ModelChoice = { id: string; backend: Backend; speed: "standard" | "fast"; effort: Effort | null }
-export type CatalogModel = { id: string; label: string; backend: Backend; in_usd: number; out_usd: number; fast?: boolean; efforts?: Effort[] }
+export type CatalogModel = { id: string; label: string; backend: Backend; group: string; in_usd: number; out_usd: number; fast?: boolean; efforts?: Effort[]; web_search?: boolean }
 
 /** `agent_toolset_20260401` configs. */
 export type BuiltinTool = { name: string; enabled: boolean }
@@ -49,9 +49,6 @@ export type Place = {
   confidential?: boolean
 }
 
-/** An agent this one may ask for help: its id and name. */
-export type Helper = { id: string; name: string }
-
 export type AgentConfig = {
   name: string
   purpose: string
@@ -64,8 +61,6 @@ export type AgentConfig = {
   mcp_servers: McpServer[]
   /** Null when the reader may not see reach details. */
   places: Place[] | null
-  /** Null when the reader may not see details; absent in versions that predate helpers. */
-  helpers?: Helper[] | null
 }
 
 export type PersonRef = { id: string; name: string }
@@ -84,15 +79,15 @@ export type Agent = AgentConfig & {
   updated_by: PersonRef
   last_used_at: string | null
   spend_usd: number
+  /** Whether `spend_usd` holds an estimate. */
+  spend_estimated?: boolean
   can_edit: boolean
-  /** An admin changes a seeded agent's helper list in place, though nothing else of it. */
-  can_edit_helpers: boolean
   /** Prompt, credentials and reach detail: owners, co-owners and admins. */
   can_view_details: boolean
   nodes: AgentNode[]
 }
 
-export type AgentSummary = Pick<Agent, "id" | "name" | "purpose" | "avatar" | "version" | "owner" | "updated_at" | "updated_by" | "last_used_at" | "spend_usd" | "can_edit" | "co_owners"> & {
+export type AgentSummary = Pick<Agent, "id" | "name" | "purpose" | "avatar" | "version" | "owner" | "updated_at" | "updated_by" | "last_used_at" | "spend_usd" | "spend_estimated" | "can_edit" | "co_owners"> & {
   /** Changes in the signed-in person's draft. */
   draft_changes: number
   model_label: string
@@ -101,7 +96,7 @@ export type AgentSummary = Pick<Agent, "id" | "name" | "purpose" | "avatar" | "v
 }
 
 export type Change = {
-  /** Stable key: `system`, `model`, `skill:<id>`, `mcp:<key>`, `mcp:<key>/<tool>`, `tool:<name>`, `place:<id>`, `helper:<id>`, `name`, `purpose`. */
+  /** Stable key: `system`, `model`, `skill:<id>`, `mcp:<key>`, `mcp:<key>/<tool>`, `tool:<name>`, `place:<id>`, `name`, `purpose`. */
   key: string
   node: string
   label: string

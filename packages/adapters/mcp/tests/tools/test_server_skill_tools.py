@@ -95,7 +95,7 @@ def runtime(
         session_factory=db_session_factory,
         settings=object(),
         fernet=None,
-        identity_key=None,
+        identity_signer=None,
         node_held={},
     )
     return cast(McpRuntime, rt)

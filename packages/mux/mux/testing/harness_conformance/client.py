@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from urllib.parse import urlencode
 
 import httpx
 
 from mux.drivers.selfhosted.wire import (
     ActionRequest,
     CancelResponse,
+    CompleteRequest,
     Event,
     EventsResponse,
     HealthResponse,
+    SteerRequest,
     TurnRequest,
 )
 
@@ -36,7 +39,10 @@ def parse_sse(text: str) -> list[Event]:
 
 
 class HarnessClient:
-    """Calls one harness; ``base_url`` may be replaced after a restart."""
+    """Calls one harness; ``base_url`` may be replaced after a restart.
+
+    Like the driver, a call about a turn names the turn's session in the ``session_id``
+    query: the one its submit named, else ``session_id`` when the caller gives one."""
 
     def __init__(
         self,
@@ -50,6 +56,17 @@ class HarnessClient:
         self.token = token
         self.timeout_s = timeout_s
         self._http = httpx.AsyncClient(timeout=timeout_s, transport=transport)
+        self._sessions: dict[str, str] = {}
+
+    @property
+    def submitted(self) -> list[str]:
+        """Every turn this client posted, oldest first."""
+        return list(self._sessions)
+
+    def _turn_path(self, turn_id: str, action: str, session_id: str | None = None) -> str:
+        session = self._sessions.get(turn_id, session_id)
+        query = "" if session is None else "?" + urlencode({"session_id": session})
+        return f"/v0/turns/{turn_id}/{action}{query}"
 
     async def aclose(self) -> None:
         await self._http.aclose()
@@ -82,13 +99,31 @@ class HarnessClient:
         ``after_seq`` is the client's fence: the harness never numbers a new event at or below it.
         """
         accept = "text/event-stream" if sse else "application/json"
-        query = "" if after_seq is None else f"?after_seq={after_seq}"
+        self._sessions[request.turn_id] = request.session_id
+        query = {"session_id": request.session_id}
+        if after_seq is not None:
+            query["after_seq"] = str(after_seq)
         return await self.request(
             "POST",
-            "/v0/turns" + query,
+            "/v0/turns?" + urlencode(query),
             json=request.model_dump(mode="json"),
             headers={"Accept": accept},
         )
+
+    async def steer(
+        self, turn_id: str, steer: SteerRequest, *, session_id: str | None = None
+    ) -> httpx.Response:
+        path = self._turn_path(turn_id, "input", session_id)
+        return await self.request("POST", path, json=steer.model_dump(mode="json"))
+
+    async def models(self) -> httpx.Response:
+        return await self.request("GET", "/v0/models")
+
+    async def complete(self, request: CompleteRequest) -> httpx.Response:
+        return await self.request("POST", "/v0/complete", json=request.model_dump(mode="json"))
+
+    async def complete_state(self, request_id: str) -> httpx.Response:
+        return await self.request("GET", f"/v0/complete/{request_id}")
 
     async def events_response(
         self, session_id: str, after_seq: int = 0, *, replay_after_seq: int | None = None
@@ -109,11 +144,11 @@ class HarnessClient:
 
     async def act(self, turn_id: str, action: ActionRequest) -> httpx.Response:
         return await self.request(
-            "POST", f"/v0/turns/{turn_id}/actions", json=action.model_dump(mode="json")
+            "POST", self._turn_path(turn_id, "actions"), json=action.model_dump(mode="json")
         )
 
     async def cancel(self, turn_id: str) -> httpx.Response:
-        return await self.request("POST", f"/v0/turns/{turn_id}/cancel")
+        return await self.request("POST", self._turn_path(turn_id, "cancel"))
 
     async def cancelled(self, turn_id: str) -> bool:
         response = await self.cancel(turn_id)

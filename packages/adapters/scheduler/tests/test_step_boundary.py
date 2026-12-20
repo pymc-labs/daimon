@@ -33,17 +33,19 @@ from daimon.adapters.scheduler.main import (
     _run_one_tick_step,  # pyright: ignore[reportPrivateUsage]  # boundary behaviour test
     _sweep_github_app_tokens,  # pyright: ignore[reportPrivateUsage]  # boundary behaviour test
     _sweep_pending_files,  # pyright: ignore[reportPrivateUsage]  # boundary behaviour test
+    _sweep_write_proofs,  # pyright: ignore[reportPrivateUsage]  # boundary behaviour test
 )
 from daimon.adapters.scheduler.workflows import loops as workflow_loops
 from daimon.core.config import Settings
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from sqlalchemy.exc import PendingRollbackError, ProgrammingError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import SessionTransaction
 
-# Awaited calls that need no decorator, with the reason each is safe. Empty: every
-# step goes through `scheduler_step`. Attribute calls (`await obj.method()`) are
-# keyed by their source text.
-ALLOWED_UNGUARDED: dict[str, str] = {}
+ALLOWED_UNGUARDED = {
+    "_sweep_erasure": "Handles discovery and exchange failures locally",
+    "_sweep_write_proofs": "Handles discovery and candidate failures locally",
+}
 
 
 def _call_name(call: ast.Call) -> str:
@@ -107,6 +109,22 @@ def tick_step_names(source: str) -> set[str]:
                     ):
                         direct.add(ast.unparse(inner.args[0]))
     return set(_called_names(scopes)) | direct
+
+
+def once_step_names(source: str) -> set[str]:
+    """Steps run by the `--once` path alone."""
+    return set(
+        _called_names(
+            [
+                inner
+                for node in ast.walk(ast.parse(source))
+                if isinstance(node, ast.If)
+                and isinstance(node.test, ast.Attribute)
+                and node.test.attr == "once"
+                for inner in node.body
+            ]
+        )
+    )
 
 
 def _guarded(source: str) -> set[str]:
@@ -180,9 +198,24 @@ def test_allow_list_has_no_stale_entries() -> None:
 
 
 def test_contract_covers_run_one_tick_and_the_loop_callbacks() -> None:
-    steps = tick_step_names(_main_source())
-    assert {"_run_one_tick_step", "_sweep_compute", "_sweep_privacy_deletes"} <= steps
+    source = _main_source()
+    steps = tick_step_names(source)
+    assert {
+        "_run_one_tick_step",
+        "_sweep_compute",
+        "_sweep_erasure",
+        "_sweep_privacy_deletes",
+        "_sweep_selfhosted_catalogs",
+    } <= steps
+    assert "_sweep_erasure" in once_step_names(source)
     assert "run_one_tick" not in steps
+
+
+def test_one_tick_runs_every_pass_of_the_loop() -> None:
+    """`--once` runs the passes the loop runs, each loop's by its one-pass form."""
+    one_pass = {"_workflow_loops": "_workflows_once"}
+    loop = {one_pass.get(step, step) for step in tick_step_names(_main_source())}
+    assert loop - once_step_names(_main_source()) == set()
 
 
 def test_dispatch_shares_its_loop_with_no_other_step() -> None:
@@ -245,7 +278,9 @@ async def test_github_app_token_sweep_logs_a_database_error_instead_of_raising(
     fernet = MultiFernet([Fernet(Fernet.generate_key())])
     with (
         patch.object(
-            scheduler_main, "select_stale_tokens", AsyncMock(side_effect=SQLAlchemyError("down"))
+            scheduler_main,
+            "select_stale_tokens",
+            AsyncMock(side_effect=PoolTimeoutError("sample pool timeout")),
         ),
         structlog.testing.capture_logs() as logs,
     ):
@@ -261,7 +296,7 @@ async def test_pending_file_sweep_logs_a_database_error_instead_of_raising(
         patch.object(
             scheduler_main,
             "sweep_pending_file_deletes",
-            AsyncMock(side_effect=SQLAlchemyError("down")),
+            AsyncMock(side_effect=PoolTimeoutError("sample pool timeout")),
         ),
         structlog.testing.capture_logs() as logs,
     ):
@@ -275,10 +310,14 @@ async def test_github_app_session_steps_log_a_database_error_instead_of_raising(
     fernet = MultiFernet([Fernet(Fernet.generate_key())])
     with (
         patch.object(
-            scheduler_main, "list_live_app_sessions", AsyncMock(side_effect=SQLAlchemyError("x"))
+            scheduler_main,
+            "list_live_app_sessions",
+            AsyncMock(side_effect=PoolTimeoutError("sample pool timeout")),
         ),
         patch.object(
-            scheduler_main, "list_closed_app_sessions", AsyncMock(side_effect=SQLAlchemyError("x"))
+            scheduler_main,
+            "list_closed_app_sessions",
+            AsyncMock(side_effect=PoolTimeoutError("sample pool timeout")),
         ),
         structlog.testing.capture_logs() as logs,
     ):
@@ -292,13 +331,41 @@ async def test_github_app_session_steps_log_a_database_error_instead_of_raising(
     ]
 
 
-async def test_scheduler_step_does_not_hide_other_errors() -> None:
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("bug"),
+        PermissionError("bug"),
+    ],
+)
+async def test_scheduler_step_does_not_hide_other_errors(error: Exception) -> None:
     @scheduler_step
     async def broken() -> None:
-        raise RuntimeError("bug")
+        raise error
 
-    with pytest.raises(RuntimeError, match="bug"):
+    with pytest.raises(type(error), match="bug"):
         await broken()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ProgrammingError("SELECT", None, Exception("sample database bug")),
+        PermissionError("sample database bug"),
+        FileNotFoundError("sample database bug"),
+        OSError("sample database bug"),
+    ],
+    ids=["sql-programming", "permission", "missing-file", "unclassified-os-error"],
+)
+async def test_proof_sweep_propagates_discovery_errors(
+    db_session_factory: async_sessionmaker[AsyncSession], error: Exception
+) -> None:
+    with (
+        patch.object(scheduler_main, "database_clock", AsyncMock(side_effect=error)),
+        pytest.raises(type(error), match="sample database bug") as raised,
+    ):
+        await _sweep_write_proofs(db_session_factory)
+    assert raised.value is error
 
 
 @pytest.mark.parametrize("step", ["tokens", "mapped", "mcp", "close"])
@@ -368,7 +435,7 @@ async def test_a_failing_step_does_not_stop_the_next_tick() -> None:
 
     @scheduler_step
     async def failing_sweep() -> None:
-        raise SQLAlchemyError("down")
+        raise PoolTimeoutError("sample pool timeout")
 
     async def tick() -> None:
         nonlocal ticks
@@ -378,7 +445,6 @@ async def test_a_failing_step_does_not_stop_the_next_tick() -> None:
             stop.set()
 
     noop: Callable[[], Awaitable[None]] = AsyncMock()
-    kwargs: dict[str, Any] = {"usage_sweep": None, "interval_s": 0.01, "stop_event": stop}
     async with asyncio.timeout(5):
         await _run_loops(
             tick=tick,
@@ -387,18 +453,20 @@ async def test_a_failing_step_does_not_stop_the_next_tick() -> None:
             privacy_sweep=noop,
             compute_sweep=noop,
             compute_task_poll=noop,
-            **kwargs,
+            usage_sweep=None,
+            interval_s=0,
+            stop_event=stop,
         )
     assert ticks == 3
 
 
-async def test_run_one_tick_step_logs_a_database_error_at_commit(
+async def test_run_one_tick_step_contains_a_failed_transaction_at_commit(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """`run_one_tick` opens its transaction outside its own catches."""
 
     def commit_fails(self: SessionTransaction, *args: object, **kwargs: object) -> None:
-        raise OperationalError("COMMIT", {}, Exception("connection lost"))
+        raise PendingRollbackError("sample transaction needs a rollback")
 
     with (
         patch.object(SessionTransaction, "commit", commit_fails),

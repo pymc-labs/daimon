@@ -70,6 +70,7 @@ async def _load(context: CommandContext) -> HereCard:
             channel_id=asked.channel_id,
             thread_id=thread_id,
             caller_id=asked.user_id,
+            default=runtime.deployment_default,
         ),
         runtime.sessionmaker() as session,
     ):

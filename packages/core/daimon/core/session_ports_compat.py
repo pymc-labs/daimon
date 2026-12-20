@@ -7,7 +7,7 @@ existing SDK return/exception types for unchanged downstream consumers.
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from secrets import token_hex
 from typing import cast
 
@@ -24,9 +24,15 @@ from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import Revision, Scope
 from mux.contracts.ports import SessionResources
 from mux.contracts.resources import ResourceBinding, Session, SessionSpec
-from mux.drivers.anthropic import NativeSessionResources, SessionWalk
+from mux.drivers.anthropic import (
+    SESSION_CREATE_NAMESPACE,
+    NativeSessionResources,
+    SessionCreate,
+    SessionReceipt,
+    SessionWalk,
+)
 from mux.profiles.anthropic import SESSION_WALK_NAMESPACE
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 
 
 def session_scope(
@@ -49,6 +55,10 @@ def sdk_session(record: Session) -> BetaManagedAgentsSession:
     return construct_type_unchecked(value=record.native, type_=BetaManagedAgentsSession)
 
 
+class SessionProjectionError(Exception):
+    """The provider answered, but its session could not be reconstructed."""
+
+
 async def create_session_record(
     client: AsyncAnthropic,
     *,
@@ -59,6 +69,7 @@ async def create_session_record(
     resources: Sequence[Resource] | None,
     vault_ids: Sequence[str] | None = None,
     budget: Mapping[str, JsonValue] | None = None,
+    on_receipt: Callable[[SessionReceipt], None] | None = None,
 ) -> BetaManagedAgentsSession:
     """None omits a field; explicit empty resources stay explicit for isolation."""
     agent_id = agent if isinstance(agent, str) else agent["id"]
@@ -138,8 +149,8 @@ async def create_session_record(
             "environment": resource_ref(backend, "environment", environment_id, scope=scope),
             "config_revision": 0,
             "extensions": {
-                "anthropic.session_create": ExtensionConfig(
-                    namespace="anthropic.session_create", version=1, value=config
+                SESSION_CREATE_NAMESPACE: ExtensionConfig(
+                    namespace=SESSION_CREATE_NAMESPACE, version=1, value=config
                 )
             },
         }
@@ -147,10 +158,23 @@ async def create_session_record(
             values["metadata"] = dict(metadata)
         if resources is not None:
             values["resources"] = tuple(bindings)
-        record = await legacy_call(
-            backend.sessions.create(scope, SessionSpec.model_validate(values), key=token_hex(16))
+        if on_receipt is None:
+            record = await legacy_call(
+                backend.sessions.create(
+                    scope, SessionSpec.model_validate(values), key=token_hex(16)
+                )
+            )
+            return sdk_session(record)
+
+        creation = backend.extension(SessionCreate, namespace=SESSION_CREATE_NAMESPACE, version=1)
+        staged = await legacy_call(
+            creation.begin_create(scope, SessionSpec.model_validate(values), key=token_hex(16))
         )
-        return sdk_session(record)
+        on_receipt(staged.receipt)
+        try:
+            return sdk_session(staged.project())
+        except (ValidationError, ValueError, TypeError, AttributeError):
+            raise SessionProjectionError("session projection failed") from None
     finally:
         secrets.clear()
 

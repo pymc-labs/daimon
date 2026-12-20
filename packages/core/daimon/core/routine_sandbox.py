@@ -188,6 +188,7 @@ async def pin_at(
             client,
             tenant_id=tenant_id,
             name=scoped.environment_name or "default",
+            agent_id=agent_id,
             records=session_factory,
         )
     except Exception as exc:  # any read failure refuses the opt-in
@@ -231,7 +232,11 @@ async def current_agent_pin(
                 )
             environment_name = scoped.environment_name or "default"
         environment = await find_environment_by_daimon_tag(
-            client, tenant_id=tenant_id, name=environment_name, records=session_factory
+            client,
+            tenant_id=tenant_id,
+            name=environment_name,
+            agent_id=None if agent is None else agent.id,
+            records=session_factory,
         )
     except Exception as exc:  # any read failure refuses the opt-in
         raise _unavailable(f"agent {agent_name}", str(exc)) from exc
@@ -345,7 +350,11 @@ async def _agent_pin_matches(
         return False
     try:
         environment = await find_environment_by_daimon_tag(
-            client, tenant_id=tenant_id, name=pin.environment_name, records=records
+            client,
+            tenant_id=tenant_id,
+            name=pin.environment_name,
+            agent_id=agent_id,
+            records=records,
         )
     except Exception:  # unreadable: fail closed
         log.warning("routine.sandbox_pin_unreadable", environment_name=pin.environment_name)

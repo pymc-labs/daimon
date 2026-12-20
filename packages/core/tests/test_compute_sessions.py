@@ -184,6 +184,115 @@ async def test_owner_tenant_origin_and_machine_token_isolation(db_engine, db_cle
     assert fake.deleted_regions == ["us-central1"]
 
 
+async def test_compute_origin_equality_ignores_deferred_signed_evidence(db_engine, db_clean):
+    from daimon.core._models import TurnOrigin
+    from daimon.core.stores.turn_origins import revoke_origin_read_stamp
+    from sqlalchemy import select, update
+
+    sessions = async_sessionmaker(db_engine, expire_on_commit=False)
+    owner, _, _ = await caller(sessions)
+    fake = FakeComputeProvider()
+    service = ComputeSessions(sessions, settings(), fake, clock=lambda: NOW)
+    session = await launch(service, owner)
+    async with sessions.begin() as db:
+        await db.execute(
+            update(TurnOrigin)
+            .where(TurnOrigin.id == owner.origin.id)
+            .values(
+                direct_mention_user_id="101",
+                door_release_evidence={"v": 1},
+            )
+        )
+    assert await launch(service, owner) == session
+
+    async def refreshed():
+        async with sessions() as db:
+            row = await get_active_origin(
+                db,
+                tenant_id=owner.tenant_id,
+                account_id=owner.account_id,
+                origin_id=owner.origin.id,
+                platform="discord",
+                now=NOW,
+            )
+        assert row is not None
+        return replace(owner, origin=row)
+
+    async with sessions.begin() as db:
+        await db.execute(
+            update(TurnOrigin)
+            .where(TurnOrigin.id == owner.origin.id)
+            .values(
+                platform_message_id="501",
+                direct_mention_message_id="501",
+                lease_holder="worker",
+                lease_fence=1,
+                door_release_evidence=None,
+            )
+        )
+        stored = (
+            await db.execute(
+                select(
+                    TurnOrigin.door_release_revision.is_(None),
+                    TurnOrigin.door_release_evidence.is_(None),
+                ).where(TurnOrigin.id == owner.origin.id)
+            )
+        ).one()
+        assert stored == (True, True), "capture the caller before a release exists"
+    before_release = await refreshed()
+    assert await launch(service, before_release) == session
+
+    async with sessions.begin() as db:
+        await db.execute(
+            update(TurnOrigin)
+            .where(TurnOrigin.id == owner.origin.id)
+            .values(
+                door_release_revision=0,
+                door_release_evidence={
+                    "v": 1,
+                    "thread_type": 11,
+                    "category_id": "601",
+                    "viewer_ids": ["101"],
+                    "policy_digest": "none",
+                    "receivers": [
+                        {
+                            "name": "tools",
+                            "registration_digest": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                            "space_name": "north",
+                            "operation_agent": "agent_daimon",
+                            "tool_key": "tools/read",
+                            "rooms": ["discord:100:210"],
+                            "open_threads": ["discord:100:310"],
+                        }
+                    ],
+                },
+            )
+        )
+    before_stop = await refreshed()
+    assert before_release.origin.door_release_revision is None
+    assert before_stop.origin.door_release_revision == 0
+    assert before_stop.origin == before_release.origin.model_copy(
+        update={"door_release_revision": 0}
+    )
+    assert {"direct_mention_user_id", "door_release_evidence"}.isdisjoint(
+        before_stop.origin.model_dump()
+    )
+    with pytest.raises(StoreError) as refused:
+        await launch(service, before_release)
+    assert str(refused.value) == "Use an active attended conversation with the session owner."
+    assert await launch(service, before_stop) == session
+    async with sessions.begin() as db:
+        await revoke_origin_read_stamp(
+            db,
+            origin_id=owner.origin.id,
+            expected_binding=(owner.chat_session_id, "worker", 1),
+        )
+    with pytest.raises(StoreError):
+        await launch(service, before_stop)
+    assert await launch(service, await refreshed()) == session
+    assert len(fake.resources) == 1
+
+
 async def test_the_owner_lists_and_stops_a_machine_from_another_conversation(db_engine, db_clean):
     """Only the conversation a machine started in uses it; its owner lists and stops it anywhere."""
     sm = async_sessionmaker(db_engine, expire_on_commit=False)

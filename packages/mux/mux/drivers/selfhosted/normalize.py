@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 
 from pydantic import JsonValue
 
@@ -10,11 +11,16 @@ from mux.contracts import events as mux
 from mux.contracts.ids import ModelRef, ResourceRef
 from mux.contracts.usage import UsageObservation
 from mux.drivers.selfhosted import wire
+from mux.drivers.selfhosted.wire import wire_id
 from mux.errors import ProviderError, ScopeViolation
 
 
 def identity(session_id: str, seq: int) -> str:
     return f"selfhosted:{session_id}:{seq}"
+
+
+def thread_of(event: wire.Event) -> str | None:
+    return None if event.thread_id is None else wire_id(event.thread_id)
 
 
 def usage(event: wire.Event, session: ResourceRef) -> UsageObservation:
@@ -25,6 +31,7 @@ def usage(event: wire.Event, session: ResourceRef) -> UsageObservation:
             revision=1,
             session=session,
             turn_id=event.turn_id,
+            thread_id=thread_of(event),
             model=ModelRef(provider="selfhosted", id=str(event.data["model"]))
             if "model" in event.data
             else None,
@@ -35,27 +42,39 @@ def usage(event: wire.Event, session: ResourceRef) -> UsageObservation:
             observed_at=event.at,
         )
     data = wire.UsageData.model_validate(event.data)
-    if data.cached_input_tokens > data.input_tokens or data.reasoning_tokens > data.output_tokens:
+    if (
+        data.cached_input_tokens > data.input_tokens
+        or (data.cache_write_tokens or 0) > data.input_tokens
+        or data.reasoning_tokens > data.output_tokens
+    ):
         raise ProviderError("upstream", retryable=False, native_code="invalid_usage_subsets")
     return UsageObservation(
         id=f"selfhosted:{session.id}:{event.turn_id}:request:{data.request_id}",
-        revision=2,
+        # Unknown, then the harness's estimate, then the gateway's report.
+        revision=2 if data.estimated else 3,
         session=session,
         turn_id=event.turn_id,
+        thread_id=thread_of(event),
         model=ModelRef(provider="selfhosted", id=data.model),
         grain="model_request",
         basis="increment",
         completeness="measured",
         input_tokens=data.input_tokens,
         input_cached_tokens=data.cached_input_tokens,
+        input_cache_write_tokens=data.cache_write_tokens,
         output_tokens=data.output_tokens,
         output_reasoning_tokens=data.reasoning_tokens,
+        web_searches=data.web_searches,
+        reported_cost_usd=None
+        if data.cost_usd is None or data.estimated
+        else Decimal(data.cost_usd),
+        estimated=data.estimated,
         native_meter=event.data,
         observed_at=event.at,
     )
 
 
-def parts(values: list[wire.Part]) -> tuple[mux.ContentPart, ...]:
+def parts(values: list[wire.MessagePart]) -> tuple[mux.ContentPart, ...]:
     return tuple(
         mux.TextPart(text=value.text)
         if isinstance(value, wire.TextPart)
@@ -72,13 +91,20 @@ def normalize(event: wire.Event, session: ResourceRef) -> mux.Event:
     if event.session_id != session.id:
         raise ScopeViolation(session.id, "harness returned a foreign session event")
     item_id = identity(session.id, event.seq)
-    if event.type in {"model_request_started", "checkpoint_warning"}:
+    if (
+        event.type in {"model_request_started", "checkpoint_warning"}
+        or event.type in wire.OPEN_EVENT_TYPES - {"user_input"}
+        or event.type not in wire.DATA_MODELS
+    ):
+        # A worker's start and end read as other drivers' subagent threads.
+        threads = {"thread_started": "agent.thread.started", "thread_ended": "agent.thread.ended"}
         return mux.Event(
             id=item_id,
             session_id=session.id,
             sequence=event.seq,
             turn_id=event.turn_id,
-            type="native.selfhosted." + event.type,
+            thread_id=thread_of(event),
+            type=threads.get(event.type, "native.selfhosted." + event.type),
             observed_at=event.at,
             occurred_at=event.at,
             authority="record",
@@ -128,7 +154,7 @@ def normalize(event: wire.Event, session: ResourceRef) -> mux.Event:
             type_, payload = (
                 "agent.tool_use",
                 mux.ToolUsePayload(
-                    call_id=data.call_id,
+                    call_id=wire_id(data.call_id),
                     tool_name=data.name,
                     input=object_input(data.input),
                     executor=data.executor,
@@ -138,7 +164,7 @@ def normalize(event: wire.Event, session: ResourceRef) -> mux.Event:
             type_, payload = (
                 "agent.tool_result",
                 mux.ToolResultPayload(
-                    call_id=data.call_id,
+                    call_id=wire_id(data.call_id),
                     content=(
                         mux.TextPart(
                             text=data.output
@@ -157,8 +183,10 @@ def normalize(event: wire.Event, session: ResourceRef) -> mux.Event:
                         mux.RequiredAction(
                             id=data.action_id,
                             kind=data.kind,
-                            call_id=data.call_id,
-                            payload={"name": data.name, "input": data.input},
+                            call_id=wire_id(data.call_id),
+                            # A worker's action names its thread, as a batch holds every thread's.
+                            payload={"name": data.name, "input": data.input}
+                            | ({} if event.thread_id is None else {"thread_id": thread_of(event)}),
                         ),
                     )
                 ),
@@ -171,13 +199,21 @@ def normalize(event: wire.Event, session: ResourceRef) -> mux.Event:
                     observation_id=observation.id, revision=observation.revision
                 ),
             )
+        case wire.UserInputData():
+            # The event names the input only; its content is the sender's own message.
+            type_, payload = (
+                "user.message",
+                mux.UserMessagePayload(input_id=data.input_id, content=(), mode="steer"),
+            )
         case wire.TurnEndedData():
+            # A turn cut off by a lost volume cannot continue: it failed, it was not stopped.
+            lost = data.error is not None and data.error.kind == wire.SANDBOX_LOST
             type_, payload = (
                 "session.turn_ended",
                 mux.TurnEndedPayload(
                     root_turn_id=event.turn_id,
-                    outcome=data.outcome,
-                    native_reason=data.error.kind if data.error else None,
+                    outcome="errored" if lost else data.outcome,
+                    native_reason=data.error.kind if data.error else data.reason,
                 ),
             )
         case wire.ErrorData():
@@ -199,6 +235,7 @@ def normalize(event: wire.Event, session: ResourceRef) -> mux.Event:
         session_id=session.id,
         sequence=event.seq,
         turn_id=event.turn_id,
+        thread_id=thread_of(event),
         type=type_,
         item_id=str(event.data["message_id"])
         if event.type in ("agent_message", "agent_message_delta")

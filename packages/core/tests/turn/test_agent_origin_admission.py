@@ -322,3 +322,26 @@ async def test_the_pin_continues_only_what_its_turn_continues(selector_host, reu
             reuse_existing=reuse,
         )
     assert pinned == [reuse]
+
+
+@pytest.mark.parametrize("initial_backend", ["openai", None], indirect=True)
+async def test_a_step_runs_its_own_model_on_a_pin_or_an_agents_own_choice(
+    selector_host, initial_backend
+):
+    """A workflow step's model replaces its place's, whichever tier chose it (`step_revision`);
+    one the provider doesn't offer is refused by name before anything is prepared."""
+    host = selector_host
+    if initial_backend is None:
+        service, agent, actor = preference_for(host)
+        await service.set_backend(agent, "openai", 0, actor)
+    lane = await host.admit(None)
+    step = await host.admit(None, step_model="gpt-6.3-astra")
+    assert lane.backend_revision is not None and lane.backend_revision.model != "gpt-6.3-astra"
+    assert step.backend_revision is not None, "the step runs on its place's provider"
+    assert step.backend_revision.model == "gpt-6.3-astra", "on the step's own model"
+    assert step.backend_revision_origin == lane.backend_revision_origin, "from the same tier"
+    assert step.backend_revision.local != lane.backend_revision.local, "as a revision of its own"
+    assert (await host.admit(None)).backend_revision == lane.backend_revision, "the lane keeps its"
+    with pytest.raises(AdmissionDenied, match="backend_unsupported") as refused:
+        await host.admit(None, step_model="gpt-0-unoffered")
+    assert (refused.value.cause, refused.value.provider) == ("model_unavailable", "openai")

@@ -17,16 +17,20 @@ the verifier. Chat workers and CLI commands use registered mint functions.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 import os
+import re
 import stat
 import uuid
 from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
+from typing import TYPE_CHECKING, Final, cast
 
 import jwt as pyjwt
 from daimon.core.access_policy import TenantAccessPolicy
@@ -44,14 +48,32 @@ from daimon.core.authz import (
 )
 from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.mcp_hold import HOLD_CLAIM, hold_claim, parse_hold_claim
-from daimon.core.mcp_identity import RELAY_CLAIM, RelayBinding
+from daimon.core.mcp_identity import (
+    DOOR_CLAIM,
+    RELAY_CLAIM,
+    RelayBinding,
+    door_claim,
+    parse_door_binding,
+    read_request_body,
+)
 from daimon.core.operator_tokens import OperatorScope
 from daimon.core.permissions import agent_permissions, effective_channel_rule
-from daimon.core.session_seal import SEAL_CLAIM, seal_claim
-from daimon.core.stores.domain import McpTokenPurpose, McpTokenRow, McpTokenSurface
+from daimon.core.session_seal import SEAL_CLAIM, parse_seal_claim, seal_claim
+from daimon.core.stores.domain import (
+    McpTokenPurpose,
+    McpTokenRow,
+    McpTokenSurface,
+    PersonalKeyOwner,
+    PersonalKeyOwnerFailure,
+)
 from daimon.core.turn_hold import TurnHold
 from mux.contracts.ids import Scope
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+if TYPE_CHECKING:
+    from daimon.core.config import Settings
+    from daimon.core.door_registration import DoorRegistration
 
 
 def read_private_credential_bytes(path: Path) -> bytes:
@@ -176,30 +198,24 @@ async def bind_execution_session(
     `requester_account_id` marks a shared thread's turn (signed only with the grant).
     """
     from daimon.core.ma_identity import derive_agent_uuid
-    from daimon.core.stores.accounts import get_account_with_tenant
-    from daimon.core.stores.turn_origins import bind_origin_session, get_active_origin
+    from daimon.core.stores.turn_origins import bind_origin_session, get_executing_origin
     from daimon.core.turn_origin import current_execution_origin_id
 
     origin_id = current_execution_origin_id.get()
     if origin_id is not None:
+        claims = pyjwt.decode(token, secret, algorithms=["HS256"], options={"verify_exp": False})
         # Send-time native runtimes resolve inside the executing turn.
         # run_prepared_turn exposes execution_origin only inside the acquired
         # lease; its execution cleanup also revokes this origin-unique grant.
         # Derive a grant from that trusted context, keeping the SAME registry
         # owner, expiry and revocation as the validated source credential.
         async with sessionmaker.begin() as db:
-            identity = await get_account_with_tenant(db, account_id=uuid.UUID(scope.account_id))
-            origin = (
-                None
-                if identity is None
-                else await get_active_origin(
-                    db,
-                    origin_id=origin_id,
-                    tenant_id=uuid.UUID(scope.tenant_id),
-                    account_id=uuid.UUID(scope.account_id),
-                    platform=identity.platform,
-                    now=now,
-                )
+            origin = await get_executing_origin(
+                db,
+                origin_id=origin_id,
+                tenant_id=uuid.UUID(scope.tenant_id),
+                account_id=uuid.UUID(scope.account_id),
+                now=now,
             )
             if (
                 origin is None
@@ -215,7 +231,6 @@ async def bind_execution_session(
                 chat_session_id=str(origin_id),
                 memory_read_only=memory_read_only,
             )
-        claims = pyjwt.decode(token, secret, algorithms=["HS256"], options={"verify_exp": False})
         claims["chat_session_id"] = str(origin_id)
         if requester_account_id is not None:
             claims["requester_account_id"] = str(requester_account_id)
@@ -242,6 +257,7 @@ def mint_jwt(
     anthropic_disabled: bool = False,
     seal_ids: Collection[str] = (),
     workflow_run_id: uuid.UUID | None = None,
+    host_builtins: bool = False,
 ) -> str:
     """Sign `{sub: <account_uuid>, iat: <unix ts>}` HS256 with `secret`.
 
@@ -266,6 +282,7 @@ def mint_jwt(
     - ``hold`` signs the channel a held turn is kept to (`daimon.core.mcp_hold`).
       The MCP server honours it only when the registry row names the same channel.
     - ``seal_ids`` signs a self-hosted turn's seals (`SEAL_CLAIM`).
+    - ``host_builtins`` signs `HOST_BUILTINS_CLAIM`, as on a provider turn's credential.
     - ``relay`` binds a signed-identity relay credential to its session
       (`daimon.core.mcp_identity.RelayBinding`); only the relay reads it.
     - When ``is_admin`` is ``True``, an ``"is_admin": True`` claim is added
@@ -309,6 +326,8 @@ def mint_jwt(
         claims[SEAL_CLAIM] = seal_claim(seal_ids)
     if anthropic_disabled:
         claims["anthropic_disabled"] = True
+    if host_builtins:
+        claims[HOST_BUILTINS_CLAIM] = True
     if is_admin:
         claims["is_admin"] = True
     return pyjwt.encode(claims, secret, algorithm="HS256")
@@ -318,6 +337,7 @@ def mint_jwt(
 CHAT_TOKEN_TTL = dt.timedelta(hours=1)
 CHAT_TOKEN_REFRESH_MARGIN = dt.timedelta(minutes=50)
 CHAT_TOKEN_LABEL_PREFIX = "vault-chat:"
+DOOR_TOKEN_LABEL_PREFIX: Final = "vault-door:"
 EPHEMERAL_TOKEN_RETENTION = dt.timedelta(days=1)
 
 
@@ -354,6 +374,311 @@ def chat_token_label(jti: uuid.UUID, *, held: bool = False) -> str:
     return f"{prefix}{jti}"
 
 
+@dataclass(frozen=True, slots=True)
+class DoorAuthority:
+    registration: DoorRegistration
+    tenant_id: uuid.UUID
+    account_id: uuid.UUID
+    agent_id: uuid.UUID
+    relay: RelayBinding
+    hold: TurnHold | None
+    seal_ids: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class DoorTokenFacts:
+    authority: DoorAuthority
+    jti: uuid.UUID
+    expires_at: dt.datetime
+
+
+@dataclass(frozen=True, slots=True)
+class IssuedDoorToken:
+    facts: DoorTokenFacts
+    token: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class PersonalKeyFacts:
+    owner: PersonalKeyOwner
+    jti: uuid.UUID
+    created_at: dt.datetime
+    expires_at: dt.datetime
+
+
+@dataclass(frozen=True, slots=True)
+class IssuedPersonalKey:
+    facts: PersonalKeyFacts
+    token: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class ConfirmedPersonalKey:
+    facts: PersonalKeyFacts
+    checked_at: dt.datetime
+    sampled_at: float
+
+    @property
+    def expires_monotonic(self) -> float:
+        return self.sampled_at + (self.facts.expires_at - self.checked_at).total_seconds()
+
+
+class PersonalKeyUnavailable(Exception):
+    pass
+
+
+class _InvalidDoorCredential(ValueError):
+    """A failed authority or registry predicate."""
+
+
+_REQUIRED_DOOR_CLAIMS: Final = frozenset(
+    {"sub", "chat_agent_id", "iat", "exp", "jti", "aud", RELAY_CLAIM, DOOR_CLAIM}
+)
+_OPTIONAL_DOOR_CLAIMS: Final = frozenset({HOLD_CLAIM, SEAL_CLAIM})
+
+
+def door_token_label(jti: uuid.UUID) -> str:
+    return f"{DOOR_TOKEN_LABEL_PREFIX}{jti}"
+
+
+async def check_door_authority(
+    session: AsyncSession, *, settings: Settings, authority: DoorAuthority
+) -> None:
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.evals.eval_tenant import is_eval_tenant
+    from daimon.core.stores.accounts import get_account_with_tenant
+
+    if authority.registration not in eligible_door_registrations(settings):
+        raise _InvalidDoorCredential("receiver registration is ineligible")
+    declaration = next(
+        door for door in settings.mcp_identity.doors if door.name == authority.registration.name
+    )
+    try:
+        if (
+            parse_door_binding(authority.relay.claim()) != authority.relay
+            or authority.relay.agent_name not in declaration.agents
+            or (
+                authority.hold is not None
+                and parse_hold_claim(hold_claim(authority.hold)) != authority.hold
+            )
+            or (
+                authority.seal_ids
+                and parse_seal_claim(seal_claim(authority.seal_ids)) != authority.seal_ids
+            )
+        ):
+            raise ValueError
+    except (TypeError, ValueError):
+        raise _InvalidDoorCredential("invalid receiver restrictions") from None
+    identity = await get_account_with_tenant(session, account_id=authority.account_id)
+    if (
+        identity is None
+        or identity.tenant_id != authority.tenant_id
+        or is_eval_tenant(identity.tenant_id)
+        or declaration.workspaces != frozenset({f"{identity.platform}:{identity.external_id}"})
+        or (authority.hold is not None and authority.hold.platform != identity.platform)
+    ):
+        raise _InvalidDoorCredential("receiver account does not match registration")
+
+
+def _door_token_facts(
+    row: McpTokenRow | None, *, authority: DoorAuthority, jti: uuid.UUID, now: dt.datetime
+) -> DoorTokenFacts:
+    hold = authority.hold
+    if (
+        row is None
+        or row.revoked_at is not None
+        or row.jti != jti
+        or row.account_id != authority.account_id
+        or row.tenant_id != authority.tenant_id
+        or row.agent_id != str(authority.agent_id)
+        or row.kind != "agent"
+        or row.purpose != "internal"
+        or row.surface is not None
+        or row.scopes
+        or row.eval_item_id is not None
+        or row.label != door_token_label(jti)
+        or row.expires_at is None
+        or row.created_at > now
+        or row.created_at.microsecond != 0
+        or row.expires_at.microsecond != 0
+        or row.expires_at - row.created_at != CHAT_TOKEN_TTL
+        or (row.platform, row.channel_id)
+        != ((None, None) if hold is None else (hold.platform, hold.channel_id))
+    ):
+        raise _InvalidDoorCredential("receiver credential has no matching registry row")
+    return DoorTokenFacts(authority, jti, row.expires_at)
+
+
+async def read_door_token_row(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    authority: DoorAuthority,
+    jti: uuid.UUID,
+    now: dt.datetime,
+) -> DoorTokenFacts:
+    from daimon.core.stores.mcp_tokens import get_mcp_token
+
+    await check_door_authority(session, settings=settings, authority=authority)
+    row = await get_mcp_token(session, jti=jti)
+    return _door_token_facts(row, authority=authority, jti=jti, now=now)
+
+
+def _monotonic() -> float:
+    return asyncio.get_running_loop().time()
+
+
+async def confirm_door_token_in(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    facts: DoorTokenFacts,
+) -> float | None:
+    from daimon.core.stores import mux_state
+    from daimon.core.stores.mcp_tokens import read_locked_door_token
+
+    try:
+        with session.no_autoflush:
+            row = await read_locked_door_token(session, jti=facts.jti)
+            if row is None:
+                return None
+
+            await check_door_authority(session, settings=settings, authority=facts.authority)
+
+            sampled_at = _monotonic()
+            checked_at = await mux_state.database_clock(session)
+            current = _door_token_facts(
+                row, authority=facts.authority, jti=facts.jti, now=checked_at
+            )
+            if current != facts or row.renewal_root is not None or checked_at >= facts.expires_at:
+                return None
+
+            deadline = sampled_at + (facts.expires_at - checked_at).total_seconds()
+            return deadline if _monotonic() < deadline else None
+    except _InvalidDoorCredential:
+        return None
+
+
+async def mint_door_mcp_token(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    authority: DoorAuthority,
+    jti: uuid.UUID,
+    secret: bytes,
+    now: dt.datetime,
+) -> IssuedDoorToken:
+    from daimon.core.stores.mcp_tokens import create_mcp_token_row
+
+    await check_door_authority(session, settings=settings, authority=authority)
+    created_at = now.astimezone(dt.UTC).replace(microsecond=0)
+    expires_at = created_at + CHAT_TOKEN_TTL
+    registration, hold = authority.registration, authority.hold
+    claims: dict[str, object] = {
+        "sub": str(authority.account_id),
+        "chat_agent_id": str(authority.agent_id),
+        "iat": int(created_at.timestamp()),
+        "exp": int(expires_at.timestamp()),
+        "jti": str(jti),
+        "aud": registration.local_url,
+        RELAY_CLAIM: authority.relay.claim(),
+        DOOR_CLAIM: door_claim(name=registration.name, digest=registration.digest),
+    }
+    if hold is not None:
+        claims[HOLD_CLAIM] = hold_claim(hold)
+    if authority.seal_ids:
+        claims[SEAL_CLAIM] = seal_claim(authority.seal_ids)
+    token = pyjwt.encode(claims, secret, algorithm="HS256")
+    await create_mcp_token_row(
+        session,
+        jti=jti,
+        account_id=authority.account_id,
+        tenant_id=authority.tenant_id,
+        agent_id=str(authority.agent_id),
+        label=door_token_label(jti),
+        created_at=created_at,
+        expires_at=expires_at,
+        purpose="internal",
+        platform=None if hold is None else hold.platform,
+        channel_id=None if hold is None else hold.channel_id,
+        eval_item_id=None,
+    )
+    return IssuedDoorToken(DoorTokenFacts(authority, jti, expires_at), token)
+
+
+def _canonical_door_uuid(value: object) -> uuid.UUID:
+    if isinstance(value, str):
+        parsed = uuid.UUID(value)
+        if str(parsed) == value:
+            return parsed
+    raise ValueError("invalid receiver identifier")
+
+
+async def verify_door_mcp_token(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    registration: DoorRegistration,
+    token: str,
+    secret: bytes,
+    now: dt.datetime,
+) -> DoorTokenFacts | None:
+    from daimon.core.stores.mcp_tokens import get_mcp_token
+
+    if not settings.mcp_identity.doors:
+        return None
+    try:
+        # Verify the original JWS before using the strict JSON reader. The JWT
+        # decoder has already collapsed duplicate keys by the time it returns.
+        signed = pyjwt.PyJWS().decode_complete(token, secret, algorithms=["HS256"])
+        payload = read_request_body(cast("bytes", signed["payload"]))
+        if not isinstance(payload, dict):
+            return None
+        claims = cast("dict[str, object]", payload)
+        if (
+            not _REQUIRED_DOOR_CLAIMS
+            <= claims.keys()
+            <= _REQUIRED_DOOR_CLAIMS | _OPTIONAL_DOOR_CLAIMS
+        ):
+            return None
+        audience, issued, expiry = claims["aud"], claims["iat"], claims["exp"]
+        if (
+            type(audience) is not str
+            or audience != registration.local_url
+            or claims[DOOR_CLAIM] != door_claim(name=registration.name, digest=registration.digest)
+            or type(issued) is not int
+            or type(expiry) is not int
+            or not issued <= now.timestamp() < expiry
+        ):
+            return None
+        account_id = _canonical_door_uuid(claims["sub"])
+        agent_id = _canonical_door_uuid(claims["chat_agent_id"])
+        jti = _canonical_door_uuid(claims["jti"])
+        relay = parse_door_binding(claims[RELAY_CLAIM])
+        hold = parse_hold_claim(claims[HOLD_CLAIM]) if HOLD_CLAIM in claims else None
+        if hold is not None and hold_claim(hold) != claims[HOLD_CLAIM]:
+            return None
+        seals: frozenset[str] = frozenset()
+        if SEAL_CLAIM in claims:
+            parsed = parse_seal_claim(claims[SEAL_CLAIM])
+            if not parsed or seal_claim(parsed) != claims[SEAL_CLAIM]:
+                return None
+            seals = parsed
+    except (pyjwt.InvalidTokenError, ValueError, TypeError, RecursionError):
+        return None
+
+    row = await get_mcp_token(session, jti=jti)
+    if row is None or issued != int(row.created_at.timestamp()):
+        return None
+    authority = DoorAuthority(registration, row.tenant_id, account_id, agent_id, relay, hold, seals)
+    try:
+        await check_door_authority(session, settings=settings, authority=authority)
+        facts = _door_token_facts(row, authority=authority, jti=jti, now=now)
+    except _InvalidDoorCredential:
+        return None
+    return facts if expiry == int(facts.expires_at.timestamp()) else None
+
+
 async def mint_chat_mcp_token(
     session: AsyncSession,
     *,
@@ -370,6 +695,8 @@ async def mint_chat_mcp_token(
     anthropic_disabled: bool = False,
     seal_ids: Collection[str] = (),
     eval_item_id: uuid.UUID | None = None,
+    host_builtins: bool = False,
+    workflow_execution: WorkflowExecution | None = None,
 ) -> tuple[str, uuid.UUID, dt.datetime]:
     """Register one expiring ordinary-chat credential with the existing token owner.
 
@@ -379,6 +706,8 @@ async def mint_chat_mcp_token(
     a shared vault does not revoke credentials of an already-running turn.
     Self-hosted callers sign the Anthropic prohibition into the credential so it
     remains enforceable even if the underlying agent record is later removed.
+    They also sign ``host_builtins`` and an agent step's ``workflow_execution``, as
+    `mint_agent_mcp_token` does for a provider turn.
 
     A ``hold`` binds the credential to one channel twice: the row records its
     ``platform`` and ``channel_id`` (the verifier reads them live), and the JWT
@@ -410,7 +739,9 @@ async def mint_chat_mcp_token(
         channel_id=None if hold is None else hold.channel_id,
         eval_item_id=eval_item_id or current_eval_item.get(),
     )
-    execution = (routine_execution or current_intake_execution.get()) if chat_session_id else None
+    execution = workflow_execution or (
+        (routine_execution or current_intake_execution.get()) if chat_session_id else None
+    )
     run = isinstance(execution, WorkflowExecution)
     token = mint_jwt(
         routine_id=execution[0] if execution and not run else None,
@@ -419,6 +750,7 @@ async def mint_chat_mcp_token(
         account_id=account_id,
         chat_agent_id=agent_id,
         anthropic_disabled=anthropic_disabled,
+        host_builtins=host_builtins,
         secret=secret,
         now=now,
         slack_turn_context_id=slack_turn_context_id,
@@ -884,6 +1216,233 @@ async def _mint_account_mcp_token(
         secret,
         algorithm="HS256",
     )
+
+
+_PERSONAL_KEY_CLAIMS = frozenset({"sub", "jti", "iat", "exp", "kind", "aud"})
+_UUID_TEXT = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_PERSONAL_SUBJECT = re.compile(
+    rf"urn:daimon:personal:{_UUID_TEXT}:{_UUID_TEXT}:{_UUID_TEXT}:[1-9][0-9]*"
+)
+
+
+def personal_key_configuration(settings: Settings) -> tuple[bytes, str]:
+    configured_secret = settings.mcp.jwt_secret
+    public_url = settings.mcp.public_url
+    root = settings.mcp.app_root_url
+    if configured_secret is None or public_url is None or not root:
+        raise PersonalKeyUnavailable
+    if any(
+        part is not None
+        for part in (
+            public_url.username,
+            public_url.password,
+            public_url.query,
+            public_url.fragment,
+        )
+    ):
+        raise PersonalKeyUnavailable
+    try:
+        secret = configured_secret.get_secret_value().encode("utf-8")
+    except UnicodeError:
+        raise PersonalKeyUnavailable from None
+    if len(secret) < 32:
+        raise PersonalKeyUnavailable
+    return secret, root
+
+
+def _personal_key_payload(facts: PersonalKeyFacts, root: str) -> dict[str, str | int]:
+    owner = facts.owner
+    return {
+        "sub": (
+            f"urn:daimon:personal:{owner.account_id}:"
+            f"{owner.person_id}:{owner.principal_id}:{owner.platform_user_id}"
+        ),
+        "jti": str(facts.jti),
+        "iat": int(facts.created_at.timestamp()),
+        "exp": int(facts.expires_at.timestamp()),
+        "kind": "personal_read",
+        "aud": f"{root}/personal/{owner.platform}/mcp-identity/{owner.workspace_id}",
+    }
+
+
+async def mint_personal_read_key(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    owner: PersonalKeyOwner,
+) -> IssuedPersonalKey:
+    from daimon.core.stores.identity import valid_personal_key_owner
+    from daimon.core.stores.mcp_tokens import create_mcp_token_row, personal_key_time
+
+    secret, root = personal_key_configuration(settings)
+    if not valid_personal_key_owner(owner):
+        raise ValueError("invalid personal key owner")
+    created_at = await personal_key_time(session)
+    facts = PersonalKeyFacts(
+        owner=owner,
+        jti=uuid.uuid4(),
+        created_at=created_at,
+        expires_at=created_at + dt.timedelta(days=OWNER_CODING_KEY_TTL_DAYS),
+    )
+    await create_mcp_token_row(
+        session,
+        jti=facts.jti,
+        account_id=owner.account_id,
+        tenant_id=owner.tenant_id,
+        agent_id=None,
+        label="company-data-read",
+        kind="cli",
+        purpose="internal",
+        scopes=(),
+        created_at=facts.created_at,
+        expires_at=facts.expires_at,
+    )
+    token = pyjwt.encode(_personal_key_payload(facts, root), secret, algorithm="HS256")
+    return IssuedPersonalKey(facts, token)
+
+
+def _personal_key_claims(token: str, secret: bytes) -> tuple[uuid.UUID, dict[str, object]] | None:
+    try:
+        signed = pyjwt.PyJWS().decode_complete(token, secret, algorithms=["HS256"])
+        payload = read_request_body(cast("bytes", signed["payload"]))
+        if not isinstance(payload, dict):
+            return None
+        claims = cast("dict[str, object]", payload)
+        if claims.keys() != _PERSONAL_KEY_CLAIMS:
+            return None
+        sub, jti, kind, audience = claims["sub"], claims["jti"], claims["kind"], claims["aud"]
+        issued, expiry = claims["iat"], claims["exp"]
+        if (
+            type(sub) is not str
+            or _PERSONAL_SUBJECT.fullmatch(sub) is None
+            or type(jti) is not str
+            or type(kind) is not str
+            or kind != "personal_read"
+            or type(audience) is not str
+            or type(issued) is not int
+            or type(expiry) is not int
+            or expiry - issued != 2_592_000
+        ):
+            return None
+        parsed = uuid.UUID(jti)
+        return (parsed, claims) if str(parsed) == jti else None
+    except (pyjwt.InvalidTokenError, ValueError, TypeError, RecursionError):
+        return None
+
+
+async def _personal_key_facts(
+    session: AsyncSession,
+    *,
+    row: McpTokenRow,
+    claims: dict[str, object],
+    root: str,
+) -> PersonalKeyFacts | PersonalKeyOwnerFailure | None:
+    from daimon.core.ma_identity import derive_tenant_uuid
+    from daimon.core.stores.identity import read_personal_key_identity
+
+    if row.expires_at is None or (
+        claims["iat"] != int(row.created_at.timestamp())
+        or claims["exp"] != int(row.expires_at.timestamp())
+    ):
+        return None
+    subject = cast("str", claims["sub"])
+    account_subject = f"urn:daimon:personal:{row.account_id}:"
+    audience_prefix = f"{root}/personal/discord/mcp-identity/"
+    audience = cast("str", claims["aud"])
+    workspace_id = audience.removeprefix(audience_prefix)
+    if (
+        not subject.startswith(account_subject)
+        or workspace_id == audience
+        or re.fullmatch(r"[1-9][0-9]*", workspace_id) is None
+        or derive_tenant_uuid(platform="discord", workspace_id=workspace_id) != row.tenant_id
+    ):
+        return None
+    owner, identities = await read_personal_key_identity(
+        session,
+        tenant_id=row.tenant_id,
+        account_id=row.account_id,
+    )
+    if isinstance(owner, PersonalKeyOwner):
+        facts = PersonalKeyFacts(owner, row.jti, row.created_at, row.expires_at)
+        return facts if _personal_key_payload(facts, root) == claims else None
+
+    if identities:
+        identity = identities[0]
+        if identity.platform != "discord" or identity.workspace_id != workspace_id:
+            return None
+        if identity.person_id is not None:
+            person_subject = f"{account_subject}{identity.person_id}:"
+            if not subject.startswith(person_subject):
+                return None
+            candidates = [
+                candidate for candidate in identities if candidate.principal_id is not None
+            ]
+            if candidates and not any(
+                subject == f"{person_subject}{candidate.principal_id}:{candidate.platform_user_id}"
+                for candidate in candidates
+            ):
+                return None
+    return owner
+
+
+async def inspect_personal_read_key(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    token: str,
+) -> PersonalKeyFacts | PersonalKeyOwnerFailure | None:
+    from daimon.core.stores.mcp_tokens import read_personal_key
+
+    secret, root = personal_key_configuration(settings)
+    parsed = _personal_key_claims(token, secret)
+    if parsed is None:
+        return None
+    jti, claims = parsed
+    try:
+        row = await read_personal_key(session, jti=jti)
+        if row is not None:
+            return await _personal_key_facts(session, row=row, claims=claims, root=root)
+    except ValidationError:
+        return None
+    return None
+
+
+async def verify_personal_read_key(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    token: str,
+) -> PersonalKeyFacts | None:
+    facts = await inspect_personal_read_key(session, settings=settings, token=token)
+    return facts if isinstance(facts, PersonalKeyFacts) else None
+
+
+async def confirm_personal_read_key(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    token: str,
+    expected: PersonalKeyFacts,
+) -> ConfirmedPersonalKey | None:
+    from daimon.core.stores.mcp_tokens import lock_personal_key
+
+    secret, root = personal_key_configuration(settings)
+    parsed = _personal_key_claims(token, secret)
+    if parsed is None or parsed[0] != expected.jti:
+        return None
+    try:
+        loop = asyncio.get_running_loop()
+        sampled_at = loop.time()
+        locked = await lock_personal_key(session, jti=expected.jti)
+        if locked is None:
+            return None
+        row, checked_at = locked
+        facts = await _personal_key_facts(session, row=row, claims=parsed[1], root=root)
+    except ValidationError:
+        return None
+    if facts != expected:
+        return None
+    return ConfirmedPersonalKey(facts=expected, checked_at=checked_at, sampled_at=sampled_at)
 
 
 def coding_token_channel(

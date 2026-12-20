@@ -6,6 +6,7 @@ requires-python = ">=3.12"
 license = "MIT"
 authors = [{ name = "PyMC Labs" }]
 dependencies = [
+    "daimon-door>=0.6.0",
     "daimon-mux[anthropic]",
     "anthropic>=0.117",
     "cachetools>=7,<8",

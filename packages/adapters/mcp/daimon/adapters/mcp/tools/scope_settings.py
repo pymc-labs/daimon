@@ -70,7 +70,12 @@ def settings_actor(auth: AuthIdentity, runtime: McpRuntime) -> FeatureActor:
         inside=subject.origin_channel_ids,
         operator=subject.operator,
         agent_names=agent_names_loader(
-            AgentEditDeps(runtime.client, runtime.session_factory, None),
+            AgentEditDeps(
+                runtime.client,
+                runtime.session_factory,
+                None,
+                runtime.settings.mcp_identity.door_names,
+            ),
             AgentActor(auth.tenant_id, auth.account_id, subject, Surface.AGENT_CHAT),
         ),
     )

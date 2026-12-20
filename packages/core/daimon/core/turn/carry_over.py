@@ -31,16 +31,18 @@ from daimon.core.turn.admission import Admission
 from daimon.core.turn.persistence import TurnPersistence
 from daimon.core.turn.prepare import ContinuityOutcome, ProviderPreparationRequest
 from daimon.core.turn.replace_binding import (
+    CARRIED_FILES_DIR,
     OldSession,
+    Uploads,
     carry_files,
     carry_framing,
+    held_files,
     hold_slot,
     read_turns,
 )
 from daimon.core.turn.runtimes import hosted_backend
 from mux.contracts.config import ConfigRevision
 from mux.contracts.ids import ChannelRef, Scope
-from mux.contracts.ports import Artifacts
 from mux.contracts.resources import ProviderBinding, ResourceBinding
 from mux.errors import MuxError
 from mux.profiles import MANAGED_AGENTS
@@ -249,7 +251,8 @@ async def carry_over(
     predecessor: ProviderBinding,
     model_id: str,
     agent_name: str,
-    target_artifacts: Artifacts | None = None,
+    target_artifacts: Uploads | None = None,
+    files_dir: str = CARRIED_FILES_DIR,
 ) -> CarriedOver:
     """Read `predecessor`'s conversation (and files, given `target_artifacts`) for the
     slot's first session on its new provider, framed as a replacement's handoff."""
@@ -264,7 +267,7 @@ async def carry_over(
         with reading.holding(lease):
             conversation = await read_turns(reading_scope, old)
             mounts, files = (
-                await carry_files(reading_scope, old, target_artifacts, key)
+                await carry_files(reading_scope, old, target_artifacts, key, files_dir=files_dir)
                 if target_artifacts is not None and conversation is not None
                 else ((), ())
             )
@@ -289,6 +292,7 @@ async def carry_over(
             user_prefix=framing.user_prefix,
             system_blocks=framing.system.blocks if framing.system is not None else (),
             predecessor_session_id=old.session_id,
+            files=held_files(target_artifacts),
         ),
         mounts=mounts,
     )
@@ -314,7 +318,8 @@ async def carry_on_adoption(
     slot: Slot,
     model_id: str,
     agent_name: str,
-    target_artifacts: Artifacts | None = None,
+    target_artifacts: Uploads | None = None,
+    files_dir: str = CARRIED_FILES_DIR,
 ) -> CarriedOver | None:
     """What a host's first session on `slot` starts with; None when nothing came before."""
     predecessor = await adoption_predecessor(request, store, slot)
@@ -328,6 +333,7 @@ async def carry_on_adoption(
         model_id=model_id,
         agent_name=agent_name,
         target_artifacts=target_artifacts,
+        files_dir=files_dir,
     )
 
 

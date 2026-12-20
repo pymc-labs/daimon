@@ -20,9 +20,8 @@ from daimon.core.stores.task_continuations import (
     lock_timer_quota,
     record_continuation,
 )
-from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import ChannelRef
-from mux.profiles import MANAGED_AGENTS
+from mux.profiles import backend_profile
 from sqlalchemy import (
     Boolean,
     ColumnElement,
@@ -219,11 +218,15 @@ async def delete_for_users(
 async def agent_runs_scope_timers(
     session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str
 ) -> bool:
-    """Whether the agent is on Managed Agents, the only backend DM and channel timers fire on."""
+    """Whether DM and channel timers can fire on the agent's backend (`runs_scope_timers`)."""
+    from daimon.core.turn.unattended import runs_scope_timers
+
     revision = await agent_backends.current(
         session, tenant_id, derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
     )
-    return revision is None or revision.backend in (None, DEFAULT_BACKEND)
+    if revision is None or revision.backend is None:
+        return True
+    return runs_scope_timers(revision.profile or backend_profile(revision.backend))
 
 
 def _open_timers(tenant_id: uuid.UUID, agent_id: str) -> tuple[ColumnElement[bool], ...]:
@@ -252,6 +255,8 @@ async def list_unrunnable_timers(
         .where(*_open_timers(tenant_id, agent_id), HeldTimer.place_type.in_(SCOPE_PLACES))
         .order_by(HeldTimer.source_id)
     )
+    from daimon.core.turn.unattended import runs_scope_timers
+
     unrunnable: list[str] = []
     for source_id, place_type, channel_id in timers:
         runs = agent_runs
@@ -265,7 +270,7 @@ async def list_unrunnable_timers(
                 and await mux_state.config_origin(session, channel, revision.local)
                 != "channel_clear"
             ):
-                runs = revision.profile == MANAGED_AGENTS.profile_id
+                runs = runs_scope_timers(revision.profile)
         if not runs:
             unrunnable.append(source_id)
     return unrunnable

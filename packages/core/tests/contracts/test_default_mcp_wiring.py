@@ -50,6 +50,7 @@ async def test_apply_defaults_injects_default_mcp_into_seeded_agent_spec(
             tmp_path,
             dry_run=False,
             public_url=DEFAULT_MCP_URL,
+            door_names=frozenset(),
         )
         agent_outcomes = [o for o in report.agents if o.name == "test-mcp-wiring"]
         assert len(agent_outcomes) == 1, "exactly one agent outcome expected"
@@ -78,6 +79,7 @@ async def test_apply_defaults_injects_default_mcp_into_seeded_agent_spec(
             tmp_path,
             dry_run=False,
             public_url=DEFAULT_MCP_URL,
+            door_names=frozenset(),
         )
         retrieved2 = await anthropic_client.beta.agents.retrieve(agent_id)
         urls2 = [s.url for s in (retrieved2.mcp_servers or [])]

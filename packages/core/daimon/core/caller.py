@@ -11,25 +11,53 @@ once it has read the fire.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Literal, assert_never
 
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX, DM_SCOPE_PREFIX
+from daimon.core.agent_chat_requester import driver_signed_in
+from daimon.core.call_place import of_turn
+from daimon.core.config import SignedIdentityServer
 from daimon.core.errors import WatchFeatureUnreadable
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_identity import (
     DM_ROUTINE_DESTINATION,
+    REQUESTER_PLATFORMS,
+    UNOPENED_DM_PLACE,
+    IdentityClaims,
     RelayBinding,
+    RequesterKind,
+    TurnPlace,
+    WakeReason,
+    caller_claims,
     matching_turn,
+    origin_turn_place,
+    relay_url,
+    requester_conversation,
+    routine_conversation,
     routine_destination_key,
+    routine_revision,
+    watch_conversation,
+    workflow_revision,
 )
-from daimon.core.signed_room import SignedRoom, routine_room
+from daimon.core.mcp_server_url import same_ascii_mcp_url
+from daimon.core.place_decision import Off, Operation, decide_operation
+from daimon.core.signed_room import (
+    SignedRoom,
+    decided_room,
+    routine_room,
+    signs_room,
+    turn_room,
+)
 from daimon.core.stores import watches
 from daimon.core.stores.domain import (
     ContinuationReason,
     RoutineRow,
     TaskContinuationRow,
     TurnOriginRow,
+    WatchRow,
 )
 from daimon.core.stores.lead_intake import execution_is_active
 from daimon.core.stores.routines import get_routine
@@ -37,6 +65,7 @@ from daimon.core.stores.task_continuations import get_running_wake_row
 from daimon.core.stores.thread_sessions import get_thread_session_by_id
 from daimon.core.stores.turn_origins import get_session_origin, list_active_origins
 from daimon.core.turn_origin import origin_place
+from daimon.core.workflows.place import BoundStep, bound_step
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
@@ -48,6 +77,179 @@ class SessionTurn:
     granted: bool = False
     #: Whether the session's row, or with a grant the turn holding it, is not written yet.
     pending: bool = False
+
+
+type Sessions = async_sessionmaker[AsyncSession]
+type Lookup = Callable[[], Awaitable[SessionTurn]]
+
+
+@dataclass(frozen=True)
+class AuthenticatedSource:
+    tenant_id: uuid.UUID
+    account_id: uuid.UUID
+    agent_id: uuid.UUID
+    binding: RelayBinding
+    platform: str
+    workspace: str | None
+    person: str | None
+    foreign_home: bool
+    held_channel: Callable[[], str | None]
+
+
+@dataclass(frozen=True)
+class EvidenceReader:
+    sessions: Sessions
+    clock: Callable[[], datetime]
+    turn: Callable[[datetime], Awaitable[SessionTurn]]
+    chat_session: Callable[[str], Awaitable[str | None]]
+    wait: Callable[[Lookup], Awaitable[tuple[SessionTurn, float | None]]]
+    turn_awaited: Callable[[float], None]
+    operation: Callable[[TurnOriginRow], Operation]
+    poll_message: Callable[[str], bool]
+
+
+@dataclass(frozen=True)
+class Chat:
+    turn: TurnOriginRow
+
+
+@dataclass(frozen=True)
+class RoutineFire:
+    routine: RoutineRow
+    turn: TurnOriginRow | None
+
+
+FollowUpReason = Literal[
+    "task_handoff",
+    "private_input_applied",
+    "timer",
+    "github_access_ready",
+    "job_finished",
+    "confirmed_call",
+]
+WatchReportReason = Literal["watch_fired", "watch_report"]
+
+
+@dataclass(frozen=True)
+class FollowUp:
+    turn: TurnOriginRow
+    reason: FollowUpReason
+
+
+@dataclass(frozen=True)
+class WatchReport:
+    turn: TurnOriginRow
+    reason: WatchReportReason
+
+
+@dataclass(frozen=True)
+class WatchPoll:
+    watch: WatchRow
+
+
+@dataclass(frozen=True)
+class WorkflowStep:
+    step: BoundStep
+
+
+@dataclass(frozen=True)
+class AgentChat:
+    managed_session_id: str
+
+
+@dataclass(frozen=True)
+class FallbackTurn:
+    turn: TurnOriginRow
+    granted: bool
+
+
+@dataclass(frozen=True)
+class Unknown:
+    pass
+
+
+type Matched = Chat | RoutineFire | FollowUp | WatchReport | WatchPoll | WorkflowStep | AgentChat
+type Origin = Matched | FallbackTurn | Unknown
+
+
+@dataclass(frozen=True)
+class LegacyAttribution:
+    place: TurnPlace | None
+    room: SignedRoom | None
+
+
+@dataclass(frozen=True)
+class LateRoutine:
+    binding: RelayBinding
+
+
+@dataclass(frozen=True)
+class LateStep:
+    binding: RelayBinding
+
+
+@dataclass(frozen=True)
+class LateDriver:
+    managed_session_id: str
+
+
+type RequesterEvidence = TurnOriginRow | WatchRow | LateRoutine | LateStep | LateDriver | None
+
+
+@dataclass(frozen=True)
+class Observation:
+    source: AuthenticatedSource
+    legacy: LegacyAttribution
+    requester: RequesterEvidence
+    now: datetime
+    held: float
+
+
+@dataclass(frozen=True)
+class Verified[O: Matched](Observation):
+    origin: O
+
+
+@dataclass(frozen=True)
+class LegacyOnly(Observation):
+    origin: FallbackTurn | Unknown
+
+
+@dataclass(frozen=True)
+class Pending:
+    lookup: Literal["turn", "driver"]
+
+
+@dataclass(frozen=True)
+class MissingStart:
+    pass
+
+
+@dataclass(frozen=True)
+class Revoked:
+    pass
+
+
+@dataclass(frozen=True)
+class ReadFailed:
+    pass
+
+
+@dataclass(frozen=True)
+class Refused:
+    reason: Literal["watch_poll_refused", "watch_poll_tool_refused", "bad_body"]
+
+
+type Attributed = Verified[Matched] | LegacyOnly
+type Check = Attributed | Pending | MissingStart | Revoked | ReadFailed | Refused
+
+
+@dataclass(frozen=True)
+class RequesterStamp:
+    person: str | None
+    conversation: Mapping[str, str | None] | None
+    kind: RequesterKind | None
+    wake_origin: TurnOriginRow | None
 
 
 async def session_turn(
@@ -346,3 +548,423 @@ async def dm_routine_run(
         ):
             return None
         return row
+
+
+async def _workflow_step_run(
+    sessions: Sessions, binding: RelayBinding, *, tenant_id: uuid.UUID
+) -> BoundStep | None:
+    if binding.workflow_run_id is None or binding.owner is None:
+        return None
+    async with sessions() as session:
+        step = await bound_step(
+            session,
+            tenant_id=tenant_id,
+            run_id=binding.workflow_run_id,
+            execution_id=binding.execution,
+            agent_name=binding.agent_name,
+        )
+    return step if step is not None and step.subject.created_by_user_id == binding.owner else None
+
+
+async def _watch_poll(
+    sessions: Sessions,
+    source: AuthenticatedSource,
+    entry: SignedIdentityServer,
+    public_url: str | None,
+) -> WatchRow | None:
+    binding = source.binding
+    if binding.watch_id is None or public_url is None:
+        return None
+    async with sessions() as session:
+        row = await watches.get_watch(session, binding.watch_id)
+    if (
+        row is None
+        or row.status != "active"
+        or row.source != "mcp_poll"
+        or (row.tenant_id, row.owner_account_id) != (source.tenant_id, source.account_id)
+        or row.owner_external_id != binding.owner
+        or derive_agent_uuid(tenant_id=source.tenant_id, ma_agent_id=row.agent_id)
+        != source.agent_id
+        or row.source_state.get("credential") != "relay"
+        or not same_ascii_mcp_url(
+            str(row.source_state.get("server_url")), relay_url(public_url, entry.name)
+        )
+    ):
+        return None
+    return row
+
+
+async def verify(
+    source: AuthenticatedSource,
+    reads: EvidenceReader,
+    entry: SignedIdentityServer,
+    *,
+    public_url: str | None,
+    post: bool,
+    listing: bool,
+    unreadable: bool,
+) -> Check:
+    binding = source.binding
+
+    def lookup() -> Awaitable[SessionTurn]:
+        return reads.turn(reads.clock())
+
+    held = 0.0
+    if entry.auth == "signed" and binding.session_key is not None and listing:
+        found, waited = await reads.wait(lookup)
+        if found.pending:
+            return Pending("turn")
+        if waited is not None:
+            held += waited
+            reads.turn_awaited(waited)
+    else:
+        found = await lookup()
+    chat = binding.agent_chat
+    if entry.auth == "signed" and chat is None and (grant := binding.chat_grant) is not None:
+        chats: list[str] = []
+
+        async def recorded() -> SessionTurn:
+            row = await reads.chat_session(grant)
+            if row is not None:
+                chats.append(row)
+            return SessionTurn(pending=row is None)
+
+        if listing:
+            bound, waited = await reads.wait(recorded)
+            held += waited or 0.0
+            if bound.pending:
+                return Pending("driver")
+        else:
+            await recorded()
+        chat = chats[-1] if chats else None
+    origin, granted = found.origin, found.granted
+    now = reads.clock()
+    if origin is not None and (origin.sender_foreign or source.foreign_home):
+        origin = None
+    watch: WatchRow | None = None
+    if binding.watch_id is not None:
+        watch = await _watch_poll(reads.sessions, source, entry, public_url)
+        if watch is None or not post:
+            return Refused("watch_poll_refused")
+    if (watch is not None or (entry.requester_meta and post)) and unreadable:
+        return Refused("bad_body")
+    if watch is not None and not reads.poll_message(str(watch.source_state.get("tool"))):
+        return Refused("watch_poll_tool_refused")
+
+    place: TurnPlace | None = None
+    room: SignedRoom | None = None
+    matched: Origin = WatchPoll(watch) if watch is not None else Unknown()
+    if entry.auth == "signed":
+        place = origin_turn_place(origin) if origin is not None else None
+        decision = (
+            await decide_operation(
+                reads.sessions,
+                of_turn(
+                    origin,
+                    person=source.account_id,
+                    asker_user_id=source.person,
+                    held=source.held_channel(),
+                ),
+                reads.operation(origin),
+                clock=reads.clock,
+            )
+            if origin is not None and signs_room(origin) and is_live_person_turn(origin, now=now)
+            else None
+        )
+        room = (
+            decided_room(decision)
+            if decision is not None and not isinstance(decision, Off)
+            else await turn_room(reads.sessions, origin, person=source.person, now=now)
+            if origin is not None and origin.platform_channel_id
+            else None
+        )
+        if (
+            origin is None
+            and binding.routine_id is not None
+            and binding.session_key is None
+            and not source.foreign_home
+        ):
+            routine = await routine_run(
+                reads.sessions,
+                binding,
+                tenant_id=source.tenant_id,
+                agent_id=source.agent_id,
+                live=True,
+            )
+            if routine is not None and routine_destination_key(routine) != binding.destination:
+                routine = None
+            destination = (
+                await routine_room(
+                    reads.sessions,
+                    tenant_id=source.tenant_id,
+                    platform=source.platform,
+                    destination=routine_conversation(routine),
+                    person=source.person,
+                    now=now,
+                )
+                if routine is not None
+                else None
+            )
+            if destination is not None:
+                assert routine is not None
+                matched = RoutineFire(routine, None)
+                place, room = TurnPlace(destination[0], None), destination[1]
+        elif (
+            origin is not None
+            and granted
+            and binding.session_key is not None
+            and binding.dm_channel is not None
+            and bool(source.person)
+            and (
+                dm_routine := await dm_routine_run(
+                    reads.sessions,
+                    binding,
+                    origin,
+                    tenant_id=source.tenant_id,
+                    agent_id=source.agent_id,
+                    person=source.person,
+                    now=now,
+                )
+            )
+            is not None
+        ):
+            matched = RoutineFire(dm_routine, origin)
+            place, room = TurnPlace(binding.dm_channel, None), "dm"
+        elif (
+            origin is None
+            and binding.workflow_run_id is not None
+            and not source.foreign_home
+            and (
+                step := await _workflow_step_run(
+                    reads.sessions, binding, tenant_id=source.tenant_id
+                )
+            )
+            is not None
+        ):
+            destination = await routine_room(
+                reads.sessions,
+                tenant_id=source.tenant_id,
+                platform=source.platform,
+                destination=routine_conversation(step.subject),
+                person=source.person,
+                now=now,
+            )
+            if destination is not None:
+                matched = WorkflowStep(step)
+                place, room = TurnPlace(destination[0], None), destination[1]
+            elif (
+                step.at is None
+                and binding.dm_channel is not None
+                and source.person == binding.owner
+            ):
+                matched = WorkflowStep(step)
+                place, room = TurnPlace(binding.dm_channel, None), "dm"
+        if (
+            not isinstance(matched, (RoutineFire, WorkflowStep))
+            and origin is not None
+            and granted
+            and bool(source.person)
+        ):
+            if is_live_person_turn(origin, now=now):
+                matched = Chat(origin)
+            elif binding.dm_channel is not None and await is_dm_wake(
+                reads.sessions,
+                binding,
+                origin,
+                tenant_id=source.tenant_id,
+                account_id=source.account_id,
+                person=source.person,
+                platform=source.platform,
+                now=now,
+            ):
+                matched = WatchReport(origin, "watch_report")
+                place, room = TurnPlace(binding.dm_channel, None), "dm"
+            elif (
+                running := await thread_wake(
+                    reads.sessions,
+                    origin,
+                    tenant_id=source.tenant_id,
+                    account_id=source.account_id,
+                    person=source.person,
+                    platform=source.platform,
+                    now=now,
+                )
+            ) is not None:
+                reason, channel, room = running
+                match reason:
+                    case "watch_fired" | "watch_report":
+                        matched = WatchReport(origin, reason)
+                    case (
+                        "task_handoff"
+                        | "private_input_applied"
+                        | "timer"
+                        | "github_access_ready"
+                        | "job_finished"
+                        | "confirmed_call"
+                    ):
+                        matched = FollowUp(origin, reason)
+                    case _ as never:
+                        assert_never(never)
+                place = TurnPlace(channel, None)
+        if (
+            chat is not None
+            and origin is None
+            and room is None
+            and isinstance(matched, Unknown)
+            and source.platform in REQUESTER_PLATFORMS
+            and not source.foreign_home
+            and bool(source.person)
+            and source.workspace is not None
+            and await driver_signed_in(reads.sessions, managed_session_id=chat, unplaced=True)
+        ):
+            matched = AgentChat(chat)
+    if isinstance(matched, Unknown) and origin is not None:
+        matched = FallbackTurn(origin, granted)
+
+    evidence: RequesterEvidence = None
+    if entry.requester_meta and post and source.platform in REQUESTER_PLATFORMS:
+        if origin is not None and source.person:
+            evidence = origin
+        elif (
+            binding.routine_id is not None
+            and binding.session_key is None
+            and not source.foreign_home
+        ):
+            evidence = LateRoutine(binding)
+        elif binding.workflow_run_id is not None and not source.foreign_home:
+            evidence = LateStep(binding)
+        elif watch is not None and not source.foreign_home:
+            evidence = watch
+        elif (
+            binding.agent_chat is not None
+            and entry.agent_chat_requester
+            and not source.foreign_home
+            and source.person
+        ):
+            evidence = LateDriver(binding.agent_chat)
+    legacy = LegacyAttribution(place, room)
+    if isinstance(matched, (FallbackTurn, Unknown)):
+        return LegacyOnly(source, legacy, evidence, now, held, matched)
+    return Verified(source, legacy, evidence, now, held, matched)
+
+
+def turn_of(who: Attributed) -> TurnOriginRow | None:
+    match who.origin:
+        case Chat(turn) | FollowUp(turn, _) | WatchReport(turn, _) | FallbackTurn(turn, _):
+            return turn
+        case RoutineFire(_, turn):
+            return turn
+        case WatchPoll() | WorkflowStep() | AgentChat() | Unknown():
+            return None
+        case _ as never:  # pyright: ignore[reportUnnecessaryComparison]  # exhaustive
+            assert_never(never)
+
+
+def plain_claims(who: Attributed, entry: SignedIdentityServer) -> IdentityClaims:
+    source = who.source
+    routine: RoutineRow | None = None
+    step: BoundStep | None = None
+    routine_id: str | None = None
+    wake: WakeReason | None = None
+    chat = False
+    match who.origin:
+        case RoutineFire(row, _):
+            routine, routine_id = row, str(source.binding.routine_id)
+        case WorkflowStep(bound):
+            step = bound
+        case Chat():
+            wake = "turn"
+        case WatchReport(_, reason) | FollowUp(_, reason):
+            wake = reason
+        case AgentChat():
+            chat = True
+        case WatchPoll() | FallbackTurn() | Unknown():
+            pass
+        case _ as never:  # pyright: ignore[reportUnnecessaryComparison]  # exhaustive
+            assert_never(never)
+    signed_workspace = f"{source.platform}:{source.workspace}" if source.workspace else None
+    owned = routine or (step.subject if step is not None else None)
+    turn = turn_of(who)
+    return caller_claims(
+        issuer=entry.issuer,
+        audience=entry.audience,
+        agent_id=str(source.agent_id),
+        platform=source.platform,
+        workspace_id=source.workspace,
+        platform_user_id=source.person,
+        agent_name=turn.responder_name if turn is not None else source.binding.agent_name,
+        place=who.legacy.place,
+        room=who.legacy.room,
+        routine=routine_id,
+        wake=wake,
+        agent_chat=chat,
+        rev=routine_revision(routine, workspace=signed_workspace)
+        if routine is not None and routine.enabled
+        else None,
+        routine_name=routine.name if routine is not None else None,
+        workflow=str(step.workflow.id) if step is not None else None,
+        workflow_rev=workflow_revision(
+            step.workflow.tenant_id, step.workflow.id, step.version, workspace=signed_workspace
+        )
+        if step is not None and step.workflow.status == "active" and step.version is not None
+        else None,
+        workflow_name=step.workflow.name if step is not None else None,
+        routine_owner=owned.created_by_user_id
+        if owned is not None and who.legacy.room != "dm"
+        else None,
+    )
+
+
+async def requester(
+    who: Attributed,
+    entry: SignedIdentityServer,
+    *,
+    sessions: Sessions,
+    tool: str | None,
+) -> RequesterStamp:
+    source = who.source
+    person: str | None = None
+    conversation: Mapping[str, str | None] | None = None
+    kind: RequesterKind | None = None
+    match who.requester:
+        case TurnOriginRow() as turn:
+            kind = "person" if turn.human_invocation is True else "routine"
+            person = source.person
+            conversation = requester_conversation(turn, unattended=kind == "routine")
+        case LateRoutine(binding):
+            row = await routine_run(
+                sessions, binding, tenant_id=source.tenant_id, agent_id=source.agent_id
+            )
+            if row is not None:
+                person, conversation, kind = (
+                    row.created_by_user_id,
+                    routine_conversation(row),
+                    "routine",
+                )
+        case LateStep(binding):
+            step = await _workflow_step_run(sessions, binding, tenant_id=source.tenant_id)
+            if step is not None:
+                person = step.subject.created_by_user_id
+                conversation = routine_conversation(step.subject) or (
+                    dict(UNOPENED_DM_PLACE) if binding.dm_channel else None
+                )
+                kind = "routine"
+        case WatchRow() as watch:
+            person, conversation, kind = (
+                watch.owner_external_id,
+                watch_conversation(watch),
+                "routine",
+            )
+        case LateDriver(managed_session_id):
+            if await driver_signed_in(sessions, managed_session_id=managed_session_id):
+                person, kind = source.person, "agent_chat"
+        case None:
+            pass
+        case _ as never:  # pyright: ignore[reportUnnecessaryComparison]  # exhaustive
+            assert_never(never)
+    wake_origin = (
+        (who.requester if isinstance(who.requester, TurnOriginRow) else None)
+        if kind == "person" and person is not None and conversation and tool in entry.wake_tools
+        else None
+    )
+    return RequesterStamp(person, conversation, kind, wake_origin)

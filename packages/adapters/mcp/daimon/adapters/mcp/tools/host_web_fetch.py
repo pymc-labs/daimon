@@ -1,6 +1,7 @@
 """`web_fetch` for agents whose backend has no page fetch of its own.
 
-Hidden unless the credential is a provider turn's (`HOST_WEB_FETCH_TAG`). In a
+Hidden unless the credential is a provider turn's or a self-hosted harness's
+(`AuthIdentity.daimon_builtins`, `HOST_WEB_FETCH_TAG`). In a
 conversation the place's `tool.web_fetch` feature decides. An unattended run
 follows its built-in tools: only a routine run that matched an admin's opt-in, where
 `unattended_capabilities` is on, keeps them (the signed `host_builtins` flag).
@@ -30,8 +31,8 @@ _FEATURE = "tool.web_fetch"
 async def check_web_fetch_allowed(
     runtime: McpRuntime, auth: AuthIdentity, origin_context_id: str | None
 ) -> None:
-    """Refuse unless a provider turn may open pages here."""
-    if not auth.no_confirmation_surface:
+    """Refuse unless a provider or self-hosted turn may open pages here."""
+    if not auth.daimon_builtins:
         raise ToolError("Opening web pages is not available for this agent.")
     if auth.routine_id is not None or auth.execution_id is not None:
         if not await _routine_keeps_builtins(auth):

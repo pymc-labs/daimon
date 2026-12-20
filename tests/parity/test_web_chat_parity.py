@@ -32,7 +32,7 @@ from daimon.adapters.web.app import create_app
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core.config import Settings, WebSettings
 from daimon.core.github_credentials import build_multifernet
-from daimon.core.mcp_identity import encode_seed, generate_signing_key
+from daimon.core.mcp_identity import IdentitySigner, encode_seed, generate_signing_key
 from fastapi.routing import APIRoute
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -83,7 +83,7 @@ def _app_routes() -> list[APIRoute]:
         sessionmaker=async_sessionmaker(class_=AsyncSession),
         http_client=httpx.AsyncClient(),
         fernet=build_multifernet((Fernet.generate_key().decode(),)),
-        identity_key=key,
+        identity_signer=IdentitySigner(key, door_names=settings.mcp_identity.door_names),
     )
     return [r for r in create_app(runtime).routes if isinstance(r, APIRoute)]
 

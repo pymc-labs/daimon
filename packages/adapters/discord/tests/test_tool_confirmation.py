@@ -86,7 +86,7 @@ def test_a_pending_card_shows_the_write_and_two_buttons() -> None:
         build_confirmation_card(prompt, state="pending", token="tok_abcdefgh"), prompt
     )
     texts = _texts(view)
-    assert texts[0] == '**Create issue "Bug"?**'
+    assert texts[0] == '**Create issue "Bug" on linear?**'
     assert texts[-2] == "-# Only <@111> can approve or deny"
     assert texts[-1].startswith("-# Expires <t:")
     assert [b.label for b in _buttons(view)] == ["Approve", "Deny", "Details"]
@@ -932,7 +932,7 @@ def test_an_approval_card_shows_the_call_exactly() -> None:
     card = build_confirmation_card(prompt, state="pending", token="tok_abcdefgh")
     view = build_confirmation_view(card, prompt)
 
-    assert 'Create issue "Move the Slack bot to Teams"?' in _texts(view)[0]
+    assert 'Create issue "Move the Slack bot to Teams" on linear?' in _texts(view)[0]
     assert card.detail_lines == (
         "Title: Move the Slack bot to Teams",
         "Description: Not Discord",

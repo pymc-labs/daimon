@@ -32,6 +32,7 @@ from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.turn_fakes import deps_for
 from mux.profiles.gemini import INLINE_REUSE_ID
 from mux.profiles.openai import PERSISTENT_WORKSPACE
+from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -185,20 +186,26 @@ async def test_a_channel_timer_runs_unattended_in_a_fresh_scope_of_its_channel(
 
 
 @pytest.mark.parametrize(
-    ("profile", "runs"),
-    [(INLINE_REUSE_ID, True), (PERSISTENT_WORKSPACE.profile_id, False)],
-    ids=["gemini", "openai"],
+    ("profile", "origin", "runs"),
+    [
+        (INLINE_REUSE_ID, "agent", True),
+        (SELFHOSTED_LOOP.profile_id, "agent", True),
+        (SELFHOSTED_LOOP.profile_id, "channel", True),
+        (PERSISTENT_WORKSPACE.profile_id, "agent", False),
+    ],
+    ids=["gemini", "selfhosted", "selfhosted-channel-pin", "openai"],
 )
 async def test_a_channel_timer_on_another_provider_runs_as_a_routine_with_no_opt_in(
-    db_session_factory: async_sessionmaker, monkeypatch, profile: str, runs: bool
+    db_session_factory: async_sessionmaker, monkeypatch, profile: str, origin: str, runs: bool
 ) -> None:
-    """No sandbox opt-in: Gemini runs it without built-ins, OpenAI's shell refuses it."""
+    """No sandbox opt-in: Gemini and a self-hosted agent run it without built-ins,
+    OpenAI's shell refuses it."""
     tenant, account, row = await seed(db_session_factory)
     revision = SimpleNamespace(profile=profile, backend=profile.split(".")[0])
     admission = replace(
         admission_for(tenant, account.id, "ag_target"),
         backend_revision=revision,  # pyright: ignore[reportArgumentType]
-        backend_revision_origin="agent",
+        backend_revision_origin=origin,
     )
     _admit, bind, run = patch_world(monkeypatch, admission)
     bind.return_value = SimpleNamespace(admission=admission, backend=object())

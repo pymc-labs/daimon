@@ -6,7 +6,8 @@ posted a "renamed the thread" system message into every new thread. The
 Haiku round trip delays the thread by about a second, which is accepted;
 ``ThreadNamingSettings.timeout_seconds`` bounds the wait.
 Called only after the turn's admission passed, so the call is already
-behind the balance and cap gates.
+behind the balance and cap gates. A self-hosted thread's title is written on
+its tenant's harness (`selfhosted`), or falls back without a call.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import structlog
 from anthropic import APIError, AsyncAnthropic
 from daimon.core.auxiliary_calls import AuxiliaryUnavailable
 from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.selfhosted_models import SelfhostedSideCalls
 from daimon.core.thread_naming import (
     TitleStyle,
     is_generic_thread_name,
@@ -49,6 +51,7 @@ async def generate_thread_name(
     agent_id: str | None = None,
     style: TitleStyle = "sentence",
     openai_project: str | None = None,
+    selfhosted: SelfhostedSideCalls | None = None,
 ) -> str:
     """Title from ``message_text``; ``fallback`` on failure, timeout, or a blank or generic answer.
 
@@ -72,6 +75,7 @@ async def generate_thread_name(
                 provider=provider,
                 style=style,
                 openai_project=openai_project,
+                selfhosted=selfhosted,
             )
     except TimeoutError:
         log.warning(
@@ -97,6 +101,9 @@ async def generate_thread_name(
         input_tokens=suggestion.usage.input_tokens,
         output_tokens=suggestion.usage.output_tokens,
         cache_read_input_tokens=suggestion.usage.cache_read_input_tokens,
+        cache_write_input_tokens=suggestion.usage.cache_write_input_tokens,
+        selfhosted=selfhosted,
+        reported_cost_usd=suggestion.usage.cost_usd,
         managed_session_id=f"thread-naming:{message_id}",
         event_id="title",
         markup=markup,

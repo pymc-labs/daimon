@@ -11,8 +11,10 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools import _conversation_calls
 from daimon.adapters.mcp.tools import long_jobs as tools
 from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
+from daimon.core.long_jobs_selfhosted import AGENT_KEY, MODEL_KEY
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import long_jobs as store
 from daimon.core.stores.domain import FeatureTarget, Role
@@ -71,6 +73,7 @@ async def test_start_binds_approved_provider_identity_before_any_launch(
         platform="discord",
         parent_channel_id="channel",
         thread_id="thread",
+        session_thread_id="thread",
         responder_ma_agent_id="agent_job",
         responder_name="worker",
     )
@@ -78,7 +81,7 @@ async def test_start_binds_approved_provider_identity_before_any_launch(
     monkeypatch.setattr(tools, "require_turn_origin", AsyncMock(return_value=origin))
     monkeypatch.setattr(tools._session_gate, "session_card_gap", AsyncMock(return_value=None))
     monkeypatch.setattr(
-        tools,
+        _conversation_calls,
         "get_live_thread_session",
         AsyncMock(return_value=SimpleNamespace(ma_session_id="ses_parent")),
     )
@@ -173,6 +176,105 @@ async def test_start_binds_approved_provider_identity_before_any_launch(
                 assert row.environment_id == env.id and row.thread_id == "thread"
                 assert row.tool_use_id == "call_approved" and row.worker_session_id is None
                 assert row.state == "queued"
+    finally:
+        await ma.close()
+
+
+#: Whichever agent answers a self-hosted reply: the setup's own, another self-hosted
+#: record, or an agent stored on another backend on its own choice of model.
+ANSWERING = ["sh_agent_setup", "sh_agent_1", "dm_agent_2", "agent_3"]
+
+
+@pytest.mark.parametrize("responder", ANSWERING)
+@pytest.mark.parametrize("mode", ["approved", "unapproved", "environment_changed"])
+async def test_a_selfhosted_start_binds_its_journaled_approval_without_anthropic(
+    db_engine, db_clean, monkeypatch, mode, responder
+):
+    sm = async_sessionmaker(db_engine, expire_on_commit=False)
+    settings = Settings(
+        database=DatabaseSettings(url="postgresql+asyncpg://unused/db"), _env_file=None
+    )
+    async with sm.begin() as db:
+        tenant = await make_tenant(db)
+        owner = await make_account(db, tenant=tenant)
+        await set_funding_mode(db, tenant_id=tenant.id, funding_mode="operator_funded")
+        await set_feature_value(
+            db,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="long_jobs",
+            value="on",
+            set_by=None,
+            surface="chat",
+        )
+    auth = auth_identity(
+        owner.id,
+        tenant.id,
+        role=Role.USER,
+        platform="discord",
+        platform_user_id="user",
+        anthropic_disabled=True,
+    )
+    origin_id = str(uuid.uuid4())
+    origin = SimpleNamespace(
+        attended=True,
+        helper_of=None,
+        platform="discord",
+        parent_channel_id="channel",
+        thread_id="thread",
+        responder_ma_agent_id=responder,
+        responder_name="worker",
+    )
+    arguments = dict(command="sleep 600", title="fit", origin_context_id=origin_id)
+    record = _conversation_calls.ConversationCalls(
+        "sh_session_parent",
+        {"daimon_tenant": str(tenant.id)},
+        (
+            _conversation_calls.RecordedCall(
+                "call-1", "start_long_job", dict(arguments), approved=mode != "unapproved"
+            ),
+        ),
+        late_auto_calls=True,
+        agent_id="sh_agent_setup",
+        agent_version=4,
+        environment_id="sh_env_1",
+        model="model-x",
+    )
+    approved_at = None if mode == "environment_changed" else datetime(2026, 12, 1, tzinfo=UTC)
+    monkeypatch.setattr(tools, "_auth", AsyncMock(return_value=auth))
+    monkeypatch.setattr(tools, "require_turn_origin", AsyncMock(return_value=origin))
+    monkeypatch.setattr(tools._session_gate, "session_card_gap", AsyncMock(return_value=None))
+    monkeypatch.setattr(tools, "get_conversation_calls", AsyncMock(return_value=record))
+    monkeypatch.setattr(tools, "approved_environment", AsyncMock(return_value=approved_at))
+    ma = build_fake_anthropic(MARouter().dispatch)  # No routes: any Anthropic call fails.
+    mcp = FastMCP("self-hosted long jobs")
+    tools.register_long_job_tools(
+        mcp,
+        McpRuntime(
+            session_factory=sm, client=ma, settings=settings, deployment_default=DeploymentDefault()
+        ),
+    )
+    try:
+        async with Client(mcp) as client:
+            if mode != "approved":
+                with pytest.raises(ToolError):
+                    await client.call_tool("start_long_job", arguments)
+            else:
+                await client.call_tool("start_long_job", arguments)
+        async with sm.begin() as db:
+            rows = await store.list_jobs(db, tenant_id=tenant.id, owner_account_id=owner.id)
+        assert len(rows) == (mode == "approved")
+        if rows:
+            [row] = rows
+            assert (row.agent_id, row.agent_version, row.environment_id) == (
+                responder,
+                4,
+                "sh_env_1",
+            )
+            assert row.environment_updated_at == approved_at
+            assert row.parent_session_id == "sh_session_parent" and row.tool_use_id == "call-1"
+            assert row.source_metadata[MODEL_KEY] == "model-x"
+            assert row.source_metadata[AGENT_KEY] == "sh_agent_setup"
     finally:
         await ma.close()
 

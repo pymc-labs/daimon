@@ -21,8 +21,9 @@ import uuid
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
+import structlog
 from anthropic.types.beta.sessions.beta_managed_agents_agent_tool_result_event import (
     BetaManagedAgentsAgentToolResultEvent,
 )
@@ -49,6 +50,11 @@ from daimon.core.usage_compat import event_observation
 from mux.contracts.ids import ModelRef, Provider, ResourceRef
 from mux.contracts.usage import UsageObservation
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+if TYPE_CHECKING:
+    from daimon.core.selfhosted_models import SelfhostedSideCalls
+
+log = structlog.get_logger(__name__)
 
 TurnLedgerReason = Literal["turn_debit", "checkpoint_debit"]
 """`tenant_ledger.reason` values a turn-shaped debit may carry.
@@ -422,9 +428,15 @@ async def _record_tool_model_usage(
     agent_id: str | None = None,
     provider: Provider | None = None,
     cache_write_input_tokens: int = 0,
+    selfhosted: SelfhostedSideCalls | None = None,
+    reported_cost_usd: Decimal | None = None,
 ) -> float | None:
     """One usage_events row plus one debit ledger row for a model call made outside a turn;
     returns its cost.
+
+    `selfhosted` bills at its frozen price by a turn's rule (`bounded_report` included) and
+    keeps that cost on the row, so caps and summaries count it; a cost that price cannot
+    bound is logged, never billed.
 
     Takes plain ints: callers resolve token counts from their own SDK response
     first. `managed_session_id`/`event_id` default to fresh synthetic ids
@@ -459,10 +471,24 @@ async def _record_tool_model_usage(
         input_cache_write_tokens=cache_write_input_tokens,
         input_cached_tokens=cache_read_input_tokens,
         completeness="measured",
+        reported_cost_usd=reported_cost_usd,
         observed_at=datetime.now(UTC),
     )
     tokens = usage_tokens(observation)
     assert tokens is not None
+    settled, bound = None, None
+    if selfhosted is not None:
+        from daimon.core.selfhosted_usage import bounded_report, capped_report, selfhosted_cost
+
+        billed, bound = bounded_report(observation, selfhosted.price)
+        settled = selfhosted_cost(
+            billed, selfhosted.price, infrastructure_usd=selfhosted.infrastructure_usd
+        )
+        if settled is None:
+            log.warning("selfhosted.side_call_unpriced", tenant_id=str(tenant_id), model=model_id)
+            return None
+        if bound is not None:
+            capped_report(observation, bound, tenant_id=str(tenant_id))
     async with sessionmaker() as s, s.begin():
         await usage_events.record(
             s,
@@ -474,9 +500,15 @@ async def _record_tool_model_usage(
             event_id=event_id,
             channel_id=channel_id,
             agent_id=agent_id,
+            settled_usd=settled,
+            capped=bound is not None,
         )
-        cost = cost_of(observation, pricing)
-        debit = debit_amount(cost, markup=markup)
+        cost = cost_of(observation, pricing) if settled is None else float(settled)
+        debit = (
+            debit_amount(cost, markup=markup)
+            if settled is None
+            else (settled * markup).quantize(Decimal("0.000001"))
+        )
         await tenant_ledger.insert_entry(
             s,
             tenant_id=tenant_id,
@@ -625,13 +657,19 @@ async def record_auxiliary_usage(
     agent_id: str | None = None,
     cache_write_input_tokens: int = 0,
     summed: bool = False,
+    selfhosted: SelfhostedSideCalls | None = None,
+    reported_cost_usd: Decimal | None = None,
 ) -> float | None:
     """A side call on any provider, billed to the message's author at a required price;
     returns its cost. KeyError when no price covers the model. `summed` usage adds up
-    several calls, so it takes the base tier: no single prompt reached the long one."""
+    several calls, so it takes the base tier: no single prompt reached the long one.
+    A self-hosted call is billed at `selfhosted`'s price, from `reported_cost_usd` where
+    that is lower, as a turn's request is."""
     reason, prefix = _AUXILIARY_PURPOSES[purpose]
+    if (provider == "selfhosted") != (selfhosted is not None):
+        raise ValueError("a self-hosted side call is billed at its own frozen price")
     prompt = 0 if summed else input_tokens + cache_read_input_tokens + cache_write_input_tokens
-    pricing = side_call_rates(model_id, prompt)
+    pricing = None if selfhosted is not None else side_call_rates(model_id, prompt)
     return await _record_tool_model_usage(
         sessionmaker=sessionmaker,
         tenant_id=tenant_id,
@@ -643,7 +681,7 @@ async def record_auxiliary_usage(
         managed_session_id=managed_session_id,
         event_id=event_id,
         markup=markup,
-        pricing=replace(pricing, long_context=None) if summed else pricing,
+        pricing=replace(pricing, long_context=None) if summed and pricing else pricing,
         reason=reason,
         session_prefix=prefix,
         idempotency_prefix=prefix,
@@ -651,4 +689,6 @@ async def record_auxiliary_usage(
         agent_id=agent_id,
         provider=provider,
         cache_write_input_tokens=cache_write_input_tokens,
+        selfhosted=selfhosted,
+        reported_cost_usd=reported_cost_usd,
     )

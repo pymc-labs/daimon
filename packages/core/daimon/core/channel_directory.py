@@ -94,6 +94,9 @@ class ChannelSpend:
     """In the 30 days Credits counts as recent, today included."""
     last_active_at: datetime | None = None
     """The latest spend."""
+    month_estimated: bool = False
+    recent_estimated: bool = False
+    """Whether the month's, or the 30 days', spend holds an estimate."""
 
 
 @dataclass(frozen=True)
@@ -172,6 +175,8 @@ def fold_web_spend(
             prior.month_usd + billed(total.month_cost, markup),
             prior.recent_usd + billed(total.days_cost, markup),
             latest,
+            prior.month_estimated or total.month_estimated,
+            prior.recent_estimated or total.days_estimated,
         )
     return spend
 

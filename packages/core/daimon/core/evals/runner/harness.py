@@ -7,15 +7,19 @@ or stored harness record serves an eval session."""
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Final, cast
 
 import httpx
-from daimon.core.config import load_billing_settings
+from daimon.core.config import Settings
 from daimon.core.mux_backend import TurnRuntime
-from daimon.core.selfhosted_usage import selfhosted_prices
+from daimon.core.pricing import ProviderPrice
+from daimon.core.selfhosted_models import load_turn_setup
+from daimon.core.selfhosted_usage import SelfhostedTariff
+from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.prepare import ProviderPreparationRequest
 from daimon.core.turn.runtimes import RuntimeFactory
 from daimon.core.turn.selfhosted_host import SelfHostedHostRuntime
@@ -32,6 +36,7 @@ from mux.contracts.resources import (
 )
 from mux.drivers.selfhosted import DirectTransport
 from mux.errors import ScopeViolation
+from sqlalchemy.ext.asyncio import AsyncSession
 
 PORT: Final = 8088
 """Where the pod's harness listens: the only port the sandbox opens inbound."""
@@ -53,6 +58,19 @@ class _Record[T: Agent | Environment]:
         return self._record
 
 
+async def harness_price(
+    session: AsyncSession, tenant_id: uuid.UUID, model: str, *, settings: Settings | None
+) -> ProviderPrice | None:
+    """A harness arm's price: what the eval workspace's self-hosted catalog offers it at,
+    admitted now, so each row keeps the cost it settled at."""
+    now = datetime.now(UTC)
+    try:
+        turn = await load_turn_setup(session, tenant_id, model, settings=settings, now=now)
+    except AdmissionDenied:
+        return None
+    return SelfhostedTariff.offered(turn.model, turn.setup).price(now.date())
+
+
 class HarnessArms:
     """The worker's harness side. `client` makes each turn's HTTP client."""
 
@@ -61,12 +79,11 @@ class HarnessArms:
 
     def runtime(
         self, revision: ConfigRevision, name: str, system: str | None,
-        tools: Sequence[ToolSpec], *, address: str, token: str,
+        tools: Sequence[ToolSpec], *, address: str, token: str, price: ProviderPrice | None,
     ) -> RuntimeFactory:  # fmt: skip
         """The item's turns: the fork's prompt, the harness's tools and the host tools."""
         model, tenant = revision.model, revision.channel.tenant_id
         assert model is not None
-        price = selfhosted_prices(load_billing_settings().selfhosted).get((PROVIDER, model))
         if price is None:
             raise LookupError(f"the harness model {model!r} has no self-hosted price")
         now = datetime.now(UTC)

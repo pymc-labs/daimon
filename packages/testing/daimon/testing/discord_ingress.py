@@ -414,7 +414,9 @@ class _ObservedBot(DaimonBot):
                 )
             )
         await super().on_message(
-            message, startup_replay=startup_replay, resume_admitted=resume_admitted
+            message,
+            startup_replay=startup_replay,
+            resume_admitted=resume_admitted,
         )
 
     def _schedule_event(
@@ -544,6 +546,7 @@ class DiscordIngress:
         )
         self._backend_revision = backend
         self._opened = True
+        self.bot.dispatch("connect")
 
     def deliver(self, payload: Mapping[str, object]) -> None:
         self._native_bound()

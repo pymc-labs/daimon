@@ -60,6 +60,7 @@ async def provision_configured_tenant(
     defaults_root: Path,
     deployment_default: DeploymentDefault,
     public_url: str | None,
+    door_names: frozenset[str],
     entra_tenant_id: str,
     signup_credit: Decimal,
     admin_ids: Collection[str] | None,
@@ -86,7 +87,12 @@ async def provision_configured_tenant(
     reason: str | None = None
     try:
         report = await reconcile_tenant_defaults(
-            anthropic, sessionmaker, defaults_root, tenant_id=tenant_id, public_url=public_url
+            anthropic,
+            sessionmaker,
+            defaults_root,
+            tenant_id=tenant_id,
+            public_url=public_url,
+            door_names=door_names,
         )
         if report.is_failure():
             reason = compose_failure_reason(report)

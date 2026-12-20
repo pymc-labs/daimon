@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import uuid
 from collections import defaultdict
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import quote, urlencode
 
 from daimon.core.channel_directory import WEB_ROW_ID
@@ -31,12 +32,19 @@ class SpendBreakdown:
     by_day: dict[date, Decimal]
     by_agent: dict[str | None, Decimal]
     by_person: dict[str | None, Decimal]
+    estimated_days: frozenset[date] = frozenset()
+    estimated_agents: frozenset[str | None] = frozenset()
+    estimated_people: frozenset[str | None] = frozenset()
+    """The keys of each axis whose amount holds an estimate."""
 
 
 def fold_spend(
-    costs: dict[tuple[date, str | None, str | None], float], markup: Decimal
+    costs: dict[tuple[date, str | None, str | None], float],
+    markup: Decimal,
+    estimated: Collection[tuple[Any, ...]] = (),
 ) -> SpendBreakdown:
-    """Sum (day, agent, person) costs, billed with `markup`, along each axis. Pure."""
+    """Sum (day, agent, person) costs, billed with `markup`, along each axis, and carry the
+    `estimated` keys to each axis. Pure."""
     day: defaultdict[date, Decimal] = defaultdict(Decimal)
     agent: defaultdict[str | None, Decimal] = defaultdict(Decimal)
     person: defaultdict[str | None, Decimal] = defaultdict(Decimal)
@@ -45,7 +53,14 @@ def fold_spend(
         day[d] += value
         agent[a] += value
         person[p] += value
-    return SpendBreakdown(dict(sorted(day.items())), dict(agent), dict(person))
+    return SpendBreakdown(
+        dict(sorted(day.items())),
+        dict(agent),
+        dict(person),
+        frozenset(d for d, _, _ in estimated),
+        frozenset(a for _, a, _ in estimated),
+        frozenset(p for _, _, p in estimated),
+    )
 
 
 async def channel_spend(
@@ -58,14 +73,16 @@ async def channel_spend(
 ) -> SpendBreakdown:
     """The channel's billed spend since `since`; web chat gathers every person's web places."""
     web = channel_id == WEB_ROW_ID
+    estimated: set[tuple[Any, ...]] = set()
     costs = await channel_costs_by_day_agent_user(
         session,
         tenant_id=tenant_id,
         channel_ids=(WEB_PLACE_ID,) if web else (channel_id,),
         channel_prefix=WEB_PLACE_PREFIX if web else None,
         since=since,
+        estimated=estimated,
     )
-    return fold_spend(costs, markup)
+    return fold_spend(costs, markup, estimated)
 
 
 RoutineRelation = Literal["posts_here", "made_here", "both"]

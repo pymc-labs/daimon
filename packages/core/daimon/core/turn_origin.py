@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -234,6 +234,9 @@ async def turn_origin(
     queued_message: bool = False,
     platform_channel_id: str | None = None,
     platform_message_id: str | None = None,
+    direct_mention_message_id: str | None = None,
+    direct_mention_user_id: str | None = None,
+    mention_check: Callable[[], bool] | None = None,
     helper_of: uuid.UUID | None = None,
     helper_key: str | None = None,
     own_dm_reach: bool = False,
@@ -254,6 +257,9 @@ async def turn_origin(
     `platform_channel_id` and `platform_message_id` are the platform's own ids for
     where the turn's message can be read and the message itself, exactly as its API
     takes them; signed MCP caller identities name them. None when unknown.
+    `direct_mention_message_id` supplies gateway-verified evidence for
+    signed reads. Stop may withdraw it. `platform_message_id` retains
+    the original message identity.
     `helper_of` is the asking turn's origin when this turn is a helper's.
     `helper_key` is a helper turn's own session key, when its agent id does not give it.
     `own_dm_reach` is the admission's decision that the turn may read a limited room its
@@ -284,6 +290,9 @@ async def turn_origin(
             shared_channel=shared_channel,
             platform_channel_id=platform_channel_id,
             platform_message_id=platform_message_id,
+            direct_mention_message_id=direct_mention_message_id,
+            direct_mention_user_id=direct_mention_user_id,
+            mention_check=mention_check,
             helper_of=helper_of,
             helper_key=helper_key,
             own_dm_reach=own_dm_reach,

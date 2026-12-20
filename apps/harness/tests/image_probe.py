@@ -12,6 +12,7 @@ from contextlib import suppress
 from pathlib import Path
 from unittest.mock import patch
 
+from daimon_harness.errors import ToolErrorResult
 from daimon_harness.isolation import validate_session_mode
 from daimon_harness.journal import ConflictError, Journal
 from daimon_harness.runtime import TurnContext, discard_event
@@ -682,8 +683,8 @@ async def main() -> None:
                 try:
                     output = await asyncio.to_thread(operation)
                     assert "private-journal-secret" not in output
-                except ValueError:
-                    pass
+                except ToolErrorResult as refused:
+                    assert "private-journal-secret" not in str(refused.output)
         assert private.read_text() == "inside-private-journal-secret"
     finally:
         first.stop_processes()
@@ -717,7 +718,7 @@ async def main() -> None:
                         try:
                             first.read(marker)
                             break
-                        except ValueError:
+                        except ToolErrorResult:
                             await asyncio.sleep(0.01)
                     assert not first.process_groups, "cancel must land during spawn"
                     task.cancel()
@@ -725,8 +726,10 @@ async def main() -> None:
                 try:
                     await asyncio.wait_for(task, 4)
                     assert ending == "success"
-                except (TimeoutError, asyncio.CancelledError):
-                    assert ending != "success"
+                except asyncio.CancelledError:
+                    assert ending == "cancel"
+                except ToolErrorResult as stopped:
+                    assert ending == "timeout" and "timed out" in str(stopped.output), stopped
             assert time.monotonic() - started < 4
             pid = int(first.read(marker))
             # Probe as the owner: hidepid prevents the service from enumerating it.

@@ -3,45 +3,72 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import fcntl
+import hashlib
 import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
 import threading
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, TypeVar, cast
 
+import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Path as PathParam
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from mux.drivers.selfhosted.wire import (
     CLEANUP_EXHAUSTED,
+    OPEN_EVENT_TYPES,
+    WORKSPACE_TOO_LARGE,
     ActionRequest,
     CancelResponse,
+    CompleteRequest,
+    CompleteResponse,
     EventsResponse,
     EventType,
+    FilePart,
     HealthResponse,
     InvocationEnvelope,
+    ModelPrice,
+    ModelsResponse,
     OutputContent,
     OutputDeleted,
     OutputsResponse,
+    SteerRequest,
+    SteerResponse,
     TurnAccepted,
     TurnRequest,
     URLSkill,
+    WorkspaceArchive,
+    WorkspaceRestore,
+    WorkspaceRestored,
     output_route,
+    required_capabilities,
 )
 from pydantic import JsonValue, ValidationError
 from starlette.requests import Request
 
 from .auth import Authenticator
+from .budget import spent
+from .catalog import Catalog, ModelsUnavailableError
+from .checkpoint_archive import OverLimit
 from .checkpoints import Checkpoints, Snapshot, configured_checkpoints, sync_directory
 from .codex_adapter import CodexModelAdapter
+from .completions import CompleteRefused, Completions
 from .credentials import (
     credential_log_redaction,
     load_bindings,
@@ -49,6 +76,7 @@ from .credentials import (
     redact,
     turn_credentials,
 )
+from .egress_forward import EGRESS_PORT, forward_loopback
 from .errors import HarnessError
 from .isolation import (
     can_switch_uid,
@@ -58,14 +86,70 @@ from .isolation import (
     validate_credential_sources,
     validate_session_mode,
 )
-from .journal import MAX_CURSOR, ConflictError, Journal, identifier
-from .model_adapter import AzureModelAdapter, ModelAdapter
+from .journal import (
+    MAX_CURSOR,
+    ConflictError,
+    Journal,
+    Parked,
+    identifier,
+    input_body,
+    stored_request,
+)
+from .model_adapter import AzureModelAdapter, ModelAdapter, placeholder
 from .outputs import content, listing
 from .outputs import operate as output_operation
-from .runtime import TurnContext
+from .pi_adapter import PiModelAdapter, check_pi_version
+from .providers import ProviderRegistry, UnknownModelError, load_registry
+from .relay import (
+    check_extras,
+    keep_looking,
+    lookups,
+    provider_auth,
+    recorded_estimate,
+    report,
+    settling,
+    unseen_ending,
+    usage_record,
+)
+from .repository_forward import RepositoryForwarder
+from .runtime import (
+    PendingInput,
+    TurnContext,
+    Video,
+    current_thread,
+    discard_event,
+    disk_limit,
+    thread_emit,
+)
 from .storage_worker import StorageWorker
+from .workspace_archive import export_workspace, import_workspace
+from .workspace_setup import (
+    keep_clips,
+    kept_clips,
+    prepare_workspace,
+    resume_workspace,
+    save_input_files,
+    secret_values,
+)
 
 T = TypeVar("T")
+
+LOOPS = ("agents_sdk", "codex", "pi")
+# What every loop lists; `capabilities` adds what a loop and its providers bring.
+# Every loop runs its commands through the harness's own Bash, so every loop has `command_limit`.
+CAPABILITIES = frozenset(
+    {
+        "command_limit",
+        "file_parts",
+        "keys_file",
+        "open_events",
+        "repositories",
+        "search_tools",
+        "workspace",
+    }
+)
+MODELS_TIMEOUT_S = 15.0
+COMPLETE_TIMEOUT = httpx.Timeout(120.0, connect=10.0)
 
 CHECKPOINT_SHUTDOWN_TIMEOUT = 5.0
 CLEANUP_TIMEOUT = 10.0
@@ -78,6 +162,52 @@ WAL_TIMEOUT = 15.0
 BASH_CLEANUP_TIMEOUT = 17.0
 OWNER_TAIL_MARGIN = 5.0
 CLEANUP_BACKOFF_CAP = 30.0
+
+
+async def no_price(_model: str) -> ModelPrice | None:
+    return None
+
+
+def served_registry(loop: str, registry: ProviderRegistry) -> ProviderRegistry:
+    """The providers a loop can reach: pi every one, the other loops the Azure one only."""
+    if loop == "pi":
+        return registry
+    providers = {pid: provider for pid, provider in registry.providers.items() if pid == "azure"}
+    return ProviderRegistry(providers, "azure" if providers else None)
+
+
+def capabilities(loop: str, registry: ProviderRegistry) -> frozenset[str]:
+    """What `/v0/healthz` lists for a loop: the one place this is decided. A capability is
+    named for a loop only once it works there."""
+    names = set(CAPABILITIES)
+    if loop == "pi":
+        names |= {
+            "cost_limit",
+            "effort",
+            "steer",
+            "video",
+            "web_search",
+            "workers",
+        }
+    if served_registry(loop, registry).providers:
+        # `/v0/complete` calls the relay directly, whatever the loop.
+        names |= {"providers", "complete"}
+    return frozenset(names)
+
+
+def loop_adapter(
+    loop: str, served: ProviderRegistry, environ: Mapping[str, str], pi_binary: str, root: Path
+) -> ModelAdapter:
+    if loop == "codex":
+        binary = environ.get("HARNESS_CODEX_BINARY", "codex")
+        if shutil.which(binary) is None:
+            raise RuntimeError(
+                f"HARNESS_LOOP=codex needs the Codex binary ({binary!r}), which this image lacks"
+            )
+        return CodexModelAdapter()
+    if loop == "pi":
+        return PiModelAdapter(served, provider_auth(served, environ), pi_binary, root / "pi")
+    return AzureModelAdapter()
 
 
 def owner_tail_bound(pending_requests: int) -> float:
@@ -94,6 +224,22 @@ audit_logger.setLevel(logging.INFO)
 if not audit_logger.handlers:
     audit_logger.addHandler(logging.StreamHandler())
 audit_logger.propagate = False
+
+
+@dataclass
+class Waiting:
+    """A turn parked on its approval with no process: it continues once decided."""
+
+    request: TurnRequest  # as journaled: no secrets, file bytes as a digest
+    parked: Parked
+    decision: ActionRequest | None = None
+    # Clips its steer inputs bring, shown to the model once it continues (`TurnContext.videos`).
+    videos: dict[str, Video] = field(default_factory=dict[str, Video])
+
+
+def remaining(request: TurnRequest, started: datetime) -> float:
+    """Seconds left of the turn's deadline, counted from when it started running."""
+    return request.limits.deadline_s - (datetime.now(UTC) - started).total_seconds()
 
 
 class Supervisor:
@@ -126,6 +272,7 @@ class Supervisor:
         self.credential_bindings = load_bindings()
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="harness-journal")
         self.submissions = asyncio.Lock()
+        self.steering = asyncio.Lock()
         self.journal = Journal(home)
         self.attach_durability()
         pending = self.journal.root / "checkpoint.pending"
@@ -153,6 +300,7 @@ class Supervisor:
         self.adapter = adapter
         self.tasks: dict[str, asyncio.Task[None]] = {}
         self.contexts: dict[str, TurnContext] = {}
+        self.parked: dict[str, Waiting] = {}
         self.changed = asyncio.Event()
         self.cleanups: dict[str, asyncio.Task[None]] = {}
         self.cleanup_failures: dict[str, int] = {}
@@ -163,6 +311,34 @@ class Supervisor:
         self.unhealthy = False
         self.sealed_sessions: set[str] = set()
         self.watchdogs: set[asyncio.Task[None]] = set()
+        # Why a running turn is being stopped: the first reason stands (`turn_ended.reason`).
+        self.stops: dict[str, str] = {}
+        self.price_of: Callable[[str], Awaitable[ModelPrice | None]] = no_price
+        # Where a late report of a stopped request asks: the served providers and their keys.
+        self.registry = ProviderRegistry({}, None)
+        self.provider_keys: Mapping[str, Mapping[str, str]] = {}
+        self.reported: set[str] = set()  # sessions whose unsettled requests were taken up
+        self.repositories = RepositoryForwarder()
+
+    def stop(self, turn_id: str, reason: str) -> None:
+        """End a turn from outside its task, or from inside it when the caller raises."""
+        self.stops.setdefault(turn_id, reason)
+        owner = self.tasks.get(turn_id)
+        if owner is not None and owner is not asyncio.current_task() and not owner.done():
+            owner.cancel()
+
+    def over_budget(self, request: TurnRequest, price: ModelPrice | None) -> bool:
+        """The turn's cost, every thread, has reached its limit (`budget.spent`)."""
+        limit = request.limits.max_cost_usd
+        if limit is None:
+            return False
+        usages, unmeasured = self.journal.usages(request), self.journal.unmeasured(request)
+        # An unpriced model whose provider sent no cost, an estimate included, leaves the limit
+        # blind: stop there. A refused or unsent request's zero usage carries its cost, "0".
+        blind = price is None and any(
+            not isinstance(usage.get("cost_usd"), str) for usage in usages
+        )
+        return blind or spent(usages, price, unmeasured) >= Decimal(limit)
 
     def attach_durability(self) -> None:
         if self.checkpoints is not None:
@@ -287,9 +463,13 @@ class Supervisor:
         sync_directory(self.journal.root)
 
     def durable_append(
-        self, request: TurnRequest, kind: EventType, data: dict[str, JsonValue]
+        self,
+        request: TurnRequest,
+        kind: EventType,
+        data: dict[str, JsonValue],
+        thread_id: str | None = None,
     ) -> Snapshot | None:
-        self.journal.append(request, kind, data)
+        self.journal.append(request, kind, data, thread_id)
         if self.checkpoints is not None and kind == "turn_ended":
             try:
                 return self.checkpoints.capture(self.journal, request.session_id)
@@ -343,6 +523,77 @@ class Supervisor:
         if owner is not None and (owner.cancelled() or owner.exception() is not None):
             self.tasks.pop(turn_id, None)
 
+    def busy(self) -> bool:
+        """A turn is running, or a stopped request's cost is still being looked up; a turn
+        parked on an approval or host call is not."""
+        return (
+            any(
+                not task.done()
+                and not (turn_id in self.contexts and self.contexts[turn_id].pending)
+                for turn_id, task in self.tasks.items()
+            )
+            or any(not cleanup.done() for cleanup in self.cleanups.values())
+            or any(not lookup.done() for lookup in lookups.values())
+        )
+
+    async def report_unsettled(self, session_id: str | None = None) -> None:
+        """Take up again each request the journal shows closed as `usage_unavailable` and not
+        yet reported, as a stop, restart or eviction left it (`relay.report`), and each one
+        billed by its estimate whose record may still appear (`keep_looking`)."""
+        now = datetime.now(UTC)
+        for request, usage in await self.io(self.journal.estimated, session_id):
+            age = (now - usage.at).total_seconds()
+            self.keep_looking(request, usage.data, usage.thread_id, age)
+        for request, error, model in await self.io(self.journal.unsettled, session_id):
+            request_id = str(error.data.get("request_id"))
+            estimate = recorded_estimate(error.data)
+            if request_id in lookups or estimate is None:
+                continue
+
+            async def emit(
+                kind: EventType,
+                data: dict[str, JsonValue],
+                request: TurnRequest = request,
+                thread_id: str | None = error.thread_id,
+            ) -> None:
+                await self.io(self.durable_append, request, kind, data, thread_id)
+                self.changed.set()
+                if kind == "usage":
+                    self.keep_looking(request, data, thread_id)
+
+            try:
+                provider = self.registry.resolve(model).provider
+            except UnknownModelError:  # a provider no longer served: the estimate stands
+                await emit("usage", usage_record(request_id, model, estimate))
+                continue
+            keys = self.provider_keys.get(provider.id, {})
+            report(provider, keys, emit, request_id, model, estimate)
+
+    def keep_looking(
+        self,
+        request: TurnRequest,
+        usage: dict[str, JsonValue],
+        thread_id: str | None,
+        age: float = 0.0,
+    ) -> None:
+        """Ask on, for about a day, for the provider's record of a request billed by an
+        estimate that names its generation (`relay.keep_looking`)."""
+        generation, model = usage.get("generation_id"), str(usage.get("model"))
+        if usage.get("estimated") is not True or not isinstance(generation, str):
+            return
+        try:
+            provider = self.registry.resolve(model).provider
+        except UnknownModelError:
+            return
+
+        async def emit(kind: EventType, data: dict[str, JsonValue]) -> None:
+            await self.io(self.durable_append, request, kind, data, thread_id)
+            self.changed.set()
+
+        keys = self.provider_keys.get(provider.id, {})
+        request_id = str(usage.get("request_id"))
+        keep_looking(provider, keys, emit, request_id, model, generation, age)
+
     def refresh_unhealthy(self) -> None:
         self.unhealthy = any(
             count >= CLEANUP_FAILURE_LIMIT
@@ -393,7 +644,7 @@ class Supervisor:
         await self.watchdog_delay(request)
         owner = self.tasks.get(request.turn_id)
         if owner is not None and not owner.done():
-            owner.cancel()
+            self.stop(request.turn_id, "deadline")
             self.start_cleanup(request.turn_id)
 
     def cleanup_error(self) -> dict[str, JsonValue]:
@@ -516,18 +767,14 @@ class Supervisor:
                 self.changed.set()
                 return
 
+    def close_unseen(self, request: TurnRequest, message: str, *, later: bool = False) -> None:
+        """Close each model request of the turn that nobody saw end (`relay.unseen_ending`)."""
+        for started in self.journal.pending_starts(request).values():
+            for kind, data in unseen_ending(started.data, message, later=later):
+                self.journal.append(request, kind, data, started.thread_id)
+
     def finish_exhausted(self, request: TurnRequest) -> None:
-        for request_id in self.journal.pending_requests(request):
-            self.journal.append(
-                request,
-                "error",
-                {
-                    "kind": "usage_unavailable",
-                    "message": "Model request ended without usage",
-                    "retryable": False,
-                    "request_id": request_id,
-                },
-            )
+        self.close_unseen(request, "Model request ended without usage")
         self.journal.append(
             request, "turn_ended", {"outcome": "errored", "error": self.cleanup_error()}
         )
@@ -661,6 +908,9 @@ class Supervisor:
                 await self.cleanup_failed_turns(session_id, admission=False)
                 await self.io(self.prepare_session, session_id, after_seq)
                 self.retry_pending_checkpoint(session_id)
+                if session_id not in self.reported:
+                    self.reported.add(session_id)
+                    await self.report_unsettled(session_id)
             except ConflictError:
                 raise HTTPException(status_code=409, detail="session_bound") from None
             except ValueError:
@@ -684,6 +934,21 @@ class Supervisor:
                 if request.turn_id in self.contexts:
                     # Task completion is not proof of worker termination (I5).
                     raise HarnessError("workers_active", "Tool cleanup incomplete; session sealed")
+                self.parked.pop(request.turn_id, None)
+                if not sandbox_lost and (parked := self.resumable(request)) is not None:
+                    started, _, _ = self.journal.progress(request)
+                    if remaining(request, started) > 0:
+                        # An undecided approval waits on: the decision continues the turn.
+                        clips = kept_clips(self.state_dir(request.session_id), request.turn_id)
+                        self.parked[request.turn_id] = Waiting(request, parked, videos=clips)
+                    else:
+                        data: dict[str, JsonValue] = {
+                            "outcome": "interrupted",
+                            "reason": "deadline",
+                        }
+                        self.journal.append(request, "turn_ended", data)
+                        keep_clips(self.state_dir(request.session_id), request.turn_id, {})
+                    continue
                 if not any(
                     event.turn_id == request.turn_id
                     and event.type == "error"
@@ -699,22 +964,16 @@ class Supervisor:
                             "retryable": False,
                         },
                     )
-                for request_id in self.journal.pending_requests(request):
-                    self.journal.append(
-                        request,
-                        "error",
-                        {
-                            "kind": "usage_unavailable",
-                            "message": "Restart left model usage uncertain",
-                            "retryable": False,
-                            "request_id": request_id,
-                        },
-                    )
+                # A request whose generation is known is looked up, as a cut one is.
+                self.close_unseen(request, "Restart left model usage uncertain", later=True)
+                self.reported.discard(request.session_id)
+                keep_clips(self.state_dir(request.session_id), request.turn_id, {})
                 self.journal.append(
                     request,
                     "turn_ended",
                     {
                         "outcome": "interrupted",
+                        "reason": "restart",
                         "error": {
                             "kind": "sandbox_lost" if sandbox_lost else "process_interrupted",
                             "message": "Harness restarted during the turn",
@@ -724,6 +983,61 @@ class Supervisor:
 
         cursor_file.unlink(missing_ok=True)
         sync_directory(self.journal.root)
+
+    def state_dir(self, session_id: str) -> Path:
+        """The service's own directory of a session, which tools never reach."""
+        return self.journal.root / "sessions" / session_id
+
+    def resumable(self, request: TurnRequest) -> Parked | None:
+        """The approval a pi turn with no process still waits on."""
+        return self.journal.waiting(request) if isinstance(self.adapter, PiModelAdapter) else None
+
+    async def resume(
+        self, turn_id: str, action: ActionRequest, mcp_authorization: str | None
+    ) -> bool:
+        """Decide a parked turn: durably first, then continue it in a new run. False when its
+        deadline passed and it ended instead."""
+        async with self.submissions:
+            waiting = self.parked.get(turn_id)
+            if waiting is None or waiting.parked.action_id != action.action_id:
+                raise LookupError(turn_id)
+            if waiting.decision is not None:
+                if waiting.decision != action:
+                    raise ConflictError("Action already decided differently")
+                return True
+            request = waiting.request
+            started, _, _ = await self.io(self.journal.progress, request)
+            if (left := remaining(request, started)) <= 0:
+                await self.end_parked(waiting, "deadline")
+                return False
+            credentials = turn_credentials(
+                request, mcp_authorization, self.operator_credentials, self.credential_bindings
+            )
+            await self.io(self.journal.decide, request, action.action_id, action.decision)
+            waiting.decision = action
+            # The rest of the deadline bounds the timeout, the watchdog and the tools.
+            limits = request.limits.model_copy(update={"deadline_s": left})
+            resumed = request.model_copy(update={"limits": limits})
+            self.tasks[turn_id] = asyncio.create_task(self.run(resumed, credentials, waiting))
+            return True
+
+    async def cancel_parked(self, turn_id: str) -> bool:
+        """End an undecided parked turn interrupted; False when none waits."""
+        async with self.submissions:
+            waiting = self.parked.get(turn_id)
+            if waiting is None or waiting.decision is not None:
+                return False
+            await self.end_parked(waiting, "cancelled")
+            return True
+
+    async def end_parked(self, waiting: Waiting, reason: str) -> None:
+        self.parked.pop(waiting.request.turn_id, None)
+        request = waiting.request
+        await self.io(keep_clips, self.state_dir(request.session_id), request.turn_id, {})
+        data: dict[str, JsonValue] = {"outcome": "interrupted", "reason": reason}
+        snapshot = await self.io(self.durable_append, request, "turn_ended", data)
+        self.schedule_checkpoint(request.session_id, snapshot)
+        self.changed.set()
 
     async def write_ahead(self, request: TurnRequest) -> None:
         if self.checkpoints is None:
@@ -743,34 +1057,63 @@ class Supervisor:
                 "durability_unavailable", "Remote write-ahead is unavailable"
             ) from None
 
-    async def run(self, request: TurnRequest, credentials: dict[str, str]) -> None:
+    async def run(
+        self, request: TurnRequest, credentials: dict[str, str], resume: Waiting | None = None
+    ) -> None:
+        """Run a turn, or with `resume` continue a parked one from its snapshot."""
         watchdog: asyncio.Task[None] | None = None
-        credentials = self.secrets | credentials
+        credentials = self.secrets | credentials | secret_values(request.secrets)
         usage_count = 0
         failure: dict[str, JsonValue] | None = None
 
         async def emit(kind: EventType, data: dict[str, JsonValue]) -> None:
             nonlocal usage_count, failure
+            if kind in OPEN_EVENT_TYPES and not request.open_events:
+                return
             if kind == "usage":
                 usage_count += 1
+            if kind == "model_request_started" and await self.io(self.over_budget, request, price):
+                # Nothing is recorded or sent: the request never starts.
+                self.stop(request.turn_id, "budget")
+                raise HarnessError("budget_exceeded", "The turn's cost limit is reached")
             if kind == "error" and data.get("kind") != "checkpoint_warning":
                 failure = {"kind": data["kind"], "message": data["message"]}
-            snapshot = await self.io(
-                self.durable_append,
-                request,
-                kind,
-                cast(dict[str, JsonValue], redact(data, credentials)),
-            )
+            data = cast(dict[str, JsonValue], redact(data, credentials))
+            thread_id = current_thread.get()
+            snapshot = await self.io(self.durable_append, request, kind, data, thread_id)
+            if kind == "usage":
+                self.keep_looking(request, data, thread_id)
             if kind == "turn_ended":
                 self.schedule_checkpoint(request.session_id, snapshot)
             self.changed.set()
 
+        async def deliver(input_id: str) -> None:
+            await self.io(self.journal.deliver_input, request, input_id, request.open_events)
+            self.changed.set()
+
+        async def park(history: list[JsonValue], parked: Parked) -> None:
+            redacted = cast(list[JsonValue], redact(history, credentials))
+            arguments = cast(dict[str, JsonValue], redact(parked.arguments, credentials))
+            await self.io(
+                self.journal.park, request, redacted, replace(parked, arguments=arguments)
+            )
+            if context is not None:  # a restart before the decision keeps the turn's clips
+                await self.io(keep_clips, state_dir, request.turn_id, context.videos)
+
+        async def named(request_id: str, generation_id: str) -> None:
+            await self.io(self.journal.name_generation, request, request_id, generation_id)
+
         outcome = "completed"
         context: TurnContext | None = None
+        state_dir = self.state_dir(request.session_id)
         workers_stopped = False
+        price: ModelPrice | None = None
         try:
-            await self.write_ahead(request)
-            await self.io(self.deliver_checkpoint_notice, request)
+            if request.limits.max_cost_usd is not None:
+                price = await self.price_of(request.model)
+            if resume is None:
+                await self.write_ahead(request)
+                await self.io(self.deliver_checkpoint_notice, request)
             sandbox, uid = await self.io(self.journal.sandbox, request.session_id)
             context = TurnContext(
                 request,
@@ -779,33 +1122,50 @@ class Supervisor:
                 credentials=credentials,
                 credential_bindings=self.credential_bindings,
                 tool_uid=uid,
-                state_dir=self.journal.root / "sessions" / request.session_id,
+                state_dir=state_dir,
+                deliver=deliver,
+                park=park,
+                named=named,
             )
-            self.contexts[request.turn_id] = context
-            await emit("status_running", {})
-            previous = await self.io(self.journal.history, request.session_id)
-            await self.io(
-                self.journal.save_history,
-                request.session_id,
-                cast(
-                    list[JsonValue],
-                    redact(
-                        previous
-                        + [
-                            {
-                                "role": "user",
-                                "content": "Interrupted turn input: "
-                                + request.model_dump_json(include={"input"}),
-                            }
-                        ],
-                        credentials,
-                    ),
-                ),
-            )
+            if resume is not None:
+                # The parked snapshot is the history; counters go on from the journal's.
+                _, usage_count, context.tool_calls = await self.io(self.journal.progress, request)
+                assert resume.decision is not None
+                context.resume[resume.parked.call_id] = resume.decision
+                context.resumed = resume.parked
+                context.decisions[resume.parked.action_id] = resume.decision
+                context.videos = resume.videos
+                async with self.steering:
+                    held = await self.io(self.journal.queued_inputs, request)
+                    self.contexts[request.turn_id] = context
+                    self.parked.pop(request.turn_id, None)
+                    for steer in held:
+                        context.inputs.put_nowait(PendingInput(steer.input_id, steer.input))
+                previous = await self.io(self.journal.history, request.session_id)
+            else:
+                self.contexts[request.turn_id] = context
+                await emit("status_running", {})
+                previous = await self.io(self.journal.history, request.session_id)
+                # A loop that owns its history format writes the placeholder in it.
+                stored = stored_request(request)
+                interrupted = (
+                    self.adapter.placeholder(previous, stored)
+                    if isinstance(self.adapter, PiModelAdapter)
+                    else placeholder(previous, stored)
+                )
+                await self.io(
+                    self.journal.save_history,
+                    request.session_id,
+                    cast(list[JsonValue], redact(interrupted, credentials)),
+                )
             watchdog = asyncio.create_task(self.watch_turn(request))
             self.watchdogs.add(watchdog)
             watchdog.add_done_callback(self.watchdogs.discard)
             async with asyncio.timeout(request.limits.deadline_s):
+                if resume is None:
+                    context.request = await prepare_workspace(context, self.repositories)
+                else:
+                    credentials.update(await resume_workspace(context, self.repositories))
                 history = await self.adapter.run(context, previous)
             if not usage_count:
                 raise HarnessError("usage_missing", "Turn completed without measured usage")
@@ -814,15 +1174,18 @@ class Supervisor:
                 request.session_id,
                 cast(list[JsonValue], redact(history, credentials)),
             )
-        except (asyncio.CancelledError, TimeoutError):
+        except (asyncio.CancelledError, TimeoutError) as exc:
             outcome = "interrupted"
+            if isinstance(exc, TimeoutError):
+                self.stops.setdefault(request.turn_id, "deadline")
         except Exception as exc:
-            outcome = "errored"
+            # A stop that was asked for wins over the failure it caused.
+            outcome = "interrupted" if request.turn_id in self.stops else "errored"
             # SDK exception messages can include credentials and request bodies.
             kind = exc.kind if isinstance(exc, HarnessError) else type(exc).__name__
             if isinstance(exc, HarnessError):
                 failure = {"kind": kind, "message": str(exc)}
-            if failure is None:
+            if failure is None and outcome == "errored":
                 await emit(
                     "error",
                     {
@@ -843,17 +1206,18 @@ class Supervisor:
                         await asyncio.shield(self.cleanup_results[request.turn_id])
                     await context.join_verifiers()
                     workers_stopped = True
+                    if context.suspended is not None:
+                        # A shutdown while parked: the turn waits on after the restart.
+                        self.stops.pop(request.turn_id, None)
+                        return
+                await self.io(keep_clips, state_dir, request.turn_id, {})
                 original_failure = failure
-                for request_id in await self.io(self.journal.pending_requests, request):
-                    await emit(
-                        "error",
-                        {
-                            "kind": "usage_unavailable",
-                            "message": "Model request ended without usage",
-                            "retryable": False,
-                            "request_id": request_id,
-                        },
-                    )
+                pending = await self.io(self.journal.pending_starts, request)
+                for started in pending.values():
+                    for kind, data in unseen_ending(
+                        started.data, "Model request ended without usage"
+                    ):
+                        await thread_emit(emit, started.thread_id)(kind, data)
                 if original_failure is not None:
                     failure = original_failure
                 if request.session_id in self.sealed_sessions:
@@ -862,6 +1226,8 @@ class Supervisor:
                 else:
                     outcome_for_terminal = outcome
                 data: dict[str, JsonValue] = {"outcome": outcome_for_terminal}
+                if outcome_for_terminal == "interrupted":
+                    data["reason"] = self.stops.get(request.turn_id, "cancelled")
                 if outcome_for_terminal == "errored":
                     error = failure or {"kind": "harness", "message": "Harness turn failed"}
                     if error.get("kind") == "durability_unavailable":
@@ -870,6 +1236,7 @@ class Supervisor:
                 try:
                     await emit("turn_ended", data)
                 finally:
+                    self.stops.pop(request.turn_id, None)
                     credentials.clear()
                     self.changed.set()
 
@@ -883,6 +1250,7 @@ class Supervisor:
                 await finalization
             finally:
                 credentials.clear()
+                self.repositories.revoke(request.turn_id)
                 # Retain the context until worker cleanup succeeds (I5).
                 if workers_stopped:
                     self.contexts.pop(request.turn_id, None)
@@ -893,6 +1261,9 @@ class Supervisor:
     async def submit(
         self, request: TurnRequest, mcp_authorization: str | None = None, after_seq: int = 0
     ) -> None:
+        for part in request.input:
+            if isinstance(part, FilePart):
+                part.decoded()  # A part that does not decode is refused before any state.
         await self.cleanup_failed_turns(request.session_id)
         async with self.submissions:
             await self.cleanup_failed_turns(request.session_id)
@@ -911,6 +1282,53 @@ class Supervisor:
             await self.io(self.journal.sandbox, request.session_id)
             if await self.io(self.journal.claim, request):
                 self.tasks[request.turn_id] = asyncio.create_task(self.run(request, credentials))
+
+    async def steer(self, turn_id: str, steer: SteerRequest) -> str:
+        """Queue a steer input for a running or parked turn, durably before answering;
+        idempotent by id. A parked turn takes it when it continues.
+
+        Its files are saved as a turn's are; the journal keeps the saved-path note instead.
+        """
+        for part in steer.input:
+            if isinstance(part, FilePart):
+                part.decoded()  # A part that does not decode is refused before any state.
+        request = await self.io(self.journal.find, turn_id)
+        if request is None:
+            raise LookupError(turn_id)
+        body = input_body(steer)
+        digest = hashlib.sha256(body.encode()).hexdigest()
+        async with self.steering:
+            known = await self.io(self.journal.input_state, request, steer.input_id, digest)
+            if known is not None:
+                return known
+            context = self.contexts.get(turn_id)
+            if (
+                (context is None and turn_id not in self.parked)
+                or (context is not None and context.stopping)
+                or await self.io(self.journal.ended, turn_id)
+            ):
+                raise ConflictError("turn_not_running")
+            if context is None:
+                sandbox, uid = await self.io(self.journal.sandbox, request.session_id)
+                saver = TurnContext(
+                    request,
+                    sandbox,
+                    discard_event,
+                    tool_uid=uid,
+                    credentials=self.secrets,
+                    videos=self.parked[turn_id].videos,
+                )
+            else:
+                saver = context
+            parts = await save_input_files(saver, steer.input)
+            if context is None or context.parked_call is not None:  # a parked turn's clips
+                await self.io(keep_clips, self.state_dir(request.session_id), turn_id, saver.videos)
+            taken = steer.model_copy(update={"input": parts})  # as the loop takes it
+            stored = json.dumps(redact(taken.model_dump(mode="json"), saver.credentials))
+            state = await self.io(self.journal.queue_input, request, steer.input_id, digest, stored)
+            if context is not None:
+                context.inputs.put_nowait(PendingInput(steer.input_id, parts))
+            return state
 
     async def stream(self, request: TurnRequest) -> AsyncIterator[str]:
         after = 0
@@ -953,8 +1371,17 @@ class Supervisor:
                 return
 
     async def close(self) -> None:
-        for task in self.tasks.values():
+        self.repositories.close()
+        # A pending late report is left to the next start (`report_unsettled`).
+        asking = [*lookups.values(), *settling.values()]
+        for lookup in asking:
+            lookup.cancel()
+        await asyncio.gather(*asking, return_exceptions=True)
+        for context in self.contexts.values():
+            context.suspend()  # a turn parked on its approval waits on after the restart
+        for turn_id, task in self.tasks.items():
             if not task.done() and not task.cancelling():
+                self.stops.setdefault(turn_id, "restart")
                 task.cancel()
         if self.tasks:
             done, _ = await asyncio.wait(set(self.tasks.values()), timeout=CLEANUP_TIMEOUT)
@@ -1035,6 +1462,8 @@ def create_app(
     token: str | None = None,
     adapter: ModelAdapter | None = None,
     checkpoints: Checkpoints | None = None,
+    models_client: httpx.AsyncClient | None = None,
+    complete_client: httpx.AsyncClient | None = None,
 ) -> FastAPI:
     """One worker per session sandbox; the HOME lease rejects accidental replicas."""
     root = home or Path.home()
@@ -1068,15 +1497,24 @@ def create_app(
     auth = Authenticator(token)
     session_mode = validate_session_mode()
     loop = os.environ.get("HARNESS_LOOP", "agents_sdk")
-    if loop not in {"agents_sdk", "codex"}:
-        raise RuntimeError("HARNESS_LOOP must be agents_sdk or codex")
-    selected = adapter or (CodexModelAdapter() if loop == "codex" else AzureModelAdapter())
+    if loop not in LOOPS:
+        raise RuntimeError("HARNESS_LOOP must be agents_sdk, codex or pi")
+    try:
+        registry = load_registry(os.environ)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
+    served = served_registry(loop, registry)
+    offered = capabilities(loop, registry)
+    pi_binary = os.environ.get("HARNESS_PI_BINARY", "pi")
+    # Provider keys are read here, before `protect_process` clears the environment.
+    selected = adapter or loop_adapter(loop, served, os.environ, pi_binary, root)
+    provider = "registry" if loop == "pi" else "azure"
     audit_logger.info(
         json.dumps(
             {
                 "event": "harness.model_provider",
                 "loop": loop,
-                "provider": "openai_probe" if getattr(selected, "live_probe", "") else "azure",
+                "provider": "openai_probe" if getattr(selected, "live_probe", "") else provider,
             }
         )
     )
@@ -1095,6 +1533,40 @@ def create_app(
         else None
     )
     supervisor = Supervisor(root, selected, session_mode, auth.token, configured)
+    # `/v0/models` lists only what the running loop can reach.
+    catalog = Catalog(
+        served,
+        supervisor.journal.root / "models-cache.json",
+        models_client or httpx.AsyncClient(timeout=MODELS_TIMEOUT_S),
+        ttl_s=float(os.environ.get("HARNESS_MODELS_TTL_S", "3600")),
+    )
+    if isinstance(selected, PiModelAdapter):
+        selected.catalog = catalog
+
+    async def price_of(model: str) -> ModelPrice | None:
+        """The model's listed price, for a turn that has a cost limit."""
+        try:
+            qualified = served.resolve(model).qualified_id
+        except UnknownModelError:
+            return None
+        with suppress(ModelsUnavailableError):
+            return next(
+                (entry.price for entry in (await catalog.get()).models if entry.id == qualified),
+                None,
+            )
+        return None
+
+    supervisor.price_of = price_of
+    # Key values are read here, before `protect_process` clears the environment.
+    supervisor.registry, supervisor.provider_keys = served, provider_auth(served, os.environ)
+    completions = Completions(
+        supervisor.journal.root,
+        served,
+        complete_client or httpx.AsyncClient(timeout=COMPLETE_TIMEOUT),
+        supervisor.provider_keys,
+        offered,
+        quiet_effort=catalog.quiet_effort,
+    )
     if not test_mode:
         prepare_service(root)
         protect_process()
@@ -1102,6 +1574,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if loop == "pi" and not test_mode:
+            await check_pi_version(pi_binary)
         with (supervisor.journal.root / "process.lock").open("a") as lease:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if not test_mode:
@@ -1118,11 +1592,21 @@ def create_app(
                     timeout=10,
                     check=True,
                 )
+            completions.recover()
             if supervisor.checkpoints is None:
                 await supervisor.io(supervisor.recover)
+                await supervisor.report_unsettled()
+            egress_socket = os.environ.get("HARNESS_EGRESS_SOCKET")
+            forwarder = (
+                await forward_loopback(EGRESS_PORT, Path(egress_socket)) if egress_socket else None
+            )
             try:
                 yield
             finally:
+                if forwarder is not None:
+                    forwarder.close()
+                await catalog.close()
+                await completions.close()
                 await supervisor.close()
                 fcntl.flock(lease, fcntl.LOCK_UN)
 
@@ -1140,7 +1624,31 @@ def create_app(
     async def health() -> HealthResponse:
         if supervisor.unhealthy:
             raise HarnessError("workers_active", REPLACEMENT_REQUIRED)
-        return HealthResponse(version=os.environ.get("HARNESS_VERSION", "development"))
+        return HealthResponse(
+            version=os.environ.get("HARNESS_VERSION", "development"),
+            capabilities=sorted(offered),
+        )
+
+    async def models() -> ModelsResponse:
+        if "providers" not in offered:
+            raise HTTPException(status_code=404, detail="unsupported_capability")
+        try:
+            return await catalog.get()
+        except ModelsUnavailableError:
+            raise HTTPException(status_code=503, detail="models_unavailable") from None
+
+    async def complete(request: CompleteRequest) -> CompleteResponse:
+        try:
+            return await completions.complete(request)
+        except CompleteRefused as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail) from None
+
+    async def complete_state(
+        request_id: Annotated[str, PathParam(pattern=r"^[A-Za-z0-9_-]{1,128}$")],
+    ) -> CompleteResponse:
+        if (known := completions.lookup(request_id)) is None:
+            raise HTTPException(status_code=404, detail="unknown_request")
+        return known
 
     async def turns(
         request: TurnRequest,
@@ -1152,6 +1660,28 @@ def create_app(
     ) -> Response:
         if session_id is not None and session_id != request.session_id:
             raise HTTPException(status_code=409, detail="session_mismatch")
+        if missing := required_capabilities(request) - offered:
+            audit_logger.info(
+                json.dumps({"event": "harness.capability_refused", "missing": sorted(missing)})
+            )
+            raise HTTPException(status_code=422, detail="unsupported_capability")
+        # A bare id keeps its old meaning on the other loops: their Azure deployment.
+        if "/" in request.model or loop == "pi":
+            try:
+                resolved = served.resolve(request.model)
+            except UnknownModelError:
+                raise HTTPException(status_code=422, detail="unknown_model") from None
+            try:
+                check_extras(resolved.provider, request.web_search)
+            except HarnessError as exc:
+                raise HTTPException(status_code=422, detail=exc.kind) from None
+            if (
+                request.limits.max_cost_usd is not None
+                and resolved.provider.price == "table"
+                and await price_of(request.model) is None
+            ):
+                # A limit nothing can measure would never stop the turn.
+                raise HTTPException(status_code=422, detail="unpriced_model")
         audit_logger.info(
             json.dumps(
                 {
@@ -1189,7 +1719,21 @@ def create_app(
             },
         )
 
+    async def invalid_request(_request: Request, exc: Exception) -> JSONResponse:
+        # The default answer echoes the input, which can hold a keys file or a token.
+        assert isinstance(exc, RequestValidationError)
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": [
+                    {"loc": list(error["loc"]), "msg": error["msg"], "type": error["type"]}
+                    for error in exc.errors()
+                ]
+            },
+        )
+
     app.add_exception_handler(HarnessError, durability_error)
+    app.add_exception_handler(RequestValidationError, invalid_request)
 
     async def restore_for_turn(
         turn_id: str, session_id: str | None, after_seq: int, *, allow_cleanup: bool = False
@@ -1226,11 +1770,21 @@ def create_app(
         action: ActionRequest,
         session_id: Annotated[str | None, Query()] = None,
         after_seq: int = Query(default=0, ge=0, le=MAX_CURSOR),
+        x_daimon_mcp_authorization: Annotated[str | None, Header()] = None,
     ) -> dict[str, bool]:
         await restore_for_turn(turn_id, session_id, after_seq)
         context = supervisor.contexts.get(turn_id)
         if context is None:
-            raise HTTPException(status_code=404, detail="No active turn")
+            # A turn parked across a restart continues with its MCP servers.
+            try:
+                accepted = await supervisor.resume(turn_id, action, x_daimon_mcp_authorization)
+            except LookupError:
+                raise HTTPException(status_code=404, detail="No active turn") from None
+            except ConflictError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+            except ValueError:
+                raise HTTPException(status_code=422, detail="Invalid turn configuration") from None
+            return {"accepted": accepted}
         prior = context.decisions.get(action.action_id)
         if prior is not None:
             if prior != action:
@@ -1240,8 +1794,37 @@ def create_app(
         if future is None or future.done():
             raise HTTPException(status_code=404, detail="No pending action")
         context.decisions[action.action_id] = action
-        future.set_result(action)
+        try:
+            # Durable before the call goes on: after a crash the turn ends, never asks again.
+            await supervisor.io(
+                supervisor.journal.decide, context.request, action.action_id, action.decision
+            )
+        except BaseException:
+            context.decisions.pop(action.action_id, None)
+            raise
+        if not future.done():
+            future.set_result(action)
         return {"accepted": True}
+
+    async def inputs(
+        turn_id: str,
+        steer: SteerRequest,
+        session_id: Annotated[str | None, Query()] = None,
+        after_seq: int = Query(default=0, ge=0, le=MAX_CURSOR),
+    ) -> JSONResponse:
+        if required_capabilities(steer) - offered:
+            raise HTTPException(status_code=422, detail="unsupported_capability")
+        await restore_for_turn(turn_id, session_id, after_seq)
+        try:
+            state = await supervisor.steer(turn_id, steer)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="unknown_turn") from None
+        except ConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid input") from None
+        response = SteerResponse.model_validate({"input_id": steer.input_id, "state": state})
+        return JSONResponse(response.model_dump(), status_code=202)
 
     async def cancel(
         turn_id: str,
@@ -1249,6 +1832,8 @@ def create_app(
         after_seq: int = Query(default=0, ge=0, le=MAX_CURSOR),
     ) -> CancelResponse:
         await restore_for_turn(turn_id, session_id, after_seq, allow_cleanup=True)
+        if await supervisor.cancel_parked(turn_id):
+            return CancelResponse(cancelled=True)
         task = supervisor.tasks.get(turn_id)
         if task is None or task.done():
             return CancelResponse(cancelled=False)
@@ -1257,6 +1842,7 @@ def create_app(
         if task.done():
             return CancelResponse(cancelled=False)
         if not task.cancelling():
+            supervisor.stops.setdefault(turn_id, "cancelled")
             task.cancel()
         done, _ = await asyncio.wait({task}, timeout=CANCEL_JOIN_TIMEOUT)
         if not done:
@@ -1372,6 +1958,62 @@ def create_app(
             raise HTTPException(status_code=503, detail="Checkpoint unavailable")
         return OutputDeleted(id=output_id)
 
+    def unfinished(session_id: str) -> bool:
+        journal = supervisor.journal
+        return any(not journal.ended(turn.turn_id) for turn in journal.turns(session_id))
+
+    def fresh_sandbox(session_id: str) -> tuple[Path, int] | None:
+        """The sandbox of a session no turn has used yet, else None."""
+        if supervisor.journal.turns(session_id):
+            return None
+        sandbox, uid = supervisor.journal.sandbox(session_id)
+        work = sandbox / "work"
+        return None if work.is_dir() and any(work.iterdir()) else (sandbox, uid)
+
+    async def workspace(
+        session_id: str,
+        after_seq: int = Query(default=0, ge=0, le=MAX_CURSOR),
+        context_session_id: Annotated[str | None, Query(alias="session_id")] = None,
+    ) -> WorkspaceArchive:
+        """The session's working files, from its volume (restored from its newest checkpoint
+        when the volume is gone), for a new session that continues its conversation."""
+        sandbox = await output_sandbox(session_id, context_session_id, after_seq)
+        async with supervisor.submissions:  # no turn starts while the files are read
+            if await supervisor.io(unfinished, session_id):
+                raise HTTPException(status_code=409, detail="turn_running")
+            try:
+                return await asyncio.to_thread(export_workspace, supervisor.home, sandbox)
+            except OverLimit:
+                raise HTTPException(status_code=413, detail=WORKSPACE_TOO_LARGE) from None
+
+    async def restore_workspace(
+        session_id: str,
+        body: WorkspaceRestore,
+        after_seq: int = Query(default=0, ge=0, le=MAX_CURSOR),
+        context_session_id: Annotated[str | None, Query(alias="session_id")] = None,
+    ) -> WorkspaceRestored:
+        """Write another session's working files into this one, before its first turn."""
+        try:
+            data = base64.b64decode(body.content_b64, validate=True)
+        except binascii.Error:
+            raise HTTPException(status_code=422, detail="invalid_workspace") from None
+        if hashlib.sha256(data).hexdigest() != body.sha256:
+            raise HTTPException(status_code=422, detail="digest_mismatch")
+        await output_sandbox(session_id, context_session_id, after_seq)
+        async with supervisor.submissions:  # no turn starts while the files land
+            sandbox = await supervisor.io(fresh_sandbox, session_id)
+            if sandbox is None:
+                raise HTTPException(status_code=409, detail="session_used")
+            try:
+                await asyncio.to_thread(
+                    import_workspace, supervisor.home, sandbox, data, disk_limit()
+                )
+            except OverLimit:
+                raise HTTPException(status_code=413, detail=WORKSPACE_TOO_LARGE) from None
+            except ValueError:
+                raise HTTPException(status_code=422, detail="invalid_workspace") from None
+        return WorkspaceRestored()
+
     async def invoke(
         envelope: InvocationEnvelope,
         caller: str = Depends(authenticate),
@@ -1405,6 +2047,13 @@ def create_app(
         try:
             if method == "GET" and path == "/v0/healthz":
                 return JSONResponse((await health()).model_dump())
+            if method == "GET" and path == "/v0/models":
+                return JSONResponse((await models()).model_dump(mode="json"))
+            if method == "POST" and path == "/v0/complete":
+                body = CompleteRequest.model_validate(route.body)
+                return JSONResponse((await complete(body)).model_dump(mode="json"))
+            if method == "GET" and (match := re.fullmatch(r"/v0/complete/([^/]+)", path)):
+                return JSONResponse((await complete_state(match[1])).model_dump(mode="json"))
             if method == "POST" and path == "/v0/turns":
                 return await turns(
                     TurnRequest.model_validate(route.body),
@@ -1415,13 +2064,17 @@ def create_app(
                     cursor,
                 )
             if method == "POST" and (
-                match := re.fullmatch(r"/v0/turns/([^/]+)/(actions|cancel)", path)
+                match := re.fullmatch(r"/v0/turns/([^/]+)/(actions|cancel|input)", path)
             ):
                 turn_id, operation = match.groups()
+                if operation == "input":
+                    body = SteerRequest.model_validate(route.body)
+                    return await inputs(turn_id, body, context_id, cursor)
                 if operation == "actions":
+                    action = ActionRequest.model_validate(route.body)
                     return JSONResponse(
                         await actions(
-                            turn_id, ActionRequest.model_validate(route.body), context_id, cursor
+                            turn_id, action, context_id, cursor, x_daimon_mcp_authorization
                         )
                     )
                 if route.body not in (None, {}):
@@ -1459,6 +2112,14 @@ def create_app(
                 else:
                     raise HTTPException(status_code=404, detail="Unknown C3 route")
                 return JSONResponse(result.model_dump(mode="json"))
+            if match := re.fullmatch(r"/v0/sessions/([^/]+)/workspace", path):
+                if method == "GET":
+                    archive = await workspace(match[1], cursor, context_id)
+                    return JSONResponse(archive.model_dump(mode="json"))
+                if method == "POST":
+                    body = WorkspaceRestore.model_validate(route.body)
+                    restored = await restore_workspace(match[1], body, cursor, context_id)
+                    return JSONResponse(restored.model_dump(mode="json"))
         except (ValidationError, ValueError) as exc:
             raise HTTPException(status_code=422, detail="Invalid C3 invocation") from exc
         raise HTTPException(status_code=404, detail="Unknown C3 route")
@@ -1466,14 +2127,20 @@ def create_app(
     async def readiness() -> dict[str, bool]:
         if supervisor.unhealthy:
             raise HarnessError("workers_active", REPLACEMENT_REQUIRED)
-        return {"ready": True}
+        return {"ready": True, "busy": supervisor.busy()}
 
     app.add_api_route("/v0/healthz", health, methods=["GET"], dependencies=secured)
+    app.add_api_route("/v0/models", models, methods=["GET"], dependencies=secured)
+    app.add_api_route("/v0/complete", complete, methods=["POST"], dependencies=secured)
+    app.add_api_route(
+        "/v0/complete/{request_id}", complete_state, methods=["GET"], dependencies=secured
+    )
     app.add_api_route("/v0/turns", turns, methods=["POST"], dependencies=secured)
     app.add_api_route(
         "/v0/turns/{turn_id}/actions", actions, methods=["POST"], dependencies=secured
     )
     app.add_api_route("/v0/turns/{turn_id}/cancel", cancel, methods=["POST"], dependencies=secured)
+    app.add_api_route("/v0/turns/{turn_id}/input", inputs, methods=["POST"], dependencies=secured)
     app.add_api_route(
         "/v0/sessions/{session_id}/events", events, methods=["GET"], dependencies=secured
     )
@@ -1489,6 +2156,15 @@ def create_app(
     app.add_api_route(
         "/v0/sessions/{session_id}/outputs/{output_id}/delete",
         delete_output,
+        methods=["POST"],
+        dependencies=secured,
+    )
+    app.add_api_route(
+        "/v0/sessions/{session_id}/workspace", workspace, methods=["GET"], dependencies=secured
+    )
+    app.add_api_route(
+        "/v0/sessions/{session_id}/workspace",
+        restore_workspace,
         methods=["POST"],
         dependencies=secured,
     )

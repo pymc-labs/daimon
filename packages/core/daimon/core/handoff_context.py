@@ -52,12 +52,23 @@ SYSTEM_MESSAGE_MODEL_PREFIXES = (
 )
 
 _ALWAYS_NOT_CARRIED = "running processes, notebook kernels and shells"
+TOO_LARGE_TO_CARRY = "the previous working files, because together they were too large to carry"
 
 
 def supports_system_message(model_id: str) -> bool:
     """True when `model_id` accepts a `system.message` event."""
 
     return model_id.startswith(SYSTEM_MESSAGE_MODEL_PREFIXES)
+
+
+def takes_system_message(profile_id: str, model_id: str) -> bool:
+    """True when a session on `profile_id` running `model_id` accepts a `system.message` event.
+
+    Only a Managed Agents session does: a gateway serving a Claude model id never does.
+    """
+    from mux.profiles import MANAGED_AGENTS
+
+    return profile_id == MANAGED_AGENTS.profile_id and supports_system_message(model_id)
 
 
 def is_worth_checkpointing(events: Sequence[BetaManagedAgentsSessionEvent]) -> bool:
@@ -251,10 +262,13 @@ def _framing_text(
     has_previous_session: bool,
     not_carried: Sequence[str],
     carried_files: Sequence[str] = (),
+    files_in_place: bool = False,
 ) -> str:
     parts = ["This conversation continues work started in a different workspace."]
 
-    if transfer_kind == "full" and bundle_mount_path is not None:
+    if transfer_kind == "full" and files_in_place:
+        parts.append("The previous workspace's working files were carried over to the same paths.")
+    elif transfer_kind == "full" and bundle_mount_path is not None:
         parts.append(
             "The previous workspace's files were carried over as an archive mounted at "
             f"{bundle_mount_path}. Extract it before anything else:\n\n"
@@ -323,6 +337,7 @@ def render_handoff_framing(
     previous_session: str | None,
     not_carried: Sequence[str],
     carried_files: Sequence[str] = (),
+    files_in_place: bool = False,
 ) -> HandoffFraming:
     """Split the handoff framing across the two channels the model allows.
 
@@ -339,6 +354,7 @@ def render_handoff_framing(
         has_previous_session=previous_session is not None,
         not_carried=not_carried,
         carried_files=carried_files,
+        files_in_place=files_in_place,
     )
     if supports_system_message(model_id):
         block: BetaManagedAgentsSystemContentBlockParam = {"type": "text", "text": framing}

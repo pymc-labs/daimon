@@ -970,3 +970,24 @@ async def test_refused_attempt_rechecks_live_unattended_authority_before_retry(
     assert len(transport.requests) == 1, "revocation must prevent a second native mutation"
     assert checks == (["source", "capability"] if revoked == "capability" else ["source"])
     assert await statuses(store, attempts=2) == ["failed", "pending"]
+
+
+async def test_a_stop_asked_before_a_restart_is_still_known_after_it(
+    stores: Callable[[], PostgresStateStore],
+) -> None:
+    from mux.contracts.receipts import CancelReceipt
+
+    async def cancel(key: str) -> CancelReceipt:
+        return CancelReceipt(
+            session=SESSION, turn_id="turn", operation_id=key, status="requested", requested_at=NOW
+        )
+
+    first = context(stores())
+    assert not await first.cancel_asked(SESSION)
+    await first.run(
+        lambda: first.mutate(
+            SESSION, "cancel", {"turn_id": "turn"}, cancel, CancelReceipt, lambda r: "accepted"
+        )
+    )
+
+    assert await context(stores()).cancel_asked(SESSION), "a restarted turn reads the stop back"

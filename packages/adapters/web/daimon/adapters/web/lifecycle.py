@@ -70,6 +70,8 @@ class WebTurnLifecycle(TurnLifecycle):
         self.artifacts: tuple[WebArtifactRef, ...] = ()
         # What the turn cost, with the markup, set before it finishes; None while unknown.
         self.cost_usd: Decimal | None = None
+        # The requests `cost_usd` sums, which price it again when the reply is read.
+        self.usage_refs: list[dict[str, str]] = []
         self.finished = False
         stream.snapshot = lambda: snapshot_events(self._view)
 

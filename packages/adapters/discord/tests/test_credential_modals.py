@@ -33,6 +33,7 @@ from daimon.adapters.discord.credential_modals import (
 )
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core import credential_submit
+from daimon.core.config import DoorServer, McpIdentitySettings
 from daimon.core.credential_requests import (
     ENV_FILE_TARGET,
     mint_request_token,
@@ -277,6 +278,7 @@ async def _seed_mcp_request(
     mcp_server_url: str = "https://ext.example.com/mcp",
     with_origin: bool = False,
     requested_work: str | None = None,
+    target: str = "linear",
 ) -> CredentialRequestRow:
     token = mint_request_token()
     async with db_session_factory() as session, session.begin():
@@ -292,7 +294,7 @@ async def _seed_mcp_request(
             # attach take the agent-not-found branch.
             agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=_MA_AGENT_ID),
             account_id=account.id,
-            target="linear",
+            target=target,
             mcp_server_url=mcp_server_url,
             requester_platform_user_id="100000000000000001",
             channel_id="333" if with_origin else "chan-1",
@@ -834,6 +836,54 @@ async def test_mcp_modal_submit_consumes_token_and_writes_vault_credential(
         "the card must say when the connection becomes usable"
     )
     interaction.followup.send.assert_not_awaited()
+
+
+async def test_mcp_modal_issued_before_a_name_was_reserved_saves_nothing(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    row = await _seed_mcp_request(
+        db_session_factory,
+        with_origin=True,
+        target="orchard-ledger",
+        mcp_server_url="https://orchard.example/mcp",
+    )
+    created: list[dict[str, Any]] = []
+    updated: list[dict[str, Any]] = []
+    runtime = _runtime(
+        sessionmaker=db_session_factory,
+        anthropic=build_stub_anthropic(
+            _vault_handler(
+                "vlt_reserved",
+                f"daimon-mcp:{row.account_id}:{row.agent_id}",
+                created,
+                tenant_id=str(row.tenant_id),
+                agent_updates=updated,
+            )
+        ),
+        public_url=HttpUrl("https://mcp.example.com/mcp"),
+        jwt_secret="x" * 32,
+    )
+    runtime.settings.mcp_identity = McpIdentitySettings(
+        servers=[
+            DoorServer(
+                name="orchard-ledger",
+                url="https://orchard.example/mcp",
+                issuer="daimon",
+                audience="orchard-ledger",
+                workspaces=["discord:1"],
+                door={"tools": []},
+            )
+        ]
+    )
+    modal = McpCredentialModal(runtime=runtime, request_row=row)
+    modal.token_input._value = _MCP_TOKEN  # pyright: ignore[reportPrivateUsage]
+    interaction = _as_card_interaction(_admin_interaction())
+    await modal.on_submit(interaction)
+    assert _sent_message(interaction) == "This connection isn’t ready yet. Nothing was changed."
+    assert created == [] and updated == []
+    async with db_session_factory() as session:
+        stored = await peek_credential_request(session, token=row.token)
+    assert stored is not None and stored.used_at is None
 
 
 async def test_mcp_modal_unconfigured_mcp_reports_misconfiguration_no_consume_no_vault_write(

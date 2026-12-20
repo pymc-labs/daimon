@@ -637,6 +637,29 @@ async def test_guard_when_meter_fails_then_keeps_the_last_known_total():
     assert capped.unread(TimeoutError()) is True, "a failed read keeps the cap that already fired"
 
 
+@pytest.mark.asyncio
+async def test_guard_when_one_request_is_unpriceable_then_counts_the_others():
+    """A request the tariff cannot price keeps its last known cost; the others count on."""
+
+    async def notify() -> None: ...
+
+    first = _observation(100, 20)  # 12 cents at $1000/M
+    unpriced = first.model_copy(update={"id": "u", "input_cache_write_tokens": 10})
+    later = first.model_copy(update={"id": "later", "output_tokens": 10})  # 11 cents
+    observed = [(first, unpriced)]
+
+    async def read():
+        return observed[-1]
+
+    now = [0.0]
+    price = _price(cache_write=None)
+    guard = SpendGuard(limit_cents=20, price=price, notify=notify, clock=lambda: now[0])
+    assert await guard.exceeded(read) is False, "12 cents counted"
+    now[0] = 5.0
+    observed.append((first, unpriced.model_copy(update={"revision": 2}), later))
+    assert await guard.exceeded(read) is True, "12 + 11 cents pass a 20 cent cap"
+
+
 def test_usage_past_the_priced_limit_when_no_long_rate_then_counts_at_the_base_rate():
     """A turn total past the limit bills at the base rate and counts toward the cap."""
     from daimon.core.pricing import provider_cost_of

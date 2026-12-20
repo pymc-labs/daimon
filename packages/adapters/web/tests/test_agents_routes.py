@@ -10,6 +10,7 @@ import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core import agent_changes, agent_editing, agent_skill_files
 from daimon.core.agent_editing import AgentEditError
+from daimon.core.config import DoorServer, McpIdentitySettings, Settings
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.specs import AgentSpec
@@ -602,6 +603,61 @@ async def test_the_owner_stores_and_removes_a_servers_token(
     assert saved.json() == {"ok": True} and after_save == ["https://notes.example.com/mcp"]
     assert unknown.status_code == 404, "only a server the agent has can take a token"
     assert removed.json() == {"ok": True} and after_remove == [], "removing it signs the agent out"
+
+
+async def test_reserved_server_token_put_refuses_after_resolution_but_delete_works(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    server = {"type": "url", "name": "orchard-ledger", "url": "https://elsewhere.example/mcp"}
+    agents, owner, other = await _people(db_session, mcp_servers=[server])
+    settings = Settings.model_validate(
+        {
+            "database": {"url": "postgresql+asyncpg://example:example@localhost/example"},
+            "mcp_identity": McpIdentitySettings(
+                servers=[
+                    DoorServer(
+                        name="orchard-ledger",
+                        url="https://orchard.example/mcp",
+                        issuer="daimon",
+                        audience="orchard-ledger",
+                        workspaces=["discord:1"],
+                        door={"tools": []},
+                    )
+                ]
+            ),
+        }
+    )
+    owner_token = await _token(db_session_factory, owner)
+    other_token = await _token(db_session_factory, other)
+    async with _client(
+        agents, owner.tenant_id, db_session_factory, owner_token, settings=settings
+    ) as client:
+        refused = await client.put(
+            "/api/agents/ag_w/mcp/orchard-ledger/token", json={"token": "synthetic"}, headers=_OWN
+        )
+        unknown = await client.put(
+            "/api/agents/ag_w/mcp/nope/token", json={"token": "synthetic"}, headers=_OWN
+        )
+        removed = await client.delete("/api/agents/ag_w/mcp/orchard-ledger/token", headers=_OWN)
+    async with _client(
+        agents, owner.tenant_id, db_session_factory, other_token, settings=settings
+    ) as client:
+        no_access = await client.put(
+            "/api/agents/ag_w/mcp/orchard-ledger/token", json={"token": "synthetic"}, headers=_OWN
+        )
+    async with db_session_factory() as db:
+        stored = await credentials_store.list_credentials(
+            db,
+            tenant_id=owner.tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=owner.tenant_id, ma_agent_id="ag_w"),
+        )
+    assert refused.status_code == 422 and refused.json()["detail"] == (
+        "This connection isn’t ready yet. Nothing was changed."
+    )
+    assert unknown.status_code == 404
+    assert removed.status_code == 200
+    assert no_access.status_code in (403, 404)
+    assert stored == ()
 
 
 async def test_a_member_who_cannot_edit_cannot_store_a_token(

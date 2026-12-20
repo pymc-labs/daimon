@@ -1827,6 +1827,8 @@ async def test_only_a_persons_own_message_starts_the_destination_now(
             return "selfhosted"
 
         monkeypatch.setattr("daimon.core.channel_backend.effective_thread_backend", _selfhosted)
+        # No self-hosted runtime in this process: the turn would not run, so it is not promised.
+        monkeypatch.setattr("daimon.core.turn.runtimes.hosted_backend", lambda _profile: None)
     tenant = await make_tenant(db_session)
     caller = await make_account(db_session, tenant=tenant)
     await db_session.commit()

@@ -733,6 +733,12 @@ class TurnPersistence:
             resource=session,
         )
 
+    async def cancel_asked(self, session: ResourceRef) -> bool:
+        """Whether this turn durably asked to stop (a `mutate` cancel), as read after a restart."""
+        self.check_session(self.scope, session)
+        key = f"{self.operation_key}:cancel:0"
+        return await self.store.get_operation(self.scope, key) is not None
+
     async def gap(self, session: ResourceRef) -> None:
         """Checkpoint a stream ending without inventing a terminal outcome."""
         self.check_session(self.scope, session)

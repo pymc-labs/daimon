@@ -68,6 +68,7 @@ from daimon.core.session_compat import (
     UpdateOp,
     decide_session_compatibility,
 )
+from daimon.core.session_exit import ReleaseFailed
 from daimon.core.session_fence_retry import retry_fences
 from daimon.core.session_mutation import lock_session_mutation
 from daimon.core.session_ports_compat import (
@@ -548,6 +549,8 @@ async def _run_replacement(
             transfer_kind=None if replacement is None else replacement.transfer_kind,
         )
     except (anthropic_pkg.APIError, DaimonError) as error:
+        if isinstance(error.__cause__, ReleaseFailed):
+            raise
         async with deps.sessionmaker() as session, session.begin():
             await fail_preparation(
                 session,

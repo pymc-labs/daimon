@@ -175,7 +175,7 @@ function Loaded({ skill, custom, files, filesLoading, versions, viewing }: {
                           {x.version === skill.version && <Tag>Latest</Tag>}
                           <span className="ml-auto flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
                             {x.author && <span className="truncate">{x.author}</span>}
-                            <Ago iso={x.created_at} className="shrink-0" />
+                            {x.created_at && <Ago iso={x.created_at} className="shrink-0" />}
                           </span>
                         </button>
                       </li>

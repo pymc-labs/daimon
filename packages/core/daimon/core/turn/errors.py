@@ -69,12 +69,18 @@ BackendRefusalCause = Literal[
     # A Managed Agents agent on an install with no Anthropic key: make a copy on a
     # keyed provider, or add the key. Never a 401.
     "anthropic_unconfigured",
+    # One of Daimon's own agents where the turn would answer on Claude, which runs only
+    # Anthropic's agents: switch the agent to another provider, or clear the Claude pin.
+    "record_on_claude",
     # A channel pinned to a keyed provider whose code defaults hold no channel row
     # (OpenAI's needs a native agent): the operator adds a row, or the pin is cleared.
     "channel_row_missing",
     # A channel's or thread's tool switches can't be applied by the provider the agent
     # runs on (it compiles one revision per agent): refused, never run with the tool.
     "tool_limits",
+    # A sealed channel or thread whose environment is limited and isn't the self-hosted
+    # setup's, which every self-hosted reply runs in: that network was never confirmed.
+    "network_limits",
     # The provider key is serving as many turns as Daimon allows: "busy, try again".
     "provider_busy",
     # The provider asked for a pause on this key and model: "try again shortly".
@@ -82,6 +88,9 @@ BackendRefusalCause = Literal[
     # The provider no longer holds this thread's conversation or files (it sat idle
     # too long): "start a new thread", never a retry.
     "session_lost",
+    # A self-hosted model the tenant's harness no longer offers, or the admin's
+    # allowlist no longer matches: "pick another model".
+    "model_unavailable",
 ]
 MissingConfigPart = Literal["agent", "environment"]
 

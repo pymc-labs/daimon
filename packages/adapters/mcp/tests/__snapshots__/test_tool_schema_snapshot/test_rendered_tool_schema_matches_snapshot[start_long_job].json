@@ -1,6 +1,6 @@
 {
   "description": [
-    "Run an exact human-approved shell command in a fresh isolated Managed Agents worker.",
+    "Run an exact human-approved shell command in a fresh isolated worker.",
     "",
     "Requires an attended owner turn and approval card. The parent thread goes idle;",
     "completion wakes it to read and report. Worker waits are bounded to 280 seconds.",

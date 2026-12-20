@@ -8,11 +8,12 @@ from __future__ import annotations
 import uuid
 from collections.abc import Sequence
 from datetime import datetime, timedelta
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from daimon.core._models import WebPerson, WebSession, WebSessionPerson
+from daimon.core.stores import read_persisted_columns
 from daimon.core.stores.domain import WebLoginSessionPersonRow, WebPersonRow, WebSessionRow
-from sqlalchemy import CursorResult, delete, select, update
+from sqlalchemy import CursorResult, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -89,6 +90,59 @@ async def get_live_session_with_person(
     if row is None:
         return None
     return WebSessionRow.model_validate(row[0]), WebPersonRow.model_validate(row[1])
+
+
+async def lock_current_person(
+    session: AsyncSession,
+    *,
+    web_session: WebSessionRow,
+    person: WebPersonRow,
+    ttl: timedelta,
+) -> Literal["session", "suspended"] | None:
+    session_read = (
+        select(
+            WebSession.provider,
+            WebSession.issuer,
+            WebSession.subject,
+            WebSession.created_at,
+            WebSession.expires_at,
+        )
+        .where(
+            WebSession.id == web_session.id,
+            WebSession.tenant_id == person.tenant_id,
+            WebSession.current_person_id == person.id,
+        )
+        .with_for_update(read=True)
+    )
+    live = (await read_persisted_columns(session, session_read, reject_new=True)).one_or_none()
+    if live is None or live[:4] != (
+        web_session.provider,
+        web_session.issuer,
+        web_session.subject,
+        web_session.created_at,
+    ):
+        return "session"
+
+    person_read = (
+        select(WebPerson.status)
+        .where(
+            WebPerson.id == person.id,
+            WebPerson.tenant_id == person.tenant_id,
+            WebPerson.account_id == person.account_id,
+        )
+        .with_for_update(read=True)
+    )
+    status = (
+        await read_persisted_columns(session, person_read, reject_new=True)
+    ).scalar_one_or_none()
+    if status is None:
+        return "session"
+    if status == "suspended":
+        return "suspended"
+    checked_at = (await session.execute(select(func.clock_timestamp()))).scalar_one()
+    if checked_at >= min(live[4], web_session.created_at + ttl):
+        return "session"
+    return None
 
 
 async def list_session_people(session: AsyncSession, *, session_id: uuid.UUID) -> list[uuid.UUID]:

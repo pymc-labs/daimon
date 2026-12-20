@@ -19,7 +19,7 @@ from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_identity import agent_display_name
-from daimon.core.anthropic_guard import anthropic_disabled
+from daimon.core.anthropic_guard import anthropic_configured, anthropic_disabled
 from daimon.core.authz import Action, AgentRef, Place, Subject, Surface, authorize, build_agent_ref
 from daimon.core.config import Settings, env_admits
 from daimon.core.defaults.ma_index import list_agents_by_tenant
@@ -84,7 +84,7 @@ async def list_dm_agents(
     """The workspace's own agents by name; published report readers are never DM agents."""
     agents = (
         await list_live_agent_facts(session, tenant_id=tenant_id)
-        if anthropic_disabled()
+        if anthropic_disabled() and not anthropic_configured(anthropic)
         else await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=records)
     )
     return dm_agents_of(agents)

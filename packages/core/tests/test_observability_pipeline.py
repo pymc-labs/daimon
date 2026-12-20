@@ -10,64 +10,17 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Callable, Iterator
-from typing import TYPE_CHECKING
 
 import pytest
 import sentry_sdk
-from daimon.core.observability import capture_exception_with_scope, init_sentry
-from sentry_sdk.transport import Transport
-
-if TYPE_CHECKING:
-    from sentry_sdk.envelope import Envelope
-
-
-class CapturingTransport(Transport):
-    """Keeps every envelope item's payload in memory instead of sending it."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.payloads: list[object] = []
-
-    def capture_envelope(self, envelope: Envelope) -> None:
-        for item in envelope.items:
-            self.payloads.append(
-                item.payload.json if item.payload.json is not None else item.payload.bytes
-            )
-
-    def rendered(self) -> str:
-        return repr(self.payloads)
-
-
-def init_capturing_sentry(
-    monkeypatch: pytest.MonkeyPatch, *, integrations: list[object] | None = None
-) -> CapturingTransport:
-    """Run the production `init_sentry`, adding only an in-memory transport."""
-    transport = CapturingTransport()
-    real_init: Callable[..., object] = sentry_sdk.init
-
-    def _init_with_transport(*args: object, **kwargs: object) -> object:
-        return real_init(*args, transport=transport, **kwargs)
-
-    monkeypatch.setattr(sentry_sdk, "init", _init_with_transport)
-    init_sentry(
-        dsn="https://public@o0.ingest.sentry.io/0",
-        environment="test",
-        process="mcp",
-        release=None,
-        traces_sample_rate=1.0,
-        integrations=integrations or [],  # pyright: ignore[reportArgumentType]
-    )
-    return transport
+from daimon.core.observability import capture_exception_with_scope
+from daimon.testing.sentry_capture import CapturingTransport, capture_sentry
 
 
 @pytest.fixture
-def capturing_sentry(monkeypatch: pytest.MonkeyPatch) -> Iterator[CapturingTransport]:
-    transport = init_capturing_sentry(monkeypatch)
-    try:
+def capturing_sentry() -> Iterator[CapturingTransport]:
+    with capture_sentry() as transport:
         yield transport
-    finally:
-        sentry_sdk.flush()
-        sentry_sdk.init()  # reset to a disabled client
 
 
 def _canary() -> str:
@@ -211,53 +164,70 @@ def test_secret_tags_and_user_are_scrubbed(capturing_sentry: CapturingTransport)
     assert canary not in capturing_sentry.rendered()
 
 
-_ADVERSARIAL = {
-    "unclosed-list-items": "[1," * 21000 + "]",
-    "openers": "{" * 64000,
-    "brackets": "[" * 32000 + "]" * 32000,
-    "quoted-key-no-close": '"token":\'' * 7000,
-    "quotes": "'" * 64000,
-    "pairs": "a=" * 32000,
-    "mixed": "{'a': [" * 9000,
-    "colon-pairs": "a: " * 21000,
-    "urls": "http://x" * 8000,
-    "urls-then-query": "http://x" * 8000 + "?a=1",
-    "url-query": ("http://h/" + "p" * 60 + "?") * 900,
-    "quoted-keys": "'k': " * 12000,
-    "secret-pairs": "password=" * 7200,
-    "secret-lists": "password=[" * 6500,
-    "secret-dicts": "password={" * 6500,
-    "secret-colons": "token=a:" * 8000,
-    "secret-flags": "-token=x" * 8000,
-    "jwt-dashes": "eyJ-" * 16384,
-    "sk-dashes": "sk--" * 16384,
-    "xox-dashes": "xoxb-" * 13000,
-    "fernet-runs": "gAAAAA" * 10900,
-    "capability-paths": "/uploads/" * 7200,
-    "path-segments": "/aB3" * 16000,
-    "long-segment": "/" + "aB3" * 21000 + "x",
-    "opaque-run": "aB3" * 21000,
-    "long-run-one-escape": "a" * 64000 + "%41",
-    "encoded-runs": "%2Fuploads%2Fab" * 4300,
-    "encoded-words": "x%20" * 16000,
+_ADVERSARIAL: dict[str, Callable[[int], str]] = {
+    "unclosed-list-items": lambda n: "[1," * n + "]",
+    "openers": lambda n: "{" * n,
+    "brackets": lambda n: "[" * n + "]" * n,
+    "quoted-key-no-close": lambda n: '"token":\'' * n,
+    "quotes": lambda n: "'" * n,
+    "pairs": lambda n: "a=" * n,
+    "mixed": lambda n: "{'a': [" * n,
+    "colon-pairs": lambda n: "a: " * n,
+    "urls": lambda n: "http://x" * n,
+    "urls-then-query": lambda n: "http://x" * n + "?a=1",
+    "url-query": lambda n: ("http://h/" + "p" * 60 + "?") * n,
+    "quoted-keys": lambda n: "'k': " * n,
+    "secret-pairs": lambda n: "password=" * n,
+    "secret-lists": lambda n: "password=[" * n,
+    "secret-dicts": lambda n: "password={" * n,
+    "secret-colons": lambda n: "token=a:" * n,
+    "secret-flags": lambda n: "-token=x" * n,
+    "jwt-dashes": lambda n: "eyJ-" * n,
+    "sk-dashes": lambda n: "sk--" * n,
+    "xox-dashes": lambda n: "xoxb-" * n,
+    "fernet-runs": lambda n: "gAAAAA" * n,
+    "capability-paths": lambda n: "/uploads/" * n,
+    "path-segments": lambda n: "/aB3" * n,
+    "long-segment": lambda n: "/" + "aB3" * n + "x",
+    "opaque-run": lambda n: "aB3" * n,
+    "long-run-one-escape": lambda n: "a" * n + "%41",
+    "encoded-runs": lambda n: "%2Fuploads%2Fab" * n,
+    "encoded-words": lambda n: "x%20" * n,
 }
 
 
 @pytest.mark.parametrize("name", sorted(_ADVERSARIAL))
 def test_redaction_is_linear_on_adversarial_text(name: str) -> None:
-    """Scrubbing runs on the capturing thread (often the event loop): it must stay fast."""
-    import time
-
     from daimon.core.observability import _redact_secret_text  # pyright: ignore[reportPrivateUsage]
 
-    text = _ADVERSARIAL[name]
-    started = time.thread_time()
-    _redact_secret_text(text)
-    elapsed = time.thread_time() - started
+    def cpu_ratio(text: str, reference: str, limit: float) -> float:
+        # A change in CPU speed between samples can inflate one comparison.
+        best = float("inf")
+        for _ in range(3):
+            reference_time = _best_of_three(lambda: _redact_secret_text(reference))
+            text_time = _best_of_three(lambda: _redact_secret_text(text))
+            best = min(best, text_time / reference_time)
+            if best < limit:
+                break
+        return best
 
-    # Keep the capturing thread's work below the same one-second budget.
-    # CPU time excludes host descheduling; the nonlinear scan took >60 s of work.
-    assert elapsed < 1.0, f"{name}: {elapsed:.3f}s"
+    make_text = _ADVERSARIAL[name]
+    fixed_width = len(make_text(0))
+    repeat_width = len(make_text(1)) - fixed_width
+    repeats = (64 * 1024 - fixed_width) // (4 * repeat_width)
+    text_16k = make_text(repeats)
+    text_32k = make_text(2 * repeats)
+    text_64k = make_text(4 * repeats)
+
+    growth_limit = 3.5
+    growth = cpu_ratio(text_32k, text_16k, growth_limit)
+    assert growth < growth_limit, f"{name}: 32 KiB took {growth:.2f}x the 16 KiB CPU time"
+
+    diagnostic = "ok=1 status: fine "
+    harmless = (diagnostic * (len(text_64k) // len(diagnostic) + 1))[: len(text_64k)]
+    cost_limit = 4
+    cost = cpu_ratio(text_64k, harmless, cost_limit)
+    assert cost < cost_limit, f"{name}: 64 KiB took {cost:.2f}x harmless CPU time"
 
 
 def test_text_over_the_size_cap_is_truncated_and_still_redacted() -> None:
@@ -436,18 +406,6 @@ def _best_of_three(fn: Callable[[], object]) -> float:
     return best
 
 
-@pytest.mark.parametrize("name", sorted(_ADVERSARIAL))
-def test_redaction_time_grows_linearly(name: str) -> None:
-    """Doubling an adversarial input must not much more than double the time."""
-    from daimon.core.observability import _redact_secret_text  # pyright: ignore[reportPrivateUsage]
-
-    text = _ADVERSARIAL[name][: 16 * 1024]
-    single = _best_of_three(lambda: _redact_secret_text(text))
-    double = _best_of_three(lambda: _redact_secret_text(text + text))
-
-    assert double <= 3 * single + 0.01, f"{name}: {single:.4f}s -> {double:.4f}s"
-
-
 def test_whole_event_scrub_stays_within_the_event_text_budget() -> None:
     """Past ~256 KB of text per event the rest is replaced, not scanned."""
     from daimon.core.observability import _scrub_event  # pyright: ignore[reportPrivateUsage]
@@ -474,7 +432,12 @@ def test_adversarial_event_is_not_much_slower_than_a_harmless_one() -> None:
     def _event(values: list[str]) -> dict[str, object]:
         return {"exception": {"values": [{"type": "E", "value": v} for v in values]}}
 
-    adversarial = [_ADVERSARIAL[name] for name in sorted(_ADVERSARIAL)][:4]
+    adversarial = [
+        _ADVERSARIAL["brackets"](32000),
+        _ADVERSARIAL["capability-paths"](7200),
+        _ADVERSARIAL["colon-pairs"](21000),
+        _ADVERSARIAL["encoded-runs"](4300),
+    ]
     harmless = ["ok=1 status: fine " * (len(v) // 18) for v in adversarial]
 
     base = _best_of_three(lambda: _scrub_event(_event(list(harmless)), {}))  # pyright: ignore[reportArgumentType]

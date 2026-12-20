@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
+from posixpath import normpath
 from typing import cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+import httpx
+import structlog
+from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.env_file import MAX_ENV_FILE_BYTES
+from daimon.core.github_app_session import GitHubTokenMintUnavailable
+from daimon.core.github_turn_router import close_turn_router, open_turn_checkout
+from daimon.core.handoff_context import TOO_LARGE_TO_CARRY
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.media.files import UPLOADS_DIR
 from daimon.core.mux_backend import (
     TurnBackend,
     TurnBackendRequest,
@@ -22,47 +31,81 @@ from daimon.core.session_compat import ChangeReason, ReplaceSession, UpdateInPla
 from daimon.core.shared_threads import shared_owner
 from daimon.core.stores import mux_state
 from daimon.core.stores.mux_state import PostgresStateStore
+from daimon.core.stores.selfhosted_answering import ANSWERS_REF
 from daimon.core.turn.admission import reauthorize
 from daimon.core.turn.carry_over import (
     carry_on_adoption,
     replaced_session,
 )
 from daimon.core.turn.errors import AdmissionDenied, SessionBusyError
+from daimon.core.turn.host_spend_cap import SpendGuard
 from daimon.core.turn.host_tools import host_tools
 from daimon.core.turn.hosted_codec import SELFHOSTED
 from daimon.core.turn.hosted_io import SelfHostedTurnIO
 from daimon.core.turn.io import TurnCodecRequest, TurnIO
+from daimon.core.turn.isolated_chat import isolated_chat
 from daimon.core.turn.persistence import current_persistence
 from daimon.core.turn.prepare import (
     CONTINUED,
     PreparedTurn,
     ProviderPreparationRequest,
 )
+from daimon.core.turn.provider_env import turn_env_file
 from daimon.core.turn.replace_binding import (
     BindingFacts,
     BindingField,
+    HeldFiles,
     OldSession,
     Replacement,
+    WorkspaceCarry,
     binding_decision,
     end_session,
     recorded_facts,
     replace_binding,
 )
 from daimon.core.turn.runtimes import HostedBackend
-from daimon.core.turn.selfhosted_state import invocation_baseline, skipped_skill_notice
+from daimon.core.turn.selfhosted_state import (
+    RecordedEvents,
+    invocation_baseline,
+    skipped_skill_notice,
+)
 from daimon.core.usage_recording import record_provider_usage
 from mux.contracts.config import ConfigRevision
 from mux.contracts.digest import digest_body
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
 from mux.contracts.ports import Agents, Environments
-from mux.contracts.resources import Agent, ProviderBinding, ResourceBinding, Session, SessionSpec
+from mux.contracts.resources import (
+    Agent,
+    ExportRequirements,
+    ProviderBinding,
+    ResourceBinding,
+    Session,
+    SessionSpec,
+)
 from mux.contracts.usage import UsageObservation
-from mux.drivers.selfhosted import Authorization, SelfHostedDriver, ToolsResolver, Transport
-from mux.errors import BindingConflict, ContinuityLost, ScopeViolation, UnsupportedCapability
+from mux.drivers.selfhosted import (
+    Abilities,
+    Authorization,
+    RepositoryCheckout,
+    SelfHostedDriver,
+    ToolsResolver,
+    Transport,
+    TurnOptions,
+)
+from mux.drivers.selfhosted.wire import WORKSPACE_TOO_LARGE, Workers
+from mux.errors import (
+    BindingConflict,
+    ContinuityLost,
+    MuxError,
+    ProviderError,
+    ScopeViolation,
+    UnsupportedCapability,
+)
 from mux.state.lease import Lease, LeaseBusy, Slot, StaleFence
 from mux.state.operations import request_digest
 from mux.state.store import StateStore
 
+log = structlog.get_logger(__name__)
 PROFILE = SELFHOSTED.profile
 
 
@@ -84,6 +127,23 @@ class SelfHostedHostRuntime(TurnRuntime):
     history_cursor: Callable[[ResourceRef], Awaitable[int]] | None = None
     explicit_ask: Callable[[str], bool] | None = None
     skipped_notice: Callable[[], str] | None = None
+    #: Stops a reply whose priced usage passes the setup's per-reply limit.
+    spend_guard: SpendGuard | None = None
+    #: What the turn's admitted model takes, read from its admission snapshot.
+    abilities: Abilities | None = None
+    #: Whether the reply asks for web search: its agent and place want it and the model lists it
+    #: with a known search price. Unattended, only where built-ins run (`selfhosted_searches`).
+    web_search: bool = False
+    #: The agent's saved keys file for this reply, set per turn (`_prepare_selfhosted`).
+    keys_file: str | None = field(default=None, repr=False)
+    #: A watch report's turn: it may only read (`_prepare_selfhosted`).
+    read_only: bool = False
+    #: The reply's workers: set when its agent runs copies of itself (`runs_workers`).
+    workers: Workers | None = None
+    #: The agent's working repo for this reply, with a token minted for it (`_with_checkout`).
+    repositories: tuple[RepositoryCheckout, ...] = ()
+    #: The connectors this reply mounts through Daimon's relay (`TurnTools.relayed`).
+    relayed: frozenset[str] = frozenset()
 
 
 def runtime_for(
@@ -104,6 +164,60 @@ def runtime_for(
     if not runtime.infrastructure_usd.is_finite() or runtime.infrastructure_usd < 0:
         raise ValueError("self-hosted infrastructure cost must be explicit and nonnegative")
     return runtime
+
+
+def _left_out(losses: tuple[str, ...]) -> tuple[str, ...]:
+    """The files a carried workspace left behind, as one not-carried phrase."""
+    paths = [loss.removeprefix("left_out:") for loss in losses if loss.startswith("left_out:")]
+    named = [f"`{path}`" for path in paths if "`" not in path]
+    more = (
+        len(paths)
+        - len(named)
+        + sum(
+            int(loss.removeprefix("left_out_more:"))
+            for loss in losses
+            if loss.startswith("left_out_more:")
+        )
+    )
+    if not named and not more:
+        return ()
+    listed = ", ".join(named)
+    if more:
+        listed = f"{listed} and {more} more" if named else f"{more} files"
+    reason = "links, special files and files past the size limits do not move"
+    return (f"these files from before, because {reason}: {listed}",)
+
+
+async def persisted_cursor(store: StateStore, session_id: str) -> int:
+    """The highest harness sequence the session's record holds."""
+    projection = await store.projection(session_id)
+    if projection is None:
+        return 0
+    if projection.cursor.isdecimal():
+        return int(projection.cursor)
+    # A host notice can own the projection cursor; its local commit sequence
+    # is separate from the harness's native ordering domain.
+    after, highest = -1, 0
+    while events := await store.read_events(session_id, after=after):
+        for event in events:
+            cursor = event.native.cursor
+            if event.native.provider == "selfhosted" and cursor is not None and cursor.isdecimal():
+                highest = max(highest, int(cursor))
+        after = events[-1].sequence
+    return highest
+
+
+def turn_cursor(store: StateStore) -> Callable[[ResourceRef], Awaitable[int]]:
+    """`persisted_cursor`, read once per session for one turn, as the deployment's history
+    floor is: a walk of the whole record is not repeated for each stamp."""
+    read: dict[str, int] = {}
+
+    async def cursor(ref: ResourceRef) -> int:
+        if ref.id not in read:
+            read[ref.id] = await persisted_cursor(store, ref.id)
+        return read[ref.id]
+
+    return cursor
 
 
 def driver(
@@ -132,25 +246,7 @@ def driver(
             or target.account_id != scope.account_id
         ):
             raise ScopeViolation(target.id, "persisted cursor requires the bound session")
-        projection = await store.projection(target.id)
-        if projection is None:
-            return 0
-        if projection.cursor.isdecimal():
-            return int(projection.cursor)
-        # A host notice can own the projection cursor; its local commit sequence
-        # is separate from the harness's native ordering domain.
-        after, highest = -1, 0
-        while events := await store.read_events(target.id, after=after):
-            for event in events:
-                cursor = event.native.cursor
-                if (
-                    event.native.provider == "selfhosted"
-                    and cursor is not None
-                    and cursor.isdecimal()
-                ):
-                    highest = max(highest, int(cursor))
-            after = events[-1].sequence
-        return highest
+        return await persisted_cursor(store, target.id)
 
     return SelfHostedDriver(
         cast(Transport, runtime.transport_factory(revision, scope)),
@@ -159,12 +255,29 @@ def driver(
         environments=runtime.environments,
         authorization=runtime.authorization,
         binding_lookup=lookup,
-        deployment=runtime.model,
+        model=runtime.model,
         max_tool_calls=runtime.max_tool_calls,
         deadline_s=runtime.deadline_s,
         tools_resolver=runtime.tools_resolver,
         high_water=high_water if binding is not None and store is not None else None,
+        turn=TurnOptions(
+            effort=revision.effort,
+            web_search=runtime.web_search,
+            read_only=runtime.read_only,
+            builtins=_builtins_allowed,
+            keys_file=runtime.keys_file,
+            workers=runtime.workers,
+            repositories=runtime.repositories,
+        ),
+        abilities=runtime.abilities,
     )
+
+
+def _builtins_allowed() -> bool:
+    """Built-ins run unless nobody waits on the turn and its policy leaves them off."""
+    from daimon.core.turn.template_mcp import host_builtins_allowed, unattended_turn
+
+    return not unattended_turn() or host_builtins_allowed()
 
 
 def _backend(request: TurnBackendRequest) -> TurnBackend:
@@ -199,8 +312,11 @@ def _codec(request: TurnCodecRequest) -> TurnIO:
         request.session,
         persistence=active,
         baseline_loader=invocation_baseline,
+        spend_guard=runtime.spend_guard,
+        message_key=active.operation_key,
         explicit_ask=runtime.explicit_ask,
-        history_cursor=runtime.history_cursor,
+        # Without its own cursor a reply starts past what the record holds, never at 0.
+        history_cursor=runtime.history_cursor or turn_cursor(active.store),
         notice_loader=lambda session: skipped_skill_notice(
             session, runtime.skipped_notice() if runtime.skipped_notice is not None else ""
         ),
@@ -252,7 +368,85 @@ async def _pin_planned_agent(
         # The agent was edited between planning and now; the plan's tools and
         # instructions no longer match it. The next message plans afresh.
         raise _busy(now, "agent_edited")
-    return replace(runtime, agents=_PinnedAgents(runtime.agents, agent))
+    from daimon.core.turn.selfhosted_tools import TurnTools
+
+    resolve = runtime.tools_resolver
+    tools = None if resolve is None else await resolve(scope, agent.spec)
+    relayed = tools.relayed if isinstance(tools, TurnTools) else ()
+    return replace(runtime, agents=_PinnedAgents(runtime.agents, agent), relayed=frozenset(relayed))
+
+
+async def _keys_file(request: ProviderPreparationRequest) -> str | None:
+    """The keys file this reply carries: the one rule OpenAI and Gemini replies follow
+    (`provider_env.turn_env_file`). One over the harness's cap is left out, never logged."""
+    env = await turn_env_file(request)
+    if env is None:
+        return None
+    if len(env.body) > MAX_ENV_FILE_BYTES:
+        log.warning("selfhosted.keys_file_too_large", sha256=env.sha256, size=len(env.body))
+        return None
+    return env.body.decode("utf-8")
+
+
+async def _with_checkout(
+    request: ProviderPreparationRequest, runtime: SelfHostedHostRuntime
+) -> SelfHostedHostRuntime:
+    """The reply's runtime with the agent's working repo checked out, as a Claude session
+    mounts it (`open_turn_checkout`); the reply's end revokes its token. A watch report
+    gets none, nor an isolated agent chat turn, and a failed mint leaves the reply
+    without one."""
+    config, fernet = request.deps.agent_github_app, request.deps.fernet
+    if (
+        runtime.read_only
+        or isolated_chat(request.admission)
+        or fernet is None
+        or config is None
+        or config.private_key is None
+    ):
+        return runtime
+    sessionmaker, turn_id = request.deps.sessionmaker, uuid4()
+    try:
+        async with httpx.AsyncClient() as client:
+            checkouts = await open_turn_checkout(
+                sessionmaker,
+                client,
+                tenant_id=request.tenant_id,
+                agent_id=derive_agent_uuid(
+                    tenant_id=request.tenant_id, ma_agent_id=request.admission.agent.id
+                ),
+                account_id=request.admission.account_id,
+                turn_id=turn_id,
+                config=config,
+                fernet=fernet,
+            )
+    except (GitHubTokenMintUnavailable, ValueError, httpx.HTTPError) as error:
+        log.warning("selfhosted.checkout_unavailable", error_type=type(error).__name__)
+        return runtime
+    if not checkouts:
+        return runtime
+    inner = runtime.finalize
+
+    async def finalize() -> None:
+        try:
+            if inner is not None:
+                await inner()
+        finally:
+            try:
+                async with httpx.AsyncClient() as client:
+                    await close_turn_router(sessionmaker, client, turn_jti=turn_id, fernet=fernet)
+            except (httpx.HTTPError, OSError) as error:
+                # GitHub ends the token within the hour on its own.
+                log.warning("selfhosted.checkout_revoke_failed", error_type=type(error).__name__)
+
+    return replace(
+        runtime,
+        finalize=finalize,
+        repositories=tuple(
+            # The harness takes a path under the agent's home: `workspace/<owner>/<repo>`.
+            RepositoryCheckout(url=item.url, path=normpath(item.path).lstrip("/"), token=item.token)
+            for item in checkouts
+        ),
+    )
 
 
 UPDATE_LEASE_TTL = timedelta(seconds=30)
@@ -331,6 +525,7 @@ async def _advance_binding(
                     **advanced.native_refs,
                     "model": runtime.model,
                     "plan_digest": digest,
+                    ANSWERS_REF: request.admission.agent.id,
                 },
             }
         )
@@ -360,16 +555,23 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         check_backend(revision)
     except BackendUnsupported as error:
         raise AdmissionDenied(reason="backend_unsupported") from error
+    from daimon.core.turn.runtimes import ScopedTurnRuntimes, prepare_channel_runtime
+
+    # The tenant's setup and offered model, read before the runtime is built.
+    request = await prepare_channel_runtime(request)
+    if isinstance(request.deps.turn_runtimes, ScopedTurnRuntimes):
+        request.deps.turn_runtimes.bind_preparation(request)
     runtime = runtime_for(request.deps.turn_runtimes.get(PROFILE), revision)
     # A shared thread binds the account-less slot and its session runs as the
     # thread's own owner; the caller's relay credential hides personal sign-ins.
-    # An agent's own choice (an operator's per-agent grant) runs per caller only.
+    # An agent's own copy arrives in the owner's scope (`prepare`); each asker's MCP
+    # credential stays its own (`caller_scope`).
     shared = request.admission.shared_owner
     origin = request.admission.backend_revision_origin
+    owned = shared is not None and origin == "agent"
     if (
         not request.deps.channel_backends
         or origin not in ("channel", "agent")
-        or (origin == "agent" and shared is not None)
         or revision.thread_mode != ("shared" if shared is not None else "per_caller")
     ):
         raise AdmissionDenied(reason="backend_unsupported")
@@ -377,7 +579,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
     if (
         revision.channel.tenant_id != request.scope.tenant_id
         or revision.channel.platform != request.platform
-        or request.scope.account_id != str(request.admission.account_id)
+        or request.scope.account_id != (str(shared) if owned else str(request.admission.account_id))
         or scope.account_id != str(request.session_account_id)
     ):
         raise ScopeViolation(request.thread_id, "self-hosted thread differs from admitted scope")
@@ -406,6 +608,15 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         ):
             raise ScopeViolation(ref.id, "self-hosted plan contains a foreign resource")
     runtime = await _pin_planned_agent(runtime, scope, spec, request.now())
+    from daimon.core.continuity.continuation import WATCH_REASONS
+
+    admitted = request.admission.request
+    # A watch report or job wake only reads and holds no keys; `run_prepared_turn` refuses
+    # it otherwise.
+    if admitted is not None and admitted.origin in (*WATCH_REASONS, "job_finished"):
+        runtime = replace(runtime, read_only=True, keys_file=None)
+    else:
+        runtime = replace(runtime, keys_file=await _keys_file(request))
     store = request.deps.state_store or PostgresStateStore(request.deps.sessionmaker)
     if origin == "agent":
         # A generic write drops the agent's or the conversation's association and conflicts.
@@ -424,7 +635,11 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         thread=ThreadRef(channel=revision.channel, thread_id=request.thread_id),
         account_id=None if shared is not None else scope.account_id,
     )
-    digest = request_digest({"spec": digest_body(spec), "model": runtime.model})
+    # The answering agent is planned too: another agent behind a channel's pin runs on the
+    # same harness record, and moves the binding to itself (`ANSWERS_REF`).
+    digest = request_digest(
+        {"spec": digest_body(spec), "model": runtime.model, ANSWERS_REF: current.agent.id}
+    )
     binding = await store.get_binding(slot)
     reused = binding is not None
     continuity = CONTINUED
@@ -460,6 +675,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 "account_scope": runtime.account_scope_id,
                 "model": runtime.model,
                 "plan_digest": digest,
+                ANSWERS_REF: current.agent.id,
             },
             generation=1,
             config_revision=revision.local,
@@ -482,6 +698,41 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
             successors.append(native)
             return published
 
+        async def carry_workspace(session: OldSession, reading: Scope, era: str) -> WorkspaceCarry:
+            # The successor is the session `created(era)` names: restore creates it first.
+            if session.backend is None or session.ref is None:
+                return WorkspaceCarry(in_place=False)
+            sessions = session.backend.sessions
+            try:
+                export = await sessions.export(
+                    reading,
+                    session.ref,
+                    requested=ExportRequirements(include=frozenset({"workspace"})),
+                    key=create_key + era + ":export",
+                )
+                await sessions.restore(
+                    scope,
+                    export,
+                    spec,
+                    accept_losses=frozenset(export.losses),
+                    key=create_key + era,
+                )
+            except MuxError as error:
+                log.warning(
+                    "binding.workspace_not_carried",
+                    binding_id=old.id,
+                    error=str(error),
+                    causes=backend_refusal_causes(error),
+                )
+                too_large = (
+                    isinstance(error, ProviderError)
+                    and error.native_error_code == WORKSPACE_TOO_LARGE
+                )
+                return WorkspaceCarry(
+                    in_place=False, not_carried=(TOO_LARGE_TO_CARRY,) if too_large else ()
+                )
+            return WorkspaceCarry(in_place=True, not_carried=_left_out(export.losses))
+
         return await replace_binding(
             store=store,
             slot=slot,
@@ -494,6 +745,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                     binding=old,
                     ref=session_ref(old),
                     backend=driver(runtime, revision, scope, old, store=store),
+                    transcript=RecordedEvents(store, session_ref(old)),
                 )
                 if readable
                 else None,
@@ -503,7 +755,10 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
             now=request.now(),
             model_id=runtime.model,
             agent_name=current.agent.name,
+            target_artifacts=HeldFiles(),
+            files_dir=UPLOADS_DIR,
             clock=request.now,
+            carry_workspace=carry_workspace if readable else None,
             abandon=lambda lost: end_session(
                 scope,
                 driver(runtime, revision, scope, lost, store=store),
@@ -533,7 +788,13 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
     )
     if binding is None:
         carried = await carry_on_adoption(
-            request, store=store, slot=slot, model_id=runtime.model, agent_name=current.agent.name
+            request,
+            store=store,
+            slot=slot,
+            model_id=runtime.model,
+            agent_name=current.agent.name,
+            target_artifacts=HeldFiles(),
+            files_dir=UPLOADS_DIR,
         )
         if carried is not None:
             continuity = carried.continuity
@@ -565,21 +826,25 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 binding, continuity = replacement.binding, replacement.continuity
             else:
                 binding = advanced
+    runtime = await _with_checkout(request, runtime)
     backend = driver(runtime, revision, scope, binding, store=store)
     ref = session_ref(binding)
 
     async def record(*, observation: UsageObservation) -> bool:
-        if observation.session != ref or observation.thread_id is not None:
+        if observation.session != ref:
             raise ScopeViolation(ref.id, "self-hosted usage differs from bound root session")
         if runtime.record_usage is not None:
             return await runtime.record_usage(observation, binding.id)
+        from daimon.core.selfhosted_usage import billable_price
+
+        # An eval arm: the runtime's own price, under the rule a deployment's turn bills by.
         return await record_provider_usage(
             sessionmaker=request.deps.sessionmaker,
             binding_id=binding.id,
             observation=observation,
             tenant_id=request.tenant_id,
             platform_user_id=request.external_user_id,
-            provider_price=runtime.price,
+            provider_price=billable_price(observation, runtime.price),
             infrastructure_usd=runtime.infrastructure_usd,
             billing_grain="model_request",
             managed_session_id=ref.id,
@@ -602,6 +867,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         session_ref=ref,
         runtime=runtime,
         continuity=continuity,
+        model_input=request.selfhosted.model.input if request.selfhosted is not None else None,
         _scope=scope if shared is not None else None,
     )
 
@@ -630,7 +896,10 @@ def _old_session(
         account_id=scope.account_id,
     )
     return OldSession(
-        binding=binding, ref=ref, backend=driver(host, revision, scope, binding, store=store)
+        binding=binding,
+        ref=ref,
+        backend=driver(host, revision, scope, binding, store=store),
+        transcript=RecordedEvents(store, ref),
     )
 
 

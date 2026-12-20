@@ -519,3 +519,119 @@ async def test_unowned_upload_sweep_leaves_routine_outputs_to_their_own_rule(
     )
     assert removed == 1, "only the tool upload goes"
     assert await db_session.get(FileUpload, "f_routine") is not None, "a routine output waits"
+
+
+async def test_an_idle_agent_chat_goes_at_the_cutoff_and_then_its_charts(
+    db_session: AsyncSession,
+) -> None:
+    from daimon.core._models import AgentChatConversation
+    from daimon.core.stores import agent_chat_conversations as conversations
+
+    account = await make_account(db_session)
+    rows = {}
+    for name, at in (("idle", OLD), ("running", OLD), ("recent", NOW)):
+        rows[name] = await conversations.create(
+            db_session,
+            conversation_id=uuid.uuid4(),
+            tenant_id=account.tenant_id,
+            account_id=account.id,
+            external_user_id="ann",
+            agent_id="agent_a",
+            agent_name="helper",
+            platform="discord",
+            channel_id="c",
+            surface="agent_chat",
+            personal_memory=False,
+            billing_exempt=None,
+            agent_revision="r",
+            title=None,
+            now=at,
+        )
+        db_session.add(
+            FileUpload(
+                id=f"f_{name}",
+                tenant_id=account.tenant_id,
+                title=file_uploads.agent_chat_output_title(rows[name].id),
+                display_filename="chart.png",
+                content_type="image/png",
+                created_at=OLD,
+            )
+        )
+    await db_session.execute(
+        update(AgentChatConversation)
+        .where(AgentChatConversation.id == rows["running"].id)
+        .values(status="running")
+    )
+    await db_session.flush()
+    gone = await retention.delete_idle_agent_chats(
+        db_session, tenant_id=account.tenant_id, before=NOW, limit=10
+    )
+    assert gone == 1, "only the idle one past the cutoff goes"
+    removed = await file_uploads.delete_stale_unowned_uploads(
+        db_session, created_before=NOW, limit=10
+    )
+    assert removed == 1 and await db_session.get(FileUpload, "f_idle") is None, (
+        "its charts go with it; a live conversation keeps its own"
+    )
+
+
+async def test_an_agent_chat_goes_with_its_erased_session_whatever_its_last_change(
+    db_session: AsyncSession,
+) -> None:
+    """A refused turn moves `updated_at` alone: the conversation still goes with the
+    session the retention erases, so a later message finds none (`not_found`)."""
+    from daimon.core._models import AgentChatConversation, JournalSession, ProviderBindingSlot
+    from daimon.core.stores import agent_chat_conversations as conversations
+
+    account = await make_account(db_session)
+    rows = {}
+    for name in ("kept", "idle", "erased", "never_ran"):
+        rows[name] = row = await conversations.create(
+            db_session,
+            conversation_id=uuid.uuid4(),
+            tenant_id=account.tenant_id,
+            account_id=account.id,
+            external_user_id="ann",
+            agent_id="agent_a",
+            agent_name="helper",
+            platform="discord",
+            channel_id="c",
+            surface="agent_chat",
+            personal_memory=False,
+            billing_exempt=None,
+            agent_revision="r",
+            title=None,
+            now=NOW,
+        )
+        if name != "never_ran":
+            await db_session.execute(
+                update(AgentChatConversation)
+                .where(AgentChatConversation.id == row.id)
+                .values(session_id=f"s_{name}")
+            )
+        if name in ("kept", "idle"):
+            db_session.add(
+                ProviderBindingSlot(
+                    binding_id=f"b_{name}",
+                    tenant_id=account.tenant_id,
+                    platform="discord",
+                    channel_id="c",
+                    thread_id=f"{conversations.SCOPE_PREFIX}{row.id}",
+                    generation=1,
+                )
+            )
+    await db_session.flush()
+    # The kept session was appended to since the cutoff; the idle one, never.
+    db_session.add(JournalSession(session_id="j", tenant_id=account.tenant_id, binding_id="b_kept"))
+    await db_session.flush()
+    # Every row changed at the cutoff itself: by `updated_at` alone, none would go.
+    gone = await retention.delete_idle_agent_chats(
+        db_session, tenant_id=account.tenant_id, before=NOW, limit=10
+    )
+    assert gone == 2, "the session erased now and the one erased before"
+    left = {
+        name
+        for name, row in rows.items()
+        if await conversations.get(db_session, tenant_id=row.tenant_id, conversation_id=row.id)
+    }
+    assert left == {"kept", "never_ran"}, "a live session, or none yet, keeps its conversation"

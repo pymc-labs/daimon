@@ -1,6 +1,7 @@
 """Chat requests require an authenticated admin's active origin before lookups."""
 
 from dataclasses import replace
+from functools import partial
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -661,11 +662,13 @@ async def test_a_switch_states_an_effort_and_a_later_settings_change_keeps_it(ac
 async def test_an_unknown_model_names_the_choices_before_any_lookup(backend, model) -> None:
     from daimon.adapters.mcp.tools.agents import _require_selectable_model
 
+    # A fixed backend's models need no runtime lookup.
+    check = partial(_require_selectable_model, None, None)
     with pytest.raises(ToolError, match="isn't available") as refused:
-        _require_selectable_model(backend, model)
+        await check(backend, model)
     assert "Pick one of:" in str(refused.value)
-    _require_selectable_model("gemini", None)
-    _require_selectable_model("gemini", "gemini-4-argon")
+    await check("gemini", None)
+    await check("gemini", "gemini-4-argon")
 
 
 async def test_the_agents_owner_may_request_a_switch_and_a_member_may_not(active_chat):

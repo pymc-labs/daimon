@@ -52,6 +52,7 @@ EXEMPT = {
     Action.SET_ROUTINE_SANDBOX_TOOLS: "workspace level, no channel",
     Action.SET_CONTEXT_PROVIDER: "workspace level, no channel",
     Action.HAND_OFF: "a hand-over is not a settings change",
+    Action.ASK_AGENT: "asking an agent is not a settings change",
     Action.READ_CHANNEL: "content side",
     Action.READ_SESSION: "content side",
     Action.CONTINUE_SESSION: "content side",
@@ -293,17 +294,20 @@ async def test_memory_text_is_refused_by_the_stores_channel_not_the_agents_home(
 
     monkeypatch.setattr(ak, "load_access_policy", load)
     monkeypatch.setattr(ak, "get_channel_memory_store_id", store_id)
-    deps = type("D", (), {"session_factory": staticmethod(_sessions)})()
-    target = type("T", (), {"agent_id": uuid.uuid4()})()
+    # A Claude record keeps its memory on Anthropic; any client stand-in counts as keyed.
+    deps = type("D", (), {"session_factory": staticmethod(_sessions), "client": object()})()
+    record = type("A", (), {"id": "agent_claude"})()
+    target = type("T", (), {"agent_id": uuid.uuid4(), "agent": record})()
     tenant = uuid.uuid4()
 
     def actor(subject: Subject) -> AgentActor:
         return AgentActor(tenant, uuid.uuid4(), subject, Surface.CONFIG)
 
     with pytest.raises(AgentEditError, match="private"):
-        await ak._store_id(deps, target, actor(OUTSIDE), "discord/C_ACME")  # pyright: ignore[reportPrivateUsage,reportArgumentType]
-    assert await ak._store_id(deps, target, actor(INSIDE), "discord/C_ACME") == "mem_1"  # pyright: ignore[reportPrivateUsage,reportArgumentType]
-    assert await ak._store_id(deps, target, actor(OUTSIDE), "discord/C_OPEN") == "mem_1"  # pyright: ignore[reportPrivateUsage,reportArgumentType]
+        await ak._store(deps, target, actor(OUTSIDE), "discord/C_ACME")  # pyright: ignore[reportPrivateUsage,reportArgumentType]
+    for who, channel in ((INSIDE, "C_ACME"), (OUTSIDE, "C_OPEN")):
+        found = await ak._store(deps, target, actor(who), f"discord/{channel}")  # pyright: ignore[reportPrivateUsage,reportArgumentType]
+        assert getattr(found, "id", None) == "mem_1"
 
 
 def test_only_listed_read_only_functions_use_the_view_only_setup_property() -> None:

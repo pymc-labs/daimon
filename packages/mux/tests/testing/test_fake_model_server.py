@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
+from decimal import Decimal
+from typing import Any
 
 import httpx
 import pytest
@@ -254,6 +256,17 @@ async def test_conversations_select_script_by_header_or_model(
     assert [r.conversation for r in server.requests] == ["model-a", "named", "default"]
 
 
+async def test_a_step_with_when_answers_the_request_that_names_it(
+    server: FakeModelServer, http: httpx.AsyncClient
+) -> None:
+    server.script([say("for b", when="task b"), say("plain"), say("for a", when="task a")])
+    texts = []
+    for prompt in ("task a", "no task", "task b"):
+        response = await http.post("/v1/responses", json={"model": "m", "input": prompt})
+        texts.append(response.json()["output"][0]["content"][0]["text"])
+    assert texts == ["for a", "plain", "for b"]
+
+
 async def test_exhausted_script_fails_loudly_and_is_recorded(
     server: FakeModelServer, http: httpx.AsyncClient
 ) -> None:
@@ -310,3 +323,163 @@ async def test_responses_instructions_include_leading_developer_messages(
     )
     [recorded] = server.requests
     assert recorded.instructions == "field text\ndeveloper text"
+
+
+GATEWAY = Usage(
+    input_tokens=100,
+    cached_input_tokens=40,
+    output_tokens=7,
+    cost=Decimal("0.0001234567890123456789"),
+    cache_write_tokens=20,
+    web_search_requests=2,
+    provider="Upstream Co",
+    id="gen-abc",
+)
+COST_TEXT = "0.0001234567890123456789"
+
+
+def json_events(text: str) -> list[dict[str, Any]]:
+    return [
+        json.loads(line.removeprefix("data: "))
+        for line in text.splitlines()
+        if line.startswith("data: ") and not line.endswith("[DONE]")
+    ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_chat_completions_reports_gateway_usage_fields(
+    server: FakeModelServer, http: httpx.AsyncClient, stream: bool
+) -> None:
+    server.script([say("hi", usage=GATEWAY)])
+    body = {
+        "model": "m",
+        "messages": [],
+        "stream": stream,
+        "stream_options": {"include_usage": True},
+    }
+    response = await http.post("/v1/chat/completions", json=body)
+    assert COST_TEXT in response.text, "the cost is written with every digit, as a JSON number"
+    payloads = json_events(response.text) if stream else [response.json()]
+    last = payloads[-1]
+    assert (last["id"], last["provider"]) == ("gen-abc", "Upstream Co")
+    assert last["usage"]["cost"] == float(COST_TEXT)
+    assert last["usage"]["prompt_tokens_details"] == {"cached_tokens": 40, "cache_write_tokens": 20}
+    assert last["usage"]["server_tool_use_details"] == {"web_search_requests": 2}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_responses_reports_gateway_usage_fields(
+    server: FakeModelServer, http: httpx.AsyncClient, stream: bool
+) -> None:
+    server.script([say("hi", usage=GATEWAY)])
+    response = await http.post("/v1/responses", json={"model": "m", "input": "x", "stream": stream})
+    assert COST_TEXT in response.text
+    final = json_events(response.text)[-1]["response"] if stream else response.json()
+    assert (final["id"], final["provider"]) == ("gen-abc", "Upstream Co")
+    assert final["usage"]["cost"] == float(COST_TEXT)
+    assert final["usage"]["input_tokens_details"] == {"cached_tokens": 40, "cache_write_tokens": 20}
+    kinds = [item["type"] for item in final["output"]]
+    assert kinds == ["web_search_call", "web_search_call", "message"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_anthropic_messages_reports_gateway_usage_fields(
+    server: FakeModelServer, http: httpx.AsyncClient, stream: bool
+) -> None:
+    server.script([say("hi", usage=GATEWAY)])
+    body = {"model": "m", "max_tokens": 5, "messages": [], "stream": stream}
+    response = await http.post("/v1/messages", json=body)
+    assert COST_TEXT in response.text
+    if stream:
+        events = json_events(response.text)
+        message, usage = events[0]["message"], events[-2]["usage"]
+    else:
+        message = response.json()
+        usage = message["usage"]
+    assert (message["id"], message["provider"]) == ("gen-abc", "Upstream Co")
+    assert usage["cost"] == float(COST_TEXT)
+    assert usage["server_tool_use"] == {"web_search_requests": 2}
+    assert usage["cache_creation_input_tokens"] == 20 and usage["cache_read_input_tokens"] == 40
+    assert message["usage"]["input_tokens"] == 40, "fresh input excludes cache reads and writes"
+
+
+@pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        ("/v1/chat/completions", {"model": "m", "messages": []}),
+        ("/v1/responses", {"model": "m", "input": "x"}),
+        ("/v1/messages", {"model": "m", "max_tokens": 5, "messages": []}),
+    ],
+)
+async def test_usage_extras_are_left_out_until_scripted(
+    server: FakeModelServer, http: httpx.AsyncClient, path: str, payload: dict[str, Any]
+) -> None:
+    server.script([say("hi", usage=USAGE)])
+    text = (await http.post(path, json=payload)).text
+    for absent in ("cost", "provider", "web_search", "server_tool_use", "cache_write_tokens"):
+        assert absent not in text, f"{absent} appeared without being scripted"
+
+
+STREAMED = {
+    "/v1/responses": {"input": "x"},
+    "/v1/chat/completions": {"messages": [], "stream_options": {"include_usage": True}},
+    "/v1/messages": {"messages": [], "max_tokens": 5},
+}
+# What only the end of a stream carries: its final event, or the measured usage.
+END_MARKS = ("response.completed", "[DONE]", "message_delta", '"prompt_tokens"')
+
+
+@pytest.mark.parametrize("path", STREAMED)
+async def test_a_stream_can_fail_midway_or_stop_short_on_http_200(
+    server: FakeModelServer, http: httpx.AsyncClient, path: str
+) -> None:
+    body = {"model": "m", "stream": True, **STREAMED[path]}
+    server.script([say("half an answer", shape="error_midway"), say("half", shape="cut_short")])
+    failed = await http.post(path, json=body)
+    cut = await http.post(path, json=body)
+    assert failed.status_code == cut.status_code == 200
+    assert "scripted stream failure" in failed.text and "half" in failed.text
+    assert "scripted stream failure" not in cut.text and "half" in cut.text
+    for response in (failed, cut):
+        assert not any(mark in response.text for mark in END_MARKS), "the stream ended"
+
+
+async def test_split_arguments_reassemble_in_every_client(
+    server: FakeModelServer,
+    openai_client: AsyncOpenAI,
+    anthropic_client: AsyncAnthropic,
+) -> None:
+    arguments = {"path": "a/long/enough/path.txt", "content": "several pieces"}
+    server.script([call_tool("write", arguments, shape="split_arguments") for _ in range(3)])
+    async with openai_client.responses.stream(model="m", input="go") as managed:
+        final = await managed.get_final_response()
+    assert json.loads(final.output[0].arguments) == arguments  # type: ignore[union-attr]
+    stream = await openai_client.chat.completions.create(
+        model="m", messages=[{"role": "user", "content": "go"}], stream=True
+    )
+    pieces = [
+        call.function.arguments or ""
+        async for chunk in stream
+        for choice in chunk.choices
+        for call in choice.delta.tool_calls or []
+        if call.function
+    ]
+    assert len([p for p in pieces if p]) > 1 and json.loads("".join(pieces)) == arguments
+    async with anthropic_client.messages.stream(
+        model="claude-x", max_tokens=10, messages=[{"role": "user", "content": "go"}]
+    ) as messages:
+        message = await messages.get_final_message()
+    assert message.content[0].input == arguments  # type: ignore[union-attr]
+
+
+async def test_a_reply_not_streamed_fails_or_stops_short_on_http_200(
+    server: FakeModelServer, http: httpx.AsyncClient
+) -> None:
+    server.script([say("x", shape="error_midway"), say("x", shape="cut_short")])
+    body = {"model": "m", "messages": []}
+    failed = await http.post("/v1/chat/completions", json=body)
+    cut = await http.post("/v1/chat/completions", json=body)
+    assert failed.status_code == cut.status_code == 200
+    assert failed.json()["error"]["message"] == "scripted stream failure"
+    with pytest.raises(json.JSONDecodeError):
+        cut.json()

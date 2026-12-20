@@ -13,7 +13,7 @@ from daimon.core import backend_capture, channel_backend
 from daimon.core.authz import build_subject
 from daimon.core.config import load_turn_settings
 from daimon.core.errors import DaimonError
-from daimon.core.model_switch import SwitchRefusal
+from daimon.core.model_switch import SELECT_LIMIT, SwitchRefusal
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.thread_model_switch import (
     ThreadPick,
@@ -45,6 +45,17 @@ class ThreadOption:
 
     label: str
     value: str
+    #: The provider heading a long list is grouped under.
+    group: str | None = None
+
+
+@dataclass(frozen=True)
+class ThreadOptions:
+    """The model select: what fits it, and whether the catalog is longer than that."""
+
+    options: tuple[ThreadOption, ...]
+    #: True when a search can reach models the select does not show.
+    more: bool = False
 
 
 LEGACY_OPTIONS: Final = (
@@ -81,6 +92,7 @@ async def thread_actor(
         capture_source=backend_capture.for_agent(
             turn_deps, account_id=principal.account_id, subject=subject
         ),
+        deployment=settings,
     )
     return actor, service
 
@@ -123,19 +135,24 @@ async def build_thread_pick(
     )
 
 
-async def thread_options(settings: Settings, pick: ThreadPick | None) -> tuple[ThreadOption, ...]:
-    """The model select: the catalog with prices where provider choice is on, else the words."""
+async def thread_options(
+    settings: Settings, pick: ThreadPick | None, *, limit: int = SELECT_LIMIT, query: str = ""
+) -> ThreadOptions:
+    """The model select of at most `limit` options: the catalog models matching `query`
+    (`ModelPicker.limited`) with prices where provider choice is on, then the agent's own.
+    Else the words."""
     if pick is None or not channel_backend.backend_selection_enabled(settings.turn):
-        return LEGACY_OPTIONS
+        return ThreadOptions(LEGACY_OPTIONS)
     try:
         picker = await thread_model_picker(pick)
     except (DaimonError, SQLAlchemyError):
-        return LEGACY_OPTIONS
+        return ThreadOptions(LEGACY_OPTIONS)
+    room = limit - 1
     offered = tuple(
-        ThreadOption(f"{c.label} ({c.price})" if c.price else c.label, c.value)
-        for c in picker.limited()
+        ThreadOption(f"{c.label} ({c.price})" if c.price else c.label, c.value, c.group)
+        for c in picker.limited(room, query)
     )
-    return (*offered, LEGACY_OPTIONS[-1])
+    return ThreadOptions((*offered, LEGACY_OPTIONS[-1]), more=len(picker.choices) > room)
 
 
 async def pick_thread_model(

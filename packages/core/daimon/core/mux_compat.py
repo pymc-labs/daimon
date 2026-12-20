@@ -854,7 +854,7 @@ async def delete_vault(client: AsyncAnthropic, vault_id: str, *, scope: Scope) -
 
 
 async def list_credentials(
-    client: AsyncAnthropic, vault_id: str, *, scope: Scope
+    client: AsyncAnthropic, vault_id: str, *, scope: Scope, require_complete: bool = False
 ) -> AsyncIterator[BetaManagedAgentsCredential]:
     from anthropic.types.beta.vaults.beta_managed_agents_credential import (
         BetaManagedAgentsCredential,
@@ -862,7 +862,11 @@ async def list_credentials(
 
     backend, port = _vault_port(client, scope=scope, vault_id=vault_id)
     async for record in legacy_iter(
-        port.credential_walk(scope, resource_ref(backend, "vault", vault_id, scope=scope))
+        port.credential_walk(
+            scope,
+            resource_ref(backend, "vault", vault_id, scope=scope),
+            require_complete=require_complete,
+        )
     ):
         yield BetaManagedAgentsCredential.model_construct(
             _fields_set=None, **_mapping(record.native)

@@ -22,7 +22,7 @@ from daimon.core.anthropic_guard import (
     independent_wake_provider_context,
 )
 from daimon.core.bot_access import BOT_ACCESS_RETRY_DELAY, BotAccessUnavailable
-from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.channel_backend import AnsweringAgent, backend_refusal_causes
 from daimon.core.continuity.wakes import (
     WAKE_MAX_ATTEMPTS,
     WAKE_POLL_INTERVAL_S,
@@ -31,7 +31,6 @@ from daimon.core.continuity.wakes import (
     is_transient_denial,
     keep_wake,
     release_wake,
-    report_wake_failed,
     settle_wake,
     start_wake,
 )
@@ -85,6 +84,7 @@ async def dispatch_watch_report(
             thread_id=row.thread_id,
             caller_id=row.requester_external_user_id,
             force=row.target_ma_agent_id.startswith("sh_agent_"),
+            agent=AnsweringAgent.of(row.tenant_id, row.target_ma_agent_id),
         ),
     ):
         claim = await claim_wake(sessionmaker, idempotency_key=row.idempotency_key, now=now())
@@ -118,16 +118,9 @@ async def dispatch_watch_report(
             ):
                 await run_report(row, seed)
         except AnthropicDisabled:
+            # Anthropic stays off for this report: settled, never offered again.
             log.warning("watch_report.provider_guard_denied", row_id=str(row.id))
-            report_wake_failed(
-                sessionmaker,
-                row.tenant_id,
-                row.reason,
-                "provider_guard_denied",
-                thread_id=row.thread_id,
-            )
-            await release_wake(sessionmaker, claim, retry_at=busy_retry_at(row, now=now()))
-            return
+            skip_reason = "provider_guard_denied"
         except SessionBusyError as busy:
             # Nothing ran: the row goes back to pending with its claim refunded.
             retry_at = busy_retry_at(row, now=now(), not_before=busy.retry_after)

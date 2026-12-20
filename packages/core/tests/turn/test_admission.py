@@ -63,6 +63,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from daimon.testing.factories import (  # isort: skip
+    make_account,
     make_channel_budget,
     make_ledger_entry,
     make_platform_principal,
@@ -176,6 +177,144 @@ async def test_admission_names_a_pinned_channels_backend_before_it_refuses(
     assert observation.backend == "gemini/gemini.inline_reuse", (
         "the backend should be named before any admission refusal"
     )
+
+
+async def test_a_turn_no_person_pays_for_skips_only_the_spend_gate(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """An over-balance tenant still admits an exempt turn, and its helpers inherit it."""
+    tenant = await make_tenant(db_session)
+    await _tenant_config(db_session, tenant=tenant)
+    await db_session.commit()
+    router = resolved_agent_env_router(
+        ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id),
+        ma_environment(id="env_1", name="default", tenant_id=tenant.id),
+    )
+    deps = _deps(sessionmaker=db_session_factory, defaults_root=tmp_path, router=router)
+    admission = await admit(
+        deps,
+        origin="agent_chat",
+        attended=False,
+        tenant_id=tenant.id,
+        requester_org=RequesterOrg.HOST,
+        platform=tenant.platform,
+        external_user_id="user-1",
+        channel_id="chan-1",
+        now=_NOW,
+        billing_exempt="mcp-internal-caller",
+    )
+    assert admission.billing_exempt == "mcp-internal-caller", "the exemption is admitted"
+    assert admission.request is not None, "admit keeps what it was called with"
+    assert admission.request.billing_exempt == "mcp-internal-caller", "a helper inherits it"
+
+
+async def test_a_claude_turn_keeps_its_anthropic_environment_after_selfhosted_init(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """`daimon selfhosted init` names its environment record after the default one: a turn
+    answered on Claude still runs in the Anthropic environment of that name."""
+    from daimon.core.stores.selfhosted_resources import SelfHostedEnvironments
+
+    from ..stores.test_selfhosted_resources import environment_spec, scope
+
+    tenant = await make_tenant(db_session)
+    operator = await make_account(db_session, tenant=tenant)
+    await _tenant_config(db_session, tenant=tenant)
+    await set_funding_mode(db_session, tenant_id=tenant.id, funding_mode="operator_funded")
+    await db_session.commit()
+    await SelfHostedEnvironments(db_session_factory).create(
+        scope(str(tenant.id), str(operator.id)), environment_spec("default"), key="init"
+    )
+    router = resolved_agent_env_router(
+        ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id),
+        ma_environment(id="env_1", name="default", tenant_id=tenant.id),
+    )
+    deps = _deps(sessionmaker=db_session_factory, defaults_root=tmp_path, router=router)
+    admission = await admit(
+        deps,
+        origin="chat",
+        tenant_id=tenant.id,
+        requester_org=RequesterOrg.HOST,
+        platform=tenant.platform,
+        external_user_id="user-1",
+        channel_id="chan-1",
+        now=_NOW,
+    )
+    assert (admission.agent.id, admission.environment.id) == ("ag_1", "env_1")
+
+
+async def test_a_caller_with_no_person_runs_under_its_own_account_and_records_none(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    tenant = await make_tenant(db_session)
+    await _tenant_config(db_session, tenant=tenant)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    router = resolved_agent_env_router(
+        ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id),
+        ma_environment(id="env_1", name="default", tenant_id=tenant.id),
+    )
+    deps = _deps(sessionmaker=db_session_factory, defaults_root=tmp_path, router=router)
+    admission = await admit(
+        deps,
+        origin="agent_chat",
+        attended=False,
+        tenant_id=tenant.id,
+        requester_org=RequesterOrg.HOST,
+        platform="cli",
+        external_user_id="operator",
+        channel_id="chan-1",
+        now=_NOW,
+        billing_exempt="mcp-internal-caller",
+        personless_account_id=account.id,
+    )
+    assert admission.account_id == account.id, "the turn runs under the caller's own account"
+    assert admission.request is not None, "admit keeps what it was called with"
+    assert admission.request.personless_account_id == account.id, "a helper runs under it too"
+    async with db_session_factory() as s:
+        made = await s.scalar(
+            text("SELECT count(*) FROM platform_principals WHERE tenant_id = :t"), {"t": tenant.id}
+        )
+    assert made == 0, "no person record is made for a caller with no person"
+
+
+@pytest.mark.parametrize(
+    ("channel_id", "budgeted"), [("ch:conversation", None), ("chan-1", "chan-1")]
+)
+async def test_an_agent_chat_outside_a_channel_counts_toward_no_channel_budget(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    channel_id: str,
+    budgeted: str | None,
+) -> None:
+    tenant = await make_tenant(db_session)
+    await _tenant_config(db_session, tenant=tenant)
+    await db_session.commit()
+    router = resolved_agent_env_router(
+        ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id),
+        ma_environment(id="env_1", name="default", tenant_id=tenant.id),
+    )
+    deps = _deps(sessionmaker=db_session_factory, defaults_root=tmp_path, router=router)
+    admission = await admit(
+        deps,
+        origin="agent_chat",
+        attended=False,
+        tenant_id=tenant.id,
+        requester_org=RequesterOrg.HOST,
+        platform=tenant.platform,
+        external_user_id="user-1",
+        channel_id=channel_id,
+        now=_NOW,
+        billing_exempt="mcp-internal-caller",
+    )
+    assert admission.budget_channel_id == budgeted, "the key's channel, else none as on Claude"
 
 
 @pytest.mark.parametrize("platform", ["discord", "slack", "teams"])

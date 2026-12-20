@@ -85,11 +85,13 @@ async def test_cross_tenant_find_environment_returns_own_only(
     )
     client = build_fake_anthropic_http(router.dispatch)
 
-    own = await find_environment_by_daimon_tag(client, tenant_id=result_a.tenant_id, name="default")
+    own = await find_environment_by_daimon_tag(
+        client, tenant_id=result_a.tenant_id, name="default", agent_id=None
+    )
     assert own is not None and own.id == "env_a", "tenant A must see its own environment"
 
     cross = await find_environment_by_daimon_tag(
-        client, tenant_id=result_b.tenant_id, name="default"
+        client, tenant_id=result_b.tenant_id, name="default", agent_id=None
     )
     assert cross is None, (
         "tenant B must not see tenant A's environment — the same daimon_tenant "

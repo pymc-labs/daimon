@@ -40,3 +40,18 @@ def test_sandbox_usd_when_markup_is_two_then_the_hours_cost_the_rate() -> None:
     )  # fmt: skip
     usd = item._sandbox_usd(deps, cast(Any, running), _AT + timedelta(hours=2))  # pyright: ignore[reportPrivateUsage]
     assert usd == 6.0
+
+
+def test_estimate_when_a_harness_arm_is_priced_then_its_catalog_price_counts() -> None:
+    from daimon.core.pricing import ProviderPrice
+
+    arm = Arm(id="a", label="A", kind="live", live=LiveArm(backend="harness", model="gw/m"))
+    price = ProviderPrice(provider="selfhosted", model="gw/m", checked_on=_AT.date(),
+                          input=Decimal(1), output=Decimal(2), cache_read=Decimal(1))  # fmt: skip
+    (agent,) = [
+        line for line in estimate_run(
+            [eval_case({})], [arm], 1, [], prior={}, simulator_model=None,
+            sandbox_rate_usd_per_hour=0.0, at=_AT, harness={"gw/m": price},
+        ).lines if line.category == "agent"
+    ]  # fmt: skip
+    assert agent.expected_usd == 0.066, "60k input and 3k output at the catalog price"

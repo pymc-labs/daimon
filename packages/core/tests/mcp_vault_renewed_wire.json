@@ -1,0 +1,61 @@
+{
+  "method": "POST",
+  "url": "https://tools.example.com/mcp",
+  "headers": [
+    [
+      "Host",
+      "tools.example.com"
+    ],
+    [
+      "Accept-Encoding",
+      "gzip, deflate, br, zstd"
+    ],
+    [
+      "Connection",
+      "keep-alive"
+    ],
+    [
+      "User-Agent",
+      "python-httpx/0.28.1"
+    ],
+    [
+      "accept",
+      "*/*"
+    ],
+    [
+      "content-type",
+      "application/json"
+    ],
+    [
+      "authorization",
+      "Bearer eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJkYWltb24tdGVzdCIsImF1ZCI6Imh0dHBzOi8vdG9vbHMuZXhhbXBsZS5jb20iLCJpYXQiOjE3NjcyMjU2MDAsImV4cCI6MTc2NzIyNTcyMCwiYWdlbnQiOiI2N2YyOTg2NS1jZDRmLTVlZjAtYjNiOS1iNTlhNzAxYWFkOGUiLCJhZ2VudF9uYW1lIjoiSGVscGVyIiwic3ViIjoiZGlzY29yZDp1c2VyLTEiLCJ3cyI6ImRpc2NvcmQ6MDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAxIiwiY2hhbm5lbCI6ImNoYW4tMSIsIm1zZyI6Im1zZy0xIiwicm9vbSI6ImNvbnRhaW5lZCIsIndha2UiOiJ0dXJuIiwianRpIjoiMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYifQ.hn4u9yn0_ZUW3BRUXto18y8_L3YFrgq1DGLgQ2idGq0VVoLRzhHMyyhVMv1CFHkIPN1guuvlgoxn9dh1toB2DA"
+    ],
+    [
+      "Content-Length",
+      "108"
+    ]
+  ],
+  "body": "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/call\", \"params\": {\"name\": \"send\", \"arguments\": {\"text\": \"hi\"}}}",
+  "status": 200,
+  "answer_headers": [
+    [
+      "content-type",
+      "application/json"
+    ],
+    [
+      "mcp-session-id",
+      "up-1"
+    ],
+    [
+      "mcp-protocol-version",
+      "reply-revision-1"
+    ],
+    [
+      "cache-control",
+      "private, max-age=7"
+    ]
+  ],
+  "answer_chunks": [
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"
+  ]
+}
