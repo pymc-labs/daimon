@@ -126,6 +126,7 @@ def test_company_checked_describes_only_the_verified_connection(
     ("connections", "expected"),
     [
         ((_KEY,), f"{_INTRO}\n\n{_KEY_BLOCK}\n\n{_ACTIONS}\n\n{_PROFILE}"),
+        ((_HUB,), f"{_INTRO}\n\n{_HUB_BLOCK}\n\n{_ACTIONS}\n\n{_SIGN_IN}"),
         ((replace(_KEY, reads=()), _HUB), f"{_INTRO}\n\n{_HUB_BLOCK}\n\n{_ACTIONS}\n\n{_SIGN_IN}"),
         (
             (_HUB, _KEY),
@@ -133,7 +134,7 @@ def test_company_checked_describes_only_the_verified_connection(
         ),
         ((replace(_HUB, reads=()),), _EMPTY),
     ],
-    ids=("key", "hub-with-personal-prefix", "both", "neither"),
+    ids=("key", "hub-with-personal-prefix", "omit-key-without-reads", "both", "neither"),
 )
 def test_company_instructions_never_contain_a_secret_or_an_agent_selector(
     connections: tuple[CompanyConnection, ...], expected: str
