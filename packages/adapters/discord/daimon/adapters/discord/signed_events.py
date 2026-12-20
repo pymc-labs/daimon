@@ -11,16 +11,16 @@ from typing import TYPE_CHECKING, Literal, Protocol, cast
 from uuid import UUID
 
 from daimon.core.audience_facts import PUBLIC_THREAD_TYPES, is_client_name
-from daimon.core.signed_contents import (
-    ScanFacts,
-    is_canonical_id,
-    preview_features,
-)
 from daimon.core.signed_contents import COSMETIC_CHANNEL_FLAGS as _COSMETIC_FLAGS
 from daimon.core.signed_contents import PERMISSION_MASK as _PERMISSION_MASK
 from daimon.core.signed_contents import ROLE_PERMISSION_MASK as _ROLE_PERMISSION_MASK
 from daimon.core.signed_contents import ROOM_TYPES as _ROOM_TYPES
 from daimon.core.signed_contents import THREAD_PARENT_TYPES as _THREAD_PARENTS
+from daimon.core.signed_contents import (
+    ScanFacts,
+    is_canonical_id,
+    preview_features,
+)
 
 from discord import ActivityType, EntitlementType, MessageType, utils
 

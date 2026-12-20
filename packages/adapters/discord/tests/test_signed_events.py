@@ -9762,7 +9762,7 @@ def test_classifier_matches_signed_normalization_rules():
     assert signed_events._PERMISSION_MASK == signed_contents.PERMISSION_MASK == 66568
     assert signed_events._ROLE_PERMISSION_MASK == signed_contents.ROLE_PERMISSION_MASK == 66600
     assert signed_events._ROOM_TYPES == signed_contents.ROOM_TYPES == {0, 2, 5, 13, 15, 16}
-    assert signed_contents.SIGNED_ROOM_TYPES == {0, 5, 15, 16}
+    assert {0, 5, 15, 16} == signed_contents.SIGNED_ROOM_TYPES
     assert (
         signed_events._THREAD_PARENTS
         == audience_rest.THREAD_PARENT_TYPES
