@@ -249,6 +249,7 @@ jobs:
           NOTEBOOK_CHANGED: ${{ steps.plan.outputs.notebook_image }}
           REPORT_CHANGED: ${{ steps.plan.outputs.report_image }}
           HARNESS_CHANGED: ${{ steps.plan.outputs.harness_image }}
+          PLAN_BASE: ${{ steps.plan.outputs.base }}
           HARNESS_VM: ${{ steps.harness_vm.outputs.vm }}
           VM_PREFIX: ${{ vars.GCP_AR_REPO }}
           RUN_TAG: deploy-${{ github.run_id }}-${{ github.run_attempt }}
@@ -336,6 +337,13 @@ jobs:
           select_image daimon daimon "$DAIMON_DIGEST" "$DAIMON_CHANGED" "$VM_PREFIX-workers" daimon-image
           select_image notebook notebook-host "$NOTEBOOK_DIGEST" "$NOTEBOOK_CHANGED" "$VM_PREFIX-notebook" notebook-image
           select_image report report-host "$REPORT_DIGEST" "$REPORT_CHANGED" "$VM_PREFIX-notebook" report-image
+          # A harness VM that missed a deploy (stopped at the time) is behind the plan's
+          # base, so it takes this SHA's harness whatever the plan says.
+          if [ -n "$HARNESS_VM" ] && [ "$HARNESS_CHANGED" != true ]; then
+            took=$(gcloud compute instances describe "$HARNESS_VM" --zone "$ZONE" \
+              --format='value(metadata.items.extract(deployed-sha).flatten())' || true)
+            [ -n "$PLAN_BASE" ] && [ "$took" = "$PLAN_BASE" ] || HARNESS_CHANGED=true
+          fi
           [ -z "$HARNESS_VM" ] || select_image harness daimon-harness "" "$HARNESS_CHANGED" "$HARNESS_VM" harness-image
           echo "prebuilt=true" >> "$GITHUB_OUTPUT"
 
@@ -1144,6 +1152,7 @@ jobs:
           if [ -n "$HARNESS_IMAGE" ]; then
             harness="$(pinned_reference "$HARNESS_IMAGE")"
             record "$VM_PREFIX-harness" harness-image "$harness"
+            record "$VM_PREFIX-harness" deployed-sha "${{ inputs.sha }}"
             echo "harness=$harness" >> "$GITHUB_OUTPUT"
           fi
           # Last: the next main deploy refreshes what changed since this commit.

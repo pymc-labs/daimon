@@ -597,9 +597,10 @@ def test_deploy_plan_falls_back_to_a_full_deploy(
         f'case "$1" in cat-file) exit {0 if have else 1} ;; fetch) exit {0 if fetch else 1} ;; esac\n',
     )
     _executable(bin_dir / "python3", 'printf "%s\\n" "$@"\n')
+    output = tmp_path / "outputs"
     result = subprocess.run(
         ["bash", str(_ROOT / "scripts/ci/deploy_plan.sh"), "vm", "zone"],
-        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(output)},
         capture_output=True,
         text=True,
         check=False,
@@ -608,6 +609,7 @@ def test_deploy_plan_falls_back_to_a_full_deploy(
     *notice, script, mode, flag, passed = result.stdout.splitlines()
     assert [script, mode, flag, passed] == ["scripts/ci/plan.py", "deploy", "--base", base]
     assert bool(notice) is not bool(base)
+    assert output.read_text() == f"base={base}\n", "deploy.yml checks the harness VM against it"
 
 
 #: Test folders no CI job runs, and why. Each folder that holds a test module is found from

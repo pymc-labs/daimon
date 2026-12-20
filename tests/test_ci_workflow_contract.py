@@ -755,31 +755,44 @@ def test_the_harness_runs_only_on_a_running_vm_at_a_sha_that_has_it(
     assert (output.read_text() if output.exists() else "") == (f"vm={vm}\n" if vm else "")
 
 
+_PLAN_BASE = "a" * 40
+
+
 @pytest.mark.parametrize(
-    ("environment", "selective", "harness_vm", "digest", "changed", "expected"),
+    ("environment", "selective", "harness_vm", "digest", "changed", "took", "expected"),
     [
-        # Main CI: the VM's image when unchanged, else a build under a run tag.
-        ("staging", True, "env-daimon-harness", "", False, {
+        # Main CI: the VM's image when unchanged since the commit the VM last took, else a
+        # build under a run tag.
+        ("staging", True, "env-daimon-harness", "", False, _PLAN_BASE, {
             "harness": "example.test/test-project/images/daimon-harness@sha256:" + "8" * 64,
             "build_harness": "false",
         }),
-        ("staging", True, "env-daimon-harness", "", True, {
+        ("staging", True, "env-daimon-harness", "", True, _PLAN_BASE, {
             "harness": f"example.test/test-project/images/daimon-harness:{_RUN_TAG}",
             "build_harness": "true",
         }),
-        ("staging", False, "env-daimon-harness", "", False, {
+        # A VM that was stopped through a deploy is behind: its recorded image is stale.
+        ("staging", True, "env-daimon-harness", "", False, "b" * 40, {
             "harness": f"example.test/test-project/images/daimon-harness:{_RUN_TAG}",
             "build_harness": "true",
         }),
-        ("production", False, "env-daimon-harness", _HARNESS, False, {
+        ("staging", True, "env-daimon-harness", "", False, "", {
+            "harness": f"example.test/test-project/images/daimon-harness:{_RUN_TAG}",
+            "build_harness": "true",
+        }),
+        ("staging", False, "env-daimon-harness", "", False, _PLAN_BASE, {
+            "harness": f"example.test/test-project/images/daimon-harness:{_RUN_TAG}",
+            "build_harness": "true",
+        }),
+        ("production", False, "env-daimon-harness", _HARNESS, False, _PLAN_BASE, {
             "harness": f"example.test/test-project/images/daimon-harness@{_HARNESS}",
             "build_harness": "false",
         }),
         # No soaked harness, or no VM: the harness is left as it is.
-        ("production", False, "env-daimon-harness", "", False, {}),
-        ("production", False, "", _HARNESS, False, {}),
-        ("staging", True, "", "", True, {}),
-        ("staging", False, "", "", False, {}),
+        ("production", False, "env-daimon-harness", "", False, _PLAN_BASE, {}),
+        ("production", False, "", _HARNESS, False, _PLAN_BASE, {}),
+        ("staging", True, "", "", True, _PLAN_BASE, {}),
+        ("staging", False, "", "", False, _PLAN_BASE, {}),
     ],
 )  # fmt: skip
 def test_harness_image_selection(
@@ -789,6 +802,7 @@ def test_harness_image_selection(
     harness_vm: str,
     digest: str,
     changed: bool,
+    took: str,
     expected: dict[str, str],
 ) -> None:
     script = next(step["run"] for step in _deploy_steps() if step.get("id") == "images")
@@ -803,6 +817,7 @@ def test_harness_image_selection(
     fake = (
         "crane() { :; }\n"
         f'gcloud() {{ case "$*" in *"extract(harness-image)"*) echo "{recorded}" ;; '
+        f'*"extract(deployed-sha)"*) echo "{took}" ;; '
         '*extract*) ;; *images\\ describe*) echo "${5#*@}" ;; esac; }\n'
     )
     promote = environment == "production"
@@ -821,6 +836,7 @@ def test_harness_image_selection(
         "HARNESS_DIGEST": digest,
         "HARNESS_CHANGED": str(changed).lower(),
         "HARNESS_VM": harness_vm,
+        "PLAN_BASE": _PLAN_BASE if selective else "",
     }
     result = subprocess.run(
         ["bash", "-e", "-o", "pipefail", "-c", fake + script],
@@ -907,6 +923,7 @@ def test_boot_digests_write_only_the_deploy_owned_keys() -> None:
         "report-image",
         "harness-image",
         "deployed-sha",
+        "deployed-sha",
     ]
 
 
@@ -958,6 +975,8 @@ def test_boot_digests_script_records_full_digest_references(
     assert written.pop(("env-daimon-workers", "deployed-sha")) == sha
     recorded_harness = written.pop(("env-daimon-harness", "harness-image"), "")
     assert bool(recorded_harness) is harness
+    # The harness VM records the commit it took, so one stopped through a deploy is rebuilt.
+    assert written.pop(("env-daimon-harness", "deployed-sha"), "") == (sha if harness else "")
     assert set(written) == {
         ("env-daimon-workers", "daimon-image"),
         ("env-daimon-notebook", "notebook-image"),
