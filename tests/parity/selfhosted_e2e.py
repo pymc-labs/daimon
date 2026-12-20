@@ -211,6 +211,7 @@ class E2E:
         files: Sequence[WorkspaceFile] = (),
         thread: str = THREAD,
         origin: bool = True,
+        lifecycle: RecordingLifecycle | None = None,
     ) -> Reply:
         """The person's message in `thread` through admission, the session and the turn; its
         reply. `confirm` decides approvals; `files` go into the workspace. Unless the caller opened
@@ -238,7 +239,8 @@ class E2E:
             reuse_existing=True,
         )
         self.steering = steering.begin()
-        lifecycle = RecordingLifecycle()
+        if lifecycle is None:
+            lifecycle = RecordingLifecycle()
         admission = prepared.admission
         registered = turn_origin(
             self.sessionmaker,
