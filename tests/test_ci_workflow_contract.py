@@ -582,7 +582,9 @@ _HARNESS = "sha256:" + "9" * 64
 
 
 #: What gcloud prints for a tag that does not exist.
-_NOT_FOUND = 'echo "ERROR: (gcloud.artifacts.docker.images.describe) Image not found." >&2; return 1'
+_NOT_FOUND = (
+    'echo "ERROR: (gcloud.artifacts.docker.images.describe) Image not found." >&2; return 1'
+)
 _ALL = ("daimon", "notebook-host", "report-host")
 
 
