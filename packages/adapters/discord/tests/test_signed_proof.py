@@ -122,18 +122,26 @@ class Installation:
         return generation
 
     async def confirm(self, generation):
-        async def read():
+        async def confirmation_committed():
             row = await self.evidence()
             return row if row and row.generation == generation and row.confirmed_at else None
 
-        return await self.wait_for(read)
+        return await self.wait_for(confirmation_committed)
 
     async def withdrawn(self):
-        async def read():
+        async def withdrawal_committed():
             row = await self.evidence()
             return row if row and row.confirmed_at is None else None
 
-        return await self.wait_for(read)
+        return await self.wait_for(withdrawal_committed)
+
+    async def several_passes(self):
+        passes = self.passes
+
+        async def worker_passes():
+            return self.passes >= passes + 5
+
+        await self.wait_for(worker_passes)
 
     async def switch(self, value):
         async with self.sessions.begin() as session:
@@ -624,11 +632,14 @@ async def test_report_cannot_restore_failed_ownership(installation):
     case.handle.ownership_probe_failed()
     assert (await case.withdrawn()).certification == initial.certification
     case.handle.verified_owner_key = case.handle.owner_key
+    before = len(case.sql)
     case.handle._emit_report()
     await case.applied()
-    assert case.handle.take_ready_allocation(fake.GUILD, TENANT) is None, (
+    await case.several_passes()
+    assert not any("nextval" in statement for statement in case.sql[before:]), (
         "a complete healthy report cannot restore failed ownership"
     )
+    assert case.handle.take_ready_allocation(fake.GUILD, TENANT) is None
     case.handle.ownership_restored()
     assert (await case.take()).allocation.k > initial.certification
 
@@ -803,10 +814,14 @@ async def test_ticket_callback_identity_and_abandonment(installation, monkeypatc
 
     monkeypatch.setattr(inbox, "offer", mismatch)
     ticket = await case.take()
+    before = len(case.sql)
     await case.publish(ticket)
     await case.applied()
+    await case.several_passes()
     assert delivered == [ticket], "the parsed reservation was handed over by the ordinary publisher"
-    assert case.driver._guilds[TENANT].candidate is None, "publication cannot borrow the exact take"
+    assert not any("REPEATABLE READ" in statement for statement in case.sql[before:]), (
+        "publication cannot borrow the exact take"
+    )
     assert case.driver._projections == {}, "an unmatched ticket supplies no projection"
 
 
@@ -907,12 +922,7 @@ async def test_lost_worker_cannot_recover_from_healthy_reports(installation, mon
     after_loss = len(case.sql)
     case.handle._emit_report()
     await case.advance(3)
-    passes = case.passes
-
-    async def several_passes():
-        return case.passes >= passes + 3
-
-    await case.wait_for(several_passes)
+    await case.several_passes()
     assert inbox.lost and inbox.requested_report == requests, (
         "healthy service never resets observation loss"
     )
@@ -1010,14 +1020,29 @@ async def test_each_confirmation_boundary_rejects_crossing(installation, monkeyp
         if boundary == "acknowledgement" and case.driver._phase == "grant" and error is None:
             await gate.hold()
 
+    loop = asyncio.get_running_loop()
+    polled = asyncio.Event()
+    drains = []
+    actual_drain = proof.SignedProof._drain
+
+    async def count_drains(driver):
+        if seen_request.is_set():
+            drains.append(None)
+            if len(drains) == 10:
+                loop.call_soon_threadsafe(polled.set)
+        await actual_drain(driver)
+
     monkeypatch.setattr(case.handle, "_report", stop_report)
     monkeypatch.setattr(proof, "grant", pause_write)
     monkeypatch.setattr(proof.SignedProof, "_exit", staticmethod(pause_exit))
+    monkeypatch.setattr(proof.SignedProof, "_drain", count_drains)
     ticket = await case.take()
     await case.publish(ticket)
     if boundary == "report":
         async with asyncio.timeout(3):
             await seen_request.wait()
+            # The worker keeps polling with an empty queue while the report is withheld.
+            await polled.wait()
         assert grant_attempts == [], (
             "an empty FIFO cannot acknowledge the requested post-clock report"
         )
