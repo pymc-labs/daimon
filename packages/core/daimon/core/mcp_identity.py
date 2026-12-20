@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Final, Literal, cast, get_args
 import jwt as pyjwt
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from daimon.core.erasure_wire import erasure_body
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url, same_ascii_mcp_url
 from daimon.core.stores.domain import ContinuationReason, TurnOriginRow
@@ -40,10 +41,11 @@ from daimon.core.turn_origin import origin_place
 from daimon_door import Document, Read, digest, document_text, key_id
 
 if TYPE_CHECKING:
-    from daimon.core.config import DoorServer, McpIdentitySettings
+    from daimon.core.config import DoorServer, McpIdentitySettings, Settings
     from daimon.core.fire.subject import RoutineFacts
     from daimon.core.signed_room import SignedRoom
     from daimon.core.stores.domain import WatchRow
+    from daimon.core.stores.erasure_work import ErasureWorkRow
 
 #: Relay path under the app root; the server's configured name follows it.
 RELAY_PATH: Final = "/mcp-identity"
@@ -813,7 +815,50 @@ class IdentitySigner:
                 digest(jti),
             )
 
+        def encode_erasure(
+            *, settings: Settings, work: ErasureWorkRow, now: datetime
+        ) -> tuple[str, str | None, str, bytes]:
+            from daimon.core.door_registration import erasure_destination
+
+            destination = erasure_destination(settings, work=work)
+            if not isinstance(destination, tuple):
+                raise ReservedAudience(destination) from None
+            door, target = destination
+            if (
+                door.name not in door_names
+                # The same name can be attached to a replacement declaration.
+                or door not in doors
+            ):
+                raise ReservedAudience("registration_conflict")
+            body = erasure_body(
+                work.op,
+                account_id=work.account_id,
+                workspace=work.workspace,
+                server=work.server,
+                issuer=work.issuer,
+                origin=work.origin,
+            )
+            issued = int(now.timestamp())
+            payload: dict[str, str | int] = {
+                "iss": door.issuer,
+                "aud": door.audience,
+                "iat": issued,
+                "exp": issued + int(TOKEN_TTL.total_seconds()),
+                "jti": uuid.uuid4().hex,
+                "purpose": "erasure",
+                "op": work.op,
+                "body_sha": digest(body.decode("utf-8")),
+            }
+            token = pyjwt.encode(
+                payload,
+                key,
+                algorithm="EdDSA",
+                headers={"kid": key_id(key.public_key()), "typ": "JWT"},
+            )
+            return target, door.ca_certificate, token, body
+
         self.door_token = encode_door
+        self.erasure_request = encode_erasure
         self._encode = encode
         self._door_names = door_names
         self._ttl = ttl

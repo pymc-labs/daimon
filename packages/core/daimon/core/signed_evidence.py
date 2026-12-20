@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import re
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timedelta
@@ -12,6 +12,7 @@ from typing import Final, Literal, TypeGuard, cast
 from uuid import UUID
 
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.audience_facts import PUBLIC_THREAD_TYPES
 from daimon.core.call_place import CallPlace
 from daimon.core.channel_visibility import (
     DISCORD_ADMINISTRATOR,
@@ -34,7 +35,15 @@ from daimon.core.place_decision import (
     is_receiver_tool_restricted,
     room_maps,
 )
-from daimon.core.signed_contents import signed_contents
+from daimon.core.signed_contents import (
+    AGE_ROOM_TYPES,
+    THREAD_PARENT_TYPES,
+    ScanFacts,
+    decode_scan_facts,
+    is_canonical_id,
+    signed_contents,
+    signed_room_allowed,
+)
 from daimon.core.spaces import WORKSPACE, signed_room_of, spaces_of
 from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
@@ -128,8 +137,6 @@ _PROOF_REASONS: Final[Mapping[ProofReadRefusal, EvidenceReason]] = {
     ProofReadRefusal.REPLACED: "synchronizing",
     ProofReadRefusal.EXPIRED: "unavailable",
 }
-_PARENT_TYPES: Final = {10: frozenset({5}), 11: frozenset({0, 15, 16})}
-_ROOM_TYPES: Final = frozenset({0, 2, 5, 13, 15, 16})
 
 
 def _monotonic() -> float:
@@ -144,24 +151,24 @@ def _clean_transaction(session: AsyncSession) -> bool:
     )
 
 
-def _discord_id(value: object) -> TypeGuard[str]:
-    return isinstance(value, str) and re.fullmatch(r"[1-9][0-9]*", value) is not None
-
-
 def _operation_field(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and bool(value) and value == value.strip()
 
 
 def _viewer_ids(value: object) -> bool:
     return isinstance(value, frozenset) and all(
-        _discord_id(viewer) for viewer in cast("frozenset[object]", value)
+        is_canonical_id(viewer) for viewer in cast("frozenset[object]", value)
     )
 
 
-def _contents_digest(raw: RawFacts, rows: Sequence[StoredChannelFact], proof: StoredProof) -> bytes:
-    return sha256(
-        signed_contents(raw, rows, bot_user_id=proof.bot_user_id, categories=dict(proof.categories))
+def _contents_digest(
+    raw: RawFacts, rows: Sequence[StoredChannelFact], proof: StoredProof
+) -> tuple[ScanFacts, bytes]:
+    facts = decode_scan_facts(json.loads(proof.scan_facts_json), raw=raw)
+    digest = sha256(
+        signed_contents(raw, rows, bot_user_id=proof.bot_user_id, scan_facts=facts)
     ).digest()
+    return facts, digest
 
 
 def _normalized_members(raw: RawFacts) -> tuple[Member, ...]:
@@ -172,23 +179,35 @@ def _normalized_members(raw: RawFacts) -> tuple[Member, ...]:
 
 
 def _confirmed_history(
-    history: History, *, raw: RawFacts, rows: Sequence[StoredChannelFact]
+    history: History, *, raw: RawFacts, rows: Sequence[StoredChannelFact], scan_facts: ScanFacts
 ) -> History:
     channels = {channel.id: channel for channel in raw.channels}
     ordinary = {row.channel_id: row for row in rows}
     prefix = f"discord:{raw.guild_id}:"
-    confirmed_rooms = {
-        prefix + channel.id
-        for channel in raw.channels
-        if channel.type in _ROOM_TYPES
+    kept_rooms = {
+        key
+        for key in history.rooms
+        if key.startswith(prefix)
+        and (channel := channels.get(key[len(prefix) :])) is not None
+        and channel.type in AGE_ROOM_TYPES
         and (row := ordinary.get(channel.id)) is not None
         and not row.public_thread
+        and signed_room_allowed(
+            channel.id,
+            categories=scan_facts.categories,
+            room_nsfw=scan_facts.room_nsfw,
+            category_nsfw=scan_facts.category_nsfw,
+        )
     }
-    kept_rooms = confirmed_rooms.intersection(history.rooms)
+    closed_threads = set(history.closed_threads) | {
+        prefix + thread_id for thread_id in scan_facts.unknown_threads
+    }
     kept_threads: set[str] = set()
     for key in history.open_threads:
-        channel = channels.get(key.removeprefix(prefix))
-        if channel is None or channel.type not in _PARENT_TYPES or channel.parent_id is None:
+        if not key.startswith(prefix) or key in closed_threads:
+            continue
+        channel = channels.get(key[len(prefix) :])
+        if channel is None or channel.type not in PUBLIC_THREAD_TYPES or channel.parent_id is None:
             continue
         row = ordinary.get(channel.id)
         parent_id = channel.parent_id
@@ -197,14 +216,13 @@ def _confirmed_history(
             and row.public_thread
             and row.parent_id == parent_id
             and prefix + parent_id in kept_rooms
-            and channels[parent_id].type in _PARENT_TYPES[channel.type]
+            and channels[parent_id].type in THREAD_PARENT_TYPES[channel.type]
         ):
             kept_threads.add(key)
+    closed_threads.update(set(history.open_threads) - kept_threads)
     return History(
         rooms=tuple(sorted(kept_rooms)),
-        closed_threads=tuple(
-            sorted(set(history.closed_threads) | (set(history.open_threads) - kept_threads))
-        ),
+        closed_threads=tuple(sorted(closed_threads)),
         open_threads=tuple(sorted(kept_threads)),
     )
 
@@ -255,9 +273,9 @@ async def signed_evidence_in(
         return EvidenceRefused("invalid")
     asker_id, parent_id, thread_id = caller.asker_user_id, caller.room_id, caller.thread_id
     if (
-        not _discord_id(asker_id)
-        or not _discord_id(parent_id)
-        or not _discord_id(thread_id)
+        not is_canonical_id(asker_id)
+        or not is_canonical_id(parent_id)
+        or not is_canonical_id(thread_id)
         or parent_id == thread_id
     ):
         return EvidenceRefused("invalid")
@@ -290,7 +308,7 @@ async def signed_evidence_in(
             or tenant.id != tenant_id
             or tenant.platform != "discord"
             or tenant.archived_at is not None
-            or not _discord_id(tenant.external_id)
+            or not is_canonical_id(tenant.external_id)
             or derive_tenant_uuid(platform="discord", workspace_id=tenant.external_id) != tenant_id
         ):
             return EvidenceRefused("invalid")
@@ -316,6 +334,7 @@ async def signed_evidence_in(
         proof = None
     pending = proof is None
     valid_until = None
+    facts = None
     if proof is not None:
         if not proof.scan_started_at <= proof.confirmed_at <= checked_at:
             return EvidenceRefused("invalid")
@@ -328,13 +347,14 @@ async def signed_evidence_in(
         if checked_at >= valid_until:
             return EvidenceRefused("unavailable")
         try:
-            digest = await asyncio.to_thread(_contents_digest, raw.facts, rows, proof)
-        except ValueError:
+            facts, digest = await asyncio.to_thread(_contents_digest, raw.facts, rows, proof)
+        except (ValueError, RecursionError):
             return EvidenceRefused("invalid")
         if digest != proof.contents_sha256:
             return EvidenceRefused("invalid")
     elif any(
-        not _discord_id(member.id) or not all(_discord_id(role_id) for role_id in member.role_ids)
+        not is_canonical_id(member.id)
+        or not all(is_canonical_id(role_id) for role_id in member.role_ids)
         for member in raw.facts.members
     ):
         # Without a matching proof the encoder has not validated IDs before normalization.
@@ -351,14 +371,14 @@ async def signed_evidence_in(
     parent, parent_row = channels.get(parent_id), ordinary.get(parent_id)
     if parent is None or parent_row is None or parent_row.public_thread:
         return EvidenceRefused("not_public")
-    if parent.type not in (0, 5, 15, 16):
+    if parent.type not in AGE_ROOM_TYPES:
         return EvidenceRefused("not_public")
     thread, thread_row = channels.get(thread_id), ordinary.get(thread_id)
     thread_type = None
     if thread is not None and thread_row is not None:
         if (
             thread.type not in (10, 11)
-            or parent.type not in _PARENT_TYPES[thread.type]
+            or parent.type not in THREAD_PARENT_TYPES[thread.type]
             or thread.parent_id != parent_id
             or thread_row.parent_id != parent_id
             or not thread_row.public_thread
@@ -377,10 +397,22 @@ async def signed_evidence_in(
     if thread_row is not None and thread_row.narrow != parent_row.narrow:
         return EvidenceRefused("invalid")
     category_id = None
-    if proof is not None:
-        category_id = dict(proof.categories).get(parent_id)
+    if facts is not None:
+        category_id = facts.categories.get(parent_id)
         if category_id is None:
             return EvidenceRefused("uncategorized")
+        if (
+            facts.preview_features
+            or facts.nsfw_level not in {0, 2}
+            or not signed_room_allowed(
+                parent_id,
+                categories=facts.categories,
+                room_nsfw=facts.room_nsfw,
+                category_nsfw=facts.category_nsfw,
+            )
+            or thread_id in facts.unknown_threads
+        ):
+            return EvidenceRefused("policy_denied")
     if thread is None:
         pending = True
 
@@ -466,8 +498,11 @@ async def signed_evidence_in(
     ):
         return EvidenceRefused("audience_changed")
 
-    history = _confirmed_history(calculation.history(), raw=raw.facts, rows=rows)
-    if proof is not None:
+    history = None
+    if proof is not None and facts is not None:
+        history = _confirmed_history(
+            calculation.history(), raw=raw.facts, rows=rows, scan_facts=facts
+        )
         member = members_by_id[proof.bot_user_id]  # the encoder verified the certified bot
         bot = DiscordMember(
             user_id=member.id,
@@ -487,7 +522,7 @@ async def signed_evidence_in(
         return EvidenceRefused("synchronizing")
 
     assert proof is not None and valid_until is not None
-    assert thread_type is not None and category_id is not None
+    assert thread_type is not None and category_id is not None and history is not None
     deadline = sampled_at + (valid_until - checked_at).total_seconds()
     if _monotonic() >= deadline:
         return EvidenceRefused("unavailable")

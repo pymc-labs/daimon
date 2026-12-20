@@ -6754,7 +6754,7 @@ class DiscordSignedEvidence(Base):
                 AND holder_owner_key IS NOT NULL
                 AND bot_user_id IS NOT NULL AND bot_user_id COLLATE "C" ~ '^[1-9][0-9]*$'
                 AND contents_sha256 IS NOT NULL AND octet_length(contents_sha256) = 32
-                AND categories IS NOT NULL AND jsonb_typeof(categories) = 'object'
+                AND scan_facts IS NOT NULL AND jsonb_typeof(scan_facts) = 'object'
                 AND scan_started_at IS NOT NULL AND scan_started_at <= confirmed_at
             )""",
             name="ck_discord_signed_evidence_positive",
@@ -6762,7 +6762,7 @@ class DiscordSignedEvidence(Base):
         CheckConstraint(
             """confirmed_at IS NOT NULL OR (
                 generation IS NULL AND holder_owner_key IS NULL AND bot_user_id IS NULL
-                AND contents_sha256 IS NULL AND categories IS NULL AND scan_started_at IS NULL
+                AND contents_sha256 IS NULL AND scan_facts IS NULL AND scan_started_at IS NULL
             )""",
             name="ck_discord_signed_evidence_tombstone",
         ),
@@ -6774,7 +6774,7 @@ class DiscordSignedEvidence(Base):
     holder_owner_key: Mapped[int | None] = mapped_column(BigInteger)
     bot_user_id: Mapped[str | None]
     contents_sha256: Mapped[bytes | None]
-    categories: Mapped[dict[str, str] | None] = mapped_column(JSONB(none_as_null=True))
+    scan_facts: Mapped[dict[str, object] | None] = mapped_column(JSONB(none_as_null=True))
     scan_started_at: Mapped[datetime | None]
     confirmed_at: Mapped[datetime | None]
 

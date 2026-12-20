@@ -148,12 +148,27 @@ class RestServer:
                 "id": "1",
                 "type": 0,
                 "name": "planning",
+                "parent_id": None,
+                "nsfw": False,
                 "permission_overwrites": rest_internal_only(),
             },
-            {"id": "2", "type": 0, "name": "guest", "permission_overwrites": guest},
+            {
+                "id": "2",
+                "type": 0,
+                "name": "guest",
+                "parent_id": None,
+                "nsfw": False,
+                "permission_overwrites": guest,
+            },
         ]
         self.threads: list[dict[str, Any]] = [
-            {"id": "3", "type": 12, "name": "thread", "parent_id": "1"}
+            {
+                "id": "3",
+                "type": 12,
+                "name": "thread",
+                "parent_id": "1",
+                "thread_metadata": {"archived": False},
+            }
         ]
         self.members: list[dict[str, Any]] = [
             *(rest_member(10 + n, CORE) for n in range(5)),
@@ -171,6 +186,8 @@ class RestServer:
             return {
                 "id": str(self.guild_id),
                 "owner_id": str(self.owner_id),
+                "features": [],
+                "nsfw_level": 0,
                 "roles": [{"id": str(i), "permissions": str(p)} for i, p in self.roles.items()],
             }
         if route == "channels":

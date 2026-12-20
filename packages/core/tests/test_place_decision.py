@@ -273,7 +273,7 @@ async def test_a_room_turn_is_placed_with_every_field_read_in_one_snapshot(
             text("""
             INSERT INTO discord_signed_evidence
                 (tenant_id, certification, generation, holder_owner_key, bot_user_id,
-                 contents_sha256, categories, scan_started_at, confirmed_at)
+                 contents_sha256, scan_facts, scan_started_at, confirmed_at)
             VALUES (:tenant, 1, 1, 2, '3', :digest, '{"10": 20}', :now, :now)
             """),
             {"tenant": world.tenant_id, "digest": bytes(32), "now": NOW},
@@ -284,16 +284,33 @@ async def test_a_room_turn_is_placed_with_every_field_read_in_one_snapshot(
         await writer.execute(
             text("""
             UPDATE discord_signed_evidence
-            SET categories = '{}', scan_started_at = :prior, confirmed_at = :prior
+            SET scan_facts = '{}', scan_started_at = :prior, confirmed_at = :prior
             WHERE tenant_id = :tenant
             """),
             {"tenant": world.tenant_id, "prior": NOW - timedelta(minutes=10)},
         )
     with statements(engine) as expired_sql:
         assert await _decide(committing_sessionmaker, world.turn) == found
-    assert malformed_sql == baseline_sql and expired_sql == baseline_sql
+    async with committing_sessionmaker.begin() as writer:
+        await writer.execute(
+            text("""
+            UPDATE discord_signed_evidence
+            SET scan_facts = CAST(:facts AS jsonb),
+                scan_started_at = :now, confirmed_at = :now
+            WHERE tenant_id = :tenant
+            """),
+            {
+                "tenant": world.tenant_id,
+                "now": NOW,
+                "facts": '{"v":2,"categories":{"10":"20"},"category_nsfw":{"20":false},'
+                '"room_nsfw":{"10":true},"unknown_threads":[],"nsfw_level":0,"preview_features":[]}',
+            },
+        )
+    with statements(engine) as restricted_sql:
+        assert await _decide(committing_sessionmaker, world.turn) == found
+    assert malformed_sql == expired_sql == restricted_sql == baseline_sql
 
-    assert snapshot_seen == [("repeatable read", "on")] * 3
+    assert snapshot_seen == [("repeatable read", "on")] * 4
     assert isinstance(found, Placed), found
     assert (found.classification, found.room_claim) == ("space", "team")
     assert [s.name for s in found.spaces] == [WORKSPACE]

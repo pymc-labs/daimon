@@ -13,6 +13,8 @@ _BUILDERS = {"IdentitySigner", "identity_signer"}
 _RECEIVER_ENTRIES = {
     "door_token",
     "buffer_door_reply",
+    "erasure_request",
+    "exchange_erasure",
     "mint_door_mcp_token",
     "verify_door_mcp_token",
 }
@@ -75,6 +77,9 @@ def test_identity_source_inventory() -> None:
         },
         f"{_CORE}/mcp_vault.py": {("prepare_door_slot_update", "mint_door_mcp_token"): 1},
         f"{_CORE}/door_creation.py": {("install_session_doors", "mint_door_mcp_token"): 1},
+        f"{_CORE}/erasure_fanout.py": {
+            ("exchange_erasure", "erasure_request"): 1,
+        },
     }
 
 
