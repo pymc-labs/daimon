@@ -112,7 +112,7 @@ async def handle_privacy_command(
     4. views.update the modal to the full privacy main view.
 
     Called from app.on_request as a _spawn background task AFTER the Socket Mode ack.
-    Client resolution, deletion reads and modal delivery have separate boundaries.
+    Catches DaimonError | SlackApiError | SQLAlchemyError at the boundary (S3).
     """
     team_id: str = str(payload.get("team_id") or "")
     user_id: str = str(payload.get("user_id") or "")
@@ -215,7 +215,7 @@ async def handle_privacy_block_action(
       "privacy_slack_disconnect" — delete the slack_user_tokens row, then
                                     best-effort revoke (delete first)
 
-    Catches DaimonError | SlackApiError | SQLAlchemyError at the boundary (S3).
+    Client resolution, deletion reads and modal delivery have separate boundaries.
     """
     team_info: dict[str, Any] = payload.get("team") or {}
     team_id: str = str(team_info.get("id") or "")
