@@ -446,7 +446,7 @@ async def test_identify_read_requires_committed_authority(
                     await writer.execute(PlatformPrincipal.__table__.delete().where(principal))
                 else:
                     changes = {
-                        "wrong-platform": {"platform": "slack"},
+                        "wrong-platform": {"platform": "web"},
                         "changed-external-id": {"external_id": "8"},
                         "foreign-home": {"foreign_home_id": "example"},
                     }
