@@ -517,6 +517,10 @@ async def test_post_clock_report_is_numbered_and_fresh(
         assert not probe.report_received(inbox, 1), (
             "empty FIFO does not acknowledge the failed wake"
         )
+        handle._emit_report()
+        probe.drain(inbox)
+        assert probe.report_received(inbox, failed_request), "the failed request echo was applied"
+        assert_transfers_refused()
     else:
         callbacks.fail_rearm = True
         callbacks.periodic.pop().cancel()
@@ -533,9 +537,9 @@ async def test_post_clock_report_is_numbered_and_fresh(
     callbacks.service()
     assert_transfers_refused()
     probe.drain(inbox)
-    assert probe.processed == applied and probe.report_received(inbox, coalesced), (
-        "current echo applied"
-    )
+    assert probe.processed == applied + (failure == "wake") and probe.report_received(
+        inbox, coalesced
+    ), "current echo applied"
     assert handle.take_ready_allocation(GUILD, TENANT) is not None, "applied service reopens takes"
     assert inbox.reserve_scan(scan), "applied service reopens reservations"
     assert len(callbacks.periodic) == (1 if failure == "wake" else 0), (
