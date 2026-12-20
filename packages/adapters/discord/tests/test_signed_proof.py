@@ -22,7 +22,6 @@ from daimon.adapters.discord.audience_rest import rooms_from_snapshot
 from daimon.adapters.discord.member_sync import tenant_of
 from daimon.adapters.discord.signed_events import CertifiedProjection
 from daimon.core import signed_evidence as evidence_reader
-from daimon.core._models import Space
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.call_place import CallPlace
 from daimon.core.db import read_only_snapshot
@@ -52,7 +51,7 @@ from daimon.core.stores.discord_signed_evidence import (
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.mux_state import database_clock
-from daimon.core.stores.spaces import put_named_spaces, workspace_space_id
+from daimon.core.stores.spaces import put_named_spaces
 from daimon.core.stores.tenants import set_provision_status
 from daimon.core.stores.workspace_members import apply_changes, replace_members
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
@@ -984,15 +983,6 @@ async def _install_reader(case):
     async with case.sessions.begin() as session:
         tenant = await proof.get_tenant(session, TENANT)
         account = await make_account(session, tenant=tenant)
-        session.add(
-            Space(
-                id=workspace_space_id(TENANT),
-                tenant_id=TENANT,
-                kind="workspace",
-                label="workspace",
-            )
-        )
-        await session.flush()
         await set_access_policy(session, tenant_id=TENANT, policy=policy)
         await put_named_spaces(session, tenant_id=TENANT, rooms={"north": ("1",)})
     return CallPlace(
