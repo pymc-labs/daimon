@@ -6,6 +6,8 @@ import asyncio
 import json
 import math
 from asyncio import sleep
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -15,12 +17,14 @@ from weakref import WeakKeyDictionary
 
 from anthropic import AnthropicError, APIStatusError, AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSession
+from asyncpg import TargetServerAttributeNotMatched  # pyright: ignore[reportMissingTypeStubs]
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.anthropic_guard import AnthropicDisabled, require_anthropic
 from daimon.core.authz import build_agent_ref
 from daimon.core.call_place import CallPlace
 from daimon.core.config import DoorServer, Settings
 from daimon.core.db import read_only_snapshot
+from daimon.core.db_transient import is_database_io_failure
 from daimon.core.door_comparison import (
     effective_session_matches,
     installed_read_present,
@@ -79,7 +83,7 @@ from daimon_door import Document, JsonValue, document_text, read_document, stric
 from mux.errors import ProviderError, ScopeViolation
 from mux.state.lease import Lease
 from pydantic import ValidationError
-from sqlalchemy.exc import MultipleResultsFound, SQLAlchemyError
+from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncSession
 
 type ReadRefusalReason = Literal[
@@ -396,6 +400,38 @@ def _check_deadline(now: float, ready_by: float, deadline: float) -> None:
         raise ReadRefused("expired")
 
 
+@asynccontextmanager
+async def _database_io() -> AsyncIterator[None]:
+    try:
+        yield
+    except ReadRefused:
+        raise
+    except ExecutionRefused as refusal:
+        raise ReadRefused(refusal.reason) from None
+    except AdmissionDenied:
+        raise ReadRefused("access") from None
+    except (UnflushedReadState, ValidationError, MultipleResultsFound):
+        raise ReadRefused("invalid") from None
+    except TargetServerAttributeNotMatched:
+        raise ReadRefused("unavailable") from None
+    except Exception as error:
+        if not is_database_io_failure(error):
+            raise
+        raise ReadRefused("unavailable") from None
+
+
+@asynccontextmanager
+async def _readiness(ready_by: float) -> AsyncIterator[None]:
+    timeout = asyncio.timeout_at(ready_by)
+    try:
+        async with timeout:
+            yield
+    except TimeoutError:
+        if timeout.expired():
+            raise ReadRefused("unavailable") from None
+        raise
+
+
 async def decide_read(
     sessions: Sessions,
     *,
@@ -436,208 +472,194 @@ async def decide_read(
     identified = (prior.pin, prior.execution()) if prior is not None else None
     expected_viewers = frozenset(prior.released[1].viewer_ids) if prior is not None else None
     operation = None
-    timeout = asyncio.timeout_at(ready_by)
-    try:
-        async with timeout:
-            while True:
-                _check_deadline(loop.time(), ready_by, ready_by)
-                async with read_only_snapshot(sessions) as db:
-                    facts = await verify_door_mcp_token(
-                        db,
-                        settings=settings,
-                        registration=registration,
-                        token=token,
-                        secret=verifier_secret,
-                        now=await mux_state.database_clock(db),
-                    )
-                    if facts is None:
-                        if phase == "dispatch" and original_facts is None:
-                            raise ReadRefused("credential")
-                        raise ReadRefused("access")
-                    if original_facts is None:
-                        original_facts = facts
-                    elif original_facts != facts:
-                        raise ReadRefused("access")
+    async with _readiness(ready_by):
+        while True:
+            _check_deadline(loop.time(), ready_by, ready_by)
+            async with _database_io(), read_only_snapshot(sessions) as db:
+                facts = await verify_door_mcp_token(
+                    db,
+                    settings=settings,
+                    registration=registration,
+                    token=token,
+                    secret=verifier_secret,
+                    now=await mux_state.database_clock(db),
+                )
+                if facts is None:
+                    if phase == "dispatch" and original_facts is None:
+                        raise ReadRefused("credential")
+                    raise ReadRefused("access")
+                if original_facts is None:
+                    original_facts = facts
+                elif original_facts != facts:
+                    raise ReadRefused("access")
 
-                    if identified is None:
-                        identified = await identify_read(db, facts=original_facts)
-                    pin, original = identified
-                    await _require_empty_release(db, pin)
+                if identified is None:
+                    identified = await identify_read(db, facts=original_facts)
+                pin, original = identified
+                await _require_empty_release(db, pin)
 
-                execution = pin.execution
-                if operation is None:
-                    operation = Operation(
-                        agent=execution.ma_agent_id,
-                        server=registration.name,
-                        server_url=registration.local_url,
-                        tool=tool_name,
-                    )
-                    if prior is not None:
-                        if operation != prior.operation:
+            execution = pin.execution
+            if operation is None:
+                operation = Operation(
+                    agent=execution.ma_agent_id,
+                    server=registration.name,
+                    server_url=registration.local_url,
+                    tool=tool_name,
+                )
+                if prior is not None:
+                    if operation != prior.operation:
+                        raise ReadRefused("access")
+                    operation = prior.operation
+
+            declaration = door_declaration(settings, registration)
+            if (
+                declaration is None
+                or declaration.channel_scoped is not False
+                or execution.agent_name not in declaration.agents
+            ):
+                raise ReadRefused("access")
+            choice = DoorChoice(
+                registration,
+                tuple(name for name, kind in declaration.door.tools if kind == "read"),
+            )
+            if tool_name not in choice.reads:
+                raise ReadRefused("access")
+            _require_installation(settings, original_facts, original)
+
+            saved, session = await _fetch_provider_records(
+                client, pin, declaration, registration, tool_name, original
+            )
+
+            decision = None
+            async with _database_io(), locked_read(
+                sessions,
+                pin=pin,
+                phase=phase,
+                deadline=ready_by,
+                verified_hold=original_facts.authority.hold,
+                read_snapshot=partial(
+                    _read_snapshot,
+                    pin=pin,
+                    original=original,
+                    operation=operation,
+                    expected_viewers=expected_viewers,
+                ),
+            ) as (locked, (candidate, connections)):
+                credential_deadline = await confirm_door_token_in(
+                    locked.outer, settings=settings, facts=original_facts
+                )
+                if credential_deadline is None:
+                    raise ReadRefused("access")
+
+                evidence = (
+                    candidate
+                    if isinstance(candidate, EvidenceRefused)
+                    else await confirm_signed_evidence(locked.outer, candidate=candidate)
+                )
+                if isinstance(evidence, EvidenceRefused):
+                    match evidence.reason:
+                        case "synchronizing":
+                            pass
+                        case "uncategorized" | "invalid" | "unavailable" as reason:
+                            raise ReadRefused(reason)
+                        case _:
                             raise ReadRefused("access")
-                        operation = prior.operation
 
-                declaration = door_declaration(settings, registration)
-                if (
-                    declaration is None
-                    or declaration.channel_scoped is not False
-                    or execution.agent_name not in declaration.agents
+                current = locked.facts
+                snapshot = current.mapping.effective_config
+                if snapshot is None:
+                    raise ReadRefused("invalid")
+                if not ordinary_connections_clear(
+                    session, saved, choice, tool_name, connections
                 ):
                     raise ReadRefused("access")
-                choice = DoorChoice(
-                    registration,
-                    tuple(name for name, kind in declaration.door.tools if kind == "read"),
-                )
-                if tool_name not in choice.reads:
+                if isinstance(evidence, SignedEvidence):
+                    require_current_permission(current.origin, evidence, saved)
+                if not operator_permits_door_read(
+                    settings.tool_safety,
+                    server=registration.name,
+                    tool=tool_name,
+                    arguments=admitted_arguments,
+                ) or not relay_scope_clear(settings, snapshot, saved, session):
                     raise ReadRefused("access")
-                _require_installation(settings, original_facts, original)
 
-                saved, session = await _fetch_provider_records(
-                    client, pin, declaration, registration, tool_name, original
-                )
-
-                decision = None
-                async with locked_read(
-                    sessions,
-                    pin=pin,
-                    phase=phase,
-                    deadline=ready_by,
-                    verified_hold=original_facts.authority.hold,
-                    read_snapshot=partial(
-                        _read_snapshot,
-                        pin=pin,
-                        original=original,
-                        operation=operation,
-                        expected_viewers=expected_viewers,
-                    ),
-                ) as (locked, (candidate, connections)):
-                    credential_deadline = await confirm_door_token_in(
-                        locked.outer, settings=settings, facts=original_facts
-                    )
-                    if credential_deadline is None:
-                        raise ReadRefused("access")
-
-                    evidence = (
-                        candidate
-                        if isinstance(candidate, EvidenceRefused)
-                        else await confirm_signed_evidence(locked.outer, candidate=candidate)
-                    )
-                    if isinstance(evidence, EvidenceRefused):
-                        match evidence.reason:
-                            case "synchronizing":
-                                pass
-                            case "uncategorized" | "invalid" | "unavailable" as reason:
-                                raise ReadRefused(reason)
-                            case _:
-                                raise ReadRefused("access")
-
-                    current = locked.facts
-                    snapshot = current.mapping.effective_config
-                    if snapshot is None:
-                        raise ReadRefused("invalid")
-                    if not ordinary_connections_clear(
-                        session, saved, choice, tool_name, connections
+                if isinstance(evidence, SignedEvidence):
+                    if not seals_match(
+                        original_facts.authority,
+                        current.mapping,
+                        session.metadata,
+                        evidence.policy,
+                        execution.parent_id,
+                        execution.thread_id,
+                    ) or not memory_access_permitted(
+                        current.origin,
+                        snapshot,
+                        session,
+                        evidence,
+                        build_agent_ref(
+                            saved.name, saved.metadata, current.origin.responder_name
+                        ),
+                        original_facts.authority.seal_ids,
                     ):
                         raise ReadRefused("access")
-                    if isinstance(evidence, SignedEvidence):
-                        require_current_permission(current.origin, evidence, saved)
-                    if not operator_permits_door_read(
-                        settings.tool_safety,
-                        server=registration.name,
-                        tool=tool_name,
-                        arguments=admitted_arguments,
-                    ) or not relay_scope_clear(settings, snapshot, saved, session):
-                        raise ReadRefused("access")
 
-                    if isinstance(evidence, SignedEvidence):
-                        if not seals_match(
-                            original_facts.authority,
-                            current.mapping,
-                            session.metadata,
-                            evidence.policy,
-                            execution.parent_id,
-                            execution.thread_id,
-                        ) or not memory_access_permitted(
-                            current.origin,
-                            snapshot,
-                            session,
+                    origin_deadline = (
+                        current.sampled_at
+                        + (current.origin.expires_at - current.checked_at).total_seconds()
+                    )
+                    lease_deadline = (
+                        current.sampled_at
+                        + (current.lease.expires_at - current.checked_at).total_seconds()
+                        - 30.0
+                    )
+                    deadline = min(
+                        ready_by,
+                        credential_deadline,
+                        evidence.deadline,
+                        origin_deadline,
+                        lease_deadline,
+                    )
+                    if prior is None:
+                        decision = _dispatch_record(
+                            pin,
+                            original,
+                            original_facts,
+                            operation,
+                            arguments_json,
+                            registration,
                             evidence,
-                            build_agent_ref(
-                                saved.name, saved.metadata, current.origin.responder_name
-                            ),
-                            original_facts.authority.seal_ids,
-                        ):
-                            raise ReadRefused("access")
-
-                        origin_deadline = (
-                            current.sampled_at
-                            + (current.origin.expires_at - current.checked_at).total_seconds()
+                            deadline,
                         )
-                        lease_deadline = (
-                            current.sampled_at
-                            + (current.lease.expires_at - current.checked_at).total_seconds()
-                            - 30.0
-                        )
-                        deadline = min(
-                            ready_by,
-                            credential_deadline,
-                            evidence.deadline,
-                            origin_deadline,
-                            lease_deadline,
-                        )
-                        if prior is None:
-                            decision = _dispatch_record(
-                                pin,
-                                original,
-                                original_facts,
-                                operation,
-                                arguments_json,
-                                registration,
-                                evidence,
-                                deadline,
-                            )
-                        else:
-                            _require_matching_release(prior, evidence, registration, operation)
-                            decision = replace(prior, phase="release", deadline=deadline)
+                    else:
+                        _require_matching_release(prior, evidence, registration, operation)
+                        decision = replace(prior, phase="release", deadline=deadline)
 
-                        _check_deadline(loop.time(), ready_by, decision.deadline)
-                        if prior is not None:
-                            revision, release = prior.released
-                            recorded = await record_door_release_in(
-                                locked.outer,
-                                tenant_id=execution.tenant_id,
-                                account_id=execution.account_id,
-                                parent_channel_id=execution.parent_id,
-                                thread_id=execution.thread_id,
-                                stamp=pin.stamp,
-                                release_revision=revision,
-                                release_evidence=release.model_dump(mode="json"),
-                            )
-                            if not recorded:
-                                raise ReadRefused("changed")
-                            _check_deadline(loop.time(), ready_by, decision.deadline)
-
-                if decision is not None:
                     _check_deadline(loop.time(), ready_by, decision.deadline)
-                    issued = object.__new__(ReadDecision)
-                    _issued[issued] = decision
-                    return issued
+                    if prior is not None:
+                        revision, release = prior.released
+                        recorded = await record_door_release_in(
+                            locked.outer,
+                            tenant_id=execution.tenant_id,
+                            account_id=execution.account_id,
+                            parent_channel_id=execution.parent_id,
+                            thread_id=execution.thread_id,
+                            stamp=pin.stamp,
+                            release_revision=revision,
+                            release_evidence=release.model_dump(mode="json"),
+                        )
+                        if not recorded:
+                            raise ReadRefused("changed")
+                        _check_deadline(loop.time(), ready_by, decision.deadline)
 
-                if loop.time() + FACTS_WAIT_POLL_S >= ready_by:
-                    raise ReadRefused("unavailable")
-                await sleep(FACTS_WAIT_POLL_S)
-    except ExecutionRefused as refusal:
-        raise ReadRefused(refusal.reason) from None
-    except AdmissionDenied:
-        raise ReadRefused("access") from None
-    except (UnflushedReadState, ValidationError, MultipleResultsFound):
-        raise ReadRefused("invalid") from None
-    except SQLAlchemyError:
-        raise ReadRefused("unavailable") from None
-    except TimeoutError:
-        if timeout.expired():
-            raise ReadRefused("unavailable") from None
-        raise
+            if decision is not None:
+                _check_deadline(loop.time(), ready_by, decision.deadline)
+                issued = object.__new__(ReadDecision)
+                _issued[issued] = decision
+                return issued
+
+            if loop.time() + FACTS_WAIT_POLL_S >= ready_by:
+                raise ReadRefused("unavailable")
+            await sleep(FACTS_WAIT_POLL_S)
 
 
 def _dispatch_record(

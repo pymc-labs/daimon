@@ -5,11 +5,15 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
+import errno
+import pickle
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import httpx
 import pytest
 from daimon.core._models import McpToken, ThreadLease, ThreadSession, TurnOrigin
@@ -38,7 +42,7 @@ from daimon.core.stores.domain import (
 )
 from daimon.core.stores.tenants import get_tenant
 from daimon.testing.builders import new_thread_session
-from daimon.testing.db import statements
+from daimon.testing.db import build_test_engine, statements
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.ma_models import ma_agent
 from daimon_door import read_document
@@ -50,9 +54,11 @@ from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
 from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
 from mux.testing.isolated_sdk import build_async_anthropic
 from sqlalchemy import event, select, update
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
+from sqlalchemy.pool import NullPool
 
 from .conftest import OriginClock
+from .test_place_decision import _connecting
 from .test_signed_evidence import (
     AGENT,
     ASKER,
@@ -632,9 +638,23 @@ async def test_read_decision_cannot_be_changed_through_its_inputs(api, read_setu
         history=other.history,
         document_bytes=other.document_bytes,
     )
+    class Impostor(api.ReadDecision):
+        def __hash__(self):
+            return hash(dispatch)
+
+        def __eq__(self, other):
+            return other is dispatch
+
     requests = len(setup.script.requests)
     with statements(setup.engine) as sql:
-        for previous in (object.__new__(api.ReadDecision), lookalike):
+        for previous in (
+            object.__new__(api.ReadDecision),
+            lookalike,
+            copy.copy(dispatch),
+            copy.deepcopy(dispatch),
+            pickle.loads(pickle.dumps(dispatch)),
+            object.__new__(Impostor),
+        ):
             await _refused(setup, api, "invalid", previous=previous)
     assert not sql
     assert len(setup.script.requests) == requests
@@ -788,8 +808,7 @@ async def test_read_uses_the_original_invocation_before_waiting(
     monkeypatch.setattr(api, "sleep", publish_and_replace)
     setup.queue()
     setup.queue()
-    with pytest.raises(api.ReadRefused):
-        await setup.read(api)
+    await _refused(setup, api, "invalid")
     assert intervals == [0.5]
     next_dispatch = await setup.read(api)
     assert next_dispatch.pin.stamp.message_id == successor_message
@@ -850,6 +869,7 @@ async def test_read_checks_disposition_before_provider_and_under_lock(
         ("omitted-override", "access"),
         ("bad-override", "access"),
         ("vault", "changed"),
+        ("foreign-tenant", "access"),
         ("grant", "changed"),
         ("agent-version", "changed"),
         ("open", None),
@@ -918,6 +938,8 @@ async def test_read_requires_recorded_and_effective_managed_agents_installation(
         session["agent"]["tools"][0]["configs"][0]["enabled"] = False
     elif case == "vault":
         session["vault_ids"].remove("ordinary")
+    elif case == "foreign-tenant":
+        session["metadata"][MA_METADATA_KEY_TENANT] = str(uuid4())
     elif case == "grant":
         session["metadata"][MA_METADATA_KEY_CHAT_SESSION] = str(uuid4())
     elif case == "agent-version":
@@ -966,11 +988,13 @@ async def test_read_refreshes_provider_records_outside_transactions(
     assert await setup.stored() == (None, None)
 
 
-@pytest.mark.parametrize("changed", [False, True], ids=["diagnostic", "receiver-installation"])
+@pytest.mark.parametrize(
+    "change", ["diagnostic", "receiver-installation", "role", "memory"]
+)
 async def test_read_compares_the_original_mapping_after_provider_retrieval(
     api,
     read_setup,
-    changed,
+    change,
 ):
     setup = read_setup
     paused, resume = asyncio.Event(), asyncio.Event()
@@ -983,10 +1007,14 @@ async def test_read_compares_the_original_mapping_after_provider_retrieval(
 
     async def update_mapping():
         await paused.wait()
-        if changed:
+        if change == "receiver-installation":
             data = setup.snapshot.model_dump(mode="json")
             data["door_mount"]["slots"][0]["credential_id"] = "other-credential"
             await setup.change_mapping(effective_config=data)
+        elif change == "role":
+            await setup.change_origin(role=Role.ADMIN)
+        elif change == "memory":
+            await setup.change_origin(memory_read_only=False)
         else:
             await setup.change_mapping(mutable_fingerprint="other-fingerprint")
         resume.set()
@@ -995,15 +1023,16 @@ async def test_read_compares_the_original_mapping_after_provider_retrieval(
     setup.queue()
     async with asyncio.TaskGroup() as tasks:
         tasks.create_task(update_mapping())
-        if changed:
-            await _refused(setup, api, "changed")
-        else:
+        if change == "diagnostic":
             dispatch = await setup.read(api)
             assert dispatch.execution.mapping.mutable_fingerprint is None
+        else:
+            await _refused(setup, api, "changed")
+    assert await setup.stored() == (None, None)
 
 
 @pytest.mark.parametrize(
-    "case", ["credential", "sign-in", "connector", "saved-server", "deny", "write"]
+    "case", ["credential", "sign-in", "connector", "saved-server", "scoped-relay", "deny", "write"]
 )
 async def test_read_rechecks_ordinary_connections_and_operator_permission(api, read_setup, case):
     from daimon.core._models import AgentMcpCredential, ConnectorToken
@@ -1083,6 +1112,14 @@ async def test_read_rechecks_ordinary_connections_and_operator_permission(api, r
                 "url": dispatch.registration.upstream_url,
             }
         ]
+    elif case == "scoped-relay":
+        saved["mcp_servers"] = [
+            {
+                "type": "url",
+                "name": "new-scoped",
+                "url": "https://app.example/mcp-identity/new-scoped",
+            }
+        ]
     else:
         settings = setup.request["settings"]
         restrictions = (
@@ -1131,6 +1168,9 @@ async def test_read_requires_current_admission_seals_and_memory(api, read_setup,
         session["resources"][0]["access"] = "read_write"
     setup.queue(session=session)
     await _refused(setup, api, "access", previous=dispatch)
+    if case in {"run", "seals"}:
+        setup.queue(session=session)
+        await _refused(setup, api, "access")
     assert await setup.stored() == (None, None)
 
 
@@ -1495,10 +1535,13 @@ async def _read_at_limit(api, read_setup, monkeypatch, limit, expected):
             await writer.execute(update(ThreadLease).values(active=lease.model_dump(mode="json")))
 
     release_phase = limit in {"fresh-release", "write-equality", "commit-equality"}
+    now = 100.0
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
     dispatch = await _dispatch(setup, api) if release_phase else None
     outer = None
-    now = 150.0 if limit == "fresh-release" else 100.0
-    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
+    if limit == "fresh-release":
+        assert dispatch.deadline == 119.0
+        now = 150.0
     if limit == "readiness":
 
         async def take_one_second(request):
@@ -1719,6 +1762,126 @@ async def test_read_release_requires_acknowledged_commit_and_cancellation_cleara
         )
     assert committed and writes == 1
     assert await setup.stored() == expected
+
+
+@pytest.mark.parametrize("phase", ["dispatch", "release"])
+@pytest.mark.parametrize(
+    ("failure_type", "propagate"),
+    [
+        pytest.param(ConnectionRefusedError, False, id="refused"),
+        pytest.param(
+            asyncpg.TargetServerAttributeNotMatched,
+            False,
+            id="no-primary",
+        ),
+        pytest.param(TimeoutError, False, id="early-timeout"),
+        pytest.param(
+            lambda _message: OSError(
+                "Multiple exceptions: "
+                f"[Errno {errno.ECONNREFUSED}] Connect call failed "
+                "('::1', 5432, 0, 0), "
+                f"[Errno {errno.ECONNREFUSED}] Connect call failed "
+                "('127.0.0.1', 5432)"
+            ),
+            False,
+            id="combined-refusal",
+        ),
+        pytest.param(asyncio.CancelledError, True, id="cancel"),
+        pytest.param(RuntimeError, True, id="programming-error"),
+    ],
+)
+async def test_read_checkout_failure(
+    api,
+    read_setup,
+    db_preflight,
+    db_schema,
+    monkeypatch,
+    phase,
+    failure_type,
+    propagate,
+):
+    setup = read_setup
+    previous = await _dispatch(setup, api) if phase == "release" else None
+    requests = list(setup.script.requests)
+    failure = failure_type("injected checkout failure")
+    attempts = 0
+
+    async def connect(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts != 1:
+            pytest.fail("database failure must not retry checkout")
+        raise failure
+
+    async def unexpected_poll(interval):
+        pytest.fail(f"database failure must not poll for {interval}")
+
+    writer = AsyncMock(side_effect=AssertionError("unexpected release write"))
+    monkeypatch.setattr(api, "record_door_release_in", writer)
+    monkeypatch.setattr(api, "sleep", unexpected_poll)
+
+    engine = build_test_engine(db_preflight.url, db_schema, poolclass=NullPool)
+    _connecting(engine, connect)
+    sessions = async_sessionmaker(engine)
+
+    try:
+        with monkeypatch.context() as frozen:
+            frozen.setattr(asyncio.get_running_loop(), "time", lambda: 100.0)
+            assert api.FACTS_WAIT_S > 0
+            with statements(engine) as sql:
+                if propagate:
+                    with pytest.raises(type(failure)) as caught:
+                        await api.decide_read(
+                            sessions, **setup.request, previous=previous
+                        )
+                    assert caught.value is failure
+                else:
+                    with pytest.raises(api.ReadRefused) as refused:
+                        await api.decide_read(
+                            sessions, **setup.request, previous=previous
+                        )
+                    assert refused.value.reason == "unavailable"
+                    assert str(refused.value) == "unavailable"
+            assert not sql
+    finally:
+        await engine.dispose()
+
+    assert attempts == 1
+    assert setup.script.requests == requests
+    writer.assert_not_called()
+    assert not setup.checkouts
+    assert await setup.stored() == (None, None)
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        "signed_evidence_in",
+        "door_connections",
+        "confirm_door_token_in",
+        "confirm_signed_evidence",
+        "record_door_release_in",
+    ],
+)
+async def test_read_refuses_database_failure_under_lock(
+    api, read_setup, monkeypatch, boundary
+):
+    setup = read_setup
+    dispatch = await _dispatch(setup, api)
+    requests = len(setup.script.requests)
+    failure = AsyncMock(side_effect=ConnectionRefusedError("offline"))
+    monkeypatch.setattr(api, boundary, failure)
+
+    async def unexpected_poll(interval):
+        pytest.fail(f"database failure must not poll for {interval}")
+
+    monkeypatch.setattr(api, "sleep", unexpected_poll)
+    setup.queue()
+    await _refused(setup, api, "unavailable", previous=dispatch)
+    failure.assert_awaited_once()
+    assert len(setup.script.requests) == requests + 2
+    assert not setup.checkouts
+    assert await setup.stored() == (None, None)
 
 
 @pytest.mark.parametrize("boundary", ["provider", "evidence", "credential", "write"])
