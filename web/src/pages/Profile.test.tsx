@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { act, render, screen, waitFor, within } from "@testing-library/react"
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { MemoryRouter } from "react-router"
+import { MemoryRouter, Route, Routes, useLocation } from "react-router"
 import { toast } from "sonner"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -9,7 +9,9 @@ import { ConfirmProvider } from "@/components/confirm"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { ApiError, api } from "@/lib/api"
 import type { ConnectedAccount } from "@/lib/types"
-import { type DeletePreview, type Profile, ProfilePage } from "./Profile"
+import { hydrate, useThread } from "@/modules/chat/turns"
+import { type DeletePreview, type DeleteReceipt, type Profile, ProfilePage } from "./Profile"
+import { SignedOut } from "./Status"
 
 vi.mock("@/lib/api", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/lib/api")>(),
@@ -53,6 +55,16 @@ const sameCounts: DeletePreview = {
   workspace_name: "South",
 }
 
+const receiverScope = "Connected servers may also have records about your account, such as sign-ins, links and search receipts. Deletion requests to those servers may finish later. Copied messages and files follow their original sources."
+const receiverReceipt = "Requests to delete your account records on connected servers were saved. This receipt confirms local deletion only. You don't need to submit the request again."
+const localReceipt = "Your account was deleted from this workspace."
+
+function LocationState() {
+  const { pathname, search, state } = useLocation()
+  const chat = useThread("prior-thread")
+  return <output data-testid="location-state">{JSON.stringify({ pathname, search, state, chat: chat.next })}</output>
+}
+
 function view({
   readPreview = () => preview,
   readWorkspace = () => "workspace-1",
@@ -81,13 +93,21 @@ function view({
     if (path === "/api/profile/delete") return await readPreview() as never
     throw new Error(`Unexpected GET ${path}`)
   })
-  vi.mocked(api.post).mockResolvedValue({ ok: true } as never)
+  vi.mocked(api.post).mockResolvedValue({ ok: true, receiver_cleanup_queued: false } as never)
   const client = new QueryClient({
     defaultOptions: { queries: { staleTime: 15_000, refetchOnWindowFocus: false, retry: false } },
   })
   render(
     <QueryClientProvider client={client}>
-      <MemoryRouter><TooltipProvider><ConfirmProvider><ProfilePage /></ConfirmProvider></TooltipProvider></MemoryRouter>
+      <MemoryRouter initialEntries={["/profile"]}>
+        <TooltipProvider><ConfirmProvider>
+          <Routes>
+            <Route path="/profile" element={<ProfilePage />} />
+            <Route path="/signed-out" element={<SignedOut />} />
+          </Routes>
+        </ConfirmProvider></TooltipProvider>
+        <LocationState />
+      </MemoryRouter>
     </QueryClientProvider>,
   )
   return client
@@ -137,7 +157,7 @@ describe("Profile", () => {
 
   it("deletes only once the name is typed", async () => {
     const client = view({ name: "user-2" })
-    const response = deferred<{ ok: true }>()
+    const response = deferred<DeleteReceipt>()
     vi.mocked(api.post).mockReturnValueOnce(response.promise)
     await userEvent.click(await screen.findByRole("button", { name: "Delete my data" }))
     expect(await screen.findByText("2 routines")).toBeInTheDocument()
@@ -158,9 +178,93 @@ describe("Profile", () => {
     expect(client.getQueryData(["profile"])).toBeDefined()
     expect(location.assign).not.toHaveBeenCalled()
 
-    await act(() => response.resolve({ ok: true }))
-    await waitFor(() => expect(location.assign).toHaveBeenCalledExactlyOnceWith("/signed-out"))
+    await act(() => response.resolve({ ok: true, receiver_cleanup_queued: false }))
+    expect(await screen.findByRole("heading", { name: "Signed out" })).toBeVisible()
+    expect(screen.getByText(localReceipt)).toBeVisible()
+    expect(screen.queryByText(receiverReceipt)).toBeNull()
     expect(client.getQueryData(["profile"])).toBeUndefined()
+  })
+
+  it.each([
+    [false, false], [false, true], [true, false], [true, true],
+  ] as const)("uses the committed receipt for preview %s and saved work %s", async (listed, queued) => {
+    hydrate("prior-thread", { messages: [], next: 42 })
+    const client = view({
+      readPreview: () => ({ ...preview, scope: listed ? [...preview.scope, receiverScope] : preview.scope }),
+    })
+    vi.mocked(api.post).mockResolvedValueOnce({ ok: true, receiver_cleanup_queued: queued })
+    await openDelete()
+    await userEvent.type(await confirmation(), "user-1")
+    expect(screen.queryByText(receiverScope)?.textContent ?? null).toBe(listed ? receiverScope : null)
+    await userEvent.click(deleteButton())
+    const title = await screen.findByRole("heading", { name: "Signed out" })
+    const receipt = screen.getByText(localReceipt)
+    const signIn = screen.getByRole("link", { name: "Sign in again" })
+    expect(title.compareDocumentPosition(receipt) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    if (queued) {
+      const connected = screen.getByText(receiverReceipt)
+      expect(receipt.compareDocumentPosition(connected) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+      expect(connected.compareDocumentPosition(signIn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    } else {
+      expect(screen.queryByText(receiverReceipt)).toBeNull()
+      expect(receipt.compareDocumentPosition(signIn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    }
+    expect(client.getQueryCache().getAll()).toEqual([])
+    expect(screen.getByTestId("location-state")).toHaveTextContent(
+      '{"pathname":"/signed-out","search":"","state":null}',
+    )
+    expect(location.assign).not.toHaveBeenCalled()
+  })
+
+  it("shows no receipt on entry without deletion history", () => {
+    render(<MemoryRouter initialEntries={["/signed-out"]}><SignedOut /></MemoryRouter>)
+    expect(screen.getByRole("heading", { name: "Signed out" })).toBeVisible()
+    expect(screen.queryByText(localReceipt)).toBeNull()
+    expect(screen.queryByText(receiverReceipt)).toBeNull()
+  })
+
+  it("keeps the uncertain deletion notice on Profile", async () => {
+    view()
+    const message = "I couldn't confirm whether your account was deleted. Please check with the person who runs this service before trying again."
+    const error = vi.spyOn(toast, "error").mockImplementation(() => 1)
+    vi.mocked(api.post).mockRejectedValueOnce(new ApiError(503, message, [], "delete_commit_uncertain"))
+    await openDelete()
+    await userEvent.type(await confirmation(), "user-1")
+    await userEvent.click(deleteButton())
+    const region = within(await screen.findByRole("region", { name: "Delete my data" }))
+    const alert = await region.findByRole("alert")
+    expect(alert).toBeVisible()
+    expect(alert.textContent).toBe(message)
+    expect(screen.getAllByRole("alert")).toEqual([alert])
+    expect(screen.queryByRole("dialog")).toBeNull()
+    expect(error).not.toHaveBeenCalled()
+    expect(location.assign).not.toHaveBeenCalled()
+    expect(screen.getByTestId("location-state")).toHaveTextContent('"pathname":"/profile"')
+    expect(api.post).toHaveBeenCalledTimes(1)
+    await openDelete()
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }))
+    expect(region.getByRole("alert")).toBe(alert)
+    expect(api.post).toHaveBeenCalledTimes(1)
+    cleanup()
+    view()
+    await screen.findByRole("region", { name: "Delete my data" })
+    expect(screen.queryByRole("alert")).toBeNull()
+  })
+
+  it("closes a confirmation that becomes stale while deletion takes its locks", async () => {
+    view()
+    const error = vi.spyOn(toast, "error").mockImplementation(() => 1)
+    vi.mocked(api.post).mockRejectedValueOnce(
+      new ApiError(403, "That isn't here any more.", [], "stale_delete_confirmation"),
+    )
+    await openDelete()
+    await userEvent.type(await confirmation(), "user-1")
+    await userEvent.click(deleteButton())
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    expect(error).toHaveBeenCalledExactlyOnceWith(
+      "I couldn't verify that this is still your account. Nothing was deleted by this request. Open Delete my data again.",
+    )
+    expect(api.post).toHaveBeenCalledTimes(1)
   })
 
   it("keeps the account shown when another tab switches", async () => {
@@ -170,7 +274,7 @@ describe("Profile", () => {
       readPreview,
       readWorkspace: () => workspace === A ? "workspace-1" : "workspace-2",
     })
-    const response = deferred<{ ok: true }>()
+    const response = deferred<DeleteReceipt>()
     vi.mocked(api.post).mockReturnValueOnce(response.promise)
     await openDelete()
     await userEvent.type(await confirmation(), "user-1")
@@ -188,7 +292,7 @@ describe("Profile", () => {
       account_id: A,
     })
     expect(readPreview).toHaveBeenCalledTimes(1)
-    await act(() => response.resolve({ ok: true }))
+    await act(() => response.resolve({ ok: true, receiver_cleanup_queued: false }))
   })
 
   it("closes a stale confirmation and keeps the person signed in", async () => {
@@ -329,9 +433,8 @@ describe("Profile", () => {
         confirm: "user-1",
         account_id: B,
       })
-      await waitFor(() =>
-        expect(location.assign).toHaveBeenCalledExactlyOnceWith("/signed-out"),
-      )
+      expect(await screen.findByRole("heading", { name: "Signed out" })).toBeVisible()
+      expect(screen.getByText(localReceipt)).toBeVisible()
     },
   )
 
@@ -396,6 +499,8 @@ describe("Profile", () => {
     [403, "That isn't here any more."],
     [422, "Type your name exactly to confirm."],
     [401, "Sign in to continue."],
+    [503, "I couldn't save the deletion requests, so nothing was deleted. Please try again."],
+    [503, "Deleting your account didn't finish, so nothing was deleted. Try again in a minute."],
   ] as const)("keeps other refusals distinct (%s %s)", async (status, message) => {
     view()
     const error = vi.spyOn(toast, "error").mockImplementation(() => 1)
