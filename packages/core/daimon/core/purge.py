@@ -114,8 +114,6 @@ Deliberate carve-outs:
 
 from __future__ import annotations
 
-import asyncio
-import random
 import uuid
 from collections.abc import Iterable
 from dataclasses import fields, replace
@@ -127,7 +125,16 @@ from anthropic import APIError, AsyncAnthropic
 from daimon.core import platform_names
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.channel_backend import backend_refusal_causes
-from daimon.core.erasure import ERASABLE, Principal, subject_of
+from daimon.core.erasure import (
+    ERASABLE,
+    ErasureMembershipChanged,
+    Principal,
+    pause_before_purge_retry,
+    retryable_purge_error,
+    subject_of,
+)
+from daimon.core.erasure import PURGE_ATTEMPTS as PURGE_ATTEMPTS
+from daimon.core.erasure import PURGE_LOCK_TIMEOUT as PURGE_LOCK_TIMEOUT
 from daimon.core.errors import UserFacingError
 from daimon.core.ma import SessionDeletionReport, delete_sessions_for_account
 from daimon.core.memory_resource import (
@@ -356,10 +363,6 @@ def _queued_name_keys(principals: Iterable[Principal]) -> list[platform_names.Us
     ]
 
 
-class _PrincipalMembershipChanged(Exception):
-    """An identity joined while account erasure was acquiring its locks."""
-
-
 async def _purge_account_transaction(
     session: AsyncSession, *, account_id: uuid.UUID, discovered: dict[uuid.UUID, Principal]
 ) -> tuple[
@@ -399,7 +402,7 @@ async def _purge_account_transaction(
     new_principals = {p.id: p for p in subject.principals if p.id not in discovered}
     if new_principals:
         discovered.update(new_principals)
-        raise _PrincipalMembershipChanged
+        raise ErasureMembershipChanged
     # Account-owned records can outlast the last principal in a tenant.
     subject = replace(subject, tenant_ids={p.tenant_id for p in discovered.values()})
     if subject.tenant_ids:
@@ -465,22 +468,8 @@ async def _purge_account_transaction(
     return db_report, mux_retained, _queued_name_keys(subject.principals), provider_sessions
 
 
-#: A purge that cannot get the account lock, or loses a deadlock, rolls back whole and
-#: starts again. Writers hold the account lock for one short transaction, so waiting longer
-#: than this means something is stuck, and the person is told the deletion did not happen.
-PURGE_LOCK_TIMEOUT = "5s"
-PURGE_ATTEMPTS = 5
-_RETRYABLE_SQLSTATES = frozenset({"40P01", "55P03"})  # deadlock_detected, lock_not_available
-
-
 class AccountPurgeFailed(UserFacingError):
     """The purge could not finish and rolled back: nothing was deleted."""
-
-
-def _retryable(error: DBAPIError) -> bool:
-    cause: object = error.orig
-    state = getattr(cause, "sqlstate", None) or getattr(cause, "pgcode", None)
-    return state in _RETRYABLE_SQLSTATES
 
 
 async def _purge_account_with_retries(
@@ -499,8 +488,8 @@ async def _purge_account_with_retries(
                 return await _purge_account_transaction(
                     session, account_id=account_id, discovered=discovered
                 )
-        except (DBAPIError, _PrincipalMembershipChanged) as error:
-            if isinstance(error, DBAPIError) and not _retryable(error):
+        except (DBAPIError, ErasureMembershipChanged) as error:
+            if isinstance(error, DBAPIError) and not retryable_purge_error(error):
                 raise
             log.warning(
                 "purge.account_retry", account_id=str(account_id), attempt=attempt, error=str(error)
@@ -511,7 +500,7 @@ async def _purge_account_with_retries(
                     "Try again in a minute."
                 ) from error
             if isinstance(error, DBAPIError):
-                await asyncio.sleep(random.uniform(0.1, 0.4) * attempt)
+                await pause_before_purge_retry(attempt)
     raise AssertionError("unreachable")
 
 

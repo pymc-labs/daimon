@@ -36,7 +36,9 @@ from daimon.core._models import (
     UserConfig,
     WriteProof,
 )
+from daimon.core.config import valid_door_workspace
 from daimon.core.credential_requests import mint_request_token
+from daimon.core.errors import StoreError
 from daimon.core.privacy import collect_purge_preview, held_lines
 from daimon.core.purge import (
     AccountPurgeResult,
@@ -47,6 +49,7 @@ from daimon.core.purge import (
     sweep_privacy_session_deletes,
 )
 from daimon.core.stores import credential_requests as credential_requests_store
+from daimon.core.stores import erasure_capture
 from daimon.core.stores import external_ids as external_ids_store
 from daimon.core.stores import host_call_cards as host_call_cards_store
 from daimon.core.stores import identity as identity_store
@@ -71,6 +74,53 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .factories.write_proofs import proof_values
+
+
+@pytest.mark.parametrize(
+    ("platform", "identifier", "valid"),
+    [
+        ("discord", "", False),
+        ("discord", " item", False),
+        ("discord", "item ", False),
+        ("discord", "item part", False),
+        ("discord", "item\tpart", False),
+        ("discord", "item\npart", False),
+        ("discord", "item\x00part", False),
+        ("discord", "item\x7fpart", False),
+        ("discord", "item\x85part", False),
+        ("unknown", "item", False),
+        (None, "item", False),
+        ("discord", "item-._!", True),
+        ("slack", "item:part", True),
+        ("teams", "équipe", True),
+    ],
+)
+async def test_capture_validates_persisted_workspace_identifiers(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    platform: str | None,
+    identifier: str,
+    valid: bool,
+) -> None:
+    if "\x00" in identifier:
+        assert valid_door_workspace(f"{platform}:{identifier}") is False
+        return
+
+    tenant_id = uuid.uuid4()
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sm.begin() as session:
+        if platform is not None:
+            session.add(Tenant(id=tenant_id, platform=platform, external_id=identifier))
+    async with sm() as session:
+        if valid:
+            assert await erasure_capture.routes_for_tenants(
+                session, tenant_ids=[tenant_id], doors=()
+            ) == {tenant_id: ()}
+        else:
+            with pytest.raises(
+                StoreError, match=r"^Invalid tenant identity for connected-server deletion\.$"
+            ):
+                await erasure_capture.routes_for_tenants(session, tenant_ids=[tenant_id], doors=())
 
 
 @pytest.mark.parametrize("erase", ["principal", "original-account", "current-account"])

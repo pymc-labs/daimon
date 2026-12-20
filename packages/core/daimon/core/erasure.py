@@ -11,12 +11,15 @@ row and the GitHub user stay hand-written in `purge` and `privacy`.
 
 from __future__ import annotations
 
+import asyncio
+import random
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Literal
 
+from daimon.core.db_transient import sqlstate
 from daimon.core.stores import (
     access_policy,
     account_records,
@@ -66,7 +69,24 @@ from daimon.core.stores import support_escalation as escalations
 from daimon.core.stores import teams_message_admissions as teams_messages
 from daimon.core.stores.account_records import AccountTable
 from daimon.core.stores.domain import CliPrincipalRow, PlatformPrincipalRow
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
+
+PURGE_LOCK_TIMEOUT: str = "5s"
+PURGE_ATTEMPTS: int = 5
+
+
+class ErasureMembershipChanged(Exception):
+    """Restart discovery in a fresh transaction."""
+
+
+def retryable_purge_error(error: DBAPIError) -> bool:
+    return sqlstate(error) in {"40P01", "55P03"}
+
+
+async def pause_before_purge_retry(attempt: int) -> None:
+    await asyncio.sleep(random.uniform(0.1, 0.4) * attempt)
+
 
 Principal = CliPrincipalRow | PlatformPrincipalRow
 
