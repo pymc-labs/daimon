@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from typing import Final
+from typing import Final, Literal
 from uuid import UUID
 
 from daimon.core._models import DiscordSignedEvidence, WorkspaceMember, WorkspaceMemberSync
@@ -20,6 +20,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 SIGNED_PROOF_S: Final = 20
 SIGNED_SCAN_S: Final = 360
+
+type Checkpoint = Callable[
+    [Literal["sample_clock", "owner", "write"], datetime | None], Awaitable[None]
+]
 
 
 @dataclass(frozen=True)
@@ -90,7 +94,12 @@ async def _observe_owner(session: AsyncSession, owner_key: int) -> bool:
     )
 
 
-async def sample(session: AsyncSession, *, owner_key: int) -> CertificationSample | EvidenceRefusal:
+async def sample(
+    session: AsyncSession,
+    *,
+    owner_key: int,
+    checkpoint: Checkpoint | None = None,
+) -> CertificationSample | EvidenceRefusal:
     """Allocate before the scan and verify that the same gateway acquisition precedes it."""
     certification, scan_started_at = (
         (
@@ -107,8 +116,12 @@ async def sample(session: AsyncSession, *, owner_key: int) -> CertificationSampl
         .tuples()
         .one()
     )
+    if checkpoint is not None:
+        await checkpoint("sample_clock", scan_started_at)
     if not await _observe_owner(session, owner_key):
         return EvidenceRefusal.OWNER
+    if checkpoint is not None:
+        await checkpoint("owner", None)
     if not await session.scalar(
         text(f"SELECT {_LEASE_CURRENT}"), {"owner": owner_key, "scan_started_at": scan_started_at}
     ):
@@ -127,10 +140,13 @@ async def grant(
     contents_sha256: bytes,
     scan_facts: ScanFacts,
     confirmed_at: datetime,
+    checkpoint: Checkpoint | None = None,
 ) -> EvidenceRefusal | None:
     """Store a newer certification in the caller's transaction, returning a refusal on a miss."""
     if not await _observe_owner(session, owner_key):
         return EvidenceRefusal.OWNER
+    if checkpoint is not None:
+        await checkpoint("write", None)
     written = await session.scalar(
         text(f"""
             {_CLOCK}
@@ -174,10 +190,13 @@ async def renew(
     generation: int,
     owner_key: int,
     confirmed_at: datetime,
+    checkpoint: Checkpoint | None = None,
 ) -> EvidenceRefusal | None:
     """Advance the confirmation of the exact positive row before its old deadline."""
     if not await _observe_owner(session, owner_key):
         return EvidenceRefusal.OWNER
+    if checkpoint is not None:
+        await checkpoint("owner", None)
     # A row lock can wait behind a withdrawal. Check both the lease's snapshot
     # and the clock after the wait, so a stale confirmation cannot be revived.
     scan_started_at = await session.scalar(
@@ -193,6 +212,8 @@ async def renew(
     )
     if scan_started_at is None:
         return EvidenceRefusal.NOT_CURRENT
+    if checkpoint is not None:
+        await checkpoint("write", None)
     written = await session.scalar(
         text(f"""
             {_CLOCK}
