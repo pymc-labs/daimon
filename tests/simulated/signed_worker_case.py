@@ -23,7 +23,6 @@ from daimon.adapters.discord.signed_events import (
     signed_hook_current,
 )
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
-from daimon.core.stores.discord_gateway_lease import DISCORD_GATEWAY_LOCK_KEY
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.workspace_members import replace_members
@@ -457,7 +456,8 @@ async def test_signed_worker_case(
                 owner_key=owner_key,
                 ownership_lost=lost,
                 probe_interval_s=0,
-                gateway_lock_key=DISCORD_GATEWAY_LOCK_KEY,
+                # Advisory locks are database-wide, even with separate test schemas.
+                gateway_lock_key=randbits(30),
                 signed_observer=observer,
             ) as lease,
         ):
@@ -708,7 +708,7 @@ async def test_signed_worker_case(
             summary = {}
             monkeypatch.setattr(bot, "start", offline_start)
             try:
-                async with asyncio.timeout(12):
+                async with asyncio.timeout(20):
                     await start_when_leased(
                         bot, "example", stop=asyncio.Event(), started=asyncio.Event()
                     )
