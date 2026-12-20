@@ -581,25 +581,38 @@ _MAIN = "1" * 40
 _HARNESS = "sha256:" + "9" * 64
 
 
+#: What gcloud prints for a tag that does not exist.
+_NOT_FOUND = 'echo "ERROR: (gcloud.artifacts.docker.images.describe) Image not found." >&2; return 1'
+_ALL = ("daimon", "notebook-host", "report-host")
+
+
 @pytest.mark.parametrize(
-    ("tagged", "release", "expected"),
+    ("tagged", "release", "untagged", "expected"),
     [
-        (("daimon", "notebook-host", "report-host"), _MAIN, {
+        (_ALL, _MAIN, _NOT_FOUND, {
             **{f"{name}_digest": _DIGEST[name] for name in _TAGS}, "harness_digest": "",
             "registry": _SOURCE,
         }),
-        (("daimon", "notebook-host", "report-host", "daimon-harness"), _MAIN, {
+        ((*_ALL, "daimon-harness"), _MAIN, _NOT_FOUND, {
             **{f"{name}_digest": _DIGEST[name] for name in _TAGS}, "harness_digest": _HARNESS,
             "registry": _SOURCE,
         }),
-        (("daimon", "notebook-host"), _MAIN, None),
+        (("daimon", "notebook-host"), _MAIN, _NOT_FOUND, None),
         # A tag pushed by hand onto a build from a branch, or with no release at all.
-        (("daimon", "notebook-host", "report-host"), "2" * 40, None),
-        (("daimon", "notebook-host", "report-host"), "", None),
+        (_ALL, "2" * 40, _NOT_FOUND, None),
+        (_ALL, "", _NOT_FOUND, None),
+        # Only a missing harness tag skips the harness: any other error, or a malformed
+        # digest, fails.
+        (_ALL, _MAIN, 'echo "ERROR: PERMISSION_DENIED" >&2; return 1', None),
+        (_ALL, _MAIN, "echo sha256:not-a-digest", None),
     ],
 )  # fmt: skip
 def test_promote_resolves_the_soaked_digests_of_main_builds(
-    tmp_path: Path, tagged: tuple[str, ...], release: str, expected: dict[str, str] | None
+    tmp_path: Path,
+    tagged: tuple[str, ...],
+    release: str,
+    untagged: str,
+    expected: dict[str, str] | None,
 ) -> None:
     """A SHA without all three full-SHA tags, or a daimon image main did not build, fails
     before reviewers are paged. The harness tag is optional."""
@@ -612,12 +625,18 @@ def test_promote_resolves_the_soaked_digests_of_main_builds(
         f'    *"{_SOURCE}/{package}:{_SHA} "*) echo "{digests[package]}" ;;\n' for package in tagged
     )
     fake = (
-        f'gcloud() {{\n  case "$* " in\n    *configure-docker*) ;;\n{cases}    *) return 1 ;;\n  esac\n}}\n'
+        f'gcloud() {{\n  case "$* " in\n    *configure-docker*) ;;\n{cases}    *) {untagged} ;;\n  esac\n}}\n'
         f'crane() {{ echo \'{{"config": {{"Env": ["DAIMON_RELEASE={release}"]}}}}\'; }}\n'
         f'git() {{ [ "$*" = "merge-base --is-ancestor {_MAIN} {_SHA}" ]; }}\n'
     )
     output = tmp_path / "outputs"
-    env = {**os.environ, "GITHUB_OUTPUT": str(output), "SHA": _SHA, "REGISTRY": _SOURCE}
+    env = {
+        **os.environ,
+        "GITHUB_OUTPUT": str(output),
+        "RUNNER_TEMP": str(tmp_path),
+        "SHA": _SHA,
+        "REGISTRY": _SOURCE,
+    }
     result = subprocess.run(
         ["bash", "-e", "-o", "pipefail", "-c", fake + step["run"]],
         env=env,
