@@ -954,6 +954,8 @@ async def test_browser_confirmation_locks_the_current_person(
     accounts_at_commit: list[int] = []
 
     def observe_commit(session: Session) -> None:
+        if session.in_nested_transaction():
+            return
         query = text("SELECT count(*) FROM accounts WHERE id = :id")
         rows = session.execute(query, {"id": ws.person.account_id})
         accounts_at_commit.append(rows.scalar_one())
