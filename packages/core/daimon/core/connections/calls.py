@@ -59,6 +59,7 @@ from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.security_audit import append_event, list_recent
 from pydantic import JsonValue
+from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -151,11 +152,14 @@ async def record(
     call's arguments or result. `tool` is the tool's name, or `read_skill` or `read_knowledge`
     for a read. A member chooses both names, so each is kept only as a plain name and else
     recorded as `unknown`. A database failure is raised; the uses in this module go through
-    `_record`, which logs a row that cannot be written and lets the use continue."""
+    `_record`, which logs a row that cannot be written and lets the use continue. Stamped by
+    the database clock, as a connection's `created_at` is, so `recent` never drops a use
+    made just after the connection was added."""
     outcome = "allowed" if reason == "ran" else "error" if reason == "failed" else "denied"
     async with sessions.begin() as session:
         await append_event(
             session,
+            occurred_at=await session.scalar(select(func.clock_timestamp())),
             tenant_id=person.tenant_id,
             account_id=person.account_id,
             agent_id=None,
