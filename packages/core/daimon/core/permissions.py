@@ -554,6 +554,24 @@ def agent_permissions(
     return AgentPermissions(runs_in=rules, home=home)
 
 
+def hub_sees(
+    policy: TenantAccessPolicy,
+    *,
+    is_admin: bool,
+    names: tuple[str | None, ...],
+    responder: str | None,
+) -> bool:
+    permissions = agent_permissions(policy, names)
+    # a channel's own agent answers only in its home, so no hub lists it.
+    if permissions.home is not None:
+        return False
+    if is_admin:
+        return True
+    # A member's hub is outside every channel: only its effective workspace
+    # responder answers here, and channel-only agents cannot answer here.
+    return not permissions.runs_in and responder is not None and responder in names
+
+
 def is_barred_from_web_chat(policy: TenantAccessPolicy, agent_names: Iterable[str | None]) -> bool:
     """Whether the agent is a channel's own, which answers only there (`authz._decide`)."""
     return agent_permissions(policy, tuple(agent_names)).home is not None
