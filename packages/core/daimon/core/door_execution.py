@@ -17,6 +17,7 @@ from typing import Literal, cast
 from uuid import UUID
 
 import structlog
+from daimon.core.call_place import CallPlace, of_turn
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import DoorAuthority, DoorTokenFacts
 from daimon.core.mcp_identity import parse_door_binding
@@ -25,11 +26,12 @@ from daimon.core.session_fence_retry import FenceUnavailable, retry_fences
 from daimon.core.session_preparation_gate import pool_headroom
 from daimon.core.stores import UnflushedReadState, mux_state
 from daimon.core.stores.access_policy import lock_policy_writes_shared
-from daimon.core.stores.domain import ThreadSessionRow, TurnOriginRow
+from daimon.core.stores.domain import ReadStamp, ThreadSessionRow, TurnOriginRow
 from daimon.core.stores.identity import lock_platform_principal
 from daimon.core.stores.mux_erasure import fence_writers
 from daimon.core.stores.thread_sessions import lock_execution_tenant, read_execution_mapping
-from daimon.core.stores.turn_origins import lock_origin_grant, read_execution_origin
+from daimon.core.stores.turn_origins import lock_origin_grant, read_execution_origin, read_stamp_in
+from daimon.core.turn_hold import TurnHold
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.errors import ScopeViolation
@@ -78,6 +80,12 @@ class ExecutionPin:
     holder: str
     fence: int
     turn_id: str
+
+
+@dataclass(frozen=True)
+class ReadPin:
+    execution: ExecutionPin
+    stamp: ReadStamp
 
 
 @dataclass(frozen=True)
@@ -319,6 +327,50 @@ async def _compare_execution(
 
 async def identify_execution(session: AsyncSession, *, facts: DoorTokenFacts) -> ExecutionFacts:
     return await _compare_execution(session, facts.authority)
+
+
+async def _required_stamp(session: AsyncSession, *, facts: ExecutionFacts) -> ReadStamp:
+    pin = facts.pin
+    with _execution_errors():
+        stamp = await read_stamp_in(
+            session,
+            origin_id=pin.origin_id,
+            grant=pin.grant,
+            lease=facts.lease,
+        )
+    if stamp is None:
+        raise ExecutionRefused("changed")
+    return stamp
+
+
+async def identify_read(
+    session: AsyncSession, *, facts: DoorTokenFacts
+) -> tuple[ReadPin, ExecutionFacts]:
+    execution = await identify_execution(session, facts=facts)
+    pin = execution.pin
+    stamp = await _required_stamp(session, facts=execution)
+    if (
+        stamp.origin_id,
+        stamp.message_id,
+        stamp.grant,
+        stamp.holder,
+        stamp.fence,
+    ) != (
+        pin.origin_id,
+        pin.message_id,
+        pin.grant,
+        pin.holder,
+        pin.fence,
+    ):
+        raise ExecutionRefused("changed")
+    return ReadPin(pin, stamp), execution
+
+
+async def _confirm_stamp(
+    session: AsyncSession, *, facts: ExecutionFacts, expected: ReadStamp
+) -> None:
+    if await _required_stamp(session, facts=facts) != expected:
+        raise ExecutionRefused("changed")
 
 
 async def _require_not_cancelled(session: AsyncSession, *, pin: ExecutionPin) -> None:
@@ -706,3 +758,38 @@ async def locked_execution(
         if timeout.expired():
             raise ExecutionRefused("unavailable") from None
         raise
+
+
+@asynccontextmanager
+async def locked_read[T](
+    sessions: Sessions,
+    *,
+    pin: ReadPin,
+    phase: Phase,
+    deadline: float,
+    verified_hold: TurnHold | None,
+    read_snapshot: Callable[[AsyncSession, ExecutionFacts, CallPlace], Awaitable[T]],
+) -> AsyncIterator[tuple[LockedExecution, T]]:
+    async with locked_execution(
+        sessions,
+        pin=pin.execution,
+        principal_id=pin.stamp.principal_id,
+        phase=phase,
+        deadline=deadline,
+    ) as locked:
+        await _confirm_stamp(locked.outer, facts=locked.facts, expected=pin.stamp)
+
+        caller = of_turn(
+            locked.facts.origin,
+            person=locked.facts.pin.account_id,
+            asker_user_id=pin.stamp.author_id,
+            held=verified_hold.channel_id if verified_hold is not None else None,
+        )
+
+        async with locked.snapshot() as snapshot:
+            result = await read_snapshot(snapshot, locked.facts, caller)
+
+        fresh = await locked.recheck()
+        await _confirm_stamp(locked.outer, facts=fresh, expected=pin.stamp)
+
+        yield locked, result
