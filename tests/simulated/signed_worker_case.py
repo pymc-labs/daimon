@@ -106,7 +106,6 @@ class _Rest(DiscordAPI):
         return {
             **super()._guild(),
             "features": [],
-            "nsfw_level": 0,
             "roles": [_role(str(GUILD), VIEW_HISTORY), _role(ROLE, VIEW_HISTORY, 1)],
         }
 
@@ -130,7 +129,7 @@ class _Discord(Discord):
         self.api = _Rest(guild=GUILD, owner=PERSON)
         self.world.network.fakes[HOST] = self.api
         super()._serve_rest()
-        self.api.channels[0].update(parent_id=str(CATEGORY), nsfw=False)
+        self.api.channels[0].update(parent_id=str(CATEGORY))
         self.api.channels.append(
             {
                 "id": str(CATEGORY),
@@ -138,7 +137,6 @@ class _Discord(Discord):
                 "type": 4,
                 "parent_id": None,
                 "position": 0,
-                "nsfw": False,
                 "permission_overwrites": [],
             }
         )

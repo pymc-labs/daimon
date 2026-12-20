@@ -258,7 +258,6 @@ async def installation(
             "name": "item-a",
             "type": 4,
             "parent_id": None,
-            "nsfw": False,
             "permission_overwrites": [],
         }
     )
@@ -1587,9 +1586,9 @@ async def test_owner_reacquisition_requires_a_new_scan(installation):
 
 
 @pytest.mark.parametrize("protected", ["DISCOVERABLE", "PREVIEW_ENABLED"])
-async def test_restriction_transitions_withdraw_and_recover(installation, monkeypatch, protected):
+async def test_preview_transitions_withdraw_and_recover(installation, monkeypatch, protected):
     case = installation
-    fields = {"features": [], "nsfw_level": 0}
+    fields = {"features": []}
     actual_payload = case.server.payload
 
     def payload(route, params):
@@ -1609,31 +1608,11 @@ async def test_restriction_transitions_withdraw_and_recover(installation, monkey
         )
         assert (await case.withdrawn()).certification == first.certification
         first = await case.confirm(await case.publish(await case.take()))
-    for nsfw in (True, None):
-        case.server.channels[0]["nsfw"] = nsfw
-        case.dispatch("CHANNEL_UPDATE", {**case.server.channels[0], "guild_id": str(fake.GUILD)})
-        await case.applied()
-        assert case.driver._projections == {}, (
-            "changed or unknown room restriction withdraws the affected evidence"
-        )
-        assert (await case.withdrawn()).certification == first.certification
-        first = await case.confirm(await case.publish(await case.take()))
-    case.server.channels[0]["nsfw"] = False
-    case.dispatch("CHANNEL_UPDATE", {**case.server.channels[0], "guild_id": str(fake.GUILD)})
-    await case.applied()
-    assert (await case.evidence()).confirmed_at == first.confirmed_at, (
-        "a room certified as unknown stays excluded, so a later known value needs no withdrawal"
-    )
 
 
 @pytest.mark.parametrize(
     "crossing",
     [
-        "unknown_room",
-        "unknown_category",
-        "excluded_parent",
-        "excluded_category",
-        "unknown_thread",
         "same_role",
         "same_member",
         "thread_inventory",
@@ -1646,20 +1625,8 @@ async def test_replacement_scan_cannot_borrow_its_predecessors_no(
     installation, monkeypatch, crossing
 ):
     case = installation
-    room = case.server.channels[0]
-    category = case.server.channels[-1]
     thread = _thread()
     case.server.threads.append(thread)
-    if crossing == "unknown_room":
-        room["nsfw"] = None
-    elif crossing == "unknown_category":
-        category["nsfw"] = None
-    elif crossing == "excluded_parent":
-        room["nsfw"] = True
-    elif crossing == "excluded_category":
-        category["nsfw"] = True
-    elif crossing == "unknown_thread":
-        thread["nsfw"] = True
 
     first = await _fresh(case)
     await _settled(case)
@@ -1667,9 +1634,6 @@ async def test_replacement_scan_cannot_borrow_its_predecessors_no(
     predecessor = guild.proof
     projection = case.driver._projections[fake.GUILD]
     epoch = guild.epoch
-    room["nsfw"] = False
-    category["nsfw"] = False
-    thread["nsfw"] = False
     if crossing == "thread_inventory":
         case.server.threads.append(_thread("9"))
 
@@ -1688,13 +1652,7 @@ async def test_replacement_scan_cannot_borrow_its_predecessors_no(
     protected = crossing not in ("harmless", "unrelated")
 
     async def receive():
-        if crossing == "unknown_room":
-            name, payload = "CHANNEL_UPDATE", dict(room, guild_id=G, nsfw=True)
-        elif crossing == "unknown_category":
-            name, payload = "CHANNEL_UPDATE", dict(category, guild_id=G, nsfw=True)
-        elif crossing in ("excluded_parent", "excluded_category", "unknown_thread"):
-            name, payload = "THREAD_UPDATE", dict(thread, guild_id=G, nsfw=True)
-        elif crossing == "same_role":
+        if crossing == "same_role":
             name, payload = "GUILD_ROLE_UPDATE", _role_update(fake.VIEW_BIT | fake.READ_BIT)
         elif crossing == "same_member":
             name, payload = "MESSAGE_CREATE", _message(1, fake.CORE)
@@ -1766,7 +1724,7 @@ def test_profile_ignored_by_predecessor_can_contradict_replacement():
         {"4000": 0},
         {"10": (False, ()), "40": (True, ())},
         {},
-        ScanFacts({}, {}, {}, frozenset(), 0, ()),
+        ScanFacts({}, ()),
     )
     new = replace(old, members={**old.members, "99": (False, ())})
     frame = json.dumps(
@@ -1786,7 +1744,6 @@ def test_profile_ignored_by_predecessor_can_contradict_replacement():
 
 async def test_replacement_crossed_before_parse_cannot_be_restored(installation, monkeypatch):
     case = installation
-    case.server.channels[0]["nsfw"] = None
     first = await _fresh(case)
     guild = case.driver._guilds[TENANT]
     ticket = await case.take()
@@ -1800,16 +1757,12 @@ async def test_replacement_crossed_before_parse_cannot_be_restored(installation,
         return await actual(session, **kwargs)
 
     monkeypatch.setattr(proof, "grant", record)
-    for value in (True, False):
-        case.dispatch(
-            "CHANNEL_UPDATE",
-            {**case.server.channels[0], "guild_id": G, "nsfw": value},
-        )
+    for _ in range(2):
+        case.dispatch("GUILD_ROLE_UPDATE", _role_update(fake.VIEW_BIT | fake.READ_BIT))
     await _settled(case)
     assert guild.taken is None and not guild.parsed
     assert guild.proof is not None
 
-    case.server.channels[0]["nsfw"] = False
     await case.publish(ticket)
     await _settled(case)
     assert grants == []
@@ -2990,7 +2943,7 @@ async def test_projection_matches_classifier_and_fixed_encoder(installation):
             "5": (11, "1", False, ()),
             "8": (4, None, False, ()),
         },
-        ScanFacts({"1": "8"}, {"8": False}, {"1": False, "2": False}, frozenset(), 0, ()),
+        ScanFacts({"1": "8"}, ()),
     ), "the projection keeps full role bits and the classifier's channel slots"
     assert proof.classify_frame(
         json.dumps({"op": 0, "t": "GUILD_ROLE_UPDATE", "s": 2, "d": _role_update(managing)}),
@@ -3007,7 +2960,7 @@ async def test_projection_matches_classifier_and_fixed_encoder(installation):
     )
 
 
-FIXED_CONTENTS_SHA256 = "031064edf4c50bcf5bf16d2df87320bd1270fdaa62ec2c99f3128c8a7cc65800"
+FIXED_CONTENTS_SHA256 = "c9c5542547e80039bcb2292da2e54f8aa05a158901d6e37698e4697e1936d75c"
 
 
 @pytest.mark.parametrize(
@@ -3055,16 +3008,15 @@ async def test_changes_cannot_reverse_a_crossed_candidate(installation, monkeypa
                 "name": f"item-{category}",
                 "type": 4,
                 "parent_id": None,
-                "nsfw": False,
                 "permission_overwrites": [],
             }
         )
     first = await case.confirm(await case.publish(await case.take()))
-    assert case.driver._projections[fake.GUILD].scan_facts.category_nsfw == {
-        "8": False,
-        "9": False,
-        "10": False,
-    }, "three actual categories carry restriction entries"
+    projection = case.driver._projections[fake.GUILD]
+    assert projection.scan_facts.categories == {"1": "8"}, "the room starts in category 8"
+    assert {key for key, row in projection.channels.items() if row[0] == 4} == {"8", "9", "10"}, (
+        "all three category targets are known"
+    )
     refusals = _record_refusals(monkeypatch)
     actual_compare = proof.SignedProof._compare
     gate = PhaseGate()

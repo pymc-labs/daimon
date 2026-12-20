@@ -171,8 +171,6 @@ _VALIDATION_CAUSES = frozenset(
         "bot_not_bot",
         "guild_features_missing",
         "guild_features_invalid",
-        "guild_nsfw_level_missing",
-        "guild_nsfw_level_invalid",
         "channel_duplicate",
         "channel_flags",
         "channel_masked",
