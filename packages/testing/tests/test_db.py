@@ -374,6 +374,69 @@ async def test_db_session_uses_private_schema_when_marked_fresh_schema(
     assert tables == len(Base.metadata.tables), "fresh schema must carry every ORM table"
 
 
+@pytest.mark.fresh_schema
+async def test_fresh_schema_routes_all_engines_to_one_ddl_database(
+    db_engine: AsyncEngine,
+    db_committing_engine: AsyncEngine,
+    db_nullpool_engine: AsyncEngine,
+    db_session: AsyncSession,
+    db_schema: str,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    request: pytest.FixtureRequest,
+) -> None:
+    schema = await db_session.scalar(text("SELECT current_schema()"))
+    assert schema.startswith("test_f") and schema != db_schema, "DDL uses its own schema"
+    engines = (db_engine, db_committing_engine, db_nullpool_engine)
+    for engine in engines:
+        async with engine.connect() as conn:
+            assert await conn.scalar(text("SELECT current_schema()")) == schema, (
+                "every public engine uses the session's DDL schema"
+            )
+    assert request.getfixturevalue("db_test_schema") == schema, "builders use the same schema"
+
+    async with committing_sessionmaker.begin() as writer:
+        assert await writer.scalar(text("SELECT current_schema()")) == schema, (
+            "the independent factory uses the same DDL schema"
+        )
+        tenant = await make_tenant(writer)
+        await writer.execute(
+            text("ALTER TABLE tenants ADD COLUMN isolation_probe integer DEFAULT 7")
+        )
+
+    probe = text("SELECT isolation_probe FROM tenants WHERE id = :id")
+    for engine in engines:
+        async with engine.connect() as conn:
+            assert await conn.scalar(probe, {"id": tenant.id}) == 7, (
+                "the selected engine sees the committed row and column"
+            )
+    assert await db_session.scalar(probe, {"id": tenant.id}) == 7, (
+        "the selected session sees the committed row and column"
+    )
+    worker_engine = build_test_engine(
+        os.environ["DAIMON_DATABASE__TEST_URL"], db_schema, poolclass=NullPool
+    )
+    try:
+        async with worker_engine.connect() as worker:
+            assert (
+                await worker.scalar(
+                    text("SELECT count(*) FROM tenants WHERE id = :id"), {"id": tenant.id}
+                )
+                == 0
+            ), "DDL writes leave the worker's rows alone"
+            assert (
+                await worker.scalar(
+                    text(
+                        "SELECT count(*) FROM information_schema.columns WHERE table_schema = :schema "
+                        "AND table_name = 'tenants' AND column_name = 'isolation_probe'"
+                    ),
+                    {"schema": db_schema},
+                )
+                == 0
+            ), "DDL writes leave the worker's table shape alone"
+    finally:
+        await worker_engine.dispose()
+
+
 async def test_other_connections_see_worker_schema_and_committed_rows_when_pinned(
     db_engine: AsyncEngine, db_schema: str, db_session: AsyncSession
 ) -> None:

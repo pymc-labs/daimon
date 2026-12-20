@@ -31,20 +31,19 @@ def _schema_engine_test_dsn() -> str:
 
 @pytest_asyncio.fixture
 async def schema_engine(
-    db_schema: str,
-    db_clean: None,  # orders the seed after the per-test wipe
+    db_test_schema: str,
+    db_clean: None,  # orders the seed after target preparation
 ) -> AsyncIterator[tuple[AsyncEngine, async_sessionmaker[AsyncSession], uuid.UUID]]:
-    """Own pooled engine on the worker schema + sessionmaker, seeded with a funded tenant.
+    """Own pooled engine on the selected schema + sessionmaker, seeded with a funded tenant.
 
     Used by the routines end-to-end suite, whose scheduler ``run`` is invoked
     with this engine via ``_engine_override`` so it shares the schema with the
     test body's seed/verify code. It is a separate pooled engine (not
     ``db_engine``) because the scheduler holds an advisory-lock connection
-    plus sessions at once. Every connection is pinned to the worker schema,
-    which ``db_clean`` has just wiped.
+    plus sessions at once. Every connection is pinned to the prepared test schema.
     """
     dsn = _schema_engine_test_dsn()
-    engine = build_test_engine(dsn, db_schema, pool_pre_ping=True)
+    engine = build_test_engine(dsn, db_test_schema, pool_pre_ping=True)
     sm = build_session_factory(engine)
 
     # Seed a Tenant — the routine row's tenant_id FK points at it.

@@ -36,10 +36,12 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionma
 
 
 @pytest.fixture
-async def owner_key(db_clean: None, db_engine: AsyncEngine, db_schema: str) -> AsyncIterator[int]:
+async def owner_key(
+    db_clean: None, db_engine: AsyncEngine, db_test_schema: str
+) -> AsyncIterator[int]:
     """Advisory locks are database-wide, even with separate xdist schemas."""
     yield randbits(30)
-    await wipe_schema(db_engine, db_schema)
+    await wipe_schema(db_engine, db_test_schema)
 
 
 async def test_transient_owner_connection_loss_does_not_cancel_worker(

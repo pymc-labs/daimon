@@ -732,7 +732,7 @@ def stub_bot_token(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 async def service_session_factory(
     db_engine: AsyncEngine,
-    db_schema: str,
+    db_test_schema: str,
     db_clean: None,
 ) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
     """Independent pooled transactions for services and background demotions.
@@ -743,7 +743,7 @@ async def service_session_factory(
     """
     engine = build_test_engine(
         db_engine.url.render_as_string(hide_password=False),
-        db_schema,
+        db_test_schema,
         pool_size=4,
         max_overflow=2,
         pool_timeout=10,

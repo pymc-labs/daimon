@@ -787,10 +787,12 @@ async def test_a_refusal_at_checkout_is_unreadable_and_the_next_read_recovers(
 
 
 @pytest_asyncio.fixture
-async def locker(db_preflight: DatabasePreflight, db_schema: str) -> AsyncIterator[AsyncSession]:
+async def locker(
+    db_preflight: DatabasePreflight, db_test_schema: str
+) -> AsyncIterator[AsyncSession]:
     """Another transaction, on a connection outside the test pool, that will lock the
     switch's table or row and can watch who waits for it."""
-    engine = build_test_engine(db_preflight.url, db_schema, poolclass=NullPool)
+    engine = build_test_engine(db_preflight.url, db_test_schema, poolclass=NullPool)
     try:
         async with AsyncSession(engine) as session, session.begin():
             yield session

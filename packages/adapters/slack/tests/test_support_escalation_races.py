@@ -39,12 +39,11 @@ from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.support import PENDING_RECEIVED
 from daimon.core.support_escalation import RECORDED_UNDELIVERED, received_text
-from daimon.testing.db import build_test_engine
+from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.settings_mock import mock_settings
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
-from sqlalchemy.pool import NullPool
 
 from .harness import build_slack_runtime
 from .test_support_escalation import (
@@ -65,10 +64,8 @@ _OPS_TEAM = "T_OPS"
 
 
 @pytest_asyncio.fixture
-async def race_engine(db_engine: AsyncEngine, db_schema: str) -> AsyncIterator[AsyncEngine]:
-    engine = build_test_engine(
-        db_engine.url.render_as_string(hide_password=False), db_schema, poolclass=NullPool
-    )
+async def race_engine(db_engine: AsyncEngine) -> AsyncIterator[AsyncEngine]:
+    engine = sibling_nullpool_engine(db_engine)
     try:
         yield engine
     finally:

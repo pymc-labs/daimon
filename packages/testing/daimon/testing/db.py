@@ -23,31 +23,25 @@ Model:
   preflight refuses other targets before engine fixtures run. Migrations must
   already be applied there. Plain local ``daimon_test`` fixtures skip.
 - Each resolved worker schema, ``test_w<pid>_<8hex>``, is built once per pytest
-  session (``CREATE SCHEMA`` + ``Base.metadata.create_all``). Fixture aliases
-  share its engine; the last fixture user drops it. The pid + nonce keep two
-  worktrees' ``gw0`` workers apart on the shared database.
+  session (``CREATE SCHEMA`` + ``Base.metadata.create_all``). The session
+  owns the physical engines and drops the schema. Fixture aliases share
+  those engines. The pid + nonce keep workers in different processes apart.
 - Every connection the worker engine opens carries ``search_path = <schema>,
   public`` and ``application_name = <schema>`` as asyncpg *server settings*
   (startup-packet defaults, so they survive pool reuse and ``RESET``). Nothing
   ever issues ``SET search_path`` on a ``db_engine`` connection.
-- Per test, ``db_clean`` wipes every ORM table in the worker schema at SETUP
-  (one DO block of child-first DELETEs, a few ms). ``public`` is never touched:
-  other worktrees share it, and a few own-engine tests write there on purpose.
-- ``@pytest.mark.fresh_schema`` opts a test out of the shared schema, for tests
-  that run DDL. It gets one reusable per-worker DDL schema, ``test_f<pid>_<8hex>``,
-  built on first use. Its baseline also holds the watch ingress and polling
-  functions with their grants (``install_poll_ports``), so a watch test that
-  commits them again leaves the schema as it found it. The test runs in a
-  transaction ``db_session`` rolls back, and Postgres rolls DDL back with it. The
-  next such test first compares a catalog fingerprint with the baseline:
-  unchanged, it deletes every row; changed (a test committed DDL, a grant or a
-  row-security change), it drops and rebuilds the schema.
-  ``DAIMON_TEST_FRESH_SCHEMA=1`` restores a private schema per test (CREATE /
-  create_all / DROP around it), built the same way.
-- ``db_committing_engine`` is a pooled engine (production's 5 + 10) on the worker
-  schema for tests whose sessions really COMMIT; ``db_nullpool_engine`` (a new
-  connection per checkout, ~20 ms each) remains for code that runs its own event
-  loop per call and for session-level advisory locks.
+- Function-scoped handles prepare one database target before exposing any
+  engine, session or sessionmaker. For ordinary tests this wipes the worker's
+  ORM tables with child-first deletes. The worker's physical pools stay warm.
+- A test marked ``fresh_schema`` uses the same ``test_f<pid>_<8hex>`` DDL schema
+  through every handle. The worker's reusable DDL schema includes the watch
+  ports and their grants. Preparation checks its catalog fingerprint, wipes
+  rows and resets advanced sequences if unchanged, or rebuilds it after
+  committed DDL. ``DAIMON_TEST_FRESH_SCHEMA=1`` uses a private schema per test.
+- ``db_schema`` names the worker. Use ``db_test_schema`` for a derived engine
+  that needs the prepared target's name. ``db_nullpool_engine`` opens a new
+  connection per checkout for callers that run their own event loop and
+  for session-level advisory locks.
 - A worker that dies by SIGKILL leaves its schema behind; ``sweep_orphan_schemas``
   reclaims a bounded number of such orphans at engine setup.
 - Schema DDL runs in small transactions. One ``DROP SCHEMA ... CASCADE`` over
@@ -64,7 +58,7 @@ import os
 import re
 import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from typing import Literal, cast
 from urllib.parse import urlparse
@@ -119,9 +113,6 @@ def statements(engine: AsyncEngine) -> Iterator[list[str]]:
         event.remove(engine.sync_engine, "before_cursor_execute", record)
 
 
-# nodeid of the last test that used the DB in this worker; named in the error
-# when the next test's wipe times out on a lock that test left behind.
-_last_db_test: str | None = None
 _TEST_CRYPTO_KEYS = (Fernet.generate_key().decode("ascii"),)
 _TEST_ENGINE_SCHEMAS: WeakKeyDictionary[AsyncEngine, str] = WeakKeyDictionary()
 _OWNED_DATABASE_REFUSAL = (
@@ -198,7 +189,7 @@ class DatabasePreflight:
 
 @dataclass
 class _DdlSchema:
-    """A worker's reusable ``@pytest.mark.fresh_schema`` schema (see ``db_session``)."""
+    """A worker's reusable ``@pytest.mark.fresh_schema`` schema (see ``_prepare_database``)."""
 
     name: str
     engine: AsyncEngine = field(repr=False)
@@ -208,11 +199,22 @@ class _DdlSchema:
 @dataclass
 class _WorkerEngine:
     engine: AsyncEngine = field(repr=False)
-    users: int = 0
     ddl: _DdlSchema | None = None
+    nullpool: AsyncEngine | None = field(default=None, repr=False)
+    committing: AsyncEngine | None = field(default=None, repr=False)
+    last_db_test: str | None = None
 
 
 _WORKER_ENGINES = pytest.StashKey[dict[tuple[URL, str], _WorkerEngine]]()
+
+
+@dataclass
+class _DatabaseResources:
+    cleanup: AsyncExitStack
+    workers: dict[tuple[URL, str], _WorkerEngine] = field(repr=False)
+    failed: dict[tuple[URL, str], Exception] = field(
+        default_factory=dict[tuple[URL, str], Exception], repr=False
+    )
 
 
 def _require_owned_database(url: URL, schema: str | None) -> None:
@@ -613,22 +615,20 @@ def db_schema() -> str:
     return _new_schema_name("w")
 
 
-@pytest_asyncio.fixture(scope="session")
-async def db_engine(
-    db_preflight: DatabasePreflight, db_schema: str, request: pytest.FixtureRequest
-) -> AsyncIterator[AsyncEngine]:
-    """Session-scoped pooled engine pinned to the worker schema.
+async def _worker_for(
+    resources: _DatabaseResources, db_preflight: DatabasePreflight, db_schema: str
+) -> _WorkerEngine:
+    if db_preflight.schema != db_schema:
+        raise ValueError("Database admission does not match the worker schema")
 
-    Assumes ``alembic upgrade head`` has already been applied to the test DB
-    (CI runs it explicitly; local dev runs it once). Sweeps a few orphaned
-    worker schemas, builds each worker schema once, and drops it on final release.
-    Local aliases/re-exports are distinct pytest fixture definitions but share
-    the same engine when their admitted database and schema match.
-    """
-    engines = request.config.stash.setdefault(_WORKER_ENGINES, {})
     key = (make_url(db_preflight.url), db_schema)
-    worker = engines.get(key)
-    if worker is None:
+    if (failure := resources.failed.get(key)) is not None:
+        raise failure
+    if (worker := resources.workers.get(key)) is not None:
+        require_owned_sessionmaker(worker.engine)
+        return worker
+
+    try:
         engine = build_test_engine(
             db_preflight.url, db_schema, pool_size=2, max_overflow=0, pool_timeout=30
         )
@@ -642,69 +642,57 @@ async def db_engine(
         except BaseException:
             await engine.dispose()
             raise
-        worker = _WorkerEngine(engine)
-        engines[key] = worker
-    else:
-        require_owned_sessionmaker(worker.engine)
-    worker.users += 1
+    except Exception as err:
+        resources.failed[key] = err
+        raise
+    worker = _WorkerEngine(engine)
+    resources.workers[key] = worker
+    resources.cleanup.push_async_callback(_close_worker, worker, db_schema)
+    return worker
+
+
+async def _close_worker(worker: _WorkerEngine, schema: str) -> None:
     try:
-        yield worker.engine
+        try:
+            await _drain_background_tasks()
+        finally:
+            async with AsyncExitStack() as auxiliary:
+                if worker.nullpool is not None:
+                    auxiliary.push_async_callback(worker.nullpool.dispose)
+                if worker.committing is not None:
+                    auxiliary.push_async_callback(worker.committing.dispose)
     finally:
-        worker.users -= 1
-        if worker.users == 0:
-            del engines[key]
+        try:
+            if worker.ddl is not None:
+                try:
+                    await _drop_schema(worker.ddl.engine, worker.ddl.name)
+                finally:
+                    await worker.ddl.engine.dispose()
+        finally:
             try:
-                await _drain_background_tasks()
-                if worker.ddl is not None:
-                    try:
-                        await _drop_schema(worker.ddl.engine, worker.ddl.name)
-                    finally:
-                        await worker.ddl.engine.dispose()
-                await _drop_schema(worker.engine, db_schema)
+                await _drop_schema(worker.engine, schema)
             finally:
                 await worker.engine.dispose()
 
 
-@pytest_asyncio.fixture(scope="session")
-async def db_nullpool_engine(
-    db_preflight: DatabasePreflight, db_engine: AsyncEngine, db_schema: str
-) -> AsyncIterator[AsyncEngine]:
-    """NullPool twin of ``db_engine`` on the same schema.
-
-    For code that opens its own event loop per call (Typer commands under
-    ``CliRunner`` run ``asyncio.run``): asyncpg connections are loop-bound, so
-    nothing may be pooled across calls. Depends on ``db_engine`` so the schema
-    exists for its whole life.
-    """
-    engine = build_test_engine(db_preflight.url, db_schema, poolclass=NullPool)
+async def _nullpool_for(url: str, schema: str) -> AsyncEngine:
+    engine = build_test_engine(url, schema, poolclass=NullPool)
     try:
         require_owned_sessionmaker(engine)
-        yield engine
-    finally:
+    except BaseException:
         await engine.dispose()
+        raise
+    return engine
 
 
-@pytest_asyncio.fixture(scope="session")
-async def db_committing_pool(
-    db_preflight: DatabasePreflight, db_engine: AsyncEngine, db_schema: str
-) -> AsyncIterator[AsyncEngine]:
-    """Session-scoped pooled engine for committing sessions (see ``db_committing_engine``).
-
-    Sized like production's ``build_engine`` default (5 + 10), so code that gates
-    on its pool (``session_preparation_gate.pool_headroom``) takes the same path
-    as in production, and four xdist workers stay under the stock
-    ``max_connections = 100``. ``pool_pre_ping`` replaces a connection a test
-    killed with ``pg_terminate_backend``, and every connection returns to the pool
-    with its transaction rolled back (``pool_reset_on_return="rollback"``, spelled
-    out because the isolation contract rests on it).
-    ``DAIMON_TEST_NULLPOOL=1`` restores one fresh connection per checkout.
-    """
+async def _committing_pool_for(url: str, schema: str) -> AsyncEngine:
+    # Production's default 5 + 10 pool exercises the same session fence.
     if os.environ.get("DAIMON_TEST_NULLPOOL") == "1":
-        engine = build_test_engine(db_preflight.url, db_schema, poolclass=NullPool)
+        engine = build_test_engine(url, schema, poolclass=NullPool)
     else:
         engine = build_test_engine(
-            db_preflight.url,
-            db_schema,
+            url,
+            schema,
             pool_size=5,
             max_overflow=10,
             pool_timeout=30,
@@ -715,17 +703,83 @@ async def db_committing_pool(
         _guard_pooled_transactions(engine)
     try:
         require_owned_sessionmaker(engine)
-        await _record_session_baseline(engine, db_schema)
-        yield engine
-    finally:
+        await _record_session_baseline(engine, schema)
+    except BaseException:
         await engine.dispose()
+        raise
+    return engine
+
+
+@dataclass
+class _PreparedDatabase:
+    schema: str
+    worker: _WorkerEngine
+    session_engine: AsyncEngine = field(repr=False)
+    cleanup: AsyncExitStack
+    ordinary_engine: AsyncEngine | None = field(default=None, repr=False)
+    _committing: AsyncEngine | None = field(default=None, repr=False)
+
+    def ordinary(self) -> AsyncEngine:
+        if self.session_engine is self.worker.engine:
+            return self.worker.engine
+        if self.ordinary_engine is None:
+            engine = build_test_engine(
+                self.session_engine.url.render_as_string(hide_password=False),
+                self.schema,
+                pool_size=2,
+                max_overflow=0,
+                pool_timeout=30,
+            )
+            self.cleanup.push_async_callback(engine.dispose)
+            require_owned_sessionmaker(engine)
+            _guard_pooled_transactions(engine)
+            self.ordinary_engine = engine
+        return self.ordinary_engine
+
+    async def unpooled(self) -> AsyncEngine:
+        if self.session_engine is not self.worker.engine:
+            return self.session_engine
+        if self.worker.nullpool is None:
+            self.worker.nullpool = await _nullpool_for(
+                self.worker.engine.url.render_as_string(hide_password=False), self.schema
+            )
+        return self.worker.nullpool
+
+    async def committing(self) -> AsyncEngine:
+        url = self.session_engine.url.render_as_string(hide_password=False)
+        if self.session_engine is self.worker.engine:
+            if self.worker.committing is None:
+                self.worker.committing = await _committing_pool_for(url, self.schema)
+            return self.worker.committing
+        if self._committing is None:
+            self._committing = await _committing_pool_for(url, self.schema)
+            self.cleanup.push_async_callback(self._committing.dispose)
+        return self._committing
+
+
+@pytest.fixture
+def db_engine(_db_target: _PreparedDatabase) -> AsyncEngine:
+    """Ordinary pooled engine on the prepared test schema."""
+    return _db_target.ordinary()
+
+
+@pytest_asyncio.fixture
+async def db_nullpool_engine(_db_target: _PreparedDatabase) -> AsyncEngine:
+    """Unpooled engine for callers that open their own event loops."""
+    return await _db_target.unpooled()
+
+
+@pytest_asyncio.fixture
+async def db_committing_pool(_db_target: _PreparedDatabase) -> AsyncEngine:
+    """Prepared committing pool for infrastructure tests that exercise its guards."""
+    return await _db_target.committing()
 
 
 @pytest_asyncio.fixture
 async def db_committing_engine(
-    db_committing_pool: AsyncEngine, db_schema: str, request: pytest.FixtureRequest
+    db_committing_pool: AsyncEngine, db_test_schema: str, request: pytest.FixtureRequest
 ) -> AsyncIterator[AsyncEngine]:
-    """Pooled engine on the worker schema for tests whose sessions really COMMIT.
+    """Pooled engine on the selected schema for tests whose sessions really COMMIT.
 
     Use it where code under test opens its own sessions (``sm.begin()``) or a
     test needs several independent connections, and everything runs on the
@@ -751,10 +805,12 @@ async def db_committing_engine(
     await _drain_background_tasks()
     baseline = _pool_checkedout(pool)
     _forget_touched_connections(pool)
-    yield db_committing_pool
-    await _drain_background_tasks()
-    _raise_on_leaked_transactions(pool, _request_item(request).nodeid)
-    await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
+    try:
+        yield db_committing_pool
+    finally:
+        await _drain_background_tasks()
+        _raise_on_leaked_transactions(pool, _request_item(request).nodeid)
+        await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_test_schema)
 
 
 async def _assert_committing_pool_clean(
@@ -993,42 +1049,52 @@ def _pool_gate_deficit(pool: Pool) -> str | None:
 platform_names.defer_writes()
 
 
-@pytest_asyncio.fixture
-async def db_clean(
+@asynccontextmanager
+async def _prepare_database(  # pyright: ignore[reportUnusedFunction]
+    resources: _DatabaseResources,
     db_preflight: DatabasePreflight,
-    db_engine: AsyncEngine,
     db_schema: str,
     request: pytest.FixtureRequest,
-) -> AsyncIterator[None]:
-    """Wipe every ORM table in the worker schema before the test runs.
-
-    Runs at setup, when every earlier fixture has torn down and all pool
-    connections are checked in. A no-op under ``@pytest.mark.fresh_schema``.
-    """
-    global _last_db_test
-    require_owned_sessionmaker(db_engine)
+) -> AsyncIterator[_PreparedDatabase]:
+    worker = await _worker_for(resources, db_preflight, db_schema)
     item = _request_item(request)
-    # A test before this one may have left name writes running, or remembered
-    # names the wipe below deletes.
     await _drain_background_tasks()
-    _raise_on_leaked_transactions(db_engine.pool, f"{_last_db_test} (or a test between)")
-    if item.get_closest_marker("fresh_schema") is None:
+    _raise_on_leaked_transactions(worker.engine.pool, f"{worker.last_db_test} (or a test between)")
+    async with AsyncExitStack() as cleanup:
+        schema, engine = db_schema, worker.engine
+        if item.get_closest_marker("fresh_schema") is not None:
+            if os.environ.get("DAIMON_TEST_FRESH_SCHEMA") == "1":
+                schema, engine = await cleanup.enter_async_context(
+                    _private_schema(db_preflight.url)
+                )
+            else:
+                ddl = await _ready_ddl_schema(worker, db_preflight.url)
+                schema, engine = ddl.name, ddl.engine
+        else:
+            try:
+                await wipe_schema(worker.engine, db_schema, lock_timeout="5s")
+            except RuntimeError as err:
+                raise RuntimeError(
+                    f"{err}; the previous DB test in this worker was {worker.last_db_test}"
+                ) from err
+
+        # A tenant ID and revision can be reused after preparation.
+        FEATURE_CACHE.clear()
+        target = _PreparedDatabase(schema, worker, engine, cleanup)
         try:
-            await wipe_schema(db_engine, db_schema, lock_timeout="5s")
-        except RuntimeError as err:
-            raise RuntimeError(
-                f"{err}; the previous DB test in this worker was {_last_db_test}"
-            ) from err
-    # The wipe and the next test's rows reuse tenant ids and revisions, so a cached read of
-    # the last test would be returned for a different commit that reaches the same revision.
-    # Production reads only committed rows through its own pool, so it never sees this.
-    FEATURE_CACHE.clear()
-    try:
-        yield
-    finally:
-        await _drain_background_tasks()
-        _last_db_test = item.nodeid
-        _raise_on_leaked_transactions(db_engine.pool, item.nodeid)
+            yield target
+        finally:
+            await _drain_background_tasks()
+            worker.last_db_test = item.nodeid
+            _raise_on_leaked_transactions(worker.engine.pool, item.nodeid)
+            if target.ordinary_engine is not None:
+                _raise_on_leaked_transactions(target.ordinary_engine.pool, item.nodeid)
+
+
+@pytest.fixture
+def db_clean(_db_target: _PreparedDatabase) -> None:
+    """Require the same prepared target as the public database handles."""
+    return None
 
 
 _PACKAGE_DRAINS: list[Callable[[], Awaitable[object]]] = []
@@ -1203,73 +1269,50 @@ async def _ready_ddl_schema(worker: _WorkerEngine, url: str) -> _DdlSchema:
 
 
 @asynccontextmanager
-async def _ddl_schema_session(worker: _WorkerEngine, url: str) -> AsyncIterator[AsyncSession]:
-    """A session on the worker's reusable DDL schema; its transaction is rolled back."""
-    ddl = await _ready_ddl_schema(worker, url)
-    async with ddl.engine.connect() as conn:
-        session = AsyncSession(bind=conn, expire_on_commit=False)
-        try:
-            yield session
-        finally:
-            await _drain_background_tasks()
-            await session.close()
-            await conn.rollback()
-
-
-@asynccontextmanager
-async def _fresh_schema_session(url: str) -> AsyncIterator[AsyncSession]:
-    """A session on a private ``test_f<pid>_<8hex>`` schema, dropped afterwards."""
+async def _private_schema(url: str) -> AsyncIterator[tuple[str, AsyncEngine]]:
     schema = _new_schema_name("f")
     engine = build_test_engine(url, schema, poolclass=NullPool)
     try:
         require_owned_sessionmaker(engine)
         await _create_fresh_schema(engine, schema)
         try:
-            async with engine.connect() as conn:
-                session = AsyncSession(bind=conn, expire_on_commit=False)
-                try:
-                    yield session
-                finally:
-                    await _drain_background_tasks()
-                    await session.close()
-                    await conn.rollback()
+            yield schema, engine
         finally:
             await _drop_schema(engine, schema)
     finally:
         await engine.dispose()
 
 
-@pytest_asyncio.fixture
-async def db_session(
-    db_preflight: DatabasePreflight,
-    db_engine: AsyncEngine,
-    db_schema: str,
-    db_clean: None,
-    request: pytest.FixtureRequest,
-) -> AsyncIterator[AsyncSession]:
-    """Per-test AsyncSession on one checked-out connection of the worker engine.
-
-    The schema was wiped by ``db_clean`` just before. Under
-    ``@pytest.mark.fresh_schema`` the session lives on a private throwaway
-    schema instead (see module docstring).
-    """
-    if _request_item(request).get_closest_marker("fresh_schema") is not None:
-        worker = request.config.stash[_WORKER_ENGINES].get((make_url(db_preflight.url), db_schema))
-        if worker is None or os.environ.get("DAIMON_TEST_FRESH_SCHEMA") == "1":
-            async with _fresh_schema_session(db_preflight.url) as session:
-                yield session
-        else:
-            async with _ddl_schema_session(worker, db_preflight.url) as session:
-                yield session
-        return
-    async with db_engine.connect() as conn:
+@asynccontextmanager
+async def _session_on(engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
+    async with engine.connect() as conn:
         session = AsyncSession(bind=conn, expire_on_commit=False)
         try:
             yield session
         finally:
-            await _drain_background_tasks()
-            await session.close()
-            await conn.rollback()
+            try:
+                await _drain_background_tasks()
+            finally:
+                try:
+                    await session.close()
+                finally:
+                    await conn.rollback()
+
+
+@asynccontextmanager
+async def _fresh_schema_session(  # pyright: ignore[reportUnusedFunction]
+    url: str,
+) -> AsyncIterator[AsyncSession]:
+    """A session on a private ``test_f<pid>_<8hex>`` schema, dropped afterwards."""
+    async with _private_schema(url) as (_, engine), _session_on(engine) as session:
+        yield session
+
+
+@pytest_asyncio.fixture
+async def db_session(_db_target: _PreparedDatabase) -> AsyncIterator[AsyncSession]:
+    """Per-test session on one connection to the prepared target."""
+    async with _session_on(_db_target.session_engine) as session:
+        yield session
 
 
 @pytest_asyncio.fixture
@@ -1289,14 +1332,14 @@ async def db_session_factory(
 @pytest_asyncio.fixture
 async def committing_sessionmaker(
     db_engine: AsyncEngine,
-    db_clean: None,  # orders this factory after the per-test wipe
+    db_clean: None,
 ) -> async_sessionmaker[AsyncSession]:
     """Session factory on its own pool connection, apart from ``db_session``.
 
     What it writes is seen from ``db_session`` only after a real COMMIT, so a
     write path that forgets ``.begin()`` fails here where the shared-connection
     ``db_session_factory`` would hide it. Every ``db_engine`` connection is
-    already pinned to the worker schema.
+    already pinned to the selected test schema.
     """
     return async_sessionmaker(bind=db_engine, expire_on_commit=False)
 

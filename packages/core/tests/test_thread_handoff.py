@@ -46,13 +46,12 @@ from daimon.core.thread_handoff import (
     switch_thread_on_request,
 )
 from daimon.core.turn_hold import TurnHold
-from daimon.testing.db import build_test_engine
+from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
-from sqlalchemy.pool import NullPool
 
 from .shared_fakes import until_lock_wait as _until_lock_wait
 
@@ -169,10 +168,8 @@ async def _binding(
 
 
 @pytest_asyncio.fixture
-async def race_engine(db_engine: AsyncEngine, db_schema: str) -> AsyncIterator[AsyncEngine]:
-    engine = build_test_engine(
-        db_engine.url.render_as_string(hide_password=False), db_schema, poolclass=NullPool
-    )
+async def race_engine(db_engine: AsyncEngine) -> AsyncIterator[AsyncEngine]:
+    engine = sibling_nullpool_engine(db_engine)
     try:
         yield engine
     finally:

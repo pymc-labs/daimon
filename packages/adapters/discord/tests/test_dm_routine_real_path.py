@@ -581,11 +581,11 @@ class Harness:
 
 @pytest.fixture
 async def harness(
-    db_engine: Any, db_schema: str, db_clean: None, monkeypatch: pytest.MonkeyPatch
+    db_engine: Any, db_test_schema: str, db_clean: None, monkeypatch: pytest.MonkeyPatch
 ) -> AsyncIterator[Harness]:
     execution_engine = build_test_engine(
         db_engine.url.render_as_string(hide_password=False),
-        db_schema,
+        db_test_schema,
         pool_size=6,
         max_overflow=0,
         pool_timeout=10,

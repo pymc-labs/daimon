@@ -2,6 +2,7 @@ from datetime import UTC, datetime
 
 import pytest
 from daimon.testing.db import (  # noqa: F401
+    committing_sessionmaker,  # pyright: ignore[reportUnusedImport]
     db_clean,  # pyright: ignore[reportUnusedImport]
     db_committing_engine,  # pyright: ignore[reportUnusedImport]
     db_committing_pool,  # pyright: ignore[reportUnusedImport]

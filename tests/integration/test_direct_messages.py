@@ -549,11 +549,11 @@ async def test_discord_refuses_a_departed_member_before_running_a_dm(
 
 
 @pytest.fixture
-async def pooled_dm_sessionmaker(db_schema):
+async def pooled_dm_sessionmaker(db_test_schema):
     # Concurrent membership, reply and pre-delivery reads need independent
     # connections; the ordinary fixture deliberately shares one transaction.
     engine = build_test_engine(
-        os.environ["DAIMON_DATABASE__TEST_URL"], db_schema, pool_size=8, max_overflow=0
+        os.environ["DAIMON_DATABASE__TEST_URL"], db_test_schema, pool_size=8, max_overflow=0
     )
     try:
         yield async_sessionmaker(engine, expire_on_commit=False)

@@ -21,20 +21,17 @@ from daimon.core.pricing import MODEL_PRICING, cost_of
 from daimon.core.stores import tenant_ledger, usage_events
 from daimon.core.tenant_balance import debit_amount
 from daimon.core.usage_sweep import SettleResult, settle_stamped_session
-from daimon.testing.db import build_test_engine
+from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.factories import make_platform_principal
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage, ma_session, ma_session_agent
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
-from sqlalchemy.pool import NullPool
 
 
 @pytest_asyncio.fixture
-async def usage_race_engine(db_engine: AsyncEngine, db_schema: str) -> AsyncEngine:
-    engine = build_test_engine(
-        db_engine.url.render_as_string(hide_password=False), db_schema, poolclass=NullPool
-    )
+async def usage_race_engine(db_engine: AsyncEngine) -> AsyncEngine:
+    engine = sibling_nullpool_engine(db_engine)
     try:
         yield engine
     finally:

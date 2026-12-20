@@ -248,17 +248,23 @@ pytestmark = pytest.mark.usefixtures("platform_admin_edge")
 
 
 @pytest.fixture(scope="module")
-def search_apps(db_engine: AsyncEngine) -> dict[str, Starlette]:
-    """One real MCP app per platform for every ranking case.
+def _search_apps_cache() -> dict[AsyncEngine, dict[str, Starlette]]:
+    return {}
 
-    Building an app registers the whole tool catalogue (about half a second); a search
-    reads that catalogue and nothing else, so the cases share the apps the way requests
-    to a running server do. The sessionmaker draws pooled connections only while a request
-    queues its audit row; each case still requests ``db_clean``, so it starts from a wiped
-    schema and its teardown checks run as before.
-    """
+
+@pytest.fixture
+def search_apps(
+    db_engine: AsyncEngine,
+    db_schema: str,
+    db_test_schema: str,
+    _search_apps_cache: dict[AsyncEngine, dict[str, Starlette]],
+) -> dict[str, Starlette]:
+    """Reuse the tool catalogue while its engine belongs to the worker."""
+    worker_engine = db_test_schema == db_schema
+    if worker_engine and db_engine in _search_apps_cache:
+        return _search_apps_cache[db_engine]
     sessionmaker = async_sessionmaker(db_engine, expire_on_commit=False)
-    return {
+    apps = {
         platform: _make_app(
             sessionmaker,
             platform=platform,
@@ -268,6 +274,9 @@ def search_apps(db_engine: AsyncEngine) -> dict[str, Starlette]:
         )
         for platform in ("discord", "slack", "teams")
     }
+    if worker_engine:
+        _search_apps_cache[db_engine] = apps
+    return apps
 
 
 @pytest.mark.parametrize("platform", ["discord", "slack", "teams"])

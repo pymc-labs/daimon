@@ -370,10 +370,10 @@ async def platform_http(monkeypatch):
 
 
 @pytest.fixture
-async def oauth_storage(db_engine, db_session, db_schema):
+async def oauth_storage(db_engine, db_session, db_test_schema):
     dsn = asyncpg_dsn(db_engine.url.render_as_string(hide_password=False))
     store, base = build_hub_kv_base(
-        database_url=f"{dsn}?options=-csearch_path%3D{db_schema}", fernet=make_fernet()
+        database_url=f"{dsn}?options=-csearch_path%3D{db_test_schema}", fernet=make_fernet()
     )
     async with store:
         yield base

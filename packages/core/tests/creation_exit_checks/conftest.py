@@ -8,11 +8,11 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 @pytest_asyncio.fixture(loop_scope="session")
 async def bounded_engine(
-    db_preflight: DatabasePreflight, db_engine: AsyncEngine, db_schema: str, request
+    db_preflight: DatabasePreflight, db_test_schema: str, request
 ) -> AsyncIterator[AsyncEngine]:
     engine = build_test_engine(
         db_preflight.url,
-        db_schema,
+        db_test_schema,
         pool_size=request.param,
         max_overflow=0,
         pool_timeout=0.075,

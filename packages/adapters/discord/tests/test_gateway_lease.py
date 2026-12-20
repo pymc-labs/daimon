@@ -29,10 +29,12 @@ from .harness import make_bot
 
 
 @pytest.fixture
-async def lock_key(db_clean: None, db_engine: AsyncEngine, db_schema: str) -> AsyncIterator[int]:
+async def lock_key(
+    db_clean: None, db_engine: AsyncEngine, db_test_schema: str
+) -> AsyncIterator[int]:
     """Advisory locks are database-wide, even with separate xdist schemas."""
     yield randbits(30)
-    await wipe_schema(db_engine, db_schema)
+    await wipe_schema(db_engine, db_test_schema)
 
 
 @asynccontextmanager

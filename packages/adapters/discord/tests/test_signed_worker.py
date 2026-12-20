@@ -272,10 +272,10 @@ def config(db_preflight):
 
 
 @pytest.fixture
-def factory(db_schema):
+def factory(db_test_schema):
     def build(config, timeout_s):
         engine = build_test_engine(
-            config.url, db_schema, pool_size=1, max_overflow=3, pool_timeout=HANG_S
+            config.url, db_test_schema, pool_size=1, max_overflow=3, pool_timeout=HANG_S
         )
         require_owned_sessionmaker(engine)
         return engine

@@ -103,7 +103,7 @@ OriginClockFactory = Callable[[datetime], AbstractAsyncContextManager[OriginCloc
 def origin_clock(
     db_committing_engine: AsyncEngine,
     db_clean: None,
-    db_schema: str,
+    db_test_schema: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> OriginClockFactory:
     from daimon.core.stores import mux_state, turn_origins
@@ -114,10 +114,10 @@ def origin_clock(
         suffix = uuid.uuid4().hex
         table_name = f"origin_clock_{suffix}"
         function_name = f"read_origin_clock_{suffix}"
-        for name in (db_schema, table_name, function_name):
+        for name in (db_test_schema, table_name, function_name):
             assert re.fullmatch(r"[a-z_][a-z0-9_]*", name), name
-        table_sql = f'"{db_schema}"."{table_name}"'
-        clock_sql = f'"{db_schema}"."{function_name}"()'
+        table_sql = f'"{db_test_schema}"."{table_name}"'
+        clock_sql = f'"{db_test_schema}"."{function_name}"()'
         sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
         clock = OriginClock(sessions, table_sql, clock_sql, initial)
         real_func = turn_origins.func

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.metadata
 import importlib.util
 import json
@@ -201,6 +202,418 @@ def test_core_and_testing_conftest_reexports_keep_their_real_schema(
         timeout=180,
     )
     result.assert_outcomes(passed=12, deselected=1)
+
+
+@pytest.mark.usefixtures("db_preflight")
+def test_committing_cards_are_isolated_in_producer_order(pytester: pytest.Pytester) -> None:
+    root = Path(__file__).resolve().parents[3]
+    cards = root / "packages/core/tests/stores/test_host_call_cards.py"
+    pytester.makepyfile(
+        card_clock="""
+from datetime import UTC, datetime
+
+import pytest
+
+
+class FixedDatetime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        fixed = datetime(2026, 12, 1, tzinfo=UTC)
+        return fixed.astimezone(tz) if tz is not None else fixed.replace(tzinfo=None)
+
+
+@pytest.fixture(autouse=True)
+def fixed_card_clock(request, monkeypatch):
+    if request.node.path.name == "test_host_call_cards.py":
+        monkeypatch.setattr(request.module, "datetime", FixedDatetime)
+"""
+    )
+    result = pytester.runpytest_subprocess(
+        "-q",
+        "-n",
+        "0",
+        "-p",
+        "no:randomly",
+        "-p",
+        "card_clock",
+        "-c",
+        str(root / "pyproject.toml"),
+        f"{cards}::test_two_consumers_run_it_once_and_a_mismatch_runs_nothing",
+        f"{cards}::test_sweep_fails_an_approved_call_nobody_ran_as_not_run",
+        timeout=60,
+    )
+    result.assert_outcomes(passed=2, deselected=0)
+
+
+@pytest.mark.usefixtures("db_preflight")
+def test_prepared_engine_routes_share_one_boundary(pytester: pytest.Pytester) -> None:
+    root = Path(__file__).resolve().parents[3]
+    pytester.makeconftest(
+        """
+from collections import Counter
+
+import pytest
+from daimon.testing import db as shared
+from daimon.testing.db import (
+    committing_sessionmaker, db_clean, db_committing_engine, db_committing_pool,
+    db_engine, db_nullpool_engine, db_schema, db_session, db_session_factory,
+)
+from packages.core.tests.creation_exit_checks.conftest import bounded_engine
+from packages.core.tests.workflows.conftest import apart_sm
+from sqlalchemy import event
+
+ordinary_alias = db_engine
+
+@pytest.fixture(scope="session", autouse=True)
+def recorded():
+    wipes = []
+    builds = []
+    disposals = Counter()
+    schema_builds = Counter()
+    schema_drops = Counter()
+    worker_handles = {}
+    with pytest.MonkeyPatch.context() as patch:
+        wipe_schema = shared.wipe_schema
+        build_test_engine = shared.build_test_engine
+        create_schema = shared._create_schema_with_tables
+        drop_schema = shared._drop_schema
+
+        async def wipe(engine, schema, **options):
+            wipes.append(schema)
+            await wipe_schema(engine, schema, **options)
+
+        def build(url, schema, **options):
+            engine = build_test_engine(url, schema, **options)
+            builds.append(engine)
+
+            def disposed(_engine):
+                disposals[engine] += 1
+
+            event.listen(engine.sync_engine, "engine_disposed", disposed)
+            return engine
+
+        async def create(engine, schema):
+            schema_builds[schema] += 1
+            await create_schema(engine, schema)
+
+        async def drop(engine, schema):
+            schema_drops[schema] += 1
+            await drop_schema(engine, schema)
+
+        patch.setattr(shared, "wipe_schema", wipe)
+        patch.setattr(shared, "build_test_engine", build)
+        patch.setattr(shared, "_create_schema_with_tables", create)
+        patch.setattr(shared, "_drop_schema", drop)
+        yield wipes, builds, worker_handles
+
+        for schema, handles in worker_handles.items():
+            assert schema_builds[schema] == 1, "worker schema is built once"
+            assert schema_drops[schema] == 1, "worker schema is dropped once"
+            for engine, _ in handles:
+                assert builds.count(engine) == 1, "each retained engine is constructed once"
+                assert disposals[engine] == 1, "each retained engine is disposed once"
+"""
+    )
+    module = """
+import asyncio
+import os
+from contextlib import asynccontextmanager
+
+import pytest
+from daimon.testing.db import build_test_engine
+from daimon.testing.factories import make_tenant
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from sqlalchemy.pool import NullPool
+
+
+@asynccontextmanager
+async def session_on(handle):
+    if isinstance(handle, AsyncSession):
+        yield handle
+    elif isinstance(handle, AsyncEngine):
+        async with AsyncSession(handle) as session:
+            yield session
+    else:
+        async with handle() as session:
+            yield session
+
+
+async def seed(handle, schema, name):
+    async with session_on(handle) as session:
+        assert await session.scalar(text("SELECT current_schema()")) == schema, (
+            "route reaches its resolved schema"
+        )
+        await make_tenant(session, workspace_id=name)
+        await session.commit()
+
+
+async def tenant_count(handle, schema):
+    async with session_on(handle) as session:
+        assert await session.scalar(text("SELECT current_schema()")) == schema, (
+            "route reaches its resolved schema"
+        )
+        return await session.scalar(text("SELECT count(*) FROM tenants"))
+
+
+@asynccontextmanager
+async def verifier(preflight, schema):
+    engine = build_test_engine(preflight.url, schema, poolclass=NullPool)
+    try:
+        async with engine.connect() as conn:
+            yield conn
+    finally:
+        await engine.dispose()
+
+
+async def verify_committed(db_preflight, db_schema, name):
+    async with verifier(db_preflight, db_schema) as conn:
+        assert await conn.scalar(
+            text("SELECT count(*) FROM tenants WHERE external_id = :name"), {"name": name}
+        ) == 1, "a separate connection sees the commit"
+
+
+@pytest.fixture
+def wipe_start(recorded):
+    return len(recorded[0])
+
+
+@pytest.fixture
+async def mixed_seed(wipe_start, db_engine, db_schema):
+    await seed(db_engine, db_schema, "mixed")
+
+
+@pytest.mark.parametrize("bounded_engine", [1], indirect=True)
+async def test_mixed_access_prepares_once(
+    wipe_start, mixed_seed, db_clean, db_engine, db_committing_engine,
+    db_committing_pool, db_nullpool_engine, bounded_engine, apart_sm,
+    committing_sessionmaker, db_session, db_session_factory, db_schema, recorded,
+):
+    assert recorded[0][wipe_start:] == [db_schema], "mixed access prepares exactly once"
+    assert db_committing_engine is db_committing_pool, "both handles use the same pool"
+    for handle in (
+        db_engine, db_committing_engine, db_nullpool_engine, bounded_engine, apart_sm,
+        committing_sessionmaker, db_session, db_session_factory,
+    ):
+        assert await tenant_count(handle, db_schema) == 1, "later fixtures retain the seed"
+
+
+@pytest.fixture
+async def session_loop():
+    return asyncio.get_running_loop()
+
+
+def test_dynamic_engine_prepares_once(request, session_loop, db_schema, recorded, wipe_start):
+    unpooled = request.getfixturevalue("db_nullpool_engine")
+    session_loop.run_until_complete(seed(unpooled, db_schema, "dynamic"))
+    committing = request.getfixturevalue("db_committing_engine")
+    pool = request.getfixturevalue("db_committing_pool")
+    ordinary = request.getfixturevalue("db_engine")
+    request.getfixturevalue("db_clean")
+    assert committing is pool, "dynamic requests share the committing pool"
+    assert recorded[0][wipe_start:] == [db_schema], "dynamic requests prepare exactly once"
+    for handle in (unpooled, committing, ordinary):
+        assert session_loop.run_until_complete(tenant_count(handle, db_schema)) == 1, (
+            "later dynamic requests retain the seed"
+        )
+
+
+async def verify_worker_handles(recorded, db_schema, db_engine, db_nullpool_engine, db_committing_pool):
+    engines = (db_engine, db_nullpool_engine, db_committing_pool)
+    handles = tuple((engine, engine.pool) for engine in engines)
+    before = recorded[2].setdefault(db_schema, handles)
+    assert handles == before, "the resolved schema keeps its original engines and pools"
+    for engine in engines:
+        await tenant_count(engine, db_schema)
+
+
+async def test_engine_alias_reuses_pool(
+    ordinary_alias, db_engine, db_nullpool_engine, db_committing_pool, db_schema, recorded,
+):
+    assert ordinary_alias is db_engine, "engine aliases share a pool"
+    await verify_worker_handles(
+        recorded, db_schema, db_engine, db_nullpool_engine, db_committing_pool,
+    )
+
+
+class TestOtherWorkerSchema:
+    @pytest.fixture(scope="session")
+    def db_schema(self):
+        return f"test_w{os.getpid()}_a0763ef1"
+
+    async def test_two_worker_schema_definitions_stay_distinct(
+        self, db_engine, db_nullpool_engine, db_committing_pool, db_schema, recorded,
+    ):
+        assert len(recorded[2]) == 1, "the first schema's engines are still registered"
+        first_handles = next(iter(recorded[2].values()))
+        first_engines = {engine for engine, _ in first_handles}
+        assert all(
+            engine not in first_engines
+            for engine in (db_engine, db_nullpool_engine, db_committing_pool)
+        ), "the other schema gets independent physical engines"
+        await verify_worker_handles(
+            recorded, db_schema, db_engine, db_nullpool_engine, db_committing_pool,
+        )
+
+
+async def test_return_to_first_worker_schema(
+    ordinary_alias, db_engine, db_nullpool_engine, db_committing_pool, db_schema, recorded,
+):
+    assert ordinary_alias is db_engine, "the original schema's aliases still share a pool"
+    await verify_worker_handles(
+        recorded, db_schema, db_engine, db_nullpool_engine, db_committing_pool,
+    )
+
+
+async def test_worker_sentinel(db_engine, db_schema):
+    await seed(db_engine, db_schema, "sentinel")
+
+
+@pytest.mark.fresh_schema
+async def test_ddl_leaves_worker_sentinel_alone(db_engine, db_session, db_preflight, db_schema):
+    selected = await db_session.scalar(text("SELECT current_schema()"))
+    async with verifier(db_preflight, db_schema) as worker:
+        assert await worker.scalar(text("SELECT external_id FROM tenants")) == "sentinel", (
+            "marked setup leaves the worker sentinel alone"
+        )
+    assert await tenant_count(db_engine, selected) == 0, "DDL cannot see the worker sentinel"
+    await seed(db_engine, selected, "ddl")
+    async with db_engine.begin() as writer:
+        await writer.execute(text("ALTER TABLE tenants ADD COLUMN isolation_probe integer"))
+
+
+async def test_next_ordinary_setup_removes_worker_sentinel(db_engine, db_schema):
+    assert await tenant_count(db_engine, db_schema) == 0, "ordinary setup removes the sentinel"
+
+
+@pytest.mark.fresh_schema
+async def test_next_marked_setup_restores_the_original_table(db_engine, db_session):
+    selected = await db_session.scalar(text("SELECT current_schema()"))
+    assert await tenant_count(db_engine, selected) == 0, "the next DDL test starts empty"
+    async with db_engine.connect() as conn:
+        assert await conn.scalar(
+            text(
+                "SELECT count(*) FROM information_schema.columns WHERE table_schema = :schema "
+                "AND table_name = 'tenants' AND column_name = 'isolation_probe'"
+            ),
+            {"schema": selected},
+        ) == 0, "the next DDL test has the original table"
+"""
+    routes = {
+        "ordinary": "db_engine",
+        "committing": "db_committing_engine",
+        "unpooled": "db_nullpool_engine",
+        "committing_pool": "db_committing_pool",
+        "bounded": "bounded_engine",
+        "sibling": "apart_sm",
+        "independent_factory": "committing_sessionmaker",
+        "session": "db_session",
+        "shared_factory": "db_session_factory",
+    }
+    ordered = []
+    for case, fixture in routes.items():
+        decorator = suffix = ""
+        if case == "bounded":
+            decorator = '@pytest.mark.parametrize("bounded_engine", [1], indirect=True)\n'
+            suffix = "[1]"
+        module += f"""
+{decorator}async def test_produce_{case}({fixture}, db_schema, db_preflight):
+    await seed({fixture}, db_schema, {case!r})
+    await verify_committed(db_preflight, db_schema, {case!r})
+
+
+{decorator}async def test_consume_{case}({fixture}, db_schema):
+    assert await tenant_count({fixture}, db_schema) == 0, "the earlier commit was wiped"
+"""
+        ordered.extend((f"test_produce_{case}{suffix}", f"test_consume_{case}{suffix}"))
+    ordered.extend(
+        (
+            "test_mixed_access_prepares_once[1]",
+            "test_dynamic_engine_prepares_once",
+            "test_engine_alias_reuses_pool",
+            "TestOtherWorkerSchema::test_two_worker_schema_definitions_stay_distinct",
+            "test_return_to_first_worker_schema",
+            "test_worker_sentinel",
+            "test_ddl_leaves_worker_sentinel_alone",
+            "test_next_ordinary_setup_removes_worker_sentinel",
+            "test_next_marked_setup_restores_the_original_table",
+        )
+    )
+    path = pytester.makepyfile(test_routes=module)
+    result = pytester.runpytest_inprocess(
+        "-q",
+        "-n",
+        "0",
+        "-p",
+        "no:randomly",
+        "--tb=short",
+        "-c",
+        str(root / "pyproject.toml"),
+        *(f"{path}::{node}" for node in ordered),
+    )
+    result.assert_outcomes(passed=len(ordered), deselected=0)
+
+
+def test_dedicated_database_fixtures_require_a_prepared_target() -> None:
+    root = Path(__file__).resolve().parents[3]
+    fixtures = {
+        "packages/core/tests/creation_exit_checks/conftest.py": (
+            "bounded_engine",
+            "db_test_schema",
+        ),
+        "packages/core/tests/test_place_decision.py": ("locker", "db_test_schema"),
+        "packages/adapters/discord/tests/test_signed_worker.py": ("factory", "db_test_schema"),
+        "tests/integration/test_direct_messages.py": ("pooled_dm_sessionmaker", "db_test_schema"),
+        "tests/integration/conftest.py": ("schema_engine", "db_test_schema"),
+        "packages/adapters/teams/tests/conftest.py": ("service_session_factory", "db_test_schema"),
+        "packages/adapters/discord/tests/test_dm_routine_real_path.py": (
+            "harness",
+            "db_test_schema",
+        ),
+        "packages/adapters/mcp/tests/hub/test_personal_oauth.py": (
+            "oauth_storage",
+            "db_test_schema",
+        ),
+        "packages/core/tests/test_form_consume_pin.py": ("race_engine", "sibling_nullpool_engine"),
+        "packages/core/tests/test_thread_handoff.py": ("race_engine", "sibling_nullpool_engine"),
+        "packages/adapters/slack/tests/test_support_escalation_races.py": (
+            "race_engine",
+            "sibling_nullpool_engine",
+        ),
+        "packages/core/tests/test_usage_live_sweep_race.py": (
+            "usage_race_engine",
+            "sibling_nullpool_engine",
+        ),
+        "packages/core/tests/conftest.py": ("origin_clock", "db_test_schema"),
+        "packages/adapters/discord/tests/test_gateway_lease.py": ("lock_key", "db_test_schema"),
+        "packages/adapters/discord/tests/test_worker_owner.py": ("owner_key", "db_test_schema"),
+        "packages/core/tests/workflows/conftest.py": ("apart_sm", "sibling_nullpool_engine"),
+        "packages/adapters/mcp/tests/test_tool_search_queries.py": ("search_apps", "db_engine"),
+    }
+    missing = []
+    for file, (name, required) in fixtures.items():
+        tree = ast.parse((root / file).read_text())
+        fixture = next(
+            node
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name
+        )
+        dependencies = {arg.arg for arg in fixture.args.args}
+        if required == "sibling_nullpool_engine":
+            prepared = "db_engine" in dependencies and any(
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == required
+                and any(isinstance(arg, ast.Name) and arg.id == "db_engine" for arg in node.args)
+                for node in ast.walk(fixture)
+            )
+        else:
+            prepared = required in dependencies
+            if name == "search_apps":
+                prepared = prepared and "_search_apps_cache" in dependencies
+        if not prepared:
+            missing.append(f"{file}::{name} needs {required}")
+    assert not missing, "\n".join(missing)
 
 
 @pytest.mark.usefixtures("db_preflight")

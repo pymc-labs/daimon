@@ -7,7 +7,7 @@ import os
 import sys
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AsyncExitStack, contextmanager
 from typing import TYPE_CHECKING
 
 import pytest
@@ -18,7 +18,11 @@ from hypothesis import settings
 if TYPE_CHECKING:
     from anthropic import AsyncAnthropic
     from anthropic.types.beta import FileMetadata
-    from daimon.testing.db import DatabasePreflight
+    from daimon.testing.db import (
+        DatabasePreflight,
+        _DatabaseResources,  # pyright: ignore[reportPrivateUsage]
+        _PreparedDatabase,  # pyright: ignore[reportPrivateUsage]
+    )
 
 
 # Every property test runs `ci` unless it says otherwise; `--hypothesis-profile=full` runs
@@ -172,6 +176,37 @@ def db_preflight(db_schema: str) -> DatabasePreflight:
     from daimon.testing.db import preflight_test_database
 
     return preflight_test_database(db_schema)
+
+
+@pytest_asyncio.fixture(scope="session")
+async def _db_resources(  # pyright: ignore[reportUnusedFunction]
+    request: pytest.FixtureRequest,
+) -> AsyncIterator[_DatabaseResources]:
+    from daimon.testing.db import (
+        _WORKER_ENGINES,  # pyright: ignore[reportPrivateUsage]
+        _DatabaseResources,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    async with AsyncExitStack() as cleanup:
+        yield _DatabaseResources(cleanup, request.config.stash.setdefault(_WORKER_ENGINES, {}))
+
+
+@pytest_asyncio.fixture
+async def _db_target(  # pyright: ignore[reportUnusedFunction]
+    _db_resources: _DatabaseResources,
+    db_preflight: DatabasePreflight,
+    db_schema: str,
+    request: pytest.FixtureRequest,
+) -> AsyncIterator[_PreparedDatabase]:
+    from daimon.testing.db import _prepare_database  # pyright: ignore[reportPrivateUsage]
+
+    async with _prepare_database(_db_resources, db_preflight, db_schema, request) as target:
+        yield target
+
+
+@pytest.fixture
+def db_test_schema(_db_target: _PreparedDatabase) -> str:
+    return _db_target.schema
 
 
 @pytest.fixture
