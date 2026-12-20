@@ -7,10 +7,12 @@ BetaManagedAgentsSession is consumed by the turn driver and discarded.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import functools
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, cast
 
 import anthropic as anthropic_pkg
@@ -70,6 +72,19 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_WORKFLOW_RUN,
     MA_METADATA_KEY_WORKFLOW_STEP,
 )
+from daimon.core.door_creation import (
+    DoorAttempt,
+    DoorFallback,
+    DoorInstallation,
+    SessionMount,
+    Sessions,
+    door_cleanup_step,
+    install_session_doors,
+    owned_door_session_id,
+    revoke_app_chat,
+    revoke_session_doors,
+    verify_session_mount,
+)
 from daimon.core.errors import StoreError
 from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
 from daimon.core.features.session_identity import DEFAULT_IDENTITY, SessionIdentity
@@ -109,7 +124,17 @@ from daimon.core.memory_resource import (
     memory_scope,
 )
 from daimon.core.mux_compat import agent_spec, archive_vault, source_environment_record
+from daimon.core.session_exit import (
+    check_forward,
+    check_release,
+    creation_sessions,
+    finish_door_recovery,
+    is_protected,
+    ordinary_factory,
+    preserving,
+)
 from daimon.core.session_ports_compat import (
+    SessionProjectionError,
     archive_session_record,
     create_session_record,
     session_scope,
@@ -143,13 +168,17 @@ from mux.contracts.ids import Scope
 from mux.contracts.resources import ResourceBinding, WorkspaceSource
 from mux.drivers.anthropic import (
     UNCLASSIFIED_SOURCE_NAMESPACE,
+    SessionReceipt,
     agent_record,
+    classify_mutation_failure,
+    single_attempt_mutation,
 )
 from mux.errors import ScopeViolation
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
+    from daimon.core.door_selection import DoorRequest
     from daimon.core.turn.posture import ExemptReason
     from mux.contracts.resources import AgentSpec
 
@@ -291,7 +320,10 @@ async def _open_github_router(
                     dt.datetime.now(dt.UTC) + github_router_sessions.GITHUB_ROUTER_SESSION_TTL
                 ),
             )
-        record_id = record.id
+            if is_protected(session_factory):
+                record_id = record.id
+        if not is_protected(session_factory):
+            record_id = record.id
         await add_github_router_credential(
             anthropic,
             vault_id=vault_id,
@@ -299,6 +331,13 @@ async def _open_github_router(
             bearer=bearer,
             scope=scope,
         )
+    except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+        if is_protected(session_factory) and record_id is not None:
+            await finish_door_recovery(
+                session_factory,
+                functools.partial(_close_github_router_session, session_factory, record_id),
+            )
+        raise
     except Exception as exc:
         _log.warning(
             "session.github_router_unavailable",
@@ -307,7 +346,14 @@ async def _open_github_router(
             error_type=type(exc).__name__,
         )
         if record_id is not None:
-            await _close_github_router_session(session_factory, record_id)
+            if is_protected(session_factory):
+                await finish_door_recovery(
+                    session_factory,
+                    functools.partial(_close_github_router_session, session_factory, record_id),
+                )
+            else:
+                with preserving(session_factory):
+                    await _close_github_router_session(session_factory, record_id)
         return None
     return record_id
 
@@ -695,6 +741,141 @@ async def _channel_skill_name(
     return next((row.name for row in rows if row.tenant_id == tenant_id), None)
 
 
+def _door_now() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
+
+
+async def _cleanup_early_creation(
+    anthropic: AsyncAnthropic,
+    *,
+    session_factory: Sessions,
+    scope: Scope,
+    router_session_id: uuid.UUID | None,
+    session_id: str | None,
+    app_access: AppSessionAccess | None,
+    app_vault_id: str | None,
+    app_chat_jti: uuid.UUID | None,
+    relay_vault_id: str | None,
+) -> None:
+    if router_session_id is not None:
+        await _close_github_router_session(session_factory, router_session_id)
+
+    if session_id is not None:
+        await door_cleanup_step(
+            session_factory,
+            "session",
+            functools.partial(archive_session_record, anthropic, session_id, scope=scope),
+        )
+
+    if app_access is not None:
+
+        async def revoke_access() -> None:
+            async with httpx.AsyncClient() as client:
+                await revoke_app_access(session_factory, client, app_access)
+
+        await door_cleanup_step(session_factory, "app_access", revoke_access)
+
+    if app_vault_id is not None:
+        try:
+            await archive_app_vault(anthropic, vault_id=app_vault_id, scope=scope)
+        except Exception as error:
+            _log.warning(
+                "session.door_cleanup_failed",
+                stage="app_vault",
+                error_type=type(error).__name__,
+            )
+
+    if app_chat_jti is not None:
+        await door_cleanup_step(
+            session_factory,
+            "revoke",
+            functools.partial(revoke_app_chat, session_factory, app_chat_jti),
+        )
+
+    if relay_vault_id is not None:
+        await door_cleanup_step(
+            session_factory,
+            "relay_vault",
+            functools.partial(archive_vault, anthropic, relay_vault_id, scope=scope),
+        )
+
+
+async def _cleanup_door_attempt(
+    anthropic: AsyncAnthropic,
+    *,
+    session_factory: Sessions,
+    scope: Scope,
+    account_id: uuid.UUID,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    attempt: DoorAttempt,
+    router_session_id: uuid.UUID | None,
+    app_access: AppSessionAccess | None,
+    vault_id: str | None,
+    app_chat_jti: uuid.UUID | None,
+) -> None:
+    check_release(session_factory)
+
+    if router_session_id is not None:
+        await door_cleanup_step(
+            session_factory,
+            "router",
+            lambda: _close_github_router_session(session_factory, router_session_id),
+        )
+
+    if attempt.issued_door_jtis:
+        await door_cleanup_step(
+            session_factory,
+            "revoke",
+            lambda: revoke_session_doors(
+                session_factory,
+                jtis=attempt.issued_door_jtis,
+                now=_door_now(),
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                uncertain_mint=attempt.mint_commit_uncertain,
+            ),
+        )
+
+    owned_id = attempt.owned_session_id
+    if owned_id is not None:
+        await door_cleanup_step(
+            session_factory,
+            "session",
+            lambda: archive_session_record(anthropic, owned_id, scope=scope),
+        )
+
+    if app_access is not None:
+
+        async def revoke_access() -> None:
+            async with httpx.AsyncClient() as client:
+                await revoke_app_access(session_factory, client, app_access)
+
+        await door_cleanup_step(session_factory, "app_access", revoke_access)
+
+    if vault_id is not None:
+        await door_cleanup_step(
+            session_factory,
+            "app_vault",
+            lambda: archive_app_vault(anthropic, vault_id=vault_id, scope=scope),
+        )
+
+    if app_chat_jti is not None:
+        await door_cleanup_step(
+            session_factory,
+            "revoke",
+            functools.partial(revoke_app_chat, session_factory, app_chat_jti),
+        )
+
+    relay_id = attempt.relay_vault_id
+    if relay_id is not None:
+        await door_cleanup_step(
+            session_factory,
+            "relay_vault",
+            lambda: archive_vault(anthropic, relay_id, scope=scope),
+        )
+
+
 async def create_session(
     anthropic: AsyncAnthropic,
     *,
@@ -737,6 +918,9 @@ async def create_session(
     credential_seal_ids: Collection[str] = (),
     before_create: Callable[[], Awaitable[None]] | None = None,
     on_app_access: Callable[[AppSessionAccess], None] | None = None,
+    door_request: DoorRequest | None = None,
+    before_door_create: Callable[[], Awaitable[None]] | None = None,
+    on_mount: Callable[[SessionMount], None] | None = None,
     channel_skills: Sequence[MaSkill] = (),
     model_override: str | None = None,
     model_effort: str | None = None,
@@ -926,103 +1110,259 @@ async def create_session(
         app_mode = await _session_app_mode(
             session_factory, tenant_id=tenant_id, agent_id=agent_uuid
         )
-    app_grant_view: EffectiveAppGrantView | None = None
-    if app_mode:
-        assert tenant_id is not None and agent_uuid is not None and session_factory is not None
-        app_grant_view = await effective_app_grant_view(
-            session_factory,
-            tenant_id=tenant_id,
-            agent_id=agent_uuid,
-            fernet=fernet,
+    eligible = False
+    candidate_relay_urls: tuple[str, ...] | None = None
+    candidate_caller_vault: bool | None = None
+    if door_request is not None:
+        candidate_caller_vault = _caller_mcp_vault_required(
+            app_mode=app_mode,
+            mcp_settings=mcp_settings,
+            account_id=account_id,
+            agent_uuid=agent_uuid,
+            session_factory=session_factory,
         )
-    caller_vault = _caller_mcp_vault_required(
-        app_mode=app_mode,
-        mcp_settings=mcp_settings,
-        account_id=account_id,
-        agent_uuid=agent_uuid,
-        session_factory=session_factory,
-    )
-    shared_vault = app_mode and _shared_mcp_vault_required(
-        account_id=account_id,
-        hide_personal_for=hide_personal_for,
-        fernet=fernet,
-    )
-    vault_id: str | None = None
-    caller_vault_id: str | None = None
-    chat_session_id = (
-        str(uuid.uuid4())
-        if caller_vault and any(server.name == DAIMON_SERVER_NAME for server in agent.mcp_servers)
-        else None
-    )
-    execution_vault_id: str | None = None
-    relay_vault_id: str | None = None
-    router_session_id: uuid.UUID | None = None
-    github_transport: GithubTransport = "direct"
-    try:
+        candidate_relay_urls = (
+            ()
+            if mcp_settings is None or mcp_settings.public_url is None
+            else identity_relay_urls(
+                (server.url for server in agent.mcp_servers),
+                public_url=str(mcp_settings.public_url),
+            )
+        )
+
+    def receiver_eligible(request: DoorRequest) -> bool:
+        from daimon.core.mcp_auth import current_eval_item
+
+        caller = request.caller
+        expected = request.settings.mcp
+        return (
+            bool(request.candidates)
+            and before_create is not None
+            and before_door_create is not None
+            and on_mount is not None
+            and app_mode
+            and candidate_caller_vault is True
+            and personal_memory
+            and isinstance(account_id, uuid.UUID)
+            and isinstance(tenant_id, uuid.UUID)
+            and isinstance(agent_uuid, uuid.UUID)
+            and isinstance(relay_session_key, uuid.UUID)
+            and session_factory is not None
+            and caller.tenant_id == tenant_id
+            and caller.person == account_id
+            and caller.entry == "turn"
+            and caller.platform == "discord"
+            and caller.kind == "channel"
+            and caller.public_thread is True
+            and caller.attended is True
+            and caller.reach is False
+            and caller.routine_id is None
+            and caller.room_id is not None
+            and caller.thread_id is not None
+            and caller.room_id != caller.thread_id
+            and caller.room_id == origin_channel_id
+            and caller.thread_id == origin_thread_id
+            and caller.held == (hold.channel_id if hold else None)
+            and hold == memory_hold
+            and (
+                hold is None
+                or (
+                    hold.platform == caller.platform
+                    and hold.channel_id == caller.room_id
+                    and not hold.client
+                    and not hold.relay
+                )
+            )
+            and mcp_settings is not None
+            and mcp_settings.public_url is not None
+            and expected.public_url is not None
+            and bool(str(mcp_settings.public_url))
+            and str(mcp_settings.public_url) == str(expected.public_url)
+            and mcp_settings.jwt_secret is not None
+            and expected.jwt_secret is not None
+            and bool(mcp_settings.jwt_secret.get_secret_value())
+            and mcp_settings.jwt_secret.get_secret_value() == expected.jwt_secret.get_secret_value()
+            and not scope.is_platform
+            and not scope.is_legacy_host_authorized
+            and scope.tenant_id == str(tenant_id)
+            and scope.account_id == str(account_id)
+            and not requester_is_headless
+            and not app_session_unmapped
+            and not agent_chat
+            and not relay_chat_grant
+            and hide_personal_for is None
+            and private_dm_id is None
+            and slack_turn_context_id is None
+            and relay_routine_id is None
+            and relay_owner is None
+            and relay_destination is None
+            and relay_execution is None
+            and relay_dm_routine is None
+            and relay_dm_channel is None
+            and workflow_run_id is None
+            and workflow_step_id is None
+            and not candidate_relay_urls
+            and current_eval_item.get() is None
+        )
+
+    if door_request is not None:
+        eligible = receiver_eligible(door_request)
+
+    door_attempt: DoorAttempt | None = None
+    with (
+        creation_sessions(session_factory)
+        if eligible and session_factory is not None
+        else nullcontext(session_factory)
+    ) as current_factory:
+        session_factory = current_factory
+        app_grant_view: EffectiveAppGrantView | None = None
         if app_mode:
             assert tenant_id is not None and agent_uuid is not None and session_factory is not None
-            if app_grant_view is not None and app_grant_view[0]:
-                vault_id = await create_session_vault(
-                    anthropic,
-                    tenant_id=tenant_id,
-                    sessionmaker=session_factory,
-                    agent_id=agent_uuid,
-                    account_id=account_id,
-                    public_url=(
+            app_grant_view = await effective_app_grant_view(
+                session_factory,
+                tenant_id=tenant_id,
+                agent_id=agent_uuid,
+                fernet=fernet,
+            )
+        caller_vault = (
+            candidate_caller_vault
+            if candidate_caller_vault is not None
+            else _caller_mcp_vault_required(
+                app_mode=app_mode,
+                mcp_settings=mcp_settings,
+                account_id=account_id,
+                agent_uuid=agent_uuid,
+                session_factory=session_factory,
+            )
+        )
+        shared_vault = app_mode and _shared_mcp_vault_required(
+            account_id=account_id,
+            hide_personal_for=hide_personal_for,
+            fernet=fernet,
+        )
+        vault_id: str | None = None
+        caller_vault_id: str | None = None
+        chat_session_id = (
+            str(uuid.uuid4())
+            if caller_vault
+            and any(server.name == DAIMON_SERVER_NAME for server in agent.mcp_servers)
+            else None
+        )
+        execution_vault_id: str | None = None
+        relay_vault_id: str | None = None
+        router_session_id: uuid.UUID | None = None
+        github_transport: GithubTransport = "direct"
+        app_access: AppSessionAccess | None = None
+        created: BetaManagedAgentsSession | None = None
+        app_chat_jti: uuid.UUID | None = None
+
+        def capture_app_chat(jti: uuid.UUID) -> None:
+            nonlocal app_chat_jti
+            app_chat_jti = jti
+
+        try:
+            if app_mode:
+                assert (
+                    tenant_id is not None and agent_uuid is not None and session_factory is not None
+                )
+                if app_grant_view is not None and app_grant_view[0]:
+                    make_app_vault = (
+                        functools.partial(create_session_vault, on_chat_jti=capture_app_chat)
+                        if is_protected(session_factory)
+                        else create_session_vault
+                    )
+                    vault_id = await make_app_vault(
+                        anthropic,
+                        tenant_id=tenant_id,
+                        sessionmaker=session_factory,
+                        agent_id=agent_uuid,
+                        account_id=account_id,
+                        public_url=(
+                            str(mcp_settings.public_url)
+                            if mcp_settings is not None and mcp_settings.public_url is not None
+                            else None
+                        ),
+                        jwt_secret=(
+                            mcp_settings.jwt_secret.get_secret_value().encode()
+                            if mcp_settings is not None and mcp_settings.jwt_secret is not None
+                            else None
+                        ),
+                        hold=hold,
+                    )
+                    public_url = (
                         str(mcp_settings.public_url)
                         if mcp_settings is not None and mcp_settings.public_url is not None
                         else None
-                    ),
-                    jwt_secret=(
-                        mcp_settings.jwt_secret.get_secret_value().encode()
-                        if mcp_settings is not None and mcp_settings.jwt_secret is not None
-                        else None
-                    ),
-                    hold=hold,
-                )
-                public_url = (
-                    str(mcp_settings.public_url)
-                    if mcp_settings is not None and mcp_settings.public_url is not None
-                    else None
-                )
-                if public_url is not None and _needs_github_router(
-                    app_grant_view,
-                    agent=agent,
-                    enabled=github_mcp_router,
-                    public_url=public_url,
-                ):
-                    router_session_id = await _open_github_router(
+                    )
+                    if public_url is not None and _needs_github_router(
+                        app_grant_view,
+                        agent=agent,
+                        enabled=github_mcp_router,
+                        public_url=public_url,
+                    ):
+                        router_session_id = await _open_github_router(
+                            anthropic,
+                            session_factory=session_factory,
+                            tenant_id=tenant_id,
+                            agent_id=agent_uuid,
+                            account_id=account_id,
+                            vault_id=vault_id,
+                            public_url=public_url,
+                            scope=scope,
+                        )
+                        if router_session_id is not None:
+                            github_transport = "router"
+                if shared_vault:
+                    assert hide_personal_for is not None and fernet is not None
+                    # A shared thread's own vault: the agent's shared tokens only.
+                    caller_vault_id = await sync_shared_mcp_credentials(
                         anthropic,
-                        session_factory=session_factory,
+                        sessionmaker=session_factory,
+                        fernet=fernet,
                         tenant_id=tenant_id,
                         agent_id=agent_uuid,
+                        owner=hide_personal_for,
+                        exclude_github_copilot=True,
+                    )
+                if caller_vault:
+                    assert account_id is not None and session_factory is not None
+                    assert (
+                        mcp_settings is not None
+                        and mcp_settings.public_url is not None
+                        and mcp_settings.jwt_secret is not None
+                    )
+                    caller_vault_id = await ensure_agent_mcp_vault(
+                        anthropic,
                         account_id=account_id,
-                        vault_id=vault_id,
-                        public_url=public_url,
+                        agent_id=agent_uuid,
+                        jwt_secret=mcp_settings.jwt_secret.get_secret_value().encode(),
+                        public_url=str(mcp_settings.public_url),
+                        now=dt.datetime.now(dt.UTC),
+                        session_factory=session_factory,
+                        slack_turn_context_id=slack_turn_context_id,
+                        hold=hold,
                         scope=scope,
                     )
-                    if router_session_id is not None:
-                        github_transport = "router"
-            if shared_vault:
-                assert hide_personal_for is not None and fernet is not None
-                # A shared thread's own vault: the agent's shared tokens only.
-                caller_vault_id = await sync_shared_mcp_credentials(
-                    anthropic,
-                    sessionmaker=session_factory,
-                    fernet=fernet,
-                    tenant_id=tenant_id,
-                    agent_id=agent_uuid,
-                    owner=hide_personal_for,
-                    exclude_github_copilot=True,
-                )
-            if caller_vault:
-                assert account_id is not None and session_factory is not None
+            elif caller_vault:
                 assert (
                     mcp_settings is not None
                     and mcp_settings.public_url is not None
                     and mcp_settings.jwt_secret is not None
                 )
-                caller_vault_id = await ensure_agent_mcp_vault(
+                if account_id is None:
+                    raise ValueError(
+                        "account_id is required when mcp_settings has public_url and jwt_secret"
+                    )
+                if agent_uuid is None:
+                    raise ValueError(
+                        "agent_uuid is required when mcp_settings has public_url and jwt_secret"
+                    )
+                if session_factory is None:
+                    raise ValueError(
+                        "session_factory is required when mcp_settings has"
+                        " public_url and jwt_secret"
+                    )
+                vault_id = await ensure_agent_mcp_vault(
                     anthropic,
                     account_id=account_id,
                     agent_id=agent_uuid,
@@ -1034,584 +1374,809 @@ async def create_session(
                     hold=hold,
                     scope=scope,
                 )
-        elif caller_vault:
-            assert (
-                mcp_settings is not None
-                and mcp_settings.public_url is not None
-                and mcp_settings.jwt_secret is not None
-            )
-            if account_id is None:
-                raise ValueError(
-                    "account_id is required when mcp_settings has public_url and jwt_secret"
-                )
-            if agent_uuid is None:
-                raise ValueError(
-                    "agent_uuid is required when mcp_settings has public_url and jwt_secret"
-                )
-            if session_factory is None:
-                raise ValueError(
-                    "session_factory is required when mcp_settings has public_url and jwt_secret"
-                )
-            vault_id = await ensure_agent_mcp_vault(
-                anthropic,
-                account_id=account_id,
-                agent_id=agent_uuid,
-                jwt_secret=mcp_settings.jwt_secret.get_secret_value().encode(),
-                public_url=str(mcp_settings.public_url),
-                now=dt.datetime.now(dt.UTC),
-                session_factory=session_factory,
-                slack_turn_context_id=slack_turn_context_id,
-                hold=hold,
-                scope=scope,
-            )
 
-        if chat_session_id is not None:
-            assert mcp_settings is not None and mcp_settings.public_url is not None
-            assert mcp_settings.jwt_secret is not None and account_id is not None
-            assert agent_uuid is not None and session_factory is not None
-            execution_vault_id = await ensure_agent_mcp_vault(
-                anthropic,
-                account_id=account_id,
-                agent_id=agent_uuid,
-                jwt_secret=mcp_settings.jwt_secret.get_secret_value().encode(),
-                public_url=session_mcp_url(str(mcp_settings.public_url), chat_session_id),
-                now=dt.datetime.now(dt.UTC),
-                session_factory=session_factory,
-                slack_turn_context_id=slack_turn_context_id,
-                chat_session_id=chat_session_id,
-                hold=hold,
-                seal_ids=credential_seal_ids,
-                scope=scope,
-            )
-
-        relay_urls = (
-            ()
-            if mcp_settings is None or mcp_settings.public_url is None
-            else identity_relay_urls(
-                (server.url for server in agent.mcp_servers),
-                public_url=str(mcp_settings.public_url),
-            )
-        )
-        if relay_urls and (caller_vault_id or vault_id) is not None and account_id is not None:
-            assert agent_uuid is not None and session_factory is not None
-            assert mcp_settings is not None and mcp_settings.jwt_secret is not None
-            relay_vault_id = await create_relay_vault(
-                anthropic,
-                session_factory=session_factory,
-                account_id=account_id,
-                agent_id=agent_uuid,
-                jwt_secret=mcp_settings.jwt_secret.get_secret_value().encode(),
-                relay_urls=relay_urls,
-                # A DM routine's turn binds its routine beside its session, only with
-                # the exact grant the relay finds the turn by; otherwise today's binding.
-                relay=relay_dm_routine.binding(
-                    agent.name, session_key=relay_session_key, grant=chat_session_id
-                )
-                if relay_dm_routine is not None
-                and relay_dm_routine.channel is not None
-                and relay_session_key is not None
-                and chat_session_id is not None
-                and relay_routine_id is None
-                else RelayBinding(
-                    agent_name=agent.name,
-                    session_key=relay_session_key,
-                    routine_id=relay_routine_id,
-                    owner=relay_owner,
-                    destination=relay_destination,
-                    grant=chat_session_id if relay_session_key is not None else None,
-                    # An agent chat being created: its grant alone, so the relay can find
-                    # its driver for the listing the provider makes before its id is known.
-                    chat_grant=chat_session_id
-                    if relay_chat_grant
-                    and agent_chat
-                    and (relay_session_key, relay_routine_id, relay_owner, relay_destination)
-                    == (None, None, None, None)
-                    and relay_dm_channel is None
-                    else None,
-                    # A lane's session: its run and run-as person, never beside a routine.
-                    workflow_run_id=workflow_run_id
-                    if relay_owner is not None and relay_routine_id is None
-                    else None,
-                    dm_channel=relay_dm_channel,
-                    execution=relay_execution
-                    if (relay_routine_id is not None and relay_destination is not None)
-                    or (relay_owner is not None and workflow_run_id is not None)
-                    else None,
-                ),
-                now=dt.datetime.now(dt.UTC),
-                scope=scope,
-                slack_turn_context_id=slack_turn_context_id,
-                hold=hold,
-            )
-
-        # External MCP servers are attached to the AGENT, so every caller who
-        # mentions it gets the toolset — but MA resolves each server's credential
-        # from the vault mounted here, which is the CALLER's. Mirror the agent's
-        # stored credentials in on every session create (same shape as the Copilot
-        # mirror above) or callers who did not personally attach a server fail the
-        # whole turn at MCP init. Not degrade-not-block: see
-        # mirror_credentials_into_vault.
-        credential_vault_id = caller_vault_id if app_mode else vault_id
-        if _agent_mcp_mirror_required(
-            vault_available=credential_vault_id is not None,
-            account_id=account_id,
-            tenant_id=tenant_id,
-            agent_uuid=agent_uuid,
-            session_factory=session_factory,
-            fernet=fernet,
-        ):
-            assert (
-                credential_vault_id is not None and account_id is not None and tenant_id is not None
-            )
-            assert agent_uuid is not None and session_factory is not None and fernet is not None
-            # Under the vault lock, so a person's OAuth grant replacing a shared
-            # token at the same URL never sees this recreate it between its delete
-            # and its create, and a removed token is never written back.
-            await mirror_stored_credentials(
-                anthropic,
-                sessionmaker=session_factory,
-                fernet=fernet,
-                tenant_id=tenant_id,
-                agent_id=agent_uuid,
-                lock_account_id=account_id,
-                vault_id=credential_vault_id,
-                scope=scope,
-                exclude_github_copilot=app_mode,
-            )
-
-        resources: list[Resource] = list(extra_resources)
-        app_access: AppSessionAccess | None = None
-        provisional_session_id = f"pending:{uuid.uuid4()}"
-        if tenant_id is not None and agent_uuid is not None and session_factory is not None:
-            mount = (
-                await upload_env_and_mount(
+            if chat_session_id is not None:
+                assert mcp_settings is not None and mcp_settings.public_url is not None
+                assert mcp_settings.jwt_secret is not None and account_id is not None
+                assert agent_uuid is not None and session_factory is not None
+                execution_vault_id = await ensure_agent_mcp_vault(
                     anthropic,
-                    session_factory,
+                    account_id=account_id,
+                    agent_id=agent_uuid,
+                    jwt_secret=mcp_settings.jwt_secret.get_secret_value().encode(),
+                    public_url=session_mcp_url(str(mcp_settings.public_url), chat_session_id),
+                    now=dt.datetime.now(dt.UTC),
+                    session_factory=session_factory,
+                    slack_turn_context_id=slack_turn_context_id,
+                    chat_session_id=chat_session_id,
+                    hold=hold,
+                    seal_ids=credential_seal_ids,
+                    scope=scope,
+                )
+
+            relay_urls = (
+                candidate_relay_urls
+                if candidate_relay_urls is not None
+                else (
+                    ()
+                    if mcp_settings is None or mcp_settings.public_url is None
+                    else identity_relay_urls(
+                        (server.url for server in agent.mcp_servers),
+                        public_url=str(mcp_settings.public_url),
+                    )
+                )
+            )
+            if relay_urls and (caller_vault_id or vault_id) is not None and account_id is not None:
+                assert agent_uuid is not None and session_factory is not None
+                assert mcp_settings is not None and mcp_settings.jwt_secret is not None
+                relay_vault_id = await create_relay_vault(
+                    anthropic,
+                    session_factory=session_factory,
+                    account_id=account_id,
+                    agent_id=agent_uuid,
+                    jwt_secret=mcp_settings.jwt_secret.get_secret_value().encode(),
+                    relay_urls=relay_urls,
+                    # A DM routine's turn binds its routine beside its session, only with
+                    # the exact grant the relay finds the turn by; otherwise today's binding.
+                    relay=relay_dm_routine.binding(
+                        agent.name, session_key=relay_session_key, grant=chat_session_id
+                    )
+                    if relay_dm_routine is not None
+                    and relay_dm_routine.channel is not None
+                    and relay_session_key is not None
+                    and chat_session_id is not None
+                    and relay_routine_id is None
+                    else RelayBinding(
+                        agent_name=agent.name,
+                        session_key=relay_session_key,
+                        routine_id=relay_routine_id,
+                        owner=relay_owner,
+                        destination=relay_destination,
+                        grant=chat_session_id if relay_session_key is not None else None,
+                        # An agent chat being created: its grant alone, so the relay can find
+                        # its driver for the listing the provider makes before its id is known.
+                        chat_grant=chat_session_id
+                        if relay_chat_grant
+                        and agent_chat
+                        and (relay_session_key, relay_routine_id, relay_owner, relay_destination)
+                        == (None, None, None, None)
+                        and relay_dm_channel is None
+                        else None,
+                        # A lane's session: its run and run-as person, never beside a routine.
+                        workflow_run_id=workflow_run_id
+                        if relay_owner is not None and relay_routine_id is None
+                        else None,
+                        dm_channel=relay_dm_channel,
+                        execution=relay_execution
+                        if (relay_routine_id is not None and relay_destination is not None)
+                        or (relay_owner is not None and workflow_run_id is not None)
+                        else None,
+                    ),
+                    now=dt.datetime.now(dt.UTC),
+                    scope=scope,
+                    slack_turn_context_id=slack_turn_context_id,
+                    hold=hold,
+                )
+
+            # External MCP servers are attached to the AGENT, so every caller who
+            # mentions it gets the toolset — but MA resolves each server's credential
+            # from the vault mounted here, which is the CALLER's. Mirror the agent's
+            # stored credentials in on every session create (same shape as the Copilot
+            # mirror above) or callers who did not personally attach a server fail the
+            # whole turn at MCP init. Not degrade-not-block: see
+            # mirror_credentials_into_vault.
+            credential_vault_id = caller_vault_id if app_mode else vault_id
+            if _agent_mcp_mirror_required(
+                vault_available=credential_vault_id is not None,
+                account_id=account_id,
+                tenant_id=tenant_id,
+                agent_uuid=agent_uuid,
+                session_factory=session_factory,
+                fernet=fernet,
+            ):
+                assert (
+                    credential_vault_id is not None
+                    and account_id is not None
+                    and tenant_id is not None
+                )
+                assert agent_uuid is not None and session_factory is not None and fernet is not None
+                # Under the vault lock, so a person's OAuth grant replacing a shared
+                # token at the same URL never sees this recreate it between its delete
+                # and its create, and a removed token is never written back.
+                await mirror_stored_credentials(
+                    anthropic,
+                    sessionmaker=session_factory,
+                    fernet=fernet,
                     tenant_id=tenant_id,
                     agent_id=agent_uuid,
-                    exclude_github=app_mode,
+                    lock_account_id=account_id,
+                    vault_id=credential_vault_id,
+                    scope=scope,
+                    exclude_github_copilot=app_mode,
                 )
-                if toolset.env_file
-                else None
-            )
-            if mount is not None:
-                resources.append(mount)
-            if memory_hold is not None:
-                # A held turn mounts only its channel's store, shared with
-                # everyone there, so nothing agent-wide or personal can leak in.
-                if identity.channel_memory:
-                    try:
-                        resources.append(
-                            await ensure_channel_memory_store_and_mount(
+
+            resources: list[Resource] = list(extra_resources)
+            provisional_session_id = f"pending:{uuid.uuid4()}"
+            if tenant_id is not None and agent_uuid is not None and session_factory is not None:
+                mount = (
+                    await upload_env_and_mount(
+                        anthropic,
+                        session_factory,
+                        tenant_id=tenant_id,
+                        agent_id=agent_uuid,
+                        exclude_github=app_mode,
+                    )
+                    if toolset.env_file
+                    else None
+                )
+                if mount is not None:
+                    resources.append(mount)
+                if memory_hold is not None:
+                    # A held turn mounts only its channel's store, shared with
+                    # everyone there, so nothing agent-wide or personal can leak in.
+                    if identity.channel_memory:
+                        try:
+                            resources.append(
+                                await ensure_channel_memory_store_and_mount(
+                                    anthropic,
+                                    session_factory,
+                                    tenant_id=tenant_id,
+                                    agent_id=agent_uuid,
+                                    platform=memory_hold.platform,
+                                    channel_id=memory_hold.channel_id,
+                                    agent_name=resource_agent.name,
+                                    read_only=memory_read_only,
+                                )
+                            )
+                        except (anthropic_pkg.APIError, StoreError) as exc:
+                            _log.warning(
+                                "memory_store.channel_mount_failed",
+                                tenant_id=str(tenant_id),
+                                agent_uuid=str(agent_uuid),
+                                agent_name=resource_agent.name,
+                                error=str(exc),
+                                causes=backend_refusal_causes(exc),
+                            )
+                else:
+                    personal_mount: BetaManagedAgentsMemoryStoreResourceParam | None = None
+                    if personal_memory and identity.personal_memory and account_id is not None:
+                        try:
+                            personal_mount = await ensure_personal_memory_store_and_mount(
                                 anthropic,
                                 session_factory,
                                 tenant_id=tenant_id,
                                 agent_id=agent_uuid,
-                                platform=memory_hold.platform,
-                                channel_id=memory_hold.channel_id,
-                                agent_name=resource_agent.name,
+                                account_id=account_id,
+                                agent_name=agent.name,
                                 read_only=memory_read_only,
                             )
-                        )
-                    except (anthropic_pkg.APIError, StoreError) as exc:
-                        _log.warning(
-                            "memory_store.channel_mount_failed",
-                            tenant_id=str(tenant_id),
-                            agent_uuid=str(agent_uuid),
-                            agent_name=resource_agent.name,
-                            error=str(exc),
-                            causes=backend_refusal_causes(exc),
-                        )
-            else:
-                personal_mount: BetaManagedAgentsMemoryStoreResourceParam | None = None
-                if personal_memory and identity.personal_memory and account_id is not None:
-                    try:
-                        personal_mount = await ensure_personal_memory_store_and_mount(
-                            anthropic,
-                            session_factory,
-                            tenant_id=tenant_id,
-                            agent_id=agent_uuid,
-                            account_id=account_id,
-                            agent_name=agent.name,
-                            read_only=memory_read_only,
-                        )
-                    except (anthropic_pkg.APIError, StoreError) as exc:
-                        _log.warning(
-                            "memory_store.personal_mount_failed",
-                            tenant_id=str(tenant_id),
-                            agent_uuid=str(agent_uuid),
-                            agent_name=agent.name,
-                            error=str(exc),
-                            causes=backend_refusal_causes(exc),
-                        )
-                if identity.shared_memory:
-                    try:
-                        memory_resource = await ensure_memory_store_and_mount(
-                            anthropic,
-                            session_factory,
-                            tenant_id=tenant_id,
-                            agent_id=agent_uuid,
-                            agent_name=resource_agent.name,
-                            read_only=memory_read_only,
-                            personal_mounted=personal_mount is not None,
-                            expected_memory_store_id=None,
-                        )
-                        resources.append(memory_resource)
-                    except (anthropic_pkg.APIError, StoreError) as exc:
-                        _log.warning(
-                            "memory_store.mount_failed",
-                            tenant_id=str(tenant_id),
-                            agent_uuid=str(agent_uuid),
-                            agent_name=resource_agent.name,
-                            error=str(exc),
-                            causes=backend_refusal_causes(exc),
-                        )
-                if personal_mount is not None:
-                    resources.append(personal_mount)
-
-        # A server somebody connected through OAuth authenticates from the
-        # connecting person's vault alone, so mounting it on anyone else's session
-        # only buys them a failed MCP init and a degraded-turn notice every turn.
-        # Overrides keep it off THIS session without touching the agent spec the
-        # people who did connect it still answer from.
-        #
-        # The same override carries the deployment's tool-safety policy: gated
-        # third-party toolsets are sent as `always_ask` whatever the agent itself
-        # stores, so every new session is gated however the agent was written.
-        agent_argument: Agent = agent.id
-        hidden: frozenset[str] = frozenset()
-        # A shared thread's session has no account; its synthetic owner, who
-        # connected nothing, hides every server someone connected personally.
-        hiding_for = account_id if account_id is not None else hide_personal_for
-        if (
-            hiding_for is not None
-            and tenant_id is not None
-            and agent_uuid is not None
-            and session_factory is not None
-        ):
-            hidden = await resolve_hidden_mcp_server_names(
-                session_factory,
-                tenant_id=tenant_id,
-                agent_id=agent_uuid,
-                account_id=hiding_for,
-                server_urls={server.name: server.url for server in agent.mcp_servers},
-            )
-            if hidden:
-                _log.info(
-                    "session.personal_mcp_servers_hidden",
-                    agent_uuid=str(agent_uuid),
-                    account_id=str(hiding_for),
-                    server_names=sorted(hidden),
-                )
-        public_url = (
-            str(mcp_settings.public_url)
-            if mcp_settings is not None and mcp_settings.public_url is not None
-            else None
-        )
-        tools = session_tools(
-            agent,
-            hidden,
-            tool_safety=tool_safety,
-            public_url=public_url,
-            asks_before_publishing=asks_before_publishing,
-            legacy_memory_servers=legacy_memory_servers,
-            confirmed_tools=confirmed_tools,
-            daimon_rule_tools=daimon_rule_tools,
-            toolset=toolset,
-            has_skills=bool(
-                session_skills(agent, channel_skills, agent_skills=identity.agent_skills)
-            ),
-        )
-        if session_factory is not None and tenant_id is not None and agent_uuid is not None:
-            await record_enabled_daimon_tools(
-                session_factory,
-                tenant_id=tenant_id,
-                agent_id=agent_uuid,
-                tools=[tool.model_dump(mode="json") for tool in tools],
-                agent_version=agent.version,
-            )
-        servers = session_mcp_servers(
-            agent,
-            hidden,
-            tool_safety=tool_safety,
-            public_url=public_url,
-            confirmed_tools=confirmed_tools,
-            chat_session_id=chat_session_id,
-            github_transport=github_transport,
-            toolset=toolset,
-        )
-        gated = list(tools) != list(visible_tools(agent, hidden))
-        healed = list(servers) != list(visible_mcp_servers(agent, hidden))
-        if (
-            hidden
-            or gated
-            or healed
-            or channel_skills
-            or (agent.skills and not identity.agent_skills)
-            or model_override is not None
-            or system_override is not None
-        ):
-            overrides: BetaManagedAgentsAgentWithOverridesParams = {
-                "type": "agent_with_overrides",
-                "id": agent.id,
-                # No `version`: a bare id pins the latest, which is what every
-                # other session gets, and both arrays below are full
-                # replacements — there is nothing left for a version to pin.
-                "mcp_servers": [
-                    BetaManagedAgentsURLMCPServerParams(
-                        name=server.name, type="url", url=server.url
-                    )
-                    for server in servers
-                ],
-                "tools": [
-                    cast(Tool, tool.model_dump(mode="json", exclude_none=True)) for tool in tools
-                ],
-            }
-            carried = (
-                None if model_override is None else sent_effort(agent, model_override, model_effort)
-            )
-            if model_override is not None:
-                overrides["model"] = (
-                    model_override
-                    if carried is None
-                    # The API takes an effort the SDK's param type doesn't list yet.
-                    else cast(
-                        BetaManagedAgentsModelConfigParams,
-                        {
-                            "id": model_override,
-                            "speed": agent.model.speed
-                            if model_override == agent.model.id
-                            else "standard",
-                            "effort": carried,
-                        },
-                    )
-                )
-            if system_override is not None:
-                overrides["system"] = system_override
-            if channel_skills or not identity.agent_skills:
-                # A full replacement too: the agent's own at the versions it pins.
-                overrides["skills"] = [
-                    cast(BetaManagedAgentsSkillParams, skill.model_dump(mode="json"))
-                    for skill in session_skills(
-                        agent, channel_skills, agent_skills=identity.agent_skills
-                    )
-                ]
-                _log.info("session.channel_skills_applied", agent_id=agent.id)
-            agent_argument = overrides
-            if healed:
-                # The reserved name on a server daimon does not run: the tool-safety
-                # exemption is for the real endpoint only, so this session gets it.
-                _log.warning("session.reserved_mcp_server_healed", agent_id=agent.id)
-            if gated:
-                _log.info("session.tool_safety_applied", agent_id=agent.id)
-
-        metadata = _session_metadata(
-            account_id=account_id,
-            tenant_id=tenant_id,
-            billing_exempt=billing_exempt,
-            budget_channel_id=budget_channel_id,
-            agent_chat=agent_chat,
-        )
-        if workflow_run_id is not None:
-            metadata[MA_METADATA_KEY_WORKFLOW_RUN] = str(workflow_run_id)
-        if workflow_step_id is not None:
-            metadata[MA_METADATA_KEY_WORKFLOW_STEP] = str(workflow_step_id)
-        if chat_session_id is not None:
-            metadata[MA_METADATA_KEY_CHAT_SESSION] = chat_session_id
-        if github_transport == "router":
-            metadata[MA_METADATA_KEY_GITHUB_TRANSPORT] = github_transport
-        if slack_turn_context_id is not None:
-            metadata[MA_METADATA_KEY_PRIVATE_DM] = str(slack_turn_context_id)
-        elif private_dm_id is not None:
-            metadata[MA_METADATA_KEY_PRIVATE_DM] = private_dm_id
-        if origin_channel_id is not None:
-            metadata.update(
-                origin_stamp(
-                    channel_id=origin_channel_id,
-                    thread_id=origin_thread_id,
-                    seal=origin_seal_ids,
-                )
-            )
-
-        created: BetaManagedAgentsSession | None = None
-        try:
-            if app_mode and vault_id is not None:
-                assert (
-                    tenant_id is not None and agent_uuid is not None and session_factory is not None
-                )
-                async with httpx.AsyncClient() as app_client:
-                    app_access = await prepare_app_access(
-                        session_factory,
-                        app_client,
-                        tenant_id=tenant_id,
-                        agent_id=agent_uuid,
-                        account_id=None if requester_is_headless else account_id,
-                        provisional_session_id=provisional_session_id,
-                        config=agent_github_app or GithubAppSettings(),
-                        fernet=fernet,
-                        cache=REQUESTER_CACHE,
-                        grant_view=app_grant_view,
-                        anthropic=anthropic,
-                        vault_id=vault_id,
-                        router_session_id=router_session_id,
-                    )
-                if on_app_access is not None:
-                    on_app_access(app_access)
-                resources.extend(app_access.resources)
-                if app_access.per_token_credentials and any(
-                    token.credential_name.startswith("GH_TOKEN_I") for token in app_access.tokens
-                ):
-                    entries = repo_credential_entries(app_access)
-                    resources.extend(
-                        await upload_github_repo_helpers_and_mount(
-                            anthropic,
-                            session_factory,
-                            entries=entries,
-                            tenant_id=tenant_id,
-                        )
-                    )
-                    metadata["daimon_github_repo_map_sha256"] = github_repo_map_sha256(entries)
-                    metadata["daimon_github_repo_script_sha256"] = github_repo_script_sha256()
-                if app_access.tokens:
-                    # Degrade-not-block: without it, commits just carry no preset author.
-                    try:
-                        async with httpx.AsyncClient() as identity_client:
-                            bot_identity = await resolve_bot_identity(
-                                identity_client,
-                                slug=(agent_github_app or GithubAppSettings()).app_slug,
+                        except (anthropic_pkg.APIError, StoreError) as exc:
+                            _log.warning(
+                                "memory_store.personal_mount_failed",
+                                tenant_id=str(tenant_id),
+                                agent_uuid=str(agent_uuid),
+                                agent_name=agent.name,
+                                error=str(exc),
+                                causes=backend_refusal_causes(exc),
                             )
-                        if bot_identity is not None:
-                            resources.append(
-                                await upload_git_identity_and_mount(
-                                    anthropic, session_factory, identity=bot_identity, scope=scope
+                    if identity.shared_memory:
+                        try:
+                            memory_resource = await ensure_memory_store_and_mount(
+                                anthropic,
+                                session_factory,
+                                tenant_id=tenant_id,
+                                agent_id=agent_uuid,
+                                agent_name=resource_agent.name,
+                                read_only=memory_read_only,
+                                personal_mounted=personal_mount is not None,
+                                expected_memory_store_id=None,
+                            )
+                            resources.append(memory_resource)
+                        except (anthropic_pkg.APIError, StoreError) as exc:
+                            _log.warning(
+                                "memory_store.mount_failed",
+                                tenant_id=str(tenant_id),
+                                agent_uuid=str(agent_uuid),
+                                agent_name=resource_agent.name,
+                                error=str(exc),
+                                causes=backend_refusal_causes(exc),
+                            )
+                    if personal_mount is not None:
+                        resources.append(personal_mount)
+
+            # A server somebody connected through OAuth authenticates from the
+            # connecting person's vault alone, so mounting it on anyone else's session
+            # only buys them a failed MCP init and a degraded-turn notice every turn.
+            # Overrides keep it off THIS session without touching the agent spec the
+            # people who did connect it still answer from.
+            #
+            # The same override carries the deployment's tool-safety policy: gated
+            # third-party toolsets are sent as `always_ask` whatever the agent itself
+            # stores, so every new session is gated however the agent was written.
+            agent_argument: str | BetaManagedAgentsAgentWithOverridesParams = agent.id
+            hidden: frozenset[str] = frozenset()
+            # A shared thread's session has no account; its synthetic owner, who
+            # connected nothing, hides every server someone connected personally.
+            hiding_for = account_id if account_id is not None else hide_personal_for
+            if (
+                hiding_for is not None
+                and tenant_id is not None
+                and agent_uuid is not None
+                and session_factory is not None
+            ):
+                hidden = await resolve_hidden_mcp_server_names(
+                    session_factory,
+                    tenant_id=tenant_id,
+                    agent_id=agent_uuid,
+                    account_id=hiding_for,
+                    server_urls={server.name: server.url for server in agent.mcp_servers},
+                )
+                if hidden:
+                    _log.info(
+                        "session.personal_mcp_servers_hidden",
+                        agent_uuid=str(agent_uuid),
+                        account_id=str(hiding_for),
+                        server_names=sorted(hidden),
+                    )
+            public_url = (
+                str(mcp_settings.public_url)
+                if mcp_settings is not None and mcp_settings.public_url is not None
+                else None
+            )
+            tools = session_tools(
+                agent,
+                hidden,
+                tool_safety=tool_safety,
+                public_url=public_url,
+                asks_before_publishing=asks_before_publishing,
+                legacy_memory_servers=legacy_memory_servers,
+                confirmed_tools=confirmed_tools,
+                daimon_rule_tools=daimon_rule_tools,
+                toolset=toolset,
+                has_skills=bool(
+                    session_skills(agent, channel_skills, agent_skills=identity.agent_skills)
+                ),
+            )
+            if session_factory is not None and tenant_id is not None and agent_uuid is not None:
+                await record_enabled_daimon_tools(
+                    session_factory,
+                    tenant_id=tenant_id,
+                    agent_id=agent_uuid,
+                    tools=[tool.model_dump(mode="json") for tool in tools],
+                    agent_version=agent.version,
+                )
+            servers = session_mcp_servers(
+                agent,
+                hidden,
+                tool_safety=tool_safety,
+                public_url=public_url,
+                confirmed_tools=confirmed_tools,
+                chat_session_id=chat_session_id,
+                github_transport=github_transport,
+                toolset=toolset,
+            )
+            gated = list(tools) != list(visible_tools(agent, hidden))
+            healed = list(servers) != list(visible_mcp_servers(agent, hidden))
+            if (
+                hidden
+                or gated
+                or healed
+                or channel_skills
+                or (agent.skills and not identity.agent_skills)
+                or model_override is not None
+                or system_override is not None
+            ):
+                overrides: BetaManagedAgentsAgentWithOverridesParams = {
+                    "type": "agent_with_overrides",
+                    "id": agent.id,
+                    # No `version`: a bare id pins the latest, which is what every
+                    # other session gets, and both arrays below are full
+                    # replacements — there is nothing left for a version to pin.
+                    "mcp_servers": [
+                        BetaManagedAgentsURLMCPServerParams(
+                            name=server.name, type="url", url=server.url
+                        )
+                        for server in servers
+                    ],
+                    "tools": [
+                        cast(Tool, tool.model_dump(mode="json", exclude_none=True))
+                        for tool in tools
+                    ],
+                }
+                carried = (
+                    None
+                    if model_override is None
+                    else sent_effort(agent, model_override, model_effort)
+                )
+                if model_override is not None:
+                    overrides["model"] = (
+                        model_override
+                        if carried is None
+                        # The API takes an effort the SDK's param type doesn't list yet.
+                        else cast(
+                            BetaManagedAgentsModelConfigParams,
+                            {
+                                "id": model_override,
+                                "speed": agent.model.speed
+                                if model_override == agent.model.id
+                                else "standard",
+                                "effort": carried,
+                            },
+                        )
+                    )
+                if system_override is not None:
+                    overrides["system"] = system_override
+                if channel_skills or not identity.agent_skills:
+                    # A full replacement too: the agent's own at the versions it pins.
+                    overrides["skills"] = [
+                        cast(BetaManagedAgentsSkillParams, skill.model_dump(mode="json"))
+                        for skill in session_skills(
+                            agent, channel_skills, agent_skills=identity.agent_skills
+                        )
+                    ]
+                    _log.info("session.channel_skills_applied", agent_id=agent.id)
+                agent_argument = overrides
+                if healed:
+                    # The reserved name on a server daimon does not run: the tool-safety
+                    # exemption is for the real endpoint only, so this session gets it.
+                    _log.warning("session.reserved_mcp_server_healed", agent_id=agent.id)
+                if gated:
+                    _log.info("session.tool_safety_applied", agent_id=agent.id)
+
+            metadata = _session_metadata(
+                account_id=account_id,
+                tenant_id=tenant_id,
+                billing_exempt=billing_exempt,
+                budget_channel_id=budget_channel_id,
+                agent_chat=agent_chat,
+            )
+            if workflow_run_id is not None:
+                metadata[MA_METADATA_KEY_WORKFLOW_RUN] = str(workflow_run_id)
+            if workflow_step_id is not None:
+                metadata[MA_METADATA_KEY_WORKFLOW_STEP] = str(workflow_step_id)
+            if chat_session_id is not None:
+                metadata[MA_METADATA_KEY_CHAT_SESSION] = chat_session_id
+            if github_transport == "router":
+                metadata[MA_METADATA_KEY_GITHUB_TRANSPORT] = github_transport
+            if slack_turn_context_id is not None:
+                metadata[MA_METADATA_KEY_PRIVATE_DM] = str(slack_turn_context_id)
+            elif private_dm_id is not None:
+                metadata[MA_METADATA_KEY_PRIVATE_DM] = private_dm_id
+            if origin_channel_id is not None:
+                metadata.update(
+                    origin_stamp(
+                        channel_id=origin_channel_id,
+                        thread_id=origin_thread_id,
+                        seal=origin_seal_ids,
+                    )
+                )
+
+            async def submit_session() -> BetaManagedAgentsSession:
+                nonlocal session_factory, door_attempt, app_access, metadata, agent_argument
+                nonlocal created
+                try:
+                    if app_mode and vault_id is not None:
+                        assert (
+                            tenant_id is not None
+                            and agent_uuid is not None
+                            and session_factory is not None
+                        )
+                        async with httpx.AsyncClient() as app_client:
+                            app_access = await prepare_app_access(
+                                session_factory,
+                                app_client,
+                                tenant_id=tenant_id,
+                                agent_id=agent_uuid,
+                                account_id=None if requester_is_headless else account_id,
+                                provisional_session_id=provisional_session_id,
+                                config=agent_github_app or GithubAppSettings(),
+                                fernet=fernet,
+                                cache=REQUESTER_CACHE,
+                                grant_view=app_grant_view,
+                                anthropic=anthropic,
+                                vault_id=vault_id,
+                                router_session_id=router_session_id,
+                            )
+                        if on_app_access is not None:
+                            check_forward(session_factory)
+                            on_app_access(app_access)
+                        resources.extend(app_access.resources)
+                        if app_access.per_token_credentials and any(
+                            token.credential_name.startswith("GH_TOKEN_I")
+                            for token in app_access.tokens
+                        ):
+                            entries = repo_credential_entries(app_access)
+                            resources.extend(
+                                await upload_github_repo_helpers_and_mount(
+                                    anthropic,
+                                    session_factory,
+                                    entries=entries,
+                                    tenant_id=tenant_id,
                                 )
                             )
-                    except anthropic_pkg.APIError as exc:
+                            metadata["daimon_github_repo_map_sha256"] = github_repo_map_sha256(
+                                entries
+                            )
+                            metadata["daimon_github_repo_script_sha256"] = (
+                                github_repo_script_sha256()
+                            )
+                        if app_access.tokens:
+                            # Degrade-not-block: without it, commits just carry no preset author.
+                            try:
+                                async with httpx.AsyncClient() as identity_client:
+                                    bot_identity = await resolve_bot_identity(
+                                        identity_client,
+                                        slug=(agent_github_app or GithubAppSettings()).app_slug,
+                                    )
+                                if bot_identity is not None:
+                                    resources.append(
+                                        await upload_git_identity_and_mount(
+                                            anthropic,
+                                            session_factory,
+                                            identity=bot_identity,
+                                            scope=scope,
+                                        )
+                                    )
+                            except anthropic_pkg.APIError as exc:
+                                _log.warning(
+                                    "git_identity.mount_failed",
+                                    error=str(exc),
+                                    causes=backend_refusal_causes(exc),
+                                )
+                        await add_app_credentials(
+                            anthropic, vault_id=vault_id, access=app_access, scope=scope
+                        )
+                    installation: DoorInstallation | None = None
+                    ordinary_vault_ids = tuple(
+                        value
+                        for value in (execution_vault_id, caller_vault_id, vault_id)
+                        if value is not None
+                    )
+                    if (
+                        eligible
+                        and relay_vault_id is None
+                        and caller_vault_id is not None
+                        and (execution_vault_id is not None) == (chat_session_id is not None)
+                        and len(set(ordinary_vault_ids)) == len(ordinary_vault_ids)
+                        and all(value and value.strip() == value for value in ordinary_vault_ids)
+                    ):
+                        assert door_request is not None and session_factory is not None
+                        assert (
+                            account_id is not None
+                            and tenant_id is not None
+                            and agent_uuid is not None
+                        )
+                        assert relay_session_key is not None
+                        assert mcp_settings is not None and mcp_settings.jwt_secret is not None
+                        door_attempt = DoorAttempt()
+                        installation = await install_session_doors(
+                            anthropic,
+                            sessions=session_factory,
+                            request=door_request,
+                            agent=agent,
+                            agent_id=agent_uuid,
+                            account_id=account_id,
+                            tenant_id=tenant_id,
+                            scope=scope,
+                            mapping_id=relay_session_key,
+                            management_grant=chat_session_id,
+                            execution_vault_id=execution_vault_id,
+                            ordinary_vault_ids=ordinary_vault_ids,
+                            servers=servers,
+                            tools=tools,
+                            hidden=hidden,
+                            policy=tool_safety,
+                            hold=hold,
+                            seal_ids=frozenset(origin_seal_ids),
+                            secret=mcp_settings.jwt_secret.get_secret_value().encode(),
+                            attempt=door_attempt,
+                            clock=_door_now,
+                        )
+
+                    on_receipt: Callable[[SessionReceipt], None] | None = None
+                    mutation = nullcontext()
+                    if installation is None:
+                        if door_request is not None:
+                            check_forward(session_factory)
+                            if session_factory is not None:
+                                session_factory = ordinary_factory(session_factory)
+                        if before_create is not None:
+                            # The caller's last access decision, after every await above.
+                            await before_create()
+                        # The relay vault goes first: the snapshot records the ordinary role.
+                        mounted_vault_ids = [
+                            mounted
+                            for mounted in (
+                                relay_vault_id,
+                                execution_vault_id,
+                                caller_vault_id,
+                                vault_id,
+                            )
+                            if mounted is not None
+                        ]
+                    else:
+                        assert before_door_create is not None and caller_vault_id is not None
+                        assert (
+                            door_attempt is not None
+                            and tenant_id is not None
+                            and account_id is not None
+                        )
+                        attempt = door_attempt
+                        grant = installation.grant
+                        owner_tenant, owner_account = tenant_id, account_id
+
+                        def accept_receipt(receipt: SessionReceipt) -> None:
+                            identifier = owned_door_session_id(
+                                receipt,
+                                tenant_id=owner_tenant,
+                                account_id=owner_account,
+                                grant=grant,
+                            )
+                            if identifier is None:
+                                _log.warning("session.door_creation_uncertain")
+                                raise ValueError("receiver session ownership uncertain") from None
+                            attempt.owned_session_id = identifier
+
+                        on_receipt = accept_receipt
+                        metadata = {**metadata, MA_METADATA_KEY_CHAT_SESSION: grant}
+                        mounted_overrides: BetaManagedAgentsAgentWithOverridesParams = (
+                            {"type": "agent_with_overrides", "id": agent.id}
+                            if isinstance(agent_argument, str)
+                            else agent_argument.copy()
+                        )
+                        from daimon.core.door_selection import door_pair
+
+                        pairs = tuple(door_pair(choice) for choice in installation.choices)
+                        mounted_overrides["mcp_servers"] = [
+                            BetaManagedAgentsURLMCPServerParams(
+                                name=server.name, type="url", url=server.url
+                            )
+                            for server in (*servers, *(server for server, _ in pairs))
+                        ]
+                        mounted_overrides["tools"] = [
+                            cast(Tool, tool.model_dump(mode="json", exclude_none=True))
+                            for tool in (*tools, *(tool for _, tool in pairs))
+                        ]
+                        agent_argument = mounted_overrides
+                        mounted_vault_ids = [installation.mount.relay_vault_id, *ordinary_vault_ids]
+
+                    creator = (
+                        functools.partial(create_session_record, on_receipt=on_receipt)
+                        if on_receipt is not None
+                        else create_session_record
+                    )
+                    create = functools.partial(
+                        creator,
+                        anthropic,
+                        scope=scope,
+                        agent=agent_argument,
+                        environment_id=environment.id,
+                        metadata=metadata if metadata else None,
+                        vault_ids=mounted_vault_ids or None,
+                        resources=resources if resources else None,
+                    )
+                    if installation is not None:
+                        assert before_door_create is not None
+                        check_forward(session_factory)
+                        await before_door_create()
+                        check_forward(session_factory)
+                        if _door_now() >= installation.expires_at:
+                            raise DoorFallback(
+                                "receiver installation failed", stage="registry"
+                            ) from None
+
+                    try:
+                        with single_attempt_mutation() if installation is not None else mutation:
+                            created = await create()
+                    except SessionProjectionError:
+                        if door_attempt is None or door_attempt.owned_session_id is None:
+                            raise
+                        raise DoorFallback("receiver session mismatch", stage="verify") from None
+                    except asyncio.CancelledError:
+                        if installation is not None:
+                            _log.warning("session.door_creation_uncertain")
+                        raise
+                    except anthropic_pkg.APIError as error:
+                        if installation is not None:
+                            delivery = classify_mutation_failure(error)
+                            if delivery.delivery == "unknown":
+                                _log.warning(
+                                    "session.door_creation_uncertain",
+                                    causes=[
+                                        {"class": cause.get("class", cause["type"])}
+                                        for cause in backend_refusal_causes(error)
+                                    ],
+                                )
+                            if delivery.delivery != "rejected" or delivery.reason not in {
+                                "http_400",
+                                "http_422",
+                            }:
+                                raise
+                        unresolved = unresolved_skill_id(error)
+                        if unresolved is None:
+                            if installation is not None:
+                                raise DoorFallback(
+                                    "receiver session rejected", stage="create"
+                                ) from None
+                            raise
+                        # Every turn fails this way until the skill is detached: say which.
                         _log.warning(
-                            "git_identity.mount_failed",
-                            error=str(exc),
-                            causes=backend_refusal_causes(exc),
+                            "session.skill_unresolved",
+                            agent_id=agent.id,
+                            skill_id=unresolved[0],
+                            version=unresolved[1],
                         )
-                await add_app_credentials(
-                    anthropic, vault_id=vault_id, access=app_access, scope=scope
-                )
-            if before_create is not None:
-                # The caller's last access decision, after every await above.
-                await before_create()
-            create = functools.partial(
-                create_session_record,
-                anthropic,
-                scope=scope,
-                agent=agent_argument,
-                environment_id=environment.id,
-                metadata=metadata if metadata else None,
-                # The relay vault goes first: `turn.prepare` records the last
-                # mounted vault as the session's Daimon one.
-                vault_ids=[
-                    mounted
-                    for mounted in (relay_vault_id, execution_vault_id, caller_vault_id, vault_id)
-                    if mounted is not None
-                ]
-                or None,
-                resources=resources if resources else None,
-            )
-            try:
-                created = await create()
-            except anthropic_pkg.BadRequestError as error:
-                unresolved = unresolved_skill_id(error)
-                if unresolved is None:
-                    raise
-                # Every turn fails this way until the skill is detached: say which.
-                _log.warning(
-                    "session.skill_unresolved",
-                    agent_id=agent.id,
-                    skill_id=unresolved[0],
-                    version=unresolved[1],
-                )
-                raise skill_unavailable(
-                    skill_id=unresolved[0],
-                    agent=agent,
-                    channel_skills=channel_skills,
-                    channel_skill_name=await _channel_skill_name(
-                        session_factory, tenant_id=tenant_id, skill_id=unresolved[0]
-                    ),
-                ) from error
-            if app_access is not None:
-                assert (
-                    session_factory is not None and tenant_id is not None and vault_id is not None
-                )
-                snapshot = (
-                    snapshot_from_created_session(
-                        created,
-                        env_sha256=None,
-                        env_file_id=None,
-                        repo_token_issued_at=None,
-                        vault_id=vault_id,
-                        sent_skills=session_skills(
-                            agent, channel_skills, agent_skills=identity.agent_skills
-                        ),
-                        github_mode="app",
-                        mcp_hold=hold_key(hold) if account_id is not None else None,
-                        memory_scope=memory_scope(memory_hold),
-                        identity_features=identity.stored(),
-                        model_effort=model_effort,
-                    )
-                    if app_session_unmapped
-                    else None
-                )
-                async with session_factory.begin() as session:
-                    await register_app_session_vault(
-                        session,
-                        session_id=created.id,
-                        tenant_id=tenant_id,
-                        vault_id=vault_id,
-                        is_unmapped=requester_is_headless or app_session_unmapped,
-                        is_mcp=app_session_unmapped,
-                        agent_id=agent_uuid if app_session_unmapped else None,
-                        account_id=account_id if app_session_unmapped else None,
-                        repo_urls=snapshot.repo_urls if snapshot is not None else (),
-                        repo_resource_ids=(
-                            snapshot.repo_resource_ids if snapshot is not None else None
-                        ),
-                    )
-                    if router_session_id is not None:
-                        await github_router_sessions.set_ma_session_id(
-                            session, router_session_id=router_session_id, ma_session_id=created.id
+                        raise skill_unavailable(
+                            skill_id=unresolved[0],
+                            agent=agent,
+                            channel_skills=channel_skills,
+                            channel_skill_name=await _channel_skill_name(
+                                session_factory, tenant_id=tenant_id, skill_id=unresolved[0]
+                            ),
+                        ) from error
+
+                    evidence: SessionMount | None = None
+                    if installation is not None:
+                        assert door_attempt is not None and caller_vault_id is not None
+                        proved_id = door_attempt.owned_session_id
+                        if proved_id is None:
+                            _log.warning("session.door_creation_uncertain")
+                            raise ValueError("receiver session ownership uncertain") from None
+                        if (
+                            not isinstance(cast(object, created), BetaManagedAgentsSession)
+                            or "id" not in created.model_fields_set
+                            or type(created.id) is not str
+                            or created.id != proved_id
+                        ):
+                            raise DoorFallback(
+                                "receiver session mismatch", stage="verify"
+                            ) from None
+                        created, evidence = verify_session_mount(
+                            created,
+                            installation=installation,
+                            agent=agent,
+                            environment_id=environment.id,
+                            metadata=metadata,
+                            vault_ids=mounted_vault_ids,
+                            ordinary_vault_id=vault_id or caller_vault_id,
+                            servers=servers,
+                            tools=tools,
+                            app_chat_jti=app_chat_jti,
                         )
-                async with httpx.AsyncClient() as app_client:
-                    await finish_app_delivery(
-                        session_factory,
-                        app_client,
-                        access=app_access,
-                        provisional_session_id=provisional_session_id,
-                        session_id=created.id,
-                    )
-            return created
+                    check_forward(session_factory)
+                    if app_access is not None:
+                        assert (
+                            session_factory is not None
+                            and tenant_id is not None
+                            and vault_id is not None
+                        )
+                        snapshot = (
+                            snapshot_from_created_session(
+                                created,
+                                env_sha256=None,
+                                env_file_id=None,
+                                repo_token_issued_at=None,
+                                vault_id=vault_id,
+                                sent_skills=session_skills(
+                                    agent, channel_skills, agent_skills=identity.agent_skills
+                                ),
+                                github_mode="app",
+                                mcp_hold=hold_key(hold) if account_id is not None else None,
+                                memory_scope=memory_scope(memory_hold),
+                                identity_features=identity.stored(),
+                                model_effort=model_effort,
+                            )
+                            if app_session_unmapped
+                            else None
+                        )
+                        async with session_factory.begin() as session:
+                            await register_app_session_vault(
+                                session,
+                                session_id=created.id,
+                                tenant_id=tenant_id,
+                                vault_id=vault_id,
+                                is_unmapped=requester_is_headless or app_session_unmapped,
+                                is_mcp=app_session_unmapped,
+                                agent_id=agent_uuid if app_session_unmapped else None,
+                                account_id=account_id if app_session_unmapped else None,
+                                repo_urls=snapshot.repo_urls if snapshot is not None else (),
+                                repo_resource_ids=(
+                                    snapshot.repo_resource_ids if snapshot is not None else None
+                                ),
+                            )
+                            if router_session_id is not None:
+                                await github_router_sessions.set_ma_session_id(
+                                    session,
+                                    router_session_id=router_session_id,
+                                    ma_session_id=created.id,
+                                )
+                        check_forward(session_factory)
+                        async with httpx.AsyncClient() as app_client:
+                            await finish_app_delivery(
+                                session_factory,
+                                app_client,
+                                access=app_access,
+                                provisional_session_id=provisional_session_id,
+                                session_id=created.id,
+                            )
+                    if evidence is not None:
+                        assert on_mount is not None
+                        check_forward(session_factory)
+                        on_mount(evidence)
+                    return created
+                except BaseException:
+                    if door_attempt is not None and door_attempt.cleanup_required:
+                        assert session_factory is not None
+                        assert account_id is not None
+                        assert tenant_id is not None
+                        assert agent_uuid is not None
+
+                        cleanup = functools.partial(
+                            _cleanup_door_attempt,
+                            anthropic,
+                            session_factory=session_factory,
+                            scope=scope,
+                            account_id=account_id,
+                            tenant_id=tenant_id,
+                            agent_id=agent_uuid,
+                            attempt=door_attempt,
+                            router_session_id=router_session_id,
+                            app_access=app_access,
+                            vault_id=vault_id,
+                            app_chat_jti=app_chat_jti,
+                        )
+                        await finish_door_recovery(session_factory, cleanup)
+                        raise
+                    if is_protected(session_factory):
+                        raise
+                    with preserving(session_factory):
+                        # Stop the bearer from working before remote cleanup.
+                        if router_session_id is not None:
+                            assert session_factory is not None
+                            await _close_github_router_session(session_factory, router_session_id)
+                        if created is not None and app_mode:
+                            await archive_session_record(
+                                anthropic,
+                                created.id,
+                                scope=scope,
+                            )
+                        if app_access is not None:
+                            assert session_factory is not None
+                            async with httpx.AsyncClient() as app_client:
+                                await revoke_app_access(session_factory, app_client, app_access)
+                        raise
+
+            return await submit_session()
         except BaseException:
-            # Local revocation first: the bearer stops working before any remote cleanup.
-            if router_session_id is not None:
+            if door_attempt is not None and door_attempt.cleanup_required:
+                raise
+            if is_protected(session_factory):
                 assert session_factory is not None
-                await _close_github_router_session(session_factory, router_session_id)
-            if created is not None and app_mode:
-                await archive_session_record(
-                    anthropic,
-                    created.id,
-                    scope=scope,
+                await finish_door_recovery(
+                    session_factory,
+                    functools.partial(
+                        _cleanup_early_creation,
+                        anthropic,
+                        session_factory=session_factory,
+                        scope=scope,
+                        router_session_id=router_session_id,
+                        session_id=created.id if created is not None and app_mode else None,
+                        app_access=app_access,
+                        app_vault_id=vault_id if app_mode else None,
+                        app_chat_jti=app_chat_jti,
+                        relay_vault_id=relay_vault_id,
+                    ),
                 )
-            if app_access is not None:
-                assert session_factory is not None
-                async with httpx.AsyncClient() as app_client:
-                    await revoke_app_access(session_factory, app_client, app_access)
-            raise
-    except BaseException:
-        if router_session_id is not None:
-            assert session_factory is not None
-            await _close_github_router_session(session_factory, router_session_id)
-        if app_mode and vault_id is not None:
-            await archive_app_vault(anthropic, vault_id=vault_id, scope=scope)
-        if relay_vault_id is not None:
-            await archive_vault(anthropic, relay_vault_id, scope=scope)
-        raise
+                raise
+            with preserving(session_factory):
+                if router_session_id is not None:
+                    assert session_factory is not None
+                    await _close_github_router_session(session_factory, router_session_id)
+                if app_mode and vault_id is not None:
+                    await archive_app_vault(anthropic, vault_id=vault_id, scope=scope)
+                if relay_vault_id is not None:
+                    await archive_vault(anthropic, relay_vault_id, scope=scope)
+                raise
 
 
 async def create_isolated_session(

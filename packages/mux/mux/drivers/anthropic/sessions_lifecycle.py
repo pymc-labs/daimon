@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Mapping
-from typing import Annotated, Literal, Protocol, cast
+from dataclasses import dataclass, field
+from typing import Annotated, Literal, Protocol, cast, runtime_checkable
 
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsSession
@@ -186,6 +187,59 @@ class SessionCreateRequest(NativeConfig):
     budget: SessionBudget | None = None
 
 
+SESSION_CREATE_NAMESPACE = "anthropic.session_create"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class SessionReceipt:
+    session_id: str | None
+    tenant: str | None
+    account: str | None
+    grant: str | None
+
+
+def _receipt(native: object) -> SessionReceipt:
+    if not isinstance(native, BetaManagedAgentsSession):
+        return SessionReceipt(None, None, None, None)
+    supplied = native.model_fields_set
+    identifier: object = getattr(native, "id", None) if "id" in supplied else None
+    metadata: object = getattr(native, "metadata", None) if "metadata" in supplied else None
+    values: Mapping[object, object] = (
+        cast(Mapping[object, object], metadata) if isinstance(metadata, Mapping) else {}
+    )
+
+    def supplied_string(key: str) -> str | None:
+        value = values.get(key)
+        return value if type(value) is str else None
+
+    return SessionReceipt(
+        identifier if type(identifier) is str else None,
+        supplied_string("daimon_tenant"),
+        supplied_string("daimon_account"),
+        supplied_string("daimon_chat_session_id"),
+    )
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class StagedSession:
+    _read: Callable[[], SessionReceipt] = field(repr=False)
+    _project: Callable[[], Session] = field(repr=False)
+
+    @property
+    def receipt(self) -> SessionReceipt:
+        return self._read()
+
+    def project(self) -> Session:
+        return self._project()
+
+
+@runtime_checkable
+class SessionCreate(Protocol):
+    async def begin_create(
+        self, scope: Scope, spec: SessionSpec, *, key: str, initial: UserMessage | None = None
+    ) -> StagedSession: ...
+
+
 class SessionArchive(Protocol):
     async def archive(self, scope: Scope, session: ResourceRef, *, key: str) -> Operation: ...
 
@@ -303,7 +357,7 @@ class AnthropicSessions:
             raise UnsupportedCapability(("session_skills",), "anthropic.managed_agents")
         config = SessionCreateConfig()
         for namespace, extension in spec.extensions.items():
-            if namespace != "anthropic.session_create":
+            if namespace != SESSION_CREATE_NAMESPACE:
                 raise ValueError(f"unsupported session extension {namespace!r}")
             config = _config(extension, namespace, SessionCreateConfig)
         if config.agent is not None and config.agent.id != spec.agent.id:
@@ -311,9 +365,7 @@ class AnthropicSessions:
         agent: str | dict[str, JsonValue] = spec.agent.id
         if config.agent is not None:
             agent = dict(
-                cast(
-                    dict[str, JsonValue], spec.extensions["anthropic.session_create"].value["agent"]
-                )
+                cast(dict[str, JsonValue], spec.extensions[SESSION_CREATE_NAMESPACE].value["agent"])
             )
         elif spec.agent_revision.local > 0:
             agent = {"type": "agent", "id": spec.agent.id, "version": spec.agent_revision.local}
@@ -364,6 +416,12 @@ class AnthropicSessions:
     async def create(
         self, scope: Scope, spec: SessionSpec, *, key: str, initial: UserMessage | None = None
     ) -> Session:
+        staged = await self.begin_create(scope, spec, key=key, initial=initial)
+        return staged.project()
+
+    async def begin_create(
+        self, scope: Scope, spec: SessionSpec, *, key: str, initial: UserMessage | None = None
+    ) -> StagedSession:
         if initial is not None:
             raise UnsupportedCapability(
                 ("session_create_initial_message",), "anthropic.managed_agents"
@@ -381,7 +439,6 @@ class AnthropicSessions:
             )
 
         if any(resource["type"] == "github_repository" for resource in request.resources or ()):
-            # Shared credential resolution and redaction live in resources._secrets.
             from mux.drivers.anthropic.resources._secrets import (
                 credential_request,
                 unavailable_secret,
@@ -392,7 +449,7 @@ class AnthropicSessions:
             )
         else:
             native = await provider_call(send(payload))
-        return self._session(scope, native)
+        return StagedSession(lambda: _receipt(native), lambda: self._session(scope, native))
 
     async def read_native(self, scope: Scope, ref: ResourceRef) -> dict[str, JsonValue]:
         """Scoped SDK-accepted snapshot without constructing a generic binding."""
