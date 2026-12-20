@@ -13,7 +13,7 @@ from contextlib import (
 )
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Literal, cast
+from typing import Literal, Never, cast
 from uuid import UUID
 
 import structlog
@@ -44,7 +44,7 @@ from mux.errors import ScopeViolation
 from mux.profiles.anthropic import MANAGED_AGENTS
 from mux.state.lease import Lease, Slot
 from pydantic import ValidationError
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError, MultipleResultsFound, NoResultFound
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
@@ -609,20 +609,47 @@ class _ProtectedTransaction:
     owner: asyncio.Task[object] | None = field(default_factory=asyncio.current_task)
     state: Literal["unused", "entered", "closed", "failed", "retired"] = "unused"
 
+    def refuse_use(self) -> Never:
+        if self.state != "retired":
+            self.state = "failed"
+        raise ExecutionRefused("invalid")
+
+    def require_owner(self) -> None:
+        if self.owner is None or asyncio.current_task() is not self.owner:
+            self.refuse_use()
+
+    def guard_connections(self) -> None:
+        snapshot = self.snapshot_side.conn.sync_connection
+
+        def guard(conn: object, *_args: object) -> None:
+            self.require_owner()
+            if self.state == "retired" or (
+                conn is snapshot and self.snapshot_side.ending is not None
+            ):
+                self.refuse_use()
+
+        # Keep guarding saved connections until disposal returns both checkouts.
+        for side in self.attempt.sides:
+            target = side.conn.sync_connection
+            for name in ("before_cursor_execute", "commit"):
+                event.listen(target, name, guard)
+                self.attempt.permit.callback(event.remove, target, name, guard)
+
     def require_snapshot(self) -> None:
+        self.require_owner()
         if self.state != "closed":
-            raise ExecutionRefused("invalid")
+            self.refuse_use()
 
     async def commit(self) -> None:
+        self.require_snapshot()
         self.original.check()
         await self.original.db.commit()
 
     @asynccontextmanager
     async def snapshot(self) -> AsyncIterator[AsyncSession]:
-        if asyncio.current_task() is not self.owner or self.state != "unused":
-            if self.state != "retired":
-                self.state = "failed"
-            raise ExecutionRefused("invalid")
+        self.require_owner()
+        if self.state != "unused":
+            self.refuse_use()
         self.state = "entered"
         try:
             self.original.check()
@@ -636,6 +663,7 @@ class _ProtectedTransaction:
             # The outer context can retire a snapshot while it is yielded.
             if self.state == "retired":  # pyright: ignore[reportUnnecessaryComparison]
                 return
+            self.require_owner()
             tx.check()
             with _execution_errors():
                 try:
@@ -650,6 +678,7 @@ class _ProtectedTransaction:
                     raise
             tx.check()
             await self.attempt.wait_for_end(self.snapshot_side)
+            self.original.check()
             if self.snapshot_side.conn.in_transaction() or self.state != "entered":
                 raise ExecutionRefused("invalid")
             self.state = "closed"
@@ -764,7 +793,9 @@ async def _protected_transaction[T](
                     label="door_execution",
                 )
             try:
+                transaction.guard_connections()
                 yield transaction, context
+                transaction.require_snapshot()
             except BaseException as error:
                 transaction.state = "retired"
                 if not timeout.expired():
@@ -806,8 +837,7 @@ async def locked_personal_read(
         deadline=deadline,
         acquire_context=require_user,
     ) as (transaction, _):
-        with _execution_errors():
-            yield LockedPersonalRead(transaction.original.db, transaction.snapshot)
+        yield LockedPersonalRead(transaction.original.db, transaction.snapshot)
         transaction.require_snapshot()
         with _execution_errors():
             if asyncio.get_running_loop().time() >= deadline:

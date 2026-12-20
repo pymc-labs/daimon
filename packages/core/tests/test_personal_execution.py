@@ -9,13 +9,13 @@ from uuid import UUID
 
 import pytest
 from daimon.core import door_execution, session_fence_retry
-from daimon.core._models import Account, PlatformPrincipal, Tenant
+from daimon.core._models import Account, ErasedAccount, PlatformPrincipal, Tenant
 from daimon.core.session_fence_retry import FenceUnavailable
 from daimon.core.session_preparation_gate import pool_headroom
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from sqlalchemy import event, select, text, update
-from sqlalchemy.exc import DBAPIError, OperationalError
+from sqlalchemy.exc import DBAPIError, MultipleResultsFound, OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
@@ -176,13 +176,75 @@ async def test_personal_read_locks_the_exact_principal_without_a_turn(
         async with reader.read(user_id="43"):
             pytest.fail("A different external user must be refused before yield")
     assert refused.value.reason == "changed", "The exact external user must match"
+    with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+        async with reader.read(deadline=float("nan")):
+            pytest.fail("A nonfinite deadline must fail before yield")
+
+    async with reader.sessions.begin() as writer:
+        writer.add(ErasedAccount(account_id=reader.account_id))
+    with pytest.raises(door_execution.ExecutionRefused, match="^changed$"):
+        async with reader.read():
+            pytest.fail("An erased account must fail before yield")
+    assert reader.engine.pool.checkedout() == 0, "Failed acquisition must release both connections"
+
+
+@pytest.mark.parametrize("stage", ["snapshot", "body"])
+@pytest.mark.parametrize("kind", ["ordinary", "database", "timeout", "lookup", "fence"])
+async def test_personal_read_preserves_caller_failure(
+    two_connection_reader: PersonalReader, stage: str, kind: str
+) -> None:
+    reader = two_connection_reader
+    error = {
+        "ordinary": ValueError("caller"),
+        "database": OperationalError("caller calculation", {}, RuntimeError("fixture")),
+        "timeout": TimeoutError("caller deadline"),
+        "lookup": MultipleResultsFound("caller lookup"),
+        "fence": FenceUnavailable(asyncio.get_running_loop().time() + 3),
+    }[kind]
+    marker = select(Tenant.last_reconcile_error).where(Tenant.id == reader.tenant_id)
+    with pytest.raises(type(error)) as raised:
+        async with reader.read() as locked:
+            await locked.outer.execute(
+                update(Tenant)
+                .where(Tenant.id == reader.tenant_id)
+                .values(last_reconcile_error=kind)
+            )
+            async with locked.snapshot() as snapshot:
+                assert await snapshot.scalar(text("SELECT 42")) == 42, "B must be usable"
+                if stage == "snapshot":
+                    raise error
+            raise error
+    assert raised.value is error, "Propagate the caller's own exception"
+    await _reuse(reader)
+    async with reader.sessions() as observer:
+        assert await observer.scalar(marker) is None, "A caller failure must roll back A"
 
 
 @pytest.mark.parametrize(
-    "use", ["skipped", "second", "concurrent", "rollback", "retired", "aborted"]
+    "use",
+    [
+        "skipped",
+        "second",
+        "concurrent",
+        "child-first",
+        "child-session",
+        "child-connection",
+        "child-exit",
+        "child-outer",
+        "child-commit",
+        "during-commit",
+        "late-connection",
+        "caught",
+        "outer-during",
+        "outer-rollback",
+        "outer-restart",
+        "rollback",
+        "retired",
+        "aborted",
+    ],
 )
 async def test_personal_snapshot_has_one_owner_and_one_completed_entry(
-    personal_reader: PersonalReader, use: str
+    personal_reader: PersonalReader, use: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     reader = personal_reader
     if use == "retired":
@@ -203,6 +265,76 @@ async def test_personal_snapshot_has_one_owner_and_one_completed_entry(
                         with pytest.raises(door_execution.ExecutionRefused) as entry:
                             await asyncio.create_task(_read_marker(locked, reader.account_id))
                         assert entry.value.reason == "invalid", "A second task must be refused"
+                if use == "child-first":
+
+                    def no_begin(*_args: object) -> None:
+                        pytest.fail("A child must be refused before B begins")
+
+                    with monkeypatch.context() as patch:
+                        patch.setattr(AsyncSession, "begin", no_begin)
+                        with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                            await asyncio.create_task(_read_marker(locked, reader.account_id))
+                    with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                        await _read_marker(locked, reader.account_id)
+                if use in {"child-session", "child-connection"}:
+                    with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                        async with locked.snapshot() as snapshot:
+                            assert await snapshot.scalar(text("SELECT 42")) == 42, "Owner reads B"
+                            db = snapshot if use == "child-session" else await snapshot.connection()
+                            with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                                await asyncio.create_task(db.scalar(text("SELECT 43")))
+                if use == "child-exit":
+                    context = locked.snapshot()
+                    await context.__aenter__()
+
+                    async def finish() -> None:
+                        await context.__aexit__(None, None, None)
+
+                    def no_probe(*_args: object) -> None:
+                        pytest.fail("A child must be refused before the probe")
+
+                    with monkeypatch.context() as patch:
+                        patch.setattr(AsyncSession, "execute", no_probe)
+                        with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                            await asyncio.create_task(finish())
+                if use in {"child-outer", "child-commit", "late-connection"}:
+                    async with locked.snapshot() as snapshot:
+                        saved = await snapshot.connection()
+                    with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                        if use == "late-connection":
+                            await saved.scalar(text("SELECT 43"))
+                        elif use == "child-commit":
+                            await asyncio.create_task(locked.outer.commit())
+                        else:
+                            await asyncio.create_task(locked.outer.scalar(text("SELECT 43")))
+                if use == "during-commit":
+                    await _read_marker(locked, reader.account_id)
+                    commit = AsyncSession.commit
+
+                    async def commit_and_share(db: AsyncSession) -> None:
+                        await commit(db)
+                        if db is not locked.outer:
+                            return
+                        with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                            await asyncio.create_task(_read_marker(locked, reader.account_id))
+
+                    monkeypatch.setattr(AsyncSession, "commit", commit_and_share)
+                if use == "caught":
+                    with pytest.raises(ValueError, match="^caller$"):
+                        async with locked.snapshot():
+                            raise ValueError("caller")
+                if use == "outer-during":
+                    with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                        async with locked.snapshot():
+                            await locked.outer.rollback()
+                if use in {"outer-rollback", "outer-restart"}:
+                    await _read_marker(locked, reader.account_id)
+                    if use == "outer-rollback":
+                        await locked.outer.rollback()
+                    else:
+                        connection = await locked.outer.connection()
+                        await connection.rollback()
+                        await connection.begin()
                 if use in {"rollback", "aborted"}:
                     with pytest.raises(door_execution.ExecutionRefused) as exit_refused:
                         async with locked.snapshot() as snapshot:
@@ -304,7 +436,7 @@ async def test_personal_uncertain_commit_never_returns_or_retries(
     )
 
 
-@pytest.mark.parametrize("stage", ["commit", "cleanup"])
+@pytest.mark.parametrize("stage", ["before-commit", "commit", "cleanup"])
 async def test_personal_deadline_covers_commit_and_cleanup(
     two_connection_reader: PersonalReader, monkeypatch: pytest.MonkeyPatch, stage: str
 ) -> None:
@@ -313,12 +445,15 @@ async def test_personal_deadline_covers_commit_and_cleanup(
     time = loop.time
     deadline = time() + 3
     expired = False
+    attempted = False
     outer = outer_connection = None
     commit = AsyncSession.commit
     close = AsyncConnection.close
 
     async def commit_and_advance(db: AsyncSession) -> None:
-        nonlocal expired
+        nonlocal attempted, expired
+        if db is outer:
+            attempted = True
         await commit(db)
         if db is outer and stage == "commit":
             expired = True
@@ -339,11 +474,23 @@ async def test_personal_deadline_covers_commit_and_cleanup(
                 outer = locked.outer
                 outer_connection = await outer.connection()
                 await _read_marker(locked, reader.account_id)
+                if stage == "before-commit":
+                    await outer.execute(
+                        update(Tenant)
+                        .where(Tenant.id == reader.tenant_id)
+                        .values(last_reconcile_error="late")
+                    )
+                    expired = True
         assert expired, f"The clock must reach the deadline at {stage}"
     assert refused.value.reason == "unavailable", f"The deadline includes {stage}"
     # Refusal at the deadline can leave disposal finishing in the background.
     async with asyncio.timeout(3), pool_headroom(reader.sessions):
         assert reader.engine.pool.checkedout() == 0, "Disposal must return both checkouts"
+    if stage == "before-commit":
+        assert not attempted, "An expired read must not even attempt commit"
+        marker = select(Tenant.last_reconcile_error).where(Tenant.id == reader.tenant_id)
+        async with reader.sessions() as observer:
+            assert await observer.scalar(marker) is None, "The expired write must roll back"
 
 
 @pytest.mark.parametrize("stage", ["second-checkout", "snapshot", "close"])
