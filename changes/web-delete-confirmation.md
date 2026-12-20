@@ -1,3 +1,3 @@
-- **Delete my data checks the account you reviewed.** If another tab
-  switches to a different account, the old confirmation is refused and
-  you stay signed in.
+- **Delete my data shows which account you are about to delete.** Check
+  the place and name before confirming. If another tab changes the account
+  after you open the preview, nothing is deleted and you stay signed in.

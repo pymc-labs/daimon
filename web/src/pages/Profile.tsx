@@ -33,6 +33,27 @@ export type DeletePreview = {
   held: string[]
   kept: string[]
   account_id: string
+  workspace_name: string
+  place_label: string
+  display_name: string
+}
+
+async function readDeletePreview(): Promise<DeletePreview> {
+  const p = await api.get<DeletePreview>("/api/profile/delete")
+  if (
+    !p ||
+    typeof p.enabled !== "boolean" ||
+    ![p.account_id, p.workspace_name, p.place_label, p.display_name].every(
+      (value) => typeof value === "string" && value.trim().length > 0,
+    ) ||
+    !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(p.account_id) ||
+    ![p.scope, p.held, p.kept].every(
+      (lines) => Array.isArray(lines) && lines.every((line) => typeof line === "string"),
+    )
+  ) {
+    throw new Error("Incomplete deletion preview")
+  }
+  return p
 }
 
 const KEY = ["profile"]
@@ -164,23 +185,22 @@ function Body({ d }: { d: Profile }) {
 
       <Section title="Delete my data">
         <Row>
-          <span className="flex-1">Remove you and everything tied to you from this workspace</span>
+          <span className="flex-1">Review what will be deleted and what will stay.</span>
           <Button variant="destructive" size="sm" onClick={() => setDeleting(true)}>Delete my data</Button>
         </Row>
       </Section>
-      {deleting && <DeleteDialog name={d.name} onClose={() => setDeleting(false)} />}
+      {deleting && <DeleteDialog onClose={() => setDeleting(false)} />}
     </>
   )
 }
 
-function DeleteDialog({ name: displayName, onClose }: { name: string; onClose: () => void }) {
+function DeleteDialog({ onClose }: { onClose: () => void }) {
   const qc = useQueryClient()
-  const [name] = useState(displayName)
   const [typed, setTyped] = useState("")
   const opening = useId()
   const preview = useQuery({
     queryKey: ["delete-preview", opening],
-    queryFn: () => api.get<DeletePreview>("/api/profile/delete"),
+    queryFn: readDeletePreview,
     staleTime: "static",
     gcTime: 0,
     refetchOnWindowFocus: false,
@@ -212,12 +232,18 @@ function DeleteDialog({ name: displayName, onClose }: { name: string; onClose: (
     },
   })
   const p = preview.data
+  const canDelete =
+    !!p?.enabled &&
+    !preview.isError &&
+    !preview.isFetching &&
+    !erase.isPending &&
+    typed.trim().toLowerCase() === p.display_name.trim().toLowerCase()
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-md">
         <DialogHeader><DialogTitle>Delete my data</DialogTitle></DialogHeader>
         <QueryState query={preview}>{(d) => (
-          <div className="space-y-4 text-sm">
+          <div className="flex min-w-0 flex-col gap-4 text-sm">
             {d.scope.map((line) => <p key={line}>{line}</p>)}
             <div>
               <div className="mb-1 font-medium">Deleted</div>
@@ -229,26 +255,34 @@ function DeleteDialog({ name: displayName, onClose }: { name: string; onClose: (
                 <ul className="list-disc space-y-0.5 pl-5">{d.kept.map((h) => <li key={h}>{h}</li>)}</ul>
               </div>
             )}
-            {d.enabled ? (
-              <div className="space-y-1.5">
-                <Label htmlFor="confirm-name">Type {name} to confirm</Label>
-                <Input id="confirm-name" autoComplete="off" value={typed} onChange={(e) => setTyped(e.target.value)} />
-              </div>
-            ) : <p className="text-muted-foreground">Deleting is paused. Ask an admin.</p>}
+            <div className="flex min-w-0 flex-col gap-1.5">
+              <p id="delete-account" className="font-semibold [overflow-wrap:anywhere]">
+                Your account in {d.workspace_name} ({d.place_label})
+              </p>
+              {d.enabled ? (
+                <>
+                  <Label htmlFor="confirm-name" className="[overflow-wrap:anywhere]">
+                    Type {d.display_name} to confirm
+                  </Label>
+                  <Input
+                    id="confirm-name"
+                    aria-describedby="delete-account"
+                    autoComplete="off"
+                    value={typed}
+                    onChange={(e) => setTyped(e.target.value)}
+                  />
+                </>
+              ) : <p className="text-muted-foreground">Deleting is paused. Ask an admin.</p>}
+            </div>
           </div>
         )}</QueryState>
         <DialogFooter>
           <Button variant="outline" onClick={onClose}>Cancel</Button>
           <Button
             variant="destructive"
-            disabled={
-              !p?.enabled ||
-              !p.account_id ||
-              typed.trim().toLowerCase() !== name.trim().toLowerCase() ||
-              erase.isPending
-            }
+            disabled={!canDelete}
             onClick={() => {
-              if (p?.enabled && p.account_id && !erase.isPending) {
+              if (canDelete && p) {
                 erase.mutate({ confirm: typed, account_id: p.account_id })
               }
             }}

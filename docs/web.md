@@ -129,15 +129,18 @@ and the accounts connected to you (Microsoft 365 and tool servers), each with a 
 deletes what Daimon holds; it does not revoke the grant at the other service.
 It also lists your coding keys, which you can revoke.
 
-**Delete my data** shows what is deleted and what stays, the same list as
-`/privacy`. Type your name to confirm. An admin can pause deletion with
-`DAIMON_PRIVACY__DELETE_ENABLED=false`.
+**Delete my data** shows what will be deleted and what will stay, as in
+`/privacy`. Check the place shown above your name before you confirm.
+If two places have the same name on the same service, a short reference
+helps you tell them apart. Type the name shown to confirm. An admin can
+pause deletion with `DAIMON_PRIVACY__DELETE_ENABLED=false`.
 
-The deletion preview identifies the account you reviewed. If you switch to a
-different account in another tab, the old confirmation is refused and you stay
-signed in. Check your workspace and open **Delete my data** again. Upgrade the
-web app and server together. A page left open during the upgrade may ask you to
-reload before deleting.
+If another tab switches to a different account after you open the preview,
+the server refuses the old confirmation. Nothing is deleted and you stay
+signed in. Open **Delete my data** again and check the new preview.
+
+Upgrade the web app and server together. A page left open during the
+upgrade may ask you to reload before deleting.
 
 ## Pages
 

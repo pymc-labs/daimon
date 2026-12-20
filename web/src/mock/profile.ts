@@ -32,7 +32,7 @@ const state: Profile = {
   ],
 }
 
-const preview: Omit<DeletePreview, "account_id"> = {
+const preview: Pick<DeletePreview, "enabled" | "scope" | "held" | "kept"> = {
   enabled: true,
   scope: [
     "This deletes Daimon's records about you and tries to delete your conversations stored at Anthropic. It tries the same at OpenAI.",
@@ -47,6 +47,32 @@ function deleteAccountId(person: Me): string {
   const workspaceIndex = WORKSPACES.findIndex(({ id }) => id === person.workspace.id)
   const pair = personIndex * WORKSPACES.length + workspaceIndex + 1
   return `00000000-0000-0000-0000-${pair.toString(16).padStart(12, "0")}`
+}
+
+const placeLabels: Record<Me["workspace"]["platform"], string> = {
+  discord: "Discord server",
+  slack: "Slack workspace",
+  teams: "Teams organisation",
+  web: "web app",
+}
+
+function deletePreview(person: Me): DeletePreview {
+  const w = person.workspace
+  const name = w.name.trim()
+  const repeated = person.workspaces.some(
+    (other) =>
+      other.id !== w.id &&
+      other.platform === w.platform &&
+      other.name.trim().toLowerCase() === name.toLowerCase(),
+  )
+  const reference = w.id.replaceAll("-", "").slice(0, 8)
+  return {
+    ...preview,
+    account_id: deleteAccountId(person),
+    workspace_name: !name || repeated ? `${name} #${reference}`.trim() : name,
+    place_label: placeLabels[w.platform],
+    display_name: person.name,
+  }
 }
 
 const uuid = "[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}"
@@ -92,7 +118,7 @@ export const profileHandlers: HttpHandler[] = [
     await wait()
     const person = me()
     if (!person) return unauthorized("Sign in to continue.")
-    return HttpResponse.json({ ...preview, account_id: deleteAccountId(person) })
+    return HttpResponse.json(deletePreview(person))
   }),
   http.post("/api/profile/delete", async ({ request }) => {
     await wait(500)

@@ -30,6 +30,7 @@ from daimon.core.personal_keys import (
     issue_personal_key,
     protect_personal_key_management,
 )
+from daimon.core.platform_words import words_for
 from daimon.core.privacy import (
     PurgePreview,
     account_other_providers,
@@ -39,7 +40,8 @@ from daimon.core.privacy import (
 )
 from daimon.core.purge import purge_account
 from daimon.core.stores import identity as identity_store
-from daimon.core.stores import mcp_tokens, platform_names
+from daimon.core.stores import mcp_tokens, platform_names, tenants, web_people, web_sessions
+from daimon.core.stores.domain import CHAT_PLATFORMS
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
@@ -129,6 +131,9 @@ class DeletePreviewOut(BaseModel):
     held: list[str]
     kept: list[str]
     account_id: uuid.UUID
+    workspace_name: str
+    place_label: str
+    display_name: str
 
 
 class DeleteBody(BaseModel):
@@ -505,7 +510,34 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
 
     @router.get("/delete")
     async def delete_preview(caller: Caller) -> DeletePreviewOut:  # pyright: ignore[reportUnusedFunction]
-        account_id = caller.person.account_id
+        person = caller.person
+        account_id = person.account_id
+        async with runtime.sessionmaker() as db:
+            ids = await web_sessions.list_session_people(db, session_id=caller.session.id)
+            people = await web_people.get_people(db, person_ids=ids)
+            platforms = await tenants.list_platforms(
+                db, {person.tenant_id, *(p.tenant_id for p in people)}
+            )
+
+        platform = platforms.get(person.tenant_id)
+        if platform is None:
+            raise HTTPException(status_code=404, detail=GONE)
+        if platform in CHAT_PLATFORMS:
+            words = words_for(platform)
+            place_label = f"{words.label} {words.space}"
+        else:
+            place_label = "web app"
+
+        workspace_name = person.workspace_name.strip()
+        repeated = any(
+            p.tenant_id != person.tenant_id
+            and platforms.get(p.tenant_id) == platform
+            and p.workspace_name.strip().casefold() == workspace_name.casefold()
+            for p in people
+        )
+        if not workspace_name or repeated:
+            workspace_name = f"{workspace_name} #{person.tenant_id.hex[:8]}".strip()
+
         preview = await collect_purge_preview(sm=runtime.sessionmaker, account_id=account_id)
         providers = await account_other_providers(runtime.sessionmaker, account_id=account_id)
         return DeletePreviewOut(
@@ -514,6 +546,9 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
             held=held_lines(preview),
             kept=_kept(preview),
             account_id=account_id,
+            workspace_name=workspace_name,
+            place_label=place_label,
+            display_name=person.display_name,
         )
 
     @router.post("/delete")

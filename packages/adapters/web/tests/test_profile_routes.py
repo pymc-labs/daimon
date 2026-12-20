@@ -12,8 +12,9 @@ from pathlib import Path
 
 import httpx
 import pytest
-from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import Settings
+from daimon.core.features.registry import BACKEND_NAMES
+from daimon.core.platform_words import WORDS
 from daimon.core.stores import (
     accounts,
     erasure_work,
@@ -25,12 +26,23 @@ from daimon.core.stores import (
     web_people,
     web_sessions,
 )
-from daimon.core.stores.access_policy import set_access_policy
-from daimon.core.stores.domain import WebPersonRow
+from daimon.core.stores.domain import CHAT_PLATFORMS, Platform, WebPersonRow
 from daimon.core.web_admin import token_sha256
-from daimon.core.web_identity import VerifiedIdentity, link_web_identity
-from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.core.web_identity import PLATFORM_OF, VerifiedIdentity, link_web_identity
+from daimon.testing.factories import (
+    enable_all_providers,
+    make_account,
+    make_platform_principal,
+    make_tenant,
+    make_web_person,
+)
 from daimon.testing.turn_router import build_turn_router
+from mux.profiles import (
+    INLINE_REUSE,
+    MANAGED_AGENTS,
+    PERSISTENT_WORKSPACE,
+    PROVIDER_LABELS,
+)
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .chat_support import (
@@ -179,23 +191,52 @@ async def test_the_last_sign_in_stays_and_a_spare_can_go(rig: Rig) -> None:
         assert len((await client.get("/api/profile")).json()["sign_ins"]) == 1
 
 
+def _assert_preview_identity(
+    preview: dict[str, object],
+    person: WebPersonRow,
+    place_label: str,
+    *,
+    workspace_name: str | None = None,
+) -> None:
+    assert set(preview) == {
+        "enabled",
+        "scope",
+        "held",
+        "kept",
+        "account_id",
+        "workspace_name",
+        "place_label",
+        "display_name",
+    }
+    assert preview["account_id"] == str(person.account_id)
+    assert preview["workspace_name"] == (
+        person.workspace_name if workspace_name is None else workspace_name
+    )
+    assert preview["place_label"] == place_label
+    assert preview["display_name"] == person.display_name
+
+
 async def test_deleting_needs_the_name_and_the_setting(rig: Rig) -> None:
     async with rig.open() as (client, ws):
-        async with rig.factory() as db:
-            await set_access_policy(
-                db,
-                tenant_id=ws.tenant_id,
-                policy=TenantAccessPolicy(enabled_backends=("anthropic", "openai", "gemini")),
-            )
-            await db.commit()
+        async with rig.factory.begin() as db:
+            tenant = await tenants.get_tenant(db, ws.tenant_id)
+            assert tenant is not None
+            await enable_all_providers(db, tenant=tenant)
+
         preview = (await client.get("/api/profile/delete")).json()
-        assert set(preview) == {"enabled", "scope", "held", "kept", "account_id"}, preview
-        assert preview["account_id"] == str(ws.person.account_id)
-        assert preview["enabled"] is True and preview["held"], f"the preview lists data: {preview}"
+        _assert_preview_identity(preview, ws.person, f"{tenant.platform.title()} server")
+        assert preview["enabled"] is True
+        assert preview["held"] == ["1 linked account", "1 web app profile"]
+        assert preview["kept"] == []
+
+        primary = PROVIDER_LABELS[MANAGED_AGENTS.provider]
+        other = PROVIDER_LABELS[PERSISTENT_WORKSPACE.provider]
+        model = BACKEND_NAMES[INLINE_REUSE.provider]
+        company = PROVIDER_LABELS[INLINE_REUSE.provider]
         assert preview["scope"] == [
             "This deletes Daimon's records about you and tries to delete your conversations stored "
-            "at Anthropic. It tries the same at OpenAI. Gemini conversations stay with Google "
-            "for its own retention period.",
+            f"at {primary}. It tries the same at {other}. {model} conversations stay with "
+            f"{company} for its own retention period.",
             "Shared agents and their memory stay, and other people may keep using them.",
         ]
         wrong = await client.post(
@@ -212,14 +253,20 @@ async def test_deleting_needs_the_name_and_the_setting(rig: Rig) -> None:
         assert stale.headers["X-Daimon-Error"] == "stale_delete_preview"
     async with rig.open(delete_enabled=False) as (client, ws):
         preview = (await client.get("/api/profile/delete")).json()
+        async with rig.factory() as db:
+            tenant = await tenants.get_tenant(db, ws.tenant_id)
+        assert tenant is not None
+        _assert_preview_identity(preview, ws.person, f"{tenant.platform.title()} server")
         assert preview["enabled"] is False
-        paused = await client.post(
-            "/api/profile/delete",
-            json={"confirm": ws.person.display_name, "account_id": preview["account_id"]},
-        )
-        assert paused.status_code == 403, f"deletion can be paused: {paused.text}"
-        assert paused.json() == {"detail": "Deleting your data is paused. Ask an admin."}
-        assert "X-Daimon-Error" not in paused.headers
+        for account_id in (preview["account_id"], str(uuid.uuid4())):
+            paused = await client.post(
+                "/api/profile/delete",
+                json={"confirm": ws.person.display_name, "account_id": account_id},
+            )
+            assert paused.status_code == 403, paused.text
+            assert paused.json() == {"detail": "Deleting your data is paused. Ask an admin."}
+            assert "X-Daimon-Error" not in paused.headers
+            assert "set-cookie" not in paused.headers
 
 
 @pytest.mark.parametrize("visitor", [False, True], ids=["member", "visitor"])
@@ -227,6 +274,10 @@ async def test_deleting_removes_the_person_and_ends_the_session(rig: Rig, visito
     async with rig.open(visitor=visitor) as (client, ws):
         token = client.cookies[_SESSION]
         preview = (await client.get("/api/profile/delete")).json()
+        async with rig.factory() as db:
+            tenant = await tenants.get_tenant(db, ws.tenant_id)
+        assert tenant is not None
+        _assert_preview_identity(preview, ws.person, f"{tenant.platform.title()} server")
         confirm = f" {ws.person.display_name.lower()} "
         done = await client.post(
             "/api/profile/delete", json={"confirm": confirm, "account_id": preview["account_id"]}
@@ -286,7 +337,10 @@ async def test_web_delete_rejects_another_tabs_workspace_switch(
         ]
 
         preview = (await client.get("/api/profile/delete")).json()
-        assert preview["account_id"] == str(reviewed.account_id)
+        _assert_preview_identity(preview, reviewed, f"{first.platform.title()} server")
+        assert reviewed.workspace_name != selected.workspace_name
+        assert preview["held"] == ["1 linked account", "1 web app profile"]
+        assert preview["kept"] == []
         switched = await client.post(
             "/api/workspaces/switch", json={"id": str(second.id)}, headers=_OWN
         )
@@ -326,7 +380,11 @@ async def test_web_delete_rejects_another_tabs_workspace_switch(
             assert await erasure_work.for_account(db, account_id=selected.account_id) == ()
 
         fresh = (await client.get("/api/profile/delete")).json()
-        assert fresh["account_id"] == str(selected.account_id)
+        _assert_preview_identity(fresh, selected, f"{second.platform.title()} server")
+        assert fresh["workspace_name"] != preview["workspace_name"]
+        assert fresh["display_name"] == preview["display_name"] == "user-1"
+        assert fresh["held"] == preview["held"] == ["1 linked account", "1 web app profile"]
+        assert fresh["kept"] == preview["kept"] == []
         done = await client.post(
             "/api/profile/delete",
             json={"confirm": " user-1 ", "account_id": fresh["account_id"]},
@@ -391,6 +449,7 @@ async def test_web_delete_rejects_same_person_relinked_after_preview(rig: Rig) -
         async with rig.factory.begin() as db:
             tenant = await tenants.get_tenant(db, ws.tenant_id)
             assert tenant is not None
+            _assert_preview_identity(preview, ws.person, f"{tenant.platform.title()} server")
             account = await make_account(db, tenant=tenant)
             await make_platform_principal(
                 db, tenant=tenant, platform=tenant.platform, account=account, external_id="user-2"
@@ -399,7 +458,9 @@ async def test_web_delete_rejects_same_person_relinked_after_preview(rig: Rig) -
             rig.factory,
             person=ws.person,
             identity=VerifiedIdentity(
-                provider="discord",
+                provider=next(
+                    key for key, platform in PLATFORM_OF.items() if platform == tenant.platform
+                ),
                 subject="user-2",
                 display_name=ws.person.display_name,
                 workspaces=((tenant.external_id, ws.person.workspace_name),),
@@ -421,10 +482,79 @@ async def test_web_delete_rejects_same_person_relinked_after_preview(rig: Rig) -
         assert refused.headers["X-Daimon-Error"] == "stale_delete_preview"
         assert "set-cookie" not in refused.headers
         assert client.cookies[_SESSION] == token
-        assert (await client.get("/api/profile/delete")).json()["account_id"] == str(account.id)
+        fresh = (await client.get("/api/profile/delete")).json()
+        _assert_preview_identity(fresh, linked, f"{tenant.platform.title()} server")
+        assert fresh["account_id"] == str(account.id)
+        assert fresh["account_id"] != preview["account_id"]
         async with rig.factory() as db:
             assert await accounts.account_exists(db, account_id=ws.person.account_id)
             assert await accounts.account_exists(db, account_id=account.id)
+
+
+@pytest.mark.parametrize(
+    ("platform", "expected"),
+    [
+        (p, f"{WORDS[p].label} {noun}")
+        for p, noun in zip(CHAT_PLATFORMS, ("server", "workspace", "organisation"), strict=True)
+    ]
+    + [("web", "web app"), ("cli", "web app")],
+)
+async def test_delete_preview_names_the_place(rig: Rig, platform: Platform, expected: str) -> None:
+    async with rig.factory.begin() as db:
+        tenant = await make_tenant(db, platform=platform)
+        person = await make_web_person(db, tenant=tenant, display_name="user-1")
+    token = await signed_in(rig.factory, person)
+    async with rig.web_client(web_settings(), sessionmaker=rig.factory) as client:
+        client.cookies.set(_SESSION, token, domain="web.example.com")
+        response = await client.get("/api/profile/delete")
+        assert response.status_code == 200, response.text
+        _assert_preview_identity(response.json(), person, expected)
+
+
+async def test_delete_preview_distinguishes_repeated_and_empty_names(rig: Rig) -> None:
+    async with rig.factory.begin() as db:
+        first = await make_tenant(db)
+        second = await make_tenant(db)
+        a = await make_web_person(db, tenant=first, display_name="user-1")
+        b = await make_web_person(db, tenant=second, display_name="user-1")
+        assert a.workspace_name == b.workspace_name
+    token = await signed_in(rig.factory, a)
+    async with rig.factory.begin() as db:
+        live = await web_sessions.get_live_session_with_person(
+            db, token_sha256=token_sha256(token), now=datetime.now(UTC)
+        )
+        assert live is not None
+        await web_sessions.add_people(db, session_id=live[0].id, people=[b])
+
+    async with rig.web_client(web_settings(), sessionmaker=rig.factory) as client:
+        client.cookies.set(_SESSION, token, domain="web.example.com")
+        client.headers.update(_OWN)
+        label = f"{first.platform.title()} server"
+        for person in (a, b):
+            switched = await client.post(
+                "/api/workspaces/switch", json={"id": str(person.tenant_id)}
+            )
+            assert switched.status_code == 200, switched.text
+            preview = (await client.get("/api/profile/delete")).json()
+            _assert_preview_identity(
+                preview,
+                person,
+                label,
+                workspace_name=f"{person.workspace_name} #{person.tenant_id.hex[:8]}",
+            )
+
+        async with rig.factory.begin() as db:
+            unnamed = await web_people.upsert_member(
+                db,
+                tenant_id=b.tenant_id,
+                account_id=b.account_id,
+                display_name=b.display_name,
+                workspace_name="",
+                email=b.email,
+                new_person_id=b.id,
+            )
+        preview = (await client.get("/api/profile/delete")).json()
+        _assert_preview_identity(preview, unnamed, label, workspace_name=f"#{b.tenant_id.hex[:8]}")
 
 
 _PERSONAL_KEYS = "/api/profile/personal-keys"
