@@ -29,6 +29,7 @@ from daimon.core.env_file import env_row_skip_reason, serialize_env_file
 from daimon.core.github_app_auth import BotIdentity
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import upload_credential_file
+from daimon.core.session_exit import finish_door_recovery, is_protected
 from daimon.core.stores.agent_files import list_agent_files
 from daimon.core.stores.domain import AgentFileRow
 from daimon.core.stores.pending_file_deletes import enqueue_pending_file_delete
@@ -204,8 +205,17 @@ async def _upload_disposable(
         scope=scope,
     )
     delete_after = dt.datetime.now(dt.UTC) + dt.timedelta(hours=ttl_hours)
-    async with session_factory() as session, session.begin():
-        await enqueue_pending_file_delete(session, file_id=uploaded.id, delete_after=delete_after)
+
+    async def enqueue() -> None:
+        async with session_factory() as session, session.begin():
+            await enqueue_pending_file_delete(
+                session, file_id=uploaded.id, delete_after=delete_after
+            )
+
+    if is_protected(session_factory):
+        await finish_door_recovery(session_factory, enqueue)
+    else:
+        await enqueue()
     return uploaded.id
 
 
