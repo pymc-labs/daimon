@@ -8306,6 +8306,12 @@ _MEMBER_CASES = [
     ("inventory-remove", GUILD, {**Q, "roles": RS[:-1]}, Y),
     ("inventory-add", GUILD, {**Q, "roles": [*RS, {"id": "14", "permissions": "0"}]}, Y),
     ("inventory-change", GUILD, {**Q, "roles": [RS[0], X, RS[2]]}, Y),
+    (
+        "inventory-manage-server",
+        GUILD,
+        {**Q, "roles": [RS[0], {**R4, "permissions": "1056"}, RS[2]]},
+        Y,
+    ),
     ("inventory-duplicate", GUILD, {**Q, "roles": [*RS, R4]}, U),
     ("unavailable", GUILD, {**Q, "unavailable": True}, U),
     ("chunk-changed", "GUILD_MEMBERS_CHUNK", {**CHUNK, "members": [B]}, U),
@@ -8427,6 +8433,24 @@ _CHANNEL_CASES = [
     ("overwrite-allow", CHANNEL, {**C6, "permission_overwrites": [{**W, "allow": "0"}]}, Y),
     ("overwrite-deny", CHANNEL, {**C6, "permission_overwrites": [{**W, "deny": "65536"}]}, Y),
     ("overwrite-mask", CHANNEL, {**C6, "permission_overwrites": [{**W, "allow": "1025"}]}, N),
+    (
+        "overwrite-manage-server-allow",
+        CHANNEL,
+        {**C6, "permission_overwrites": [{**W, "allow": "1056"}]},
+        N,
+    ),
+    (
+        "overwrite-manage-server-deny",
+        CHANNEL,
+        {**C6, "permission_overwrites": [{**W, "deny": "32"}]},
+        N,
+    ),
+    (
+        "overwrite-manage-server-only",
+        CHANNEL,
+        {**C6, "permission_overwrites": [W, {"id": "5", "type": 0, "allow": "0", "deny": "32"}]},
+        N,
+    ),
     (
         "overwrite-zero",
         CHANNEL,
@@ -8759,6 +8783,7 @@ for _case, _action, _target, _key, _old, _new, _expected in [
     ("parent-not-category", 11, "6", "parent_id", "8", "7", U),
     ("overwrite-array", 11, "6", "permission_overwrites", [W], [], Y),
     ("overwrite-irrelevant", 11, "6", "permission_overwrites", [W], [{**W, "allow": "1025"}], N),
+    ("overwrite-manage-server", 11, "6", "permission_overwrites", [W], [{**W, "allow": "1056"}], N),
     ("overwrite-role-string", 11, "6", "permission_overwrites", [W], [{**W, "type": "0"}], N),
     (
         "overwrite-member-string",
@@ -8784,6 +8809,7 @@ for _case, _action, _target, _key, _old, _new, _expected in [
     ("member-bad-join", 24, "2", "joined_at", Z, False, U),
     ("role-bits", 31, "4", "permissions", "1024", "0", Y),
     ("role-irrelevant", 31, "4", "permissions", "1024", "1025", N),
+    ("role-manage-server", 31, "4", "permissions", "1024", "1056", Y),
     ("role-flag", 31, "4", "flags", 0, 1, N),
     ("role-flag-unknown", 31, "4", "flags", 0, 2, U),
     ("thread-type", 111, "10", "type", 11, 12, U),
@@ -8999,12 +9025,22 @@ def _cosmetic_change_cases():
                 yield f"{action}-{key}-null-old", _audit(action, target, _change(key, old=None)), N
 
 
+_MANAGE_SERVER_PROJECTION = {1: replace(_projection(), roles={"1": 0, "4": 40, "5": 65536})}
+
+
 @pytest.mark.parametrize(
     ("payload", "expected", "projections"),
     _cases(
         [
             (case, payload, expected, {} if case.startswith("missing-projection-") else None)
             for case, payload, expected in [*_AUTHORITY_CASES, *_cosmetic_change_cases()]
+        ]
+        + [
+            (case, payload, expected, _MANAGE_SERVER_PROJECTION)
+            for case, payload, expected in [
+                *_two_sided("role-manage-server-unchanged", 31, "4", "permissions", "40", "41", N),
+                *_two_sided("role-manage-server-removed", 31, "4", "permissions", "40", "8", Y),
+            ]
         ]
     ),
 )
@@ -9120,6 +9156,16 @@ _AUDIT_CREATION = [
     ("allow", _audit(14, "6", _change("allow", "1024", "0"), options=OVERWRITE_OPTIONS), Y),
     ("allow-reverse", _audit(14, "6", _change("allow", "0", "1024"), options=OVERWRITE_OPTIONS), Y),
     ("allow-mask", _audit(14, "6", _change("allow", "1024", "1025"), options=OVERWRITE_OPTIONS), N),
+    (
+        "allow-manage-server",
+        _audit(14, "6", _change("allow", "1024", "1056"), options=OVERWRITE_OPTIONS),
+        N,
+    ),
+    (
+        "deny-manage-server",
+        _audit(14, "6", _change("deny", "0", "32"), options=OVERWRITE_OPTIONS),
+        N,
+    ),
     (
         "allow-one-sided",
         _audit(14, "6", _change("allow", new="1024"), options=OVERWRITE_OPTIONS),
@@ -9923,6 +9969,7 @@ def test_authenticated_user_is_global(payload, projections, expected):
 
 def test_classifier_matches_signed_normalization_rules():
     assert signed_events._PERMISSION_MASK == signed_contents.PERMISSION_MASK == 66568
+    assert signed_events._ROLE_PERMISSION_MASK == signed_contents.ROLE_PERMISSION_MASK == 66600
     assert signed_events._ROOM_TYPES == signed_contents.ROOM_TYPES == {0, 2, 5, 13, 15, 16}
     assert signed_events.AGE_ROOM_TYPES == audience_rest.AGE_ROOM_TYPES == {0, 5, 15, 16}
     assert (
@@ -9938,25 +9985,30 @@ def test_classifier_matches_signed_normalization_rules():
 
 
 @pytest.mark.parametrize(
-    ("bits", "masked"),
+    ("certified", "observed", "expected"),
     [
-        ("0", 0),
-        ("1", 0),
-        ("8", 8),
-        ("1024", 1024),
-        ("65536", 65536),
-        ("9223372036854775807", 66568),
+        (0, "0", N),
+        (0, "1", N),
+        (8, "8", N),
+        (1024, "1024", N),
+        (65536, "65536", N),
+        (8, "40", Y),
+        (40, "8", Y),
+        (40, "40", N),
+        (40, "41", N),
+        (66600, "9223372036854775807", N),
+        (66568, "9223372036854775807", Y),
+        (0, "32", Y),
+        (32, "0", Y),
     ],
 )
-def test_role_comparison_masks_permission_bits(bits, masked):
+def test_role_comparison_masks_permission_bits(certified, observed, expected):
     row = _projection()
-    projected = CertifiedProjection(
-        "1", "2", "3", {**row.roles, "4": masked}, row.members, row.channels, row.scan_facts
-    )
+    projected = replace(row, roles={**row.roles, "4": certified})
     _assert_effect(
         "GUILD_ROLE_UPDATE",
-        {"role": {"id": "4", "permissions": bits}},
-        N,
+        {"role": {"id": "4", "permissions": observed}},
+        expected,
         projections={1: projected},
     )
 

@@ -22,6 +22,7 @@ from daimon.core.signed_contents import (
 )
 from daimon.core.signed_contents import COSMETIC_CHANNEL_FLAGS as _COSMETIC_FLAGS
 from daimon.core.signed_contents import PERMISSION_MASK as _PERMISSION_MASK
+from daimon.core.signed_contents import ROLE_PERMISSION_MASK as _ROLE_PERMISSION_MASK
 from daimon.core.signed_contents import ROOM_TYPES as _ROOM_TYPES
 from daimon.core.signed_contents import THREAD_PARENT_TYPES as _THREAD_PARENTS
 
@@ -337,12 +338,12 @@ def _timestamp(value: object) -> None:
     _require(datetime.fromisoformat(_string(value)).utcoffset() is not None)
 
 
-def _bits(value: object) -> int:
+def _bits(value: object, *, mask: int = _PERMISSION_MASK) -> int:
     bits = _string(value)
     _require(bits.isascii() and bits.isdecimal())
     integer = int(bits)
     _require(integer < 1 << 63)
-    return integer & _PERMISSION_MASK
+    return integer & mask
 
 
 def _combine(*decisions: Decision) -> Decision:
@@ -1815,14 +1816,14 @@ def _member(node: _Node, projection: CertifiedProjection | None) -> Decision:
 
 def _role(node: _Node, projection: CertifiedProjection | None) -> Decision:
     role_id = _row_id(node)
-    bits = _bits(node.data["permissions"])
+    bits = _bits(node.data["permissions"], mask=_ROLE_PERMISSION_MASK)
     if node.context == "add":
         return "no"
     if projection is None:
         return "unknown"
     if role_id not in projection.roles:
         return "yes" if node.context in {"inventory", "audit_inventory"} else "unknown"
-    return "yes" if bits != projection.roles[role_id] & _PERMISSION_MASK else "no"
+    return "yes" if bits != projection.roles[role_id] & _ROLE_PERMISSION_MASK else "no"
 
 
 def _known_parent(parent: str, channel_id: str, projection: CertifiedProjection | None) -> int:
@@ -2555,11 +2556,12 @@ def _audit_update(
                     row = _Node({"id": target, key: value}, "channel", "", None, "", None, 0)
                     effects.append(_channel(row, int(projection.guild_id), projection))
     elif kind == "role":
-        old_permissions = projection.roles[target] & _PERMISSION_MASK
+        old_permissions = projection.roles[target] & _ROLE_PERMISSION_MASK
         for key, change in authority.items():
             for value in change.pair():
                 if key == "permissions":
-                    effects.append("yes" if _bits(value) != old_permissions else "no")
+                    bits = _bits(value, mask=_ROLE_PERMISSION_MASK)
+                    effects.append("yes" if bits != old_permissions else "no")
                 else:
                     _one_of(0, 1)(value)
     else:

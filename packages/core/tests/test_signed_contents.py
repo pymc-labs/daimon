@@ -61,21 +61,35 @@ def snapshot() -> GuildSnapshot:
     )
 
 
+_PREVIEW_STORED_JSON = '{"v":2,"categories":{"20":"100"},"category_nsfw":{"100":false},"room_nsfw":{"20":false},"unknown_threads":["200"],"nsfw_level":0,"preview_features":["DISCOVERABLE","PREVIEW_ENABLED"]}'
+_PREVIEW_BYTES = (
+    b'{"bot":"11","categories":[["20","100"]],"category_nsfw":[["100",false]],'
+    b'"channels":[["100",4,null,false,[]],["20",0,null,true,[[0,"3",1024,8],[1,'
+    b'"2",0,65536]]],["200",11,"20",false,[]],["9",2,null,false,[]]],"guild":"10",'
+    b'"members":[["11",true,["21"]],["2",false,["21","3"]]],"nsfw_level":0,'
+    b'"ordinary":[["20",null,false,true,false,false],["200","20",true,false,true,'
+    b'false]],"owner":"2","preview_features":["DISCOVERABLE","PREVIEW_ENABLED"],'
+    b'"roles":[["10",1024],["21",8],["3",65536]],"room_nsfw":[["20",false]],'
+    b'"unknown_threads":["200"],"v":2}'
+)
+
+
 _VECTORS = (
     pytest.param(
-        '{"v":2,"categories":{"20":"100"},"category_nsfw":{"100":false},"room_nsfw":{"20":false},"unknown_threads":["200"],"nsfw_level":0,"preview_features":["DISCOVERABLE","PREVIEW_ENABLED"]}',
-        (
-            b'{"bot":"11","categories":[["20","100"]],"category_nsfw":[["100",false]],'
-            b'"channels":[["100",4,null,false,[]],["20",0,null,true,[[0,"3",1024,8],[1,'
-            b'"2",0,65536]]],["200",11,"20",false,[]],["9",2,null,false,[]]],"guild":"10",'
-            b'"members":[["11",true,["21"]],["2",false,["21","3"]]],"nsfw_level":0,'
-            b'"ordinary":[["20",null,false,true,false,false],["200","20",true,false,true,'
-            b'false]],"owner":"2","preview_features":["DISCOVERABLE","PREVIEW_ENABLED"],'
-            b'"roles":[["10",1024],["21",8],["3",65536]],"room_nsfw":[["20",false]],'
-            b'"unknown_threads":["200"],"v":2}'
-        ),
+        _PREVIEW_STORED_JSON,
+        _PREVIEW_BYTES,
+        541,
         "39a7ac2fe943dad76c3c421eca1098bdb6c09de5415ea463175d7b61df7b60a4",
+        False,
         id="preview-and-public-exception",
+    ),
+    pytest.param(
+        _PREVIEW_STORED_JSON,
+        _PREVIEW_BYTES.replace(b'["21",8]', b'["21",40]'),
+        542,
+        "2645fa3ba7fb6e2a4a2c596773723d64dcbf50b5810a5911434f8f2066c3a57c",
+        True,
+        id="manage-server",
     ),
     pytest.param(
         '{"v":2,"categories":{},"category_nsfw":{"100":null},"room_nsfw":{"20":null},"unknown_threads":[],"nsfw_level":1,"preview_features":[]}',
@@ -88,7 +102,9 @@ _VECTORS = (
             b'false]],"owner":"2","preview_features":[],"roles":[["10",1024],["21",8],'
             b'["3",65536]],"room_nsfw":[["20",null]],"unknown_threads":[],"v":2}'
         ),
+        491,
         "da22bcc6daea287275d53b8d68e13b89c4a9c58544dcaa6326f54d5f31100d4a",
+        False,
         id="unknown-restrictions-and-private-thread",
     ),
     pytest.param(
@@ -103,7 +119,9 @@ _VECTORS = (
             b'"preview_features":[],"roles":[["10",1024],["21",8],["3",65536]],'
             b'"room_nsfw":[["20",false],["30",true]],"unknown_threads":[],"v":2}'
         ),
+        576,
         "d1eeaf4849eb6245d9420e6bc64a6d28e819e759aaf73fc54601018015ad7144",
+        False,
         id="announcement-forum-voice-and-stage",
     ),
 )
@@ -131,13 +149,15 @@ def _ordinary(snapshot):
     )
 
 
-@pytest.mark.parametrize(("stored_json", "expected", "digest"), _VECTORS)
+@pytest.mark.parametrize(("stored_json", "expected", "size", "digest", "manage_server"), _VECTORS)
 async def test_fixed_vector_matches_scan_and_readback(
     db_session: AsyncSession,
     snapshot: GuildSnapshot,
     stored_json: str,
     expected: bytes,
+    size: int,
     digest: str,
+    manage_server: bool,
 ) -> None:
     stored_object = json.loads(stored_json)
     facts = _scan_facts()
@@ -170,10 +190,13 @@ async def test_fixed_vector_matches_scan_and_readback(
             2,
             (),
         )
+    if manage_server:
+        snapshot = replace(snapshot, role_permissions={**snapshot.role_permissions, "21": 40})
     ordinary = _ordinary(snapshot)
     raw = raw_facts_of(snapshot)
     canonical = contents.signed_contents(raw, ordinary, bot_user_id="11", scan_facts=facts)
     assert canonical == expected, "the encoded bytes are part of the proof contract"
+    assert len(canonical) == size
     assert sha256(canonical).hexdigest() == digest, "the proof records the fixed digest"
     assert contents.encode_scan_facts(facts) == stored_object, "stored evidence has its own shape"
 

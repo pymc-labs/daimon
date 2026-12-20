@@ -909,6 +909,7 @@ async def test_two_guilds_do_not_share_evidence(certified_room: CertifiedRoom) -
         "bot bit",
         "role",
         "manage server",
+        "remove manage server",
         "overwrite",
         "category",
         "categories",
@@ -927,6 +928,9 @@ async def test_complete_digest_detects_independent_changes(
     certified_room: CertifiedRoom, change: str
 ) -> None:
     room = certified_room
+    if change == "remove manage server":
+        raw = replace(room.raw, roles={**room.raw.roles, TEAM: VR | 32})
+        await room.republish(raw, room.rows)
     await room.candidate()
     supplementary = {
         "category": {},
@@ -961,6 +965,11 @@ async def test_complete_digest_detects_independent_changes(
                 "role_id",
                 TEAM,
             ),
+            "remove manage server": (
+                "discord_role_facts SET permissions=:view_history",
+                "role_id",
+                TEAM,
+            ),
             "overwrite": ("discord_overwrite_facts SET deny=0", "channel_id", SMALL),
             "thread parent": ("discord_channel_facts SET parent_id=:small", "channel_id", THREAD),
             "ordinary flag": ("discord_channel_audience SET narrow=true", "channel_id", GENERAL),
@@ -970,6 +979,7 @@ async def test_complete_digest_detects_independent_changes(
             f"UPDATE {assignment} WHERE tenant_id=:tenant AND {key}=:value",
             value=value,
             small=SMALL,
+            view_history=VR,
         )
     assert await room.read() == EvidenceRefused("invalid")
 
