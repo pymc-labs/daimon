@@ -12,6 +12,7 @@ is today's evidence for the cell, and a fix to the product flips it here.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,8 +23,12 @@ import pytest
 from cryptography.fernet import MultiFernet
 from daimon.adapters.discord.credential_modals import McpCredentialModal
 from daimon.core.mcp_token_check import is_token_rejected
+from daimon.core.stores.accounts import get_account
+from daimon.core.stores.mcp_tokens import get_mcp_token
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.running import RunningTurns
+from daimon.testing import db, qa_mcp_host
 from daimon.testing.db import DatabasePreflight
 from daimon.testing.headless_bindings import (
     QA_TOKEN_MCP_URL,
@@ -38,7 +43,7 @@ from daimon.testing.headless_bindings import (
     submit_mcp_token,
 )
 from daimon.testing.qa_mcp_host import QaHost, SharedQaHost, build_run, end_run, serve
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 # Verbatim from the frozen catalog scenarios.
 I7 = (
@@ -104,6 +109,69 @@ async def served(
             yield _Served(qa, loopback_transport(url))
     finally:
         await end_run(qa)
+
+
+@pytest.fixture
+def shared_wipe_schemas(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    schemas: list[str] = []
+    real_wipe = db.wipe_schema
+
+    async def record_wipe(engine: AsyncEngine, schema: str, *, lock_timeout: str = "5s") -> None:
+        schemas.append(schema)
+        await real_wipe(engine, schema, lock_timeout=lock_timeout)
+
+    monkeypatch.setattr(db, "wipe_schema", record_wipe)
+    return schemas
+
+
+@pytest.mark.usefixtures("shared_wipe_schemas", "db_clean", "db_engine")
+async def test_shared_qa_runs_preserve_identity_and_clear_run_rows(
+    shared_wipe_schemas: list[str],
+    qa_shared_host: SharedQaHost,
+    db_schema: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = await build_run(qa_shared_host, port=0, root=tmp_path)
+    try:
+        assert first.manifest.token_jti is not None, "the first run registers a token"
+        first_jti = uuid.UUID(first.manifest.token_jti)
+        async with qa_shared_host.sessions() as session:
+            row = await get_mcp_token(session, jti=first_jti)
+        assert row is not None, "the first token row was stored"
+        identity = (row.tenant_id, row.account_id)
+        assert identity == (qa_shared_host.tenant_id, qa_shared_host.account_id), (
+            "the first token belongs to the shared identity"
+        )
+    finally:
+        await end_run(first)
+
+    mint = qa_mcp_host.mint_agent_mcp_token
+
+    async def mint_after_cleanup(session: AsyncSession, **kwargs) -> str:
+        assert await get_mcp_token(session, jti=first_jti) is None, (
+            "the previous token row was deleted before the next token was minted"
+        )
+        return await mint(session, **kwargs)
+
+    monkeypatch.setattr(qa_mcp_host, "mint_agent_mcp_token", mint_after_cleanup)
+    second = await build_run(qa_shared_host, port=0, root=tmp_path)
+    try:
+        assert second.manifest.token_jti is not None, "the second run registers a token"
+        second_jti = uuid.UUID(second.manifest.token_jti)
+        assert first_jti != second_jti, "each run gets its own token"
+        async with qa_shared_host.sessions() as session:
+            row = await get_mcp_token(session, jti=second_jti)
+            tenant = await get_tenant(session, qa_shared_host.tenant_id)
+            account = await get_account(session, qa_shared_host.account_id)
+        assert tenant is not None and account is not None, "both shared identity rows survive"
+        assert row is not None and (row.tenant_id, row.account_id) == identity, (
+            "the second token belongs to the same tenant and account"
+        )
+    finally:
+        await end_run(second)
+
+    assert shared_wipe_schemas == [db_schema], "only the shared worker gets the ordinary wipe"
 
 
 async def test_the_qa_host_really_tells_a_wrong_token_from_the_right_one(served: _Served) -> None:
