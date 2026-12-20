@@ -23,6 +23,7 @@ from daimon.core.stores.access_policy import load_access_policy_and_revision, se
 from daimon.core.stores.audience_facts import publish_facts
 from daimon.core.stores.discord_gateway_lease import DISCORD_GATEWAY_LOCK_KEY
 from daimon.core.stores.discord_raw_facts import replace_raw_facts
+from daimon.core.stores.discord_signed_evidence import EvidenceRefusal
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.mux_state import database_clock
@@ -1363,3 +1364,59 @@ async def test_refusal_causes_are_closed_and_actionable(installation, monkeypatc
     assert all(set(fields) <= allowed[name] for name, fields in records), (
         "no identity, number or digest reaches the logs"
     )
+
+
+async def test_renew_only_acknowledged_grant_and_preserve_scan_start(installation):
+    case = installation
+    first = await case.confirm(await case.publish(await case.take()))
+    before = len(case.sql)
+    await case.advance(3)
+    await case.advance(2)
+
+    async def renewed():
+        row = await case.evidence()
+        return row if row and row.confirmed_at and row.confirmed_at > first.confirmed_at else None
+
+    after = await case.wait_for(renewed)
+    assert (after.certification, after.generation, after.scan_started_at) == (
+        first.certification,
+        first.generation,
+        first.scan_started_at,
+    ), "renewal advances only the confirmation of the exact keyed proof"
+    renewal = case.sql[before:]
+    assert any("FROM tenants" in statement for statement in renewal), "renewal rereads eligibility"
+    assert not any(
+        "workspace_member" in statement or "REPEATABLE READ" in statement for statement in renewal
+    ), "renewal reads no roster and opens no comparison"
+
+
+@pytest.mark.parametrize("outcome", ["not_current", "exception"])
+async def test_withdraw_not_current_is_terminal_but_exception_retries(
+    installation, monkeypatch, outcome
+):
+    case = installation
+    first = await case.confirm(await case.publish(await case.take()))
+    real_withdraw = proof.withdraw
+    cutoffs = []
+
+    async def first_attempt_fails(session, *, tenant_id, certification):
+        cutoffs.append(certification)
+        if len(cutoffs) == 1:
+            if outcome == "exception":
+                raise ConnectionError
+            return EvidenceRefusal.NOT_CURRENT
+        return await real_withdraw(session, tenant_id=tenant_id, certification=certification)
+
+    monkeypatch.setattr(proof, "withdraw", first_attempt_fails)
+    case.handle.invalidate(TENANT, "raw_failed")
+    await case.applied()
+    await case.advance(proof.SIGNED_RETRY_S)
+    await case.several_passes()
+    if outcome == "exception":
+        assert (await case.withdrawn()).certification == first.certification
+        assert cutoffs == [first.certification, first.certification], (
+            "a failed withdrawal is retried through the same cutoff"
+        )
+    else:
+        assert cutoffs == [first.certification], "a withdrawal that is not current is terminal"
+        assert case.driver._guilds[TENANT].withdraw_through is None
