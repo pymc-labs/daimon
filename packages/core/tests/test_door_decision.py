@@ -1478,7 +1478,6 @@ async def test_read_release_requires_the_same_audience_and_permissions(api, read
         scan = replace(
             SCAN_FACTS,
             categories={GENERAL: category, SMALL: CATEGORY},
-            category_nsfw={CATEGORY: False, category: False},
         )
         await room.republish(raw, _ordinary(raw), scan_facts=scan)
     elif case == "space":
