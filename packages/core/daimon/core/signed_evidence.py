@@ -24,6 +24,7 @@ from daimon.core.channel_visibility import (
     discord_base_permissions,
     discord_channel_permissions,
 )
+from daimon.core.db_transient import is_database_io_failure
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.native_admins import is_guild_admin_by_permissions
 from daimon.core.permissions import ChannelPermissions, channel_permissions
@@ -428,7 +429,9 @@ async def signed_evidence_in(
             room_facts=room_facts,
             public_threads=public_threads,
         )
-    except (AccessPolicyUnreadable, ValueError):
+    except (AccessPolicyUnreadable, ValueError) as error:
+        if is_database_io_failure(error):
+            raise
         return EvidenceRefused("invalid")
     effective = policy.model_copy(
         deep=True,
