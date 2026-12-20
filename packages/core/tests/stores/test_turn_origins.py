@@ -3330,7 +3330,7 @@ async def test_account_purge_removes_only_its_withheld_origins(
     await fixture.release()
 
     for _ in range(2):
-        await purge_account(sm=sessions, account_id=account_id)
+        await purge_account(doors=(), confirmation=None, sm=sessions, account_id=account_id)
         async with sessions() as db:
             assert await db.get(Account, account_id) is None
             assert await _withheld_row(db, fixture.target.id) is None

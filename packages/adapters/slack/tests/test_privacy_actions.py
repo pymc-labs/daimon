@@ -12,10 +12,12 @@ then views.update either way):
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import pytest
 import yarl
 from cryptography.fernet import Fernet
 from daimon.adapters.slack.privacy_panel.actions import (
@@ -23,13 +25,16 @@ from daimon.adapters.slack.privacy_panel.actions import (
     handle_privacy_command,
 )
 from daimon.adapters.slack.runtime import SlackRuntime
+from daimon.core._models import Tenant
+from daimon.core.config import DoorServer
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.stores.identity import get_or_create_platform_principal
+from daimon.core.stores.identity import find_platform_principal, get_or_create_platform_principal
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.core.stores.slack_user_tokens import get_slack_user_token, upsert_slack_user_token
 from pydantic import SecretStr
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .harness import build_slack_runtime
@@ -183,10 +188,12 @@ async def test_disconnect_result_offers_reconnect_link_when_mintable(
     )
 
 
+@pytest.mark.parametrize("unreadable", [False, True])
 async def test_delete_open_pushes_confirm_modal_onto_stack(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
+    unreadable: bool,
 ) -> None:
     """Delete… is clicked inside the open privacy modal, so the confirm modal
     must be stacked with views.push — Slack answers ok to views.open from a
@@ -198,7 +205,29 @@ async def test_delete_open_pushes_confirm_modal_onto_stack(
         db_session_factory, team_id=team_id, user_id=user_id, fernet_key=fernet_key
     )
 
+    tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
+    async with db_session_factory.begin() as db:
+        principal = await find_platform_principal(
+            db, tenant_id=tenant_id, platform="slack", external_id=user_id
+        )
+        assert principal is not None
+        if unreadable:
+            await db.execute(
+                update(Tenant).where(Tenant.id == tenant_id).values(external_id=" bad")
+            )
     runtime = _build_runtime(fernet_key, db_session_factory)
+    runtime.settings.mcp_identity.doors = (
+        DoorServer.model_validate(
+            {
+                "name": "records",
+                "url": "https://records.example/mcp",
+                "issuer": "example",
+                "audience": "records",
+                "workspaces": [f"slack:{team_id}"],
+                "door": {"tools": [], "erasure": True},
+            }
+        ),
+    )
     payload = _modal_action_payload(
         team_id=team_id, user_id=user_id, action_id="privacy_delete_open"
     )
@@ -213,8 +242,28 @@ async def test_delete_open_pushes_confirm_modal_onto_stack(
         "views.open from a modal trigger silently renders nothing — must not be used"
     )
     body: dict[str, Any] = push_calls[0].kwargs["json"]
+    if unreadable:
+        assert body["view"]["blocks"][0]["text"]["text"] == (
+            "I couldn't check which connected servers would receive deletion requests. Please try again."
+        )
+        assert "submit" not in body["view"]
+        return
     assert body["view"]["callback_id"] == "privacy_delete", (
         "pushed view must be the delete confirmation modal"
+    )
+
+    assert json.loads(body["view"]["private_metadata"]) == {
+        "account_id": str(principal.account_id),
+        "user_name": "tester",
+        "view_id": "V_PRIVACY_MAIN",
+    }
+    assert (
+        body["view"]["blocks"][0]["text"]["text"].count(
+            "Connected servers may also have records about your account, such as sign-ins, links "
+            "and search receipts. Deletion requests to those servers may finish later. "
+            "Copied messages and files follow their original sources."
+        )
+        == 1
     )
 
 

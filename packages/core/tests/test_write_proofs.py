@@ -994,10 +994,14 @@ async def test_principal_purge_fences_proof_writers(
     async def erase() -> int:
         if route == "account":
             return (
-                await purge_account(sm=case.factory, account_id=subject.account_id)
+                await purge_account(
+                    doors=(), confirmation=None, sm=case.factory, account_id=subject.account_id
+                )
             ).db.write_proofs
         return (
-            await purge_principal(sm=case.factory, principal_id=principal_id, kind="platform")
+            await purge_principal(
+                doors=(), sm=case.factory, principal_id=principal_id, kind="platform"
+            )
         ).db.write_proofs
 
     def writer_fence(statement: str) -> bool:
@@ -1161,8 +1165,11 @@ async def test_purge_wins_against_maintenance_discovered_before_deletion(
 
     async def erase():
         if route == "account":
-            return await purge_account(sm=case.factory, account_id=case.subject.account_id)
+            return await purge_account(
+                doors=(), confirmation=None, sm=case.factory, account_id=case.subject.account_id
+            )
         return await purge_principal(
+            doors=(),
             sm=case.factory,
             principal_id=UUID(case.subject.evidence.source.principal_id),
             kind="platform",

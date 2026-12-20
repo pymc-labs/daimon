@@ -135,6 +135,15 @@ Type the name shown to confirm. An admin can pause deletion with `DAIMON_PRIVACY
 
 If the account you confirm differs from the current account when the server receives your confirmation, nothing is deleted and you stay signed in. Open **Delete my data** again to review the current account.
 
+The preview explains connected-server deletion when it applies. After deletion,
+**Signed out** confirms that your account was deleted from this workspace. If
+connected-server requests were saved, the receipt says they were saved and
+confirms local deletion.
+
+A successful deletion response includes `receiver_cleanup_queued`. It is true
+when the deletion has saved requests, including requests preserved earlier.
+It is false when there are no saved requests. Connected servers work separately.
+
 Upgrade the web app and server together. A page left open during the
 upgrade may ask you to reload before deleting.
 

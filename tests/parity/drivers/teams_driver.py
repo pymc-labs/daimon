@@ -476,7 +476,11 @@ class TeamsDriver:
         account_id: uuid.UUID,
     ) -> AccountPurgeResult:
         return await core_purge_account(
-            sm=sessionmaker, account_id=account_id, anthropic=build_fake_anthropic(router.dispatch)
+            doors=(),
+            confirmation=None,
+            sm=sessionmaker,
+            account_id=account_id,
+            anthropic=build_fake_anthropic(router.dispatch),
         )
 
     async def uninstall(

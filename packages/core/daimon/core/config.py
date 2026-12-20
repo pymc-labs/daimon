@@ -2736,7 +2736,9 @@ class McpIdentitySettings(BaseModel):
     requests, `personal_claims` covers reads from a person's own coding
     tools, and `private_answers` covers comparison with what the asker
     can read privately. Each takes true or false and defaults to false.
-    These declarations alone enable no requests.
+    With `erasure` enabled, deleting an account records a request for the receiver.
+    Removing a linked identity preserves work for eventual account deletion.
+    The scheduler authorizes delivery separately against the original declaration.
     """
 
     # The key is a secret: a validation error must not echo it.

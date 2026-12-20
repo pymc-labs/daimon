@@ -21,9 +21,16 @@ from unittest.mock import AsyncMock
 import pytest
 from daimon.core import _erasure_guards, platform_names, thread_release
 from daimon.core import purge as purge_module
+from daimon.core.config import DoorServer
 from daimon.core.ma import SessionDeletionReport
 from daimon.core.purge import AccountPurgeFailed, purge_account
-from daimon.core.stores import mux_erasure, mux_state, security_audit, thread_provider_releases
+from daimon.core.stores import (
+    erasure_work,
+    mux_erasure,
+    mux_state,
+    security_audit,
+    thread_provider_releases,
+)
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.stores.mux_state import PostgresStateStore
@@ -470,7 +477,6 @@ async def _wait_for_account_lock_waiter(sm: Factory, person: Person) -> None:
             )
         if waiting:
             return
-        await asyncio.sleep(0.02)
     raise AssertionError("nothing waits for the account lock")
 
 
@@ -491,7 +497,6 @@ async def _wait_until_erasing(sm: Factory, person: Person) -> None:
             )
         if holding:
             return
-        await asyncio.sleep(0.02)
     raise AssertionError("no purge holds the erasure lock")
 
 
@@ -880,6 +885,22 @@ async def test_a_retried_purge_drops_queued_names_once_and_only_after_it_commits
     person = await make_person(sm, uuid.uuid4(), "late-retry")
     current = PostgresStateStore(sm, trust_caller_clock=True)
     conversation = await converse(current, person, "late-retry", thread(person.tenant_id, "t"))
+    async with sm() as read:
+        tenant = await get_tenant(read, person.tenant_id)
+    assert tenant is not None
+    workspace = f"discord:{tenant.external_id}"
+    doors = (
+        DoorServer.model_validate(
+            {
+                "name": "records",
+                "url": "https://records.example/mcp",
+                "issuer": "example",
+                "audience": "records",
+                "workspaces": [workspace],
+                "door": {"tools": [], "erasure": True},
+            }
+        ),
+    )
     monkeypatch.setattr(purge_module, "PURGE_ATTEMPTS", 2)
     monkeypatch.setattr(purge_module, "pause_before_purge_retry", AsyncMock())
     original = purge_module._purge_account_transaction  # pyright: ignore[reportPrivateUsage]
@@ -901,6 +922,9 @@ async def test_a_retried_purge_drops_queued_names_once_and_only_after_it_commits
     async def fails_after_its_deletes(session: Any, **kwargs: Any) -> Any:
         nonlocal attempts
         attempts += 1
+        if attempts == 2:
+            async with sm() as read:
+                assert await erasure_work.for_account(read, account_id=person.account_id) == ()
         result = await original(session, **kwargs)
         if attempts == 1 or not finish:
             await session.execute(
@@ -922,7 +946,11 @@ async def test_a_retried_purge_drops_queued_names_once_and_only_after_it_commits
     try:
         if finish:
             result = await purge_account(
-                doors=(), confirmation=None, sm=sm, account_id=person.account_id, anthropic=object()
+                doors=doors,
+                confirmation=None,
+                sm=sm,
+                account_id=person.account_id,
+                anthropic=object(),
             )  # pyright: ignore[reportArgumentType]
             assert result.db.accounts == 1 and result.db.mux_journal_events == 1
             upstream.assert_awaited_once()
@@ -933,7 +961,7 @@ async def test_a_retried_purge_drops_queued_names_once_and_only_after_it_commits
         else:
             with pytest.raises(AccountPurgeFailed, match="nothing was deleted"):
                 await purge_account(
-                    doors=(),
+                    doors=doors,
                     confirmation=None,
                     sm=sm,
                     account_id=person.account_id,
@@ -946,6 +974,11 @@ async def test_a_retried_purge_drops_queued_names_once_and_only_after_it_commits
             assert forgotten == []
             assert platform_names.pending_count() == 1, "a rolled-back purge keeps the queued name"
         assert attempts == 2
+        async with sm() as read:
+            work = await erasure_work.for_account(read, account_id=person.account_id)
+        assert [(row.workspace, row.server, row.op) for row in work] == (
+            [(workspace, "records", "preview")] if finish else []
+        )
     finally:
         platform_names.forget_all()
         platform_names.defer_writes(False)

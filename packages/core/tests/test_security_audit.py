@@ -162,7 +162,7 @@ async def test_privacy_purge_clears_identifiers_including_unlinked_tenants(
     for tid, aid in [(tenant.id, account.id), (other.id, account.id), (tenant.id, survivor.id)]:
         await make_security_audit_event(db_session, tenant_id=tid, account_id=aid)
     await db_session.commit()
-    await purge_account(sm=db_session_factory, account_id=account.id)
+    await purge_account(doors=(), confirmation=None, sm=db_session_factory, account_id=account.id)
     async with db_session_factory() as session:
         rows = await list_events(session, tenant_id=tenant.id)
         assert rows[0].account_id is None and rows[0].platform_user_id is None

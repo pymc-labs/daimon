@@ -32,11 +32,13 @@ from daimon.core._models import (
     PrincipalLink,
     PrivacySessionDelete,
     Routine,
+    SecurityAuditEvent,
     Tenant,
     TenantConfig,
     ThreadModelConsent,
     ThreadModelSetting,
     UserConfig,
+    Watch,
     WriteProof,
 )
 from daimon.core.config import DoorServer, Settings, valid_door_workspace
@@ -64,9 +66,11 @@ from daimon.core.stores import identity as identity_store
 from daimon.core.stores import message_feedback as message_feedback_store
 from daimon.core.stores import mux_erasure as mux_erasure_store
 from daimon.core.stores import routines as routines_store
+from daimon.core.stores import security_audit as audit_store
 from daimon.core.stores import slack_turn_contexts as slack_turn_contexts_store
 from daimon.core.stores import slack_user_tokens as slack_user_tokens_store
 from daimon.core.stores import user_skills as user_skills_store
+from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.testing.factories import (
     link_principals,
     make_account,
@@ -75,6 +79,7 @@ from daimon.testing.factories import (
     make_tenant,
 )
 from daimon.testing.ma_models import ma_agent
+from mux.contracts.ids import Scope
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from sqlalchemy import event, func, insert, select, text, update
@@ -193,10 +198,11 @@ async def test_principal_removal_preserves_foreign_workspace_until_account_delet
     request_id = uuid.UUID("3732b570-4f02-562a-86b0-cf1b31cef65b")
     async with sm() as session:
         assert await session.get(Account, account.id) is not None
-        assert [
-            row.request_id for row in await erasure_work.for_account(session, account_id=account.id)
-        ] == [request_id]
+        (work,) = await erasure_work.for_account(session, account_id=account.id)
+        assert work.request_id == request_id
+        assert await erasure_work.pending_ids(session) == ()
         assert await erasure_work.get_pending(session, request_id=request_id) == "live"
+        assert await erasure_work.acknowledge(session, work=work, local_user="example") == "live"
 
     result = await purge_account(sm=sm, account_id=account.id, doors=(), confirmation=None)
     assert result.receiver_cleanup_queued is True
@@ -207,8 +213,12 @@ async def test_principal_removal_preserves_foreign_workspace_until_account_delet
         )
 
 
+@pytest.mark.parametrize("membership_retry", [False, True])
 async def test_confirmation_is_checked_again_after_relink(
-    db_clean: None, db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    membership_retry: bool,
 ) -> None:
     sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     async with sm.begin() as session:
@@ -221,13 +231,20 @@ async def test_confirmation_is_checked_again_after_relink(
 
     original = mux_erasure_store.lock_for_erasure
 
+    attempts = 0
+
     async def move_before_lock(session, **kwargs):
-        async with sm.begin() as writer:
-            await writer.execute(
-                update(PlatformPrincipal)
-                .where(PlatformPrincipal.id == principal.id)
-                .values(account_id=other.id)
-            )
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            async with sm.begin() as writer:
+                await writer.execute(
+                    update(PlatformPrincipal)
+                    .where(PlatformPrincipal.id == principal.id)
+                    .values(account_id=other.id)
+                )
+                if membership_retry:
+                    await make_cli_principal(writer, tenant=tenant, account=target)
         await original(session, **kwargs)
 
     monkeypatch.setattr(mux_erasure_store, "lock_for_erasure", move_before_lock)
@@ -245,6 +262,8 @@ async def test_confirmation_is_checked_again_after_relink(
         assert await session.get(Account, target.id) is not None
         assert await session.get(Account, other.id) is not None
         assert await erasure_work.for_account(session, account_id=target.id) == ()
+
+    assert attempts == (2 if membership_retry else 1)
 
 
 @pytest.mark.parametrize("promoted", [False, True])
@@ -355,6 +374,40 @@ async def test_recording_failure_keeps_account_and_every_local_row(
         principal = await make_platform_principal(
             session, tenant=tenant, account=account, platform="discord", external_id="user-1"
         )
+        audit = await audit_store.append_event(
+            session,
+            tenant_id=tenant.id,
+            account_id=account.id,
+            agent_id=None,
+            platform="discord",
+            platform_user_id=principal.external_id,
+            tool_name="example",
+            operation="change",
+            outcome="allowed",
+            reason="example",
+        )
+        assert audit is not None
+        watch = Watch(
+            id=uuid.uuid4(),
+            tenant_id=tenant.id,
+            owner_account_id=account.id,
+            owner_external_id=principal.external_id,
+            platform="discord",
+            parent_channel_id="channel-1",
+            thread_id="thread-1",
+            agent_id="agent-1",
+            agent_name="example",
+            delivery="new_thread",
+            instructions="Report changes.",
+            producer="example",
+            page_id=uuid.uuid4(),
+        )
+        session.add(watch)
+        await purge_module.privacy_deletes_store.ensure_work(
+            session,
+            account_id=account.id,
+            tenant_ids={tenant.id},
+        )
         if failure in ("preserved", "conflict"):
             session.add(
                 ErasureWork(
@@ -368,6 +421,20 @@ async def test_recording_failure_keeps_account_and_every_local_row(
                 )
             )
 
+    scope = Scope(
+        tenant_id=str(tenant.id),
+        account_id=str(account.id),
+        principal_id=str(principal.id),
+        authorization_id="example",
+    )
+    mux = PostgresStateStore(sm)
+    await mux.begin_operation(
+        scope,
+        key="operation-1",
+        request_digest="request-1",
+        operation_id="operation-1",
+        now=datetime(2026, 1, 1, tzinfo=UTC),
+    )
     doors = (_receiver(), _receiver(name="records-two"))
     if failure == "route":
         doors = (doors[0].model_copy(update={"issuer": " invalid"}),)
@@ -398,11 +465,21 @@ async def test_recording_failure_keeps_account_and_every_local_row(
     async with sm() as session:
         assert await session.get(Account, account.id) is not None
         assert await session.get(PlatformPrincipal, principal.id) is not None
-        assert await session.get(PrivacySessionDelete, account.id) is None
+        assert await session.get(Watch, watch.id) is not None
+        kept_audit = await session.get(SecurityAuditEvent, audit.id)
+        assert kept_audit is not None
+        assert (kept_audit.account_id, kept_audit.platform_user_id) == (
+            account.id,
+            principal.external_id,
+        )
+        provider = await purge_module.privacy_deletes_store.get_work(session, account_id=account.id)
+        assert provider is not None and provider.tenant_ids == (tenant.id,)
         assert await session.get(ErasedAccount, account.id) is None
         assert tuple(await session.scalars(select(ErasureWork.origin))) == (
             ("https://other.example:443",) if failure in ("preserved", "conflict") else ()
         )
+
+    assert await mux.get_operation(scope, "operation-1") is not None
 
 
 @pytest.mark.parametrize("phase", ["pre-commit", "before-response", "lost-response", "close"])

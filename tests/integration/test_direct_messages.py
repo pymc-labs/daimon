@@ -912,7 +912,9 @@ async def test_dm_context_is_counted_and_deleted_by_privacy(db_session, db_sessi
     await _start(tenant, deps, admission, context="private source text")
     preview = await collect_purge_preview(sm=db_session_factory, account_id=admission.account_id)
     assert preview.direct_message_conversations.count == 1
-    report = await purge_account(sm=db_session_factory, account_id=admission.account_id)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=admission.account_id
+    )
     assert report.db.direct_message_conversations == 1
     async with db_session_factory() as session:
         assert (

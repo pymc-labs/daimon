@@ -940,6 +940,65 @@ async def test_web_delete_uses_locked_browser_identity(
             assert await erasure_work.for_account(db, account_id=ws.person.account_id) == ()
 
 
+async def test_browser_confirmation_locks_the_current_person(
+    committed_rig: Rig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sm = committed_rig.factory
+    checked = asyncio.Event()
+    release = asyncio.Event()
+    changing = asyncio.Event()
+    backends = {}
+    check = purge_module.lock_current_person
+
+    async def hold_confirmation(db, **kwargs):
+        result = await check(db, **kwargs)
+        assert result is None
+        backends["delete"] = await db.scalar(text("SELECT pg_backend_pid()"))
+        checked.set()
+        await release.wait()
+        return result
+
+    monkeypatch.setattr(purge_module, "lock_current_person", hold_confirmation)
+    async with committed_rig.open(enrolled=True) as (client, ws):
+        preview = (await client.get("/api/profile/delete")).json()
+
+        async def suspend():
+            await checked.wait()
+            async with sm.begin() as writer:
+                backends["writer"] = await writer.scalar(text("SELECT pg_backend_pid()"))
+                changing.set()
+                await web_people.update_person(writer, person_id=ws.person.id, status="suspended")
+
+        deletion = asyncio.create_task(
+            client.post(
+                "/api/profile/delete",
+                json={"confirm": preview["display_name"], "account_id": preview["account_id"]},
+            )
+        )
+        writer = asyncio.create_task(suspend())
+        try:
+            async with asyncio.timeout(5):
+                await changing.wait()
+                await _wait_for_database_block(
+                    factory=sm, waiter=backends["writer"], blocker=backends["delete"]
+                )
+                async with sm() as db:
+                    assert await accounts.account_exists(db, account_id=ws.person.account_id)
+                    assert await erasure_work.pending_ids(db) == ()
+        finally:
+            release.set()
+            result, _ = await asyncio.gather(deletion, writer)
+
+        assert result.status_code == 200 and result.json() == {
+            "ok": True,
+            "receiver_cleanup_queued": True,
+        }
+        async with sm() as db:
+            assert not await accounts.account_exists(db, account_id=ws.person.account_id)
+            assert len(await erasure_work.pending_ids(db)) == 1
+
+
 async def test_receiver_completion_before_render_keeps_the_committed_receipt(
     committed_rig: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:

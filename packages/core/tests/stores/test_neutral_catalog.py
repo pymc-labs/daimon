@@ -348,7 +348,9 @@ async def test_two_editors_version_one_library_skill_that_outlives_its_writers(
     again = await library.put_library_skill(scope, skill_id="skill_lib", bundle=first, version="1")
     with pytest.raises(CatalogConflict):
         await library.put_library_skill(scope, skill_id="skill_lib", bundle=second, version="1")
-    await purge_account(sm=sessions, account_id=uuid.UUID(scope.account_id))
+    await purge_account(
+        doors=(), confirmation=None, sm=sessions, account_id=uuid.UUID(scope.account_id)
+    )
 
     assert (v1.version, v2.version, again) == ("1", "2", v1), (
         "versions follow on, writes are idempotent"
@@ -422,7 +424,9 @@ async def test_account_purge_cascades_catalog_data_and_preserves_other_account(
             display_title="dev planning",
             bundle=bundle,
         )
-    result = await purge_account(sm=sessions, account_id=uuid.UUID(scope.account_id))
+    result = await purge_account(
+        doors=(), confirmation=None, sm=sessions, account_id=uuid.UUID(scope.account_id)
+    )
     assert result.db.accounts == 1
     async with sessions() as session:
         for table in (NeutralAgentRevision, NeutralSkillVersion):
