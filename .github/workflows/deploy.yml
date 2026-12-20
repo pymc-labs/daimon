@@ -38,6 +38,10 @@ on:
         description: "Prebuilt staging report-host image digest from this CI run"
         required: false
         type: string
+      harness_digest:
+        description: "Soaked staging harness image digest; empty leaves the harness VM as it is"
+        required: false
+        type: string
       source_registry:
         description: "Staging registry the digests soaked in; production copies them from it (promote.yml)"
         required: false
@@ -174,13 +178,14 @@ jobs:
           echo "daimon=$BASE/daimon:$SHA" >> "$GITHUB_OUTPUT"
           echo "notebook=$BASE/notebook-host:$SHA" >> "$GITHUB_OUTPUT"
           echo "report=$BASE/report-host:$SHA" >> "$GITHUB_OUTPUT"
+          echo "harness=$BASE/daimon-harness:$SHA" >> "$GITHUB_OUTPUT"
 
       # Main CI refreshes only the components whose files changed since the last
       # deploy recorded its commit (scripts/ci/plan.py). Planned again here, not
       # taken from the candidate job: another deploy may have moved that record
       # since. Manual and production deploys refresh everything, inline, because
       # a rollback checks out an old SHA that may not have the planner. Every
-      # deploy refreshes both VMs' env from Secret Manager, and recreates their
+      # deploy refreshes each running VM's env from Secret Manager, and recreates their
       # services when a secret or config changed.
       - name: Plan the components to refresh
         if: steps.fresh.outputs.superseded != 'true'
@@ -193,8 +198,8 @@ jobs:
             bash scripts/ci/deploy_plan.sh "$WORKERS_VM" "$ZONE"
           else
             printf '%s\n' full=true daimon_image=true notebook_image=true report_image=true \
-              migrate=true mcp=true workers=all "reconcile=discord slack teams" smoke=true \
-              notebook_vm=true | tee -a "$GITHUB_OUTPUT"
+              harness_image=true migrate=true mcp=true workers=all "reconcile=discord slack teams" \
+              smoke=true notebook_vm=true | tee -a "$GITHUB_OUTPUT"
           fi
 
       # gcloud's IAP tunnel warns, and runs slower, without NumPy.
@@ -206,6 +211,30 @@ jobs:
             printf '%s\n' "CLOUDSDK_PYTHON=$py/bin/python" CLOUDSDK_PYTHON_SITEPACKAGES=1 >> "$GITHUB_ENV"
           fi
 
+      # The harness VM is optional: an environment without it, or a SHA from before the
+      # harness (a rollback), skips every harness step below.
+      - name: Find the harness VM
+        if: steps.fresh.outputs.superseded != 'true'
+        id: harness_vm
+        env:
+          VM: ${{ vars.GCP_AR_REPO }}-harness
+        run: |
+          if [ ! -f apps/harness/src/daimon_harness/pool.py ]; then
+            echo "::notice::This SHA has no harness pool; skipping the harness."
+            exit 0
+          fi
+          if ! status=$(gcloud compute instances describe "$VM" --zone "$ZONE" \
+            --format='value(status)' 2>"$RUNNER_TEMP/harness-vm.err"); then
+            grep -q 'was not found' "$RUNNER_TEMP/harness-vm.err" \
+              || { cat "$RUNNER_TEMP/harness-vm.err" >&2; exit 1; }
+            status=missing
+          fi
+          if [ "$status" != RUNNING ]; then
+            echo "::notice::Harness VM $VM is $status; skipping the harness."
+            exit 0
+          fi
+          echo "vm=$VM" >> "$GITHUB_OUTPUT"
+
       - name: Select immutable prebuilt images or canonical build tags
         if: steps.fresh.outputs.superseded != 'true'
         id: images
@@ -214,10 +243,13 @@ jobs:
           DAIMON_DIGEST: ${{ inputs.daimon_digest }}
           NOTEBOOK_DIGEST: ${{ inputs.notebook_digest }}
           REPORT_DIGEST: ${{ inputs.report_digest }}
+          HARNESS_DIGEST: ${{ inputs.harness_digest }}
           SOURCE_REGISTRY: ${{ inputs.source_registry }}
           DAIMON_CHANGED: ${{ steps.plan.outputs.daimon_image }}
           NOTEBOOK_CHANGED: ${{ steps.plan.outputs.notebook_image }}
           REPORT_CHANGED: ${{ steps.plan.outputs.report_image }}
+          HARNESS_CHANGED: ${{ steps.plan.outputs.harness_image }}
+          HARNESS_VM: ${{ steps.harness_vm.outputs.vm }}
           VM_PREFIX: ${{ vars.GCP_AR_REPO }}
           RUN_TAG: deploy-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
@@ -245,17 +277,25 @@ jobs:
             promote_image daimon daimon "$DAIMON_DIGEST" "${{ steps.tags.outputs.daimon }}"
             promote_image notebook notebook-host "$NOTEBOOK_DIGEST" "${{ steps.tags.outputs.notebook }}"
             promote_image report report-host "$REPORT_DIGEST" "${{ steps.tags.outputs.report }}"
+            # Staging tags a harness only where its VM ran: without one, production keeps its own.
+            if [ -n "$HARNESS_VM" ] && [ -n "$HARNESS_DIGEST" ]; then
+              promote_image harness daimon-harness "$HARNESS_DIGEST" "${{ steps.tags.outputs.harness }}"
+            elif [ -n "$HARNESS_VM" ]; then
+              echo "::notice::No soaked harness image for this SHA; the harness VM keeps its image."
+            fi
             echo "prebuilt=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [ "$SELECTIVE" != true ]; then
-            if [ -n "$DAIMON_DIGEST$NOTEBOOK_DIGEST$REPORT_DIGEST" ]; then
+            if [ -n "$DAIMON_DIGEST$NOTEBOOK_DIGEST$REPORT_DIGEST$HARNESS_DIGEST" ]; then
               echo "Prebuilt digests need the selective main CI path" >&2
               exit 1
             fi
             # A run tag, never the SHA tag: these builds pass no gate before they push.
             echo "prebuilt=false" >> "$GITHUB_OUTPUT"
-            for image in daimon:daimon notebook:notebook-host report:report-host; do
+            images="daimon:daimon notebook:notebook-host report:report-host"
+            [ -z "$HARNESS_VM" ] || images="$images harness:daimon-harness"
+            for image in $images; do
               echo "build_${image%%:*}=true" >> "$GITHUB_OUTPUT"
               echo "${image%%:*}=$BASE/${image#*:}:$RUN_TAG" >> "$GITHUB_OUTPUT"
             done
@@ -296,6 +336,7 @@ jobs:
           select_image daimon daimon "$DAIMON_DIGEST" "$DAIMON_CHANGED" "$VM_PREFIX-workers" daimon-image
           select_image notebook notebook-host "$NOTEBOOK_DIGEST" "$NOTEBOOK_CHANGED" "$VM_PREFIX-notebook" notebook-image
           select_image report report-host "$REPORT_DIGEST" "$REPORT_CHANGED" "$VM_PREFIX-notebook" report-image
+          [ -z "$HARNESS_VM" ] || select_image harness daimon-harness "" "$HARNESS_CHANGED" "$HARNESS_VM" harness-image
           echo "prebuilt=true" >> "$GITHUB_OUTPUT"
 
       - name: Start staging IAP SSH key registration
@@ -314,7 +355,7 @@ jobs:
       # or SBOM attestations: they would turn the push into an image index, while
       # existing consumers expect a plain image manifest.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        if: (steps.images.outputs.build_daimon == 'true' || steps.images.outputs.build_notebook == 'true' || steps.images.outputs.build_report == 'true') && steps.fresh.outputs.superseded != 'true'
+        if: (steps.images.outputs.build_daimon == 'true' || steps.images.outputs.build_notebook == 'true' || steps.images.outputs.build_report == 'true' || steps.images.outputs.build_harness == 'true') && steps.fresh.outputs.superseded != 'true'
         with:
           driver-opts: image=docker.io/moby/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
 
@@ -354,6 +395,20 @@ jobs:
           provenance: false
           sbom: false
           cache-from: type=gha,scope=report-host
+
+      # ci.yml's harness-image job warms this cache.
+      - name: Build + push harness image
+        if: (steps.images.outputs.build_harness == 'true') && steps.fresh.outputs.superseded != 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/harness/Dockerfile
+          tags: ${{ steps.images.outputs.harness }}
+          push: true
+          build-args: HARNESS_VERSION=${{ inputs.sha }}
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=harness
 
       # Written again only by the record step, so a deploy that fails or is
       # cancelled after this makes the next selective deploy a full one.
@@ -557,6 +612,58 @@ jobs:
             echo "$rc" > "$RUNNER_TEMP/notebook-refresh.rc.tmp"
             mv "$RUNNER_TEMP/notebook-refresh.rc.tmp" "$RUNNER_TEMP/notebook-refresh.rc"
           ) > "$RUNNER_TEMP/notebook-refresh.log" 2>&1 < /dev/null &
+
+      # Before the workers, so they reach the harness release they were tested with.
+      - name: Refresh harness VM
+        if: (steps.images.outputs.harness != '') && steps.fresh.outputs.superseded != 'true'
+        run: |
+          # The key registration above waits only for the notebook and workers VMs.
+          for i in $(seq 1 6); do
+            gcloud compute ssh ${{ vars.GCP_AR_REPO }}-harness --zone "$ZONE" --tunnel-through-iap --command true && break
+            if [ "$i" = "6" ]; then
+              echo "harness VM did not accept the SSH key" >&2
+              exit 1
+            fi
+            sleep 10
+          done
+          gcloud compute ssh ${{ vars.GCP_AR_REPO }}-harness --zone "$ZONE" --tunnel-through-iap --command '
+            # Same refresh order and failure rules as the workers refresh below.
+            set -euo pipefail
+            export HARNESS_IMAGE="${{ steps.images.outputs.harness }}"
+            export DOCKER_CONFIG=/root/.docker
+            config() { sudo cat /etc/daimon/daimon.env /etc/daimon/compose.harness.yml 2>/dev/null | sha256sum || true; }
+            before=$(config)
+            sudo gcloud storage cp gs://${{ vars.GCP_AR_REPO }}-assets/daimon-refresh-env /usr/local/bin/daimon-refresh-env
+            sudo chmod 755 /usr/local/bin/daimon-refresh-env
+            sudo /usr/local/bin/daimon-refresh-env
+            sudo gcloud storage cp gs://${{ vars.GCP_AR_REPO }}-assets/compose.harness.yml /etc/daimon/compose.harness.yml
+            # The first boot starts no harness, so compare with what runs, not with the plan.
+            running=$(sudo docker inspect --format "{{.Config.Image}}" daimon-harness-1 2>/dev/null || true)
+            if [ "$running" = "$HARNESS_IMAGE" ] && [ "$(config)" = "$before" ]; then
+              echo "harness config unchanged: nothing to recreate"
+              exit 0
+            fi
+            cd /etc/daimon
+            sudo -E docker compose -f compose.harness.yml pull
+            sudo -E docker compose -f compose.harness.yml up -d --remove-orphans
+            # Gate: up, never restarted, and ready to start conversations.
+            for i in $(seq 1 20); do
+              sleep 6
+              running=$(sudo docker inspect --format "{{.State.Running}}" daimon-harness-1)
+              restarts=$(sudo docker inspect --format "{{.RestartCount}}" daimon-harness-1)
+              if [ "$running" = "true" ] && [ "$restarts" = "0" ] \
+                && sudo docker exec daimon-harness-1 python -c "import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8088/readiness\", timeout=3)" 2>/dev/null; then
+                echo "harness healthy (attempt $i)"
+                break
+              fi
+              if [ "$i" = "20" ]; then
+                echo "harness not healthy after 120s (running=$running restarts=$restarts)" >&2
+                exit 1
+              fi
+            done
+            # Conversation containers keep the image they run on; the rest go.
+            sudo docker image prune -af || true
+          '
 
       - name: Refresh worker VM containers (recreate in place)
         if: steps.fresh.outputs.superseded != 'true'
@@ -984,6 +1091,7 @@ jobs:
           DAIMON_IMAGE: ${{ steps.images.outputs.daimon }}
           NOTEBOOK_IMAGE: ${{ steps.images.outputs.notebook }}
           REPORT_IMAGE: ${{ steps.images.outputs.report }}
+          HARNESS_IMAGE: ${{ steps.images.outputs.harness }}
           VM_PREFIX: ${{ vars.GCP_AR_REPO }}
         run: |
           set -euo pipefail
@@ -1030,6 +1138,12 @@ jobs:
           record "$VM_PREFIX-workers" daimon-image "$daimon"
           record "$VM_PREFIX-notebook" notebook-image "$notebook"
           record "$VM_PREFIX-notebook" report-image "$report"
+          # Only where the harness was refreshed above.
+          if [ -n "$HARNESS_IMAGE" ]; then
+            harness="$(pinned_reference "$HARNESS_IMAGE")"
+            record "$VM_PREFIX-harness" harness-image "$harness"
+            echo "harness=$harness" >> "$GITHUB_OUTPUT"
+          fi
           # Last: the next main deploy refreshes what changed since this commit.
           record "$VM_PREFIX-workers" deployed-sha "${{ inputs.sha }}"
           printf '%s\n' "daimon=$daimon" "notebook=$notebook" "report=$report" >> "$GITHUB_OUTPUT"
@@ -1097,4 +1211,8 @@ jobs:
           # Pinned digests: an image built in this job is named by its tag above.
           promote_tag notebook-host "${{ steps.record.outputs.notebook }}" "${{ steps.tags.outputs.notebook }}"
           promote_tag report-host "${{ steps.record.outputs.report }}" "${{ steps.tags.outputs.report }}"
+          # Optional: promote.yml skips the harness at a SHA without this tag.
+          if [ -n "${{ steps.record.outputs.harness }}" ]; then
+            promote_tag daimon-harness "${{ steps.record.outputs.harness }}" "${{ steps.tags.outputs.harness }}"
+          fi
           promote_tag daimon "${{ steps.record.outputs.daimon }}" "${{ steps.tags.outputs.daimon }}"
