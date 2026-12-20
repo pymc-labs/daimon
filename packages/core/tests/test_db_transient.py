@@ -21,6 +21,54 @@ class ServerError(Exception):
     ("error", "retryable"),
     [
         (ConnectionRefusedError(), True),
+        pytest.param(
+            OSError(
+                "Multiple exceptions: "
+                f"[Errno {errno.ECONNREFUSED}] Connect call failed ('::1', 5432, 0, 0), "
+                f"[Errno {errno.ECONNREFUSED}] Connect call failed ('192.0.2.1', 5432)"
+            ),
+            True,
+            id="combined-refusal",
+        ),
+        pytest.param(
+            OSError(
+                "Multiple exceptions: "
+                f"[Errno {errno.ECONNREFUSED}] Connect call failed ('192.0.2.1', 5432), "
+                f"[Errno {errno.EACCES}] Permission denied"
+            ),
+            False,
+            id="mixed-refusal-and-permission",
+        ),
+        pytest.param(
+            OSError(
+                "Multiple exceptions: "
+                f"[Errno {errno.ECONNREFUSED}] Connect call failed ('192.0.2.1', 5432)"
+            ),
+            False,
+            id="single-record-with-combined-prefix",
+        ),
+        pytest.param(
+            ExceptionGroup(
+                "create_connection failed",
+                [
+                    ConnectionRefusedError(errno.ECONNREFUSED, "refused"),
+                    ConnectionRefusedError(errno.ECONNREFUSED, "refused"),
+                ],
+            ),
+            True,
+            id="structured-refusals",
+        ),
+        pytest.param(
+            ExceptionGroup(
+                "create_connection failed",
+                [
+                    ConnectionRefusedError(errno.ECONNREFUSED, "refused"),
+                    PermissionError(errno.EACCES, "permission denied"),
+                ],
+            ),
+            False,
+            id="mixed-structured-errors",
+        ),
         (TimeoutError(), True),
         (OSError(errno.ENETDOWN, "network down"), True),
         (OSError(errno.ENETUNREACH, "network unreachable"), True),
@@ -32,7 +80,9 @@ class ServerError(Exception):
         (OSError("unclassified failure"), False),
     ],
 )
-def test_only_network_errors_can_retry_during_database_io(error: OSError, retryable: bool) -> None:
+def test_only_network_errors_can_retry_during_database_io(
+    error: Exception, retryable: bool
+) -> None:
     assert database_failure_passes(error, during_database_io=True) is retryable
     assert database_failure_passes(error) is False
 

@@ -42,7 +42,10 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import SessionTransaction
 
-ALLOWED_UNGUARDED = {"_sweep_write_proofs": "Handles discovery and candidate failures locally"}
+ALLOWED_UNGUARDED = {
+    "_sweep_erasure": "Handles discovery and exchange failures locally",
+    "_sweep_write_proofs": "Handles discovery and candidate failures locally",
+}
 
 
 def _call_name(call: ast.Call) -> str:
@@ -195,8 +198,16 @@ def test_allow_list_has_no_stale_entries() -> None:
 
 
 def test_contract_covers_run_one_tick_and_the_loop_callbacks() -> None:
-    steps = tick_step_names(_main_source())
-    assert {"_run_one_tick_step", "_sweep_compute", "_sweep_privacy_deletes"} <= steps
+    source = _main_source()
+    steps = tick_step_names(source)
+    assert {
+        "_run_one_tick_step",
+        "_sweep_compute",
+        "_sweep_erasure",
+        "_sweep_privacy_deletes",
+        "_sweep_selfhosted_catalogs",
+    } <= steps
+    assert "_sweep_erasure" in once_step_names(source)
     assert "run_one_tick" not in steps
 
 

@@ -480,6 +480,7 @@ RUNS_NO_AGENT = frozenset(
         "_send_held_owner_notices",
         "_settle_promo_credit",
         "_sweep_compute",
+        "_sweep_erasure",
         "_sweep_github_app_tokens",
         "_sweep_github_connect_flows",
         "_sweep_github_issued_tokens",

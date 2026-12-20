@@ -22,7 +22,7 @@ from daimon.core.stores import erasure_work
 from daimon.core.stores.erasure_work import ErasureWorkRow
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
     from datetime import datetime
     from uuid import UUID
 
@@ -118,6 +118,7 @@ async def exchange_erasure(
     signer: IdentitySigner | None,
     request_id: UUID,
     clock: Callable[[], datetime],
+    may_dispatch: Callable[[], Awaitable[bool]],
 ) -> bool:
     """Return whether this invocation committed a conditional work transition."""
     work: ErasureWorkRow | erasure_work.Unavailable | None = None
@@ -133,6 +134,8 @@ async def exchange_erasure(
         return False
     if signer is None:
         return _failed(request_id, work, "signer_missing")
+    if not await may_dispatch():
+        return False
 
     try:
         target, certificate, token, body = signer.erasure_request(

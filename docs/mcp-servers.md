@@ -191,6 +191,33 @@ back to a release without it, which refuses to start on the unknown key.
 Only agents on Anthropic Managed Agents can use the relay. Self-hosted harness,
 GPT and Gemini agents cannot.
 
+### Review outstanding account erasure
+
+The scheduler retries recorded erasure requests with its existing identity signing key.
+If routine dispatch is unavailable, receiver cleanup can still run when a receiver
+is enrolled or a request is outstanding. This limited startup skips regular retention.
+
+List outstanding requests using valid deployment configuration and PostgreSQL read
+access to `accounts` and `erasure_work`.
+
+```bash
+daimon mcp identity-erasure-pending
+```
+
+Look up a failed request in scheduler logs by its request ID. Restore the exact
+registration or the approved signing key, then restart the scheduler.
+
+If you accept that deletion remains unconfirmed, close one reviewed request.
+You need an interactive terminal and update access to `erasure_work`.
+
+```bash
+daimon mcp identity-erasure-acknowledge <request-id>
+```
+
+The acknowledgement records the database login, local operator label and database
+time under the existing security audit retention. A shared login cannot identify
+who gave the confirmation. An empty list cannot establish deletion at the receiver.
+
 ### Servers that attribute writes to the requester
 
 A server that trusts one key rather than a signature, and attributes each write

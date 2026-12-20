@@ -16,9 +16,10 @@ from __future__ import annotations
 
 import os
 import uuid
+from contextlib import aclosing
 
 import pytest
-from daimon.adapters.scheduler.main import _acquire_advisory_lock
+from daimon.adapters.scheduler.main import _acquire_advisory_lock, _holds_scheduler_lock
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -81,3 +82,31 @@ async def test_second_acquire_returns_none_when_first_holds_lock() -> None:
         await third.close()
     finally:
         await engine.dispose()
+
+
+async def test_receiver_dispatch_requires_the_holding_backend(db_nullpool_engine) -> None:
+    key = -(_unique_key() | (1 << 49))
+    original = await _acquire_advisory_lock(db_nullpool_engine, key)
+    assert original is not None
+    async with aclosing(original):
+        assert await _holds_scheduler_lock(original, key)
+        assert await original.scalar(text("SELECT pg_advisory_unlock(:key)"), {"key": key})
+        await original.rollback()
+        replacement = await _acquire_advisory_lock(db_nullpool_engine, key)
+        assert replacement is not None
+        async with aclosing(replacement):
+            assert not await _holds_scheduler_lock(original, key), (
+                "only the owning backend can dispatch"
+            )
+            assert await _holds_scheduler_lock(replacement, key)
+
+
+async def test_receiver_lock_probe_ends_its_transaction(db_nullpool_engine) -> None:
+    key = _unique_key()
+    original = await _acquire_advisory_lock(db_nullpool_engine, key)
+    assert original is not None
+    async with aclosing(original), db_nullpool_engine.connect() as other:
+        assert await _holds_scheduler_lock(original, key)
+        assert not original.in_transaction(), "a positive probe must end its transaction"
+        assert not await _holds_scheduler_lock(other, key)
+        assert not other.in_transaction(), "a negative probe must end its transaction"
