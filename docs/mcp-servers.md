@@ -100,18 +100,29 @@ sandbox.
    server's own URL, with no token. Daimon forwards each request with an
    `Authorization: Bearer <EdDSA JWT>` valid for two minutes.
 
-A `door` entry reserves a receiver's exact connection name without enabling its
-tools. Its `tools` list declares names and intended kinds.
+A `door` entry reserves the receiver's exact name. Its `tools` list declares
+tool names and kinds. The permissions take `true` or `false` and default to
+`false`. Declaring them alone enables no requests.
 
-Inside `door`, `erasure` declares whether the receiver accepts account deletion
-requests. `personal_claims` declares whether people may use their own coding
-tools to read from it. `private_answers` declares whether the receiver may
-compare a shared answer with what the asker can read privately.
+| Permission | What it covers | Effect on receiver credentials when changed |
+| --- | --- | --- |
+| `erasure` | Account deletion requests | Leaves the registration used to check credentials unchanged |
+| `personal_claims` | Reads from a person's own coding tool | Changes the registration used to check credentials |
+| `private_answers` | Comparison of a shared answer with what the asker can read privately | Changes the registration used to check credentials |
 
-Each field accepts only `true` or `false`. All three default to `false`.
-Declaring them alone enables no requests. Changing either read permission
-changes the registration used to check receiver credentials. Changing only
-`erasure` leaves those credentials unchanged.
+Personal reads require `door.personal_claims: true`, `channel_scoped: false`,
+a registered agent and a tool declared as `read`. List one workspace as
+`discord:<workspace_id>`. Use its external Discord ID in decimal digits without
+a leading zero and the receiver's exact name for `server`.
+
+| Connection | Address | HTTPS root |
+| --- | --- | --- |
+| Personal key | `{application_root}/personal/discord/mcp-identity/{workspace_id}/{server}` | `DAIMON_MCP__PUBLIC_URL` without its trailing `/mcp` |
+| Workspace sign-in | `{hub_root}/discord/mcp-identity/{workspace_id}/{server}` | Requires Discord hub configuration. Use `DAIMON_HUB__PUBLIC_URL` if set, otherwise use the application root. An invalid explicit hub root leaves out this address. |
+
+Both roots keep their deployment prefixes. Conflicts exclude the receiver.
+Personal access is pending endpoint activation and requires current workspace
+membership and access through a Space that attaches the receiver.
 
 Registered doors are excluded from ordinary server listings and their relay
 route returns an empty 503 response. The public settings dump omits doors, so
