@@ -1085,20 +1085,31 @@ async def test_phase_timeout_does_not_open_a_second_lane(installation, monkeypat
     def observe_open(*args, **kwargs):
         if held.is_set() and not release.is_set():
             opened.append(None)
+            loop.call_soon_threadsafe(window.set)
         return sessions(*args, **kwargs)
 
+    refusals = []
+    refuse = proof.SignedProof._refusal
+
+    def record_refusal(driver, guild, phase, reason, cause=None, error=None):
+        refusals.append((phase, reason, cause, type(error).__name__ if error else None))
+        refuse(driver, guild, phase, reason, cause, error)
+
+    monkeypatch.setattr(proof.SignedProof, "_refusal", record_refusal)
     monkeypatch.setattr(case.driver, "sessions", observe_open)
     try:
         async with asyncio.timeout(3):
             await held.wait()
+        # Work that needs the database is waiting while the close still runs.
+        case.handle.invalidate(TENANT, "raw_failed")
+        async with asyncio.timeout(3):
             await window.wait()
         assert opened == [], "the timed-out phase keeps the lane until its close finishes"
     finally:
         release.set()
 
     async def refused():
-        refusal = case.driver._guilds[TENANT].last_refusal
-        return refusal == ("timeout", "transaction_exit", "TimeoutError")
+        return ("compare", "timeout", "transaction_exit", "TimeoutError") in refusals
 
     await case.wait_for(refused)
     assert await case.evidence() is None, "a timed-out comparison grants nothing"
