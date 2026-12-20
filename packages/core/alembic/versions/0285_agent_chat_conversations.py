@@ -18,8 +18,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision: str = "0284_agent_chat_conversations"
-down_revision: str | None = "0283_usage_settled_cost"
+revision: str = "0285_agent_chat_conversations"
+down_revision: str | None = "0284_usage_settled_cost"
 branch_labels: str | None = None
 depends_on: str | None = None
 

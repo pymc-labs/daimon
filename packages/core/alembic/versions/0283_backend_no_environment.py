@@ -11,8 +11,8 @@ schema: contract
 
 from alembic import op
 
-revision: str = "0282_backend_no_environment"
-down_revision: str | None = "0281_selfhosted_models"
+revision: str = "0283_backend_no_environment"
+down_revision: str | None = "0282_selfhosted_models"
 branch_labels: str | None = None
 depends_on: str | None = None
 

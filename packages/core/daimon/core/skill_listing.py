@@ -40,7 +40,7 @@ _UNKNOWN = datetime.min.replace(tzinfo=UTC)
 
 def _row(versions: list[TenantSkill]) -> SkillListResponse:
     newest = max(versions, key=lambda v: version_number(v.version))
-    # "" when no version recorded its time (stored before 0285).
+    # "" when no version recorded its time (stored before 0286).
     times = sorted(v.created_at.isoformat() for v in versions if v.created_at is not None)
     return SkillListResponse.model_validate(
         {

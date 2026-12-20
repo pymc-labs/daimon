@@ -520,7 +520,7 @@ async def test_downgrade_prior_reader_accepts_real_nondefault_allowlist_write(ow
     assert environment_spec is not None and environment_spec.loader is not None
     environment_module = importlib.util.module_from_spec(environment_spec)
     environment_spec.loader.exec_module(environment_module)
-    no_environment_path = path.with_name("0282_backend_no_environment.py")
+    no_environment_path = path.with_name("0283_backend_no_environment.py")
     no_environment_spec = importlib.util.spec_from_file_location(
         "agent_no_environment_restore", no_environment_path
     )

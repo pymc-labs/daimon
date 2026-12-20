@@ -19,8 +19,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision: str = "0283_usage_settled_cost"
-down_revision: str | None = "0282_backend_no_environment"
+revision: str = "0284_usage_settled_cost"
+down_revision: str | None = "0283_backend_no_environment"
 branch_labels: str | None = None
 depends_on: str | None = None
 
