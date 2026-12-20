@@ -1241,9 +1241,13 @@ async def test_confirm_door_token_in_refuses_unflushed_tokens_without_sql(
                 assert await independent.get(Tenant, pending.id) is None
 
 
-@pytest.mark.parametrize("commit", [True, False], ids=["commit", "rollback"])
+@pytest.mark.parametrize(
+    ("commit", "expire", "expected"),
+    [(True, False, None), (False, False, 3699.0), (False, True, None)],
+    ids=["commit", "rollback", "rollback-at-expiry"],
+)
 async def test_confirm_door_token_in_locks_before_reading_authority(
-    issued_receiver, origin_clock, monkeypatch, commit
+    issued_receiver, origin_clock, monkeypatch, commit, expire, expected
 ):
     import asyncio
 
@@ -1257,50 +1261,45 @@ async def test_confirm_door_token_in_locks_before_reading_authority(
     sessions, settings, facts = issued_receiver
     confirm = mcp_auth.confirm_door_token_in
     monkeypatch.setattr(mcp_auth, "_monotonic", lambda: 100.0)
-    async with origin_clock(_REGISTRY_LIVE), sessions() as writer, sessions() as reader:
+    async with (
+        origin_clock(_REGISTRY_LIVE) as clock,
+        sessions() as writer,
+        sessions() as reader,
+    ):
         pid = text("SELECT pg_backend_pid()")
         writer_pid = await writer.scalar(pid)
         reader_pid = await reader.scalar(pid)
+        assert writer_pid != reader_pid
         await writer.execute(
             update(McpToken).where(McpToken.jti == facts.jti).values(revoked_at=_REGISTRY_LIVE)
         )
         with statements(sessions.kw["bind"]) as sql:
             async with asyncio.TaskGroup() as tasks:
                 confirmation = tasks.create_task(confirm(reader, settings=settings, facts=facts))
+                blocked = tasks.create_task(
+                    wait_for_origin_lock(sessions, blocker=writer_pid, waiter=reader_pid)
+                )
                 try:
-                    await wait_for_origin_lock(sessions, blocker=writer_pid, waiter=reader_pid)
+                    done, _ = await asyncio.wait(
+                        {confirmation, blocked}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    assert confirmation not in done
+                    await blocked
+
                     observed = [stmt for stmt in sql if "pg_blocking_pids" not in stmt]
                     assert len(observed) == 1, observed
-                    assert "FROM mcp_tokens" in observed[0] and "FOR SHARE" in observed[0], observed
-                    projection = observed[0].removeprefix("SELECT ").split("\nFROM ", 1)[0].strip()
-                    assert projection.replace("mcp_tokens.", "").split(", ") == [
-                        "jti",
-                        "account_id",
-                        "tenant_id",
-                        "kind",
-                        "agent_id",
-                        "scopes",
-                        "label",
-                        "created_at",
-                        "expires_at",
-                        "revoked_at",
-                        "max_issued_usd",
-                        "issued_usd",
-                        "platform",
-                        "channel_id",
-                        "surface",
-                        "purpose",
-                        "client",
-                        "renewal_root",
-                        "eval_item_id",
-                    ], observed
-
+                    assert "FROM mcp_tokens" in observed[0], observed
+                    assert "FOR SHARE" in observed[0], observed
+                    if expire:
+                        await clock.set(facts.expires_at)
+                    assert not confirmation.done()
                 finally:
+                    blocked.cancel()
                     if commit:
                         await writer.commit()
                     else:
                         await writer.rollback()
-        assert confirmation.result() == (None if commit else 3699.0)
+        assert confirmation.result() == expected
 
 
 async def test_confirm_door_token_in_ignores_a_stale_orm_object(

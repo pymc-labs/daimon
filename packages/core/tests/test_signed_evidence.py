@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ssl
 from collections.abc import AsyncIterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, fields, replace
 from hashlib import sha256
 from secrets import randbits
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -368,6 +370,50 @@ async def test_ordinary_placement_does_not_establish_a_signed_audience(
     assert isinstance(result, Placed), "ordinary placement still opens the Space"
     assert result.classification == "space" and not result.all_readers_internal
     assert isinstance(result.readers, Incomplete), "ordinary placement does not list room viewers"
+
+
+def inject_certificate_failure(monkeypatch, site, tenant_id):
+    from daimon.core._models import Tenant
+    from daimon.core.stores import access_policy
+
+    error = ssl.SSLCertVerificationError("private /private/ca.pem 192.0.2.1")
+    failed_read = AsyncMock(side_effect=error)
+
+    if site == "roles":
+        roles_supported = access_policy._roles_supported
+
+        async def check_roles(session, actual_tenant, policy):
+            assert actual_tenant == tenant_id
+            with monkeypatch.context() as patch:
+                patch.setattr(session, "get", failed_read)
+                return await roles_supported(session, actual_tenant, policy)
+
+        monkeypatch.setattr(access_policy, "_roles_supported", check_roles)
+
+        def assert_injected():
+            failed_read.assert_awaited_once_with(Tenant, tenant_id)
+
+    else:
+        assert site == "spaces"
+        monkeypatch.setattr(place_decision, "space_ids", failed_read)
+
+        def assert_injected():
+            failed_read.assert_awaited_once()
+            assert failed_read.await_args.kwargs["tenant_id"] == tenant_id
+
+    return error, assert_injected
+
+
+@pytest.mark.parametrize("site", ["roles", "spaces"])
+async def test_evidence_preserves_certificate_failure(certified_room, monkeypatch, site):
+    room = certified_room
+    error, assert_injected = inject_certificate_failure(monkeypatch, site, room.tenant_id)
+
+    with pytest.raises(ssl.SSLCertVerificationError) as caught:
+        await room.read()
+
+    assert caught.value is error
+    assert_injected()
 
 
 async def test_committed_room_is_independently_consumable(

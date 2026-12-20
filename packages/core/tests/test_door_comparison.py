@@ -1197,6 +1197,8 @@ def test_read_document_for_uses_only_confirmed_public_evidence(
     from daimon.core.door_comparison import read_document_for
 
     candidate, evidence = confirmed_room
+    closed = "discord:700000000000000001:720000000000000099"
+    evidence = replace(evidence, history=replace(evidence.history, closed_threads=(closed,)))
     expected = Document(
         "tools",
         LiveCaller(Person("00000000-0000-0000-0000-000000000002")),
@@ -1208,14 +1210,19 @@ def test_read_document_for_uses_only_confirmed_public_evidence(
             certified_room.revision,
             spaces=(Space("north", "member", {}),),
             history=History(
-                (f"discord:{GUILD}:{GENERAL}",), (), (f"discord:{GUILD}:{THREAD}",), "closed"
+                (f"discord:{GUILD}:{GENERAL}",), (closed,), (f"discord:{GUILD}:{THREAD}",), "closed"
             ),
             all_readers_internal=True,
         ),
     )
     result = read_document_for(UUID(int=2), evidence)
     encoded = document_text(result)
-    assert encoded == document_text(expected)
+    assert (
+        '"history":{"closed_threads":["discord:700000000000000001:720000000000000099"],'
+        '"open_threads":["discord:700000000000000001:720000000000000004"],'
+        '"rooms":["discord:700000000000000001:720000000000000001"],'
+        '"unlisted_threads":"closed"}'
+    ) in encoded
     assert result == expected
     assert read_document(encoded) == result
     assert document_text(read_document(encoded)) == encoded
