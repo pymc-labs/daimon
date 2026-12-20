@@ -25,7 +25,7 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.session_fence_retry import FenceUnavailable, retry_fences
 from daimon.core.session_preparation_gate import pool_headroom
 from daimon.core.stores import UnflushedReadState, mux_state
-from daimon.core.stores.access_policy import lock_policy_writes_shared
+from daimon.core.stores.access_policy import lock_policy_writes_shared_once
 from daimon.core.stores.domain import ReadStamp, ThreadSessionRow, TurnOriginRow
 from daimon.core.stores.identity import lock_platform_principal
 from daimon.core.stores.mux_erasure import fence_writers
@@ -625,7 +625,7 @@ async def locked_execution(
                 except ScopeViolation:
                     raise ExecutionRefused("changed") from None
 
-            await lock_policy_writes_shared(outer, tenant_id=pin.tenant_id)
+            await lock_policy_writes_shared_once(outer, tenant_id=pin.tenant_id)
             with _execution_errors():
                 try:
                     await lock_execution_tenant(outer, tenant_id=pin.tenant_id)

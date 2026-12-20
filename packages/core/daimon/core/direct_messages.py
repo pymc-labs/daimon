@@ -46,7 +46,7 @@ from daimon.core.permissions import dm_source_limited, limited_among, limited_id
 from daimon.core.platform_words import words_for
 from daimon.core.routine_sandbox import RoutineSandbox
 from daimon.core.scope import ChannelScopeRef
-from daimon.core.session_fence_retry import FenceUnavailable, retry_fences, try_fence
+from daimon.core.session_fence_retry import FenceUnavailable, retry_fences, try_fence_or_busy
 from daimon.core.setup_conversations import BoundAgentUnavailable
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.direct_messages import (
@@ -1958,7 +1958,7 @@ async def owner_dm_turn(
             db = await stack.enter_async_context(AsyncSession(bind=connection))
             await stack.enter_async_context(db.begin())
             # The holder may run for hours; a sender waits at most the standard window.
-            await try_fence(
+            await try_fence_or_busy(
                 db,
                 owner_dm_fence(platform, owner),
                 schema_scoped=True,

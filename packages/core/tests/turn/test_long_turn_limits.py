@@ -242,13 +242,13 @@ async def test_an_owner_dm_waits_no_longer_than_the_standard_window(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     waits: list[float | None] = []
-    real = session_fence_retry.try_fence
+    real = session_fence_retry.try_fence_or_busy
 
     async def record(*args: object, timeout_s: float | None = None, **kwargs: object) -> None:
         waits.append(timeout_s)
         await real(*args, timeout_s=timeout_s, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(direct_messages, "try_fence", record)
+    monkeypatch.setattr(direct_messages, "try_fence_or_busy", record)
     deps = deps_for(None, db_session_factory)
     async with direct_messages.owner_dm_turn(deps, platform="discord", owner="777", wait=True):
         pass
