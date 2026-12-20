@@ -37,7 +37,14 @@ from daimon.adapters.slack.privacy_panel.views import (
 from daimon.adapters.slack.runtime import SlackRuntime, resolve_bot_display_name
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.errors import DaimonError
-from daimon.core.purge import AccountPurgeFailed, purge_account
+from daimon.core.purge import (
+    AccountPurgeFailed,
+    AccountPurgeUncertain,
+    ChatConfirmation,
+    ErasureRecordingFailed,
+    StalePurgeConfirmation,
+    purge_account,
+)
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 
@@ -178,74 +185,48 @@ async def run_purge_and_update(
             view=build_delete_paused_view(),
         )
         return
+    stale = "Could not verify your account — nothing was deleted. Please re-open `/privacy`."
     try:
         async with runtime.sessionmaker() as s:
             resolved = await resolve_privacy_account(
                 s, tenant_id=tenant_id, platform_user_id=platform_user_id
             )
         if resolved != account_id:
-            log.warning(
-                "privacy.purge.account_mismatch",
-                requested_account_id=str(account_id),
-                resolved_account_id=str(resolved) if resolved is not None else None,
+            view = build_delete_failed_view(stale)
+        else:
+            result = await purge_account(
+                sm=runtime.sessionmaker,
+                account_id=account_id,
+                doors=runtime.settings.mcp_identity.doors,
+                confirmation=ChatConfirmation(tenant_id, "slack", platform_user_id),
+                anthropic=runtime.anthropic,
+                legacy_anthropic=runtime.turn_deps.legacy_anthropic,
+                openai_project=runtime.turn_deps.openai_project,
             )
-            await web_client.views_update(  # pyright: ignore[reportUnknownMemberType]
-                view_id=view_id,
-                view={
-                    "type": "modal",
-                    "title": {"type": "plain_text", "text": "Privacy"},
-                    "close": {"type": "plain_text", "text": "Close"},
-                    "blocks": [
-                        {
-                            "type": "section",
-                            "text": {
-                                "type": "mrkdwn",
-                                "text": (
-                                    "Could not verify your account — nothing was "
-                                    "deleted. Please re-open `/privacy`."
-                                ),
-                            },
-                        }
-                    ],
-                },
+            log.info(
+                "privacy.delete.completed",
+                account_id=str(account_id),
+                principals=result.db.cli_principals + result.db.platform_principals,
+                routines=result.db.routines,
+                links=result.db.principal_links,
+                user_skills=result.db.user_skills,
+                sessions_deleted=result.sessions.deleted,
+                sessions_failed=result.sessions.failed,
             )
-            return
-        result = await purge_account(
-            sm=runtime.sessionmaker,
-            account_id=account_id,
-            anthropic=runtime.anthropic,
-            legacy_anthropic=runtime.turn_deps.legacy_anthropic,
-            openai_project=runtime.turn_deps.openai_project,
-        )
-        # COUNTS-ONLY operator log — no PII fields.
-        log.info(
-            "privacy.delete.completed",
-            account_id=str(account_id),
-            principals=result.db.cli_principals + result.db.platform_principals,
-            routines=result.db.routines,
-            links=result.db.principal_links,
-            user_skills=result.db.user_skills,
-            sessions_deleted=result.sessions.deleted,
-            sessions_failed=result.sessions.failed,
-        )
-        await web_client.views_update(  # pyright: ignore[reportUnknownMemberType]
-            view_id=view_id,
-            view=build_post_delete_view(
+            view = build_post_delete_view(
                 result, display_name=resolve_bot_display_name(runtime.settings)
-            ),
-        )
+            )
+    except StalePurgeConfirmation:
+        view = build_delete_failed_view(stale)
+    except (AccountPurgeFailed, ErasureRecordingFailed, AccountPurgeUncertain) as exc:
+        view = build_delete_failed_view(str(exc))
     except (DaimonError, anthropic.APIError, SlackApiError) as exc:
-        log.error(
-            "privacy.purge.failed",
-            account_id=str(account_id),
-            exc_info=exc,
-            causes=backend_refusal_causes(exc),
+        log.error("privacy.purge.failed", exc_info=exc, causes=backend_refusal_causes(exc))
+        return
+
+    try:
+        await web_client.views_update(view_id=view_id, view=view)  # pyright: ignore[reportUnknownMemberType]
+    except SlackApiError as exc:
+        log.warning(
+            "privacy.purge.outcome_not_shown", phase="receipt", error_type=type(exc).__name__
         )
-        if isinstance(exc, AccountPurgeFailed):
-            # The purge rolled back whole: say so, instead of leaving "Deleting…" up.
-            try:
-                await web_client.views_update(  # pyright: ignore[reportUnknownMemberType]
-                    view_id=view_id, view=build_delete_failed_view(str(exc))
-                )
-            except SlackApiError:
-                log.warning("privacy.purge.failed_view_not_shown", account_id=str(account_id))

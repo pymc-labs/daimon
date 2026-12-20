@@ -7,6 +7,7 @@ the state. Both are controls-less by construction (no ActionRows).
 from __future__ import annotations
 
 from daimon.adapters.discord import layout
+from daimon.core.privacy import RECEIVER_DELETE_RECEIPT
 from daimon.core.purge import AccountPurgeResult
 
 import discord
@@ -46,6 +47,8 @@ def build_post_delete_container(
         noun = "chat transcript" if count == 1 else "chat transcripts"
         rows.append(f"-# We could not delete {count} {noun} from Anthropic.")
         rows.append(f"-# You do not need to retry while {bot_display_name} keeps trying.")
+    if result.receiver_cleanup_queued:
+        rows.append(f"-# {RECEIVER_DELETE_RECEIPT}")
     # Carve-out disclosures — always shown (same three as cascade-preview).
     rows += [
         "",

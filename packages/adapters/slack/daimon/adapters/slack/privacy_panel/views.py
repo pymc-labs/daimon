@@ -23,6 +23,7 @@ from typing import Any
 from daimon.core.privacy import (
     DELETE_PAUSED,
     PRIVACY_TITLE,
+    RECEIVER_DELETE_RECEIPT,
     PurgePreview,
     cascade_lines,
     delete_scope_lines,
@@ -209,6 +210,7 @@ def build_delete_modal(
     view_id: str,
     display_name: str = "daimon",
     providers: tuple[str, ...] = (),
+    scope: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Single delete confirmation modal.
 
@@ -229,9 +231,11 @@ def build_delete_modal(
         separators=(",", ":"),  # minimal whitespace to stay well under 3000 chars
     )
 
-    scope = "\n\n".join(escape_mrkdwn(line) for line in delete_scope_lines(display_name, providers))
+    if scope is None:
+        scope = delete_scope_lines(display_name, providers)
+    rendered_scope = "\n\n".join(escape_mrkdwn(line) for line in scope)
     blocks: list[dict[str, Any]] = [
-        {"type": "section", "text": {"type": "mrkdwn", "text": scope}},
+        {"type": "section", "text": {"type": "mrkdwn", "text": rendered_scope}},
         {"type": "divider"},
         *_cascade_blocks(preview),
     ]
@@ -284,7 +288,7 @@ def build_deleting_view() -> dict[str, Any]:
 
 
 def build_delete_failed_view(message: str) -> dict[str, Any]:
-    """The modal that replaces "Deleting…" when the purge rolled back: nothing was deleted."""
+    """Show the deletion failure or an uncertain result in the private modal."""
     return {
         "type": "modal",
         "title": {"type": "plain_text", "text": "Privacy"},
@@ -333,6 +337,8 @@ def build_post_delete_view(
         noun = "chat transcript" if count == 1 else "chat transcripts"
         rows.append(f"• We could not delete {count} {noun} from Anthropic.")
         rows.append(f"• You do not need to retry while {escape_mrkdwn(display_name)} keeps trying.")
+    if result.receiver_cleanup_queued:
+        rows.append(f"• {RECEIVER_DELETE_RECEIPT}")
     # Carve-out disclosures — always shown.
     rows += [
         "",

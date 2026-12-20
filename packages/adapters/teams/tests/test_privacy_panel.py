@@ -11,6 +11,7 @@ from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
 
 import pytest
+from daimon.adapters.teams import privacy_panel as panel_module
 from daimon.adapters.teams.http_service import TeamsHttpService
 from daimon.adapters.teams.identity import DENIED
 from daimon.adapters.teams.privacy_card import (
@@ -19,15 +20,25 @@ from daimon.adapters.teams.privacy_card import (
     post_delete_card,
 )
 from daimon.adapters.teams.privacy_panel import DELETE_PAUSED, DELETING, NAME_MISMATCH, STALE
-from daimon.core.config import MicrosoftAccountsSettings
+from daimon.core._models import PlatformPrincipal
+from daimon.core.config import DoorServer, MicrosoftAccountsSettings
 from daimon.core.ma import SessionDeletionReport
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.purge import AccountPurgeResult, PurgeReport
+from daimon.core.purge import (
+    AccountPurgeFailed,
+    AccountPurgeResult,
+    AccountPurgeUncertain,
+    ErasureRecordingFailed,
+    PurgeReport,
+    purge_account,
+)
+from daimon.core.stores import accounts, erasure_work
 from daimon.core.stores import microsoft_user_tokens as microsoft_tokens
 from daimon.core.stores.identity import find_platform_principal, get_or_create_platform_principal
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic, make_fake_ma_handler
 from pydantic import HttpUrl, SecretStr
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .conftest import (
     AAD_OBJECT_ID,
@@ -99,10 +110,14 @@ async def test_paused_delete_action_preserves_account(
         (3, True, "We could not confirm deletion of all chat transcripts from Anthropic."),
     ],
 )
-def test_post_delete_card_copy(failed: int, upstream_error: bool, expected: str) -> None:
+@pytest.mark.parametrize("queued", [False, True])
+def test_post_delete_card_copy(
+    failed: int, upstream_error: bool, expected: str, queued: bool
+) -> None:
     card = post_delete_card(
         AccountPurgeResult(
             db=PurgeReport(accounts=1),
+            receiver_cleanup_queued=queued,
             sessions=SessionDeletionReport(failed=failed, upstream_error=upstream_error),
         ),
         bot="research-bot",
@@ -128,6 +143,13 @@ def test_post_delete_card_copy(failed: int, upstream_error: bool, expected: str)
     assert "send privacy to retry" not in rendered
     if upstream_error:
         assert "We could not delete 3 chat transcripts" not in rendered
+    receipt = (
+        "Requests to delete your account records on connected servers were saved. "
+        "This receipt confirms local deletion only. You don't need to submit the request again."
+    )
+    assert rendered.count(receipt) == int(queued)
+    if queued:
+        assert rendered.index(receipt) < rendered.index("Usage records are retained")
 
 
 def test_no_account_card_copy() -> None:
@@ -137,12 +159,16 @@ def test_no_account_card_copy() -> None:
 
 
 def _running(
-    db_factory: async_sessionmaker[AsyncSession], fake: TeamsApiFake
+    db_factory: async_sessionmaker[AsyncSession],
+    fake: TeamsApiFake,
+    *,
+    doors: tuple[DoorServer, ...] = (),
 ) -> AbstractAsyncContextManager[TeamsHttpService]:
     runtime = build_teams_runtime(
         db_factory, anthropic=build_fake_anthropic(make_fake_ma_handler())
     )
     runtime.settings.privacy_policy_url = HttpUrl(POLICY_URL)
+    runtime.settings.mcp_identity.doors = doors
     return running_service(runtime, fake)
 
 
@@ -211,15 +237,23 @@ async def test_delete_asks_for_the_typed_name_and_refuses_a_mismatch(
     assert await _has_principal(db_session_factory, AAD_OBJECT_ID), "nothing was deleted"
 
 
+@pytest.mark.parametrize("confirm_name", [NAME, "different"])
 async def test_a_forwarded_confirmation_deletes_nothing(
-    db_session_factory: async_sessionmaker[AsyncSession], teams_api_fake: TeamsApiFake
+    db_session_factory: async_sessionmaker[AsyncSession],
+    teams_api_fake: TeamsApiFake,
+    confirm_name: str,
 ) -> None:
     victim = str(await _account(db_session_factory, AAD_OBJECT_ID))
     await _account(db_session_factory, OTHER_AAD_OBJECT_ID)
     async with _running(db_session_factory, teams_api_fake) as service:
         response = await post_activity(
             service,
-            _click("confirm_delete", user=OTHER_AAD_OBJECT_ID, account=victim, confirm_name=NAME),
+            _click(
+                "confirm_delete",
+                user=OTHER_AAD_OBJECT_ID,
+                account=victim,
+                confirm_name=confirm_name,
+            ),
         )
 
     assert STALE in json.dumps(response), "the clicker's own account must match the card's"
@@ -228,20 +262,130 @@ async def test_a_forwarded_confirmation_deletes_nothing(
 
 
 async def test_a_confirmed_delete_purges_and_edits_the_card_in_place(
-    db_session_factory: async_sessionmaker[AsyncSession], teams_api_fake: TeamsApiFake
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    teams_api_fake: TeamsApiFake,
 ) -> None:
-    account_id = str(await _account(db_session_factory, AAD_OBJECT_ID))
-    async with _running(db_session_factory, teams_api_fake) as service:
-        response = await post_activity(
-            service, _click("confirm_delete", account=account_id, confirm_name=NAME)
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    account_id = await _account(sm, AAD_OBJECT_ID)
+    doors = (
+        DoorServer.model_validate(
+            {
+                "name": "records",
+                "url": "https://records.example/mcp",
+                "issuer": "example",
+                "audience": "records",
+                "workspaces": [f"teams:{ENTRA_TENANT_ID}"],
+                "door": {"tools": [], "erasure": True},
+            }
+        ),
+    )
+    async with _running(sm, teams_api_fake, doors=doors) as service:
+        preview = await post_activity(service, _click("delete"))
+        assert (
+            json.dumps(preview).count(
+                "Connected servers may also have records about your account, such as sign-ins, links "
+                "and search receipts. Deletion requests to those servers may finish later. "
+                "Copied messages and files follow their original sources."
+            )
+            == 1
         )
-        await service.turns.drain(timeout=10)  # The purge is a tracked task.
+        response = await post_activity(
+            service, _click("confirm_delete", account=str(account_id), confirm_name=NAME)
+        )
+        await service.turns.drain(timeout=10)
 
     assert DELETING in json.dumps(response, ensure_ascii=False), "the click answers at once"
     [edit] = [r for r in teams_api_fake.activity_requests if r.method == "PUT"]
     assert edit.url.endswith("/activities/m-7"), "the outcome replaces the confirmation card"
-    assert "account removed" in json.dumps(edit.body), "the outcome lists what went"
-    assert not await _has_principal(db_session_factory, AAD_OBJECT_ID), "the account is purged"
+    body = json.dumps(edit.body)
+    assert "account removed" in body, "the outcome lists what went"
+    assert (
+        body.count(
+            "Requests to delete your account records on connected servers were saved. "
+            "This receipt confirms local deletion only. You don't need to submit the request again."
+        )
+        == 1
+    )
+    assert not await _has_principal(sm, AAD_OBJECT_ID), "the account is purged"
+    async with sm() as session:
+        assert len(await erasure_work.for_account(session, account_id=account_id)) == 1
+
+
+async def test_teams_binding_changes_before_background_purge(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    teams_api_fake: TeamsApiFake,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    target = await _account(sm, AAD_OBJECT_ID)
+    current = await _account(sm, OTHER_AAD_OBJECT_ID)
+
+    async def relink_before_purge(**kwargs):
+        async with sm.begin() as writer:
+            await writer.execute(
+                update(PlatformPrincipal)
+                .where(PlatformPrincipal.account_id == target)
+                .values(account_id=current)
+            )
+        return await purge_account(**kwargs)
+
+    monkeypatch.setattr(panel_module, "purge_account", relink_before_purge)
+    async with _running(sm, teams_api_fake) as service:
+        await post_activity(
+            service, _click("confirm_delete", account=str(target), confirm_name=NAME)
+        )
+        await service.turns.drain(timeout=10)
+    [edit] = [r for r in teams_api_fake.activity_requests if r.method == "PUT"]
+    assert (
+        "Could not verify your account, so nothing was deleted. Please send privacy again."
+        in json.dumps(edit.body)
+    )
+    async with sm() as session:
+        assert await accounts.account_exists(session, account_id=target)
+        assert await accounts.account_exists(session, account_id=current)
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (
+            ErasureRecordingFailed,
+            "I couldn't save the deletion requests, so nothing was deleted. Please try again.",
+        ),
+        (
+            AccountPurgeUncertain,
+            "I couldn't confirm whether your account was deleted. Please check with the person who runs this service before trying again.",
+        ),
+        (
+            AccountPurgeFailed,
+            "Deleting your account didn't finish, so nothing was deleted. Try again in a minute.",
+        ),
+    ],
+)
+async def test_teams_deletion_outcome_edits_original_activity(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    teams_api_fake: TeamsApiFake,
+    monkeypatch: pytest.MonkeyPatch,
+    error: type[Exception],
+    message: str,
+) -> None:
+    account = await _account(db_session_factory, AAD_OBJECT_ID)
+
+    async def failed(**_kwargs):
+        raise error(message)
+
+    monkeypatch.setattr(panel_module, "purge_account", failed)
+    async with _running(db_session_factory, teams_api_fake) as service:
+        response = await post_activity(
+            service, _click("confirm_delete", account=str(account), confirm_name=NAME)
+        )
+        await service.turns.drain(timeout=10)
+    assert "Deleting…" in json.dumps(response, ensure_ascii=False)
+    [edit] = [r for r in teams_api_fake.activity_requests if r.method == "PUT"]
+    assert edit.url.endswith("/activities/m-7")
+    assert message in json.dumps(edit.body)
 
 
 async def _connect_microsoft(db_factory: async_sessionmaker[AsyncSession]) -> None:

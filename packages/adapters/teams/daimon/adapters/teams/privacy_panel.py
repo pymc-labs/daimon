@@ -36,15 +36,24 @@ from daimon.adapters.teams.privacy_card import (
 )
 from daimon.adapters.teams.runtime import TeamsRuntime
 from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.errors import StoreError
 from daimon.core.monitoring import monitors_any
 from daimon.core.observability import capture_exception_with_scope
 from daimon.core.privacy import (
     DELETE_PAUSED,
     account_other_providers,
     collect_purge_preview,
+    deletion_scope,
     legal_links,
 )
-from daimon.core.purge import purge_account
+from daimon.core.purge import (
+    AccountPurgeFailed,
+    AccountPurgeUncertain,
+    ChatConfirmation,
+    ErasureRecordingFailed,
+    StalePurgeConfirmation,
+    purge_account,
+)
 from daimon.core.stores import microsoft_user_tokens as microsoft_tokens
 from daimon.core.stores.identity import find_platform_principal
 from microsoft_teams.api import AdaptiveCardInvokeActivity, AdaptiveCardInvokeResponse
@@ -140,35 +149,55 @@ class PrivacyPanel:
         account_id = await self._account(actor.tenant_id, actor.user_id)
         if account_id is None:
             return replace_card(no_data_card(bot))
-        preview = await collect_purge_preview(sm=self._runtime.sessionmaker, account_id=account_id)
-        providers = await account_other_providers(self._runtime.sessionmaker, account_id=account_id)
-        if op == "export":
-            return replace_card(export_card(preview, bot=bot))
-        name = activity.from_.name or ""
-        if op == "delete":
-            card = confirm_card(
-                preview, account_id=account_id, name=name, bot=bot, providers=providers
-            )
-            return replace_card(card)
-        typed = str(data.get(CONFIRM_INPUT) or "").strip()
-        if not name or typed != name:
-            card = confirm_card(
-                preview,
-                account_id=account_id,
-                name=name,
-                bot=bot,
-                error=NAME_MISMATCH,
-                providers=providers,
-            )
-            return replace_card(card)
-        if str(data.get("account")) != str(account_id):
+        if op == "confirm_delete" and str(data.get("account")) != str(account_id):
             log.warning("teams.privacy.account_mismatch", account_id=str(account_id))
             return replace_card(text_card("🔒 Privacy", STALE))
-        self._spawn(self._purge(ctx, account_id, bot), name="teams.privacy.purge")
+        if op == "export":
+            preview = await collect_purge_preview(
+                sm=self._runtime.sessionmaker, account_id=account_id
+            )
+            return replace_card(export_card(preview, bot=bot))
+        name = activity.from_.name or ""
+        typed = str(data.get(CONFIRM_INPUT) or "").strip()
+        if op == "delete" or not name or typed != name:
+            preview = await collect_purge_preview(
+                sm=self._runtime.sessionmaker, account_id=account_id
+            )
+            providers = await account_other_providers(
+                self._runtime.sessionmaker, account_id=account_id
+            )
+            try:
+                scope = await deletion_scope(
+                    self._runtime.sessionmaker,
+                    account_id=account_id,
+                    doors=self._runtime.settings.mcp_identity.doors,
+                    display_name=bot,
+                    providers=providers,
+                )
+            except StoreError as error:
+                return replace_card(text_card("🔒 Privacy", str(error)))
+            return replace_card(
+                confirm_card(
+                    preview,
+                    account_id=account_id,
+                    name=name,
+                    bot=bot,
+                    error=NAME_MISMATCH if op == "confirm_delete" else None,
+                    providers=providers,
+                    scope=scope,
+                )
+            )
+
+        confirmation = ChatConfirmation(actor.tenant_id, "teams", actor.user_id)
+        self._spawn(self._purge(ctx, account_id, bot, confirmation), name="teams.privacy.purge")
         return replace_card(text_card("🔒 Privacy", DELETING))
 
     async def _purge(
-        self, ctx: ActivityContext[AdaptiveCardInvokeActivity], account_id: uuid.UUID, bot: str
+        self,
+        ctx: ActivityContext[AdaptiveCardInvokeActivity],
+        account_id: uuid.UUID,
+        bot: str,
+        confirmation: ChatConfirmation,
     ) -> None:
         """Purge, then edit the card to the outcome. Logs carry counts, never who."""
         if not self._runtime.settings.privacy.delete_enabled:
@@ -179,6 +208,8 @@ class PrivacyPanel:
             result = await purge_account(
                 sm=runtime.sessionmaker,
                 account_id=account_id,
+                doors=runtime.settings.mcp_identity.doors,
+                confirmation=confirmation,
                 anthropic=runtime.anthropic,
                 legacy_anthropic=runtime.turn_deps.legacy_anthropic,
                 openai_project=runtime.turn_deps.openai_project,
@@ -191,6 +222,10 @@ class PrivacyPanel:
                 **result.db.model_dump(),
             )
             card = post_delete_card(result, bot=bot)
+        except StalePurgeConfirmation:
+            card = text_card("🔒 Privacy", STALE)
+        except (AccountPurgeFailed, ErasureRecordingFailed, AccountPurgeUncertain) as exc:
+            card = text_card("🔒 Privacy", str(exc))
         except PANEL_ERRORS as exc:
             log.error(
                 "teams.privacy.purge_failed",

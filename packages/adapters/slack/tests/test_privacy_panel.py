@@ -73,10 +73,12 @@ def test_paused_panel_keeps_policy_and_export() -> None:
         ),
     ],
 )
-def test_post_delete_copy(failed: int, upstream_error: bool, expected: str) -> None:
+@pytest.mark.parametrize("queued", [False, True])
+def test_post_delete_copy(failed: int, upstream_error: bool, expected: str, queued: bool) -> None:
     view = build_post_delete_view(
         AccountPurgeResult(
             db=PurgeReport(accounts=1),
+            receiver_cleanup_queued=queued,
             sessions=SessionDeletionReport(failed=failed, upstream_error=upstream_error),
         ),
         display_name="research-bot",
@@ -100,6 +102,13 @@ def test_post_delete_copy(failed: int, upstream_error: bool, expected: str) -> N
     assert "re-run /privacy" not in joined
     if upstream_error:
         assert "We could not delete 3 chat transcripts" not in joined
+    receipt = (
+        "Requests to delete your account records on connected servers were saved. "
+        "This receipt confirms local deletion only. You don't need to submit the request again."
+    )
+    assert joined.count(receipt) == int(queued)
+    if queued:
+        assert joined.index(receipt) < joined.index("Usage records are retained")
 
 
 def test_export_without_account_copy() -> None:

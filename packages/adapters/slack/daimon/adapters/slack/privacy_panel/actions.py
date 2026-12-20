@@ -30,6 +30,7 @@ from daimon.adapters.slack.errors import generate_request_id, surface_command_er
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.privacy_panel.read import load_purge_preview, resolve_privacy_account
 from daimon.adapters.slack.privacy_panel.views import (
+    build_delete_failed_view,
     build_delete_modal,
     build_delete_paused_view,
     build_disconnect_result_view,
@@ -39,12 +40,12 @@ from daimon.adapters.slack.privacy_panel.views import (
 )
 from daimon.adapters.slack.runtime import SlackRuntime, resolve_bot_display_name
 from daimon.core.channel_backend import backend_refusal_causes
-from daimon.core.errors import DaimonError
+from daimon.core.errors import DaimonError, StoreError
 from daimon.core.github_credentials import build_multifernet, decrypt_token
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.monitoring import monitors_any
 from daimon.core.observability import capture_exception_with_scope
-from daimon.core.privacy import account_other_providers, legal_links, summary_line
+from daimon.core.privacy import account_other_providers, deletion_scope, legal_links, summary_line
 from daimon.core.slack_mrkdwn import escape_mrkdwn
 from daimon.core.slack_oauth import build_slack_connect_url
 from daimon.core.stores.slack_user_tokens import delete_slack_user_token, get_slack_user_token
@@ -239,21 +240,32 @@ async def handle_privacy_block_action(
                 log.warning("privacy.delete_open.no_account", user_id=user_id)
                 return
             preview = await load_purge_preview(sm=runtime.sessionmaker, account_id=account_id)
-            # views.push, not views.open: the button lives in the open privacy
-            # modal, and Slack answers ok to views.open from a modal trigger
-            # while rendering nothing.
-            await web_client.views_push(  # pyright: ignore[reportUnknownMemberType]
-                trigger_id=trigger_id,
-                view=build_delete_modal(
+            display_name = resolve_bot_display_name(runtime.settings)
+            providers = await account_other_providers(runtime.sessionmaker, account_id=account_id)
+            try:
+                scope = await deletion_scope(
+                    runtime.sessionmaker,
+                    account_id=account_id,
+                    doors=runtime.settings.mcp_identity.doors,
+                    display_name=display_name,
+                    providers=providers,
+                )
+            except StoreError as error:
+                view = build_delete_failed_view(str(error))
+            else:
+                view = build_delete_modal(
                     preview,
                     account_id=account_id,
                     user_name=user_name,
                     view_id=current_view_id,
-                    display_name=resolve_bot_display_name(runtime.settings),
-                    providers=await account_other_providers(
-                        runtime.sessionmaker, account_id=account_id
-                    ),
-                ),
+                    display_name=display_name,
+                    providers=providers,
+                    scope=scope,
+                )
+            # A button in an open modal needs a stacked modal.
+            await web_client.views_push(  # pyright: ignore[reportUnknownMemberType]
+                trigger_id=trigger_id,
+                view=view,
             )
         elif action_id == "privacy_export":
             # The panel is a modal — its block_actions payloads carry no

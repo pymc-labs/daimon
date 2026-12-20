@@ -41,6 +41,7 @@ def _build_runtime(
     fernet_key: str, db_factory: async_sessionmaker[AsyncSession], *, mintable: bool = False
 ) -> SlackRuntime:
     settings = MagicMock()
+    settings.mcp_identity.doors = ()
     settings.features = {}  # the privacy panel reads the monitoring features
     if mintable:
         settings.slack.signing_secret = SecretStr("shh-secret")
@@ -479,6 +480,7 @@ async def test_privacy_command_replaces_loading_modal_with_error_on_failure(
     from daimon.core.errors import DaimonError
 
     runtime = MagicMock()
+    runtime.settings.mcp_identity.doors = ()
     payload: dict[str, Any] = {
         "team_id": "T_PRIVACY_ERR",
         "user_id": "U_PRIVACY_ERR",

@@ -11,7 +11,14 @@ import uuid
 from daimon.adapters.discord import layout
 from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.runtime import DiscordRuntime
-from daimon.core.privacy import DELETE_PAUSED, PRIVACY_TITLE, legal_links, privacy_lines
+from daimon.core.errors import StoreError
+from daimon.core.privacy import (
+    DELETE_PAUSED,
+    PRIVACY_TITLE,
+    deletion_scope,
+    legal_links,
+    privacy_lines,
+)
 
 import discord
 
@@ -50,6 +57,7 @@ class PrivacyPanelView(discord.ui.LayoutView):
         self,
         *,
         runtime: DiscordRuntime,
+        tenant_id: uuid.UUID,
         account_id: uuid.UUID,
         allowed_user_id: int,
         user_name: str,
@@ -58,6 +66,7 @@ class PrivacyPanelView(discord.ui.LayoutView):
     ) -> None:
         super().__init__(timeout=600)
         self.runtime = runtime
+        self.tenant_id = tenant_id
         self.providers = providers
         self.account_id = account_id
         self.allowed_user_id = allowed_user_id
@@ -130,12 +139,25 @@ class PrivacyPanelView(discord.ui.LayoutView):
             session_factory=self.runtime.sessionmaker,
             account_id=self.account_id,
         )
+        try:
+            scope = await deletion_scope(
+                self.runtime.sessionmaker,
+                account_id=self.account_id,
+                doors=self.runtime.settings.mcp_identity.doors,
+                display_name=self._bot_display_name,
+                providers=self.providers,
+            )
+        except StoreError as error:
+            await interaction.response.send_message(view=notice_card(str(error)), ephemeral=True)
+            return
         cascade_view = CascadePreviewView(
             runtime=self.runtime,
+            tenant_id=self.tenant_id,
             account_id=self.account_id,
             allowed_user_id=self.allowed_user_id,
             user_name=self.user_name,
             preview=preview,
+            scope=scope,
             monitored=self.monitored,
             providers=self.providers,
         )

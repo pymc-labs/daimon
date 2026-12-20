@@ -26,6 +26,39 @@ def _make_result(**purge_kwargs: int) -> AccountPurgeResult:
     return AccountPurgeResult(db=PurgeReport(**purge_kwargs))
 
 
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize(("failed", "upstream_error"), [(0, False), (1, False), (0, True)])
+def test_post_delete_container_reports_saved_receiver_requests(
+    queued: bool,
+    failed: int,
+    upstream_error: bool,
+) -> None:
+    result = AccountPurgeResult(
+        db=PurgeReport(accounts=1),
+        receiver_cleanup_queued=queued,
+        sessions=SessionDeletionReport(deleted=2, failed=failed, upstream_error=upstream_error),
+    )
+    rendered = _joined_text(build_post_delete_container(result, bot_display_name="research-bot"))
+    receipt = (
+        "-# Requests to delete your account records on connected servers were saved. "
+        "This receipt confirms local deletion only. You don't need to submit the request again."
+    )
+    assert rendered.count(receipt) == int(queued)
+    if queued:
+        assert rendered.index(receipt) < rendered.index("Usage records are retained")
+    if failed or upstream_error:
+        assert rendered.count("## ⚠ Deletion incomplete") == 1
+        assert (
+            rendered.count(
+                "Your research-bot account was deleted, but chat transcript deletion is incomplete."
+            )
+            == 1
+        )
+    else:
+        assert rendered.count("## ✅ Account deleted") == 1
+        assert rendered.count("Your research-bot account has been deleted.") == 1
+
+
 def test_post_delete_container_has_no_stripe() -> None:
     """No accent colour: "Account deleted" says the outcome."""
     result = AccountPurgeResult(

@@ -28,8 +28,12 @@ from collections.abc import Callable, Iterable
 from dataclasses import fields
 from typing import TYPE_CHECKING, Final, NamedTuple
 
+from daimon.core.db import read_only_snapshot
+from daimon.core.db_transient import is_database_io_failure
 from daimon.core.erasure import ERASABLE, subject_of
+from daimon.core.errors import StoreError
 from daimon.core.stores import accounts as accounts_store
+from daimon.core.stores import erasure_capture, erasure_work
 from daimon.core.stores import github_links as github_links_store
 from daimon.core.stores import mux_erasure as mux_erasure_store
 from daimon.core.stores import watches as watches_store
@@ -40,7 +44,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
-    from daimon.core.config import Settings
+    from daimon.core.config import DoorServer, Settings
 
 
 class PurgePreviewRow(BaseModel):
@@ -379,6 +383,46 @@ def delete_scope_lines(display_name: str, providers: Iterable[str] = ()) -> tupl
         "conversations stored at Anthropic." + elsewhere,
         "Shared agents and their memory stay, and other people may keep using them.",
     )
+
+
+RECEIVER_DELETE_SCOPE: Final[str] = (
+    "Connected servers may also have records about your account, such as sign-ins, links and "
+    "search receipts. Deletion requests to those servers may finish later. "
+    "Copied messages and files follow their original sources."
+)
+RECEIVER_DELETE_RECEIPT: Final[str] = (
+    "Requests to delete your account records on connected servers were saved. "
+    "This receipt confirms local deletion only. You don't need to submit the request again."
+)
+
+
+async def deletion_scope(
+    sm: async_sessionmaker[AsyncSession],
+    *,
+    account_id: uuid.UUID,
+    doors: tuple[DoorServer, ...],
+    display_name: str,
+    providers: Iterable[str] = (),
+) -> tuple[str, ...]:
+    scope = delete_scope_lines(display_name, providers)
+    try:
+        async with read_only_snapshot(sm) as session:
+            account = await accounts_store.get_account(session, account_id)
+            if account is None:
+                return scope
+            subject = await subject_of(session, account_id)
+            routes = await erasure_capture.routes_for_tenants(
+                session, tenant_ids=subject.tenant_ids | {account.tenant_id}, doors=doors
+            )
+            preserved = await erasure_work.for_account(session, account_id=account_id)
+    except Exception as error:
+        if not isinstance(error, (StoreError, ValueError)) and not is_database_io_failure(error):
+            raise
+        raise StoreError(
+            "I couldn't check which connected servers would receive deletion requests. "
+            "Please try again."
+        ) from error
+    return (*scope, RECEIVER_DELETE_SCOPE) if preserved or any(routes.values()) else scope
 
 
 def _format_platform_principal(p: PlatformPrincipalRow) -> str:

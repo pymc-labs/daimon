@@ -13,9 +13,12 @@ from daimon.adapters.discord.privacy_panel.panel import (
     PrivacyPanelView,
     build_privacy_main_container,
 )
+from daimon.core.config import DoorServer
 from daimon.core.discord_card import component_text
+from daimon.testing.factories import make_account, make_tenant
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
-from .conftest import _make_runtime
+from .conftest import GUILD_ID, TENANT_ID, USER_ID, _make_runtime
 
 
 def _assert_notice_sent(send: Any, text: str) -> None:
@@ -41,6 +44,7 @@ def _text_displays(container: discord.ui.Container[discord.ui.LayoutView]) -> li
 def _make_view(**overrides: Any) -> PrivacyPanelView:
     base: dict[str, Any] = {
         "runtime": _make_runtime(),
+        "tenant_id": TENANT_ID,
         "account_id": uuid.uuid4(),
         "allowed_user_id": 999_999_999_111,
         "user_name": "carlos",
@@ -172,3 +176,54 @@ def test_main_container_is_the_title_and_two_lines_on_who_stores_what() -> None:
         "Saved GitHub keys are encrypted.\n\n"
         "Anthropic stores your agents and their conversations.",
     ], "a title, then two lines a blank line apart"
+
+
+async def test_delete_preview_carries_original_tenant_through_cancel(
+    db_clean: None, db_committing_engine: AsyncEngine
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sm.begin() as session:
+        tenant = await make_tenant(session, id=TENANT_ID, workspace_id=str(GUILD_ID))
+        account = await make_account(session, tenant=tenant)
+    runtime = _make_runtime()
+    runtime.sessionmaker = sm
+    runtime.settings.discord = None
+    runtime.settings.mcp_identity.doors = (
+        DoorServer.model_validate(
+            {
+                "name": "records",
+                "url": "https://records.example/mcp",
+                "issuer": "example",
+                "audience": "records",
+                "workspaces": [f"discord:{GUILD_ID}"],
+                "door": {"tools": [], "erasure": True},
+            }
+        ),
+    )
+    panel = _make_view(
+        runtime=runtime, account_id=account.id, allowed_user_id=USER_ID, user_name="user-1"
+    )
+    interaction = MagicMock()
+    interaction.response.edit_message = AsyncMock()
+    for _ in range(2):
+        await _find_button(panel, "🗑 Delete…").callback(interaction)
+        opened = interaction.response.edit_message.await_args.kwargs["view"]
+        assert (opened.tenant_id, opened.account_id, opened.allowed_user_id) == (
+            TENANT_ID,
+            account.id,
+            USER_ID,
+        )
+        text = "\n".join(component_text(opened.to_components()))
+        assert (
+            text.count(
+                "Connected servers may also have records about your account, such as sign-ins, links "
+                "and search receipts. Deletion requests to those servers may finish later. "
+                "Copied messages and files follow their original sources."
+            )
+            == 1
+        )
+        await _find_button(opened, "◀ Cancel").callback(interaction)
+        panel = interaction.response.edit_message.await_args.kwargs["view"]
+        assert {
+            item.label for item in panel.walk_children() if isinstance(item, discord.ui.Button)
+        } == {"📄 Policy", "📤 Export", "🗑 Delete…", "✓ Done"}

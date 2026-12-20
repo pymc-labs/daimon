@@ -38,7 +38,11 @@ def _discord(settings: Settings) -> list[str]:
 
     async def build() -> list[str]:
         view = PrivacyPanelView(
-            runtime=runtime, account_id=uuid.uuid4(), allowed_user_id=1, user_name="a"
+            runtime=runtime,
+            tenant_id=uuid.UUID(int=101),
+            account_id=uuid.uuid4(),
+            allowed_user_id=1,
+            user_name="a",
         )
         return [
             c.url
