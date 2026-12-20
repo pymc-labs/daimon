@@ -56,10 +56,12 @@ const sameCounts: DeletePreview = {
 function view({
   readPreview = () => preview,
   readWorkspace = () => "workspace-1",
+  workspaceNames = ["North", "South"],
   name = "user-1",
 }: {
   readPreview?: () => Partial<DeletePreview> | Promise<Partial<DeletePreview>>
   readWorkspace?: () => string
+  workspaceNames?: readonly [string, string]
   name?: string
 } = {}) {
   vi.mocked(api.get).mockImplementation(async (path: string) => {
@@ -69,7 +71,7 @@ function view({
       return {
         workspace: {
           id,
-          name: id === "workspace-1" ? "North" : "South",
+          name: workspaceNames[id === "workspace-1" ? 0 : 1],
           platform: "web",
         },
         capabilities: [],
@@ -225,6 +227,16 @@ describe("Profile", () => {
   it.each(["ready", "pending", "retry"] as const)(
     "identifies the new account with the first place cached (%s)",
     async (path) => {
+      const first = {
+        ...preview,
+        workspace_name: "North Team #11111111",
+      }
+      const second = {
+        ...sameCounts,
+        workspace_name: "North  Team #22222222",
+      }
+      const lineA = "Your account in North Team #11111111 (web app)"
+      const lineB = "Your account in North Team #22222222 (web app)"
       const abandoned = deferred<DeletePreview>()
       const fresh = deferred<DeletePreview>()
       const readPreview = vi.fn<() => Promise<DeletePreview>>()
@@ -236,7 +248,7 @@ describe("Profile", () => {
         )
       } else {
         readPreview.mockReturnValueOnce(
-          path === "pending" ? abandoned.promise : Promise.resolve(preview),
+          path === "pending" ? abandoned.promise : Promise.resolve(first),
         )
       }
       readPreview.mockReturnValueOnce(fresh.promise)
@@ -244,10 +256,15 @@ describe("Profile", () => {
         new ApiError(401, "Sign in to continue."),
       )
 
-      const client = view({ readPreview, readWorkspace: () => workspace })
+      const client = view({
+        readPreview,
+        readWorkspace: () => workspace,
+        workspaceNames: ["North Team", "North  Team"],
+      })
+      expect(await screen.findByText("Review what will be deleted and what will stay.")).toBeVisible()
       await openDelete()
       await waitFor(() => expect(client.getQueryData(["me"])).toMatchObject({
-        workspace: { id: "workspace-1", name: "North" },
+        workspace: { id: "workspace-1", name: "North Team" },
       }))
       expect(readPreview).toHaveBeenCalledTimes(1)
 
@@ -259,7 +276,7 @@ describe("Profile", () => {
         await userEvent.click(screen.getByRole("button", { name: "Retry" }))
       } else {
         if (path === "ready") {
-          expect(await screen.findByText("Your account in North (web app)")).toBeVisible()
+          expect(await screen.findByText(lineA)).toBeVisible()
           await userEvent.type(await confirmation(), "user-1")
           expect(deleteButton()).toBeEnabled()
         } else {
@@ -275,25 +292,26 @@ describe("Profile", () => {
       expect(screen.queryByRole("textbox")).toBeNull()
       expect(api.post).not.toHaveBeenCalled()
 
-      await act(async () => { fresh.resolve(sameCounts) })
+      await act(async () => { fresh.resolve(second) })
       const dialog = within(await screen.findByRole("dialog"))
-      const place = await dialog.findByText("Your account in South (web app)")
+      const place = await dialog.findByText(lineB)
       expect(place).toBeVisible()
 
       if (path === "pending") {
-        await act(async () => { abandoned.resolve(preview) })
+        await act(async () => { abandoned.resolve(first) })
       }
+      expect(dialog.getByText(lineB)).toBeVisible()
 
       expect(client.getQueryData(["me"])).toMatchObject({
-        workspace: { id: "workspace-1", name: "North" },
+        workspace: { id: "workspace-1", name: "North Team" },
       })
       expect(client.getQueryData(["profile"])).toMatchObject({ name: "user-1" })
-      expect(dialog.queryByText("Your account in North (web app)")).toBeNull()
+      expect(dialog.queryByText(lineA)).toBeNull()
       expect(dialog.getByText("2 routines")).toBeVisible()
       expect(dialog.getByText("3 conversations shared with other people")).toBeVisible()
 
       const field = dialog.getByRole("textbox", { name: "Type user-1 to confirm" })
-      expect(field).toHaveAccessibleDescription("Your account in South (web app)")
+      expect(field).toHaveAccessibleDescription(lineB)
       expect(place.compareDocumentPosition(field) & Node.DOCUMENT_POSITION_FOLLOWING)
         .toBeTruthy()
       expect(field).toHaveValue("")
@@ -302,7 +320,9 @@ describe("Profile", () => {
 
       await userEvent.type(field, "user-1")
       expect(deleteButton()).toBeEnabled()
-      expect(dialog.getByText("Your account in South (web app)")).toBeVisible()
+      expect(dialog.getByText(lineB)).toBeVisible()
+      expect(dialog.queryByText(lineA)).toBeNull()
+      expect(field).toHaveAccessibleDescription(lineB)
       expect(readPreview).toHaveBeenCalledTimes(2)
       await userEvent.click(deleteButton())
       expect(api.post).toHaveBeenCalledExactlyOnceWith("/api/profile/delete", {

@@ -8,6 +8,7 @@ another person.
 
 from __future__ import annotations
 
+import unicodedata
 import uuid
 from collections.abc import Callable, Coroutine
 from datetime import UTC
@@ -17,7 +18,13 @@ import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import jwt as pyjwt
 from anthropic import AsyncAnthropic
 from daimon.adapters.web.audit import audit
-from daimon.adapters.web.caller import WebCaller, current_caller, ttl_of
+from daimon.adapters.web.caller import (
+    WebCaller,
+    chat_standings,
+    current_caller,
+    has_left,
+    ttl_of,
+)
 from daimon.adapters.web.cookies import clear_cookie, session_cookie_name
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import coding_keys, profile
@@ -41,7 +48,7 @@ from daimon.core.privacy import (
 from daimon.core.purge import purge_account
 from daimon.core.stores import identity as identity_store
 from daimon.core.stores import mcp_tokens, platform_names, tenants, web_people, web_sessions
-from daimon.core.stores.domain import CHAT_PLATFORMS
+from daimon.core.stores.domain import CHAT_PLATFORMS, Platform
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
@@ -139,6 +146,29 @@ class DeletePreviewOut(BaseModel):
 class DeleteBody(BaseModel):
     confirm: str
     account_id: uuid.UUID
+
+
+def _place_name_key(name: str) -> str:
+    """Compare place names without changing the displayed spelling."""
+    visible = "".join(
+        c
+        for c in name
+        if c.isspace()
+        or (
+            unicodedata.category(c) not in {"Cc", "Cf"}
+            and c not in "\u034f\u180b\u180c\u180d\u180f"
+            and not "\ufe00" <= c <= "\ufe0f"
+            and not "\U000e0100" <= c <= "\U000e01ef"
+        )
+    )
+    return " ".join(unicodedata.normalize("NFKC", visible).split()).casefold()
+
+
+def _place_label(platform: Platform) -> str:
+    if platform in CHAT_PLATFORMS:
+        words = words_for(platform)
+        return f"{words.label} {words.space}"
+    return "web app"
 
 
 def _kept(preview: PurgePreview) -> list[str]:
@@ -515,6 +545,8 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
         async with runtime.sessionmaker() as db:
             ids = await web_sessions.list_session_people(db, session_id=caller.session.id)
             people = await web_people.get_people(db, person_ids=ids)
+            standings = await chat_standings(db, people)
+            people = [p for p in people if not has_left(standings, p)]
             platforms = await tenants.list_platforms(
                 db, {person.tenant_id, *(p.tenant_id for p in people)}
             )
@@ -522,21 +554,21 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
         platform = platforms.get(person.tenant_id)
         if platform is None:
             raise HTTPException(status_code=404, detail=GONE)
-        if platform in CHAT_PLATFORMS:
-            words = words_for(platform)
-            place_label = f"{words.label} {words.space}"
-        else:
-            place_label = "web app"
-
+        place_label = _place_label(platform)
         workspace_name = person.workspace_name.strip()
+        key = _place_name_key(person.workspace_name)
         repeated = any(
             p.tenant_id != person.tenant_id
-            and platforms.get(p.tenant_id) == platform
-            and p.workspace_name.strip().casefold() == workspace_name.casefold()
+            and (other := platforms.get(p.tenant_id)) is not None
+            and _place_label(other) == place_label
+            and _place_name_key(p.workspace_name) == key
             for p in people
         )
-        if not workspace_name or repeated:
-            workspace_name = f"{workspace_name} #{person.tenant_id.hex[:8]}".strip()
+        reference = f"#{person.tenant_id.hex[:8]}"
+        if not key:
+            workspace_name = reference
+        elif repeated:
+            workspace_name = f"{workspace_name} {reference}"
 
         preview = await collect_purge_preview(sm=runtime.sessionmaker, account_id=account_id)
         providers = await account_other_providers(runtime.sessionmaker, account_id=account_id)

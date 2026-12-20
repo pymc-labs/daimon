@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -25,6 +26,7 @@ from daimon.core.stores import (
     web_identities,
     web_people,
     web_sessions,
+    workspace_members,
 )
 from daimon.core.stores.domain import CHAT_PLATFORMS, Platform, WebPersonRow
 from daimon.core.web_admin import token_sha256
@@ -511,13 +513,68 @@ async def test_delete_preview_names_the_place(rig: Rig, platform: Platform, expe
         _assert_preview_identity(response.json(), person, expected)
 
 
-async def test_delete_preview_distinguishes_repeated_and_empty_names(rig: Rig) -> None:
+_PLACE_CASES = json.loads(
+    (
+        Path(__file__).resolve().parents[4] / "web/src/mock/fixtures/delete-place-names.json"
+    ).read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize(
+    ("arrangement", "name_a", "name_b", "expected_a", "expected_b"),
+    _PLACE_CASES,
+)
+async def test_delete_preview_distinguishes_repeated_and_empty_names(
+    rig: Rig,
+    arrangement: str,
+    name_a: str,
+    name_b: str,
+    expected_a: str,
+    expected_b: str,
+) -> None:
+    p, q = CHAT_PLATFORMS[:2]
+    choices: dict[str, tuple[Platform, Platform]] = {
+        "same": (p, p),
+        "different": (p, q),
+        "web": ("web", "cli"),
+    }
+    platform_a, platform_b = choices[arrangement]
+    labels = {
+        p: f"{WORDS[p].label} server",
+        q: f"{WORDS[q].label} workspace",
+        "web": "web app",
+        "cli": "web app",
+    }
+
     async with rig.factory.begin() as db:
-        first = await make_tenant(db)
-        second = await make_tenant(db)
-        a = await make_web_person(db, tenant=first, display_name="user-1")
-        b = await make_web_person(db, tenant=second, display_name="user-1")
-        assert a.workspace_name == b.workspace_name
+        first = await make_tenant(
+            db,
+            platform=platform_a,
+            id=uuid.UUID("11111111-0000-4000-8000-000000000001"),
+        )
+        second = await make_tenant(
+            db,
+            platform=platform_b,
+            id=uuid.UUID("22222222-0000-4000-8000-000000000002"),
+        )
+        people: list[WebPersonRow] = []
+        for tenant, name in ((first, name_a), (second, name_b)):
+            account = await make_account(db, tenant=tenant)
+            people.append(
+                await web_people.upsert_member(
+                    db,
+                    tenant_id=tenant.id,
+                    account_id=account.id,
+                    display_name="user-1",
+                    workspace_name=name,
+                    email=None,
+                    new_person_id=uuid.uuid4(),
+                )
+            )
+        account_b = account
+        a, b = people
+        assert a.account_id != b.account_id
+
     token = await signed_in(rig.factory, a)
     async with rig.factory.begin() as db:
         live = await web_sessions.get_live_session_with_person(
@@ -529,32 +586,43 @@ async def test_delete_preview_distinguishes_repeated_and_empty_names(rig: Rig) -
     async with rig.web_client(web_settings(), sessionmaker=rig.factory) as client:
         client.cookies.set(_SESSION, token, domain="web.example.com")
         client.headers.update(_OWN)
-        label = f"{first.platform.title()} server"
-        for person in (a, b):
+        for person, platform, expected in (
+            (a, platform_a, expected_a),
+            (b, platform_b, expected_b),
+            (a, platform_a, expected_a),
+        ):
             switched = await client.post(
                 "/api/workspaces/switch", json={"id": str(person.tenant_id)}
             )
             assert switched.status_code == 200, switched.text
-            preview = (await client.get("/api/profile/delete")).json()
+            response = await client.get("/api/profile/delete")
+            assert response.status_code == 200, response.text
             _assert_preview_identity(
-                preview,
+                response.json(),
                 person,
-                label,
-                workspace_name=f"{person.workspace_name} #{person.tenant_id.hex[:8]}",
+                labels[platform],
+                workspace_name=expected,
             )
 
-        async with rig.factory.begin() as db:
-            unnamed = await web_people.upsert_member(
-                db,
-                tenant_id=b.tenant_id,
-                account_id=b.account_id,
-                display_name=b.display_name,
-                workspace_name="",
-                email=b.email,
-                new_person_id=b.id,
-            )
-        preview = (await client.get("/api/profile/delete")).json()
-        _assert_preview_identity(preview, unnamed, label, workspace_name=f"#{b.tenant_id.hex[:8]}")
+        if arrangement == "same" and name_a == name_b == "North":
+            async with rig.factory.begin() as db:
+                await make_platform_principal(
+                    db,
+                    tenant=second,
+                    platform=p,
+                    account=account_b,
+                    external_id="user-1",
+                )
+                await workspace_members.replace_members(
+                    db,
+                    tenant_id=second.id,
+                    members={"user-2": False},
+                    workspace_name=name_b,
+                    now=datetime.now(UTC),
+                )
+            response = await client.get("/api/profile/delete")
+            assert response.status_code == 200, response.text
+            _assert_preview_identity(response.json(), a, labels[p], workspace_name="North")
 
 
 _PERSONAL_KEYS = "/api/profile/personal-keys"

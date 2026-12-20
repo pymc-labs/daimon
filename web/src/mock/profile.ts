@@ -2,6 +2,7 @@
 import { http, HttpResponse, type HttpHandler } from "msw"
 
 import type { Me } from "@/lib/types"
+import { PLATFORMS } from "@/modules/channels/lib"
 import type { DeletePreview, Profile } from "@/pages/Profile"
 import { unauthorized, wait } from "./util"
 import { me, PEOPLE, WORKSPACES } from "./world"
@@ -50,27 +51,47 @@ function deleteAccountId(person: Me): string {
 }
 
 const placeLabels: Record<Me["workspace"]["platform"], string> = {
-  discord: "Discord server",
-  slack: "Slack workspace",
-  teams: "Teams organisation",
+  discord: `${PLATFORMS.discord} server`,
+  slack: `${PLATFORMS.slack} workspace`,
+  teams: `${PLATFORMS.teams} organisation`,
   web: "web app",
+}
+
+function placeNameKey(name: string): string {
+  const clean = name
+    .replace(/[\p{White_Space}\u001c-\u001f]/gu, " ")
+    .replace(/[\p{Cc}\p{Cf}\u034f\p{Variation_Selector}]/gu, "")
+    .normalize("NFKC")
+    .replace(/ +/g, " ")
+    .trim()
+
+  return Array.from(clean, (c) => {
+    if (c === "\u0131") return c
+    if (/\p{Script=Cherokee}/u.test(c)) return c.toUpperCase()
+    return c.toLowerCase().toUpperCase().toLowerCase()
+  }).join("")
 }
 
 function deletePreview(person: Me): DeletePreview {
   const w = person.workspace
-  const name = w.name.trim()
+  const name = w.name.replace(
+    /^[\p{White_Space}\u001c-\u001f]+|[\p{White_Space}\u001c-\u001f]+$/gu,
+    "",
+  )
+  const label = placeLabels[w.platform]
+  const key = placeNameKey(w.name)
   const repeated = person.workspaces.some(
     (other) =>
       other.id !== w.id &&
-      other.platform === w.platform &&
-      other.name.trim().toLowerCase() === name.toLowerCase(),
+      placeLabels[other.platform] === label &&
+      placeNameKey(other.name) === key,
   )
-  const reference = w.id.replaceAll("-", "").slice(0, 8)
+  const reference = `#${w.id.replaceAll("-", "").slice(0, 8)}`
   return {
     ...preview,
     account_id: deleteAccountId(person),
-    workspace_name: !name || repeated ? `${name} #${reference}`.trim() : name,
-    place_label: placeLabels[w.platform],
+    workspace_name: !key ? reference : repeated ? `${name} ${reference}` : name,
+    place_label: label,
     display_name: person.name,
   }
 }

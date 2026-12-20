@@ -1,3 +1,1 @@
-- **Delete my data shows which account you are about to delete.** Check
-  the place and name before confirming. If another tab changes the account
-  after you open the preview, nothing is deleted and you stay signed in.
+- **Delete my data shows the account you are about to delete.** The preview adds a short reference when a place is unnamed or its name could be confused with another on the same service. If the account you confirm differs from the current account, nothing is deleted and you stay signed in.
