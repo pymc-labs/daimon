@@ -378,7 +378,12 @@ class SignedProof:
         self._watchdog()
         try:
             while not self._stopping():
-                await self._drain()
+                self._phase = "service"
+                if not any(
+                    guild.withdraw_through is not None and guild.withdraw_due == 0.0
+                    for guild in self._guilds.values()
+                ):
+                    await self._drain()
                 if self._stopping():
                     break
                 delay = await self._maintain()
@@ -549,7 +554,19 @@ class SignedProof:
                 G, t = notice.guild_id, notice.tenant_id
                 if G is None or t is None or tenant_of(G) != t:
                     raise _InvalidNotice()
-                guild = self._guilds.setdefault(t, _Guild(G, t))
+                guild = self._guilds.get(t)
+                if guild is None:
+                    publication = notice.payload
+                    if (
+                        notice.kind == "published"
+                        and isinstance(publication, Publication)
+                        and publication.generation > 0
+                        and publication.ticket is None
+                        and publication.parsed is None
+                        and publication.rooms is None
+                    ):
+                        return
+                    raise _InvalidNotice()
                 self._apply_scan(guild, notice)
             case _:
                 raise _InvalidNotice()
@@ -576,9 +593,12 @@ class SignedProof:
         else:
             raise _InvalidNotice()
 
-    def _classify(self, frame: str) -> None:
+    @staticmethod
+    def _effects(
+        frame: str, projections: Mapping[int, CertifiedProjection]
+    ) -> tuple[EventEffect, ...]:
         try:
-            effects = classify_frame(frame, self._projections)
+            effects = classify_frame(frame, projections)
         except Exception as error:
             raise _InvalidNotice("classifier_failed") from error
         if (
@@ -595,14 +615,32 @@ class SignedProof:
             )
         ):
             raise _InvalidNotice("classifier_failed")
-        for effect in effects:
+        return effects
+
+    def _classify(self, frame: str) -> None:
+        for effect in self._effects(frame, self._projections):
             if effect.decision == "no":
                 continue
-            reason = "changed" if effect.decision == "yes" else "unknown"
+            reason: Reason = "changed" if effect.decision == "yes" else "unknown"
             if effect.guild_id is None:
                 self._invalidate_all(reason)
             else:
                 self._invalidate(tenant_of(effect.guild_id), reason)
+
+        pending = [
+            guild
+            for guild in self._guilds.values()
+            if guild.taken is not None and guild.G in self._projections
+        ]
+        if not pending:
+            return
+
+        for effect in self._effects(frame, {}):
+            if effect.decision == "no":
+                continue
+            for guild in pending:
+                if effect.guild_id is None or effect.guild_id == guild.G:
+                    guild.taken, guild.parsed = None, False
 
     def _apply_report(self, number: int, report: Report) -> None:
         if (
@@ -656,7 +694,7 @@ class SignedProof:
 
     def _apply_writers(self, guild: _Guild, state: WriterState, kind: str) -> None:
         old = guild.writers
-        versions_and_counts = (
+        numbers = (
             state.mirror_version,
             state.mirror_active,
             state.raw_version,
@@ -665,23 +703,33 @@ class SignedProof:
             state.retirement_active,
             state.closure_active,
         )
-        if any(type(value) is not int or value < 0 for value in versions_and_counts):
+        flags = (state.raw_due, state.retirement_due, state.closure_due)
+        if any(type(value) is not int or value < 0 for value in numbers):
             raise _InvalidNotice("writer_state_invalid")
+        if any(type(value) is not bool for value in flags):
+            raise _InvalidNotice("writer_state_invalid")
+
         if old is not None:
             version = state.mirror_version - old.mirror_version
             active = state.mirror_active - old.mirror_active
-            raw_changed = (old.raw_due, old.raw_active) != (state.raw_due, state.raw_active)
-            ordinary_changed = (
+            raw_changed = (old.raw_due, old.raw_active) != (
+                state.raw_due,
+                state.raw_active,
+            )
+            previous_ordinary = (
                 old.retirement_due,
                 old.retirement_active,
                 old.closure_due,
                 old.closure_active,
-            ) != (
+            )
+            current_ordinary = (
                 state.retirement_due,
                 state.retirement_active,
                 state.closure_due,
                 state.closure_active,
             )
+            ordinary_changed = current_ordinary != previous_ordinary
+
             if (
                 version < abs(active)
                 or (version + active) % 2
@@ -691,12 +739,18 @@ class SignedProof:
                 or (kind == "mirror_finished" and (version, active) != (1, -1))
             ):
                 raise _InvalidNotice("writer_state_invalid")
+
             if version + active > 0:
                 self._invalidate(guild.t, "writer", "mirror_entry")
-            if state.retirement_due or state.retirement_active:
-                self._invalidate(guild.t, "writer", "retirement")
-            if state.closure_due or state.closure_active:
-                self._invalidate(guild.t, "writer", "closure")
+            elif state.ordinary_version != old.ordinary_version:
+                if state.retirement_due or state.retirement_active:
+                    self._invalidate(guild.t, "writer", "retirement")
+                elif state.closure_due or state.closure_active:
+                    self._invalidate(guild.t, "writer", "closure")
+                elif not ordinary_changed:
+                    # Work began and ended between otherwise quiet reports.
+                    self._invalidate(guild.t, "writer")
+
         guild.writers = state
 
     def _apply_scan(self, guild: _Guild, notice: SignedNotice) -> None:
@@ -706,16 +760,13 @@ class SignedProof:
             if payload.ticket.n != notice.n:
                 raise _InvalidNotice()
             if guild.offered is not None and guild.offered.allocation is payload.ticket.allocation:
-                guild.offered = None
-                guild.allocate_due = 0.0
+                self._forget_offer(guild)
             if self._claim_current(guild, payload):
                 guild.taken, guild.parsed = payload, False
         elif notice.kind in ("parsed", "abandon") and isinstance(payload, ScanTicket):
             self._require_ticket_scope(guild, payload)
             if guild.taken is not None and guild.taken.ticket is payload:
-                if notice.kind == "parsed":
-                    if guild.parsed:
-                        guild.taken = None
+                if notice.kind == "parsed" and not guild.parsed:
                     guild.parsed = True
                 else:
                     guild.taken, guild.parsed = None, False
@@ -804,6 +855,33 @@ class SignedProof:
         guild.renew_due = _NEVER
         self._projections.pop(guild.G, None)
 
+    def _after(self, seconds: float) -> float:
+        now = self._now()
+        base = now if now is not None else (self._last_elapsed or 0.0)
+        return base + seconds
+
+    def _retry_at(self) -> float:
+        return self._after(SIGNED_RETRY_S)
+
+    def _defer(self, guild: _Guild, seconds: float) -> None:
+        guild.allocate_due = max(guild.allocate_due, self._after(seconds))
+
+    @staticmethod
+    def _forget_offer(guild: _Guild) -> None:
+        guild.offered = None
+        guild.refresh_due = _NEVER
+
+    @staticmethod
+    def _blocked(guild: _Guild) -> bool:
+        state = guild.writers
+        return state is None or bool(
+            state.mirror_active
+            or state.retirement_due
+            or state.retirement_active
+            or state.closure_due
+            or state.closure_active
+        )
+
     def _invalidate(self, t: UUID, reason: Reason, cause: str | None = None) -> None:
         guild = self._guilds.get(t)
         if guild is None:
@@ -812,8 +890,7 @@ class SignedProof:
         self._drop_candidate(guild)
         guild.epoch += 1
         guild.taken, guild.parsed = None, False
-        guild.offered = None
-        guild.allocate_due, guild.refresh_due = 0.0, _NEVER
+        self._forget_offer(guild)
         self.inbox.clear_ready(t)
         self._refusal(guild, self._phase, reason, cause)
 
@@ -931,9 +1008,6 @@ class SignedProof:
             head = self.inbox.head()
             report = self._report
             guild = self._guilds[barrier.t]
-            if self.processed < head.issued:
-                await asyncio.sleep(worker.SIGNED_IDLE_S)
-                continue
             current = self._capture(guild, publication=False)
             if (
                 current.epoch != barrier.epoch
@@ -952,13 +1026,17 @@ class SignedProof:
                     raise _Crossed("writer_busy")
                 if guild.roles != barrier.publication.roles:
                     raise _Refused("policy", "tuples_changed")
-            if report is None or (report_after is not None and report.request < report_after):
-                await asyncio.sleep(worker.SIGNED_IDLE_S)
-                continue
             if proof is not None and guild.proof is not proof:
                 raise _Crossed("publication")
             if claim is not None and not self._claim_current(guild, claim):
                 raise _Refused("ticket", "expired")
+            if (
+                self.processed < head.issued
+                or report is None
+                or (report_after is not None and report.request < report_after)
+            ):
+                await asyncio.sleep(worker.SIGNED_IDLE_S)
+                continue
             self._positive_time()
             if self.inbox.head().issued == self.processed:
                 return
@@ -1033,9 +1111,6 @@ class SignedProof:
         self._refusal(guild, self._phase, reason, self._failure_cause, error)
         return reason, self._failure_cause
 
-    def _retry_at(self) -> float:
-        return (self._last_elapsed or 0.0) + SIGNED_RETRY_S
-
     async def _allocate(self, G: int, t: UUID) -> None:
         guild = self._guilds[t]
         self._phase = "allocate"
@@ -1089,32 +1164,26 @@ class SignedProof:
                 await asyncio.sleep(worker.SIGNED_IDLE_S)
                 await self._check(barrier)
             guild.offered = offered
-            guild.allocate_due = _NEVER
+            guild.allocate_due = 0.0
             guild.refresh_due = sampled_at + SIGNED_REFRESH_S
             guild.last_refusal = None
         except _Refused as refusal:
-            self._refusal(guild, self._phase, refusal.reason, refusal.cause)
             if refusal.reason in ("ineligible", "policy"):
                 guild.roles = None
                 self._invalidate(t, refusal.reason, refusal.cause)
-                guild.allocate_due = (self._last_elapsed or 0.0) + SIGNED_REFRESH_S
+                self._defer(guild, SIGNED_REFRESH_S)
             elif refusal.reason == "owner":
                 self._invalidate(t, refusal.reason, refusal.cause)
-                guild.allocate_due = self._retry_at()
-            elif refusal.reason == "clock":
-                if guild.offered is not None:
-                    guild.refresh_due = self._retry_at()
-                else:
-                    guild.allocate_due = self._retry_at()
+                self._defer(guild, SIGNED_RETRY_S)
+            elif refusal.reason in ("clock", "ticket", "not_current"):
+                self._defer(guild, SIGNED_RETRY_S)
+            self._refusal(guild, self._phase, refusal.reason, refusal.cause)
         except Exception as error:
             reason, cause = self._failed_database(guild, error)
             if cause == "eligibility":
                 guild.roles = None
                 self._invalidate(t, reason, cause)
-            if guild.offered is not None:
-                guild.refresh_due = self._retry_at()
-            else:
-                guild.allocate_due = self._retry_at()
+            self._defer(guild, SIGNED_RETRY_S)
 
     async def _compare(self, publication: Publication, barrier: Barrier, claim: Claim) -> Compared:
         guild = self._guilds[barrier.t]
@@ -1288,15 +1357,19 @@ class SignedProof:
             if compared is not None:
                 with suppress(Exception):
                     _log.info(
-                        "discord.signed.granted", guild_id=str(guild.G), generation=key.generation
+                        "discord.signed.granted",
+                        guild_id=str(guild.G),
+                        generation=key.generation,
                     )
         except _Refused as refusal:
             if refusal.reason in ("ineligible", "policy"):
                 guild.roles = None
                 self._invalidate(guild.t, refusal.reason, refusal.cause)
-                guild.allocate_due = (self._last_elapsed or 0.0) + SIGNED_REFRESH_S
+                self._defer(guild, SIGNED_REFRESH_S)
             elif refusal.reason == "owner" or previous is not None or guild.submitted is not None:
                 self._invalidate(guild.t, refusal.reason, refusal.cause)
+            if refusal.reason in ("owner", "clock"):
+                self._defer(guild, SIGNED_RETRY_S)
             self._refusal(guild, self._phase, refusal.reason, refusal.cause)
         except Exception as error:
             reason, cause = self._failed_database(guild, error)
@@ -1304,8 +1377,8 @@ class SignedProof:
                 guild.roles = None
             if cause == "eligibility" or previous is not None or guild.submitted is not None:
                 self._invalidate(guild.t, reason, cause)
-                if cause == "eligibility":
-                    guild.allocate_due = self._retry_at()
+            if cause == "eligibility":
+                self._defer(guild, SIGNED_RETRY_S)
 
     @staticmethod
     def _clear_withdrawal(guild: _Guild, cutoff: int) -> None:
@@ -1370,57 +1443,87 @@ class SignedProof:
             self.inbox.release_scan(claim.ticket)
         await self._grant(compared)
 
+    def _rest(self, next_at: float = _NEVER) -> float:
+        now = self._now()
+        at = now if now is not None else (self._last_elapsed or 0.0)
+        withdrawal = min(
+            (guild.withdraw_due for guild in self._guilds.values()),
+            default=_NEVER,
+        )
+        if withdrawal <= at:
+            return 0.0
+        delay = min(worker.SIGNED_IDLE_S, withdrawal - at)
+        if next_at < _NEVER:
+            return min(delay, max(0.0, next_at - at))
+        return delay
+
     async def _maintain(self) -> float:
         self._phase = "service"
         self._deadline = _NEVER
         self._observe_loss()
         now = self._now()
-        due = now if now is not None else (self._last_elapsed or 0.0)
-        next_at = _NEVER
-        for t, guild in self._guilds.items():
-            cutoff = guild.withdraw_through
-            if cutoff is not None and guild.withdraw_due <= due:
-                if not self._stopping():
-                    await self._withdraw(t, cutoff)
-                return 0.0
-            next_at = min(next_at, guild.withdraw_due)
+        healthy = now is not None and self._service_healthy(now)
+        at = now if now is not None else (self._last_elapsed or 0.0)
 
-        if self._lost or self._stopping() or now is None or not self._service_healthy(now):
+        if self._stopping():
             return worker.SIGNED_IDLE_S
+
+        for guild in self._guilds.values():
+            cutoff = guild.withdraw_through
+            if cutoff is not None and guild.withdraw_due <= at:
+                await self._withdraw(guild.t, cutoff)
+                return 0.0
+
+        if self._lost or now is None or not healthy:
+            return self._rest()
+
         if self._service_gap is not None:
             if self._service_request is None and self._owner_key is not None:
                 with suppress(_Refused):
                     self._service_request = self._request_report()
-            return worker.SIGNED_IDLE_S
-        if self._report is None or self.processed < self.inbox.head().issued:
-            return worker.SIGNED_IDLE_S
+            return self._rest()
+
         state = self._gateway
-        assert state is not None
-        if self._owner_key != self.config.owner_key:
-            return worker.SIGNED_IDLE_S
+        head = self.inbox.head()
+        if (
+            state is None
+            or self._report is None
+            or self._owner_key != self.config.owner_key
+            or self.processed != head.issued
+            or state.socket_epoch != head.socket_epoch
+        ):
+            return self._rest()
+
         runnable = [
-            guild
-            for guild in self._guilds.values()
-            if _gateway_cause(state, guild.G) is None and guild.writers is not None
+            guild for guild in self._guilds.values() if _gateway_cause(state, guild.G) is None
         ]
+        next_at = _NEVER
+
         for guild in runnable:
             if guild.proof is not None and guild.quiet:
                 if guild.renew_due <= now:
                     await self._renew(guild.G, guild.t, guild.proof)
-                    return 0.0
+                    return self._rest()
                 next_at = min(next_at, guild.renew_due)
+
         for guild in runnable:
-            if guild.allocate_due <= now:
-                await self._allocate(guild.G, guild.t)
-                return 0.0
-            next_at = min(next_at, guild.allocate_due)
+            if guild.offered is None and not self._blocked(guild):
+                if guild.allocate_due <= now:
+                    await self._allocate(guild.G, guild.t)
+                    return self._rest()
+                next_at = min(next_at, guild.allocate_due)
+
         for guild in runnable:
             if guild.candidate is not None and guild.quiet:
                 await self._qualify(guild)
-                return 0.0
+                return self._rest()
+
         for guild in runnable:
-            if guild.refresh_due <= now:
-                await self._allocate(guild.G, guild.t)
-                return 0.0
-            next_at = min(next_at, guild.refresh_due)
-        return max(0.0, min(worker.SIGNED_IDLE_S, next_at - now))
+            if guild.offered is not None and not self._blocked(guild):
+                due = max(guild.allocate_due, guild.refresh_due)
+                if due <= now:
+                    await self._allocate(guild.G, guild.t)
+                    return self._rest()
+                next_at = min(next_at, due)
+
+        return self._rest(next_at)
