@@ -27,13 +27,20 @@ from daimon.core.session_fence_retry import FenceUnavailable, retry_fences
 from daimon.core.session_preparation_gate import pool_headroom
 from daimon.core.stores import UnflushedReadState, mux_state
 from daimon.core.stores.access_policy import lock_policy_writes_shared_once
+from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import (
     PlatformPrincipalRow,
     ReadStamp,
+    Role,
     ThreadSessionRow,
     TurnOriginRow,
 )
-from daimon.core.stores.identity import lock_platform_principal
+from daimon.core.stores.external_ids import personal_email
+from daimon.core.stores.identity import (
+    PersonalIdentity,
+    lock_personal_identity,
+    lock_platform_principal,
+)
 from daimon.core.stores.mux_erasure import fence_writers
 from daimon.core.stores.thread_sessions import lock_execution_tenant, read_execution_mapping
 from daimon.core.stores.turn_origins import lock_origin_grant, read_execution_origin, read_stamp_in
@@ -122,9 +129,23 @@ class LockedExecution:
 
 
 @dataclass(frozen=True, slots=True)
+class PersonalSnapshot:
+    """Materialized facts for the bound account, read inside one snapshot."""
+
+    role: Callable[[], Awaitable[Role]]
+    email: Callable[[], Awaitable[str | None]]
+
+
+@dataclass(frozen=True, slots=True)
 class LockedPersonalRead:
-    outer: AsyncSession
-    snapshot: Callable[[], AbstractAsyncContextManager[AsyncSession]]
+    """Use in the owning task. Release results only after successful outer exit.
+
+    Keep sessions, statements, cursors and session-taking callbacks private.
+    Chat retains its full sessions and cooperative SQL and commit guards.
+    """
+
+    lock_identity: Callable[[PersonalIdentity], Awaitable[None]]
+    snapshot: Callable[[], AbstractAsyncContextManager[PersonalSnapshot]]
 
 
 @contextmanager
@@ -891,7 +912,65 @@ async def locked_personal_read(
         deadline=deadline,
         acquire_context=require_user,
     ) as (transaction, _):
-        yield LockedPersonalRead(transaction.original.db, transaction.snapshot)
+
+        @contextmanager
+        def operation(phase: Literal["unused", "entered"]) -> Iterator[None]:
+            def check() -> None:
+                transaction.require_owner()
+                if transaction.state != phase:
+                    transaction.refuse_use()
+
+            check()
+            try:
+                with _execution_errors():
+                    yield
+            except BaseException:
+                transaction.state = "failed"
+                raise
+            check()
+
+        async def lock_identity(expected: PersonalIdentity) -> None:
+            with operation("unused"):
+                if (
+                    expected.tenant_id != tenant_id
+                    or expected.account_id != account_id
+                    or expected.principal_id != principal_id
+                    or expected.platform_user_id != platform_user_id
+                ):
+                    transaction.refuse_use()
+                current = await lock_personal_identity(transaction.original.db, expected=expected)
+                if current != expected:
+                    raise ExecutionRefused("changed")
+
+        @asynccontextmanager
+        async def snapshot() -> AsyncIterator[PersonalSnapshot]:
+            async with transaction.snapshot() as db:
+
+                async def role() -> Role:
+                    with operation("entered"):
+                        account = await get_account_with_tenant(db, account_id=account_id)
+                        if (
+                            account is None
+                            or account.tenant_id != tenant_id
+                            or account.platform != "discord"
+                            or account.platform_user_id != platform_user_id
+                            or account.foreign_home_id is not None
+                        ):
+                            raise ExecutionRefused("changed")
+                        return account.role
+
+                async def email() -> str | None:
+                    with operation("entered"):
+                        return await personal_email(
+                            db,
+                            tenant_id=tenant_id,
+                            account_id=account_id,
+                            platform_user_id=platform_user_id,
+                        )
+
+                yield PersonalSnapshot(role, email)
+
+        yield LockedPersonalRead(lock_identity, snapshot)
         transaction.require_snapshot()
         with _execution_errors():
             if asyncio.get_running_loop().time() >= deadline:

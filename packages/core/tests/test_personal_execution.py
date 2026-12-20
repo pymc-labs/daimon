@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -12,6 +15,10 @@ from daimon.core import door_execution, session_fence_retry
 from daimon.core._models import Account, ErasedAccount, PlatformPrincipal, Tenant
 from daimon.core.session_fence_retry import FenceUnavailable
 from daimon.core.session_preparation_gate import pool_headroom
+from daimon.core.stores.domain import Role
+from daimon.core.stores.external_ids import ExternalId, link
+from daimon.core.stores.identity import PersonalIdentity
+from daimon.core.stores.workspace_members import replace_members
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from sqlalchemy import event, select, text, update
@@ -22,6 +29,18 @@ pytestmark = pytest.mark.asyncio(loop_scope="session")
 
 
 @dataclass(frozen=True)
+class _Probe:
+    locked: door_execution.LockedPersonalRead
+    outer: AsyncSession
+    inner: AsyncSession
+
+    @asynccontextmanager
+    async def snapshot(self) -> AsyncIterator[AsyncSession]:
+        async with self.locked.snapshot():
+            yield self.inner
+
+
+@dataclass(frozen=True)
 class PersonalReader:
     engine: AsyncEngine
     sessions: door_execution.Sessions
@@ -29,7 +48,7 @@ class PersonalReader:
     account_id: UUID
     principal_id: UUID
 
-    def read(self, *, user_id: str = "42", deadline: float | None = None):
+    def open(self, *, user_id: str = "42", deadline: float | None = None):
         return door_execution.locked_personal_read(
             self.sessions,
             tenant_id=self.tenant_id,
@@ -38,6 +57,26 @@ class PersonalReader:
             platform_user_id=user_id,
             deadline=asyncio.get_running_loop().time() + 3 if deadline is None else deadline,
         )
+
+    @asynccontextmanager
+    async def read(
+        self, *, user_id: str = "42", deadline: float | None = None
+    ) -> AsyncIterator[_Probe]:
+        # Existing transaction tests deliberately damage the actual reservations.
+        protected = door_execution._ProtectedTransaction
+        guard = protected.guard_connections
+        seen: list[door_execution._ProtectedTransaction] = []
+
+        def observe(tx: door_execution._ProtectedTransaction) -> None:
+            guard(tx)
+            seen.append(tx)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(protected, "guard_connections", observe)
+            async with self.open(user_id=user_id, deadline=deadline) as locked:
+                patch.undo()
+                (tx,) = seen
+                yield _Probe(locked, tx.original.db, tx.inner)
 
 
 @pytest.fixture
@@ -70,7 +109,7 @@ async def _try_erasure_lock(db: AsyncSession, subject: UUID) -> bool:
     ) is True
 
 
-async def _read_marker(locked: door_execution.LockedPersonalRead, account_id: UUID) -> str:
+async def _read_marker(locked: _Probe, account_id: UUID) -> str:
     async with locked.snapshot() as snapshot:
         return (
             await snapshot.execute(select(Account.role).where(Account.id == account_id))
@@ -832,4 +871,108 @@ async def test_refused_statement_paths(personal_reader, kind):
             with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
                 await asyncio.create_task(child())
     assert raw.is_closed() or (not raw.is_in_transaction() and raw._top_xact is None)
+    await _reuse(reader)
+
+
+def _identity(reader: PersonalReader) -> PersonalIdentity:
+    return PersonalIdentity(
+        reader.tenant_id, reader.account_id, reader.principal_id, "discord", "19", "42"
+    )
+
+
+async def test_personal_identity_lock(personal_reader: PersonalReader) -> None:
+    reader = personal_reader
+    async with reader.sessions.begin() as writer:
+        await replace_members(
+            writer,
+            tenant_id=reader.tenant_id,
+            members={"42": False},
+            workspace_name="Example",
+            now=datetime(2026, 12, 13, tzinfo=UTC),
+        )
+    async with reader.open() as locked:
+        public = {name for name in dir(locked) if not name.startswith("_")}
+        assert public == {"lock_identity", "snapshot"}
+        await locked.lock_identity(_identity(reader))
+        async with reader.sessions() as probe:
+            account = select(Account.id).where(Account.id == reader.account_id)
+            assert await probe.scalar(account.with_for_update(skip_locked=True)) is None
+        async with locked.snapshot() as snapshot:
+            assert await snapshot.role() is Role.USER
+            assert await snapshot.email() is None
+    with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+        await snapshot.role()
+
+    with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+        async with reader.open() as locked:
+            other = replace(_identity(reader), principal_id=UUID(int=0))
+            with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                await locked.lock_identity(other)
+            with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                async with locked.snapshot():
+                    pytest.fail("A mismatched identity must prevent snapshot entry")
+
+
+async def test_personal_snapshot_surface(personal_reader, monkeypatch):
+    reader = personal_reader
+    address = "member@example.org"
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("A saved operation reached the database API")
+
+    with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+        async with reader.open() as locked:
+            async with locked.snapshot() as snapshot:
+                public = {name for name in dir(snapshot) if not name.startswith("_")}
+                assert public == {"role", "email"}
+                saved = snapshot.role
+                assert await saved() is Role.USER
+                async with reader.sessions.begin() as writer:
+                    change = update(Account).where(Account.id == reader.account_id)
+                    await writer.execute(change.values(role="admin"))
+                    await link(
+                        writer,
+                        tenant_id=reader.tenant_id,
+                        account_id=reader.account_id,
+                        tie=ExternalId(
+                            "email", address, "imported", platform="discord", platform_user_id="42"
+                        ),
+                    )
+                assert await saved() is Role.USER
+                assert await snapshot.email() is None
+            with monkeypatch.context() as patch:
+                patch.setattr(AsyncSession, "execute", unexpected)
+                with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                    await saved()
+    async with reader.open() as fresh, fresh.snapshot() as view:
+        assert await view.role() is Role.ADMIN
+        assert await view.email() == address
+
+
+@pytest.mark.parametrize("name", ["lock_identity", "role", "email"])
+async def test_personal_child_stops_before_query(personal_reader, monkeypatch, name):
+    reader = personal_reader
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("A child reached the database API")
+
+    async def child(target, *args):
+        method = getattr(target, name, None)
+        assert callable(method), f"Missing owned operation {name}"
+        with monkeypatch.context() as patch:
+            patch.setattr(AsyncSession, "execute", unexpected)
+            with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                await asyncio.create_task(method(*args))
+
+    with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+        async with reader.open() as locked:
+            if name == "lock_identity":
+                await child(locked, _identity(reader))
+                with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                    async with locked.snapshot():
+                        pytest.fail("A refused identity lock must prevent snapshot entry")
+            else:
+                with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                    async with locked.snapshot() as snapshot:
+                        await child(snapshot)
     await _reuse(reader)
