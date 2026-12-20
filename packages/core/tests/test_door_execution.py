@@ -2026,7 +2026,7 @@ async def test_cancel_after_final_read_is_outside_the_guarantee(
         await _cancel_at_release(run, execution_api, monkeypatch, True)
 
 
-def test_no_provider_or_public_sender_is_installed(execution_api) -> None:
+def test_execution_pin_owns_only_execution_checks(execution_api) -> None:
     root = Path(__file__).resolve().parents[3]
     names = {
         "identify_execution",
@@ -2038,11 +2038,37 @@ def test_no_provider_or_public_sender_is_installed(execution_api) -> None:
         "locked_read",
     }
     source = Path(execution_api.__file__)
+    decision = root / "packages/core/daimon/core/door_decision.py"
+    read_names = {"ReadPin", "identify_read", "locked_read"}
+
     for package in (root / "packages").glob("**/daimon"):
         for path in package.rglob("*.py"):
             if path == source:
                 continue
-            assert not any(name in path.read_text() for name in names), path.relative_to(root)
+            forbidden_names = names - read_names if path == decision else names
+            body = path.read_text()
+            if "door_execution" not in body and not any(name in body for name in forbidden_names):
+                continue
+            for node in ast.walk(ast.parse(body)):
+                match node:
+                    case ast.ImportFrom(module=str() as module, names=aliases):
+                        if module.rsplit(".", 1)[-1] == "door_execution":
+                            assert all(alias.name != "*" for alias in aliases), (
+                                path.relative_to(root),
+                                node.lineno,
+                            )
+                        continue
+                    case ast.alias(name=name):
+                        reference = name.rsplit(".", 1)[-1]
+                    case ast.Name(id=reference) | ast.Attribute(attr=reference):
+                        pass
+                    case _:
+                        continue
+                assert reference not in forbidden_names, (
+                    path.relative_to(root),
+                    node.lineno,
+                    reference,
+                )
     tree = ast.parse(source.read_text())
     forbidden = {
         "verify_door_mcp_token",

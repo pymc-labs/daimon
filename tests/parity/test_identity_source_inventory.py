@@ -78,6 +78,7 @@ def test_identity_source_inventory() -> None:
         },
         f"{_CORE}/mcp_vault.py": {("prepare_door_slot_update", "mint_door_mcp_token"): 1},
         f"{_CORE}/door_creation.py": {("install_session_doors", "mint_door_mcp_token"): 1},
+        f"{_CORE}/door_decision.py": {("decide_read", "verify_door_mcp_token"): 1},
         f"{_CORE}/erasure_fanout.py": {
             ("exchange_erasure", "erasure_request"): 1,
         },
