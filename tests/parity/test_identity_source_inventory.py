@@ -63,6 +63,10 @@ def test_identity_source_inventory() -> None:
     assert actual == {
         _CLI: {(public, _KEY): 1, (public, "load_signing_key"): 1},
         _MCP: {("_validate_settings", _KEY): 1, ("create_mcp_app", factory): 1},
+        "adapters/mcp/daimon/adapters/mcp/door_relay.py": {
+            ("_verify_discovery", "verify_door_mcp_token"): 1,
+            ("build_door_handler.handle_door_request", "buffer_door_reply"): 1,
+        },
         "adapters/mcp/daimon/adapters/mcp/door_transport.py": {
             ("buffer_door_reply", "door_token"): 1
         },
