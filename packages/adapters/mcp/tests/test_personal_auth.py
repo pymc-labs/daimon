@@ -629,6 +629,19 @@ async def test_account_authentication_distinguishes_registry_failure_from_invali
     assert await ordinary.verify_token(converted) is None
     assert remote.await_count == 2
 
+    async def malformed(*_args):
+        return httpx.Response(200, content=b"{").json()
+
+    remote.side_effect = malformed
+    assert await checking.inspect(converted) == "unavailable"
+    remote.side_effect = None
+    for result in (
+        SimpleNamespace(id=str(new)),
+        SimpleNamespace(id=str(new), metadata={}, tools=None),
+    ):
+        remote.return_value = result
+        assert await checking.inspect(converted) == "unavailable"
+
     with monkeypatch.context() as patch:
         reading = AsyncMock()
         patch.setattr(personal_auth, "retrieve_agent", reading)
@@ -642,13 +655,21 @@ async def test_account_authentication_distinguishes_registry_failure_from_invali
             MultipleResultsFound(),
             asyncpg.InterfaceError("record read"),
             ValidationError.from_exception_data("Record", []),
-            ValueError("unreadable record"),
-            TypeError("unreadable record"),
-            AttributeError("missing field"),
         ):
             reading.side_effect = error
             assert await keys.inspect(converted) == "unavailable", type(error).__name__
 
+        for fault in (
+            ValueError,
+            TypeError,
+            AttributeError,
+            LookupError,
+            RuntimeError,
+            OverflowError,
+        ):
+            reading.side_effect = fault("defect")
+            with pytest.raises(fault, match="defect"):
+                await keys.inspect(converted)
         reading.side_effect = None
         for result, expected in (
             (SimpleNamespace(metadata={}), "invalid"),
@@ -708,6 +729,7 @@ async def test_account_authentication_distinguishes_registry_failure_from_invali
         await inspection
 
 
+@pytest.mark.parametrize("phase", ["inspect", "confirm"])
 @pytest.mark.parametrize("family", ["dedicated", "ordinary"])
 @pytest.mark.parametrize(
     "value",
@@ -720,15 +742,18 @@ async def test_account_authentication_distinguishes_registry_failure_from_invali
     ],
     ids=["missing", "empty", "short", "encoding", "wrong-material"],
 )
-async def test_account_signing_setup_is_distinct(keys, family, value):
+async def test_account_signing_setup_is_distinct(keys, family, value, phase):
     token, facts = await _issued(keys, family)
     settings = keys.settings.model_copy(deep=True)
     settings.mcp.jwt_secret = None if value is None else SecretStr(value)
     changed = replace(keys, settings=settings)
-    assert await changed.inspect(token) == "setup"
-    assert await _confirm(changed, token, facts) == "setup"
+    if phase == "inspect":
+        assert await changed.inspect(token) == "setup"
+    else:
+        assert await _confirm(changed, token, facts) == "setup"
 
 
+@pytest.mark.parametrize("phase", ["inspect", "confirm"])
 @pytest.mark.parametrize(
     "value",
     [
@@ -737,13 +762,18 @@ async def test_account_signing_setup_is_distinct(keys, family, value):
     ],
     ids=["unimportable", "object-shaped"],
 )
-async def test_personal_cli_rejects_unusable_verification_material(keys, value):
+async def test_personal_cli_rejects_unusable_verification_material(keys, value, phase):
     token, facts = await _issued(keys, "ordinary")
     settings = keys.settings.model_copy(deep=True)
     settings.mcp.jwt_secret = SecretStr(value)
-    changed = replace(keys, settings=settings)
-    assert await changed.inspect(token) == "setup"
-    assert await _confirm(changed, token, facts) == "setup"
+    verifier = PersonalAccountVerifier(
+        secret=value.encode(), sessionmaker=keys.sessions, client=None
+    )
+    changed = replace(keys, settings=settings, verifier=verifier)
+    if phase == "inspect":
+        assert await changed.inspect(token) == "setup"
+    else:
+        assert await _confirm(changed, token, facts) == "setup"
 
 
 async def test_account_signing_uses_encoded_bytes_and_the_configured_secret(keys):
@@ -779,6 +809,7 @@ async def test_account_signing_uses_encoded_bytes_and_the_configured_secret(keys
     assert isinstance(await _confirm(changed, token, facts), float)
 
 
+@pytest.mark.parametrize("phase", ["inspect", "confirm"])
 @pytest.mark.parametrize("family", ["dedicated", "ordinary"])
 @pytest.mark.parametrize(
     "failure",
@@ -805,7 +836,7 @@ async def test_account_signing_uses_encoded_bytes_and_the_configured_secret(keys
         "pending",
     ],
 )
-async def test_account_registry_failures_at_both_checks(keys, family, failure):
+async def test_account_registry_failures_at_both_checks(keys, family, failure, phase):
     token, facts = await _issued(keys, family)
     queries = []
 
@@ -817,11 +848,13 @@ async def test_account_registry_failures_at_both_checks(keys, family, failure):
     engine = keys.sessions.kw["bind"].sync_engine
     event.listen(engine, "before_cursor_execute", fail)
     try:
-        assert await keys.inspect(token) == "unavailable"
-        assert await _confirm(keys, token, facts) == "unavailable"
+        if phase == "inspect":
+            assert await keys.inspect(token) == "unavailable"
+        else:
+            assert await _confirm(keys, token, facts) == "unavailable"
     finally:
         event.remove(engine, "before_cursor_execute", fail)
-    assert queries == [False, True]
+    assert queries == [phase == "confirm"]
 
 
 @pytest.mark.parametrize("family", ["dedicated", "ordinary"])
@@ -902,10 +935,65 @@ async def test_personal_account_unreadable_role(keys):
     assert await keys.inspect(token) == "unavailable"
 
 
+async def test_personal_coding_key_rechecks_identity(keys, monkeypatch):
+    token, old, _, _, _ = await _converted_key(keys)
+    monkeypatch.setattr(
+        personal_auth,
+        "retrieve_agent",
+        AsyncMock(
+            return_value=SimpleNamespace(metadata={MA_METADATA_KEY_CONVERTED_FROM: str(old)})
+        ),
+    )
+    read = personal_auth.get_mcp_token
+
+    async def add_principal(session, *, jti):
+        row = await read(session, jti=jti)
+        async with keys.sessions.begin() as writer:
+            await writer.execute(
+                text("""
+                    INSERT INTO platform_principals
+                        (id, account_id, tenant_id, platform, external_id)
+                    VALUES (:id, :account, :tenant, :platform, '1002')
+                """),
+                {
+                    "id": uuid.uuid4(),
+                    "account": keys.owner.account_id,
+                    "tenant": keys.owner.tenant_id,
+                    "platform": keys.owner.platform,
+                },
+            )
+        return row
+
+    monkeypatch.setattr(personal_auth, "get_mcp_token", add_principal)
+    assert await keys.inspect(token) == "link"
+
+
+@pytest.mark.parametrize("family", ["dedicated", "ordinary"])
+async def test_account_defects_escape(keys, monkeypatch, family):
+    token, facts = await _issued(keys, family)
+    module, name = (
+        (store, "lock_personal_key")
+        if family == "dedicated"
+        else (personal_auth, "lock_personal_cli_key")
+    )
+    for fault in (ValueError, RuntimeError, OverflowError):
+        with monkeypatch.context() as patch:
+            failing = _fail_read(patch, module, name, fault("defect"))
+            with pytest.raises(fault, match="defect"):
+                await _confirm(keys, token, facts)
+            failing.assert_awaited_once()
+        if family == "ordinary":
+            with monkeypatch.context() as patch:
+                failing = _fail_read(patch, keys.verifier, "verify_token", fault("defect"))
+                with pytest.raises(fault, match="defect"):
+                    await keys.inspect(token)
+                failing.assert_awaited_once()
+
+
 @pytest.mark.parametrize("family", ["dedicated", "ordinary"])
 @pytest.mark.parametrize(
     "failure",
-    ["loop", "sample", "return", "infinite", "nan"],
+    ["loop", "sample", "runtime", "value", "overflow", "return", "infinite", "nan"],
 )
 async def test_account_clock_failure_is_unavailable(keys, monkeypatch, family, failure):
     token, facts = await _issued(keys, family)
@@ -916,6 +1004,13 @@ async def test_account_clock_failure_is_unavailable(keys, monkeypatch, family, f
         samples += 1
         if failure == "sample" and samples == 1:
             raise OSError("clock")
+        if samples == 1 and failure in {"runtime", "value", "overflow"}:
+            fault = {
+                "runtime": RuntimeError,
+                "value": ValueError,
+                "overflow": OverflowError,
+            }[failure]
+            raise fault("clock")
         if failure == "return" and samples == 2:
             raise RuntimeError("clock")
         if failure == "infinite" and samples == 1:
