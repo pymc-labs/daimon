@@ -205,11 +205,19 @@ class _Wire(httpx.AsyncBaseTransport):
         self.constructors.append(kwargs)
         return self
 
-    async def resolve(self, host: str, port: int, **_: object) -> list[tuple]:
+    def resolve(
+        self, host: str, port: int
+    ) -> list[tuple[socket.AddressFamily, socket.SocketKind, int, str, tuple[str, int]]]:
         self.observe()
         self.queries.append((host, port))
         return [
-            (socket.AF_INET6 if ":" in address else socket.AF_INET, 1, 6, "", (address, port))
+            (
+                socket.AF_INET6 if ":" in address else socket.AF_INET,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                (address, port),
+            )
             for address in self.addresses
         ]
 
@@ -232,10 +240,27 @@ class _Wire(httpx.AsyncBaseTransport):
 
 
 @pytest.fixture
-async def wire(monkeypatch) -> _Wire:
+async def wire(monkeypatch: pytest.MonkeyPatch) -> _Wire:
     wire = _Wire()
+    loop = asyncio.get_running_loop()
+    getaddrinfo = loop.getaddrinfo
+    receiver_endpoints = {
+        ("records.example", 443),
+        ("other.example", 9443),
+        ("receiver.local", 443),
+        ("127.0.0.1", 443),
+        ("bücher.example", 443),
+        ("xn--bcher-kva.example", 443),
+    }
+
+    async def resolve(host: bytes | str | None, port: bytes | str | int | None, **kwargs: int):
+        # Asyncpg also uses this loop to resolve new database connections.
+        if isinstance(host, str) and isinstance(port, int) and (host, port) in receiver_endpoints:
+            return wire.resolve(host, port)
+        return await getaddrinfo(host, port, **kwargs)
+
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", wire.transport)
-    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", wire.resolve)
+    monkeypatch.setattr(loop, "getaddrinfo", resolve)
     return wire
 
 
