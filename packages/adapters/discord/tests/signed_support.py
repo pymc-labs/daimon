@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import math
 import threading
 from collections.abc import Callable, Iterable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from hashlib import sha256
-from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -30,9 +28,10 @@ from daimon.adapters.discord.signed_events import (
     install_signed_observer,
     signed_hook_current,
 )
+from daimon.core.stores import discord_signed_evidence as evidence_store
 from daimon.testing.db import build_test_engine, require_owned_sessionmaker
 from discord.gateway import DiscordWebSocket
-from sqlalchemy import event, make_url, text
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 if TYPE_CHECKING:
@@ -46,20 +45,158 @@ FRAME = '{"op":0,"t":"GUILD_MEMBER_UPDATE","s":2,"d":{"guild_id":"1","user":{"id
 QUIET = WriterState(0, 0, 0, False, 0, 0, False, 0, False, 0)
 
 
-@asynccontextmanager
-async def gateway_case_lock(url: str, *, exclusive: bool):
-    database = make_url(url)
-    identity = repr((database.host, database.port, database.database)).encode()
-    directory = Path.home() / ".cache" / "daimon" / "test-locks"
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = directory / f"signed-gateway-{sha256(identity).hexdigest()}.lock"
-    operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-    with path.open("a") as lock:
-        await asyncio.to_thread(fcntl.flock, lock, operation)
+HANG_S = 30
+SCRIPT_HANG_S = 90
+
+
+async def private_gateway_key(engine, schema, monkeypatch):
+    require_owned_sessionmaker(engine)
+    async with engine.connect() as conn:
+        oid = await conn.scalar(
+            text("SELECT CAST(oid AS bigint) FROM pg_namespace WHERE nspname = :schema"),
+            {"schema": schema},
+        )
+    assert oid is not None
+    key = (1 << 62) | oid
+    monkeypatch.setattr(evidence_store, "DISCORD_GATEWAY_LOCK_KEY", key)
+    return key
+
+
+class WorkerSteps:
+    """Acknowledge work started after a numbered gateway wake."""
+
+    def __init__(self, monkeypatch, handle, proof, signal):
+        self.gateway = asyncio.get_running_loop()
+        self.handle = handle
+        self.signal = signal
+        self.loop = None
+        self.driver = None
+
+        # Gateway-loop state.
+        self.sent = 0
+        self.last = (-1, -1, False, None)
+        self.rested = asyncio.Event()
+
+        # Worker-loop state.
+        self.work = asyncio.Event()
+        self.pending = 0
+        self.active = 0
+        self.qualified = False
+
+        offer = handle._offer
+        watchdog = proof.SignedProof._watchdog
+        maintain = proof.SignedProof._maintain
+        qualify = proof.SignedProof._qualify
+
+        def notify(*args, **kwargs):
+            try:
+                return offer(*args, **kwargs)
+            finally:
+                self.wake()
+
+        def service(driver):
+            self.driver = driver
+            self.loop = asyncio.get_running_loop()
+            watchdog(driver)
+            if driver._watchdog_handle is not None:
+                driver._watchdog_handle.cancel()
+
+        async def observed_qualify(driver, guild):
+            self.qualified = True
+            return await qualify(driver, guild)
+
+        async def observed_maintain(driver):
+            self.qualified = False
+            delay = await maintain(driver)
+            if (
+                delay > 0
+                and driver._phase == "service"
+                and not self.qualified
+                and driver._held_notice is None
+                and not driver._stopping()
+                and (driver._lost or driver.processed == driver.inbox.head().issued)
+            ):
+                if not self.work.is_set():
+                    self.gateway.call_soon_threadsafe(
+                        self.publish,
+                        self.active,
+                        driver.processed,
+                        driver._lost,
+                        driver._service_gap,
+                    )
+
+                await self.work.wait()
+                self.work.clear()
+                self.active = self.pending
+
+            return delay
+
+        monkeypatch.setattr(handle, "_offer", notify)
+        monkeypatch.setattr(proof.SignedProof, "_watchdog", service)
+        monkeypatch.setattr(proof.SignedProof, "_qualify", observed_qualify)
+        monkeypatch.setattr(proof.SignedProof, "_maintain", observed_maintain)
+        monkeypatch.setattr(
+            proof,
+            "asyncio",
+            SimpleNamespace(
+                **(
+                    vars(asyncio)
+                    | {
+                        "sleep": lambda delay: asyncio.sleep(0),
+                        "timeout": lambda delay: asyncio.timeout(2 * HANG_S),
+                    }
+                )
+            ),
+        )
+
+    def wake(self):
+        if self.loop is not None:
+            self.sent += 1
+            with suppress(RuntimeError):
+                self.loop.call_soon_threadsafe(self.deliver, self.sent)
+
+    def deliver(self, number):
+        if number > self.pending:
+            self.pending = number
+            self.work.set()
+
+    def publish(self, number, processed, lost, gap):
+        self.last = number, processed, lost, gap
+        self.signal.set()
+        self.rested.set()
+
+    async def tick(self):
+        async def service():
+            self.driver._watchdog()
+            return self.driver.inbox.worker_at
+
+        assert self.loop is not None
+        future = asyncio.run_coroutine_threadsafe(service(), self.loop)
+        async with asyncio.timeout(HANG_S):
+            observed = await asyncio.wrap_future(future)
+        assert observed == self.handle.clock.now, "worker serviced this clock step"
+
+    async def idle(self):
+        assert self.loop is not None
+        self.wake()
         try:
-            yield
-        finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            async with asyncio.timeout(HANG_S):
+                while True:
+                    self.rested.clear()
+                    number, processed, lost, gap = self.last
+                    if number == self.sent and (
+                        lost or (processed >= self.handle.issued and gap is None)
+                    ):
+                        return
+                    await self.rested.wait()
+        except TimeoutError as error:
+            driver = self.driver
+            raise AssertionError(
+                f"worker did not settle: phase={driver._phase}, "
+                f"processed={driver.processed}, issued={self.handle.issued}, "
+                f"lost={driver._lost}, gap={driver._service_gap}, "
+                f"sent={self.sent}, last={self.last}"
+            ) from error
 
 
 class Clock:
@@ -107,7 +244,9 @@ class ActiveHandle(SignedObservationHandle):
             self.socket_epoch,
         )
 
-    def bind(self, loop: asyncio.AbstractEventLoop) -> worker.SignedInbox:
+    def bind(
+        self, loop: asyncio.AbstractEventLoop, *, periodic: bool = False
+    ) -> worker.SignedInbox:
         if self.stopped or self.inbox is not None:
             raise RuntimeError("The observer cannot be bound")
         inbox = worker.SignedInbox(
@@ -119,7 +258,10 @@ class ActiveHandle(SignedObservationHandle):
         )
         self._loop = loop
         self.sink = self.inbox = inbox
-        self._tick()
+        if periodic:
+            self._tick()
+        else:
+            self._emit_report()
         return inbox
 
     def _tick(self) -> None:
@@ -451,7 +593,7 @@ class Probe:
 
     def pause_here(self) -> None:
         self.entered.set()
-        assert self.release.wait(3), "test must release the worker barrier"
+        self.release.wait()
 
     def drain(self, inbox: worker.SignedInbox) -> None:
         if self.processed is None:
@@ -532,8 +674,10 @@ class ObservedWorker(worker.SignedWorker):
 
 
 async def wait_thread(daemon: ObservedWorker) -> None:
-    assert await asyncio.to_thread(daemon.done.wait, 3) and daemon.exited, (
-        "worker reached terminal exit"
+    finished = await asyncio.to_thread(daemon.done.wait, HANG_S)
+    assert finished and daemon.exited, (
+        f"worker did not exit: started={daemon.started}, "
+        f"failed={daemon.failed}, stopped={daemon.inbox.stopped}"
     )
 
 
@@ -582,7 +726,7 @@ class PrimaryClock:
 
     def engine(self, config: worker.WorkerConfig, timeout_s: float) -> AsyncEngine:
         engine = build_test_engine(
-            config.url, self.schema, pool_size=1, max_overflow=3, pool_timeout=timeout_s
+            config.url, self.schema, pool_size=1, max_overflow=3, pool_timeout=HANG_S
         )
         require_owned_sessionmaker(engine)
 

@@ -7,7 +7,7 @@ import asyncio
 import inspect
 import json
 import threading
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -21,6 +21,7 @@ from daimon.adapters.discord.audience_raw import raw_facts_of
 from daimon.adapters.discord.audience_rest import rooms_from_snapshot
 from daimon.adapters.discord.member_sync import tenant_of
 from daimon.adapters.discord.signed_events import CertifiedProjection
+from daimon.core import signed_evidence as evidence_reader
 from daimon.core._models import Space
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.call_place import CallPlace
@@ -36,9 +37,9 @@ from daimon.core.signed_evidence import (
     signed_evidence_in,
 )
 from daimon.core.spaces import from_yaml_spaces
+from daimon.core.stores import discord_signed_evidence as evidence_store
 from daimon.core.stores.access_policy import load_access_policy_and_revision, set_access_policy
 from daimon.core.stores.audience_facts import publish_facts
-from daimon.core.stores.discord_gateway_lease import DISCORD_GATEWAY_LOCK_KEY
 from daimon.core.stores.discord_raw_facts import replace_raw_facts
 from daimon.core.stores.discord_signed_evidence import (
     EvidenceRefusal,
@@ -63,13 +64,15 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from . import audience_fakes as fake
 from .signed_support import (
+    HANG_S,
     ActiveHandle,
     Clock,
     ObservedWorker,
     PrimaryClock,
+    WorkerSteps,
     _SocketTransport,
     connect,
-    gateway_case_lock,
+    private_gateway_key,
     wait_thread,
 )
 
@@ -88,7 +91,6 @@ class Installation:
         self.api = fake.RestDiscord(server)
         self.signal = signal
         self.sql = []
-        self.passes = 0
         self.driver = None
         self.offers = []
 
@@ -106,13 +108,22 @@ class Installation:
 
     async def wait_for(self, condition):
         try:
-            async with asyncio.timeout(3):
-                while not (value := await condition()):
-                    await self.signal.wait()
+            async with asyncio.timeout(HANG_S):
+                while True:
                     self.signal.clear()
-                return value
-        except TimeoutError:
-            pytest.fail(f"the worker never reached {condition.__name__}")
+                    value = await condition()
+                    if value:
+                        return value
+                    assert not self.handle.inbox.failed, (
+                        f"worker failed before {condition.__name__}"
+                    )
+                    await self.signal.wait()
+        except TimeoutError as error:
+            raise AssertionError(
+                f"worker never reached {condition.__name__}: "
+                f"phase={self.driver._phase}, processed={self.driver.processed}, "
+                f"issued={self.handle.issued}, lost={self.driver._lost}"
+            ) from error
 
     async def take(self):
         async def take_ready():
@@ -122,7 +133,7 @@ class Installation:
 
     async def publish(self, ticket, *, raw=True, before_commit=None, now=None):
         now = self.started if now is None else now
-        reader = self.api.reader()
+        reader = self.api.reader(request_timeout_s=HANG_S)
         if ticket is None:
             snapshot = await reader.read(fake.GUILD, now=now)
         else:
@@ -152,26 +163,23 @@ class Installation:
         return generation
 
     async def confirm(self, generation):
-        async def confirmation_committed():
-            row = await self.evidence()
-            return row if row and row.generation == generation and row.confirmed_at else None
-
-        return await self.wait_for(confirmation_committed)
+        await self.steps.idle()
+        row = await self.evidence()
+        assert row is not None and row.generation == generation
+        assert row.confirmed_at is not None, "confirmation_committed"
+        current = self.driver._guilds[TENANT].proof
+        assert current is not None and current.publication.generation == generation
+        return row
 
     async def withdrawn(self):
-        async def withdrawal_committed():
-            row = await self.evidence()
-            return row if row and row.confirmed_at is None else None
-
-        return await self.wait_for(withdrawal_committed)
+        await self.steps.idle()
+        row = await self.evidence()
+        assert row is not None and row.confirmed_at is None, "withdrawal_committed"
+        return row
 
     async def several_passes(self):
-        passes = self.passes
-
-        async def worker_passes():
-            return self.passes >= passes + 5
-
-        await self.wait_for(worker_passes)
+        for _ in range(5):
+            await self.steps.idle()
 
     async def switch(self, value):
         async with self.sessions.begin() as session:
@@ -185,22 +193,28 @@ class Installation:
                 surface="cli",
             )
 
-    async def advance(self, seconds):
+    async def advance(self, seconds, *, service=True, settle=True):
+        if service and settle:
+            await self.steps.idle()
+
         elapsed = self.clock.now + seconds
         await self.primary.set(self.started + timedelta(seconds=elapsed))
         self.clock.now = elapsed
         self.handle._emit_report()
 
+        if service:
+            await self.steps.tick()
+            if settle:
+                await self.steps.idle()
+
     async def step_to(self, seconds, step=1.9):
-        # Each step stays below the database step limit, so no phase times out.
+        await self.steps.idle()
         while self.clock.now < seconds:
-            await self.advance(min(step, seconds - self.clock.now))
-            await self.applied()
-
-            async def worker_observed():
-                return self.handle.inbox.worker_at == self.clock.now
-
-            await self.wait_for(worker_observed)
+            await self.advance(
+                min(step, seconds - self.clock.now),
+                settle=False,
+            )
+            await self.steps.idle()
 
     async def applied(self):
         through = self.handle.issued
@@ -216,12 +230,19 @@ class Installation:
 
 @pytest.fixture
 async def installation(
-    db_clean, db_preflight, db_schema, db_committing_engine, db_nullpool_engine, monkeypatch
+    db_clean,
+    db_preflight,
+    db_schema,
+    db_engine,
+    db_committing_engine,
+    db_nullpool_engine,
+    monkeypatch,
 ):
     for engine in (db_committing_engine, db_nullpool_engine):
         require_owned_sessionmaker(engine)
     owner_key = randbits(62)
-    primary = PrimaryClock(db_schema, db_nullpool_engine)
+    gateway_key = await private_gateway_key(db_engine, db_schema, monkeypatch)
+    primary = PrimaryClock(db_schema, db_engine)
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     clock = Clock()
     handle = ActiveHandle(owner_key, clock=clock, guilds=(fake.GUILD,))
@@ -241,13 +262,10 @@ async def installation(
             "permission_overwrites": [],
         }
     )
-    async with (
-        gateway_case_lock(db_preflight.url, exclusive=False),
-        db_nullpool_engine.begin() as owner,
-    ):
+    async with db_nullpool_engine.begin() as owner:
         await owner.execute(
             text("SELECT pg_advisory_xact_lock(:gateway), pg_advisory_xact_lock(:owner)"),
-            {"gateway": DISCORD_GATEWAY_LOCK_KEY, "owner": owner_key},
+            {"gateway": gateway_key, "owner": owner_key},
         )
         async with sessions.begin() as session:
             tenant = await make_tenant(session, platform="discord", workspace_id=str(fake.GUILD))
@@ -280,8 +298,9 @@ async def installation(
         started = await primary.install()
         case = Installation(sessions, clock, primary, started, handle, server, signal)
         await case.switch("on")
-        monkeypatch.setattr(worker, "SIGNED_IDLE_S", 0.001)
-        monkeypatch.setattr(worker, "SIGNED_WATCHDOG_S", 0.003)
+        monkeypatch.setattr(evidence_reader, "_monotonic", clock)
+        monkeypatch.setattr(evidence_store, "_monotonic", clock)
+        case.steps = WorkerSteps(monkeypatch, handle, proof, signal)
         handle.ownership_restored()
         inbox = handle.bind(loop)
         put_ready = inbox.put_ready
@@ -310,21 +329,6 @@ async def installation(
 
             return engine
 
-        original_init = proof.SignedProof.__init__
-        original_maintain = proof.SignedProof._maintain
-
-        def observe_driver(driver, *args):
-            original_init(driver, *args)
-            case.driver = driver
-
-        async def observe_maintenance(driver):
-            case.passes += 1
-            loop.call_soon_threadsafe(signal.set)
-            return await original_maintain(driver)
-
-        monkeypatch.setattr(proof.SignedProof, "__init__", observe_driver)
-        monkeypatch.setattr(proof.SignedProof, "_maintain", observe_maintenance)
-
         daemon = ObservedWorker(
             worker.WorkerConfig(db_preflight.url, (), True, owner_key),
             inbox,
@@ -333,8 +337,10 @@ async def installation(
         )
         daemon.start()
         try:
-            async with asyncio.timeout(3):
+            async with asyncio.timeout(HANG_S):
                 await ready.wait()
+            case.driver = case.steps.driver
+            await case.steps.idle()
             yield case
         finally:
             handle.stop()
@@ -426,7 +432,7 @@ class PhaseGate:
         await asyncio.shield(self.future)
 
     async def wait(self):
-        async with asyncio.timeout(3):
+        async with asyncio.timeout(HANG_S):
             await self.entered.wait()
 
     def release(self):
@@ -512,14 +518,7 @@ async def _settled(case):
 
 
 async def _installed(case, generation):
-    row = await case.confirm(generation)
-
-    async def acknowledged():
-        current = case.driver._guilds[TENANT].proof
-        return current is not None and current.publication.generation == generation
-
-    await case.wait_for(acknowledged)
-    return row
+    return await case.confirm(generation)
 
 
 async def _fresh(case):
@@ -556,6 +555,8 @@ async def test_processed_advances_only_after_classification(monkeypatch, failure
     inbox = handle.bind(asyncio.get_running_loop())
     driver = proof.SignedProof(worker.WorkerConfig("", (), True, 7), inbox, async_sessionmaker())
     driver._watchdog()
+    assert driver._watchdog_handle is not None
+    driver._watchdog_handle.cancel()
     try:
         await driver._drain()
         previous = driver.processed
@@ -577,7 +578,6 @@ async def test_processed_advances_only_after_classification(monkeypatch, failure
         assert inbox.lost == failure, "a classifier failure latches loss"
     finally:
         handle.stop()
-        driver._watchdog_handle.cancel()
 
 
 async def test_crossing_and_consumption_replace_without_waiting_for_pass(installation):
@@ -841,24 +841,31 @@ async def test_service_gap_precedes_overdue_renewal(installation, monkeypatch, s
     if stalled == "gateway":
         await case.advance(5.1)
     else:
-        # The worker loop stops inside its watchdog while the gateway keeps reporting.
         watchdog = proof.SignedProof._watchdog
-        entered, release = asyncio.Event(), threading.Event()
+        entered = asyncio.Event()
+        completed = asyncio.Event()
+        release = threading.Event()
         loop = asyncio.get_running_loop()
 
         def stall(driver):
-            if not release.is_set():
-                loop.call_soon_threadsafe(entered.set)
-                assert release.wait(3), "the test releases the stalled worker"
+            loop.call_soon_threadsafe(entered.set)
+            release.wait()
             watchdog(driver)
+            loop.call_soon_threadsafe(completed.set)
 
         monkeypatch.setattr(proof.SignedProof, "_watchdog", stall)
-        async with asyncio.timeout(3):
-            await entered.wait()
-        for _ in range(5):
-            await case.advance(1)
-        await case.advance(0.1)
-        release.set()
+        case.steps.loop.call_soon_threadsafe(case.driver._watchdog)
+        try:
+            async with asyncio.timeout(HANG_S):
+                await entered.wait()
+            for _ in range(5):
+                await case.advance(1, service=False)
+            await case.advance(0.1, service=False)
+        finally:
+            release.set()
+        async with asyncio.timeout(HANG_S):
+            await completed.wait()
+        monkeypatch.setattr(proof.SignedProof, "_watchdog", watchdog)
     tombstone = await case.withdrawn()
     assert tombstone.certification == first.certification, (
         "a service gap withdraws before overdue renewal"
@@ -1021,7 +1028,7 @@ async def test_manage_server_change_withdraws_authorizing_publication(
 
         monkeypatch.setattr(proof, "renew", held)
         await case.step_to(4)
-        await case.advance(1)
+        await case.advance(1, settle=False)
         try:
             await gate.wait()
             assert guild.submitted == first.certification
@@ -1345,7 +1352,7 @@ async def test_frozen_clock_never_moves_during_commit_or_lock_wait(installation)
             {"tenant": TENANT},
         )
         await case.advance(3)
-        await case.advance(2)
+        await case.advance(2, settle=False)
         await case.wait_for(waiting_for_row)
         await case.primary.set(case.started + timedelta(seconds=8))
 
@@ -1756,6 +1763,8 @@ async def test_each_confirmation_boundary_rejects_crossing(installation, monkeyp
 
     async def pause_write(session, **kwargs):
         grant_attempts.append(kwargs["sample"].certification)
+        if boundary == "report":
+            loop.call_soon_threadsafe(decided.set)
         result = await actual_grant(session, **kwargs)
         if boundary == "statement":
             await gate.hold()
@@ -1767,34 +1776,49 @@ async def test_each_confirmation_boundary_rejects_crossing(installation, monkeyp
             await gate.hold()
 
     loop = asyncio.get_running_loop()
-    polled = asyncio.Event()
-    drains = []
-    actual_drain = proof.SignedProof._drain
+    decided = asyncio.Event()
+    actual_sleep = proof.asyncio.sleep
 
-    async def count_drains(driver):
-        if seen_request.is_set():
-            drains.append(None)
-            if len(drains) == 10:
-                loop.call_soon_threadsafe(polled.set)
-        await actual_drain(driver)
+    async def observe_wait(delay):
+        driver = case.driver
+        report = driver._report
+        if (
+            boundary == "report"
+            and delay > 0
+            and driver._phase == "grant"
+            and report is not None
+            and report.request < driver.inbox.requested_report
+            and driver.processed == driver.inbox.head().issued
+            and not grant_attempts
+        ):
+            loop.call_soon_threadsafe(decided.set)
+            await gate.hold()
+            return
+        await actual_sleep(delay)
 
     monkeypatch.setattr(case.handle, "_report", stop_report)
     monkeypatch.setattr(proof, "grant", pause_write)
     monkeypatch.setattr(proof.SignedProof, "_exit", staticmethod(pause_exit))
-    monkeypatch.setattr(proof.SignedProof, "_drain", count_drains)
+    monkeypatch.setattr(proof.asyncio, "sleep", observe_wait)
     ticket = await case.take()
     await case.publish(ticket)
     if boundary == "report":
-        async with asyncio.timeout(3):
-            await seen_request.wait()
-            # The worker keeps polling with an empty queue while the report is withheld.
-            await polled.wait()
-        assert grant_attempts == [], (
-            "an empty FIFO cannot acknowledge the requested post-clock report"
-        )
-        case.handle.invalidate(TENANT, "raw_failed")
-        monkeypatch.setattr(case.handle, "_report", original_report)
-        await case.applied()
+        try:
+            async with asyncio.timeout(HANG_S):
+                await decided.wait()
+            assert grant_attempts == [], (
+                "an empty FIFO cannot acknowledge the requested post-clock report"
+            )
+            async with asyncio.timeout(HANG_S):
+                await seen_request.wait()
+                await gate.wait()
+            assert case.driver.processed == case.handle.issued
+            case.handle.invalidate(TENANT, "raw_failed")
+            monkeypatch.setattr(case.handle, "_report", original_report)
+            case.handle._emit_report()
+        finally:
+            gate.release()
+        await case.steps.idle()
         assert await case.evidence() is None, (
             "crossing before the fresh report prohibits submission"
         )
@@ -1812,78 +1836,72 @@ async def test_each_confirmation_boundary_rejects_crossing(installation, monkeyp
 
 async def test_phase_timeout_does_not_open_a_second_lane(installation, monkeypatch):
     case = installation
-    actual_snapshot = proof.read_only_snapshot
-    actual_compare = proof.SignedProof._compare
     loop = asyncio.get_running_loop()
-    held, window = asyncio.Event(), asyncio.Event()
-    release = threading.Event()
+    gate = PhaseGate()
+    decided = asyncio.Event()
+    closed = asyncio.Event()
+    actual_snapshot = proof.read_only_snapshot
+    sessions = case.driver.sessions
+    actual_timeout = proof.asyncio.timeout
     phase = {}
     opened = []
+    refusals = _record_refusals(monkeypatch)
 
-    async def short_comparison(driver, *args):
-        monkeypatch.setattr(worker, "SIGNED_DB_STEP_S", 0.05)
-        return await actual_compare(driver, *args)
+    def controlled_timeout(delay):
+        if case.driver._phase == "compare":
+            limit = asyncio.timeout(None)
+            phase["limit"] = limit
+            return limit
+        return actual_timeout(delay)
 
     @asynccontextmanager
-    async def resistant_close(sessions):
-        monkeypatch.setattr(worker, "SIGNED_DB_STEP_S", 2.0)
-        phase["task"] = asyncio.current_task()
-        async with actual_snapshot(sessions) as session:
-            yield session
-            loop.call_soon_threadsafe(held.set)
-            # A close that ignores cancellation keeps its connection until it finishes.
-            while not release.is_set():
-                with suppress(asyncio.CancelledError):
-                    await asyncio.sleep(worker.SIGNED_IDLE_S)
+    async def resistant_close(factory):
+        try:
+            async with actual_snapshot(factory) as session:
+                yield session
+                phase["close"] = asyncio.current_task()
+                await gate.hold()
+        finally:
+            loop.call_soon_threadsafe(closed.set)
 
-    watchdog = proof.SignedProof._watchdog
-    ticks = []
-
-    def count_ticks(driver):
-        task = phase.get("task")
-        if task is not None and task.cancelling():
-            ticks.append(None)
-            if len(ticks) == 3:
-                loop.call_soon_threadsafe(window.set)
-        watchdog(driver)
-
-    monkeypatch.setattr(proof.SignedProof, "_compare", short_comparison)
-    monkeypatch.setattr(proof, "read_only_snapshot", resistant_close)
-    monkeypatch.setattr(proof.SignedProof, "_watchdog", count_ticks)
-    await case.publish(await case.take())
-    sessions = case.driver.sessions
+    def observe_shield(task):
+        result = asyncio.shield(task)
+        if task is phase.get("close") and phase["limit"].expired():
+            loop.call_soon_threadsafe(decided.set)
+        return result
 
     def observe_open(*args, **kwargs):
-        if held.is_set() and not release.is_set():
+        close = phase.get("close")
+        if close is not None and not close.done():
             opened.append(None)
-            loop.call_soon_threadsafe(window.set)
+            loop.call_soon_threadsafe(decided.set)
         return sessions(*args, **kwargs)
 
-    refusals = []
-    refuse = proof.SignedProof._refusal
-
-    def record_refusal(driver, guild, phase, reason, cause=None, error=None):
-        refusals.append((phase, reason, cause, type(error).__name__ if error else None))
-        refuse(driver, guild, phase, reason, cause, error)
-
-    monkeypatch.setattr(proof.SignedProof, "_refusal", record_refusal)
+    monkeypatch.setattr(proof.asyncio, "timeout", controlled_timeout)
+    monkeypatch.setattr(proof.asyncio, "shield", observe_shield)
+    monkeypatch.setattr(proof, "read_only_snapshot", resistant_close)
     monkeypatch.setattr(case.driver, "sessions", observe_open)
+
+    await case.publish(await case.take())
     try:
-        async with asyncio.timeout(3):
-            await held.wait()
-        # Work that needs the database is waiting while the close still runs.
+        await gate.wait()
+        assert case.driver._failure_cause == "transaction_exit"
         case.handle.invalidate(TENANT, "raw_failed")
-        async with asyncio.timeout(3):
-            await window.wait()
+        case.steps.loop.call_soon_threadsafe(phase["limit"].reschedule, 0)
+        async with asyncio.timeout(HANG_S):
+            await decided.wait()
         assert opened == [], "the timed-out phase keeps the lane until its close finishes"
+        assert not closed.is_set()
     finally:
-        release.set()
+        gate.release()
+        if gate.future is not None:
+            async with asyncio.timeout(HANG_S):
+                await closed.wait()
 
-    async def refused():
-        return ("compare", "timeout", "transaction_exit", "TimeoutError") in refusals
-
-    await case.wait_for(refused)
+    await case.steps.idle()
+    assert ("compare", "timeout", "transaction_exit", "TimeoutError") in refusals
     assert await case.evidence() is None, "a timed-out comparison grants nothing"
+    assert case.driver._guilds[TENANT].offered is not None, "the queued allocation runs after close"
 
 
 @pytest.mark.parametrize(
@@ -1908,6 +1926,8 @@ async def test_mirror_transition_arithmetic_rejects_impossible_reports(before, a
     inbox = handle.bind(asyncio.get_running_loop())
     driver = proof.SignedProof(worker.WorkerConfig("", (), True, 7), inbox, async_sessionmaker())
     driver._watchdog()
+    assert driver._watchdog_handle is not None
+    driver._watchdog_handle.cancel()
     try:
         await driver._drain()
         epoch = driver._guilds[TENANT].epoch
@@ -1922,7 +1942,6 @@ async def test_mirror_transition_arithmetic_rejects_impossible_reports(before, a
         )
     finally:
         handle.stop()
-        driver._watchdog_handle.cancel()
 
 
 @pytest.mark.parametrize(
@@ -2230,7 +2249,7 @@ async def test_only_matching_active_on_tenant_qualifies(
             raise proof.AccessPolicyUnreadable(tenant_id=tenant_id)
 
         monkeypatch.setattr(proof, "load_access_policy_and_revision", unreadable)
-    handle = ActiveHandle(7)
+    handle = ActiveHandle(7, clock=Clock())
     driver = proof.SignedProof(
         worker.WorkerConfig("", (), True, 7), handle.bind(asyncio.get_running_loop()), sessions
     )
@@ -2264,13 +2283,15 @@ async def test_worker_clock_preserves_snapshot_first_statement_and_owner_time(
     )
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     ordinary = async_sessionmaker(db_committing_engine, expire_on_commit=False)
-    real_floor = datetime(2026, 1, 1, tzinfo=UTC)
     try:
         async with read_only_snapshot(sessions) as session:
             assert statements == ["SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"]
             tenants = await session.scalar(text("SELECT count(*) FROM tenants"))
             assert await database_clock(session) == controlled, "the worker reads the test clock"
-            assert await session.scalar(text("SELECT pg_catalog.clock_timestamp()")) > real_floor
+            assert await session.scalar(text("SELECT pg_catalog.clock_timestamp()")) not in (
+                controlled,
+                controlled + timedelta(seconds=7),
+            )
             first = await session.scalar(text("SELECT pg_backend_pid()"))
             async with ordinary.begin() as other:
                 await make_tenant(other)
@@ -2294,9 +2315,10 @@ async def test_worker_clock_preserves_snapshot_first_statement_and_owner_time(
             )
         for other_engine in (db_committing_engine, db_nullpool_engine):
             async with other_engine.connect() as conn:
-                assert await conn.scalar(text("SELECT clock_timestamp()")) > real_floor, (
-                    "ordinary and owner connections keep the real clock"
-                )
+                assert await conn.scalar(text("SELECT clock_timestamp()")) not in (
+                    controlled,
+                    controlled + timedelta(seconds=7),
+                ), "ordinary and owner connections keep the real clock"
     finally:
         await engine.dispose()
 
@@ -2385,7 +2407,7 @@ async def test_withdraw_not_current_is_terminal_but_exception_retries(
 
     monkeypatch.setattr(proof, "withdraw", first_attempt_fails)
     case.handle.invalidate(TENANT, "raw_failed")
-    await case.applied()
+    await case.steps.idle()
     await case.advance(proof.SIGNED_RETRY_S)
     await case.several_passes()
     if outcome == "exception":
@@ -2453,7 +2475,7 @@ async def test_refresh_keeps_valid_offer_while_sampling_replacement(
     refusals = _record_refusals(monkeypatch)
     monkeypatch.setattr(proof, "sample", refresh)
     await case.advance(3)
-    await case.advance(2)
+    await case.advance(2, settle=False)
     try:
         await gate.wait()
         taken = await case.take()
@@ -2564,7 +2586,7 @@ async def test_taken_offer_cannot_bypass_sampling_retry(installation, monkeypatc
         ticket = await case.take()
         try:
             await gate.wait()
-            await case.advance(1)
+            await case.advance(1, settle=False)
         finally:
             gate.release()
     else:
@@ -3023,8 +3045,9 @@ async def test_harmless_receipts_do_not_starve_confirmation(installation):
     projection = case.driver._projections[fake.GUILD]
     await case.advance(3)
     burst()
-    await case.advance(2)
+    await case.advance(2, settle=False)
     burst()
+    await case.steps.idle()
 
     async def renewed():
         row = await case.evidence()

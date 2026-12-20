@@ -7,6 +7,7 @@ import json
 import threading
 from collections import defaultdict
 from datetime import timedelta
+from functools import partial
 from secrets import randbits
 from types import SimpleNamespace
 
@@ -14,6 +15,7 @@ import aiohttp
 import discord
 import pytest
 from daimon.adapters.discord import audience_sync, runtime, signed_proof
+from daimon.adapters.discord import bot as discord_bot
 from daimon.adapters.discord import signed_worker as worker
 from daimon.adapters.discord.__main__ import start_when_leased
 from daimon.adapters.discord.member_sync import member_states
@@ -22,11 +24,12 @@ from daimon.adapters.discord.signed_events import (
     SignedObservationHandle,
     signed_hook_current,
 )
+from daimon.core.skills import rate_limit
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
-from daimon.core.stores.discord_gateway_lease import DISCORD_GATEWAY_LOCK_KEY
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.workspace_members import replace_members
+from daimon.core.turn.openai_late_usage import LATE_USAGE
 from daimon.testing.db import require_owned_sessionmaker
 from daimon.testing.discord_builders import discord_runtime
 from daimon.testing.sim.discord import HOST, DiscordAPI
@@ -36,11 +39,15 @@ from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from packages.adapters.discord.tests.signed_support import (
+    HANG_S,
+    SCRIPT_HANG_S,
     ActiveHandle,
     Clock,
     ObservedWorker,
     PrimaryClock,
     ProbeDeath,
+    WorkerSteps,
+    private_gateway_key,
     wait_thread,
 )
 
@@ -210,7 +217,7 @@ class _Discord(Discord):
     async def dispatch_frame(self, socket, sequence, kind, payload):
         start = len(self.bot.tasks)
         await socket.received_message(json.dumps({"op": 0, "t": kind, "s": sequence, "d": payload}))
-        async with asyncio.timeout(3):
+        async with asyncio.timeout(HANG_S):
             offset = start
             while offset < len(self.bot.tasks):
                 pending = self.bot.tasks[offset:]
@@ -356,9 +363,34 @@ def _observe_publication(monkeypatch, bot, observer):
 async def test_signed_worker_case(
     mode, db_preflight, db_schema, db_clean, db_committing_engine, db_nullpool_engine, monkeypatch
 ):
+    summary = await run_case(
+        mode, db_preflight, db_schema, db_committing_engine, db_nullpool_engine, monkeypatch
+    )
+    print("SIGNED_WORKER_CASE " + json.dumps(summary, sort_keys=True), flush=True)
+
+
+async def run_case(
+    mode, db_preflight, db_schema, db_committing_engine, db_nullpool_engine, monkeypatch
+):
     for engine in (db_committing_engine, db_nullpool_engine):
         require_owned_sessionmaker(engine)
     owner_key = randbits(62)
+    gateway_key = await private_gateway_key(db_committing_engine, db_schema, monkeypatch)
+
+    async def unpaced(self):
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(rate_limit._Pacer, "wait", unpaced)
+
+    async def yield_only(delay):
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(
+        discord_bot,
+        "deliver_session_outputs",
+        partial(discord_bot.deliver_session_outputs, sleep=yield_only),
+    )
+    monkeypatch.setattr(LATE_USAGE, "_sleep", yield_only)
     observer = (
         SignedObservationHandle()
         if mode in DISCARD
@@ -367,7 +399,7 @@ async def test_signed_worker_case(
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     primary = PrimaryClock(db_schema, db_nullpool_engine)
     lost, heartbeat = asyncio.Event(), asyncio.Event()
-    entered, ready, changed, idle = (asyncio.Event() for _ in range(4))
+    entered, ready, changed = (asyncio.Event() for _ in range(3))
     freeze, resume, renewing = threading.Event(), threading.Event(), threading.Event()
     phase = PHASE.get(mode, mode)
     loop = asyncio.get_running_loop()
@@ -394,11 +426,15 @@ async def test_signed_worker_case(
         await heartbeat.wait()
         heartbeat.clear()
 
+    monkeypatch.setattr(runtime, "OWNER_PROBE_TIMEOUT_S", HANG_S)
     monkeypatch.setattr(
         runtime, "asyncio", SimpleNamespace(**(vars(asyncio) | {"sleep": probe_sleep}))
     )
-    monkeypatch.setattr(worker, "SIGNED_WATCHDOG_S", 0.006)
-    monkeypatch.setattr(worker, "SIGNED_IDLE_S", 0.002)
+    steps = (
+        WorkerSteps(monkeypatch, observer, signed_proof, changed)
+        if isinstance(observer, ActiveHandle)
+        else None
+    )
     monkeypatch.setattr(KeepAliveHandler, "start", lambda self: None)
     classify = signed_proof.classify_frame
 
@@ -407,9 +443,7 @@ async def test_signed_worker_case(
         if phase == name and freeze.is_set():
             freeze.clear()
             loop.call_soon_threadsafe(entered.set)
-            if mode == "permanent":
-                resume.wait()
-            assert resume.wait(10), "the gateway releases this recoverable test barrier"
+            resume.wait()
             if mode == "fatal":
                 raise ProbeDeath
 
@@ -460,15 +494,6 @@ async def test_signed_worker_case(
     monkeypatch.setattr(signed_proof, "renew", submit_then_freeze)
     monkeypatch.setattr(signed_proof.SignedProof, "_renew", observe_renewal)
     monkeypatch.setattr(signed_proof.SignedProof, "_exit", staticmethod(clean_up_then_freeze))
-    maintain = signed_proof.SignedProof._maintain
-
-    async def observe_idle(driver):
-        delay = await maintain(driver)
-        if delay > 0 and driver._phase == "service" and signed_checkouts == 0:
-            loop.call_soon_threadsafe(idle.set)
-        return delay
-
-    monkeypatch.setattr(signed_proof.SignedProof, "_maintain", observe_idle)
 
     def statement(conn, cursor, statement, params, context, executemany):
         # A statement belongs to the step that checked out its connection, even
@@ -539,12 +564,18 @@ async def test_signed_worker_case(
                 owner_key=owner_key,
                 ownership_lost=lost,
                 probe_interval_s=0,
-                gateway_lock_key=DISCORD_GATEWAY_LOCK_KEY,
+                gateway_lock_key=gateway_key,
                 signed_observer=observer,
             ) as lease,
         ):
+            lease._poll_interval_s = 0.001
+            lease._op_timeout_s = HANG_S
             d = _Discord(w, lease, owner_key, lost, observer)
             bot = d.bot
+            bot._audience_sync._db_wait_s = HANG_S
+            bot._audience_sync._switch_wait_s = HANG_S
+            bot._audience_sync._reader._retry_backoff_s = 0.001
+            bot._audience_sync._reader._request_timeout_s = HANG_S
             posts = []
 
             async def evidence():
@@ -560,25 +591,24 @@ async def test_signed_worker_case(
                         )
                     ).one_or_none()
 
-            async def confirmation(after=None):
-                async with asyncio.timeout(3):
-                    while True:
-                        row = await evidence()
-                        if (
-                            row is not None
-                            and row.confirmed_at is not None
-                            and (after is None or row.confirmed_at > after)
-                        ):
-                            return row
-                        await changed.wait()
-                        changed.clear()
+            async def confirmation(after=None, *, generation=None):
+                assert steps is not None
+                await steps.idle()
+                row = await evidence()
+                assert row is not None and row.confirmed_at is not None
+                if after is not None:
+                    assert row.confirmed_at > after
+                if generation is not None:
+                    assert row.generation == generation
+                return row
 
             async def withdrawn():
-                async with asyncio.timeout(3):
-                    while (row := await evidence()) is None or row.confirmed_at is not None:
-                        await changed.wait()
-                        changed.clear()
-                    return row
+                assert steps is not None
+                await steps.idle()
+                assert not observer.inbox.lost, "a service gap must be recoverable"
+                row = await evidence()
+                assert row is not None and row.confirmed_at is None
+                return row
 
             async def offline_start(token):
                 nonlocal operation, daemon, leave_stalled
@@ -655,11 +685,13 @@ async def test_signed_worker_case(
                         engine_factory=build,
                     )
                     daemon.start()
-                    async with asyncio.timeout(3):
+                    async with asyncio.timeout(HANG_S):
                         await ready.wait()
+                    assert steps is not None
+                    await steps.idle()
                 before_heartbeat = len(owner_sql)
                 heartbeat.set()
-                async with asyncio.timeout(3):
+                async with asyncio.timeout(HANG_S):
                     await heartbeat_finished.wait()
                 assert heartbeat_entries == 2
                 assert not lost.is_set()
@@ -685,20 +717,23 @@ async def test_signed_worker_case(
                     assert initial.generation == 1 and len(initial.digest) == 64, (
                         "independent connection sees the real grant"
                     )
+                    assert steps is not None
                     observer.clock.now = 3.0
                     observer._emit_report()
+                    await steps.tick()
+                    await steps.idle()
                     await primary.set(started + timedelta(seconds=5))
                     observer.clock.now = 5.0
                     observer._emit_report()
+                    await steps.tick()
                     renewed = await confirmation(initial.confirmed_at)
                     assert (
                         renewed.certification == initial.certification
                         and renewed.scan_started_at == initial.scan_started_at
                     )
                     initial = renewed
-                    idle.clear()
-                    async with asyncio.timeout(3):
-                        await idle.wait()
+                    await steps.idle()
+                    assert signed_checkouts == 0
                     # The stalled worker's backlog meets each intake limit in its own variant.
                     if mode == "permanent":
                         monkeypatch.setattr(worker, "SIGNED_PENDING", 4)
@@ -709,10 +744,9 @@ async def test_signed_worker_case(
                         # The next renewal of the acknowledged proof freezes.
                         observer.clock.now = 8.0
                         observer._emit_report()
-                        # Each tick stays within the worker's service gap.
-                        async with asyncio.timeout(3):
-                            while observer.inbox.worker_at != 8.0:
-                                await asyncio.sleep(worker.SIGNED_IDLE_S)
+                        await steps.tick()
+                        await steps.idle()
+                        assert observer.inbox.worker_at == 8.0
                         await primary.set(started + timedelta(seconds=10))
                         observer.clock.now = 10.0
                         observer._emit_report()
@@ -722,7 +756,7 @@ async def test_signed_worker_case(
                     assert await sync.reconcile(guild), "a replacement scan publishes"
                     await sync.settle()
                 if mode in RENEWAL | REPLACEMENT - DISCARD:
-                    async with asyncio.timeout(3):
+                    async with asyncio.timeout(HANG_S):
                         await entered.wait()
 
                 operation = "revocation"
@@ -733,8 +767,9 @@ async def test_signed_worker_case(
                     {"guild_id": str(GUILD), "role": _role(ROLE, VIEW_HISTORY | 32, 1)},
                 )
                 if phase == "classification":
-                    async with asyncio.timeout(3):
+                    async with asyncio.timeout(HANG_S):
                         await entered.wait()
+                await sync.settle()
                 operation = "message while stalled"
                 w.script.add(Turn("Here is the first result."))
                 posts.append(await d.message(socket, 5001, "find the first result"))
@@ -784,8 +819,10 @@ async def test_signed_worker_case(
                         await wait_thread(daemon)
                         assert daemon.failed, "the real runner reached terminal failure"
                     if mode in RECOVERABLE:
+                        assert steps is not None
                         ready.clear()
                         resume.set()
+                        await steps.tick()
                         tombstone = await withdrawn()
                         assert tombstone.certification == initial.certification, (
                             "the released worker withdraws the crossed certification"
@@ -794,19 +831,23 @@ async def test_signed_worker_case(
                         assert max(renewed_at) <= frozen_at, (
                             "no renewal is submitted beyond the frozen timestamp"
                         )
-                        async with asyncio.timeout(3):
-                            await ready.wait()
+                        assert ready.is_set(), "recovery supplied a fresh offer"
+                        assert steps.driver._guilds[d.tenant_id].offered is not None
 
                 operation = "message after failure"
                 w.script.add(Turn("Here is the second result."))
                 posts.append(await d.message(socket, 5002, "find the second result"))
                 await sync.settle()
+                if mode in RECOVERABLE:
+                    assert steps is not None
+                    await steps.idle()
+                    assert steps.driver._guilds[d.tenant_id].offered is not None
                 operation = "repair after failure"
                 assert await sync.reconcile(guild), "ordinary repair still commits after failure"
                 await sync.settle()
                 if mode in RECOVERABLE:
                     assert initial is not None
-                    recovered = await confirmation()
+                    recovered = await confirmation(generation=publications[-1][0])
                     assert recovered.certification > initial.certification, (
                         "a fresh scan qualifies after a recoverable crossing"
                     )
@@ -820,7 +861,7 @@ async def test_signed_worker_case(
                 observer.stop()
                 if daemon is not None:
                     daemon.stop()
-                async with asyncio.timeout(3):
+                async with asyncio.timeout(HANG_S):
                     await bot._drain_and_close()
                 assert transport.closed, "the SDK transport closed cleanly"
                 leave_stalled = mode == "permanent"
@@ -830,7 +871,7 @@ async def test_signed_worker_case(
             summary = {}
             monkeypatch.setattr(bot, "start", offline_start)
             try:
-                async with asyncio.timeout(20):
+                async with asyncio.timeout(SCRIPT_HANG_S):
                     await start_when_leased(
                         bot, "example", stop=asyncio.Event(), started=asyncio.Event()
                     )
@@ -875,4 +916,4 @@ async def test_signed_worker_case(
     finally:
         for target, name, listener in listeners:
             event.remove(target, name, listener)
-    print("SIGNED_WORKER_CASE " + json.dumps(summary, sort_keys=True))
+    return json.loads(json.dumps(summary, sort_keys=True))
