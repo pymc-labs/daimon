@@ -42,7 +42,10 @@ from daimon.core.connections.signing import DirectCallRefused, direct_claims
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL, adds_or_repoints_door
+from daimon.core.mcp_identity import relay_url
 from daimon.core.mcp_oauth.urls import McpUrlError, assert_public_https_url
+from daimon.core.mcp_server_url import same_receiver_endpoint
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores.access_policy import load_access_policy
@@ -112,6 +115,18 @@ async def _synced(deps: Deps, conn: ConnectionRow, text: str = "") -> Done:
     return Done(text, unsynced=unsynced)
 
 
+def _is_door(deps: Deps, key: str, url: str) -> bool:
+    """A connection under a door's name, or at a door's own or relayed address. A door is
+    reserved for its receiver, so no connection stands in for it."""
+    doors = deps.identity.doors
+    addresses = [door.url for door in doors]
+    if deps.public_url is not None:
+        addresses += [relay_url(deps.public_url, door.name) for door in doors]
+    return adds_or_repoints_door((), [(key, url)], deps.identity.door_names) or any(
+        same_receiver_endpoint(url, address) is not False for address in addresses
+    )
+
+
 async def add(
     deps: Deps,
     actor: Actor,
@@ -129,7 +144,7 @@ async def add(
     if sign_in == "signed":
         if not actor.admin:
             return Refused("Only an admin can add this kind of connection. Ask an admin.")
-        entry = next((s for s in deps.identity.servers if s.name == signed_server), None)
+        entry = next((s for s in deps.identity.ordinary_servers if s.name == signed_server), None)
         if entry is None:
             return Refused("This server is not set up for connections. Ask whoever runs Daimon.")
         try:
@@ -155,6 +170,8 @@ async def add(
             server_name=key, url=url, public_url=deps.public_url
         ):
             return Refused("This name or address is kept for Daimon itself. Choose another.")
+        if _is_door(deps, key, url):
+            return Refused(DOOR_CONNECTION_REFUSAL)
         try:
             conn = await store.create_connection(
                 session,

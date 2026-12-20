@@ -167,6 +167,19 @@ async def test_a_signed_connection_is_given_only_where_the_entry_already_allows_
     )
 
 
+async def test_a_connection_under_a_name_later_kept_for_a_door_is_not_given(world: World) -> None:
+    conn = await _given(world)
+    door = {
+        "name": conn.key, "url": "https://ledger.example.com/mcp", "issuer": "daimon",
+        "audience": conn.key, "agents": ["helper"], "workspaces": ["discord:g-1"],
+        "door": {"tools": [["summary", "read"]]},
+    }  # fmt: skip
+    deps = dataclasses.replace(world.deps, identity=McpIdentitySettings(servers=[door]))  # pyright: ignore[reportArgumentType]
+    refused = await agents.give(deps, world.member, conn.id, AGENT_ID)
+    assert refused == Refused("This connection isn’t ready yet. Nothing was changed.")
+    assert not world.state.agents[AGENT_ID].get("mcp_servers"), "the agent is unchanged"
+
+
 async def test_a_shared_key_is_stored_sealed_and_copied_to_agents(world: World) -> None:
     conn = await _given(world, sign_in="key")
     refused = await agents.give(world.deps, world.member, conn.id, AGENT_ID)

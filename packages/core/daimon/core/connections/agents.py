@@ -57,6 +57,7 @@ from daimon.core.mcp_attach import (
     McpToolsetConfig,
     attach_mcp_server_to_agent,
 )
+from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL, DoorConnectionRefused
 from daimon.core.mcp_identity import relay_url
 from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url
 from daimon.core.mcp_tool_annotations import tenant_relay_catalogues
@@ -172,6 +173,7 @@ async def _attach(
                 deps.client,
                 agent_id,
                 server_name=conn.key,
+                door_names=deps.identity.door_names,
                 url=address,
                 replace_allowed=replace_allowed,
                 scope=resource_scope(tenant_id=str(conn.tenant_id)),
@@ -190,6 +192,8 @@ async def _attach(
                 )
     except McpServerReplaceRefusedError:
         return Refused(_NAME_TAKEN)
+    except DoorConnectionRefused:
+        return Refused(DOOR_CONNECTION_REFUSAL)
     except anthropic.ConflictError:
         return Refused(_ONE_AT_A_TIME)
     return None

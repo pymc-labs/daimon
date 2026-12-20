@@ -257,7 +257,7 @@ def signed_servers(deps: CallDeps, actor: Actor) -> tuple[str, ...]:
     if not actor.admin:
         return ()
     found: list[str] = []
-    for server in deps.upstream.identity.servers:
+    for server in deps.upstream.identity.ordinary_servers:
         try:
             direct_claims(server, actor.person)
         except DirectCallRefused:

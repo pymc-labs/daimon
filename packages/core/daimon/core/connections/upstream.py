@@ -260,7 +260,7 @@ async def open_channel(
 
 
 def _operator_server(identity: McpIdentitySettings, conn: ConnectionRow) -> SignedIdentityServer:
-    server = next((s for s in identity.servers if s.name == conn.signed_server), None)
+    server = next((s for s in identity.ordinary_servers if s.name == conn.signed_server), None)
     if server is None:
         raise DirectCallRefused(NO_DIRECT_CALLS)
     return server

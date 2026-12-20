@@ -305,6 +305,31 @@ async def test_a_member_cannot_add_a_signed_connection(world: World) -> None:
     assert added.connection.url == entry.url, "the address is the operator entry's"
 
 
+DOOR = {
+    "name": "ledger", "url": "https://ledger.example.com/mcp", "issuer": "daimon",
+    "audience": "ledger", "agents": ["helper"], "workspaces": ["discord:g-1"],
+    "door": {"tools": [["summary", "read"]]}, "direct_calls": True,
+}  # fmt: skip
+
+
+async def test_no_connection_is_added_under_a_doors_name_or_at_its_address(world: World) -> None:
+    deps = dataclasses.replace(world.deps, identity=McpIdentitySettings(servers=[DOOR]))  # pyright: ignore[reportArgumentType]
+    admin = Actor(dataclasses.replace(world.admin.person, workspace_id="g-1"), admin=True)
+    for name, url in (
+        ("Ledger", URL),
+        ("Books", "https://ledger.example.com/mcp"),
+        ("Books", "https://daimon.example.com/mcp-identity/ledger"),
+    ):
+        refused = await requests.add(deps, admin, name=name, url=url, sign_in="none")
+        assert refused == Refused("This connection isn’t ready yet. Nothing was changed."), url
+    signed = await requests.add(
+        deps, admin, name="Books", url="", sign_in="signed", signed_server="ledger"
+    )
+    assert isinstance(signed, Refused), "a door is never taken as a signed server"
+    async with deps.sessions() as session:
+        assert await store.list_connections(session, tenant_id=world.tenant_id) == []
+
+
 async def test_a_name_that_is_taken_gets_a_number(world: World) -> None:
     first = await _add(world, world.member)
     second = await _add(world, world.member, url="https://docs2.example.com/mcp")
