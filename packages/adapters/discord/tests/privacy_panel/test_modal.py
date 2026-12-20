@@ -23,6 +23,7 @@ from daimon.core.purge import (
     AccountPurgeFailed,
     AccountPurgeResult,
     AccountPurgeUncertain,
+    ChatConfirmation,
     ErasureRecordingFailed,
     PurgeReport,
     StalePurgeConfirmation,
@@ -334,7 +335,9 @@ async def test_stale_modal_never_purges_another_account(
         assert sent["ephemeral"] is True
         assert component_text(sent["view"].to_components())[0].startswith(expected)
     if stale == "relink":
-        assert purge.await_args.kwargs["account_id"] == modal.account_id
+        (call,) = purge.await_args_list
+        assert call.kwargs["account_id"] == modal.account_id
+        assert call.kwargs["confirmation"] == ChatConfirmation(TENANT_ID, "discord", str(USER_ID))
     else:
         purge.assert_not_awaited()
     interaction.edit_original_response.assert_not_awaited()

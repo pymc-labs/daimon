@@ -338,6 +338,7 @@ async def test_teams_binding_changes_before_background_purge(
         )
         await service.turns.drain(timeout=10)
     [edit] = [r for r in teams_api_fake.activity_requests if r.method == "PUT"]
+    assert edit.url.endswith("/activities/m-7")
     assert (
         "Could not verify your account, so nothing was deleted. Please send privacy again."
         in json.dumps(edit.body)

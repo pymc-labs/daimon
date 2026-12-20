@@ -53,6 +53,7 @@ from mux.profiles import (
 )
 from sqlalchemy import event, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.orm import Session
 
 from .chat_support import (
     Workspace,
@@ -950,10 +951,17 @@ async def test_browser_confirmation_locks_the_current_person(
     changing = asyncio.Event()
     backends = {}
     check = purge_module.lock_current_person
+    accounts_at_commit: list[int] = []
+
+    def observe_commit(session: Session) -> None:
+        query = text("SELECT count(*) FROM accounts WHERE id = :id")
+        rows = session.execute(query, {"id": ws.person.account_id})
+        accounts_at_commit.append(rows.scalar_one())
 
     async def hold_confirmation(db, **kwargs):
         result = await check(db, **kwargs)
         assert result is None
+        event.listen(db.sync_session, "before_commit", observe_commit)
         backends["delete"] = await db.scalar(text("SELECT pg_backend_pid()"))
         checked.set()
         await release.wait()
@@ -990,6 +998,7 @@ async def test_browser_confirmation_locks_the_current_person(
             release.set()
             result, _ = await asyncio.gather(deletion, writer)
 
+        assert accounts_at_commit == [0]
         assert result.status_code == 200 and result.json() == {
             "ok": True,
             "receiver_cleanup_queued": True,
@@ -1995,6 +2004,17 @@ async def test_browser_erasure_and_key_issuance_do_not_reverse_locks(
             await _wait_for_database_block(
                 factory, waiter=backends["key"], blocker=backends["delete"]
             )
+            async with factory() as observer:
+                waiting = await observer.scalar(
+                    text(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = :pid "
+                        "AND locktype = 'advisory' AND mode = 'ShareLock' AND NOT granted "
+                        "AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint) "
+                        "= hashtextextended(:key, 0))"
+                    ),
+                    {"pid": backends["key"], "key": f"mux-erasure:{person.account_id}"},
+                )
+                assert waiting is True
             assert key_checks == []
     finally:
         release.set()

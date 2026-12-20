@@ -505,7 +505,7 @@ async def test_purge_commit_failure_reports_the_correct_outcome(
                 raise OSError("connection lost after commit")
 
         async def flush(self, objects=None):
-            if phase == "pre-commit":
+            if phase == "pre-commit" and await self.get(ErasedAccount, account.id) is not None:
                 await self.execute(text("SELECT 1 / 0"))
             await super().flush(objects)
 
@@ -518,9 +518,13 @@ async def test_purge_commit_failure_reports_the_correct_outcome(
         db_committing_engine, class_=InterruptedSession, expire_on_commit=False
     )
     if phase == "close":
-        result = await purge_account(
-            sm=interrupted, account_id=account.id, doors=(_receiver(),), confirmation=None
+        (result,) = await asyncio.gather(
+            purge_account(
+                sm=interrupted, account_id=account.id, doors=(_receiver(),), confirmation=None
+            ),
+            return_exceptions=True,
         )
+        assert isinstance(result, AccountPurgeResult), result
         assert result.receiver_cleanup_queued is True
     else:
         expected = DBAPIError if phase == "pre-commit" else AccountPurgeUncertain
@@ -666,7 +670,7 @@ async def test_principal_removal_and_account_purge_serialize(
         )
 
     winner_locked = asyncio.Event()
-    loser_attempted = asyncio.Event()
+    loser_can_share: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
     release = asyncio.Event()
     fence = purge_module.privacy_deletes_store.lock_account
 
@@ -678,7 +682,10 @@ async def test_principal_removal_and_account_purge_serialize(
             if not commit:
                 raise RuntimeError("abort first writer")
         else:
-            loser_attempted.set()
+            if not loser_can_share.done():
+                query = text("SELECT pg_try_advisory_xact_lock_shared(hashtextextended(:id, 0))")
+                rows = await session.execute(query, {"id": str(account_id)})
+                loser_can_share.set_result(rows.scalar_one())
             await fence(session, account_id=account_id)
 
     monkeypatch.setattr(purge_module.privacy_deletes_store, "lock_account", hold_first)
@@ -695,7 +702,7 @@ async def test_principal_removal_and_account_purge_serialize(
         async with asyncio.timeout(5):
             await winner_locked.wait()
             second = asyncio.create_task(remove("principal" if winner == "account" else "account"))
-            await loser_attempted.wait()
+            assert await loser_can_share is False
             assert not second.done()
             async with sm() as session:
                 assert await erasure_work.pending_ids(session) == ()
@@ -1894,6 +1901,7 @@ async def test_purge_account_deletes_sessions_across_all_principal_tenants(
     for agent_id, tenant_uuid, session_count in (
         ("agent_tenantA", tenant_a.id, 1),
         ("agent_tenantB", tenant_b.id, 2),
+        ("agent_home", home.id, 1),
     ):
         agent = ma_agent(
             id=agent_id,
