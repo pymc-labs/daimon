@@ -831,7 +831,8 @@ def test_every_harness_step_skips_without_a_harness_and_gates_before_promotion()
     run = refresh["run"]
     skip = run.index('echo "harness config unchanged: nothing to recreate"')
     assert run.index("before=$(config)") < run.index("daimon-refresh-env") < skip
-    assert skip < run.index(".yml pull") < run.index("/readiness") < run.index("image prune")
+    assert skip < run.index("compose pull") < run.index("/readiness") < run.index("image prune")
+    assert "--env-file /etc/daimon/daimon.env -f /etc/daimon/compose.harness.yml" in run
     # The record and the promotable tag carry the harness only when it was refreshed.
     assert by_name[_RECORD_STEP]["env"]["HARNESS_IMAGE"] == "${{ steps.images.outputs.harness }}"
     promotable = by_name["Mark tested staging images promotable"]["run"]

@@ -637,22 +637,24 @@ jobs:
             sudo chmod 755 /usr/local/bin/daimon-refresh-env
             sudo /usr/local/bin/daimon-refresh-env
             sudo gcloud storage cp gs://${{ vars.GCP_AR_REPO }}-assets/compose.harness.yml /etc/daimon/compose.harness.yml
+            # The compose file reads its secrets from the env file, not from the container env.
+            compose() { sudo -E docker compose --env-file /etc/daimon/daimon.env -f /etc/daimon/compose.harness.yml "$@"; }
             # The first boot starts no harness, so compare with what runs, not with the plan.
-            running=$(sudo docker inspect --format "{{.Config.Image}}" daimon-harness-1 2>/dev/null || true)
+            running=$(for id in $(compose ps -q); do sudo docker inspect --format "{{.Config.Image}}" "$id"; done)
             if [ "$running" = "$HARNESS_IMAGE" ] && [ "$(config)" = "$before" ]; then
               echo "harness config unchanged: nothing to recreate"
               exit 0
             fi
-            cd /etc/daimon
-            sudo -E docker compose -f compose.harness.yml pull
-            sudo -E docker compose -f compose.harness.yml up -d --remove-orphans
+            compose pull
+            compose up -d --remove-orphans
             # Gate: up, never restarted, and ready to start conversations.
             for i in $(seq 1 20); do
               sleep 6
-              running=$(sudo docker inspect --format "{{.State.Running}}" daimon-harness-1)
-              restarts=$(sudo docker inspect --format "{{.RestartCount}}" daimon-harness-1)
+              id=$(compose ps -a -q | head -n 1)
+              running=$(sudo docker inspect --format "{{.State.Running}}" "$id")
+              restarts=$(sudo docker inspect --format "{{.RestartCount}}" "$id")
               if [ "$running" = "true" ] && [ "$restarts" = "0" ] \
-                && sudo docker exec daimon-harness-1 python -c "import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8088/readiness\", timeout=3)" 2>/dev/null; then
+                && sudo docker exec "$id" python -c "import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8088/readiness\", timeout=3)" 2>/dev/null; then
                 echo "harness healthy (attempt $i)"
                 break
               fi
