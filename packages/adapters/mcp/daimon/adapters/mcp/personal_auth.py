@@ -4,11 +4,15 @@ import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from math import isfinite
 from typing import Literal, cast
 from uuid import UUID
 
 import asyncpg  # pyright: ignore[reportMissingTypeStubs]
+import httpx
 import jwt as pyjwt
+from anthropic import AnthropicError, AsyncAnthropic
+from authlib.jose import OctKey
 from daimon.adapters.mcp.auth.verifier import (
     CHAT_EXECUTION_CLAIM,
     FOREIGN_HOME_CLAIM,
@@ -19,7 +23,9 @@ from daimon.adapters.mcp.auth.verifier import (
     would_coding_key_pass,
 )
 from daimon.core.admin_actions import is_personal_user_credential
+from daimon.core.anthropic_guard import AnthropicDisabled
 from daimon.core.config import Settings
+from daimon.core.defaults.metadata import MA_METADATA_KEY_CONVERTED_FROM
 from daimon.core.door_execution import Sessions
 from daimon.core.evals.eval_tenant import is_eval_tenant
 from daimon.core.mcp_auth import (
@@ -30,6 +36,8 @@ from daimon.core.mcp_auth import (
 )
 from daimon.core.mcp_hold import HOLD_CLAIM
 from daimon.core.mcp_identity import read_request_body
+from daimon.core.mux_backend import resource_scope
+from daimon.core.mux_compat import retrieve_agent
 from daimon.core.stores import UnflushedReadState
 from daimon.core.stores.domain import McpTokenRow
 from daimon.core.stores.mcp_tokens import (
@@ -37,7 +45,7 @@ from daimon.core.stores.mcp_tokens import (
     lock_personal_cli_key,
     read_personal_cli_key,
 )
-from mux.contracts.errors import ProviderError
+from mux.contracts.errors import MuxError
 from pydantic import ValidationError
 from sqlalchemy.exc import MultipleResultsFound, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -56,15 +64,109 @@ type AccountRefusal = Literal[
 ]
 
 
+class _ConversionUnavailable(Exception):
+    """The conversion record could not be checked."""
+
+
 _OPERATION_ERRORS = (
     SQLAlchemyError,
     asyncpg.PostgresError,
     asyncpg.InterfaceError,
+    asyncpg.InternalClientError,
     OSError,
     UnflushedReadState,
     ValidationError,
-    ProviderError,
+    UnicodeError,
+    MuxError,
+    AnthropicDisabled,
+    AnthropicError,
+    httpx.HTTPError,
+    _ConversionUnavailable,
 )
+
+
+def _conversion_marker(metadata: object) -> str | None:
+    if metadata is None:
+        return None
+    if not isinstance(metadata, Mapping):
+        raise _ConversionUnavailable
+    values = cast("Mapping[str, object]", metadata)
+    if MA_METADATA_KEY_CONVERTED_FROM not in values:
+        return None
+    marker = values[MA_METADATA_KEY_CONVERTED_FROM]
+    if not isinstance(marker, str):
+        raise _ConversionUnavailable
+    return marker
+
+
+class PersonalAccountVerifier(DaimonJWTVerifier):
+    """Use ordinary verification with an observable conversion lookup."""
+
+    def __init__(
+        self,
+        *,
+        secret: bytes,
+        sessionmaker: Sessions,
+        client: AsyncAnthropic | None,
+        legacy_token_cutoff: datetime | None = None,
+        allow_legacy_tokens: bool = False,
+    ) -> None:
+        async def converted_from(tenant_id: UUID, agent_id: str) -> str | None:
+            try:
+                agent = await retrieve_agent(
+                    client,
+                    agent_id,
+                    scope=resource_scope(tenant_id=str(tenant_id)),
+                    records=sessionmaker,
+                )
+                return _conversion_marker(agent.metadata)
+            except (
+                AnthropicDisabled,
+                AnthropicError,
+                MuxError,
+                httpx.HTTPError,
+                SQLAlchemyError,
+                asyncpg.PostgresError,
+                asyncpg.InterfaceError,
+                asyncpg.InternalClientError,
+                UnflushedReadState,
+                OSError,
+                ValueError,
+                TypeError,
+                AttributeError,
+                LookupError,
+                RuntimeError,
+                OverflowError,
+            ) as exc:
+                raise _ConversionUnavailable from exc
+
+        super().__init__(
+            secret=secret,
+            sessionmaker=sessionmaker,
+            legacy_token_cutoff=legacy_token_cutoff,
+            allow_legacy_tokens=allow_legacy_tokens,
+            converted_from=converted_from,
+        )
+
+
+def _cli_secret(settings: Settings) -> bytes:
+    configured = settings.mcp.jwt_secret
+    if configured is None:
+        raise PersonalKeyUnavailable
+    try:
+        secret = configured.get_secret_value().encode("utf-8")
+    except UnicodeError:
+        raise PersonalKeyUnavailable from None
+    if len(secret) < 32:
+        raise PersonalKeyUnavailable
+    try:
+        pyjwt.get_algorithm_by_name("HS256").prepare_key(secret)
+        OctKey.import_key(secret)
+    except (pyjwt.InvalidKeyError, ValueError):
+        raise PersonalKeyUnavailable from None
+    if secret.startswith(b"{") and secret.endswith(b"}"):
+        raise PersonalKeyUnavailable
+    return secret
 
 
 def _original_claims(token: str, *, secret: bytes | None = None) -> dict[str, object] | None:
@@ -109,10 +211,13 @@ async def _inspect_coding_key(
         or str(row.tenant_id) != verified["tenant_id"]
         or row.agent_id != verified.get("agent_id")
         or not is_coding_key(row)
-        or not await would_coding_key_pass(session, row)
     ):
         return "invalid"
-    return "coding"
+    try:
+        standing = await would_coding_key_pass(session, row)
+    except MultipleResultsFound:
+        return "link"
+    return "coding" if standing else "invalid"
 
 
 async def inspect_account_credential(
@@ -131,10 +236,22 @@ async def inspect_account_credential(
                 facts = await inspect_personal_read_key(session, settings=settings, token=token)
                 return "invalid" if facts is None else facts
 
+        secret = _cli_secret(settings)
+        if not isinstance(
+            verifier, PersonalAccountVerifier
+        ) or verifier.public_key != secret.decode("utf-8"):
+            return "setup"
+
+        expiry = claims.get("exp")
+        if isinstance(expiry, float) and not isfinite(expiry):
+            return "invalid"
+
         try:
             access = await verifier.verify_token(token)
         except MultipleResultsFound:
             return "link"
+        except (ValueError, RuntimeError, OverflowError):
+            return "unavailable"
         if access is None:
             return "invalid"
 
@@ -179,9 +296,11 @@ async def inspect_account_credential(
         if not verified.get("platform_user_id"):
             return "link"
         return PersonalCliFacts(row=row, signed_expiry=signed_expiry)
-    except PersonalKeyUnavailable:
+    except (PersonalKeyUnavailable, pyjwt.InvalidKeyError):
         return "setup"
     except _OPERATION_ERRORS:
+        return "unavailable"
+    except (ValueError, RuntimeError, OverflowError):
         return "unavailable"
 
 
@@ -192,8 +311,8 @@ async def confirm_account_credential(
     token: str,
     expected: AccountCredential,
 ) -> float | AccountRefusal:
-    loop = asyncio.get_running_loop()
     try:
+        loop = asyncio.get_running_loop()
         if isinstance(expected, PersonalKeyFacts):
             confirmed = await confirm_personal_read_key(
                 session, settings=settings, token=token, expected=expected
@@ -202,10 +321,7 @@ async def confirm_account_credential(
                 return "invalid"
             deadline = confirmed.expires_monotonic
         else:
-            configured_secret = settings.mcp.jwt_secret
-            if configured_secret is None:
-                return "setup"
-            secret = configured_secret.get_secret_value().encode()
+            secret = _cli_secret(settings)
             claims = _original_claims(token, secret=secret)
             if claims is None or not _cli_claims_match(claims, expected.row):
                 return "invalid"
@@ -213,6 +329,8 @@ async def confirm_account_credential(
             if signed_expiry != expected.signed_expiry:
                 return "invalid"
             sampled_at = loop.time()
+            if not isfinite(sampled_at):
+                return "unavailable"
             locked = await lock_personal_cli_key(session, jti=expected.row.jti)
             if locked is None:
                 return "invalid"
@@ -222,8 +340,14 @@ async def confirm_account_credential(
             deadline = (
                 sampled_at + (min(row.expires_at, signed_expiry) - checked_at).total_seconds()
             )
-        return deadline if loop.time() < deadline else "invalid"
-    except (PersonalKeyUnavailable, UnicodeError):
+
+        now = loop.time()
+        if not isfinite(deadline) or not isfinite(now):
+            return "unavailable"
+        return deadline if now < deadline else "invalid"
+    except (PersonalKeyUnavailable, pyjwt.InvalidKeyError):
         return "setup"
     except _OPERATION_ERRORS:
+        return "unavailable"
+    except (ValueError, RuntimeError, OverflowError):
         return "unavailable"
