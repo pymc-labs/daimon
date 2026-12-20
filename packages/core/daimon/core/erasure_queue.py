@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import structlog
-from daimon.core.db_transient import is_database_io_failure
+from daimon.core.db_transient import database_failure_fields, is_database_io_failure
 from daimon.core.erasure_fanout import exchange_erasure
 from daimon.core.stores import erasure_work
 
@@ -37,7 +37,11 @@ async def sweep_erasure(
     except Exception as error:
         if not is_database_io_failure(error):
             raise
-        log.warning("scheduler.erasure_discovery_failed", reason="store_failed")
+        log.warning(
+            "scheduler.erasure_discovery_failed",
+            reason="store_failed",
+            **database_failure_fields(error),
+        )
         return False
 
     complete = True

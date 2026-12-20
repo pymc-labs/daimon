@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import socket
 import ssl
@@ -9,6 +10,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
+import asyncpg
 import httpx
 import jwt
 import pytest
@@ -1816,28 +1818,109 @@ class _DatabaseRefusal(Exception):
 
 
 @pytest.mark.parametrize(
-    ("phase", "error"),
+    ("phase", "error", "expected"),
     [
-        ("checkout", ConnectionRefusedError(SECRET_TEXT)),
-        ("checkout", PoolTimeoutError(SECRET_TEXT)),
-        ("read", ProgrammingError("SELECT", {}, _DatabaseRefusal("42501"))),
-        ("read", ProgrammingError("SELECT", {}, _DatabaseRefusal("08P01"))),
-        ("read", _DatabaseRefusal("42501")),
-        ("read", _DatabaseRefusal("08P01")),
-        ("close", PendingRollbackError(SECRET_TEXT)),
-    ],
-    ids=[
-        "raw-refusal",
-        "pool-timeout",
-        "wrapped-42501",
-        "wrapped-08P01",
-        "direct-42501",
-        "direct-08P01",
-        "close",
+        pytest.param(
+            "checkout",
+            ConnectionRefusedError(SECRET_TEXT),
+            {"error_type": "ConnectionRefusedError"},
+            id="raw-refusal",
+        ),
+        pytest.param(
+            "checkout",
+            PoolTimeoutError(SECRET_TEXT),
+            {"error_type": "TimeoutError"},
+            id="pool-timeout",
+        ),
+        pytest.param(
+            "read",
+            ProgrammingError("SELECT", {}, _DatabaseRefusal("42501")),
+            {"error_type": "ProgrammingError", "sqlstate": "42501"},
+            id="wrapped-42501",
+        ),
+        pytest.param(
+            "read",
+            ProgrammingError("SELECT", {}, _DatabaseRefusal("08P01")),
+            {"error_type": "ProgrammingError", "sqlstate": "08P01"},
+            id="wrapped-08P01",
+        ),
+        pytest.param(
+            "read",
+            _DatabaseRefusal("42501"),
+            {"error_type": "_DatabaseRefusal", "sqlstate": "42501"},
+            id="direct-42501",
+        ),
+        pytest.param(
+            "read",
+            _DatabaseRefusal("08P01"),
+            {"error_type": "_DatabaseRefusal", "sqlstate": "08P01"},
+            id="direct-08P01",
+        ),
+        pytest.param(
+            "close",
+            PendingRollbackError(SECRET_TEXT),
+            {"error_type": "PendingRollbackError"},
+            id="close",
+        ),
+        pytest.param(
+            "checkout",
+            PermissionError(errno.EACCES, SECRET_TEXT, "/private/ca.pem"),
+            {"error_type": "PermissionError", "errno": errno.EACCES},
+            id="permission",
+        ),
+        pytest.param(
+            "checkout",
+            FileNotFoundError(errno.ENOENT, SECRET_TEXT, "/private/ca.pem"),
+            {"error_type": "FileNotFoundError", "errno": errno.ENOENT},
+            id="missing-file",
+        ),
+        pytest.param(
+            "read",
+            OSError(SECRET_TEXT),
+            {"error_type": "OSError"},
+            id="unclassified",
+        ),
+        pytest.param(
+            "read",
+            OSError(
+                "Multiple exceptions: "
+                f"[Errno {errno.ECONNREFUSED}] Connect call failed ('192.0.2.1', 5432), "
+                f"[Errno {errno.EACCES}] Permission denied"
+            ),
+            {"error_type": "OSError"},
+            id="mixed-refusal",
+        ),
+        pytest.param(
+            "read",
+            ssl.SSLCertVerificationError(SECRET_TEXT),
+            {"error_type": "SSLCertVerificationError"},
+            id="certificate",
+        ),
+        pytest.param(
+            "read",
+            asyncpg.InterfaceError(SECRET_TEXT),
+            {"error_type": "InterfaceError"},
+            id="interface",
+        ),
+        pytest.param(
+            "read",
+            asyncpg.TargetServerAttributeNotMatched(SECRET_TEXT),
+            {"error_type": "TargetServerAttributeNotMatched"},
+            id="no-primary",
+        ),
+        pytest.param(
+            "close",
+            ExceptionGroup(SECRET_TEXT, [OSError(), TimeoutError()]),
+            {
+                "error_type": "ExceptionGroup",
+                "members": [{"error_type": "OSError"}, {"error_type": "TimeoutError"}],
+            },
+            id="group",
+        ),
     ],
 )
 async def test_pass_discovery_failure_sends_nothing_and_recovers(
-    sessions, pending, key, wire, phase, error
+    sessions, pending, key, wire, phase, error, expected
 ) -> None:
     class FailingSession(AsyncSession):
         async def execute(self, *args, **kwargs):
@@ -1869,8 +1952,13 @@ async def test_pass_discovery_failure_sends_nothing_and_recovers(
             "event": "scheduler.erasure_discovery_failed",
             "reason": "store_failed",
             "log_level": "warning",
+            **expected,
         }
     ]
+    assert SECRET_TEXT not in repr(logs)
+    assert "/private/ca.pem" not in repr(logs)
+    assert "192.0.2.1" not in repr(logs)
+    assert "Multiple exceptions:" not in repr(logs)
     assert wire.requests == []
     assert await _pending(sessions) == pending
     wire.replies.append(_receiver(_door(key), _ReceiverRecords()))

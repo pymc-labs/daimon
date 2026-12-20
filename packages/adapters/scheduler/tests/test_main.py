@@ -13,6 +13,7 @@ import functools
 import json
 import os
 import signal
+import ssl
 import types
 import unittest.mock
 import uuid
@@ -23,6 +24,7 @@ from types import SimpleNamespace
 from typing import Any, Literal, cast
 
 import anthropic
+import asyncpg
 import httpx
 import pytest
 import structlog.testing
@@ -81,7 +83,7 @@ from daimon.testing.factories import (
     make_platform_principal,
     make_tenant,
 )
-from sqlalchemy import event, text
+from sqlalchemy import event, exc, text
 from sqlalchemy.exc import ProgrammingError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -5622,15 +5624,101 @@ def _programming_error():
     return ProgrammingError("SELECT ...", None, Exception(_SECRET_DB_ERROR))
 
 
-def _assert_discovery_warning(logs):
+def _mixed_refusal():
+    return OSError(
+        "Multiple exceptions: "
+        f"[Errno {errno.ECONNREFUSED}] Connect call failed ('192.0.2.1', 5432), "
+        f"[Errno {errno.EACCES}] Permission denied"
+    )
+
+
+_STORE_FAILURES = [
+    pytest.param(
+        _refusal,
+        {"error_type": "ConnectionRefusedError"},
+        id="refusal",
+    ),
+    pytest.param(
+        _combined_refusal,
+        {"error_type": "OSError"},
+        id="combined-refusal",
+    ),
+    pytest.param(
+        _programming_error,
+        {"error_type": "ProgrammingError"},
+        id="programming",
+    ),
+    pytest.param(
+        lambda: PermissionError(errno.EACCES, _SECRET_DB_ERROR, "/private/ca.pem"),
+        {"error_type": "PermissionError", "errno": errno.EACCES},
+        id="permission",
+    ),
+    pytest.param(
+        lambda: FileNotFoundError(errno.ENOENT, _SECRET_DB_ERROR, "/private/ca.pem"),
+        {"error_type": "FileNotFoundError", "errno": errno.ENOENT},
+        id="missing-file",
+    ),
+    pytest.param(
+        lambda: OSError(_SECRET_DB_ERROR),
+        {"error_type": "OSError"},
+        id="unclassified",
+    ),
+    pytest.param(
+        _mixed_refusal,
+        {"error_type": "OSError"},
+        id="mixed-refusal",
+    ),
+    pytest.param(
+        lambda: ssl.SSLCertVerificationError(_SECRET_DB_ERROR),
+        {"error_type": "SSLCertVerificationError"},
+        id="certificate",
+    ),
+    pytest.param(
+        lambda: asyncpg.InterfaceError(_SECRET_DB_ERROR),
+        {"error_type": "InterfaceError"},
+        id="interface",
+    ),
+    pytest.param(
+        lambda: asyncpg.TargetServerAttributeNotMatched(_SECRET_DB_ERROR),
+        {"error_type": "TargetServerAttributeNotMatched"},
+        id="no-primary",
+    ),
+    pytest.param(
+        lambda: asyncpg.InsufficientPrivilegeError(_SECRET_DB_ERROR),
+        {"error_type": "InsufficientPrivilegeError", "sqlstate": "42501"},
+        id="database-code",
+    ),
+    pytest.param(
+        lambda: ExceptionGroup(
+            _SECRET_DB_ERROR,
+            [PermissionError(errno.EACCES, _SECRET_DB_ERROR), TimeoutError()],
+        ),
+        {
+            "error_type": "ExceptionGroup",
+            "members": [
+                {"error_type": "PermissionError", "errno": errno.EACCES},
+                {"error_type": "TimeoutError"},
+            ],
+        },
+        id="database-group",
+    ),
+]
+
+
+def _assert_store_redaction(logs):
+    assert _SECRET_DB_ERROR not in repr(logs)
+    assert "192.0.2.1" not in repr(logs)
+    assert "Multiple exceptions:" not in repr(logs)
+    assert "/private/ca.pem" not in repr(logs)
+
+
+def _assert_discovery_warning(logs, expected):
     assert [
         entry
         for entry in logs
         if entry["event"] in (_DISCOVERY_WARNING["event"], "scheduler.step.failed")
-    ] == [_DISCOVERY_WARNING]
-    assert _SECRET_DB_ERROR not in repr(logs)
-    assert "192.0.2.1" not in repr(logs)
-    assert "Multiple exceptions:" not in repr(logs)
+    ] == [{**_DISCOVERY_WARNING, **expected}]
+    _assert_store_redaction(logs)
 
 
 @pytest.fixture
@@ -5997,13 +6085,9 @@ async def test_missing_signer_does_not_disable_the_scheduler(
         pytest.param("eligibility", id="failed_eligibility_read_is_not_an_empty_queue"),
     ],
 )
-@pytest.mark.parametrize(
-    "make_error",
-    [_refusal, _combined_refusal],
-    ids=["refusal", "combined-refusal"],
-)
+@pytest.mark.parametrize(("make_error", "expected"), _STORE_FAILURES)
 async def test_receiver_start_failure_is_closed_and_nonzero(
-    receiver_startup, monkeypatch, phase, make_error
+    receiver_startup, monkeypatch, phase, make_error, expected
 ):
     startup = receiver_startup(
         missing=None if phase == "normal-acquire" else "jwt",
@@ -6026,23 +6110,18 @@ async def test_receiver_start_failure_is_closed_and_nonzero(
         "event": "scheduler.erasure_start_failed",
         "reason": "store_failed",
         "log_level": "error",
+        **expected,
     }
     if phase != "normal-acquire":
         report["detail"] = _MISSING_JWT
     assert [entry for entry in logs if entry["event"].startswith("scheduler.")] == [report]
-    assert _SECRET_DB_ERROR not in repr(logs)
-    assert "192.0.2.1" not in repr(logs)
-    assert "Multiple exceptions:" not in repr(logs)
+    _assert_store_redaction(logs)
 
 
 @pytest.mark.parametrize("limited", [False, True], ids=["normal", "limited"])
-@pytest.mark.parametrize(
-    "make_error",
-    [_programming_error, _combined_refusal],
-    ids=["programming", "combined-refusal"],
-)
+@pytest.mark.parametrize(("make_error", "expected"), _STORE_FAILURES)
 async def test_receiver_once_discovery_failure_is_closed_and_nonzero(
-    receiver_startup, monkeypatch, limited, make_error
+    receiver_startup, monkeypatch, limited, make_error, expected
 ):
     startup = receiver_startup(missing="jwt" if limited else None)
     work = await _receiver_work(startup)
@@ -6055,45 +6134,54 @@ async def test_receiver_once_discovery_failure_is_closed_and_nonzero(
     with structlog.testing.capture_logs() as logs:
         assert await startup.run("--once") == 1
 
-    _assert_discovery_warning(logs)
+    _assert_discovery_warning(logs, expected)
     assert await _receiver_state(startup, work) == work
 
 
+@pytest.mark.parametrize("stage", ["startup", "discovery"])
 @pytest.mark.parametrize(
     "error",
     [
         RuntimeError(_SECRET_DB_ERROR),
-        PermissionError(_SECRET_DB_ERROR),
-        FileNotFoundError(_SECRET_DB_ERROR),
-        OSError(_SECRET_DB_ERROR),
-        OSError(
-            "Multiple exceptions: "
-            f"[Errno {errno.ECONNREFUSED}] Connect call failed ('192.0.2.1', 5432), "
-            f"[Errno {errno.EACCES}] Permission denied"
-        ),
+        exc.ArgumentError(_SECRET_DB_ERROR),
+        exc.CompileError(_SECRET_DB_ERROR),
+        exc.InvalidRequestError(_SECRET_DB_ERROR),
+        exc.MissingGreenlet(_SECRET_DB_ERROR),
+        ExceptionGroup("mixed", [OSError(), RuntimeError(_SECRET_DB_ERROR)]),
     ],
-    ids=["runtime", "permission", "missing-file", "unclassified", "mixed-refusal"],
+    ids=["runtime", "argument", "compile", "invalid-request", "greenlet", "mixed"],
 )
-async def test_receiver_discovery_propagates_unrelated_errors(receiver_startup, monkeypatch, error):
+async def test_receiver_discovery_propagates_unrelated_errors(
+    receiver_startup, monkeypatch, stage, error
+):
     startup = receiver_startup(missing="jwt")
 
-    async def unrelated(_session):
+    async def unrelated(*_args):
         raise error
 
-    monkeypatch.setattr(erasure_work, "pending_ids", unrelated)
+    if stage == "startup":
+        monkeypatch.setattr(scheduler_main, "_acquire_advisory_lock", unrelated)
+    else:
+        monkeypatch.setattr(erasure_work, "pending_ids", unrelated)
     monkeypatch.setattr(erasure_fanout, "_exchange", _forbid_receiver_calls)
-    with pytest.raises(type(error)) as raised:
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(BaseException) as raised:
         await startup.run("--once")
+
     assert raised.value is error
+    assert not any(
+        entry["event"]
+        in {
+            "scheduler.erasure_start_failed",
+            "scheduler.erasure_discovery_failed",
+        }
+        for entry in logs
+    )
 
 
-@pytest.mark.parametrize(
-    "make_error",
-    [_refusal, _programming_error, _combined_refusal],
-    ids=["refusal", "programming", "combined-refusal"],
-)
+@pytest.mark.parametrize(("make_error", "expected"), _STORE_FAILURES)
 async def test_receiver_discovery_refusal_does_not_stop_normal_loops(
-    receiver_startup, monkeypatch, make_error
+    receiver_startup, monkeypatch, make_error, expected
 ):
     startup = receiver_startup()
     work = await _receiver_work(startup)
@@ -6129,7 +6217,7 @@ async def test_receiver_discovery_refusal_does_not_stop_normal_loops(
     assert failed.is_set()
     assert ticked.is_set()
     assert requests == [_RECEIVER_BODY]
-    _assert_discovery_warning(logs)
+    _assert_discovery_warning(logs, expected)
     assert (await _receiver_state(startup, work)).op == "erase"
 
 
