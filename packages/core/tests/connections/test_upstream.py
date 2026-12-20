@@ -12,7 +12,6 @@ import httpx
 import pytest
 from daimon.core.config import McpIdentitySettings
 from daimon.core.connections.model import Person
-from daimon.core.connections.personal_route import NotYetRoute
 from daimon.core.connections.upstream import (
     NeedsSignIn,
     Refused,
@@ -60,7 +59,6 @@ def _deps(wire: Wire, sessions: async_sessionmaker[AsyncSession]) -> UpstreamDep
         sessions=sessions,
         fernet=FERNET,
         identity=McpIdentitySettings(),
-        route=NotYetRoute(),
         clock=lambda: NOW,
         resolve=_public,
         wire=httpx.MockTransport(wire),

@@ -17,7 +17,6 @@ from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.config import McpIdentitySettings
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import NOT_YOURS, Deps
-from daimon.core.connections.personal_route import NotYetRoute
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.credential_requests import CredentialRequestKind, mint_request_token
@@ -66,7 +65,6 @@ def _runtime(sessionmaker: async_sessionmaker[AsyncSession], fernet: Any) -> Dis
             sessions=sessionmaker,
             fernet=fernet,
             identity=McpIdentitySettings(),
-            route=NotYetRoute(),
             clock=lambda: datetime.now(UTC),
             wire=httpx.MockTransport(lambda _request: httpx.Response(500)),
         ),

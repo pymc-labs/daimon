@@ -9,7 +9,6 @@ import pytest
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.connections import agents, keys, requests
 from daimon.core.connections.model import NOT_YOURS, RETRY_AFTER, Actor, Done, Refused
-from daimon.core.connections.personal_route import NOT_SET_UP_TEXT
 from daimon.core.github_credentials import decrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import agent_mcp_credentials as credentials
@@ -81,22 +80,10 @@ async def test_sync_gives_an_agent_only_what_the_review_and_changes_setting_allo
     assert _configs(world)[1] == expected
 
 
-async def test_a_door_connection_and_a_harness_agent_are_refused(world: World) -> None:
+async def test_a_harness_agent_is_refused(world: World) -> None:
     conn = await _given(world)
     harness = await agents.give(world.deps, world.admin, conn.id, "sh_agent_1")
     assert harness == Refused("This agent cannot be given connections yet. Choose another agent.")
-
-    async with world.deps.sessions.begin() as session:
-        door = await store.create_connection(
-            session, tenant_id=conn.tenant_id, key="door", name="Door", url="https://d.example.com",
-            sign_in="door", signed_server="records", added_by=world.admin.person.account_id,
-        )  # fmt: skip
-    refused = await agents.give(world.deps, world.admin, door.id, AGENT_ID)
-    assert refused == Refused(NOT_SET_UP_TEXT)
-    async with world.deps.sessions() as session:
-        assert (
-            await store.list_agents(session, tenant_id=conn.tenant_id, connection_id=door.id) == []
-        )
 
 
 async def test_only_the_adder_or_an_admin_gives_a_connection_to_an_agent(world: World) -> None:

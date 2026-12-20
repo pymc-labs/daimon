@@ -250,12 +250,6 @@ async def detail(deps: CallDeps, actor: Actor, connection_id: uuid.UUID) -> Deta
     )
 
 
-def door_offered(deps: CallDeps) -> bool:
-    """Whether the sign-in "Signed by Daimon, with Spaces" is offered to whoever adds a
-    connection: only where personal sign-in is set up."""
-    return deps.upstream.route.ready
-
-
 def signed_servers(deps: CallDeps, actor: Actor) -> tuple[str, ...]:
     """The operator's signed servers this admin may pick for a connection; none for anyone
     else. A server shows only where the operator opened it to direct calls from the admin's
@@ -341,7 +335,6 @@ __all__ = [
     "agent_shares",
     "audience_options",
     "detail",
-    "door_offered",
     "listing",
     "signed_servers",
 ]

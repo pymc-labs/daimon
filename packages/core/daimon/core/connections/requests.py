@@ -23,7 +23,6 @@ from daimon.core.connections import agents, inbox
 from daimon.core.connections.access import shareable_agent
 from daimon.core.connections.model import (
     ADMIN_ONLY,
-    ADMIN_ONLY_SIGN_IN,
     NOT_YOURS,
     Actor,
     Audience,
@@ -39,7 +38,6 @@ from daimon.core.connections.model import (
     manages,
     may_resume,
 )
-from daimon.core.connections.personal_route import NOT_SET_UP_TEXT
 from daimon.core.connections.signing import DirectCallRefused, direct_claims
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
@@ -124,23 +122,20 @@ async def add(
     signed_server: str | None = None,
 ) -> Outcome:
     """Add a connection. Anyone may add one that needs no sign-in, a shared key or a personal
-    sign-in, at a public https address. Only an admin adds a signed or door connection, which
+    sign-in, at a public https address. Only an admin adds a signed connection, which
     names an operator's server and takes its address: any `url` given with it is ignored."""
     if not name.strip():
         return Refused("Give the connection a name.")
-    if sign_in in ADMIN_ONLY_SIGN_IN:
+    if sign_in == "signed":
         if not actor.admin:
             return Refused("Only an admin can add this kind of connection. Ask an admin.")
-        if sign_in == "door" and not deps.door_ready:
-            return Refused(NOT_SET_UP_TEXT)
         entry = next((s for s in deps.identity.servers if s.name == signed_server), None)
         if entry is None:
             return Refused("This server is not set up for connections. Ask whoever runs Daimon.")
-        if sign_in == "signed":
-            try:
-                direct_claims(entry, actor.person)
-            except DirectCallRefused as err:
-                return Refused(str(err))
+        try:
+            direct_claims(entry, actor.person)
+        except DirectCallRefused as err:
+            return Refused(str(err))
         url = entry.url
     else:
         signed_server = None

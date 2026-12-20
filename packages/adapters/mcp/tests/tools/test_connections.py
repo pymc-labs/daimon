@@ -16,7 +16,6 @@ from daimon.adapters.mcp.tools import connections as tool
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import Deps
-from daimon.core.connections.personal_route import NotYetRoute
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT
@@ -76,7 +75,6 @@ async def scene(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> Sc
             sessions=sessions,
             fernet=make_fernet(),
             identity=McpIdentitySettings(),
-            route=NotYetRoute(),
             clock=lambda: NOW,
             wire=httpx.MockTransport(lambda _request: httpx.Response(500)),
         ),
@@ -261,11 +259,6 @@ async def test_a_reviewing_admin_sees_what_each_tool_does(scene: Scene) -> None:
     assert [(t.name, t.description, t.suggested) for t in shown.tools] == [
         ("search", "Find a page.", "read")
     ]
-
-
-def test_the_door_sign_in_is_described_only_where_it_is_offered() -> None:
-    assert "Spaces" not in tool.sign_in_help(door=False)
-    assert "Spaces" in tool.sign_in_help(door=True)
 
 
 async def test_nothing_works_where_connections_are_not_set_up(scene: Scene) -> None:

@@ -35,7 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 TABLES: Final[tuple[str, ...]] = ("connection_shares",)
 """The modelled tables erasure covers here, for the privacy guard (`test_privacy`)."""
 
-SignIn = Literal["none", "key", "person", "signed", "door"]
+SignIn = Literal["none", "key", "person", "signed"]
 Changes = Literal["reads", "ask", "allowed"]
 SkillsMode = Literal["review", "free"]
 ToolKind = Literal["read", "change"]

@@ -1,5 +1,5 @@
 """The one place the deps for using and changing connections are made, so every adapter gets the
-same ones and the stand-in for the personal route is swapped here and nowhere else."""
+same ones."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from cryptography.fernet import MultiFernet
 from daimon.core.config import Settings
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import Deps
-from daimon.core.connections.personal_route import NotYetRoute
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -39,13 +38,12 @@ def build(
 ) -> CallDeps:
     """Deps for one process. Make it once: its listing cache is shared by every request.
     Sign-in links use the MCP server's own root (`app_root_url`, None where none is set)."""
-    mcp, route = settings.mcp, NotYetRoute()
+    mcp = settings.mcp
     return CallDeps(
         upstream=UpstreamDeps(
             sessions=sessions,
             fernet=fernet,
             identity=settings.mcp_identity,
-            route=route,
             clock=clock,
         ),
         tools=ToolsCache(),
@@ -57,7 +55,6 @@ def build(
             identity=settings.mcp_identity,
             public_url=None if mcp.public_url is None else str(mcp.public_url),
             clock=clock,
-            door_ready=route.ready,
         ),
         hub_address=hub_address(settings),
     )

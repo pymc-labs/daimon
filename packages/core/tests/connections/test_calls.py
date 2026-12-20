@@ -33,7 +33,6 @@ from daimon.core.connections.calls import (
     start_sign_in,
 )
 from daimon.core.connections.model import Actor, Deps, Person
-from daimon.core.connections.personal_route import NotYetRoute
 from daimon.core.connections.upstream import NeedsSignIn, Refused, UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.stores import connections as store
@@ -141,7 +140,6 @@ class Scene:
                 sessions=sessions,
                 fernet=make_fernet(),
                 identity=McpIdentitySettings(),
-                route=NotYetRoute(),
                 clock=lambda: NOW,
                 resolve=_public,
                 wire=httpx.MockTransport(server),

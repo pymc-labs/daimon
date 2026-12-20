@@ -95,11 +95,11 @@ def upgrade() -> None:
         sa.UniqueConstraint("tenant_id", "key", name="uq_connections_key"),
         sa.UniqueConstraint("tenant_id", "url", name="uq_connections_url"),
         sa.CheckConstraint("key ~ '^[a-z0-9][a-z0-9-]{0,30}$'", name="ck_connections_key"),
-        _one_of("connections", "sign_in", "'none', 'key', 'person', 'signed', 'door'"),
+        _one_of("connections", "sign_in", "'none', 'key', 'person', 'signed'"),
         _one_of("connections", "changes", "'reads', 'ask', 'allowed'"),
         _one_of("connections", "skills", "'review', 'free'"),
         sa.CheckConstraint(
-            "sign_in NOT IN ('signed', 'door') OR signed_server IS NOT NULL",
+            "sign_in != 'signed' OR signed_server IS NOT NULL",
             name="ck_connections_signed_server",
         ),
     )

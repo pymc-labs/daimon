@@ -75,13 +75,11 @@ _CHOOSE = "Choose who to share with."
 _CALLS_SHOWN = 30
 
 
-def sign_in_help(*, door: bool) -> str:
-    """What each sign-in kind means, for the model: the door kind only where it is set up."""
-    plain = ", ".join(f"{key} ({words.SIGN_IN[key]})" for key in ("none", "key", "person"))
-    admin = f"signed ({words.SIGN_IN['signed']})"
-    if door:
-        admin += f" or door ({words.SIGN_IN['door']})"
-    return f"{plain}, or, for an admin, {admin}."
+#: What each sign-in kind means, for the model.
+SIGN_IN_HELP = (
+    ", ".join(f"{key} ({words.SIGN_IN[key]})" for key in ("none", "key", "person"))
+    + f", or, for an admin, signed ({words.SIGN_IN['signed']})."
+)
 
 
 Handle = Annotated[

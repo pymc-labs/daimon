@@ -14,7 +14,6 @@ SIGN_IN: Final[dict[SignIn, str]] = {
     "key": "Shared key",
     "person": "Each person signs in",
     "signed": "Signed by Daimon",
-    "door": "Signed by Daimon, with Spaces",
 }
 CHANGES: Final = CHANGES_LABEL
 SKILLS: Final[dict[SkillsMode, str]] = {"review": "Wait for review", "free": "Flow freely"}

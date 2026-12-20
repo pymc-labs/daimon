@@ -14,11 +14,11 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools.connections import (
+    SIGN_IN_HELP,
     Handle,
     OriginContext,
     _asker,  # pyright: ignore[reportPrivateUsage]
     _entry,  # pyright: ignore[reportPrivateUsage]
-    sign_in_help,
 )
 from daimon.adapters.mcp.tools.connections import add_connection_impl as add_impl
 from daimon.adapters.mcp.tools.credential_requests import (
@@ -27,7 +27,7 @@ from daimon.adapters.mcp.tools.credential_requests import (
     _require_requestable_platform,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools.setup_target import refuse_helper, require_turn_origin
-from daimon.core.connections import calls, keys, views
+from daimon.core.connections import calls, keys
 from daimon.core.connections.model import SignIn
 from daimon.core.credential_requests import CredentialRequestKind
 from daimon.core.ma_identity import derive_agent_uuid
@@ -38,7 +38,6 @@ from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import Field
 
-_SIGN_IN_FIELD = {door: Field(description=sign_in_help(door=door)) for door in (False, True)}
 _KEY_NEXT = (
     "Next, ask me to set its shared key in your own conversation with me: "
     "the key is typed into a private form."
@@ -162,25 +161,18 @@ async def sign_in_to_connection_impl(
 
 
 def register_connection_form_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
-    door = runtime.connections is not None and views.door_offered(runtime.connections)
-
     @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
     async def add_connection(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         name: str,
-        # A default, not `Annotated`: the help depends on this deployment, known only here.
-        sign_in: SignIn = _SIGN_IN_FIELD[door],
+        sign_in: Annotated[SignIn, Field(description=SIGN_IN_HELP)],
         url: Annotated[
             str | None,
-            Field(
-                description="The server's public https address. Leave it out for signed and door."
-            ),
+            Field(description="The server's public https address. Leave it out for signed."),
         ] = None,
         signed_server: Annotated[
             str | None,
-            Field(
-                description="For signed or door: a name from signed_servers in list_connections."
-            ),
+            Field(description="For signed: a name from signed_servers in list_connections."),
         ] = None,
         origin_context_id: OriginContext = None,
     ) -> str:

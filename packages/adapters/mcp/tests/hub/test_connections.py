@@ -25,7 +25,6 @@ from daimon.core.config import (
 )
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import Deps
-from daimon.core.connections.personal_route import NotYetRoute
 from daimon.core.connections.review import INSTRUCTIONS
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
@@ -199,7 +198,6 @@ class Hub:
                 sessions=self.sm,
                 fernet=FERNET,
                 identity=McpIdentitySettings(),
-                route=NotYetRoute(),
                 resolve=_public,
                 wire=httpx.MockTransport(self.server),
             ),

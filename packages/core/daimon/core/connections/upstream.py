@@ -11,7 +11,6 @@ it again, except that a connection of another workspace is never dialled.
 | key | the connection's, public https, pinned | the connection's key |
 | person | the connection's, public https, pinned | this person's own token for this connection |
 | signed | the operator entry's | a token signed for this person, fresh per request |
-| door | the operator entry's, through `PersonalRoute` | the route's |
 
 Addresses members add (none, key, person) never leave public https, and a credential goes only
 to the address it was stored for. A person's token is looked up by workspace, person,
@@ -30,7 +29,6 @@ import httpx
 from cryptography.fernet import MultiFernet
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.connections.model import Person
-from daimon.core.connections.personal_route import NotSetUp, PersonalRoute
 from daimon.core.connections.signing import (
     NO_DIRECT_CALLS,
     DirectCallRefused,
@@ -68,7 +66,6 @@ class UpstreamDeps:
     sessions: async_sessionmaker[AsyncSession]
     fernet: MultiFernet
     identity: McpIdentitySettings
-    route: PersonalRoute
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
     resolve: Resolver = resolve_public_address
     wire: httpx.AsyncBaseTransport | None = None
@@ -100,12 +97,7 @@ class _Signed:
     server: SignedIdentityServer
 
 
-@dataclass(frozen=True, slots=True)
-class _Door:
-    server: SignedIdentityServer
-
-
-Plan = _Public | _Signed | _Door
+Plan = _Public | _Signed
 """How one person reaches one connection, once the sign-in rules have been applied."""
 
 
@@ -142,12 +134,7 @@ async def plan_upstream(
                 return _Public(token) if isinstance(token, str) else token
             case "signed":
                 server = _operator_server(deps.identity, conn)
-                allowed = await deps.route.spaces_servers(deps.sessions, person, now=deps.clock())
-                if allowed is not None and server.name not in allowed:
-                    raise DirectCallRefused(NO_DIRECT_CALLS)
                 return _Signed(server)
-            case "door":
-                return _Door(_operator_server(deps.identity, conn))
             case _ as unreachable:
                 assert_never(unreachable)
     except DirectCallRefused as refusal:
@@ -156,11 +143,11 @@ async def plan_upstream(
 
 def fingerprint(plan: Plan, person: Person) -> str:
     """What stands for the credential of `plan`, to key what is cached for it: the token, or
-    for a signed or door server, the server and person its tokens are made for."""
+    for a signed server, the server and person its tokens are made for."""
     match plan:
         case _Public(token):
             return token or ""
-        case _Signed(server) | _Door(server):
+        case _Signed(server):
             return f"{server.name}:{person.account_id}"
         case _ as unreachable:
             assert_never(unreachable)
@@ -190,7 +177,6 @@ async def open_upstream(
 ) -> McpToolSession | NeedsSignIn | Refused:
     """An initialised session, closed when `stack` closes; or why there is none. `plan` is
     what `plan_upstream` gave, when the caller already has it; `limits` bound each request
-    (a door's route sets its own).
 
     A network failure raises `McpCallError`, as a call on the session would.
     """
@@ -218,15 +204,13 @@ async def open_upstream(
                     clock=deps.clock,
                     wire=deps.wire,
                 )
-            case _Door(server):
-                opened = deps.route.door_session(server, person, now=deps.clock())
         try:
             return await stack.enter_async_context(opened)
         except McpCallError as err:
             if err.kind == "refused" and (refusal := signed_out(conn, err.status)) is not None:
                 return refusal
             raise
-    except (DirectCallRefused, NotSetUp) as refusal:
+    except DirectCallRefused as refusal:
         return Refused(str(refusal))
 
 
@@ -239,8 +223,7 @@ async def open_channel(
     plan: Plan | None = None,
 ) -> Channel | NeedsSignIn | Refused:
     """`open_upstream` for what is read over plain http (skills and knowledge): the same
-    address, pinning, credential and signing, but no tool session is opened. A door
-    connection is refused: its route hands out sessions only."""
+    address, pinning, credential and signing, but no tool session is opened."""
     if plan is None:
         planned = await plan_upstream(deps, person, conn)
         if isinstance(planned, NeedsSignIn | Refused):
@@ -270,12 +253,9 @@ async def open_channel(
                     )
                 )
                 return Channel(http, Endpoint(server.url))
-            case _Door(server):
-                deps.route.door_session(server, person, now=deps.clock())  # raises if not set up
-                return Refused(f"{conn.name} serves no skills or knowledge through this sign-in.")
     except McpCallError:  # the address is not one a member may add
         return Refused(f"{conn.name} is not at an address Daimon may reach.")
-    except (DirectCallRefused, NotSetUp) as refusal:
+    except DirectCallRefused as refusal:
         return Refused(str(refusal))
 
 

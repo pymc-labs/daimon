@@ -249,4 +249,4 @@ async def test_a_share_may_name_a_person_met_in_chat_and_shows_the_name_chat_kno
         listed = (await admin.get(BASE)).json()
     assert [p["name"] for p in options["people"]] == ["Chat Only"], options
     assert shared.json()["person"]["name"] == "Chat Only", shared.text
-    assert (listed["door"], listed["signed_servers"]) == (False, []), "nothing is set up here"
+    assert listed["signed_servers"] == [], "nothing is set up here"

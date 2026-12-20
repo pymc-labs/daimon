@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import replace
-from types import SimpleNamespace
 
 import pytest
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
@@ -173,16 +172,6 @@ async def test_a_missing_sign_in_is_noted_and_an_open_request_and_a_pause_are_sh
     assert signed_out.note == "Sign in to Docs first." and not signed_out.can_resume
     assert paused.note is not None and "paused" in paused.note, "the refusal is told in words"
     assert paused.can_resume and paused.entry.status == "paused"
-
-
-async def test_the_door_sign_in_is_offered_only_where_personal_sign_in_is_set_up(
-    scene: Scene,
-) -> None:
-    assert not views.door_offered(scene.deps), "a deployment with no personal sign-in offers none"
-    ready = SimpleNamespace(ready=True)
-    assert views.door_offered(
-        replace(scene.deps, upstream=replace(scene.deps.upstream, route=ready))
-    )  # pyright: ignore[reportArgumentType]
 
 
 async def test_an_admin_is_offered_the_signed_servers_open_to_their_workspace(

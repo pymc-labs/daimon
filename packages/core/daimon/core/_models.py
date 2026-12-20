@@ -8283,9 +8283,9 @@ for _statement in _workflow_ledger_guard.INSTALL:
 class Connection(Base):
     """An outside server that people in a workspace reach through Daimon, carrying tools,
     skills and knowledge. `sign_in` says how: nothing, a shared key, a person's own
-    sign-in, a signed identity (`signed`) or a door entry (`door`). `key` is the short
+    sign-in or a signed identity (`signed`). `key` is the short
     name people and tools use, and never changes. `signed_server` names the operator entry
-    a `signed` or `door` connection uses. `reviewed` is set once an admin decided a tool of
+    a `signed` connection uses. `reviewed` is set once an admin decided a tool of
     it or it was first shared: a later share approves no tool. Erasure only clears who added
     it."""
 
@@ -8294,11 +8294,11 @@ class Connection(Base):
         UniqueConstraint("tenant_id", "key", name="uq_connections_key"),
         UniqueConstraint("tenant_id", "url", name="uq_connections_url"),
         CheckConstraint("key ~ '^[a-z0-9][a-z0-9-]{0,30}$'", name="ck_connections_key"),
-        _one_of("sign_in", ("none", "key", "person", "signed", "door"), "connections"),
+        _one_of("sign_in", ("none", "key", "person", "signed"), "connections"),
         _one_of("changes", ("reads", "ask", "allowed"), "connections"),
         _one_of("skills", ("review", "free"), "connections"),
         CheckConstraint(
-            "sign_in NOT IN ('signed', 'door') OR signed_server IS NOT NULL",
+            "sign_in != 'signed' OR signed_server IS NOT NULL",
             name="ck_connections_signed_server",
         ),
     )

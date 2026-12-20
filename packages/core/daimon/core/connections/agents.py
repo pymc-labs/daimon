@@ -10,7 +10,6 @@ setting, and a paused connection has every tool off. The decisions that change i
 | none, person | the connection's address (a person signs the agent in as for any server) |
 | key | the connection's address, and its saved key, copied to the agent |
 | signed | the operator entry's address for agents, only when the entry already allows the agent |
-| door | nothing: refused until personal sign-in is set up |
 
 An agent kept by Daimon's own harness is refused: its relay reads only one setting for a whole
 server, so it would let the tools that are off run.
@@ -49,7 +48,6 @@ from daimon.core.connections.model import (
     manages,
     tool_permission,
 )
-from daimon.core.connections.personal_route import NOT_SET_UP_TEXT
 from daimon.core.connections.review import INSTRUCTIONS
 from daimon.core.github_credentials import decrypt_token
 from daimon.core.ma import update_agent_with_version_retry
@@ -127,8 +125,6 @@ async def address_for(deps: Deps, conn: ConnectionRow, agent_id: str) -> str | R
     match conn.sign_in:
         case "none" | "key" | "person":
             return conn.url
-        case "door":
-            return Refused(NOT_SET_UP_TEXT)
         case "signed":
             agent = await retrieve_agent(
                 deps.client,

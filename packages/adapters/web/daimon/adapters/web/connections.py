@@ -136,7 +136,6 @@ class Listing(BaseModel):
     connections: list[Row]
     pending: int
     signed_servers: list[str]
-    door: bool
     hub_address: str | None
 
 
@@ -459,7 +458,6 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             connections=[known.row(e) for e in entries],
             pending=pending,
             signed_servers=list(views.signed_servers(call_deps, actor)),
-            door=views.door_offered(call_deps),
             hub_address=call_deps.hub_address,
         )
 

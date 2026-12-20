@@ -10,7 +10,6 @@ import pytest
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.connections import agents, inbox, requests, views
 from daimon.core.connections.model import Actor, Decided, Deps, Done, Refused, Waiting
-from daimon.core.connections.personal_route import NOT_SET_UP_TEXT
 from daimon.core.connections.review import digest, note_listing
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
@@ -275,7 +274,7 @@ async def test_an_admin_is_not_offered_a_share_of_an_agent(world: World) -> None
         assert await store.list_shares(session, tenant_id=world.tenant_id) == []
 
 
-async def test_a_member_cannot_add_a_signed_or_door_connection(world: World) -> None:
+async def test_a_member_cannot_add_a_signed_connection(world: World) -> None:
     entry = SignedIdentityServer(
         name="records",
         url="https://records.example.com/mcp",
@@ -284,15 +283,10 @@ async def test_a_member_cannot_add_a_signed_or_door_connection(world: World) -> 
         direct_calls=True,
     )
     deps = dataclasses.replace(world.deps, identity=McpIdentitySettings(servers=[entry]))
-    door = await requests.add(
-        deps, world.admin, name="Records", url="", sign_in="door", signed_server="records"
+    outcome = await requests.add(
+        deps, world.member, name="Records", url="", sign_in="signed", signed_server="records"
     )
-    assert door == Refused(NOT_SET_UP_TEXT), "a door connection waits for personal sign-in"
-    for sign_in in ("signed", "door"):
-        outcome = await requests.add(
-            deps, world.member, name="Records", url="", sign_in=sign_in, signed_server="records"
-        )
-        assert isinstance(outcome, Refused) and "Ask an admin" in outcome.text
+    assert isinstance(outcome, Refused) and "Ask an admin" in outcome.text
     plain = await requests.add(
         deps, world.member, name="Plain", url="http://docs.example.com", sign_in="none"
     )

@@ -14,7 +14,6 @@ import jwt
 import pytest
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.connections.model import Person
-from daimon.core.connections.personal_route import NotYetRoute
 from daimon.core.connections.signing import NIL_AGENT, NO_DIRECT_CALLS, SignedTransport
 from daimon.core.connections.upstream import Refused, UpstreamDeps, open_upstream
 from daimon.core.mcp_identity import (
@@ -109,7 +108,6 @@ def _deps(
     operator: Operator,
     *servers: SignedIdentityServer,
     key: bool = True,
-    route: NotYetRoute | None = None,
 ) -> UpstreamDeps:
     return UpstreamDeps(
         sessions=async_sessionmaker[AsyncSession](),
@@ -117,7 +115,6 @@ def _deps(
         identity=McpIdentitySettings(
             signing_key=SecretStr(encode_seed(KEY)) if key else None, servers=list(servers)
         ),
-        route=route or NotYetRoute(),
         clock=lambda: NOW,
         wire=httpx.MockTransport(operator),
     )
@@ -148,19 +145,15 @@ async def test_a_direct_call_is_signed_for_the_person_and_fresh_on_every_request
 
 @pytest.mark.parametrize(
     "case",
-    ["opt_out", "other_workspace", "bearer_entry", "no_key", "unknown_entry", "spaces_exclude"],
+    ["opt_out", "other_workspace", "bearer_entry", "no_key", "unknown_entry"],
 )
 async def test_a_direct_call_is_refused_and_nothing_is_sent_unless_the_operator_allows_it(
     case: str,
 ) -> None:
-    class Narrow(NotYetRoute):
-        async def spaces_servers(self, *_: object, **__: object) -> frozenset[str]:
-            return frozenset({"other"})
-
     operator = Operator()
     server = _server()
     conn = _conn()
-    key, route = True, None
+    key = True
     if case == "opt_out":
         server = _server(direct_calls=False)
     elif case == "other_workspace":
@@ -175,11 +168,9 @@ async def test_a_direct_call_is_refused_and_nothing_is_sent_unless_the_operator_
         )
     elif case == "no_key":
         key = False
-    elif case == "unknown_entry":
-        conn = _conn("missing")
     else:
-        route = Narrow()
-    deps = _deps(operator, server, key=key, route=route)
+        conn = _conn("missing")
+    deps = _deps(operator, server, key=key)
     async with AsyncExitStack() as stack:
         refused = await open_upstream(deps, PERSON, conn, stack=stack)
     assert refused == Refused(NO_DIRECT_CALLS), case

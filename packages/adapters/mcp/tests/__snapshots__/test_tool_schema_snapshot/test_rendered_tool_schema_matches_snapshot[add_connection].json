@@ -28,8 +28,7 @@
           "none",
           "key",
           "person",
-          "signed",
-          "door"
+          "signed"
         ],
         "type": "string"
       },
@@ -43,7 +42,7 @@
           }
         ],
         "default": null,
-        "description": "For signed or door: a name from signed_servers in list_connections."
+        "description": "For signed: a name from signed_servers in list_connections."
       },
       "url": {
         "anyOf": [
@@ -55,7 +54,7 @@
           }
         ],
         "default": null,
-        "description": "The server's public https address. Leave it out for signed and door."
+        "description": "The server's public https address. Leave it out for signed."
       }
     },
     "required": [

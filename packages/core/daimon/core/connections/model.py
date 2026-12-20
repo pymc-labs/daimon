@@ -29,9 +29,6 @@ from daimon.core.stores.connections import (
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-#: Sign-in kinds only an admin may add: they reach servers an operator named.
-ADMIN_ONLY_SIGN_IN: Final[frozenset[SignIn]] = frozenset({"signed", "door"})
-
 #: How long what could not go out yet (a card, an answer, an agent update) waits before it is
 #: tried again.
 RETRY_AFTER: Final = timedelta(minutes=10)
@@ -73,8 +70,7 @@ class Actor:
 @dataclass(frozen=True, slots=True)
 class Deps:
     """What the rules that change a connection use: the database, the model client that
-    holds agents, the key that seals saved keys, the operator's servers, the clock, and
-    whether personal sign-in is set up (`door_ready`)."""
+    holds agents, the key that seals saved keys, the operator's servers and the clock."""
 
     sessions: async_sessionmaker[AsyncSession]
     client: AsyncAnthropic
@@ -82,7 +78,6 @@ class Deps:
     identity: McpIdentitySettings
     public_url: str | None
     clock: Callable[[], datetime]
-    door_ready: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,7 +185,6 @@ def tool_permission(changes: Changes, kind: ToolKind) -> Permission:
 
 __all__ = [
     "ADMIN_ONLY",
-    "ADMIN_ONLY_SIGN_IN",
     "Actor",
     "Audience",
     "Changes",
