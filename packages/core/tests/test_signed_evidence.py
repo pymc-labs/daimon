@@ -674,6 +674,18 @@ async def test_legacy_or_fabricated_scan_facts_never_qualify(certified_room, ver
             digest=digest,
         )
 
+    if version == 2:
+        relabeled = {**old, "v": 3}
+        projected = ScanFacts(relabeled["categories"], tuple(relabeled["preview_features"]))
+        canonical = signed_contents(room.raw, room.rows, bot_user_id=BOT, scan_facts=projected)
+        v3_digest = sha256(canonical).digest()
+        assert v3_digest == candidate.proof.contents_sha256
+        await install(relabeled, v3_digest)
+        async with room.outer(4) as outer:
+            result = await confirm_signed_evidence(outer, candidate=candidate)
+        assert result == EvidenceRefused("synchronizing")
+        assert await room.read() == EvidenceRefused("invalid")
+
     await install(old, old_digest)
     assert await room.read() == EvidenceRefused("invalid")
     async with room.sessions.begin() as writer:
@@ -1281,6 +1293,8 @@ async def test_exact_public_destination(
         assert await room.read() == EvidenceRefused(reason), (
             "incompatible raw facts cannot be certified"
         )
+        await room.publish(_channel(raw, THREAD, type=10), rows)
+        assert await room.read() == EvidenceRefused("not_public")
         return
     elif case == "different raw parent":
         raw = _channel(raw, THREAD, parent_id=SMALL)
@@ -1527,6 +1541,8 @@ async def test_spaces_switch_and_attachment(
     if reason is None:
         assert isinstance(result, EvidenceCandidate), result
         assert SignedViewer(OTHER, (TEAM,)) in result.facts.viewers
+        await _stored_change(room, internal_role_ids=["91"])
+        assert await room.read() == EvidenceRefused("not_internal")
     else:
         assert result == EvidenceRefused(reason)
 

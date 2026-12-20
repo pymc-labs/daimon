@@ -362,6 +362,13 @@ def test_scan_facts_codec_requires_the_complete_v3_object(snapshot):
         None,
         [],
         {"v": 3, "categories": {}, "preview_features": [], "unknown_threads": []},
+        {
+            **stored_object,
+            "category_nsfw": {"100": False},
+            "room_nsfw": {"20": False},
+            "unknown_threads": [],
+            "nsfw_level": 0,
+        },
     ):
         with pytest.raises(ValueError):
             contents.decode_scan_facts(invalid, raw=raw)
