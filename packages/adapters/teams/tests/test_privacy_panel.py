@@ -200,7 +200,8 @@ def _running(
     doors: tuple[DoorServer, ...] = (),
 ) -> AbstractAsyncContextManager[TeamsHttpService]:
     runtime = build_teams_runtime(
-        db_factory, anthropic=build_fake_anthropic(make_fake_ma_handler())
+        db_factory,
+        anthropic=build_fake_anthropic(make_fake_ma_handler()).with_options(max_retries=0),
     )
     runtime.settings.privacy_policy_url = HttpUrl(POLICY_URL)
     runtime.settings.mcp_identity.doors = doors
@@ -653,7 +654,10 @@ async def test_background_delete_preserves_pause_faults_and_delivery(
     case: str,
     error: BaseException | None,
 ) -> None:
-    runtime = build_teams_runtime(db_session_factory)
+    runtime = build_teams_runtime(
+        db_session_factory,
+        anthropic=build_fake_anthropic(make_fake_ma_handler()).with_options(max_retries=0),
+    )
     runtime.settings.privacy.delete_enabled = case != "pause"
     panel = panel_module.PrivacyPanel(runtime, spawn=MagicMock())
     ctx = MagicMock()
