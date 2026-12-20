@@ -13,7 +13,7 @@ from contextlib import (
 )
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Literal, cast
+from typing import Literal, Never, Protocol, cast
 from uuid import UUID
 
 import structlog
@@ -27,8 +27,20 @@ from daimon.core.session_fence_retry import FenceUnavailable, retry_fences
 from daimon.core.session_preparation_gate import pool_headroom
 from daimon.core.stores import UnflushedReadState, mux_state
 from daimon.core.stores.access_policy import lock_policy_writes_shared_once
-from daimon.core.stores.domain import ReadStamp, ThreadSessionRow, TurnOriginRow
-from daimon.core.stores.identity import lock_platform_principal
+from daimon.core.stores.accounts import get_account_with_tenant
+from daimon.core.stores.domain import (
+    PlatformPrincipalRow,
+    ReadStamp,
+    Role,
+    ThreadSessionRow,
+    TurnOriginRow,
+)
+from daimon.core.stores.external_ids import personal_email
+from daimon.core.stores.identity import (
+    PersonalIdentity,
+    lock_personal_identity,
+    lock_platform_principal,
+)
 from daimon.core.stores.mux_erasure import fence_writers
 from daimon.core.stores.thread_sessions import lock_execution_tenant, read_execution_mapping
 from daimon.core.stores.turn_origins import lock_origin_grant, read_execution_origin, read_stamp_in
@@ -39,7 +51,7 @@ from mux.errors import ScopeViolation
 from mux.profiles.anthropic import MANAGED_AGENTS
 from mux.state.lease import Lease, Slot
 from pydantic import ValidationError
-from sqlalchemy import text
+from sqlalchemy import Connection, event, text
 from sqlalchemy.exc import DBAPIError, MultipleResultsFound, NoResultFound
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
@@ -50,6 +62,7 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
 )
 from sqlalchemy.pool import PoolProxiedConnection, StaticPool
+from sqlalchemy.util import greenlet_spawn
 
 type Sessions = async_sessionmaker[AsyncSession]
 type Phase = Literal["dispatch", "release"]
@@ -113,6 +126,26 @@ class LockedExecution:
     facts: ExecutionFacts
     snapshot: Callable[[], AbstractAsyncContextManager[AsyncSession]]
     recheck: Callable[[], Awaitable[ExecutionFacts]]
+
+
+@dataclass(frozen=True, slots=True)
+class PersonalSnapshot:
+    """Materialized facts for the bound account, read inside one snapshot."""
+
+    role: Callable[[], Awaitable[Role]]
+    email: Callable[[], Awaitable[str | None]]
+
+
+@dataclass(frozen=True, slots=True)
+class LockedPersonalRead:
+    """Use in the owning task. Release results only after successful outer exit.
+
+    Keep sessions, statements, cursors and session-taking callbacks private.
+    Chat retains its full sessions and cooperative SQL and commit guards.
+    """
+
+    lock_identity: Callable[[PersonalIdentity], Awaitable[None]]
+    snapshot: Callable[[], AbstractAsyncContextManager[PersonalSnapshot]]
 
 
 @contextmanager
@@ -429,15 +462,29 @@ async def _begin(db: AsyncSession, conn: AsyncConnection, statement: str) -> _Ow
     return owned
 
 
-@dataclass
-class _SnapshotControl:
-    state: Literal["unused", "entered", "closed", "failed", "retired"] = "unused"
+class _Driver(Protocol):
+    def is_closed(self) -> bool: ...
+    def is_in_transaction(self) -> bool: ...
+    def terminate(self) -> None: ...
+
+
+class _ReservedConnection(Connection):
+    # Both AsyncConnection.close and run_sync can reach this method.
+    disposer: asyncio.Task[object] | None = None
+
+    def close(self) -> None:
+        if not self.closed and (
+            self.disposer is None or asyncio.current_task() is not self.disposer
+        ):
+            raise ExecutionRefused("invalid")
+        super().close()
 
 
 @dataclass
 class _Side:
     conn: AsyncConnection
-    proxy: PoolProxiedConnection | None = None
+    sync: _ReservedConnection
+    proxy: PoolProxiedConnection
     db: AsyncSession | None = None
     ending: asyncio.Task[None] | None = None
 
@@ -451,35 +498,59 @@ class _Side:
         return self.ending
 
     def returned(self) -> bool:
-        return bool(
-            (self.conn.closed or self.conn.invalidated)
-            and (self.proxy is None or not self.proxy.is_valid)
+        return self.sync.closed and not self.proxy.is_valid
+
+    def clean(self) -> bool:
+        # A failed commit can leave an inactive root. A failed rollback can
+        # remove the root and leave only driver state. Fail closed on drift.
+        if (
+            self.sync.closed
+            or self.sync.get_transaction() is not None
+            or self.sync.get_nested_transaction() is not None
+        ):
+            return False
+        raw = cast(_Driver | None, self.proxy.driver_connection)
+        adapter = self.proxy.dbapi_connection
+        return (
+            raw is not None
+            and not raw.is_closed()
+            and not raw.is_in_transaction()
+            and getattr(raw, "_top_xact", True) is None
+            and getattr(adapter, "_started", True) is False
+            and getattr(adapter, "_transaction", True) is None
         )
 
     async def discard(self) -> None:
-        if not self.conn.closed and not self.conn.invalidated:
+        if self.sync.closed:
+            return
+        raw = cast(_Driver | None, self.proxy.driver_connection)
+        if raw is not None and not raw.is_closed():
+            raw.terminate()
+        try:
             await self.conn.invalidate()
-        if not self.conn.closed:
-            await self.conn.close()
+        except asyncio.CancelledError:
+            # The driver is dead. Finish interrupted pool bookkeeping
+            # outside a greenlet, without another graceful close.
+            if not self.sync.closed:
+                self.sync.invalidate()
+            raise
+        await self.conn.close()
 
     async def dispose(self, deadline: float, errors: list[BaseException]) -> bool:
+        self.sync.disposer = asyncio.current_task()
         try:
-            await self.end()
-        except (Exception, asyncio.CancelledError) as error:
-            errors.append(error)
-            await self.discard()
-            return False
-        if asyncio.get_running_loop().time() >= deadline:
-            await self.discard()
-            return False
-        try:
-            await self.conn.close()
-        except (Exception, asyncio.CancelledError) as error:
-            errors.append(error)
+            try:
+                await self.end()
+                if asyncio.get_running_loop().time() < deadline and self.clean():
+                    await self.conn.close()
+                    return self.returned()
+            except (Exception, asyncio.CancelledError) as error:
+                errors.append(error)
             if not self.returned():
                 await self.discard()
             return False
-        return self.returned()
+        finally:
+            self.sync.disposer = None
 
 
 @dataclass
@@ -491,15 +562,14 @@ class _Attempt:
     failures: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
 
     async def checkout(self, engine: AsyncEngine) -> _Side:
-        side = _Side(await engine.connect())
+        # A replacement checkout would not own the original locks.
+        sync = await greenlet_spawn(
+            _ReservedConnection, engine.sync_engine, _allow_revalidate=False
+        )
+        side = _Side(AsyncConnection(engine, sync), sync, sync.connection)
         self.sides.append(side)
-        side.proxy = await side.conn.get_raw_connection()
         adapter = side.proxy.dbapi_connection
-        if (
-            adapter is None
-            or side.conn.in_transaction()
-            or engine.dialect.detect_autocommit_setting(adapter)
-        ):
+        if adapter is None or not side.clean() or engine.dialect.detect_autocommit_setting(adapter):
             raise ExecutionRefused("unavailable")
         return side
 
@@ -517,7 +587,7 @@ class _Attempt:
                 raise error
             # dispose observes this same task and reports the failure once.
             raise ExecutionRefused("unavailable") from None
-        if loop.time() >= self.deadline:
+        if loop.time() >= self.deadline or not side.clean():
             raise ExecutionRefused("unavailable")
 
     async def dispose(self) -> bool:
@@ -594,17 +664,125 @@ async def _finish(attempt: _Attempt, original: BaseException | None = None) -> N
         raise ExecutionRefused("unavailable")
 
 
+@dataclass
+class _ProtectedTransaction:
+    attempt: _Attempt
+    original: _OwnedTransaction
+    inner: AsyncSession
+    snapshot_side: _Side
+    owner: asyncio.Task[object] | None = field(default_factory=asyncio.current_task)
+    state: Literal["unused", "entered", "closed", "failed", "retired"] = "unused"
+
+    def refuse_use(self) -> Never:
+        if self.state != "retired":
+            self.state = "failed"
+        raise ExecutionRefused("invalid")
+
+    def require_owner(self) -> None:
+        if self.owner is None or asyncio.current_task() is not self.owner:
+            self.refuse_use()
+
+    def guard_connections(self) -> None:
+        snapshot = self.snapshot_side.sync
+        blocked = False
+
+        def guard(target: object, *_args: object) -> None:
+            nonlocal blocked
+            if (
+                blocked
+                or self.owner is None
+                or asyncio.current_task() is not self.owner
+                or self.state == "retired"
+                or (
+                    (target is snapshot or target is self.inner.sync_session)
+                    and self.snapshot_side.ending is not None
+                )
+            ):
+                blocked = True
+                self.refuse_use()
+
+        # Refuse before a session can flush, and cover direct root commits.
+        for side in self.attempt.sides:
+            assert side.db is not None
+            for target, name in (
+                (side.sync, "before_cursor_execute"),
+                (side.sync, "commit"),
+                (side.db.sync_session, "before_commit"),
+            ):
+                event.listen(target, name, guard)
+                self.attempt.permit.callback(event.remove, target, name, guard)
+
+    def require_snapshot(self) -> None:
+        self.require_owner()
+        if self.state != "closed":
+            self.refuse_use()
+
+    async def commit(self) -> None:
+        self.require_snapshot()
+        self.original.check()
+        await self.original.db.commit()
+
+    @asynccontextmanager
+    async def snapshot(self) -> AsyncIterator[AsyncSession]:
+        self.require_owner()
+        if self.state != "unused":
+            self.refuse_use()
+        self.state = "entered"
+        try:
+            self.original.check()
+            with _execution_errors():
+                tx = await _begin(
+                    self.inner,
+                    self.snapshot_side.conn,
+                    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+                )
+            yield self.inner
+            # The outer context can retire a snapshot while it is yielded.
+            if self.state == "retired":  # pyright: ignore[reportUnnecessaryComparison]
+                return
+            self.require_owner()
+            tx.check()
+            with _execution_errors():
+                try:
+                    await self.inner.execute(text("SELECT 1"))
+                except DBAPIError as error:
+                    if getattr(error.orig, "sqlstate", None) == "25P02":
+                        _log.warning(
+                            "door_execution.snapshot_aborted",
+                            **database_failure_fields(error),
+                        )
+                        raise ExecutionRefused("invalid") from None
+                    raise
+            tx.check()
+            await self.attempt.wait_for_end(self.snapshot_side)
+            self.original.check()
+            if self.snapshot_side.conn.in_transaction() or self.state != "entered":
+                raise ExecutionRefused("invalid")
+            self.state = "closed"
+        except BaseException:
+            if self.state != "retired":  # pyright: ignore[reportUnnecessaryComparison]
+                self.state = "failed"
+                self.snapshot_side.end()
+            raise
+
+
 @asynccontextmanager
-async def locked_execution(
-    sessions: Sessions, *, pin: ExecutionPin, principal_id: UUID, phase: Phase, deadline: float
-) -> AsyncIterator[LockedExecution]:
-    if phase not in ("dispatch", "release") or not math.isfinite(deadline):
+async def _protected_transaction[T](
+    sessions: Sessions,
+    *,
+    tenant_id: UUID,
+    account_id: UUID,
+    principal_id: UUID,
+    deadline: float,
+    acquire_context: Callable[[AsyncSession, PlatformPrincipalRow], Awaitable[T]],
+) -> AsyncIterator[tuple[_ProtectedTransaction, T]]:
+    if not math.isfinite(deadline):
         raise ExecutionRefused("invalid")
 
     loop = asyncio.get_running_loop()
     timeout = asyncio.timeout_at(deadline)
 
-    async def acquire() -> tuple[_Attempt, LockedExecution, _SnapshotControl, _OwnedTransaction]:
+    async def acquire() -> tuple[_ProtectedTransaction, T]:
         attempt = _Attempt(deadline)
         try:
             with _execution_errors():
@@ -624,9 +802,7 @@ async def locked_execution(
                 a = await attempt.checkout(engine)
                 b = await attempt.checkout(engine)
                 if (
-                    a.proxy is None
-                    or b.proxy is None
-                    or a.proxy.dbapi_connection is None
+                    a.proxy.dbapi_connection is None
                     or b.proxy.dbapi_connection is None
                     or a.proxy.dbapi_connection is b.proxy.dbapi_connection
                 ):
@@ -651,16 +827,14 @@ async def locked_execution(
                     outer, a.conn, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE"
                 )
                 try:
-                    await fence_writers(
-                        outer, str(pin.account_id), principal_ids=(str(principal_id),)
-                    )
+                    await fence_writers(outer, str(account_id), principal_ids=(str(principal_id),))
                 except ScopeViolation:
                     raise ExecutionRefused("changed") from None
 
-            await lock_policy_writes_shared_once(outer, tenant_id=pin.tenant_id)
+            await lock_policy_writes_shared_once(outer, tenant_id=tenant_id)
             with _execution_errors():
                 try:
-                    await lock_execution_tenant(outer, tenant_id=pin.tenant_id)
+                    await lock_execution_tenant(outer, tenant_id=tenant_id)
                 except NoResultFound:
                     raise ExecutionRefused("changed") from None
                 principal = await lock_platform_principal(outer, principal_id=principal_id)
@@ -670,65 +844,11 @@ async def locked_execution(
                     principal.platform,
                     principal.account_id,
                     principal.foreign_home_id,
-                ) != (principal_id, pin.tenant_id, "discord", pin.account_id, None):
+                ) != (principal_id, tenant_id, "discord", account_id, None):
                     raise ExecutionRefused("changed")
 
-            facts = await _compare_execution(outer, pin, lock=phase)
-            owner = asyncio.current_task()
-            control = _SnapshotControl()
-
-            async def recheck() -> ExecutionFacts:
-                if asyncio.current_task() is not owner or control.state in ("failed", "retired"):
-                    raise ExecutionRefused("invalid")
-                original.check()
-                with _execution_errors():
-                    fresh = await _compare_execution(outer, pin)
-                original.check()
-                return fresh
-
-            @asynccontextmanager
-            async def snapshot() -> AsyncIterator[AsyncSession]:
-                if asyncio.current_task() is not owner or control.state != "unused":
-                    if control.state != "retired":
-                        control.state = "failed"
-                    raise ExecutionRefused("invalid")
-                control.state = "entered"
-                try:
-                    original.check()
-                    with _execution_errors():
-                        tx = await _begin(
-                            inner,
-                            b.conn,
-                            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
-                        )
-                    yield inner
-                    # The outer context can retire a snapshot while it is yielded.
-                    if control.state == "retired":  # pyright: ignore[reportUnnecessaryComparison]
-                        return
-                    tx.check()
-                    with _execution_errors():
-                        try:
-                            await inner.execute(text("SELECT 1"))
-                        except DBAPIError as error:
-                            if getattr(error.orig, "sqlstate", None) == "25P02":
-                                _log.warning(
-                                    "door_execution.snapshot_aborted",
-                                    **database_failure_fields(error),
-                                )
-                                raise ExecutionRefused("invalid") from None
-                            raise
-                    tx.check()
-                    await attempt.wait_for_end(b)
-                    if b.conn.in_transaction() or control.state != "entered":
-                        raise ExecutionRefused("invalid")
-                    control.state = "closed"
-                except BaseException:
-                    if control.state != "retired":  # pyright: ignore[reportUnnecessaryComparison]
-                        control.state = "failed"
-                        b.end()
-                    raise
-
-            return attempt, LockedExecution(outer, facts, snapshot, recheck), control, original
+            context = await acquire_context(outer, principal)
+            return _ProtectedTransaction(attempt, original, inner, b), context
         except BaseException as error:
             if not isinstance(error, FenceUnavailable) and not timeout.expired():
                 timeout.reschedule(None)
@@ -742,53 +862,179 @@ async def locked_execution(
             if loop.time() >= deadline:
                 raise ExecutionRefused("unavailable")
             with _execution_errors():
-                attempt, locked, control, original = await retry_fences(
+                transaction, context = await retry_fences(
                     acquire,
                     busy_error=lambda: ExecutionRefused("unavailable"),
                     label="door_execution",
                 )
             try:
-                yield locked
-                if control.state != "closed":
-                    raise ExecutionRefused("invalid")
-                with _execution_errors():
-                    final = await locked.recheck()
-                    execution_deadline = final.sampled_at + min(
-                        (final.origin.expires_at - final.checked_at).total_seconds(),
-                        (final.lease.expires_at - final.checked_at).total_seconds()
-                        - _LEASE_MARGIN.total_seconds(),
-                    )
-                    if loop.time() >= deadline:
-                        raise ExecutionRefused("unavailable")
-                    if loop.time() >= execution_deadline:
-                        raise ExecutionRefused("expired")
-                    original.check()
-                    await locked.outer.commit()
-                    if phase == "release":
-                        await locked.outer.begin()
-                        await locked.outer.execute(
-                            text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-                        )
-                        await _require_not_cancelled(locked.outer, pin=pin)
+                transaction.guard_connections()
+                yield transaction, context
+                transaction.require_snapshot()
             except BaseException as error:
-                control.state = "retired"
+                transaction.state = "retired"
                 if not timeout.expired():
                     timeout.reschedule(None)
-                await _finish(attempt, error)
+                await _finish(transaction.attempt, error)
                 raise
             else:
-                control.state = "retired"
+                transaction.state = "retired"
                 if not timeout.expired():
                     timeout.reschedule(None)
-                await _finish(attempt)
+                await _finish(transaction.attempt)
             if loop.time() >= deadline:
                 raise ExecutionRefused("unavailable")
-            if loop.time() >= execution_deadline:
-                raise ExecutionRefused("expired")
     except TimeoutError:
         if timeout.expired():
             raise ExecutionRefused("unavailable") from None
         raise
+
+
+@asynccontextmanager
+async def locked_personal_read(
+    sessions: Sessions,
+    *,
+    tenant_id: UUID,
+    account_id: UUID,
+    principal_id: UUID,
+    platform_user_id: str,
+    deadline: float,
+) -> AsyncIterator[LockedPersonalRead]:
+    async def require_user(_outer: AsyncSession, principal: PlatformPrincipalRow) -> None:
+        if principal.external_id != platform_user_id:
+            raise ExecutionRefused("changed")
+
+    async with _protected_transaction(
+        sessions,
+        tenant_id=tenant_id,
+        account_id=account_id,
+        principal_id=principal_id,
+        deadline=deadline,
+        acquire_context=require_user,
+    ) as (transaction, _):
+
+        @contextmanager
+        def operation(phase: Literal["unused", "entered"]) -> Iterator[None]:
+            def check() -> None:
+                transaction.require_owner()
+                if transaction.state != phase:
+                    transaction.refuse_use()
+
+            check()
+            try:
+                with _execution_errors():
+                    yield
+            except BaseException:
+                transaction.state = "failed"
+                raise
+            check()
+
+        async def lock_identity(expected: PersonalIdentity) -> None:
+            with operation("unused"):
+                if (
+                    expected.tenant_id != tenant_id
+                    or expected.account_id != account_id
+                    or expected.principal_id != principal_id
+                    or expected.platform_user_id != platform_user_id
+                ):
+                    transaction.refuse_use()
+                current = await lock_personal_identity(transaction.original.db, expected=expected)
+                if current != expected:
+                    raise ExecutionRefused("changed")
+
+        @asynccontextmanager
+        async def snapshot() -> AsyncIterator[PersonalSnapshot]:
+            async with transaction.snapshot() as db:
+
+                async def role() -> Role:
+                    with operation("entered"):
+                        account = await get_account_with_tenant(db, account_id=account_id)
+                        if (
+                            account is None
+                            or account.tenant_id != tenant_id
+                            or account.platform != "discord"
+                            or account.platform_user_id != platform_user_id
+                            or account.foreign_home_id is not None
+                        ):
+                            raise ExecutionRefused("changed")
+                        return account.role
+
+                async def email() -> str | None:
+                    with operation("entered"):
+                        return await personal_email(
+                            db,
+                            tenant_id=tenant_id,
+                            account_id=account_id,
+                            platform_user_id=platform_user_id,
+                        )
+
+                yield PersonalSnapshot(role, email)
+
+        yield LockedPersonalRead(lock_identity, snapshot)
+        transaction.require_snapshot()
+        with _execution_errors():
+            if asyncio.get_running_loop().time() >= deadline:
+                raise ExecutionRefused("unavailable")
+            await transaction.commit()
+
+
+@asynccontextmanager
+async def locked_execution(
+    sessions: Sessions, *, pin: ExecutionPin, principal_id: UUID, phase: Phase, deadline: float
+) -> AsyncIterator[LockedExecution]:
+    if phase not in ("dispatch", "release"):
+        raise ExecutionRefused("invalid")
+
+    async def acquire_execution(
+        outer: AsyncSession, _principal: PlatformPrincipalRow
+    ) -> ExecutionFacts:
+        return await _compare_execution(outer, pin, lock=phase)
+
+    loop = asyncio.get_running_loop()
+    async with _protected_transaction(
+        sessions,
+        tenant_id=pin.tenant_id,
+        account_id=pin.account_id,
+        principal_id=principal_id,
+        deadline=deadline,
+        acquire_context=acquire_execution,
+    ) as (transaction, facts):
+        original = transaction.original
+        outer = original.db
+
+        async def recheck() -> ExecutionFacts:
+            if asyncio.current_task() is not transaction.owner or transaction.state in (
+                "failed",
+                "retired",
+            ):
+                raise ExecutionRefused("invalid")
+            original.check()
+            with _execution_errors():
+                fresh = await _compare_execution(outer, pin)
+            original.check()
+            return fresh
+
+        locked = LockedExecution(outer, facts, transaction.snapshot, recheck)
+        yield locked
+        transaction.require_snapshot()
+        with _execution_errors():
+            final = await locked.recheck()
+            execution_deadline = final.sampled_at + min(
+                (final.origin.expires_at - final.checked_at).total_seconds(),
+                (final.lease.expires_at - final.checked_at).total_seconds()
+                - _LEASE_MARGIN.total_seconds(),
+            )
+            if loop.time() >= deadline:
+                raise ExecutionRefused("unavailable")
+            if loop.time() >= execution_deadline:
+                raise ExecutionRefused("expired")
+            await transaction.commit()
+            if phase == "release":
+                await locked.outer.begin()
+                await locked.outer.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
+                await _require_not_cancelled(locked.outer, pin=pin)
+    if loop.time() >= execution_deadline:
+        raise ExecutionRefused("expired")
 
 
 @asynccontextmanager

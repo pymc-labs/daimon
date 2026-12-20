@@ -2863,7 +2863,7 @@ async def test_cancelled_caller_never_becomes_a_business_refusal(
         entering = None
         snapshot_closes = []
         close = AsyncSession.close
-        start = AsyncConnection.start
+        start = api._Attempt.checkout
         commit = AsyncSession.commit
         read = mux_state.read_execution_cancel
         execute = AsyncSession.execute
@@ -2926,7 +2926,7 @@ async def test_cancelled_caller_never_becomes_a_business_refusal(
             initial_count = 1 if where == "lock" else 0
             with monkeypatch.context() as patch:
                 patch.setattr(AsyncSession, "close", close_and_record)
-                patch.setattr(AsyncConnection, "start", start_then_wait)
+                patch.setattr(api._Attempt, "checkout", start_then_wait)
                 patch.setattr(AsyncSession, "commit", commit_then_wait)
                 patch.setattr(AsyncSession, "execute", observe_wait)
                 patch.setattr(mux_state, "read_execution_cancel", read_then_wait)
@@ -3015,11 +3015,11 @@ async def _stalled_disposal(
         if "a" in backends and backends["a"] not in active.values():
             a_checked_in.set()
 
-    async def start_then_capture(conn, *args, **kwargs):
-        result = await start(conn, *args, **kwargs)
-        if where == "policy-rollback" and conn.engine is engine and not connections:
-            connections["a"] = conn
-        return result
+    async def start_then_capture(attempt, bind):
+        side = await start(attempt, bind)
+        if where == "policy-rollback" and bind is engine and not connections:
+            connections["a"] = side.conn
+        return side
 
     async def close_and_record(db):
         await close_session(db)
@@ -3103,13 +3103,13 @@ async def _stalled_disposal(
         assert task in done, "disposal held the caller or a healthy checkout past its bound"
         return await task
 
-    start = AsyncConnection.start
+    start = api._Attempt.checkout
     event.listen(engine.sync_engine, "rollback", block_rollback)
     event.listen(engine.sync_engine, "checkin", checked_in)
     try:
         with monkeypatch.context() as patch, capture_logs() as logs:
             patch.setattr(loop, "time", lambda: time() + offset)
-            patch.setattr(AsyncConnection, "start", start_then_capture)
+            patch.setattr(api._Attempt, "checkout", start_then_capture)
             patch.setattr(AsyncSession, "close", close_and_record)
             patch.setattr(AsyncConnection, "close", close_connection)
             patch.setattr(AsyncConnection, "invalidate", invalidate_connection)
@@ -3378,3 +3378,51 @@ async def test_withheld_mark_cannot_follow_a_successor(execution_api, running_ex
             async with run.lock(api, pin, phase="release"):
                 pytest.fail("the old pin entered the release transaction")
         assert await _persisted_withheld_mark(run) is None
+
+
+@pytest.mark.parametrize("stage", ["snapshot", "body", "release"])
+async def test_shared_refused_root_commit(
+    execution_api, running_execution, inspect_pool, monkeypatch, stage
+):
+    api = execution_api
+    async with running_execution() as run:
+        pin, _ = await _identify_read(run, api)
+        active, _ = inspect_pool(run.sessions.kw["bind"])
+        read_cancel = mux_state.read_execution_cancel
+        victims = []
+        outer = original = None
+
+        async def misuse(db):
+            conn = await db.connection()
+            victims.append((await conn.get_raw_connection()).driver_connection)
+            with pytest.raises(api.ExecutionRefused, match="^invalid$"):
+                await asyncio.create_task(conn.commit())
+
+        async def calculate(db, facts, caller):
+            if stage == "snapshot":
+                await misuse(db)
+            return 42
+
+        async def final_read(db, scope, key):
+            result = await read_cancel(db, scope, key)
+            if db is outer and db.sync_session.get_transaction() is not original:
+                await misuse(db)
+            return result
+
+        with pytest.raises(api.ExecutionRefused, match="^invalid$"):
+            if stage == "release":
+                async with run.lock(api, pin.execution, phase="release") as locked:
+                    await _snapshot(locked)
+                    outer = locked.outer
+                    original = outer.sync_session.get_transaction()
+                    monkeypatch.setattr(mux_state, "read_execution_cancel", final_read)
+            else:
+                async with _lock_read(run, api, pin, phase="dispatch", read_snapshot=calculate) as (
+                    locked,
+                    _,
+                ):
+                    assert stage == "body"
+                    await misuse(locked.outer)
+        assert len(victims) == 1 and victims[0].is_closed()
+        assert not active
+        await _decision(run, api, pin.execution)
