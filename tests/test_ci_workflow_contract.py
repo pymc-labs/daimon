@@ -325,7 +325,7 @@ def test_candidate_is_not_promotable_until_staging_gates_pass() -> None:
     assert "gcloud artifacts tags create" in script
     assert "gcloud artifacts docker tags add" not in script
     assert script.rfind("steps.tags.outputs.daimon") > script.rfind("steps.tags.outputs.report")
-    assert script.rfind("steps.tags.outputs.daimon") > script.rfind("steps.tags.outputs.harness")
+    assert script.rfind("steps.tags.outputs.daimon") > script.rfind("promote_tag daimon-harness")
     assert without_freshness(deploy[promotable]["if"]) == "steps.images.outputs.prebuilt == 'true'"
 
 
@@ -882,8 +882,9 @@ def test_every_harness_step_skips_without_a_harness_and_gates_before_promotion()
     assert "--env-file /etc/daimon/daimon.env -f /etc/daimon/compose.harness.yml" in run
     # The record and the promotable tag carry the harness only when it was refreshed.
     assert by_name[_RECORD_STEP]["env"]["HARNESS_IMAGE"] == "${{ steps.images.outputs.harness }}"
-    promotable = by_name["Mark tested staging images promotable"]["run"]
-    assert 'if [ -n "${{ steps.record.outputs.harness }}" ]; then' in promotable
+    promotable = by_name["Mark tested staging images promotable"]
+    assert promotable["env"]["HARNESS_IMAGE"] == "${{ steps.record.outputs.harness }}"
+    assert 'if [ -n "$HARNESS_IMAGE" ]; then' in promotable["run"]
 
 
 _RECORD_STEP = "Record deployed image digests for VM boot"

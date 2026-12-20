@@ -1179,6 +1179,8 @@ jobs:
         if: (steps.images.outputs.prebuilt == 'true') && steps.fresh.outputs.superseded != 'true'
         env:
           PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          HARNESS_IMAGE: ${{ steps.record.outputs.harness }}
+          HARNESS_TAG: ${{ steps.tags.outputs.harness }}
         run: |
           # promote.yml trusts only these full-SHA tags, and nothing else in any
           # workflow writes them. Published last, daimon's last of all, after every gate.
@@ -1239,7 +1241,7 @@ jobs:
           promote_tag notebook-host "${{ steps.record.outputs.notebook }}" "${{ steps.tags.outputs.notebook }}"
           promote_tag report-host "${{ steps.record.outputs.report }}" "${{ steps.tags.outputs.report }}"
           # Optional: promote.yml skips the harness at a SHA without this tag.
-          if [ -n "${{ steps.record.outputs.harness }}" ]; then
-            promote_tag daimon-harness "${{ steps.record.outputs.harness }}" "${{ steps.tags.outputs.harness }}"
+          if [ -n "$HARNESS_IMAGE" ]; then
+            promote_tag daimon-harness "$HARNESS_IMAGE" "$HARNESS_TAG"
           fi
           promote_tag daimon "${{ steps.record.outputs.daimon }}" "${{ steps.tags.outputs.daimon }}"
