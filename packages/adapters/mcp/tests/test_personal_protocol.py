@@ -1,6 +1,7 @@
 """Personal request admission and release through the shared receiver transport."""
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import httpx
@@ -16,6 +17,7 @@ from daimon.adapters.mcp.door_transport import (
 from daimon.core.chat_history import DISCORD as WORKSPACE_PLATFORM
 from daimon.core.config import DoorServer, DoorSettings
 from daimon.core.mcp_identity import IdentitySigner, generate_signing_key
+from daimon_door import Document, Person, PersonalCaller, Placed, Read
 from starlette.requests import Request
 
 PATH = f"/personal/{WORKSPACE_PLATFORM}/mcp-identity/19/records"
@@ -28,7 +30,10 @@ TOOL_CALL = b'{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"su
 LIST = {"jsonrpc": "2.0", "id": 9, "method": "tools/list"}
 READ = {"name": "summary", "inputSchema": {"type": "object"}}
 WRITE = {"name": "rewrite"}
-DECLARATION = DoorSettings(tools=(("summary", "read"), ("rewrite", "write")))
+APPROVAL_WRITE = {"name": "publish"}
+DECLARATION = DoorSettings(
+    tools=(("summary", "read"), ("rewrite", "write"), ("publish", "needs_a_person"))
+)
 READ_DECLARATION = DoorSettings(tools=(("summary", "read"),))
 AUTH = (b"authorization", b"Bearer example")
 VERSION = (b"mcp-protocol-version", b"2025-11-25")
@@ -73,7 +78,7 @@ def _registration(declaration):
     )
 
 
-async def _exchange(declaration, request, response):
+async def _exchange(declaration, request, response, *, document=None):
     registration = _registration(declaration)
     signer = IdentitySigner(
         generate_signing_key(), door_names=frozenset({"records"}), doors=(registration,)
@@ -81,11 +86,20 @@ async def _exchange(declaration, request, response):
 
     def respond(outbound):
         assert (outbound.method, str(outbound.url)) == ("POST", "https://records.example/mcp")
-        assert json.loads(outbound.content) == request.body
+        body = json.loads(outbound.content)
+        if document is not None:
+            assert tuple(body["params"].pop("_meta")) == ("daimon/audience",)
+        assert body == request.body
         return response
 
     return await buffer_door_reply(
-        request, registration, signer, WORKSPACE, NOW, None, transport=httpx.MockTransport(respond)
+        request,
+        registration,
+        signer,
+        WORKSPACE,
+        NOW,
+        document,
+        transport=httpx.MockTransport(respond),
     )
 
 
@@ -369,13 +383,27 @@ async def test_personal_request_uses_the_same_bounded_envelope(
 @pytest.mark.parametrize(
     ("declaration", "result", "status", "agrees"),
     [
-        pytest.param(DECLARATION, {"tools": [READ, WRITE]}, 200, True, id="complete-with-write"),
-        pytest.param(DECLARATION, {"tools": [READ]}, 200, False, id="missing-reviewed-write"),
-        pytest.param(READ_DECLARATION, {"tools": [READ, WRITE]}, 200, False, id="unreviewed-write"),
-        pytest.param(DECLARATION, {"tools": [READ, WRITE, WRITE]}, 502, False, id="duplicate-name"),
         pytest.param(
             DECLARATION,
-            {"tools": [READ, WRITE], "nextCursor": "more"},
+            {"tools": [READ, WRITE, APPROVAL_WRITE]},
+            200,
+            True,
+            id="complete-with-write",
+        ),
+        pytest.param(
+            DECLARATION, {"tools": [READ, APPROVAL_WRITE]}, 200, False, id="missing-reviewed-write"
+        ),
+        pytest.param(READ_DECLARATION, {"tools": [READ, WRITE]}, 200, False, id="unreviewed-write"),
+        pytest.param(
+            DECLARATION,
+            {"tools": [READ, WRITE, APPROVAL_WRITE, WRITE]},
+            502,
+            False,
+            id="duplicate-name",
+        ),
+        pytest.param(
+            DECLARATION,
+            {"tools": [READ, WRITE, APPROVAL_WRITE], "nextCursor": "more"},
             502,
             False,
             id="partial-list",
@@ -390,14 +418,16 @@ async def test_personal_catalogue_requires_the_reviewed_name_set(
 
     assert reply.status == status
     assert personal_protocol.catalogue_agrees(declaration, reply.catalogue) is agrees
-    if not agrees:
-        with pytest.raises(ValueError, match="^invalid receiver response$"):
-            personal_protocol.public_personal_answer(
-                DoorRequest(LIST, "2025-06-18"),
-                reply,
-                declaration=declaration,
-                permitted_reads=("summary",),
-            )
+    if agrees:
+        # A valid public list alone carries no evidence of the receiver's full catalogue.
+        reply = replace(reply, catalogue=None)
+    with pytest.raises(ValueError, match="^invalid receiver response$"):
+        personal_protocol.public_personal_answer(
+            DoorRequest(LIST, "2025-06-18"),
+            reply,
+            declaration=declaration,
+            permitted_reads=("summary",),
+        )
 
 
 @pytest.mark.parametrize(
@@ -629,12 +659,23 @@ async def test_personal_projection_never_returns_private_receiver_material(answe
     request, _ = _request((TOOL_CALL,), raw_path=PATH.encode())
     admitted = await personal_protocol.parse_personal_request(request, path=PATH)
     assert isinstance(admitted, DoorRequest)
-    reply = BufferedDoorReply(
-        200,
-        {"jsonrpc": "2.0", "id": 9} | answer_fields,
-        "private-digest",
-        "private-audience",
+    document = Document(
+        "records",
+        PersonalCaller(Person("00000000-0000-4000-8000-000000000001")),
+        Read(),
+        Placed("private", None, None, 7, private_coverage="checked"),
     )
+    reply = await _exchange(
+        DECLARATION,
+        admitted,
+        httpx.Response(
+            200,
+            json={"jsonrpc": "2.0", "id": 9} | answer_fields,
+            headers={"x-example": "private-header"},
+        ),
+        document=document,
+    )
+    assert reply.status == 200 and reply.audience
 
     if expected is not None:
         public = personal_protocol.public_personal_answer(
@@ -644,7 +685,9 @@ async def test_personal_projection_never_returns_private_receiver_material(answe
             permitted_reads=("summary",),
         )
         assert public == {"jsonrpc": "2.0", "id": 9} | expected
-        assert "private-" not in json.dumps(public)
+        serialized = json.dumps(public)
+        assert "private-" not in serialized
+        assert json.dumps(reply.audience) not in serialized
     else:
         public = None
         failure = None
