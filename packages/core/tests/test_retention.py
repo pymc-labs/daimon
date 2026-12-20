@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from daimon.core import retention
 from daimon.core._models import (
+    AgentChatBundle,
     DirectMessageConversation,
     ErasureWork,
     RetentionRun,
@@ -22,7 +23,7 @@ from daimon.core.config import Settings, load_settings
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.retention import sweep
-from daimon.core.stores import erasure_work, security_audit
+from daimon.core.stores import agent_chat_conversations, erasure_work, security_audit
 from daimon.core.stores import retention as retention_store
 from daimon.testing.factories import (
     make_account,
@@ -127,6 +128,28 @@ async def test_sweep_deletes_aged_records_and_keeps_fresh_ones(
     assert targets == {"new"}, "admin history past 90 days goes, newer stays"
     threads = set(await db_session.scalars(select(ThreadSession.thread_id)))
     assert threads == {"busy", "recent"}, "only an idle mapping with no running turn goes"
+
+
+async def test_an_expired_report_bundle_is_deleted_and_a_live_one_kept(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+) -> None:
+    tenant = await make_tenant(db_session)
+    for days in (-1, 1):
+        await agent_chat_conversations.put_bundle(
+            db_session,
+            tenant_id=tenant.id,
+            agent_id="agent",
+            sha256="a" * 64,
+            content=bytes([days + 1]),
+            expires_at=NOW + timedelta(days=days),
+        )
+
+    await sweep(db_session_factory, settings, now=NOW)
+
+    kept = list(await db_session.scalars(select(AgentChatBundle.content)))
+    assert kept == [b"\x02"], "only the bundle past its expiry goes"
 
 
 async def test_zero_keeps_records_forever(

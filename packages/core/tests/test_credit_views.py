@@ -189,6 +189,7 @@ async def _outcome(
     agent: str | None = "ag_a",
     origin: str = "chat",
     session: str | None = None,
+    refs: list[dict[str, str]] | None = None,
 ) -> uuid.UUID:
     outcome_id = uuid.uuid4()
     await turn_outcomes.record(
@@ -210,7 +211,7 @@ async def _outcome(
             recovered=False,
             error_class=None,
             release="test",
-            usage_refs=[],
+            usage_refs=refs or [],
             model_calls=1 if cost is not None else None,
             cost_usd=cost,
         ),
@@ -418,6 +419,45 @@ async def test_breakdowns_add_up_to_the_tenant_total_for_any_window(
             assert total == Decimal("40.000000")
             assert None in {r.user_id for r in people}, "spend with no person is a row"
             assert None in {r.channel_id for r in channels}, "spend with no channel is a row"
+
+
+async def test_every_spend_summary_marks_an_estimate(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    yesterday, earlier = NOW - timedelta(days=1), NOW - timedelta(days=3)
+    await _event(db_session, tenant, user="ann", agent="ag_a", at=yesterday, n=1, channel="c1")
+    await _event(db_session, tenant, user="bob", agent="ag_b", at=earlier, n=2, channel="c2")
+    await db_session.execute(
+        update(UsageEvent)
+        .where(UsageEvent.tenant_id == tenant.id, UsageEvent.event_id == "e1")
+        .values(estimated=True)
+    )
+    for n, event in ((1, "e1"), (2, "e2")):
+        await _outcome(
+            db_session, tenant.id, account_id=account.id, platform="discord", channel=f"c{n}",
+            thread=f"t{n}", cost=Decimal(1), at=NOW - timedelta(hours=n),
+            refs=[{"session_id": f"s{n}", "event_id": event}],
+        )  # fmt: skip
+    t, m, since = tenant.id, MARKUP, NOW - timedelta(days=30)
+
+    people = await views.spend_by_person(db_session, tenant_id=t, markup=m, since=since)
+    agents = await views.spend_by_agent_in_tenant(db_session, tenant_id=t, markup=m, since=since)
+    mine = await views.spend_by_agent_for_user(
+        db_session, tenant_id=t, platform_user_id="ann", markup=m, since=since
+    )
+    channels = await views.spend_by_channel(db_session, tenant_id=t, markup=m, since=since)
+    turns = await views.recent_turns(
+        db_session, tenant_id=t, account_id=account.id, markup=m, since=since, limit=10
+    )
+    overview = await views.spend_overview(db_session, tenant_id=tenant.id, now=NOW, markup=MARKUP)
+
+    assert {r.user_id: r.estimated for r in people} == {"ann": True, "bob": False}
+    assert {r.agent_id: r.estimated for r in agents} == {"ag_a": True, "ag_b": False}
+    assert [r.estimated for r in mine] == [True]
+    assert {r.channel_id: r.estimated for r in channels} == {"c1": True, "c2": False}
+    assert [t.estimated for t in turns] == [True, False]
+    assert overview.spent_estimated and overview.month_estimated
+    assert [d.estimated for d in overview.daily if d.usd] == [False, True]
 
 
 async def test_ledger_history_leaves_out_spend_and_files_each_row(

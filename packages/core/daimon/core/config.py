@@ -15,7 +15,7 @@ import re
 import ssl
 import uuid
 from collections.abc import Mapping
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal, cast
@@ -323,11 +323,12 @@ class McpSettings(BaseModel):
     bundle_ttl_days: int = Field(
         default=90,
         description=(
-            "How long an uploaded bundle object is retained on the Files API "
-            "before deletion. Deletion is performed by the scheduler's "
+            "How long an uploaded bundle is retained before deletion. A Claude "
+            "agent's object on the Files API is deleted by the scheduler's "
             "pending-file sweeper, not by this process directly — a "
             "deployment running no scheduler will never reclaim these "
-            "objects."
+            "objects. For an agent on another provider, Daimon keeps the "
+            "bundle itself and its retention sweep deletes it."
         ),
     )
     operator_calls_per_minute: int = Field(
@@ -1720,43 +1721,9 @@ class McpCredentialBinding(BaseModel):
         return value
 
 
-class HarnessAuthBinding(McpCredentialBinding):
-    """Operator authority for a harness bearer variable or Entra audience."""
-
-    name: str = Field(min_length=1)
-    auth_mode: Literal["bearer_env", "entra"] = "bearer_env"
-
-    @model_validator(mode="after")
-    def valid_reference(self) -> HarnessAuthBinding:
-        from mux.drivers.selfhosted import SESSION_POOL_AUDIENCE, HarnessConfig
-
-        # A binding authorizes an audience/origin, not an environment's routing.
-        # Validate the fixed pool audience in its required routing mode here;
-        # the actual environment must still explicitly opt into session_pool.
-        HarnessConfig(
-            harness_url=self.origin,
-            auth_mode=self.auth_mode,
-            auth_ref=self.name,
-            session_pool=self.auth_mode == "entra" and self.name == SESSION_POOL_AUDIENCE,
-        )
-        if self.auth_mode == "bearer_env" and not self.name.startswith(
-            "DAIMON_SELFHOSTED__HARNESS_TOKEN_"
-        ):
-            raise ValueError("Harness bearer binding requires an operator token variable")
-        return self
-
-
 class SelfHostedSettings(BaseModel):
-    """Operator opt-in for the self-hosted turn runtime."""
-
-    admission_enabled: bool = Field(
-        default=False,
-        description=(
-            "Allow explicitly configured selfhosted channels to pass backend admission. "
-            "Default false. Enabling this still requires the profile's usage observations "
-            "capability and a configured self-hosted core runtime."
-        ),
-    )
+    """Operator settings for self-hosted MCP connections; each tenant's harness is its
+    `daimon selfhosted init` setup."""
 
     single_tenant: bool = Field(
         default=False,
@@ -1773,25 +1740,6 @@ class SelfHostedSettings(BaseModel):
             "Loopback remains allowed; credential-bearing connections still require HTTPS."
         ),
     )
-
-    harness_auth_bindings: tuple[HarnessAuthBinding, ...] = Field(
-        default=(),
-        description=(
-            "JSON list of harness auth bindings: auth_mode (bearer_env or entra), name "
-            "(DAIMON_SELFHOSTED__HARNESS_TOKEN_* variable or exact Entra audience), "
-            "origin (exact HTTPS origin), tenants (UUID list). Unbound names and destinations "
-            "are refused before credential resolution. Wildcards require single_tenant."
-        ),
-    )
-
-    @field_validator("harness_auth_bindings")
-    @classmethod
-    def unique_harness_names(
-        cls, value: tuple[HarnessAuthBinding, ...]
-    ) -> tuple[HarnessAuthBinding, ...]:
-        if len({(binding.auth_mode, binding.name) for binding in value}) != len(value):
-            raise ValueError("Harness credential binding names must be unique")
-        return value
 
     mcp_credential_bindings: tuple[McpCredentialBinding, ...] = Field(
         default=(),
@@ -1816,8 +1764,7 @@ class SelfHostedSettings(BaseModel):
     @model_validator(mode="after")
     def wildcard_requires_single_tenant(self) -> SelfHostedSettings:
         if not self.single_tenant and any(
-            b.tenants == ("*",)
-            for b in (*self.mcp_credential_bindings, *self.harness_auth_bindings)
+            binding.tenants == ("*",) for binding in self.mcp_credential_bindings
         ):
             raise ValueError(
                 "Wildcard MCP credential bindings require a single-tenant installation"
@@ -1946,82 +1893,6 @@ class SentrySettings(BaseModel):
     )
 
 
-class SelfhostedModelPrice(BaseModel):
-    """One effective Azure tariff, in USD/M tokens."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    effective_from: date
-    input: Decimal = Field(gt=0, allow_inf_nan=False)
-    output: Decimal = Field(gt=0, allow_inf_nan=False)
-    cache_read: Decimal = Field(ge=0, allow_inf_nan=False)
-    valid_before: date | None = None
-
-    @model_validator(mode="after")
-    def validate_window(self) -> SelfhostedModelPrice:
-        if self.valid_before is not None and self.valid_before <= self.effective_from:
-            raise ValueError("pricing validity must extend beyond its effective date")
-        return self
-
-
-class SelfhostedBillingSettings(BaseModel):
-    """Explicit deployment identities and effective tariff history per model."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    admission_clock_skew_s: float = Field(
-        default=5,
-        ge=0,
-        le=60,
-        allow_inf_nan=False,
-        description=(
-            "Maximum harness clock lag in seconds when associating usage with an existing "
-            "tariff admission. Frozen at admission; default 5, maximum 60. "
-            "This tolerance never creates an admission or selects current prices."
-        ),
-    )
-
-    deployments: dict[str, str] = Field(
-        default_factory=dict,
-        description=(
-            "JSON object mapping selfhosted Azure deployment names to underlying model ids. "
-            "Targets must have configured tariffs and aliases cannot shadow another model. "
-            "The runtime must call the tariff admission gate before paid model work; "
-            "these settings alone do not enable refusal or execution."
-        ),
-    )
-    models: dict[str, list[SelfhostedModelPrice]] = Field(
-        default_factory=dict,
-        description=(
-            "JSON object keyed by underlying Azure OpenAI model id, each containing a list "
-            "of historical tariffs. Each requires effective_from (ISO date), input, output "
-            "and cache_read (USD per million tokens); optional valid_before expires a row. "
-            "A newer effective_from ends the previous open window. Retain historical rows. "
-            "Supply verified regional/contract rates; input/output must be positive. "
-            "Runtime admission must persist the selected tariff before paid work."
-        ),
-    )
-
-    @model_validator(mode="after")
-    def validate_tariffs(self) -> SelfhostedBillingSettings:
-        for model, history in self.models.items():
-            if not model.strip() or not history:
-                raise ValueError("models require a nonempty identity and tariff history")
-            ordered = sorted(history, key=lambda rate: rate.effective_from)
-            for previous, following in zip(ordered, ordered[1:], strict=False):
-                if previous.effective_from == following.effective_from or (
-                    previous.valid_before is not None
-                    and previous.valid_before > following.effective_from
-                ):
-                    raise ValueError("model tariff windows must not overlap")
-        for deployment, model in self.deployments.items():
-            if not deployment.strip() or model not in self.models:
-                raise ValueError("deployments must map to a priced underlying model")
-            if deployment in self.models and deployment != model:
-                raise ValueError("deployment alias cannot shadow another model")
-        return self
-
-
 class ProviderDailyCeilingSettings(BaseModel):
     """The most every tenant together may spend each UTC day on one model provider.
 
@@ -2050,6 +1921,15 @@ class ProviderDailyCeilingSettings(BaseModel):
             "UTC. 0 allows no Gemini turns."
         ),
     )
+    selfhosted: Decimal = Field(
+        default=Decimal("200"),
+        ge=0,
+        description=(
+            "Most all teams together may spend each UTC day on self-hosted models, in "
+            "provider USD as each request settled. Once reached, self-hosted turns are "
+            "refused until midnight UTC. 0 allows no self-hosted turns."
+        ),
+    )
 
 
 class BillingSettings(BaseModel):
@@ -2067,7 +1947,6 @@ class BillingSettings(BaseModel):
             "billing the tenant. 1.0 = pass-through."
         ),
     )
-    selfhosted: SelfhostedBillingSettings = Field(default_factory=SelfhostedBillingSettings)
     signup_credit: Decimal = Field(
         default=Decimal("10.00"),
         description=(
@@ -2100,6 +1979,16 @@ class BillingSettings(BaseModel):
             "the guard. Checked as each turn starts, never mid-turn; a model "
             "with no current tariff is refused. It resets at midnight UTC. 0 allows no "
             "OpenAI turns."
+        ),
+    )
+    selfhosted_daily_model_cap_usd: Decimal = Field(
+        default=Decimal("20"),
+        ge=0,
+        description=(
+            "Most a team may spend each UTC day on any one self-hosted model, in "
+            "provider USD at its listed price, counted across every agent turn. Checked as "
+            "each turn starts, never mid-turn. It resets at midnight UTC. 0 allows no "
+            "self-hosted turns."
         ),
     )
 
@@ -4453,39 +4342,3 @@ class _WatchesSettingsSource(BaseSettings):
 def load_watches_settings() -> WatchesSettings:
     """Read the producer gate without loading unrelated credentials or local dotenv files."""
     return _WatchesSettingsSource().watches
-
-
-class _SelfHostedSettingsSource(BaseSettings):
-    """Admission settings without unrelated API or database configuration."""
-
-    selfhosted: SelfHostedSettings = Field(default_factory=SelfHostedSettings)
-    model_config = SettingsConfigDict(
-        env_prefix="DAIMON_",
-        env_nested_delimiter="__",
-        env_file=".env",
-        extra="ignore",
-        hide_input_in_errors=True,
-    )
-
-
-def load_selfhosted_settings(*, _env_file: str | None = ".env") -> SelfHostedSettings:
-    """Read the operator admission switch without constructing provider clients."""
-    return _SelfHostedSettingsSource(_env_file=_env_file).selfhosted  # pyright: ignore[reportCallIssue]
-
-
-class _BillingSettingsSource(BaseSettings):
-    """Tariff discovery without unrelated provider or database configuration."""
-
-    billing: BillingSettings = Field(default_factory=BillingSettings)
-    model_config = SettingsConfigDict(
-        env_prefix="DAIMON_",
-        env_nested_delimiter="__",
-        env_file=".env",
-        extra="ignore",
-        hide_input_in_errors=True,
-    )
-
-
-def load_billing_settings(*, _env_file: str | None = ".env") -> BillingSettings:
-    """Read billing policy without constructing a host or provider clients."""
-    return _BillingSettingsSource(_env_file=_env_file).billing  # pyright: ignore[reportCallIssue]

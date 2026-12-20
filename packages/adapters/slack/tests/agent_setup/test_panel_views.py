@@ -23,6 +23,7 @@ from daimon.adapters.slack.agent_setup.panel_views import (
     ACTION_ADD_SKILL,
     ACTION_AVATAR_CHANGE,
     ACTION_AVATAR_RESET,
+    ACTION_BACKEND_SELECT,
     ACTION_CODING_KEYS,
     ACTION_CODING_TOOLS,
     ACTION_EXPAND_CONNECTIONS,
@@ -41,7 +42,11 @@ from daimon.adapters.slack.agent_setup.panel_views import (
     build_new_agent_form,
     build_routing_view,
 )
-from daimon.adapters.slack.agent_setup.state import PANEL_PAGE_SIZE, PanelMetadata
+from daimon.adapters.slack.agent_setup.state import (
+    PANEL_PAGE_SIZE,
+    PanelMetadata,
+    encode_panel_metadata,
+)
 from daimon.adapters.slack.modal_limits import (
     MAX_BLOCKS_PER_VIEW,
     MAX_PRIVATE_METADATA_CHARS,
@@ -58,8 +63,10 @@ from daimon.core.answering_map import AnsweringMap, build_answering_map
 from daimon.core.channel_rules import ChannelRuleStatus
 from daimon.core.config import TurnSettings
 from daimon.core.github_repo_auth import RepoAccess, RepoAccessKind
+from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
-from daimon.core.models_catalog import claude_model_choices
+from daimon.core.model_switch import ModelPicker
+from daimon.core.models_catalog import ModelChoice, claude_model_choices
 from daimon.core.roster import Page, Roster, RosterAgent, paginate
 from daimon.core.routing_facts import UNROUTED_LINE, precedence_line
 from daimon.core.scope import ChannelConfigRow, DeploymentDefault, ResolvedConfig, TenantConfigRow
@@ -1246,3 +1253,70 @@ def test_details_offer_an_open_in_web_url_button_only_with_a_web_url() -> None:
     ]
     assert [b["text"]["text"] for b in buttons] == ["Open in web"], "one url button"
     assert url not in json.dumps(built(_details())), "no web url, no button"
+
+
+def _models(count: int) -> ModelPicker:
+    choices = tuple(
+        ModelChoice(
+            id=f"m{i}",
+            label=f"Model {i}",
+            description=None,
+            is_default=False,
+            provider="selfhosted" if i % 2 else "openai",
+            group="Acme" if i % 2 else "OpenAI",
+        )
+        for i in range(count)
+    )
+    return ModelPicker(choices=choices, current=choices[0].model)
+
+
+def _model_select(count: int) -> dict[str, Any]:
+    view = _details_view(_details(), meta=_meta(), model_picker=_models(count), viewer_owns=True)
+    return next(
+        block["accessory"]
+        for block in view["blocks"]
+        if block.get("accessory", {}).get("action_id") == ACTION_BACKEND_SELECT
+    )
+
+
+def test_the_model_select_searches_only_past_slacks_limit() -> None:
+    """A list at the limit is listed as before; past it Slack asks for matches as typed."""
+    assert _model_select(100)["type"] == "static_select"
+    assert _model_select(101)["type"] == "external_select"
+
+
+async def test_a_model_search_answers_with_the_matches_in_provider_groups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The matches of the typed text from the whole offer, for the payload's own workspace."""
+    read = AsyncMock(return_value=_models(150))
+    monkeypatch.setattr(setup_actions, "read_picker", read)
+    payload = {
+        "team": {"id": _TEAM_ID},
+        "value": "model 14",
+        "view": {"private_metadata": encode_panel_metadata(_meta(agent_name="research-bot"))},
+    }
+    answer = await setup_actions.model_suggestions(MagicMock(), payload)
+    groups = {
+        g["label"]["text"]: [o["value"] for o in g["options"]] for g in answer["option_groups"]
+    }
+    assert set(groups) == {"OpenAI", "Acme"}, "one group per provider"
+    found = [v for values in groups.values() for v in values]
+    assert sorted(found) == sorted(
+        f"{'selfhosted' if i % 2 else 'openai'}:m{i}" for i in (14, *range(140, 150))
+    )
+    assert read.await_args.kwargs["tenant_id"] == derive_tenant_uuid(
+        platform="slack", workspace_id=_TEAM_ID
+    ), "the signed payload's workspace"
+
+
+async def test_a_model_search_with_no_panel_or_no_offer_lists_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No panel metadata, or no picker for the agent, no options."""
+    monkeypatch.setattr(setup_actions, "read_picker", AsyncMock(return_value=None))
+    meta = encode_panel_metadata(_meta(agent_name="research-bot"))
+    gone = {"team": {"id": _TEAM_ID}, "value": "m", "view": {"private_metadata": meta}}
+    assert await setup_actions.model_suggestions(MagicMock(), gone) == {"options": []}
+    forged = {"team": {"id": _TEAM_ID}, "value": "m", "view": {"private_metadata": "x"}}
+    assert await setup_actions.model_suggestions(MagicMock(), forged) == {"options": []}

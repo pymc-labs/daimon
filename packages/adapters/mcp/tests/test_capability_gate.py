@@ -897,13 +897,13 @@ async def test_each_caller_kind_reads_the_places_it_is_known_by(
 
 @pytest.mark.parametrize(
     ("surface", "decided"),
-    [({"no_confirmation_surface": True}, True), ({"anthropic_disabled": True}, True), ({}, False)],
+    [({"no_confirmation_surface": True}, True), ({}, False)],
 )
 async def test_a_provider_steps_daimon_call_is_decided_by_its_lanes_step(
     monkeypatch: pytest.MonkeyPatch, surface: dict[str, bool], decided: bool
 ) -> None:
-    """A provider turn's credential (its row's surface) or a harness's is decided by the step
-    running in its lane; a Managed Agents credential is decided in its session instead."""
+    """A provider turn's credential (its row's surface) is decided by the step running in
+    its lane; a Managed Agents credential is decided in its session instead."""
     from daimon.adapters.mcp.middleware import capability_gate
 
     asked: list[tuple[uuid.UUID, uuid.UUID | None]] = []
@@ -920,6 +920,59 @@ async def test_a_provider_steps_daimon_call_is_decided_by_its_lanes_step(
     runtime = SimpleNamespace(session_factory=None, settings=None)
     refused = await capability_gate.step_refusal(runtime, auth, "remember", {})  # type: ignore[arg-type]
     assert (refused is not None, asked) == ((True, [(run, grant)]) if decided else (False, []))
+
+
+async def test_a_selfhosted_steps_daimon_call_is_decided_by_its_lanes_step(
+    sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The credential a self-hosted step's harness gets names its run and lane, so the
+    server's step decider rules its Daimon calls as it does a provider step's."""
+    from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
+    from daimon.adapters.mcp.middleware import capability_gate
+    from daimon.core.lead_intake_execution import WorkflowExecution
+    from daimon.core.mux_backend import resource_scope
+    from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+    from daimon.core.turn.selfhosted_tools import mint_turn_mcp_authorization
+    from mux.contracts.ids import ModelRef, Scope
+    from mux.contracts.resources import AgentSpec
+
+    tenant_id, account_id = await _tenant_and_account(sessionmaker)
+    records = SelfHostedAgents(sessionmaker)
+    harness = await records.create(
+        resource_scope(tenant_id=str(tenant_id), account_id=str(account_id)),
+        AgentSpec(name="harness", model=ModelRef(provider="selfhosted", id="m")),
+        key="harness",
+    )
+    run, grant, secret = uuid.uuid4(), uuid.uuid4(), b"s" * 32
+    minted = await mint_turn_mcp_authorization(
+        sessionmaker,
+        scope=Scope(
+            tenant_id=str(tenant_id),
+            account_id=str(account_id),
+            principal_id="caller",
+            authorization_id="admitted",
+        ),
+        agent=harness.ref,
+        agents=records,
+        secret=secret,
+        deadline_s=300,
+        workflow_execution=WorkflowExecution(run, grant),
+    )
+    verifier = DaimonJWTVerifier(secret=secret, sessionmaker=sessionmaker)
+    access = await verifier.verify_token(minted.header.get_secret_value().removeprefix("Bearer "))
+    assert access is not None, "the harness credential verifies"
+    monkeypatch.setattr(
+        "daimon.adapters.mcp.middleware.mcp_identity.get_access_token", lambda: access
+    )
+    asked: list[tuple[uuid.UUID, object]] = []
+
+    async def no_step(_sm: object, _s: object, *, run_id: uuid.UUID, **kw: object) -> None:
+        asked.append((run_id, kw["execution_id"]))
+
+    monkeypatch.setattr(capability_gate, "running_step_decider", no_step)
+    async with Client(await _app(sessionmaker)) as client:
+        refused = await _error(client, "list_routines", {})
+    assert (refused, asked) == (capability_gate._NO_STEP, [(run, grant)])  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize("report_host", [True, False])

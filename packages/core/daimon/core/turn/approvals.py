@@ -960,6 +960,7 @@ def interactive_decider(
                 retire_unsent=response.retire_unsent
                 if isinstance(response, ApprovedConfirmation)
                 else None,
+                on_card=True,
             )
         return ToolConfirmationResult(allow=False, deny_message=_answer_message(call, answer))
 

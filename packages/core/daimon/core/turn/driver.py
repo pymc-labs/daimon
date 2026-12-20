@@ -113,6 +113,7 @@ from daimon.core.turn.posture import (
     RequireApproval,
     ToolConfirmation,
     ToolConfirmationResult,
+    approved_on_card,
 )
 from daimon.core.turn.provider_actions import ProviderActionApproval
 from daimon.core.turn.reducers import apply, apply_usage_observation
@@ -275,6 +276,7 @@ async def _decide_blocked(
 class _DecisionBatch:
     events: list[BetaManagedAgentsUserToolConfirmationEventParams]
     retire_unsent: tuple[Callable[[], Awaitable[None]], ...]
+    on_card: frozenset[str] = frozenset()
 
 
 async def _retire_unsent(
@@ -441,6 +443,7 @@ async def _decide_or_refuse_on_cancel(
                     for result in answered.values()
                     if result.allow and result.retire_unsent is not None
                 ),
+                frozenset(id_ for id_, r in answered.items() if r.allow and r.on_card),
             )
             await join_children()
             return batch
@@ -521,7 +524,11 @@ async def _send_decision_batch(
                 await cancel_and_drain(cancel_task)
             if cancel.is_set():
                 raise _InterruptInConsume()
-        await io.send(batch.events)
+        token = approved_on_card.set(batch.on_card)
+        try:
+            await io.send(batch.events)
+        finally:
+            approved_on_card.reset(token)
     except BaseException as err:
         await _bounded(
             asyncio.create_task(
@@ -1833,8 +1840,11 @@ async def _bill_once(billing: BillingPosture, event: object, billed_event_ids: s
         if isinstance(billing, ObservationBilled):
             if await billing.record(observation=event) is False:
                 return  # durable pending; allow same-revision post-run retries
-        elif (outcome := current_outcome.get()) is not None:
-            outcome.note_usage(event, metered=False)
+        else:
+            if billing.observe is not None:
+                await billing.observe(observation=event)
+            if (outcome := current_outcome.get()) is not None:
+                outcome.note_usage(event, metered=False)
         billed_event_ids.add(key)
         return
     if not isinstance(event, BetaManagedAgentsSpanModelRequestEndEvent):

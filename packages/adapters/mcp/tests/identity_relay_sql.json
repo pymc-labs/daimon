@@ -33,7 +33,7 @@
     "SELECT routines.id, routines.tenant_id, routines.created_by_user_id, routines.agent_id, routines.agent_name, routines.name, routines.cron_expr, routines.timezone, routines.trigger_message, routines.enabled, routines.catch_up_policy, routines.last_skipped_from, routines.last_skipped_until, routines.last_skip_reason, routines.next_fire_at, routines.source_routine_id, routines.seeded_after, routines.last_fired_at, routines.last_fired_slot, routines.last_finished_at, routines.handback_paused_at, routines.handback_enabled, routines.handback_next_fire_at, routines.last_finished_claim_at, routines.last_error, routines.last_result_tail, routines.destination_kind, routines.destination_id, routines.delivery_status, routines.delivery_lease_owner, routines.delivery_lease_expires_at, routines.delivery_note, routines.delivery_payload, routines.delivered_at, routines.channel_id, routines.made_in_channel_id, routines.source_provenance_known, routines.source_channel_id, routines.source_thread_id, routines.created_at, routines.updated_at, routines.owner_notice, routines.last_problem, routines.last_problem_claim_at, routines.delivery_hold \nFROM routines \nWHERE routines.id = $1::UUID AND routines.tenant_id = $2::UUID",
     "SELECT lead_intake_executions.tenant_id AS lead_intake_executions_tenant_id, lead_intake_executions.id AS lead_intake_executions_id, lead_intake_executions.routine_id AS lead_intake_executions_routine_id, lead_intake_executions.expires_at AS lead_intake_executions_expires_at, lead_intake_executions.workflow_run_id AS lead_intake_executions_workflow_run_id, lead_intake_executions.routine_revision AS lead_intake_executions_routine_revision \nFROM lead_intake_executions \nWHERE lead_intake_executions.tenant_id = $1::UUID AND lead_intake_executions.id = $2::UUID",
     "SELECT usage_reconcile_progress.agent_chat_signed_in \nFROM usage_reconcile_progress \nWHERE usage_reconcile_progress.managed_session_id = $1::VARCHAR AND usage_reconcile_progress.agent_chat_channel IS NULL",
-    "SELECT workflow_runs.id, workflow_runs.tenant_id, workflow_runs.workflow_id, workflow_runs.version, workflow_runs.number, workflow_runs.mode, workflow_runs.status, workflow_runs.waiting_reason, workflow_runs.outcome, workflow_runs.failure_reason, workflow_runs.failure_message, workflow_runs.failure_step, workflow_runs.run_as_account_id, workflow_runs.triggered_by, workflow_runs.trigger_kind, workflow_runs.trigger_key, workflow_runs.inputs, workflow_runs.untrusted_inputs, workflow_runs.label, workflow_runs.concurrency_key, workflow_runs.parent_run_id, workflow_runs.parent_step_id, workflow_runs.forked_from_run_id, workflow_runs.forked_from_step, workflow_runs.redrive_count, workflow_runs.test_options, workflow_runs.origin, workflow_runs.card, workflow_runs.budget_usd, workflow_runs.cost_usd, workflow_runs.deadline_at, workflow_runs.last_seq, workflow_runs.head_hash, workflow_runs.started_at, workflow_runs.ended_at, workflow_runs.created_at, workflow_runs.updated_at \nFROM workflow_runs \nWHERE workflow_runs.id = $1::UUID AND workflow_runs.tenant_id = $2::UUID",
+    "SELECT workflow_runs.id, workflow_runs.tenant_id, workflow_runs.workflow_id, workflow_runs.version, workflow_runs.number, workflow_runs.mode, workflow_runs.status, workflow_runs.waiting_reason, workflow_runs.outcome, workflow_runs.failure_reason, workflow_runs.failure_message, workflow_runs.failure_step, workflow_runs.run_as_account_id, workflow_runs.triggered_by, workflow_runs.trigger_kind, workflow_runs.trigger_key, workflow_runs.inputs, workflow_runs.untrusted_inputs, workflow_runs.label, workflow_runs.concurrency_key, workflow_runs.parent_run_id, workflow_runs.parent_step_id, workflow_runs.forked_from_run_id, workflow_runs.forked_from_step, workflow_runs.redrive_count, workflow_runs.test_options, workflow_runs.origin, workflow_runs.card, workflow_runs.budget_usd, workflow_runs.cost_usd, workflow_runs.deadline_at, workflow_runs.last_seq, workflow_runs.head_hash, workflow_runs.started_at, workflow_runs.ended_at, workflow_runs.created_at, workflow_runs.updated_at, workflow_runs.estimates \nFROM workflow_runs \nWHERE workflow_runs.id = $1::UUID AND workflow_runs.tenant_id = $2::UUID",
     "SELECT workflows.id, workflows.tenant_id, workflows.name, workflows.home_channel_id, workflows.visibility, workflows.status, workflows.owner_account_id, workflows.live_version, workflows.draft_spec, workflows.draft_revision, workflows.draft_base_version, workflows.draft_updated_by_account_id, workflows.draft_updated_at, workflows.run_counter, workflows.monthly_cap_usd, workflows.state, workflows.state_updated_at, workflows.made_in, workflows.converted_from, workflows.created_at, workflows.updated_at \nFROM workflows \nWHERE workflows.tenant_id = $1::UUID AND workflows.id = $2::UUID",
     "SELECT workflow_versions.workflow_id AS workflow_versions_workflow_id, workflow_versions.number AS workflow_versions_number, workflow_versions.tenant_id AS workflow_versions_tenant_id, workflow_versions.spec AS workflow_versions_spec, workflow_versions.spec_hash AS workflow_versions_spec_hash, workflow_versions.note AS workflow_versions_note, workflow_versions.source AS workflow_versions_source, workflow_versions.published_by_account_id AS workflow_versions_published_by_account_id, workflow_versions.approved_by_account_id AS workflow_versions_approved_by_account_id, workflow_versions.agent_tools AS workflow_versions_agent_tools, workflow_versions.skills AS workflow_versions_skills, workflow_versions.published_at AS workflow_versions_published_at \nFROM workflow_versions \nWHERE workflow_versions.workflow_id = $1::UUID AND workflow_versions.number = $2::INTEGER",
     "SELECT workflow_steps.id, workflow_steps.tenant_id, workflow_steps.run_id, workflow_steps.node_id, workflow_steps.visit, workflow_steps.item_index, workflow_steps.parent_step_id, workflow_steps.status, workflow_steps.waiting_reason, workflow_steps.inputs, workflow_steps.output, workflow_steps.files, workflow_steps.posted, workflow_steps.summary, workflow_steps.route, workflow_steps.route_reason, workflow_steps.error_class, workflow_steps.error_message, workflow_steps.taint, workflow_steps.via, workflow_steps.lane, workflow_steps.reused, workflow_steps.lease_owner, workflow_steps.lease_expires_at, workflow_steps.generation, workflow_steps.cost_usd, workflow_steps.ready_at, workflow_steps.started_at, workflow_steps.ended_at, workflow_steps.created_at, workflow_steps.files_before \nFROM workflow_steps \nWHERE workflow_steps.run_id = $1::UUID AND workflow_steps.item_index IS NULL ORDER BY workflow_steps.created_at, workflow_steps.node_id, workflow_steps.visit",
@@ -45,7 +45,9 @@
     "SAVEPOINT sa_savepoint_3",
     "RELEASE SAVEPOINT sa_savepoint_3",
     "SAVEPOINT sa_savepoint_4",
-    "RELEASE SAVEPOINT sa_savepoint_4"
+    "RELEASE SAVEPOINT sa_savepoint_4",
+    "SELECT provider_binding_slot.binding_id, provider_binding_slot.generation \nFROM provider_binding_slot \nWHERE provider_binding_slot.tenant_id = $1::UUID AND provider_binding_slot.platform = $2::VARCHAR AND provider_binding_slot.channel_id = $3::VARCHAR AND provider_binding_slot.thread_id = $4::VARCHAR AND provider_binding_slot.account_id IS NOT DISTINCT FROM NULL",
+    "SELECT provider_binding_slot.binding_id, provider_binding_slot.generation \nFROM provider_binding_slot \nWHERE provider_binding_slot.tenant_id = $1::UUID AND provider_binding_slot.platform = $2::VARCHAR AND provider_binding_slot.channel_id = $3::VARCHAR AND provider_binding_slot.thread_id = $4::VARCHAR AND provider_binding_slot.account_id IS NOT DISTINCT FROM $5::VARCHAR"
   ],
   "cases": {
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[person's turn-signed, stamping the requester]": [
@@ -98,6 +100,8 @@
       11,
       12,
       13,
+      46,
+      47,
       14,
       10,
       15,
@@ -163,6 +167,8 @@
       11,
       12,
       13,
+      46,
+      47,
       14,
       10,
       15,
@@ -930,6 +936,8 @@
       11,
       12,
       13,
+      46,
+      47,
       14,
       10,
       15,

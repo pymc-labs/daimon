@@ -2,7 +2,9 @@
   "description": [
     "Preview and confirm the server's allowed model providers. Admin-only.",
     "",
-    "providers is the complete replacement list, not an addition. A server no",
+    "providers is the complete replacement list, not an addition. selfhosted_models",
+    "lists the self-hosted model ids the server offers (* matches any part); \"all\"",
+    "offers every model, and leaving it out keeps the saved list. A server no",
     "admin configured uses Anthropic and this install's keyed providers; saving a list",
     "narrows or widens that, and decides which companies get this server's conversations.",
     "Preview first, explain the server-wide scope and full list, then call with",
@@ -56,6 +58,24 @@
           "type": "string"
         },
         "type": "array"
+      },
+      "selfhosted_models": {
+        "anyOf": [
+          {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          {
+            "const": "all",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
       }
     },
     "required": [

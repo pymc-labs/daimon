@@ -371,6 +371,61 @@ async def test_happy_path_runs_once_and_returns_recovered_false(
     assert len(session_bodies) == 0, "no create_session call on the happy path"
 
 
+async def test_a_reply_settles_its_steering_before_the_turn_is_finalized(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    from daimon.core.turn import steering
+
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    row = await make_thread_session(
+        db_session,
+        tenant=tenant,
+        account=account,
+        platform="discord",
+        thread_id="thread-1",
+        ma_session_id="sess_1",
+    )
+    await db_session.commit()
+    order: list[str] = []
+
+    async def settle(reply: object) -> None:
+        order.append("settle")
+
+    async def finalize() -> None:
+        order.append("finalize")
+
+    monkeypatch.setattr(steering, "settle", settle)
+    deps = _deps(
+        sessionmaker=db_session_factory,
+        router=_router(session_bodies=[], dead_session_ids=set()),
+    )
+    admission = _admission(
+        account_id=account.id,
+        agent=ma_agent(id="ag_1", tenant_id=tenant.id),
+        env=ma_environment(id="env_1", tenant_id=tenant.id),
+    )
+    prepared = _prepared_turn(
+        deps=deps,
+        admission=admission,
+        tenant_id=tenant.id,
+        external_user_id="user-1",
+        ma_session_id="sess_1",
+        mapping_id=row.id,
+        session_account_id=account.id,
+    )
+
+    await run_prepared(
+        deps, replace(prepared, _finalize=finalize), tenant_id=tenant.id, thread_id="thread-1"
+    )
+
+    assert order == ["settle", "finalize"], "a client the backend still answers for is closed first"
+
+
 @pytest.mark.parametrize("recovers", [False, True])
 async def test_a_failed_memory_state_record_never_fails_a_completed_turn(
     monkeypatch: pytest.MonkeyPatch,
@@ -2331,7 +2386,11 @@ async def test_a_chat_turn_sends_mcp_context_in_front_of_the_message(
         deps=deps,
         admission=_admission(
             account_id=account.id,
-            agent=ma_agent(id="ag_1", tenant_id=tenant.id),
+            agent=ma_agent(
+                id="ag_1",
+                tenant_id=tenant.id,
+                mcp_servers=[{"type": "url", "name": "crm", "url": "https://crm.example/mcp"}],
+            ),
             env=ma_environment(id="env_1", tenant_id=tenant.id),
         ),
         tenant_id=tenant.id,
@@ -4349,6 +4408,7 @@ async def test_prepared_runtime_without_session_reads_refuses_before_the_message
         "managed-profile",
         "non-client-hold",
         "native-profile",
+        "selfhosted-profile",
         "helper",
         "nonhuman",
         "private-thread",
@@ -4381,11 +4441,15 @@ def test_direct_mention_admission_requires_a_personal_human_managed_agents_turn(
     grant = admission.grant
     assert grant is not None
     match case:
-        case "managed-profile" | "native-profile":
+        case "managed-profile" | "native-profile" | "selfhosted-profile":
             revision = ConfigRevision.create(
                 ChannelRef(tenant_id=str(tenant_id), platform="discord", channel_id="C1"),
                 1,
-                backend_selection("anthropic" if case == "managed-profile" else "openai"),
+                backend_selection("anthropic")
+                if case == "managed-profile"
+                else backend_selection("openai")
+                if case == "native-profile"
+                else backend_selection("selfhosted", "gateway/m"),
             )
             admission = dataclasses.replace(
                 admission, backend_revision=revision, backend_revision_origin="channel"

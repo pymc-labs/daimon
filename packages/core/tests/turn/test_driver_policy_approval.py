@@ -200,6 +200,40 @@ async def test_chat_write_shows_a_card_and_runs_only_after_confirm() -> None:
     ]
 
 
+async def test_only_a_card_approval_is_carried_with_its_send() -> None:
+    """A self-hosted journal records which allow a person gave; the sent events do not change."""
+    from daimon.core.turn.posture import approved_on_card
+
+    fa = FakeAnthropic()
+    _script(fa, ("tu_read", "linear", "list_teams"), ("tu_write", "linear", "create_issue"))
+    carried: list[frozenset[str]] = []
+    send = fa.beta.sessions.events.send
+
+    async def record(session_id: str, *, events: list[dict[str, object]]) -> object:
+        carried.append(approved_on_card.get())
+        return await send(session_id, events=events)
+
+    fa.beta.sessions.events.send = record  # type: ignore[method-assign]
+
+    async def card(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
+        return "approved"
+
+    await run_turn_on_leg(
+        fa,
+        user_message="file a bug",
+        tool_confirmation=PolicyApproval(
+            decide=interactive_decider(_ON, requester_platform_user_id="U1", confirm=card)
+        ),
+    )
+
+    assert frozenset({"tu_write"}) in carried
+    assert approved_on_card.get() == frozenset()
+    assert _confirmations(fa) == [
+        {"type": "user.tool_confirmation", "result": "allow", "tool_use_id": tu}
+        for tu in ("tu_read", "tu_write")
+    ]
+
+
 async def test_chat_write_denied_on_the_card_is_refused() -> None:
     fa = FakeAnthropic()
     _script(fa, ("tu_write", "hubspot", "update_deal"))

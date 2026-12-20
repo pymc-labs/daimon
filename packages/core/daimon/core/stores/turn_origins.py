@@ -147,6 +147,27 @@ async def get_active_origin(
     return TurnOriginRow.model_validate(origin) if origin is not None else None
 
 
+async def get_executing_origin(
+    session: AsyncSession,
+    *,
+    origin_id: uuid.UUID,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    now: datetime,
+) -> TurnOriginRow | None:
+    """The executing turn's own origin, on whatever platform it started: a chat app,
+    the web app or the operator's CLI."""
+    origin = await session.scalar(
+        select(TurnOrigin).where(
+            TurnOrigin.id == origin_id,
+            TurnOrigin.tenant_id == tenant_id,
+            TurnOrigin.account_id == account_id,
+            TurnOrigin.expires_at > now,
+        )
+    )
+    return TurnOriginRow.model_validate(origin) if origin is not None else None
+
+
 async def get_live_origin(
     session: AsyncSession,
     *,

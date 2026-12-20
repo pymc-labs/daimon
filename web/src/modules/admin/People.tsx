@@ -167,7 +167,7 @@ function PersonBody({ p, save }: { p: AdminPerson; save: { mutate: (b: Partial<A
       )}
       {spent && (
         <Section title="Spend this month">
-          <Link to={`/credits/spend?period=this&q=${encodeURIComponent(p.name)}`} className="text-sm hover:underline">{usd(spent.usd)}, {plural(spent.turns, "reply", "replies")}</Link>
+          <Link to={`/credits/spend?period=this&q=${encodeURIComponent(p.name)}`} className="text-sm hover:underline">{usd(spent.usd, spent.estimated)}, {plural(spent.turns, "reply", "replies")}</Link>
         </Section>
       )}
       {p.role === "visitor" && p.status === "active" && <SignInLink person={p} />}

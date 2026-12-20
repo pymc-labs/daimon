@@ -36,6 +36,8 @@ from daimon.core.agent_configuration import (
     ConfigurationReference,
     configuration_refusal,
     provider_preview_digest,
+    selfhosted_models_arg,
+    selfhosted_models_line,
 )
 from daimon.core.features.registry import DEFAULT, FEATURES
 from daimon.core.finer_drops import MODEL_SETTING_DROPS
@@ -572,6 +574,7 @@ def prompt_for_tool_call(
             {
                 "operation": "provider_allowlist",
                 "providers": data.get("providers"),
+                "selfhosted_models": data.get("selfhosted_models"),
                 "expected_revision": data.get("expected_revision"),
                 "preview_digest": data.get("preview_digest"),
             }
@@ -1146,7 +1149,7 @@ def backend_switch_callbacks(
                 assert reference.model is not None
                 if not service.enabled:
                     raise ValueError(configuration_refusal("feature_disabled"))
-                policy = await service.tenant_policy(tenant_id)
+                offer = await service.model_offer(tenant_id)
                 try:
                     async with sessionmaker() as session:
                         shown = await preview_provider_pin(
@@ -1155,7 +1158,7 @@ def backend_switch_callbacks(
                             platform=pin_channel.platform,
                             channel_id=pin_channel.channel_id,
                             value=reference.model,
-                            policy=policy,
+                            offer=offer,
                         )
                 except ChannelChangeRefused as exc:
                     raise ValueError(str(exc)) from exc
@@ -1200,12 +1203,19 @@ def backend_switch_callbacks(
                 policy = await service.tenant_policy(tenant_id)
                 if (
                     policy.revision != reference.expected_revision
-                    or provider_preview_digest(policy, reference.providers)
+                    or provider_preview_digest(
+                        policy, reference.providers, reference.selfhosted_models
+                    )
                     != reference.preview_digest
                 ):
                     raise StalePreview(STALE_SETTING_TEXT)
                 await service.set_tenant_allowlist(
-                    tenant_id, reference.providers, policy.revision, actor, dry_run=True
+                    tenant_id,
+                    reference.providers,
+                    policy.revision,
+                    actor,
+                    selfhosted_models=selfhosted_models_arg(reference.selfhosted_models),
+                    dry_run=True,
                 )
                 action = "Change allowed providers"
                 details = (
@@ -1213,6 +1223,8 @@ def backend_switch_callbacks(
                     "Applies to this server. Any provider other than Anthropic receives this "
                     "server's conversations and the connector data they use.",
                 )
+                if reference.selfhosted_models is not None:
+                    details = (*details, selfhosted_models_line(reference.selfhosted_models))
         except AgentBackendRefused as exc:
             if exc.reason in ("stale_preview", "stale_revision"):
                 raise StalePreview(STALE_SETTING_TEXT) from exc

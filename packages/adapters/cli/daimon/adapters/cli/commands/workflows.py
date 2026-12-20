@@ -68,6 +68,7 @@ class _RunLine(BaseModel):
     label: str
     started_at: str
     cost_usd: float
+    cost_estimated: bool
 
 
 class _CardLine(BaseModel):
@@ -180,7 +181,7 @@ async def list_workflows(
 ) -> None:
     env = await operator_env(rt, tenant_id)
     rows = await said(service.list_workflows(env))
-    columns = ("id", "name", "status", "live_version", "next_run", "spend_usd")
+    columns = ("id", "name", "status", "live_version", "next_run", "spend_usd", "spend_estimated")
     emit_rows(console, rows, columns=columns, as_json=as_json)
 
 
@@ -294,6 +295,7 @@ async def list_runs(
             label=r.label or "",
             started_at=r.started_at,
             cost_usd=r.cost_usd,
+            cost_estimated=r.cost_estimated,
         )
         for r in found
     ]

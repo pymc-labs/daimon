@@ -39,7 +39,7 @@ from daimon.core import channel_backend
 from daimon.core.agent_convert import (
     convert_agent_to_anthropic,
     convert_agent_to_daimon,
-    skill_receipt,
+    move_receipt,
 )
 from daimon.core.agent_fork import copy_agent
 from daimon.core.agent_identity import ensure_agent_face
@@ -73,7 +73,8 @@ from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.turn.notices import conversations_follow_line
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import ModelRef
-from mux.profiles import DAIMON_RECORD_PROVIDERS, selectable_models
+from mux.profiles import DAIMON_RECORD_PROVIDERS, open_models, selectable_models
+from mux.profiles.selfhosted import LOOP
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1154,7 +1155,8 @@ async def agents_backend_change(
             raise typer.BadParameter(
                 "--model applies to set with a backend; clear and revert take none."
             )
-        if model not in selectable_models(target):
+        # An open backend's models are the tenant's offer, which the service checks.
+        if not open_models(target) and model not in selectable_models(target):
             raise typer.BadParameter(
                 f"--model must be one of: {', '.join(selectable_models(target)) or 'none here'}."
             )
@@ -1205,6 +1207,7 @@ async def agents_backend_change(
             external_user_id=principal.os_user,
             explicit_target_name=name,
         ),
+        deployment=rt.settings,
     )
     agent = await channel_backend.load_backend_agent(
         rt.anthropic, rt.sessionmaker, tenant_id=tenant_id, agent_name=name
@@ -1393,12 +1396,14 @@ async def agents_archive(
 
 @agents_app.command(
     "convert",
-    help="Move an agent between Claude and OpenAI or Gemini.",
+    help="Move an agent between Claude and OpenAI, Gemini or a self-hosted model.",
 )
 def agents_convert_command(
     ctx: typer.Context,
     name: str,
-    to: Annotated[str | None, typer.Option("--to", help="anthropic, openai or gemini.")] = None,
+    to: Annotated[
+        str | None, typer.Option("--to", help="anthropic, openai, gemini or selfhosted.")
+    ] = None,
     yes: Annotated[bool, YES_OPTION] = False,
 ) -> None:
     settings = load_settings()
@@ -1424,8 +1429,8 @@ async def agents_convert(
     selector: TenantSelector | None = None,
 ) -> None:
     """Convert an agent between Managed Agents and a Daimon record (`agent_convert`)."""
-    if to not in (None, DEFAULT_BACKEND, *DAIMON_RECORD_PROVIDERS):
-        raise StoreError("--to takes anthropic, openai or gemini.")
+    if to not in (None, DEFAULT_BACKEND, *DAIMON_RECORD_PROVIDERS, LOOP.provider):
+        raise StoreError("--to takes anthropic, openai, gemini or selfhosted.")
     async with rt.sessionmaker() as session, session.begin():
         override = await resolve_tenant_override(session, selector)
         tenant_id = await discover_tenant(session, override=override)
@@ -1453,8 +1458,8 @@ async def agents_convert(
             provider=to,
         )
     console.print(f"[green]✓ converted agent {name!r} ({converted.agent.id})[/green]")
-    # Run as the operator: no person owns copied skills, so they are only listed.
-    for line in skill_receipt(converted):
+    # Run as the operator: copies go to the team library, and a move to Claude lists them.
+    for line in move_receipt(converted):
         console.print(f"[yellow]{line}[/yellow]")
 
 

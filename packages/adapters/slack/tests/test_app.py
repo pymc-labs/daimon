@@ -1574,7 +1574,7 @@ async def test_terminal_render_followed_by_raise_still_retires_card_intent(
             return_value="hello",
         ),
         patch(
-            "daimon.adapters.slack.app.download_as_image_blocks",
+            "daimon.adapters.slack.attachments.download_as_image_blocks",
             new_callable=AsyncMock,
             return_value=([], []),
         ),
@@ -4561,7 +4561,7 @@ async def test_interstitial_failure_clears_the_marker_and_the_cancel_registry(
             "daimon.core.turn.prepare.create_session", new_callable=AsyncMock
         ) as mock_create_session,
         patch(
-            "daimon.adapters.slack.app.download_as_image_blocks", new_callable=AsyncMock
+            "daimon.adapters.slack.attachments.download_as_image_blocks", new_callable=AsyncMock
         ) as mock_download_images,
         patch("daimon.core.turn.run.run_turn", new_callable=AsyncMock) as mock_run_turn,
     ):
@@ -7274,3 +7274,54 @@ async def test_queue_notice_delayed_by_reaction_is_fenced_to_held_turn(transitio
         )
     client.chat_postMessage.assert_not_awaited()
     client.reactions_add.assert_awaited_once()
+
+
+async def _suggest(
+    action_id: str, *, submitter: str = "member"
+) -> tuple[dict[str, Any], AsyncMock, AsyncMock]:
+    fake_client = _FakeSocketClient()
+    app = _make_app()
+    payload = {"type": "block_suggestion", "action_id": action_id, "value": "gpt"}
+    thread, panel = (
+        AsyncMock(return_value={"options": [1]}),
+        AsyncMock(return_value={"options": [2]}),
+    )
+    with (
+        patch.object(app, "_submitter_check", AsyncMock(return_value=submitter)),
+        patch("daimon.adapters.slack.app.thread_model_suggestions", thread),
+        patch("daimon.adapters.slack.app.model_suggestions", panel),
+    ):
+        req = SocketModeRequest(type="interactive", envelope_id="env_sugg_1", payload=payload)
+        await app.on_request(fake_client, req)  # type: ignore[arg-type]
+    assert fake_client.call_log == ["send_socket_mode_response"], "answered in the ack, once"
+    answer: dict[str, Any] = fake_client.sent_responses[0].payload or {}  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+    return answer, thread, panel
+
+
+async def test_a_model_search_is_answered_in_the_ack_by_the_select_it_came_from() -> None:
+    """Each model select's search goes to its own handler, for a verified host member."""
+    answer, thread, panel = await _suggest("thread_model_pick")
+    assert answer == {"options": [1]}
+    thread.assert_awaited_once()
+    panel.assert_not_awaited()
+    answer, thread, panel = await _suggest("agent_setup__backend_select")
+    assert answer == {"options": [2]}
+    thread.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("action_id", "submitter"),
+    [
+        ("thread_model_pick", "not_member"),
+        ("agent_setup__backend_select", "unavailable"),
+        ("other_select", "member"),
+    ],
+)
+async def test_a_model_search_from_an_unverified_asker_or_another_select_lists_nothing(
+    action_id: str, submitter: str
+) -> None:
+    """Only a host member's search of the model selects is answered."""
+    answer, thread, panel = await _suggest(action_id, submitter=submitter)
+    assert answer == {"options": []}
+    thread.assert_not_awaited()
+    panel.assert_not_awaited()

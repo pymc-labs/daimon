@@ -30,7 +30,8 @@ FILES: dict[str, str] = {
     "docs/artifacts.md": "parity",
     "docs/slack-app-manifest.yaml": "slack-manifest",
     "docs/teams-app-manifest.yaml": "teams-manifest",
-    "docker-compose.yml": "docs",
+    # Read like a docs page, and the harness service in it is what the harness-pool job runs.
+    "docker-compose.yml": "compose",
     "LICENSE": "prose",
     # Ruff and the wheel builds lint runs honour it.
     ".gitignore": "tooling",
@@ -132,6 +133,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     # tests/test_docs_knowledge.py reads docs/, docker-compose.yml and .env.example; some
     # parity tests read the pages whose claims they hold.
     "docs": ("core", "parity"),
+    "compose": ("core", "parity", "image-harness-pool"),
     "prose": (),
     "generated": ("lint", "core"),
     "tooling": ("lint",),
@@ -178,8 +180,17 @@ SUITES: dict[str, tuple[str, ...]] = {
     "mcp": (*_HOSTS, "mux"),
     "scheduler": _HOSTS,
     "mux": (*_HOSTS, "mux", "harness", "harness-conformance", "image-harness"),
-    # The mux tests drive the harness service.
-    "harness": ("harness", "harness-conformance", "mux", "image-harness", "lint"),
+    # The mux tests drive the harness service; the self-hosted parity tests import the package
+    # and read its fake pi and workspace setup.
+    "harness": (
+        "harness",
+        "harness-conformance",
+        "mux",
+        "parity",
+        "image-harness",
+        "image-harness-pool",
+        "lint",
+    ),
     "eval-sandbox": ("eval-sandbox", "image-eval-sandbox", "lint"),
     # The pod runtimes, whose end-to-end test runs against the built image.
     "eval-sandbox-runtime": (*_HOSTS, "mux", "image-eval-sandbox"),
@@ -268,6 +279,7 @@ JOBS: dict[str, tuple[str, ...]] = {
     "image-smoke": ("image-daimon", "simulated"),
     "migration-upgrade": ("migration-upgrade",),
     "harness-image": ("image-harness",),
+    "harness-pool": ("image-harness-pool",),
     "eval-sandbox-image": ("image-eval-sandbox",),
 }
 ALL_SUITES = tuple(sorted({s for suites in (*SUITES.values(), *JOBS.values()) for s in suites}))
@@ -278,9 +290,10 @@ SERVICES = ("discord", "slack", "teams", "scheduler", "web")
 COMPONENTS: dict[str, tuple[str, ...]] = {
     "core": ("daimon", "mcp", "workers:all"),
     "migrations": ("daimon", "migrate", "mcp", "workers:all"),
-    "mux": ("daimon", "mcp", "workers:all"),
+    # The harness image builds the mux package as well.
+    "mux": ("daimon", "mcp", "workers:all", "harness"),
     "door-runtime": ("daimon", "mcp", "workers:all"),
-    "deploy-workflow": ("daimon", "notebook", "report", "migrate", "mcp", "workers:all"),
+    "deploy-workflow": ("daimon", "notebook", "report", "harness", "migrate", "mcp", "workers:all"),
     "discord": ("daimon", "workers:discord"),
     "slack": ("daimon", "workers:slack"),
     "teams": ("daimon", "workers:teams"),
@@ -292,6 +305,7 @@ COMPONENTS: dict[str, tuple[str, ...]] = {
     "eval-sandbox-runtime": ("daimon", "workers:all"),
     "notebook-host": ("notebook",),
     "report-host": ("report",),
+    "harness": ("harness",),
 }
 _JOURNEY = re.compile(r"(^|/)test_j[0-9]+_[^/]*\.py$")
 
@@ -353,14 +367,16 @@ def matrix_legs(job: Mapping[str, Any]) -> list[Leg]:
 
 def _shipped(path: str) -> bool:
     """False for test files, which no image copies (.dockerignore, app Dockerfiles)."""
-    return not (path.startswith(("packages/", "apps/")) and "/tests/" in path)
+    return not path.startswith("tests/") and not (
+        path.startswith(("packages/", "apps/")) and "/tests/" in path
+    )
 
 
 def plan_deploy(paths: Iterable[str] | None) -> dict[str, str]:
     paths = None if paths is None else list(paths)
     full = paths is None or any(area(path) == "all" for path in paths)
     if paths is None or full:
-        parts = {"daimon", "notebook", "report", "migrate", "mcp", "workers:all"}
+        parts = {"daimon", "notebook", "report", "harness", "migrate", "mcp", "workers:all"}
     else:
         parts = {
             part for path in paths if _shipped(path) for part in COMPONENTS.get(area(path), ())
@@ -378,6 +394,7 @@ def plan_deploy(paths: Iterable[str] | None) -> dict[str, str]:
         "daimon_image": flag("daimon" in parts),
         "notebook_image": flag("notebook" in parts),
         "report_image": flag("report" in parts),
+        "harness_image": flag("harness" in parts),
         "migrate": flag("migrate" in parts),
         "mcp": flag("mcp" in parts),
         "workers": "all" if every else " ".join(s for s in SERVICES if s in refreshed),

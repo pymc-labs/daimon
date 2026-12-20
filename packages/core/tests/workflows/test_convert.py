@@ -410,20 +410,21 @@ async def test_a_moved_personal_routines_last_result_is_its_owners_alone(
             assert migration["last"]["text"] == shown, f"{reader.who}, edited {edited}"
 
 
-async def test_a_move_is_refused_by_what_publish_would_refuse(db_session: AsyncSession) -> None:
-    """X14: from-routine publishes through `publish_checks`: a channel on a harness that runs
-    no workflow steps keeps its routine."""
+async def test_a_move_is_refused_by_what_publish_would_refuse(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """X14: from-routine publishes through `publish_checks`: a channel on OpenAI, whose
+    shell a step without a built-ins grant can't turn off, keeps its routine."""
+    monkeypatch.setenv("DAIMON_CHANNEL_OPENAI_KEY", "set")
     env = await _env(db_session)
     routine_id = await _routine(db_session, env)
     tenant = await db_session.get(Tenant, env.who.tenant_id)
     assert tenant is not None
-    selfhosted = BackendConfig(backend="selfhosted", profile="selfhosted.loop", model="gpt-6-luna")
-    await set_channel_backend(
-        db_session, channel_ref(tenant.id, tenant.platform, "111"), selfhosted
-    )
+    openai = BackendConfig(backend="openai", profile="openai.persistent_workspace", model="gpt-5")
+    await set_channel_backend(db_session, channel_ref(tenant.id, tenant.platform, "111"), openai)
     await db_session.commit()
     plan = await convert.preview(env, routine_id)
-    assert "routines_unsupported" in [p.code for p in plan.validation.errors], plan.validation
+    assert "backend_unsupported" in [p.code for p in plan.validation.errors], plan.validation
     with pytest.raises(Invalid):
         await convert.from_routine(env, routine_id)
     assert await db_session.scalar(select(Routine.id).where(Routine.id == routine_id)), "kept"

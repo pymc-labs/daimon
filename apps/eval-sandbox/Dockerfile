@@ -52,7 +52,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /opt/venv /opt/venv
 COPY --from=tools /usr/local/bin/codex /usr/local/bin/gemini-api /usr/local/bin/
 COPY --from=tools /licenses/ /usr/local/share/licenses/
-COPY apps/harness/licenses/ /usr/local/share/licenses/codex/
+COPY apps/harness/licenses/codex-* /usr/local/share/licenses/codex/
 COPY --from=tools /usr/local/bin/agent-exec /opt/eval/bin/agent-exec
 COPY --from=tools /usr/local/bin/exec-bash /usr/local/bin/exec-dash /tmp/
 COPY apps/eval-sandbox/image/agent-shell /opt/eval/bin/agent-shell

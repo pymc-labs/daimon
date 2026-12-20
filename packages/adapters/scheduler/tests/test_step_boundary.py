@@ -108,6 +108,22 @@ def tick_step_names(source: str) -> set[str]:
     return set(_called_names(scopes)) | direct
 
 
+def once_step_names(source: str) -> set[str]:
+    """Steps run by the `--once` path alone."""
+    return set(
+        _called_names(
+            [
+                inner
+                for node in ast.walk(ast.parse(source))
+                if isinstance(node, ast.If)
+                and isinstance(node.test, ast.Attribute)
+                and node.test.attr == "once"
+                for inner in node.body
+            ]
+        )
+    )
+
+
 def _guarded(source: str) -> set[str]:
     """The module-level functions of `source` that carry `@scheduler_step`."""
     return {
@@ -182,6 +198,13 @@ def test_contract_covers_run_one_tick_and_the_loop_callbacks() -> None:
     steps = tick_step_names(_main_source())
     assert {"_run_one_tick_step", "_sweep_compute", "_sweep_privacy_deletes"} <= steps
     assert "run_one_tick" not in steps
+
+
+def test_one_tick_runs_every_pass_of_the_loop() -> None:
+    """`--once` runs the passes the loop runs, each loop's by its one-pass form."""
+    one_pass = {"_workflow_loops": "_workflows_once"}
+    loop = {one_pass.get(step, step) for step in tick_step_names(_main_source())}
+    assert loop - once_step_names(_main_source()) == set()
 
 
 def test_dispatch_shares_its_loop_with_no_other_step() -> None:

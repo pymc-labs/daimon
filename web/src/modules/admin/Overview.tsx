@@ -69,7 +69,7 @@ function OverviewBody({ data, period }: { data: OpsOverview; period: OpsPeriod }
               ["Slowest 5%", f.p95_ms == null ? "–" : duration(f.p95_ms)],
               ["Turned away busy", exact(f.busy)],
               ["Recovered by retry", exact(f.recovered)],
-              ["Cost per answer", usd(f.cost_per_answer_usd)],
+              ["Cost per answer", usd(f.cost_per_answer_usd, f.cost_estimated)],
             ]} />
           </div>
         </Section>

@@ -36,6 +36,7 @@ import httpx
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSkillParams
+from daimon.core.agent_record_facts import agent_facts
 from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.defaults.builtin_agent import builtin_lookup_names
 from daimon.core.defaults.ma_index import (
@@ -62,7 +63,9 @@ from daimon.core.skills.ingest import (
     bundle_from_upload,
     require_upload_suffix,
 )
+from daimon.core.skills.selfhosted import add_selfhosted_skill, is_selfhosted_agent
 from daimon.core.skills.service import (
+    AddedSkill,
     SkillHolder,
     StoredSkillUpload,
     UploadedSkill,
@@ -72,6 +75,7 @@ from daimon.core.skills.service import (
 from daimon.core.specs import merge_default_agent_toolset
 from daimon.core.stores.user_skills import load_user_skill, upsert_user_skill
 from daimon.core.teams_graph import is_graph_url, is_sharepoint_host
+from mux.contracts.resources import Agent
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -272,6 +276,23 @@ async def add_agent_skill(
     upload recorded; adding the same skill again attaches it without
     uploading twice.
     """
+    if is_selfhosted_agent(agent.id):
+        stored = await _add_selfhosted(
+            sessionmaker,
+            tenant_id=tenant_id,
+            agent=agent,
+            bundle=bundle,
+            account_id=added_by_account_id,
+            recheck=recheck,
+            attach=attach,
+        )
+        return SkillAddResult(
+            name=stored.name,
+            skill_id=stored.skill_id,
+            version=stored.version,
+            action=stored.action,
+            newly_attached=stored.newly_attached,
+        )
     result = await add_skill(
         _AnthropicSkillAddHost(
             client,
@@ -302,6 +323,32 @@ async def add_agent_skill(
         version=result.version,
         action=result.action,
         newly_attached=result.newly_attached,
+    )
+
+
+async def _add_selfhosted(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    agent: BetaManagedAgentsAgent,
+    bundle: SkillBundle,
+    account_id: uuid.UUID | None,
+    recheck: AgentRecheck,
+    attach: bool,
+) -> AddedSkill:
+    """A self-hosted agent's skill goes to Daimon's own catalog; no provider is called."""
+
+    async def gate(fresh: Agent) -> None:
+        await recheck(agent_facts(fresh, tenant_id=str(tenant_id)))
+
+    return await add_selfhosted_skill(
+        sessionmaker,
+        tenant_id=tenant_id,
+        agent_id=agent.id,
+        account_id=account_id,
+        bundle=bundle,
+        recheck=gate,
+        attach=attach,
     )
 
 

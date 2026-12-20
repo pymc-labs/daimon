@@ -42,6 +42,7 @@ from daimon.core.stores import (
     routine_approvals,
     routines,
     secret_shares,
+    selfhosted_memory,
     slack_turn_contexts,
     slack_user_tokens,
     support,
@@ -660,4 +661,9 @@ ERASABLE: tuple[Erasable, ...] = (
     # The failures a person hit, kept for admins; the admin's own resolve or mute only
     # loses their name (ops_issue_states.by_account_id is SET NULL).
     by_account("ops_events", (ops_events.count_for_account, ops_events.delete_for_account)),
+    # The person's own self-hosted memory: their stores with every agent, archived ones too.
+    by_account(
+        "selfhosted_memories",
+        (selfhosted_memory.count_for_account, selfhosted_memory.delete_for_account),
+    ),
 )

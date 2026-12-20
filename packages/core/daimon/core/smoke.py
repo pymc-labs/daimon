@@ -48,6 +48,7 @@ from functools import partial
 from pathlib import Path
 
 from anthropic import AsyncAnthropic
+from daimon.core.agent_record_ports import claude_cannot_run
 from daimon.core.defaults.provisioning import provision_tenant, reconcile_tenant_defaults
 from daimon.core.errors import DaimonError
 from daimon.core.headless_runner import run_turn
@@ -161,7 +162,10 @@ async def run_smoke_check(
         cached_id=None,
         apply_callable=_apply,
         cache=resolver_cache,
+        records=session_factory,
     )
+    if text := claude_cannot_run(resolved_agent_id, agent_tag, "The smoke check runs on Claude."):
+        raise SmokeCheckError(text)
     on_stage(f"resolving environment tag={environment_tag!r}")
     resolved_environment_id = await resolve_environment(
         anthropic,
@@ -170,6 +174,8 @@ async def run_smoke_check(
         cached_id=None,
         apply_callable=_apply,
         cache=resolver_cache,
+        records=session_factory,
+        agent_id=resolved_agent_id,
     )
     on_stage(f"resolved agent_id={resolved_agent_id} environment_id={resolved_environment_id}")
 

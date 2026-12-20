@@ -53,10 +53,6 @@ _LINES: Final[dict[str, tuple[str, RefusalAction | None]]] = {
     "model_not_selectable": ("That model isn't available. Pick another.", "pick_another_model"),
     "profile_not_selectable": ("That model isn't available. Pick another.", "pick_another_model"),
     "effort_not_offered": ("That model has no effort setting. Leave it on the default.", None),
-    "selfhosted_requires_channel_configuration": (
-        "This agent can't use that self-hosted model until an operator turns it on for it.",
-        None,
-    ),
     "channel_pin_lacks_capability": (
         "This channel's pinned provider can't run that here.",
         "switch_back_to_claude",
@@ -74,6 +70,15 @@ _LINES: Final[dict[str, tuple[str, RefusalAction | None]]] = {
     "no_previous_revision": ("There's no earlier setting to go back to.", None),
     "preview_unavailable": ("The preview couldn't be built. Try again.", "fresh_preview"),
     "revision_busy": ("Another change is in progress. Retry in a moment.", None),
+    "model_list_invalid": (
+        "That model list isn't valid. Use model ids, with * for any part.",
+        None,
+    ),
+    "model_list_empty": ("Choose at least one model, or offer every model.", None),
+    "model_list_all": (
+        "To offer every model, choose all models instead of listing one named all.",
+        None,
+    ),
 }
 
 #: Reasons that name the provider, or depend on who asks, or on a detail.
@@ -175,7 +180,7 @@ async def _convert_record_to_claude(
     actor: AgentActor,
     edit: AgentEditDeps,
 ) -> str:
-    from daimon.core.agent_convert import convert_agent_to_anthropic, skill_receipt
+    from daimon.core.agent_convert import convert_agent_to_anthropic, move_receipt
     from daimon.core.agent_editing import AgentEditError
 
     if not anthropic_configured(edit.client):
@@ -197,4 +202,4 @@ async def _convert_record_to_claude(
     except UserFacingError as error:
         raise AgentEditError(str(error), kind="conflict") from error
     moved = f"Moved {agent.name} to {provider_name(DEFAULT_BACKEND)}."
-    return " ".join((moved, *skill_receipt(converted)))
+    return " ".join((moved, *move_receipt(converted)))

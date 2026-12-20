@@ -494,12 +494,13 @@ def test_model_parameters_flow_through_azd_and_ai(templates: dict[str, dict]) ->
 
 
 def test_bicep_production_model_defaults_agree(templates: dict[str, dict]) -> None:
-    from mux.profiles import backend_selection
-
-    for entrypoint in ("main.bicep", "azd/main.bicep"):
-        assert templates[entrypoint]["parameters"]["modelName"]["defaultValue"] == (
-            backend_selection("selfhosted").model
-        )
+    """Both entrypoints deploy one default model, and `models.bicep` pins its version."""
+    defaults = {
+        templates[entrypoint]["parameters"]["modelName"]["defaultValue"]
+        for entrypoint in ("main.bicep", "azd/main.bicep")
+    }
+    known = re.findall(r"modelName == '([^']+)'", (ROOT / "deploy/azure/models.bicep").read_text())
+    assert len(defaults) == 1 and defaults <= set(known)
 
 
 @pytest.mark.parametrize(

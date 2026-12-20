@@ -82,7 +82,7 @@ export function WorkflowList() {
                 <TableCell className="max-xl:hidden">
                   <span className="flex items-center gap-2 whitespace-nowrap"><Avatar name={w.owner.name} className="size-5 text-[9px]" />{w.owner.name}</span>
                 </TableCell>
-                <TableCell className="pr-4 text-right text-muted-foreground lg:pr-6"><Money usd={w.spend_usd} /></TableCell>
+                <TableCell className="pr-4 text-right text-muted-foreground lg:pr-6"><Money usd={w.spend_usd} estimated={w.spend_estimated} /></TableCell>
               </TableRow>
             ))}
           </TableBody>

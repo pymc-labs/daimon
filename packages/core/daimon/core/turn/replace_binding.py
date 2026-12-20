@@ -13,11 +13,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import Literal, Protocol
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import structlog
@@ -29,6 +28,14 @@ from daimon.core.handoff_context import (
     render_lost_workspace_framing,
     render_previous_session,
     select_recent_turn_texts,
+)
+from daimon.core.media.files import (
+    MAX_FILE_BYTES,
+    MAX_FILES,
+    MAX_TOTAL_BYTES,
+    WorkspaceFile,
+    kept,
+    safe_filename,
 )
 from daimon.core.session_compat import (
     ChangeReason,
@@ -44,13 +51,14 @@ from daimon.core.turn.persistence import TurnPersistence
 from daimon.core.turn.prepare import ContinuityOutcome
 from mux.contracts.events import (
     AgentMessagePayload,
+    Event,
     TextPart,
     ToolUsePayload,
     UserMessagePayload,
 )
-from mux.contracts.ids import PageRequest, ResourceRef, Scope
-from mux.contracts.ports import Artifacts, ManagedAgents
-from mux.contracts.resources import ProviderBinding, ResourceBinding
+from mux.contracts.ids import Page, PageRequest, ResourceRef, Scope
+from mux.contracts.ports import ManagedAgents
+from mux.contracts.resources import Artifact, ProviderBinding, ResourceBinding
 from mux.errors import BindingConflict, MuxError, UnsupportedCapability
 from mux.state.lease import Lease, LeaseBusy, Slot, StaleFence
 from mux.state.store import ERA_REF, SESSION_REF, StateStore
@@ -60,9 +68,6 @@ log = structlog.get_logger(__name__)
 REPLACEMENT_LEASE_TTL = timedelta(minutes=5)
 BUSY_RETRY_S = 5
 MAX_EVENT_PAGES = 5
-MAX_CARRIED_FILES = 20
-MAX_CARRIED_FILE_BYTES = 10 * 1024 * 1024
-MAX_CARRIED_TOTAL_BYTES = 50 * 1024 * 1024
 CARRIED_FILES_DIR = "/workspace/previous"
 #: The binding ref holding the hash of the keys file its session mounted (`provider_env`).
 ENV_REF = "env_sha256"
@@ -161,6 +166,12 @@ def binding_decision(
     )
 
 
+class EventPages(Protocol):
+    async def list(
+        self, scope: Scope, session: ResourceRef, *, page: PageRequest
+    ) -> Page[Event]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class OldSession:
     """The session being replaced, and a driver that may read and terminate it."""
@@ -170,6 +181,8 @@ class OldSession:
     backend: ManagedAgents | None
     # Where the session was authorized, when not the caller's: a shared thread's own owner.
     scope: Scope | None = None
+    # Where its conversation is read, when not the driver's events: the host's record.
+    transcript: EventPages | None = None
 
     @property
     def session_id(self) -> str | None:
@@ -204,6 +217,18 @@ class Replacement:
     binding: ProviderBinding
     continuity: ContinuityOutcome
 
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceCarry:
+    """Whether the old working files are in the successor, and what did not come across."""
+
+    in_place: bool
+    not_carried: tuple[str, ...] = ()
+
+
+# The host moves the old session's working files, read in `Scope`, into the successor
+# that `era` names, before it is created.
+CarryWorkspace = Callable[[OldSession, Scope, str], Awaitable[WorkspaceCarry]]
 
 # The host creates the successor session (`resources` mounted) under `lease`, with
 # `era` suffixing its idempotency keys, and returns the binding to publish.
@@ -251,9 +276,10 @@ async def read_turns(scope: Scope, old: OldSession) -> OldConversation | None:
     texts: list[tuple[Literal["user", "agent"], str]] = []
     had_files = False
     page = PageRequest(limit=100, order="desc")
+    source = old.transcript or old.backend.events
     try:
         for _ in range(MAX_EVENT_PAGES):
-            result = await old.backend.events.list(scope, old.ref, page=page)
+            result = await source.list(scope, old.ref, page=page)
             for event in result.data:
                 payload = event.typed_payload()
                 had_files = had_files or _touches_workspace(payload)
@@ -293,7 +319,7 @@ def _touches_workspace(payload: object) -> bool:
 
 
 def _safe_name(filename: str, taken: set[str]) -> str:
-    base = re.sub(r"[^A-Za-z0-9._-]", "_", filename.rsplit("/", 1)[-1]).lstrip(".") or "file"
+    base = safe_filename(filename)
     name, suffix = base, 1
     while name in taken:
         suffix += 1
@@ -302,24 +328,79 @@ def _safe_name(filename: str, taken: set[str]) -> str:
     return name
 
 
+class Uploads(Protocol):
+    """Where carried files go: an `Artifacts` port, or `HeldFiles`."""
+
+    async def upload(
+        self,
+        scope: Scope,
+        body: AsyncIterator[bytes],
+        *,
+        filename: str,
+        media_type: str,
+        key: str,
+    ) -> Artifact: ...
+
+
+class HeldFiles:
+    """Carried files kept in memory, for a self-hosted workspace: no upload port exists, so
+    they ride as file parts with the conversation's first message."""
+
+    def __init__(self) -> None:
+        self.files: list[WorkspaceFile] = []
+
+    async def upload(
+        self,
+        scope: Scope,
+        body: AsyncIterator[bytes],
+        *,
+        filename: str,
+        media_type: str,
+        key: str,
+    ) -> Artifact:
+        data = b"".join([chunk async for chunk in body])
+        self.files.append(WorkspaceFile(filename, len(data), kept(data), media_type))
+        return Artifact(
+            ref=ResourceRef(
+                id=key,
+                kind="file",
+                provider="selfhosted",
+                account_scope_id="held",
+                tenant_id=scope.tenant_id,
+            ),
+            filename=filename,
+            media_type=media_type,
+            size_bytes=len(data),
+            created_at=datetime.now(UTC),
+        )
+
+
+def held_files(target: Uploads | None) -> tuple[WorkspaceFile, ...]:
+    """The files `target` kept in memory, if it is a `HeldFiles`."""
+    return tuple(target.files) if isinstance(target, HeldFiles) else ()
+
+
 async def carry_files(
-    scope: Scope, old: OldSession, target: Artifacts, key: str
+    scope: Scope,
+    old: OldSession,
+    target: Uploads,
+    key: str,
+    *,
+    files_dir: str = CARRIED_FILES_DIR,
 ) -> tuple[tuple[ResourceBinding, ...], tuple[str, ...]]:
     """Copy the old session's artifacts within the caps; mounts and their paths."""
     if old.backend is None or old.ref is None:
         return (), ()
     try:
-        listed = await old.backend.artifacts.list(
-            scope, old.ref, page=PageRequest(limit=MAX_CARRIED_FILES)
-        )
+        listed = await old.backend.artifacts.list(scope, old.ref, page=PageRequest(limit=MAX_FILES))
     except MuxError:
         return (), ()
     mounts: list[ResourceBinding] = []
     taken: set[str] = set()
     total = 0
-    for artifact in listed.data[:MAX_CARRIED_FILES]:
+    for artifact in listed.data[:MAX_FILES]:
         size = artifact.size_bytes
-        if size is None or size > MAX_CARRIED_FILE_BYTES or total + size > MAX_CARRIED_TOTAL_BYTES:
+        if size is None or size > MAX_FILE_BYTES or total + size > MAX_TOTAL_BYTES:
             continue
         try:
             body = old.backend.artifacts.download(scope, artifact.ref)
@@ -343,7 +424,7 @@ async def carry_files(
             ResourceBinding(
                 id=str(uuid5(NAMESPACE_URL, copied.ref.id)),
                 kind="artifact",
-                target_path=f"{CARRIED_FILES_DIR}/{_safe_name(artifact.filename, taken)}",
+                target_path=f"{files_dir}/{_safe_name(artifact.filename, taken)}",
                 resource=copied.ref,
             )
         )
@@ -422,14 +503,20 @@ def carry_framing(
     files: Sequence[str],
     model_id: str,
     agent_name: str,
+    workspace: WorkspaceCarry | None = None,
 ) -> Carried:
-    """Frame what came across. A text-only conversation carried whole loses nothing."""
+    """Frame what came across. A text-only conversation carried whole loses nothing, nor
+    one whose working files are in place."""
     if conversation is None:
         framing = render_lost_workspace_framing(model_id=model_id, previous_session=None)
         return Carried(framing, "replaced_after_loss", "history")
     turns = conversation.turns
     previous = render_previous_session(turns, from_agent_name=agent_name) if turns else None
-    kind: TransferKind = "transcript" if conversation.had_files or files else "full"
+    in_place = workspace is not None and workspace.in_place
+    # Working files said to be left behind were there, whatever the transcript shows.
+    lost = workspace is not None and not in_place and bool(workspace.not_carried)
+    held = conversation.had_files or bool(files) or lost
+    kind: TransferKind = "transcript" if held and not in_place else "full"
     framing = render_handoff_framing(
         model_id=model_id,
         transfer_kind=kind,
@@ -438,8 +525,9 @@ def carry_framing(
         to_agent_name=agent_name,
         requested_work=None,
         previous_session=previous,
-        not_carried=(),
+        not_carried=workspace.not_carried if workspace is not None else (),
         carried_files=files,
+        files_in_place=in_place,
     )
     return Carried(framing, "replaced", kind)
 
@@ -455,14 +543,18 @@ async def replace_binding(
     now: datetime,
     model_id: str,
     agent_name: str,
-    target_artifacts: Artifacts | None = None,
+    target_artifacts: Uploads | None = None,
+    files_dir: str = CARRIED_FILES_DIR,
     clock: Callable[[], datetime] | None = None,
     abandon: Callable[[ProviderBinding], Awaitable[object]] | None = None,
+    carry_workspace: CarryWorkspace | None = None,
 ) -> Replacement:
     """Replace `old` with a new session on the same binding, carrying its conversation.
 
     `clock` dates the lease renewal after the slow create. When the binding is lost
     meanwhile, `abandon` ends the session just created and the turn is told busy.
+    `carry_workspace` puts the old working files in the successor; when it cannot, the
+    old session's output files are carried instead.
     """
     expected = old.binding
     async with hold_slot(store, slot, now) as lease:
@@ -482,9 +574,16 @@ async def replace_binding(
         )
         with reading.holding(lease):
             conversation = await read_turns(reading_scope, old)
+            workspace = (
+                await carry_workspace(old, reading_scope, era)
+                if carry_workspace is not None and conversation is not None
+                else None
+            )
             mounts, files = (
-                await carry_files(reading_scope, old, target_artifacts, key)
-                if target_artifacts is not None and conversation is not None
+                await carry_files(reading_scope, old, target_artifacts, key, files_dir=files_dir)
+                if target_artifacts is not None
+                and conversation is not None
+                and not (workspace is not None and workspace.in_place)
                 else ((), ())
             )
         created = await create(era, mounts, lease)
@@ -510,6 +609,7 @@ async def replace_binding(
         files=files,
         model_id=model_id,
         agent_name=agent_name,
+        workspace=workspace,
     )
     log.info(
         "binding.replaced",
@@ -521,6 +621,7 @@ async def replace_binding(
         state=carried.state,
         transfer_kind=carried.transfer_kind,
         files_carried=len(files),
+        workspace_in_place=workspace is not None and workspace.in_place,
         old_session_terminated=terminated,
     )
     return Replacement(
@@ -534,5 +635,6 @@ async def replace_binding(
             if carried.framing.system is not None
             else (),
             predecessor_session_id=old.session_id,
+            files=held_files(target_artifacts),
         ),
     )

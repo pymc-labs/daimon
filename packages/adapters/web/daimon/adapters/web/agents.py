@@ -26,7 +26,6 @@ from daimon.core import (
     agent_catalog,
     agent_changes,
     agent_editing,
-    agent_model_names,
     agent_skill_files,
     agent_view,
 )
@@ -50,7 +49,12 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import list_skills_lenient_cached
 from daimon.core.model_presets import ModelSelection
 from daimon.core.model_switch import SwitchRefusal, preview_or_refusal
-from daimon.core.models_catalog import catalog_model, list_model_choices, priced_claude_ids
+from daimon.core.models_catalog import (
+    catalog_model,
+    editor_models,
+    other_provider_value,
+    priced_claude_ids,
+)
 from daimon.core.specs import AgentSpec
 from daimon.core.stores import agent_drafts as drafts_store
 from daimon.core.stores import agent_mcp_credentials as credentials_store
@@ -58,7 +62,6 @@ from daimon.core.stores import tenants as tenants_store
 from daimon.core.stores import web_people as people_store
 from daimon.core.tenant_summary import load_tenant_summary
 from fastapi import APIRouter, HTTPException
-from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import ModelRef
 from pydantic import BaseModel, Field, StringConstraints, ValidationError
 
@@ -154,25 +157,17 @@ async def _picked_elsewhere(
 
     Refused (403) unless the shared catalog offers it to this workspace now.
     """
-    named = next(
-        (
-            entry.model
-            for entry in agent_model_names.agent_catalog()
-            if model in (entry.model.id, f"{entry.model.provider}:{entry.model.id}")
-            and entry.model.provider != DEFAULT_BACKEND
-        ),
-        None,
-    )
+    named = other_provider_value(model)
     if named is None:
         return None
     enabled = d.backends is not None and d.backends.enabled
-    policy = (
-        await d.backends.tenant_policy(caller.person.tenant_id)
+    offer = (
+        await d.backends.model_offer(caller.person.tenant_id)
         if d.backends is not None and enabled
         else None
     )
     try:
-        return catalog_model(f"{named.provider}:{named.id}", tenant=policy)
+        return catalog_model(named, offer=offer)
     except AgentBackendRefused as exc:
         raise HTTPException(status_code=403, detail="That model isn't allowed here.") from exc
 
@@ -236,7 +231,7 @@ def agents_router(runtime: WebRuntime) -> APIRouter:
     async def list_agents(caller: Viewer) -> list[AgentSummary]:  # pyright: ignore[reportUnusedFunction]
         d = deps()
         tenant_id = caller.person.tenant_id
-        agents = await runtime.agents.agents(d.view.client, tenant_id)
+        agents = await runtime.agents.agents(d.view.client, tenant_id, records=runtime.sessionmaker)
         facts = await agent_view.load_agent_facts(
             d.view,
             tenant_id=tenant_id,
@@ -289,17 +284,17 @@ def agents_router(runtime: WebRuntime) -> APIRouter:
                 now=runtime.now(),
             )
         backends = make_backend_service(
-            runtime.sessionmaker, runtime.settings.turn, capture_source=NO_CAPTURE
+            runtime.sessionmaker,
+            runtime.settings.turn,
+            capture_source=NO_CAPTURE,
+            deployment=runtime.settings,
         )
-        policy = await backends.tenant_policy(tenant_id) if backends.enabled else None
-        offered = [c.model for c in list_model_choices(tenant=policy, default=None)]
+        offer = await backends.model_offer(tenant_id) if backends.enabled else None
         platform, found = await channel_names(
             runtime, tenant_id, {c.channel_id for c in summary.channels}
         )
         return Catalog(
-            models=agent_catalog.models_of(
-                agent_model_names.agent_catalog(), offered=offered, priced=priced_claude_ids()
-            ),
+            models=editor_models(offer=offer, priced=priced_claude_ids()),
             skills=agent_catalog.skills_of(
                 rows, tenant_id=tenant_id, descriptions=runtime.skill_descriptions
             ),

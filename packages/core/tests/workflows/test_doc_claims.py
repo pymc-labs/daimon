@@ -140,8 +140,12 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     ),
     "`output_required` does the same": _RULES_CASES,
     "unless it sits under `has()`": _RULES_CASES,
-    "a step can't pick its own model": _W + "test_step_model_lane.py::"
-    "test_publish_refuses_a_step_model_where_its_lane_would",
+    "can be any model that provider offers, on every provider": (
+        _PROVIDER[1],
+        _W + "test_step_model_lane.py::test_publish_takes_a_step_model_where_its_lane_would",
+        "tests/parity/test_workflow_step_model.py::"
+        "test_publish_and_the_run_take_any_offered_model_and_refuse_the_rest",
+    ),
     "needs an owner, its schedules and mentions are skipped": (
         _W + "test_triggers.py::test_a_schedule_is_skipped_while_its_workflow_needs_an_owner",
         _MENTION + "test_a_mention_is_left_to_chat_while_its_workflow_needs_an_owner",
@@ -443,7 +447,6 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "completes with its plain reply as its": _PARITY,
     "ends the run quietly when its reply": _PARITY,
     "runs on the model provider of the place it works in": _PROVIDER,
-    "must be one that provider offers": _PROVIDER[1],
     "a step there needs built-in tools on": _SHELL,
     "the draft step, its agent and its home are as published": (
         _SCHED

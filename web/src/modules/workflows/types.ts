@@ -116,7 +116,7 @@ export type Tick = { number: number; status: RunStatus; at: string }
 export type WorkflowSummary = {
   id: string; name: string; goal: string; status: Status; owner: Person; run_as: Person | null
   live_version: number | null; draft_revision: number | null; draft_changes: number
-  triggers: Trigger[]; ticks: Tick[]; next_run: string | null; spend_usd: number
+  triggers: Trigger[]; ticks: Tick[]; next_run: string | null; spend_usd: number; spend_estimated?: boolean
   visibility: "private" | "shared"; mine: boolean; shared_with_me: boolean; failing: boolean; steps: number
   /** Set on one-step workflows migrated from a routine. */
   source_routine: { id: string; name: string } | null
@@ -160,7 +160,7 @@ export type Version = { number: number; published_by: Person; published_at: stri
 export type WaitingReason = "approval" | "question" | "timer" | "event" | "poll" | "blocked" | "unknown"
 export type RunSummary = {
   id: string; number: number; status: RunStatus; label: string | null; trigger: { kind: TriggerKind; id: string }
-  started_at: string; duration_ms: number | null; current_step: string | null; cost_usd: number; version: number; test: boolean
+  started_at: string; duration_ms: number | null; current_step: string | null; cost_usd: number; cost_estimated?: boolean; version: number; test: boolean
   /** Title of the current step, or of the step a failed run ended on. */
   step_title: string | null
   workflow: { id: string; name: string }; waiting_reason: WaitingReason | null; triggered_by: Person | null
@@ -180,7 +180,7 @@ export type Calendar = { view: "calendar"; month: string; cards: RunCard[] }
 export type ErrorClass = "retryable" | "gate" | "contract" | "agent" | "unknown" | "fatal"
 export type AttemptStatus = "running" | "succeeded" | "failed" | "abandoned"
 export type Attempt = {
-  n: number; status: AttemptStatus; started_at: string; duration_ms: number | null; cost_usd: number
+  n: number; status: AttemptStatus; started_at: string; duration_ms: number | null; cost_usd: number; cost_estimated?: boolean
   session: string | null; error: { class: ErrorClass; message: string } | null
 }
 export type WaitKind = "approval" | "question" | "timer" | "event" | "poll"
@@ -210,7 +210,7 @@ export type StepAnswer = { kind: "approved" | "declined" | "timed_out" | "chose"
 /** One visit of a node, or one For each item. `key` is `node`, `node#2` for a later visit, `node[3]` for an item. */
 export type StepRun = {
   key: string; node: string; visit: number; item: { index: number; label: string } | null
-  status: StepStatus; started_at: string | null; ended_at: string | null; cost_usd: number
+  status: StepStatus; started_at: string | null; ended_at: string | null; cost_usd: number; cost_estimated?: boolean
   route: string | null; attempts: Attempt[]; wait: RunWait | null; lane: string | null
   /** For each: items done and in all. */
   progress: (Partial<AskProgress> & { done: number; total: number }) | null
@@ -228,7 +228,7 @@ export type RunFailure = { reason: string; message: string; step: string | null 
 /** What the ledger projects onto the run; the stream's events update it. */
 export type RunState = {
   status: RunStatus; waiting_reason: WaitingReason | null; failure: RunFailure | null; outcome: "completed" | "nothing_to_do" | null
-  ended_at: string | null; cost_usd: number; steps: StepRun[]; lanes: Lane[]; current_step: string | null
+  ended_at: string | null; cost_usd: number; cost_estimated?: boolean; steps: StepRun[]; lanes: Lane[]; current_step: string | null
 }
 /** `pinned` are the steps whose output is reused from run `pinned_from`. */
 export type RunTest = { live_writes: boolean; pinned: string[]; pinned_from: string | null }

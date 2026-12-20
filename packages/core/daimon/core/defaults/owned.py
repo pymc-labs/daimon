@@ -8,6 +8,7 @@ Managed Agents. With a key, every caller keeps creating Managed Agents records.
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 from typing import cast
 
 import structlog
@@ -17,6 +18,7 @@ from daimon.core.defaults.builtin_agent import builtin_lookup_names, resolve_bui
 from daimon.core.defaults.metadata import (
     BUILTIN_AGENT_NAME,
     LEGACY_BUILTIN_AGENT_NAME,
+    MA_METADATA_KEY_MANAGED,
     build_metadata,
     is_renamed_seeded_record,
 )
@@ -35,12 +37,13 @@ from daimon.core.tool_safety import (
     session_tools_for_policy,
     trusted_servers_for,
 )
-from mux.contracts.ids import ModelRef, Provider, Scope
-from mux.contracts.resources import Agent
+from mux.contracts.ids import ModelRef, Provider, Scope, SkillRef
+from mux.contracts.resources import Agent, AgentPatch
 from mux.contracts.resources import AgentSpec as RecordAgentSpec
 from mux.contracts.resources import EnvironmentSpec as RecordEnvironmentSpec
 from mux.errors import ProviderError
-from mux.profiles import selectable_models
+from mux.profiles import open_models, selectable_models
+from mux.profiles.selfhosted import LOOP
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -55,19 +58,41 @@ class NoKeyedProvider(DaimonError):
     """No Anthropic key and no other provider key: nothing can run an agent."""
 
 
-def owned_defaults_possible() -> bool:
-    """Whether a provider other than Anthropic has a deployment key."""
-    return any(provider_key_present(provider) for provider in DEFAULT_KEY_ENV)
+async def owned_defaults_possible(
+    sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID
+) -> bool:
+    """Whether a provider other than Anthropic has a deployment key, or the tenant a setup."""
+    from daimon.core.stores.selfhosted_catalog import get_setup
+
+    if any(provider_key_present(provider) for provider in DEFAULT_KEY_ENV):
+        return True
+    async with sessions() as session:
+        return await get_setup(session, tenant_id=tenant_id) is not None
 
 
-def keyless_provider() -> Provider:
-    """The provider a keyless install creates agents on: the first one keyed."""
-    for provider in DEFAULT_KEY_ENV:
-        if provider_key_present(provider):
-            return provider
-    raise NoKeyedProvider(
-        "Set an Anthropic, OpenAI or Gemini key before creating agents on this install."
-    )
+async def keyless_model(
+    sessions: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    provider: Provider | None = None,
+) -> ModelRef:
+    """The model a keyless install creates the tenant's agents on: `provider`'s default,
+    else the first keyed provider's, else the tenant's self-hosted default."""
+    from daimon.core.models_catalog import SELFHOSTED
+    from daimon.core.selfhosted_models import default_model, load_model_offer
+
+    keyed: list[Provider] = [p for p in DEFAULT_KEY_ENV if provider_key_present(p)]
+    target = provider or (keyed[0] if keyed else SELFHOSTED)
+    if not open_models(target):
+        return ModelRef(provider=target, id=selectable_models(target)[0])
+    async with sessions() as session:
+        offer = await load_model_offer(session, tenant_id, settings=None, now=datetime.now(UTC))
+    model = default_model(offer, target)
+    if model is None:
+        raise NoKeyedProvider(
+            "Set an Anthropic, OpenAI or Gemini key, or run `daimon selfhosted init`, "
+            "before creating agents on this install."
+        )
+    return ModelRef(provider=target, id=model)
 
 
 def owned_scope(tenant_id: uuid.UUID, account_id: uuid.UUID | None) -> Scope:
@@ -82,8 +107,8 @@ def owned_scope(tenant_id: uuid.UUID, account_id: uuid.UUID | None) -> Scope:
     )
 
 
-def owned_model(spec: AgentSpec, provider: Provider) -> ModelRef:
-    """The spec's model when a keyed provider serves it, else `provider`'s default."""
+def owned_model(spec: AgentSpec, default: ModelRef) -> ModelRef:
+    """The spec's model when a keyed provider serves it, else `default`."""
     from daimon.core.agent_model_names import resolve_model
 
     try:
@@ -96,26 +121,34 @@ def owned_model(spec: AgentSpec, provider: Provider) -> ModelRef:
         and provider_key_present(named.provider)
     ):
         return ModelRef(provider=named.provider, id=named.id)
-    return ModelRef(provider=provider, id=selectable_models(provider)[0])
+    return default
 
 
 def owned_agent_spec(
-    spec: AgentSpec, *, provider: Provider, metadata: dict[str, str]
+    spec: AgentSpec, *, default: ModelRef, metadata: dict[str, str]
 ) -> RecordAgentSpec:
-    """The record form of an authoring spec, on `provider`'s default model.
+    """The record form of an authoring spec, on `default` unless a keyed provider serves its own.
 
     Anthropic toolset and model extensions are dropped: the provider host supplies
-    its own tools. Skills attach later through the neutral skill host.
+    its own tools. A self-hosted record keeps the spec's own skills (`seeded_skills`);
+    any other skills attach later through the neutral skill host.
     """
     record = agent_spec({**dump_agent_spec(spec), "metadata": metadata})
+    model = owned_model(spec, default)
     return record.model_copy(
         update={
-            "model": owned_model(spec, provider),
+            "model": model,
             "tools": None,
-            "skills": None,
+            "skills": seeded_skills(spec) if model.provider == LOOP.provider else None,
             "extensions": None,
         }
     )
+
+
+def seeded_skills(spec: AgentSpec) -> tuple[SkillRef, ...]:
+    """The spec's skills that apply on every platform, unversioned: a turn loads them
+    from the seeded files. Platform-limited ones are added per turn, not kept on the record."""
+    return tuple(SkillRef(id=skill.skill_id) for skill in spec.skills or () if not skill.platforms)
 
 
 async def resolve_owned_agent(
@@ -178,7 +211,8 @@ async def reconcile_owned_agent(
 ) -> ResourceOutcome:
     """Create the agent as a Daimon record unless one of that name is live.
 
-    An existing record is left as is; edits go through the record seam.
+    An existing record is left as is; edits go through the record seam. Only a seeded
+    self-hosted record that never got its skills is given them.
     """
     scope = owned_scope(tenant_id, account_id)
     try:
@@ -192,8 +226,28 @@ async def reconcile_owned_agent(
     else:
         if create_only:
             raise AgentNameTaken(spec.name)
+        skills = seeded_skills(spec)
+        gets_skills = (
+            managed
+            and existing.spec.model.provider == LOOP.provider
+            and existing.spec.skills is None
+            and existing.spec.metadata is not None
+            and existing.spec.metadata.get(MA_METADATA_KEY_MANAGED) == "true"
+            and bool(skills)
+        )
+        if gets_skills and not dry_run:
+            await SelfHostedAgents(sessions).update(
+                scope,
+                existing.ref,
+                AgentPatch(skills=skills),
+                expected=existing.revision,
+                key=f"seeded-skills:{existing.ref.id}:{existing.revision.local}",
+            )
         return ResourceOutcome(
-            kind="agent", name=spec.name, action=Action.SKIPPED, anthropic_id=existing.ref.id
+            kind="agent",
+            name=spec.name,
+            action=Action.UPDATED if gets_skills else Action.SKIPPED,
+            anthropic_id=existing.ref.id,
         )
     if adds_or_repoints_door(
         (),
@@ -203,7 +257,7 @@ async def reconcile_owned_agent(
         raise SpecError(DOOR_CONNECTION_REFUSAL)
     if dry_run:
         return ResourceOutcome(kind="agent", name=spec.name, action=Action.CREATED)
-    provider = keyless_provider()
+    default = await keyless_model(sessions, tenant_id)
     metadata = build_metadata(
         tenant_id=tenant_id,
         name=spec.name,
@@ -212,7 +266,7 @@ async def reconcile_owned_agent(
         spec_hash=None,
         isolated=spec.isolated,
     )
-    record = owned_agent_spec(spec, provider=provider, metadata=metadata)
+    record = owned_agent_spec(spec, default=default, metadata=metadata)
     created = await create_owned_record(sessions, record, scope=scope, tenant_id=tenant_id)
     return ResourceOutcome(
         kind="agent", name=spec.name, action=Action.CREATED, anthropic_id=created.id

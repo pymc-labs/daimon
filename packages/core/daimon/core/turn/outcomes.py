@@ -260,6 +260,13 @@ class TurnObservation:
             ]
         return samples
 
+    def usage_refs(self) -> list[dict[str, str]]:
+        """The requests `billed_cost` sums, as the outcome row stores them."""
+        return [
+            self._usage[(sample.usage.session.id, sample.usage.id)]
+            for sample in self._counted_samples()
+        ]
+
     def billed_cost(self, markup: Decimal) -> Decimal | None:
         """What the turn has cost so far, with the markup; None when nothing was metered or
         a call has no price. The sum of the samples the turn's outcome row will carry."""
@@ -399,9 +406,7 @@ class TurnObservation:
             recovered=recovered,
             error_class=type(terminal_error).__name__ if terminal_error else None,
             release=current_release(),
-            usage_refs=[
-                self._usage[(sample.usage.session.id, sample.usage.id)] for sample in samples
-            ],
+            usage_refs=self.usage_refs(),
             input_tokens=total(
                 lambda sample: (
                     provider_uncached_input_tokens(sample.usage, sample.provider_price)

@@ -22,7 +22,12 @@ import structlog
 import structlog.contextvars
 from daimon.adapters.discord import workflow_asks, workflow_cards
 from daimon.adapters.discord.agent_setup.stale_picture import StalePictureChangeButton
-from daimon.adapters.discord.attachments import prepare_attachments, video_attachments
+from daimon.adapters.discord.attachments import (
+    attached,
+    prepare_attachments,
+    video_attachments,
+    workspace_files,
+)
 from daimon.adapters.discord.audience_rest import reader_from_settings
 from daimon.adapters.discord.audience_sync import AudienceSync, watch_gateway
 from daimon.adapters.discord.budget_notice import discord_budget_alerter, with_budget_notifier
@@ -127,7 +132,7 @@ from daimon.core.agent_identity import (
     resolve_agent_identity,
 )
 from daimon.core.agent_pins import agent_pin_names
-from daimon.core.anthropic_guard import guard_selfhosted_channel
+from daimon.core.anthropic_guard import AnthropicDisabled, guard_selfhosted_channel
 from daimon.core.anthropic_spend import spend_limit_error
 from daimon.core.audience_refusal import AUDIENCE_CONTAINED, AUDIENCE_UNCONFIRMED
 from daimon.core.authz import build_agent_ref
@@ -183,6 +188,7 @@ from daimon.core.participation_gates import BATCH_MAX_MESSAGES, BATCH_MAX_QUIET_
 from daimon.core.platform_words import words_for
 from daimon.core.posted_controls.lifecycle import drain_card_edits
 from daimon.core.routine_delivery import resolve_routine_identity, run_delivery_poller
+from daimon.core.selfhosted_models import open_side_calls
 from daimon.core.stores.agent_posts import get_post
 from daimon.core.stores.discord_message_admissions import (
     MessageClaim,
@@ -559,7 +565,7 @@ async def _resolve_agent_display_name(
     """
     try:
         agents = await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=records)
-    except _anthropic.APIError:
+    except (_anthropic.APIError, AnthropicDisabled):
         return "the previous agent"
     for candidate in agents:
         if candidate.id == ma_agent_id:
@@ -3831,6 +3837,14 @@ class DaimonBot(commands.Bot):
         self._thread_queue.enqueue(thread_id, message)
         generation = self._processing.generation(thread_id)
         notify = self._processing.should_notify(thread_id)
+        # 👀 says the running reply took it (`daimon.core.turn.steering`), files and all.
+        steered = not isinstance(message, ButtonMessage) and await self._processing.offer(
+            thread_id,
+            str(message.author.id),
+            message.content,
+            str(message.id),
+            functools.partial(attached, message) if message.attachments else None,
+        )
         # 📨 says it joins the next turn, whose ⏳ replaces it; no notice is posted.
         mail = message.guild is not None and await self._message_feature_on(
             message,
@@ -3838,7 +3852,7 @@ class DaimonBot(commands.Bot):
             "status_reactions",
             per_agent=True,
         )
-        emoji = QUEUED if mail else "⌛"
+        emoji = "👀" if steered else QUEUED if mail else "⌛"
         if id(message) in self._queued_reactions:
             self._queued_reactions[id(message)] = emoji
         try:
@@ -3859,6 +3873,7 @@ class DaimonBot(commands.Bot):
         if (
             notify
             and not mail
+            and not steered
             and not self._thread_lost(message)
             and self._processing.is_current(thread_id, generation)
         ):
@@ -4018,8 +4033,13 @@ class DaimonBot(commands.Bot):
                 for message in messages:
                     draining.pop(id(message), None)
 
+        async def taken(messages: list[discord.Message]) -> None:
+            await self._drop_queued(messages, tenant_id)
+
         try:
-            await self._thread_queue.drain(thread_id, compose=compose, run=run)
+            await self._thread_queue.drain(
+                thread_id, compose=compose, run=run, steered=(lambda m: str(m.id), taken)
+            )
         finally:
             # A cancelled/escaping author turn can leave the rest of its popped
             # batch unrun. Those messages must not retain a queue marker either.
@@ -5794,6 +5814,7 @@ class DaimonBot(commands.Bot):
             if isinstance(message.channel, discord.Thread)
             else None,
             caller_id=str(message.author.id),
+            default=self.runtime.deployment_default,
             force=False,
         ):
             return await self._orchestrate_observed_guarded(
@@ -6125,19 +6146,28 @@ class DaimonBot(commands.Bot):
                     max_chars=TITLE_MAX_CHARS[style],
                 )
                 try:
+                    backend = (
+                        admission.backend_revision.backend
+                        if admission.backend_revision is not None
+                        else None
+                    )
                     if (
                         await self._feature_on("thread_naming", tenant_id, parent_channel_id)
                         and opening_text
-                        and not (
-                            admission.backend_revision is not None
-                            and admission.backend_revision.backend == "selfhosted"
-                        )
                     ):
                         async with contextlib.AsyncExitStack() as typing:
                             try:
                                 await typing.enter_async_context(message.channel.typing())
                             except Exception as exc:  # best effort: typing never stops the open
                                 log.warning("discord.thread_open_typing_failed", error=str(exc))
+                            selfhosted = await typing.enter_async_context(
+                                open_side_calls(
+                                    self.runtime.sessionmaker,
+                                    tenant_id,
+                                    backend,
+                                    settings=self.runtime.settings,
+                                )
+                            )
                             thread_name = await generate_thread_name(
                                 fallback=thread_name,
                                 message_text=opening_text,
@@ -6152,12 +6182,9 @@ class DaimonBot(commands.Bot):
                                 channel_id=admission.budget_channel_id,
                                 agent_id=agent.id,
                                 style=style,
-                                provider=(
-                                    admission.backend_revision.backend
-                                    if admission.backend_revision is not None
-                                    else None
-                                ),
+                                provider=backend,
                                 openai_project=self.runtime.turn_deps.openai_project,
+                                selfhosted=selfhosted,
                             )
                     opened = await message.create_thread(
                         name=thread_name,
@@ -6453,33 +6480,24 @@ class DaimonBot(commands.Bot):
             # binding authorized this responder change (a handoff would have
             # resolved via config.thread_binding_kind == "handoff" instead),
             # so the copy offers the handoff rather than describing an error.
-            owner_name = "the previous agent"
-            if (
-                admission.backend_revision is None
-                or admission.backend_revision.backend != "selfhosted"
-            ):
-                owner_name = await _resolve_agent_display_name(
-                    self.runtime.anthropic,
-                    tenant_id=tenant_id,
-                    ma_agent_id=error.source_agent_id,
-                    records=self.runtime.sessionmaker,
-                )
+            owner_name = await _resolve_agent_display_name(
+                self.runtime.anthropic,
+                tenant_id=tenant_id,
+                ma_agent_id=error.source_agent_id,
+                records=self.runtime.sessionmaker,
+            )
             error_text = render_error(
                 error,
                 request_id=generate_request_id(),
                 new_responder=agent.name,
                 owner=owner_name,
                 channel=f"<#{parent_channel_id}>",
-                offer_button=not agent.id.startswith("sh_agent_"),
+                offer_button=True,
             )
             # Local import: thread_handoff imports this module.
             from daimon.adapters.discord.thread_handoff import hand_over_controls
 
-            controls = (
-                []
-                if agent.id.startswith("sh_agent_")
-                else hand_over_controls(agent_id=agent.id, agent_name=agent.name)
-            )
+            controls = hand_over_controls(agent_id=agent.id, agent_name=agent.name)
             summary, separator, remaining = error_text.partition("\nNew thread → ")
             responder, _, request_id_line = remaining.partition("\n`rid: ")
             handoff_card = card_view(
@@ -6933,6 +6951,7 @@ class DaimonBot(commands.Bot):
                     recovery_lifecycle=_recovery_lifecycle,
                     image_blocks=image_blocks,
                     video_attachments=video_attachments(attachments),
+                    workspace_files=workspace_files(attachments),
                     render_interval_s=2.0,
                     deadline=turn_deadline_at,
                     confirm_write=discord_confirmation_hook(

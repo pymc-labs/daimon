@@ -23,17 +23,19 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
+from daimon.core.memory_store import MemoryStore, keeps_daimon_memory
 from daimon.core.memory_view import (
     ChannelAgent,
     PersonalMemoryReply,
+    get_memory_content,
     get_own_personal_memory_store,
-    get_shared_memory_store_id,
+    get_shared_memory_store,
     held_place,
+    list_memory_paths,
     parse_memory_args,
     personal_memory_reply,
 )
 from daimon.core.mux_backend import resource_scope
-from daimon.core.mux_compat import list_memory_entries, read_memory
 from daimon.core.platform_words import DESCRIPTIONS
 from daimon.core.rule_views import is_memory_hidden
 from daimon.core.scope import ScopeContext
@@ -127,23 +129,27 @@ async def _resolve_agent(
         agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id)),
         account_id=principal.account_id,
         hold=hold,
+        daimon_memory=keeps_daimon_memory(str(agent.id)),
     )
 
 
 async def _resolve_store(
     runtime: DiscordRuntime, interaction: BotInteraction
-) -> tuple[str, str] | None:
-    """Resolve (agent_name, shown memory_store_id) for the invoking channel, or None.
+) -> tuple[str, MemoryStore] | None:
+    """Resolve (agent_name, shown store) for the invoking channel, or None.
 
     The agent-wide store, or in a held place the channel's own.
     """
     agent = await _resolve_agent(runtime, interaction)
     if agent is None:
         return None
-    store_id = await get_shared_memory_store_id(runtime.sessionmaker, agent)
-    if store_id is None:
-        return None
-    return agent.agent_name, store_id
+    store = await get_shared_memory_store(
+        runtime.sessionmaker,
+        runtime.anthropic,
+        agent,
+        scope=resource_scope(tenant_id=str(agent.tenant_id)),
+    )
+    return None if store is None else (agent.agent_name, store)
 
 
 def _personal_text(reply: PersonalMemoryReply) -> str:
@@ -213,13 +219,13 @@ class MemoryCog(commands.Cog):
                     await interaction.followup.send(view=notice_card(_EMPTY), ephemeral=True)
                     return
                 reply = await personal_memory_reply(
-                    runtime.anthropic,
-                    agent_name=agent.agent_name,
                     # Always the invoker's own: nothing in `path` selects an account.
-                    store_id=await get_own_personal_memory_store(runtime.sessionmaker, agent),
+                    await get_own_personal_memory_store(
+                        runtime.sessionmaker, runtime.anthropic, agent
+                    ),
+                    agent_name=agent.agent_name,
                     request=request,
                     command="/memory path:",
-                    scope=resource_scope(tenant_id=str(agent.tenant_id)),
                     held=agent.hold is not None,
                 )
                 # Memory itself is plain text; Daimon's own words are a card.
@@ -239,39 +245,21 @@ class MemoryCog(commands.Cog):
             if resolved is None:
                 await interaction.followup.send(view=notice_card(_EMPTY), ephemeral=True)
                 return
-            agent_name, store_id = resolved
-            scope = resource_scope(
-                tenant_id=str(
-                    derive_tenant_uuid(platform="discord", workspace_id=str(interaction.guild_id))
-                )
-            )
-
+            agent_name, store = resolved
             if path is None:
-                paths: list[str] = []
-                async for item in list_memory_entries(
-                    runtime.anthropic, store_id, path_prefix="/", scope=scope
-                ):
-                    if item.type == "memory":
-                        paths.append(item.path)
+                paths = await list_memory_paths(store)
                 if not paths:
                     await interaction.followup.send(view=notice_card(_EMPTY), ephemeral=True)
                     return
-                body = "\n".join(f"- `{p}`" for p in sorted(paths))
+                body = "\n".join(f"- `{p}`" for p in paths)
                 await interaction.followup.send(
                     _truncate(f"**{agent_name}'s memory** ({len(paths)} files)\n{body}"),
                     ephemeral=True,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 return
-
-            mem_id: str | None = None
-            async for item in list_memory_entries(
-                runtime.anthropic, store_id, path_prefix="/", scope=scope
-            ):
-                if item.type == "memory" and item.path == path:
-                    mem_id = item.id
-                    break
-            if mem_id is None:
+            content = await get_memory_content(store, path)
+            if content is None:
                 await interaction.followup.send(
                     view=notice_card(
                         f"No memory file called `{path}`.\n\nRun `/memory` to see them all."
@@ -279,8 +267,6 @@ class MemoryCog(commands.Cog):
                     ephemeral=True,
                 )
                 return
-            mem = await read_memory(runtime.anthropic, store_id, mem_id, scope=scope)
-            content = mem.content or ""
             await interaction.followup.send(
                 _fenced(f"**`{path}`**", content, _DISCORD_LIMIT),
                 ephemeral=True,

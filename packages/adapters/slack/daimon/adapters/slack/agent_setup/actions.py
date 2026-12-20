@@ -114,6 +114,7 @@ from daimon.adapters.slack.credential_submissions import post_ephemeral
 from daimon.adapters.slack.errors import render_error_notice
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.modal_limits import fit_title
+from daimon.adapters.slack.model_search import option_groups
 from daimon.adapters.slack.outsiders import channel_outsiders
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.adapters.slack.setup_conversations import (
@@ -775,6 +776,7 @@ async def load_details_view(
                 runtime.sessionmaker,
                 runtime.settings.turn,
                 capture_source=channel_backend.NO_CAPTURE,
+                deployment=runtime.settings,
             ),
             client=runtime.anthropic,
             session_factory=runtime.sessionmaker,
@@ -811,6 +813,42 @@ def _edit_deps(runtime: SlackRuntime) -> AgentEditDeps:
         resolver_cache=runtime.resolver_cache,
         deployment_default=runtime.deployment_default,
     )
+
+
+async def model_suggestions(runtime: SlackRuntime, payload: dict[str, Any]) -> dict[str, Any]:
+    """The options for the panel's model search: the first matches of what was typed, in
+    groups by provider. The workspace is the signed payload's; the catalog is its offer."""
+    team: dict[str, Any] = payload.get("team") or {}
+    team_id = str(team.get("id") or "")
+    view_info: dict[str, Any] = payload.get("view") or {}
+    meta = decode_panel_metadata(str(view_info.get("private_metadata") or ""))
+    if not team_id or meta is None or not meta.agent_name:
+        return option_groups(())
+    try:
+        picker = await read_picker(
+            channel_backend.make_backend_service(
+                runtime.sessionmaker,
+                runtime.settings.turn,
+                capture_source=channel_backend.NO_CAPTURE,
+                deployment=runtime.settings,
+            ),
+            client=runtime.anthropic,
+            session_factory=runtime.sessionmaker,
+            tenant_id=derive_tenant_uuid(platform="slack", workspace_id=team_id),
+            agent_name=meta.agent_name,
+        )
+    except (DaimonError, SQLAlchemyError, anthropic.APIError) as exc:
+        log.warning(
+            "slack.agent_setup.model_search_failed",
+            team_id=team_id,
+            causes=backend_refusal_causes(exc),
+            exc_info=exc,
+        )
+        return option_groups(())
+    if picker is None:
+        return option_groups(())
+    found = picker.limited(panel_views.SLACK_SELECT_LIMIT, str(payload.get("value") or ""))
+    return option_groups((c.group, panel_views.model_option(c)) for c in found)
 
 
 async def _model_action(
@@ -881,6 +919,7 @@ async def _model_action(
         capture_source=backend_capture.for_agent(
             runtime.turn_deps, account_id=principal.account_id, subject=subject
         ),
+        deployment=runtime.settings,
     )
     edit = _edit_deps(runtime)
     actor = panel_actor(tenant_id=tenant_id, account_id=principal.account_id, subject=subject)

@@ -33,6 +33,7 @@ from daimon.core.config import Settings
 from daimon.core.defaults.loader import split_frontmatter
 from daimon.core.defaults.ma_index import download_skill_version
 from daimon.core.headless_runner import LaneFiles, StepTurn
+from daimon.core.host_memory import HOST_MEMORY_TOOLS
 from daimon.core.lead_intake_execution import (
     DECIDE_ONLY,
     DECIDE_STEP_SKILLS,
@@ -484,6 +485,8 @@ def step_decider(
     listed = {k for k in node.tools} if isinstance(node.tools, list) else None
     decide_only = is_decide_step(node)
     research_only = is_research_step(node)
+    # Daimon's memory tools stand for the built-ins a Claude step reads its memory with.
+    memory = not MEMORY_BUILTINS.isdisjoint(tools_of(node).builtins)
     scoped = {s.tool for s in scopes}
     made: dict[str, set[str]] = {k: set(v) for k, v in (created or {}).items()}
 
@@ -548,6 +551,7 @@ def step_decider(
                     listed is not None
                     and inner.tool_name not in OWN_TOOLS
                     and inner.key not in listed
+                    and not (memory and inner.tool_name in HOST_MEMORY_TOOLS)
                 ):
                     return _deny(f"Refused {inner.key}: this step may only use its listed tools.")
             if inner.server_name is not None and not (own and inner.tool_name in OWN_TOOLS):

@@ -439,10 +439,12 @@ async def _run_one(
     from daimon.core.mcp_auth import internal_token_label, mint_agent_mcp_token
     from daimon.core.stores import host_call_cards as cards
     from daimon.core.stores.mcp_tokens import revoke_mcp_token
+    from daimon.core.turn.template_mcp import current_workflow_step
     from daimon.core.turn_origin import ExecutionFlags, current_execution_flags
 
     turn, grant = origin
-    # The confirmed call is as held, sealed and Slack-bound as the turn that runs it.
+    # The confirmed call is as held, sealed and Slack-bound as the turn that runs it, with its
+    # built-ins and workflow step, as that turn's own credential (`mint_chat_mcp_token`).
     flags = current_execution_flags.get() or ExecutionFlags()
     jti = uuid.uuid4()
     item = row.reference.get("eval_item")
@@ -462,6 +464,8 @@ async def _run_one(
             hold=flags.hold,
             slack_turn_context_id=flags.slack_turn_context_id,
             seal_ids=flags.seal_ids,
+            host_builtins=flags.host_builtins,
+            workflow_execution=current_workflow_step(),
             eval_item_id=uuid.UUID(item) if isinstance(item, str) else None,
         )
     claims = pyjwt.decode(

@@ -25,7 +25,6 @@ from cryptography.fernet import MultiFernet
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_editing import (
     BUILTIN_NAMES,
-    builtin_enabled,
     ma_tool_to_param,
 )
 from daimon.core.agent_editing import system_agent_rejection as _system_agent_rejection
@@ -43,6 +42,7 @@ from daimon.core.defaults.metadata import (
 )
 from daimon.core.defaults.skills import resolve_custom_skill_titles
 from daimon.core.errors import StoreError
+from daimon.core.features.model_input import builtin_enabled
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     internal_token_label,
@@ -86,7 +86,7 @@ from daimon.core.turn.mcp_context import ContextServer, context_servers
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.errors import ScopeViolation
 from mux.contracts.ids import Provider
-from mux.profiles import backend_selection
+from mux.profiles import fixed_default_model
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -203,6 +203,8 @@ class AgentView(AgentConfigDoc):
     updated_by: PersonRef
     last_used_at: datetime | None
     spend_usd: float
+    spend_estimated: bool = False
+    """Whether `spend_usd` holds an estimate: a request priced before its usage was read."""
     can_edit: bool
     can_view_details: bool
 
@@ -219,6 +221,7 @@ class AgentSummary(_Doc):
     updated_by: PersonRef
     last_used_at: datetime | None
     spend_usd: float
+    spend_estimated: bool = False
     can_edit: bool
     draft_changes: int
     model_label: str
@@ -254,6 +257,7 @@ class AgentFacts:
     updated_by_account_id: uuid.UUID | None = None
     last_used_at: datetime | None = None
     spend_usd: float = 0.0
+    spend_estimated: bool = False
     avatar_url: str = ""
     # What the skills' metadata says, by title; a skill not listed has no description.
     skill_descriptions: Mapping[str, str] = field(default_factory=dict[str, str])
@@ -282,7 +286,7 @@ def _model(agent: BetaManagedAgentsAgent, backend: AgentBackendRevision | None) 
     if backend is not None and backend.backend is not None and backend.backend != DEFAULT_BACKEND:
         return ModelChoice(
             # No model stored means the provider's default one.
-            id=backend.model or backend_selection(backend.backend).model or "",
+            id=backend.model or fixed_default_model(backend.backend) or "",
             backend=backend.backend,
             speed="standard",
             effort=backend.effort,
@@ -430,6 +434,7 @@ def build_agent_view(facts: AgentFacts, viewer: AgentViewer) -> AgentView:
         updated_by=_person(facts, facts.updated_by_account_id or shown_owner),
         last_used_at=facts.last_used_at,
         spend_usd=facts.spend_usd,
+        spend_estimated=facts.spend_estimated,
         can_edit=details and viewer.may_edit and not seeded,
         can_view_details=details,
     )
@@ -485,6 +490,7 @@ def summary_of(view: AgentView, *, draft_changes: int, runs_in: Sequence[str]) -
         updated_by=view.updated_by,
         last_used_at=view.last_used_at,
         spend_usd=view.spend_usd,
+        spend_estimated=view.spend_estimated,
         can_edit=view.can_edit,
         draft_changes=draft_changes,
         model_label=view.model.id,
@@ -898,7 +904,7 @@ async def load_agent_facts(
     ``spend_since=None`` skips use and spend, for callers that need only the config.
     """
     titles, _truncated = await resolve_custom_skill_titles(
-        deps.client, agents=agents, tenant_id=tenant_id
+        deps.client, agents=agents, tenant_id=tenant_id, sessions=deps.session_factory
     )
     facts: list[AgentFacts] = []
     async with deps.session_factory() as session:
@@ -906,9 +912,10 @@ async def load_agent_facts(
     shared = await _named_places(shared, deps, tenant_id)
     async with deps.session_factory() as session:
         # The credit pages' source: billed spend by agent, markup included.
+        estimated_agents: set[str | None] = set()
         costs = (
             await usage_events.costs_by_agent_in_tenant_since(
-                session, tenant_id=tenant_id, since=spend_since
+                session, tenant_id=tenant_id, since=spend_since, estimated=estimated_agents
             )
             if spend_since is not None
             else {}
@@ -996,6 +1003,7 @@ async def load_agent_facts(
                     updated_by_account_id=editor,
                     last_used_at=last_used.get(agent.id),
                     spend_usd=float(billed(costs.get(agent.id), deps.markup)),
+                    spend_estimated=agent.id in estimated_agents,
                     avatar_url=served_avatar_url(deps.avatar_base_url, avatar),
                 )
             )

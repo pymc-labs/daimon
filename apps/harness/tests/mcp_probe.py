@@ -11,13 +11,13 @@ from pathlib import Path
 import httpx
 import pytest
 import uvicorn
-from daimon_harness import model_adapter
+from daimon_harness import model_adapter, tools
 from daimon_harness.credentials import turn_credentials
 from daimon_harness.journal import Journal
 from daimon_harness.model_adapter import AzureModelAdapter
 from daimon_harness.runtime import TurnContext, discard_event
-from mcp.server.fastmcp import FastMCP
-from mux.drivers.selfhosted.wire import ActionRequest, MCPServer, TurnRequest
+from mcp.server.fastmcp import Context, FastMCP
+from mux.drivers.selfhosted.wire import CALL_META, ActionRequest, MCPServer, TurnRequest
 from openai import AsyncAzureOpenAI
 
 from .conftest import turn
@@ -40,10 +40,13 @@ async def mcp_turn_probe(
     journal = Journal(tmp_path)
     mcp = FastMCP("unit-test", stateless_http=True)
     executed: list[str] = []
+    named: list[object] = []
 
     @mcp.tool()
-    def echo(text: str) -> str:
+    def echo(text: str, ctx: Context) -> str:
         executed.append(text)
+        meta = ctx.request_context.meta
+        named.append(None if meta is None else (meta.model_extra or {}).get(CALL_META))
         return text if interop else text + " " + secret
 
     @mcp.tool()
@@ -96,7 +99,7 @@ async def mcp_turn_probe(
             follow_redirects=False,
         )
 
-    monkeypatch.setattr(model_adapter, "bound_mcp_http_client", local_tls_client)
+    monkeypatch.setattr(tools, "bound_mcp_http_client", local_tls_client)
     serving = asyncio.create_task(server.serve(sockets=[listener]))
     calls = 0
     http_harness_client: httpx.AsyncClient | None = None
@@ -307,11 +310,18 @@ async def mcp_turn_probe(
                     )
                     recorded = await collect(driver, session, after="0")
                     assert recorded[-1].payload["outcome"] == "completed"
+                    # The harness runs each call under an id of its own, never the model's.
+                    forbidden = {
+                        event.payload["call_id"]
+                        for event in recorded
+                        if event.type == "agent.tool_use"
+                        and event.payload["tool_name"] == "sample/forbidden"
+                    }
                     denied = [
                         event
                         for event in recorded
                         if event.type == "agent.tool_result"
-                        and event.payload["call_id"] == "denied-call"
+                        and event.payload["call_id"] in forbidden
                     ]
                     assert len(denied) == 1 and denied[0].payload["is_error"]
                     assert "denied" in str(denied[0].payload["content"]).lower()
@@ -361,8 +371,11 @@ async def mcp_turn_probe(
         return
     assert executed == ["mcp-result"]
     tool_use = next(data for kind, data in events if kind == "tool_use")
+    own = tool_use["call_id"]
+    assert own != "mcp-call", "the harness runs the call under its own id, not the model's"
+    assert named == [{"call_id": own, "thread_id": None}], "the request names its call"
     assert tool_use == {
-        "call_id": "mcp-call",
+        "call_id": own,
         "name": "sample/echo",
         "input": {"text": "mcp-result"},
         "executor": "mcp",

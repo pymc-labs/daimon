@@ -22,6 +22,8 @@ from daimon.core.defaults.loader import DeploymentDefault
 from daimon.core.hub_identity import HubTenant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.membership import CachedMembershipResolver, Membership
+from daimon.core.mux_backend import resource_scope
+from daimon.core.mux_compat import create_owned_agent
 from daimon.core.scope import ChannelScopeRef, TenantScopeRef
 from daimon.core.stores import workspace_members as members_store
 from daimon.core.stores.access_policy import set_access_policy
@@ -31,6 +33,8 @@ from daimon.core.stores.scoped_config_write import set_fields
 from daimon.testing.factories import make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent_payload
 from fastmcp.exceptions import ToolError
+from mux.contracts.ids import ModelRef
+from mux.contracts.resources import AgentSpec
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -261,6 +265,28 @@ async def test_resolve_daimon_rejects_ids_outside_the_callers_tenants(
         await _resolve_daimon(runtime, hub, str(foreign))
     with pytest.raises(ToolError, match="daimon not found"):
         await _resolve_daimon(runtime, hub, "not-a-uuid")
+
+
+async def test_an_agent_kept_only_by_daimon_is_listed_and_resolved_as_any_other(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    hub = await _two_tenant_hub(db_session)
+    t1, t2 = hub.tenants
+    owned = await create_owned_agent(
+        None,
+        AgentSpec(name="helper", model=ModelRef(provider="openai", id="gpt-5")),
+        scope=resource_scope(tenant_id=str(t2.tenant_id), account_id=str(t2.account_id)),
+        records=db_session_factory,
+    )
+    client = build_fake_anthropic(_agents_router({t1.tenant_id: [("ag_1", "helper")]}).dispatch)
+    runtime = _runtime(client, db_session_factory)
+    daimon_id = str(derive_agent_uuid(tenant_id=t2.tenant_id, ma_agent_id=owned.id))
+
+    listed = await _list_daimons_impl(runtime, hub)
+
+    assert daimon_id in [d.id for d in listed], f"the record is listed, got {listed!r}"
+    tenant, agent = await _resolve_daimon(runtime, hub, daimon_id)
+    assert (tenant.tenant_id, agent.id) == (t2.tenant_id, owned.id), "every daimon_id tool finds it"
 
 
 async def test_auth_for_acts_as_the_callers_account_in_that_tenant(

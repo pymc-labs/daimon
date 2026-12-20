@@ -8,6 +8,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from daimon_harness.errors import HarnessError
 from daimon_harness.journal import ConflictError, Journal
 from daimon_harness.runtime import TurnContext
 from daimon_harness.service import create_app
@@ -29,6 +30,149 @@ def test_ended_turn_refuses_tool_events_without_changing_history(tmp_path, kind)
             journal.append(request, kind, {})
         assert journal.events(request.session_id) == events
         assert journal.history(request.session_id) == history
+    finally:
+        journal.close()
+
+
+def test_ended_turn_takes_late_usage_once_for_a_request_closed_without_usage(
+    tmp_path: Path,
+) -> None:
+    journal = Journal(tmp_path)
+    request = TurnRequest.model_validate(turn())
+    lost: dict[str, JsonValue] = {
+        "kind": "usage_unavailable",
+        "message": "m",
+        "retryable": False,
+        "request_id": "r1",
+    }
+    late: dict[str, JsonValue] = {
+        "request_id": "r1",
+        "model": "m",
+        "input_tokens": 4,
+        "cached_input_tokens": 0,
+        "output_tokens": 2,
+        "reasoning_tokens": 0,
+    }
+    try:
+        journal.claim(request)
+        for kind, data in (
+            ("model_request_started", {"request_id": "r1", "model": "m"}),
+            ("error", lost),
+            ("model_request_started", {"request_id": "r2", "model": "m"}),
+            ("usage", {**late, "request_id": "r2"}),
+            ("turn_ended", {"outcome": "interrupted"}),
+        ):
+            journal.append(request, kind, data)
+        journal.append(request, "usage", late)
+        assert journal.events(request.session_id)[-1].data == late
+        for data in (late, {**late, "request_id": "r2"}, {**late, "request_id": "r3"}):
+            with pytest.raises(ConflictError, match="already ended"):
+                journal.append(request, "usage", data)
+    finally:
+        journal.close()
+
+
+def test_unsettled_lists_each_estimated_loss_not_billed_since_with_its_model(
+    tmp_path: Path,
+) -> None:
+    journal = Journal(tmp_path)
+    request = TurnRequest.model_validate(turn())
+
+    def lost(request_id: str | None, **more: JsonValue) -> dict[str, JsonValue]:
+        return (
+            {"kind": "usage_unavailable", "message": "m", "retryable": False}
+            | ({"request_id": request_id} if request_id else {})
+            | more
+        )
+
+    usage: dict[str, JsonValue] = {
+        "request_id": "r2",
+        "model": "m",
+        "input_tokens": 4,
+        "cached_input_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+    }
+    estimate: JsonValue = {"input_tokens": 4}
+    try:
+        journal.claim(request)
+        for kind, data in (
+            ("model_request_started", {"request_id": "r1", "model": "m1"}),
+            ("model_request_started", {"request_id": "r2", "model": "m2"}),
+            ("error", lost("r1", estimate=estimate)),  # listed
+            ("error", lost("r2", estimate=estimate)),  # billed since
+            ("usage", usage),
+            ("error", lost("r3")),  # no estimate
+            ("error", lost("r4", estimate=estimate)),  # listed, no start
+            ("error", lost(None, estimate=estimate)),  # listed, names no request
+        ):
+            journal.append(request, kind, data)
+        found = [(e.data.get("request_id"), model) for _, e, model in journal.unsettled()]
+        assert found == [("r1", "m1"), ("r4", ""), (None, "")]
+    finally:
+        journal.close()
+
+
+def test_an_ended_turn_takes_the_record_of_a_request_billed_by_its_estimate_once(
+    tmp_path: Path,
+) -> None:
+    journal = Journal(tmp_path)
+    request = TurnRequest.model_validate(turn())
+    usage: dict[str, JsonValue] = {
+        "request_id": "r1",
+        "model": "m",
+        "input_tokens": 4,
+        "cached_input_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+        "generation_id": "gen-1",
+    }
+    estimate, record = {**usage, "estimated": True}, {**usage, "output_tokens": 2}
+    try:
+        journal.claim(request)
+        journal.append(request, "model_request_started", {"request_id": "r1", "model": "m"})
+        journal.append(request, "usage", estimate)
+        journal.append(request, "turn_ended", {"outcome": "interrupted"})
+        assert [each[0].turn_id for each in journal.estimated()] == [request.turn_id]
+        with pytest.raises(ConflictError, match="already ended"):
+            journal.append(request, "usage", estimate)  # an estimate never follows one
+        journal.append(request, "usage", record)
+        assert journal.events(request.session_id)[-1].data == record
+        assert journal.estimated() == []
+        for again in (record, estimate):
+            with pytest.raises(ConflictError, match="already ended"):
+                journal.append(request, "usage", again)
+    finally:
+        journal.close()
+
+
+def test_usage_held_back_by_a_failed_reservation_keeps_its_thread(tmp_path: Path) -> None:
+    """A worker's usage that could not take a sequence is appended after a restart, still
+    under the worker's thread."""
+    journal = Journal(tmp_path)
+    request = TurnRequest.model_validate(turn())
+    journal.claim(request)
+
+    def unavailable(session_id: str, high_water: int) -> None:
+        raise OSError("sequence store unavailable")
+
+    journal.reserve = unavailable
+    usage: dict[str, JsonValue] = {
+        "request_id": "r1",
+        "model": "gpt-6-luna",
+        "input_tokens": 10,
+        "cached_input_tokens": 0,
+        "output_tokens": 2,
+        "reasoning_tokens": 0,
+    }
+    with pytest.raises(HarnessError, match="reservation"):
+        journal.append(request, "usage", usage, "w1")
+    journal.close()
+    journal = Journal(tmp_path)
+    try:
+        journal.flush_inventory(request.session_id)
+        (event,) = [e for e in journal.events(request.session_id) if e.type == "usage"]
+        assert (event.thread_id, event.data) == ("w1", usage)
     finally:
         journal.close()
 

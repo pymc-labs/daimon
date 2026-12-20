@@ -93,10 +93,11 @@ async def defaults_apply(
 ) -> None:
     client = None if rt.settings.anthropic.api_key is None else rt.anthropic
     local = {derive_tenant_uuid(platform="cli", workspace_id="local")}
-    if client is None and not owned_defaults_possible():
+    if client is None and not await owned_defaults_possible(rt.sessionmaker, next(iter(local))):
         console.print(
-            "defaults apply: no Anthropic, OpenAI or Gemini key is configured, so there is "
-            "nothing to run the default agents on. Set a provider key and run it again."
+            "defaults apply: no Anthropic, OpenAI or Gemini key or self-hosted setup is "
+            "configured, so there is nothing to run the default agents on. Set a provider key "
+            "or run `daimon selfhosted init`, then run it again."
         )
         # Self-hosted records need only Postgres, so they still move.
         report = await rename_selfhosted_defaults(

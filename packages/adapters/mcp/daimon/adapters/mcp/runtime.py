@@ -16,6 +16,7 @@ from cryptography.fernet import MultiFernet
 from daimon.adapters.mcp.slack_http import SlackHttpSession
 from daimon.adapters.mcp.tools.microsoft._access import MicrosoftGraph
 from daimon.adapters.mcp.tools.teams._client import TeamsBotClient
+from daimon.core.agent_chat_turns import AgentChats
 from daimon.core.artifacts import ArtifactStore
 from daimon.core.compute_provider import ComputeProvider
 from daimon.core.config import DiscordSettings, Settings
@@ -89,6 +90,8 @@ class McpRuntime:
     node_held: NodeHolds = field(default_factory=_no_holds)
     # Answers eval callers' tool calls (`middleware/eval_world.py`); None answers none.
     eval_world: FakeWorld | None = None
+    # Agent chat with agents on other providers; set when the chat tools register.
+    agent_chats: AgentChats | None = None
 
     def __post_init__(self) -> None:
         if self.identity_signer is not None and (

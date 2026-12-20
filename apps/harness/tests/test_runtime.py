@@ -5,9 +5,9 @@ from contextlib import suppress
 from pathlib import Path
 
 import pytest
-from daimon_harness.errors import HarnessError
-from daimon_harness.runtime import TurnContext, discard_event
-from mux.drivers.selfhosted.wire import InlineSkill, TurnRequest
+from daimon_harness.errors import HarnessError, ToolErrorResult
+from daimon_harness.runtime import TurnContext, command_limits, discard_event
+from mux.drivers.selfhosted.wire import InlineSkill, Limits, TurnRequest
 from pydantic import JsonValue
 
 from .conftest import turn
@@ -23,12 +23,12 @@ async def test_workspace_tools_and_skills(tmp_path: Path) -> None:
     assert runtime.read("nested/a.txt") == "one two"
     assert runtime.edit("nested/a.txt", "two", "three") == "edited"
     assert runtime.read("nested/a.txt") == "one three"
-    with pytest.raises(ValueError):
+    with pytest.raises(ToolErrorResult):
         runtime.edit("nested/a.txt", "missing", "new")
-    with pytest.raises(ValueError):
+    with pytest.raises(ToolErrorResult):
         runtime.write("../escape", "bad")
     (runtime.work / "link").symlink_to(tmp_path)
-    with pytest.raises(ValueError):
+    with pytest.raises(ToolErrorResult):
         runtime.read("link/secret")
     runtime.request.skills = [
         InlineSkill(
@@ -38,6 +38,26 @@ async def test_workspace_tools_and_skills(tmp_path: Path) -> None:
     instructions = await runtime.skills()
     assert "Use the analysis skill" in instructions
     assert (tmp_path / "skills/analysis/data.txt").read_text() == "data"
+
+
+async def test_the_prompt_lists_skills_without_their_bodies(tmp_path: Path) -> None:
+    """Each pinned skill costs its name, path and a bounded description; the model reads the
+    body from the file when it uses the skill."""
+    runtime = context(tmp_path)
+    body = "BODY-" + "x" * 5000
+    folded = "---\nname: b\ndescription: >\n  Two folded\n  lines.\nlicense: MIT\n---\n" + body
+    runtime.request.skills = [
+        InlineSkill(
+            name="a", files={"SKILL.md": f"---\nname: a\ndescription: 'Plan.'\n---\n{body}"}
+        ),
+        InlineSkill(name="b", files={"SKILL.md": folded}),
+        InlineSkill(name="c", files={"SKILL.md": f"# C\n\n{body}\nmore"}),
+    ]
+    prompt = await runtime.skills()
+    assert "BODY-" + "x" * 1019 in prompt, "a description is bounded"
+    assert "x" * 1020 not in prompt and "more" not in prompt and "license" not in prompt
+    assert f"Skill a: {tmp_path / 'skills/a/SKILL.md'}\nPlan." in prompt
+    assert "\nTwo folded lines.\n" in prompt and (tmp_path / "skills/c/SKILL.md").exists()
 
 
 async def test_bash_cwd_credentials_and_cancel(
@@ -66,12 +86,41 @@ async def test_async_file_helpers_execute_and_refuse_unsafe_paths(tmp_path):
         == "edited"
     )
     assert await runtime.async_file_operation("read", "nested/file") == "one three"
-    with pytest.raises(ValueError):
+    with pytest.raises(ToolErrorResult):
         await runtime.async_file_operation("write", "../escape", content="bad")
     (runtime.work / "link").symlink_to(tmp_path)
-    with pytest.raises(ValueError):
+    with pytest.raises(ToolErrorResult):
         await runtime.async_file_operation("read", "link/secret")
     assert not runtime.process_groups
+
+
+@pytest.mark.parametrize(
+    ("operation", "path", "fields", "reason"),
+    [
+        ("edit", "twice", {"old": "x", "new": "y"}, "old text occurs 2 times; include more"),
+        ("edit", "twice", {"old": "z", "new": "y"}, "old text not found; read the file"),
+        ("read", "missing", {}, "no such file or directory"),
+        ("read", "binary", {}, "the file is not UTF-8 text"),
+        ("write", "../escape", {"content": "x"}, "path is outside workspace and skills"),
+    ],
+)
+async def test_a_refused_file_operation_tells_the_model_why(
+    tmp_path, operation, path, fields, reason
+):
+    """A fixed reason the model can act on, never the path or the file's content."""
+    runtime = context(tmp_path)
+    (runtime.work / "twice").write_text("x x")
+    (runtime.work / "binary").write_bytes(b"\xff\xfe\x00secret")
+    with pytest.raises(ToolErrorResult) as refused:
+        await runtime.async_file_operation(operation, path, **fields)
+    assert str(refused.value.output).startswith(reason), refused.value.output
+
+
+async def test_a_long_read_says_where_it_was_cut(tmp_path):
+    runtime = context(tmp_path)
+    (runtime.work / "long").write_text("a" * 100_001)
+    output = await runtime.async_file_operation("read", "long")
+    assert output.startswith("a" * 100_000 + "\n[truncated at 100000 characters"), "marked"
 
 
 async def test_unjoined_worker_bounds_cleanup_and_refuses_further_tools(tmp_path):
@@ -128,6 +177,8 @@ async def test_cancel_during_spawn_waits_for_process_cleanup(tmp_path, monkeypat
 
     async def delayed_spawn(*args, **kwargs):
         child = await create(*args, **kwargs)
+        if not any(str(arg).endswith("sandbox_exec.py") for arg in args):
+            return child  # the disk count before the command spawns as well
         children.append(child)
         started.set()
         await release.wait()
@@ -276,9 +327,18 @@ async def test_tool_runtime_error_is_paired_and_next_call_runs(tmp_path: Path) -
 
 async def test_shell_deadline_and_success_reap_background_jobs(tmp_path: Path) -> None:
     runtime = context(tmp_path)
-    runtime.request.limits.deadline_s = 0.1
-    with pytest.raises(TimeoutError):
-        await runtime.bash("sleep 60")
+    # The clock includes starting the shell, which a loaded machine can take longer than 0.1 s
+    # to do: each stop says so, and a longer deadline shows the output it keeps.
+    for deadline in (0.1, 0.4, 1.6, 6.4):
+        runtime.request.limits.deadline_s = deadline
+        with pytest.raises(ToolErrorResult) as stopped:
+            await runtime.bash("echo started; sleep 60")
+        said = f"timed out after {deadline} s and was stopped\n"
+        assert stopped.value.output in (said, said + "started\n"), "said so"
+        if stopped.value.output == said + "started\n":
+            break
+    else:
+        pytest.fail("the shell never started")
     runtime.request.limits.deadline_s = 5
     output = await runtime.bash("nohup sleep 60 >/dev/null 2>&1 & echo $!")
     pid = int(output.splitlines()[-1])
@@ -294,8 +354,64 @@ async def test_shell_deadline_and_success_reap_background_jobs(tmp_path: Path) -
             await asyncio.sleep(0.01)
 
 
+@pytest.mark.parametrize(
+    ("command_s", "deadline_s", "cpus", "expected"),
+    [
+        (None, 3600, 1, (300, 301)),  # unset: 300 seconds, as before
+        (None, 120, 4, (120, 484)),
+        (4200, 4500, 2, (4200, 8402)),
+        (4200, 600, 1, (600, 601)),  # never past the turn's deadline
+        (0.5, 60, 8, (0.5, 16)),
+    ],
+)
+def test_command_limits_stop_by_the_clock_before_the_cpu_limit(
+    command_s: float | None, deadline_s: float, cpus: int, expected: tuple[float, int]
+) -> None:
+    limits = Limits(max_tool_calls=1, deadline_s=deadline_s, command_s=command_s)
+    seconds, cpu = command_limits(limits, cpus)
+    assert (seconds, cpu) == expected
+    assert cpu > seconds * cpus, "a command busy on every CPU reaches the clock first"
+
+
+async def gone(pid: int) -> bool:
+    """Whether a process ended (a zombie waiting for its reaper counts) within a moment."""
+    async with asyncio.timeout(3):
+        while True:
+            try:
+                if Path(f"/proc/{pid}/stat").read_text().split()[2] == "Z":
+                    return True
+            except (FileNotFoundError, ProcessLookupError):
+                return True
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("stop", ["command limit", "turn deadline", "cancel"])
+async def test_a_stopped_command_leaves_no_process(tmp_path: Path, stop: str) -> None:
+    runtime = context(tmp_path)
+    runtime.request.limits.command_s = 1 if stop == "command limit" else 60
+    runtime.request.limits.deadline_s = 1 if stop == "turn deadline" else 60
+    pid_file = runtime.work / "background.pid"
+    # Busy on one CPU with a child in the background: the clock, not the CPU limit, stops it.
+    task = asyncio.create_task(
+        runtime.bash("sleep 60 & echo $! > background.pid; while :; do :; done")
+    )
+    async with asyncio.timeout(3):
+        while not pid_file.exists() or not pid_file.read_text().strip():
+            await asyncio.sleep(0.01)
+    if stop == "cancel":
+        task.cancel()
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(asyncio.CancelledError if stop == "cancel" else ToolErrorResult):
+        await asyncio.wait_for(task, 5)
+    assert asyncio.get_running_loop().time() - started < 3
+    assert await gone(int(pid_file.read_text()))
+    assert not runtime.process_groups
+
+
 async def test_denied_tools_are_hidden_and_refused_with_exact_precedence(tmp_path: Path) -> None:
-    from daimon_harness.model_adapter import builtin_tools
+    from contextlib import AsyncExitStack
+
+    from daimon_harness.tools import harness_tools
 
     runtime = context(tmp_path)
     runtime.request.tool_policy = {
@@ -304,7 +420,9 @@ async def test_denied_tools_are_hidden_and_refused_with_exact_precedence(tmp_pat
         "sample/search": "auto",
         "sample/ask": "ask",
     }
-    assert {tool.name for tool in builtin_tools(runtime)} == {"read", "write", "edit"}
+    async with AsyncExitStack() as stack:
+        shown = {tool.name for tool in await harness_tools(runtime, stack)}
+    assert shown == {"read", "write", "edit", "glob", "grep"}
     assert runtime.permission("sample/search") == "auto"
     assert runtime.permission("sample/ask") == "ask"
     assert runtime.permission("sample/delete") == "deny"
@@ -333,7 +451,7 @@ async def test_file_tools_refuse_symlinks_and_special_files(tmp_path):
         lambda: runtime.write("link", "bad"),
         lambda: runtime.edit("link", "must", "bad"),
     ):
-        with pytest.raises(ValueError):
+        with pytest.raises(ToolErrorResult):
             await asyncio.to_thread(execute)
     fifo = runtime.work / "pipe"
     os.mkfifo(fifo)
@@ -343,7 +461,7 @@ async def test_file_tools_refuse_symlinks_and_special_files(tmp_path):
             lambda: runtime.write("pipe", "bad"),
             lambda: runtime.edit("pipe", "old", "new"),
         ):
-            with pytest.raises(ValueError):
+            with pytest.raises(ToolErrorResult):
                 await asyncio.to_thread(execute)
     assert outside.read_text() == "must-not-read-or-overwrite"
 
@@ -375,7 +493,7 @@ async def test_file_parent_swap_never_escapes_workspace(tmp_path):
             try:
                 output = await asyncio.to_thread(runtime.read, "directory/file")
                 assert output == "inside-value"
-            except ValueError:
+            except ToolErrorResult:
                 pass
     finally:
         stop.set()

@@ -1,31 +1,662 @@
-"""Postgres-only initialization is repeatable and never constructs a provider client."""
+"""`daimon selfhosted init` against a fake harness: safety checks, records, setup and catalog."""
 
 import asyncio
+import json
 import re
+import uuid
 from pathlib import Path
+from typing import Any
 
+import httpx
 import pytest
 from daimon.adapters.cli.commands import selfhosted
 from daimon.adapters.cli.main import app
-from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+from daimon.core.defaults.metadata import build_metadata
+from daimon.core.defaults.owned import create_owned_record, owned_scope
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.selfhosted_models import TOKEN_PREFIX
+from daimon.core.stores import agent_backends, security_audit, selfhosted_catalog
+from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
 from daimon.testing.factories import make_tenant
-from mux.contracts.ids import Scope
+from mux.contracts.ids import ModelRef, PageRequest, Scope
+from mux.contracts.resources import AgentFilter, AgentSpec
 from mux.drivers.selfhosted.config import HarnessConfig
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from typer.testing import CliRunner
 
-REQUIRED = [
-    "--channel",
-    "discord:1",
-    "--account-id",
-    "acct",
-    "--input-usd",
-    "1",
-    "--output-usd",
-    "2",
-    "--manifest",
-    "/tmp/selfhosted-init-test-runtime.json",
-]
+TOKEN_VAR = f"{TOKEN_PREFIX}PRIMARY"
+TOKEN = "harness-token-marker-never-print"
+FLASH = "openrouter/mistralai/mistral-5-flash"
+ASTRA = "openrouter/openai/gpt-6.3-astra"
+DB_URL = "postgresql+asyncpg://localhost/test"
+
+
+def _entry(model_id: str, **price: Any) -> dict[str, Any]:
+    return {
+        "id": model_id,
+        "provider": model_id.split("/")[0],
+        "name": model_id,
+        "supports": ["tools"],
+        "price": {
+            "input": "1",
+            "output": "2",
+            "source": "reported",
+            "as_of": "2020-01-01T00:00:00Z",
+            **price,
+        },
+    }
+
+
+class FakeHarness:
+    """Serves `/v0/healthz` and `/v0/models` to a caller holding the token."""
+
+    def __init__(self) -> None:
+        self.models = [_entry(FLASH), _entry(ASTRA, input="8", output="40")]
+        self.health: dict[str, Any] = {
+            "ok": True,
+            "protocol": "daimon-harness/0",
+            "version": "1",
+            "capabilities": [],
+        }
+        self.calls: list[tuple[str, str]] = []
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        self.calls.append((request.url.path, request.headers.get("authorization", "")))
+        if request.headers.get("authorization") != f"Bearer {TOKEN}":
+            return httpx.Response(401, json={"error": {"code": "unauthorized"}})
+        if request.url.path == "/v0/healthz":
+            body = self.health
+        else:
+            body = {
+                "models": self.models,
+                "fetched_at": "2026-12-17T00:00:00Z",
+                "stale": False,
+            }
+        return httpx.Response(200, json=body)
+
+
+@pytest.fixture(autouse=True)
+def keyless_install(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No provider key on the install, and the shipped defaults to seed from."""
+    for variable in (
+        "DAIMON_ANTHROPIC__API_KEY",
+        "DAIMON_CHANNEL_OPENAI_KEY",
+        "DAIMON_CHANNEL_GEMINI_KEY",
+    ):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv("DAIMON_DEFAULTS_ROOT", str(Path(__file__).parents[5] / "defaults"))
+
+
+@pytest.fixture
+def keyed_install(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DAIMON_ANTHROPIC__API_KEY", "sk-ant-offline-marker")
+
+
+@pytest.fixture
+def harness(monkeypatch: pytest.MonkeyPatch) -> FakeHarness:
+    fake = FakeHarness()
+    monkeypatch.setenv(TOKEN_VAR, TOKEN)
+    monkeypatch.setattr(
+        selfhosted,
+        "_http_client",
+        lambda: httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)),
+    )
+    return fake
+
+
+def _args(*extra: str, url: str = "https://harness.example", database_url: str = DB_URL):
+    return ["selfhosted", "init", "--harness-url", url, "--database-url", database_url, *extra]
+
+
+def _plain(text: str) -> str:
+    # Typer forces rich styling under CI, which splits option names.
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+
+@pytest.fixture
+def cli_db(db_nullpool_engine, db_clean, monkeypatch):
+    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    monkeypatch.setattr(selfhosted, "build_engine", lambda url: db_nullpool_engine)
+    return sessions
+
+
+def _seed_tenants(sessions, count: int) -> list[uuid.UUID]:
+    async def seed():
+        async with sessions.begin() as db:
+            return [(await make_tenant(db)).id for _ in range(count)]
+
+    return asyncio.run(seed())
+
+
+def _stored(sessions, tenant_id):
+    async def read():
+        async with sessions() as db:
+            setup = await selfhosted_catalog.get_setup(db, tenant_id=tenant_id)
+            models = (
+                []
+                if setup is None
+                else await selfhosted_catalog.load_models(
+                    db, tenant_id=tenant_id, environment_id=setup.environment_id
+                )
+            )
+            return setup, models
+
+    return asyncio.run(read())
+
+
+def test_init_stores_setup_and_catalog_and_prints_the_summary(cli_db, harness):
+    (tenant,) = _seed_tenants(cli_db, 1)
+    result = CliRunner().invoke(
+        app,
+        _args(
+            "--default-model", FLASH, "--infrastructure-usd", "0.002", "--reply-limit-usd", "0.75"
+        ),
+    )
+    assert result.exit_code == 0, result.output
+    setup, models = _stored(cli_db, tenant)
+    assert setup is not None
+    assert (setup.harness_origin, setup.auth_ref) == ("https://harness.example", TOKEN_VAR)
+    assert (setup.default_model, setup.reply_limit_cents) == (FLASH, 75)
+    assert str(setup.infrastructure_usd) == "0.002000"
+    assert [m.model_id for m in models] == [FLASH, ASTRA], "the first catalog is stored with it"
+    lines = result.stdout.splitlines()
+    assert lines[0] == f"team: {tenant}"
+    assert lines[1:3] == [f"environment: {setup.environment_id}", f"agent: {setup.agent_id}"]
+    assert lines[3:5] == ["models: 2", f"default model: {FLASH}"]
+    assert lines[5:] == ["default agents: seeded"], "a keyless tenant needs nothing more"
+    assert TOKEN not in result.output, "the token is never printed"
+    assert {call[1] for call in harness.calls} == {f"Bearer {TOKEN}"}
+    assert [call[0] for call in harness.calls] == ["/v0/healthz", "/v0/models"]
+
+
+@pytest.mark.parametrize(
+    ("public_url", "warned"),
+    [
+        ("http://localhost:8000/mcp", "outside Docker"),
+        ("https://127.0.0.1/mcp", "outside Docker"),
+        ("http://daimon.example/mcp", "usable only on a loopback host"),
+        ("https://daimon.example/mcp", None),
+    ],
+)
+def test_init_warns_when_the_harness_cannot_use_the_public_url(
+    cli_db, harness, monkeypatch, public_url, warned
+):
+    _seed_tenants(cli_db, 1)
+    monkeypatch.setenv("DAIMON_MCP__PUBLIC_URL", public_url)
+    result = CliRunner().invoke(app, _args("--default-model", FLASH))
+    assert result.exit_code == 0, result.output
+    lines = [line for line in result.stdout.splitlines() if line.startswith("warning:")]
+    assert len(lines) == int(warned is not None), result.output
+    if warned:
+        assert public_url in lines[0] and "https" in lines[0] and warned in lines[0]
+
+
+def test_init_defaults_to_the_only_tenant_and_the_only_model(cli_db, harness):
+    (tenant,) = _seed_tenants(cli_db, 1)
+    harness.models = [_entry(FLASH)]
+    result = CliRunner().invoke(app, _args())
+    assert result.exit_code == 0, result.output
+    setup, _ = _stored(cli_db, tenant)
+    assert setup is not None and setup.default_model == FLASH
+
+
+def test_init_asks_for_a_default_model_when_the_harness_offers_several(cli_db, harness):
+    (tenant,) = _seed_tenants(cli_db, 1)
+    result = CliRunner().invoke(app, _args())
+    assert result.exit_code == 2
+    assert "2 models" in _plain(result.output) and "--default-model" in _plain(result.output)
+    assert _stored(cli_db, tenant) == (None, []), "nothing is written"
+
+
+def test_init_refuses_two_or_more_tenants_and_lists_them(cli_db, harness):
+    tenants = _seed_tenants(cli_db, 2)
+    result = CliRunner().invoke(app, _args("--default-model", FLASH))
+    assert result.exit_code == 2
+    assert all(str(tenant) in _plain(result.output) for tenant in tenants)
+    assert _stored(cli_db, tenants[0]) == (None, []) and harness.calls == []
+
+
+def test_init_with_no_team_says_to_add_the_bot_first(cli_db, harness):
+    result = CliRunner().invoke(app, _args("--default-model", FLASH))
+    assert result.exit_code == 2
+    said = " ".join(_plain(result.output).replace("│", " ").split())
+    assert "Add the bot to a workspace first" in said
+    assert harness.calls == []
+
+
+def test_a_rerun_without_model_flags_keeps_the_saved_models(cli_db, harness):
+    (tenant,) = _seed_tenants(cli_db, 1)
+    runner = CliRunner()
+    first = runner.invoke(app, _args("--default-model", ASTRA, "--side-call-model", FLASH))
+    assert first.exit_code == 0, first.output
+    again = runner.invoke(app, _args())
+    assert again.exit_code == 0, again.output
+    setup, _ = _stored(cli_db, tenant)
+    assert setup is not None and (setup.default_model, setup.side_call_model) == (ASTRA, FLASH)
+
+
+def test_init_names_its_environment_after_the_deployment_default(cli_db, harness, monkeypatch):
+    from daimon.core.scope import DeploymentDefault
+
+    (tenant,) = _seed_tenants(cli_db, 1)
+    monkeypatch.setattr(
+        selfhosted,
+        "parse_deployment_default",
+        lambda root: DeploymentDefault(environment_name="primary"),
+    )
+    result = CliRunner().invoke(app, _args("--default-model", FLASH))
+    assert result.exit_code == 0, result.output
+    setup, _ = _stored(cli_db, tenant)
+    scope = Scope(
+        tenant_id=str(tenant),
+        account_id="operator",
+        principal_id="cli",
+        authorization_id="cli-deployment-operator",
+    )
+    found = asyncio.run(SelfHostedEnvironments(cli_db).resolve(scope, "primary"))
+    assert setup is not None and str(found.ref.id) == str(setup.environment_id)
+
+
+def test_init_refuses_a_default_model_the_harness_does_not_offer(cli_db, harness):
+    (tenant,) = _seed_tenants(cli_db, 1)
+    result = CliRunner().invoke(app, _args("--default-model", "openrouter/none/missing"))
+    assert result.exit_code == 2
+    assert _stored(cli_db, tenant) == (None, []), "no record or row is written"
+
+
+def test_init_refuses_an_unset_token_before_reaching_the_harness(monkeypatch, harness):
+    monkeypatch.delenv(TOKEN_VAR)
+    result = CliRunner().invoke(app, _args("--default-model", FLASH))
+    assert result.exit_code == 2 and TOKEN_VAR in _plain(result.output)
+    assert harness.calls == []
+
+
+def test_init_refuses_a_token_variable_outside_the_reserved_names(monkeypatch, harness):
+    monkeypatch.setenv("HOME_SECRET", TOKEN)
+    result = CliRunner().invoke(app, _args("--auth-ref", "HOME_SECRET"))
+    assert result.exit_code == 2 and harness.calls == []
+
+
+@pytest.mark.parametrize(
+    ("url", "extra", "accepted"),
+    [
+        ("https://harness.example", [], True),
+        ("http://localhost:8080", [], True),
+        ("http://127.0.0.1:8080", [], True),
+        ("http://harness:8080", ["--allow-insecure-http"], True),
+        ("http://10.1.2.3:8080", ["--allow-insecure-http"], True),
+        ("http://harness.example", [], False),
+        ("http://harness:8080", [], False),
+        ("http://harness.example", ["--allow-insecure-http"], False),
+        ("http://10.1.2.3:8080", [], False),
+        ("ftp://harness.example", [], False),
+    ],
+)
+def test_init_requires_https_except_loopback_and_explicit_private_hosts(
+    cli_db, harness, url, extra, accepted
+):
+    (tenant,) = _seed_tenants(cli_db, 1)
+    result = CliRunner().invoke(app, _args("--default-model", FLASH, *extra, url=url))
+    assert (result.exit_code == 0) is accepted, result.output
+    assert (_stored(cli_db, tenant)[0] is not None) is accepted
+    assert bool(harness.calls) is accepted, "a refused address is never contacted"
+
+
+def test_init_repeats_in_place_and_follows_a_changed_default(cli_db, harness):
+    (tenant,) = _seed_tenants(cli_db, 1)
+    runner = CliRunner()
+    first = runner.invoke(app, _args("--default-model", FLASH, "--reply-limit-usd", "0.75"))
+    again = runner.invoke(app, _args("--default-model", FLASH))
+    assert again.exit_code == 0 and again.stdout == first.stdout, "a repeat changes no id"
+    setup, _ = _stored(cli_db, tenant)
+    assert setup is not None and setup.reply_limit_cents == 75, "an unset flag keeps its value"
+    harness.models = [_entry(ASTRA, input="8", output="40")]
+    moved = runner.invoke(app, _args("--default-model", ASTRA, "--side-call-model", ASTRA))
+    assert moved.exit_code == 0, moved.output
+    setup, models = _stored(cli_db, tenant)
+    assert setup is not None
+    assert (setup.default_model, setup.side_call_model) == (ASTRA, ASTRA)
+    assert [m.model_id for m in models] == [ASTRA], "the catalog is replaced whole"
+
+    async def agent_model():
+        scope = Scope(
+            tenant_id=str(tenant),
+            account_id="operator",
+            principal_id="cli",
+            authorization_id="cli-deployment-operator",
+        )
+        return (await SelfHostedAgents(cli_db).resolve(scope, setup.agent_id)).spec.model.id
+
+    assert asyncio.run(agent_model()) == ASTRA, "the agent record follows the default"
+
+
+def test_init_notes_a_provider_list_that_leaves_selfhosted_out(cli_db, harness):
+    from daimon.core.stores.access_policy import set_access_policy
+
+    (tenant,) = _seed_tenants(cli_db, 1)
+
+    async def restrict():
+        from daimon.core.access_policy import TenantAccessPolicy
+
+        async with cli_db.begin() as db:
+            await set_access_policy(
+                db,
+                tenant_id=tenant,
+                policy=TenantAccessPolicy.model_validate({"enabled_backends": ["anthropic"]}),
+            )
+
+    asyncio.run(restrict())
+    result = CliRunner().invoke(app, _args("--default-model", FLASH))
+    assert result.exit_code == 0, result.output
+    assert "to do: An admin must add selfhosted" in result.stdout
+
+
+def _agent_backend(sessions, tenant_id, agent_id):
+    async def read():
+        async with sessions() as db:
+            return await agent_backends.current(
+                db, tenant_id, derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
+            )
+
+    return asyncio.run(read())
+
+
+def _records(sessions, tenant_id):
+    async def read():
+        scope = Scope(
+            tenant_id=str(tenant_id),
+            account_id="operator",
+            principal_id="cli",
+            authorization_id="cli-deployment-operator",
+        )
+        page = await SelfHostedAgents(sessions).list(
+            scope, filters=AgentFilter(include_archived=True), page=PageRequest(limit=1000)
+        )
+        return sorted(agent.spec.name for agent in page.data)
+
+    return asyncio.run(read())
+
+
+def _audited(sessions, tenant_id):
+    async def read():
+        async with sessions() as db:
+            return await security_audit.list_events(
+                db, tenant_id=tenant_id, tool_name="agent_backend"
+            )
+
+    return asyncio.run(read())
+
+
+def _research_on_openai(sessions, tenant_id) -> str:
+    """An agent record that runs on another provider, for `--agent` to move."""
+    record = AgentSpec(
+        name="research",
+        model=ModelRef(provider="openai", id="gpt-6.1-sol"),
+        metadata=build_metadata(tenant_id=tenant_id, name="research", managed=False),
+    )
+
+    async def create():
+        created = await create_owned_record(
+            sessions, record, scope=owned_scope(tenant_id, None), tenant_id=tenant_id
+        )
+        return created.id
+
+    return asyncio.run(create())
+
+
+def test_init_on_a_keyless_tenant_runs_its_agent_on_the_harness_and_seeds_once(cli_db, harness):
+    (tenant,) = _seed_tenants(cli_db, 1)
+    runner = CliRunner()
+    first = runner.invoke(app, _args("--default-model", FLASH))
+    assert first.exit_code == 0, first.output
+    setup, _ = _stored(cli_db, tenant)
+    assert setup is not None
+    revision = _agent_backend(cli_db, tenant, setup.agent_id)
+    assert (revision.backend, revision.model) == ("selfhosted", FLASH), (
+        "the first message runs here"
+    )
+    assert _records(cli_db, tenant) == ["default"], "the seeded default is the setup's own agent"
+    again = runner.invoke(app, _args("--default-model", FLASH))
+    assert again.exit_code == 0 and again.stdout == first.stdout
+    assert _records(cli_db, tenant) == ["default"]
+
+
+def test_init_seeds_the_defaults_with_the_reserved_door_names(cli_db, harness, monkeypatch):
+    """Seeding refuses a default connection under a reserved door name, as `defaults apply`."""
+    door = {
+        "name": "receiver-a",
+        "audience": "receiver-a",
+        "issuer": "example",
+        "url": "https://receiver.example/mcp",
+        "agents": ["example-agent"],
+        "workspaces": ["discord:example"],
+        "door": {"tools": [["summary", "read"]]},
+    }
+    monkeypatch.setenv("DAIMON_MCP_IDENTITY__SERVERS", json.dumps([door]))
+    seen: list[frozenset[str]] = []
+    real = selfhosted.reconcile_tenant_defaults
+
+    async def spy(*args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs["door_names"])
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(selfhosted, "reconcile_tenant_defaults", spy)
+    _seed_tenants(cli_db, 1)
+    result = CliRunner().invoke(app, _args("--default-model", FLASH))
+    assert result.exit_code == 0, result.output
+    assert seen == [frozenset({"receiver-a"})]
+
+
+def test_init_on_a_keyed_tenant_seeds_nothing_and_says_what_is_left(cli_db, harness, keyed_install):
+    (tenant,) = _seed_tenants(cli_db, 1)
+    result = CliRunner().invoke(app, _args("--default-model", FLASH))
+    assert result.exit_code == 0, result.output
+    setup, _ = _stored(cli_db, tenant)
+    assert setup is not None
+    assert result.stdout.splitlines()[5:] == [
+        "to do: No agent runs on these models yet: rerun with --agent <name>, "
+        "or switch one in the app."
+    ]
+    assert _agent_backend(cli_db, tenant, setup.agent_id) is None, "no agent was moved"
+
+
+def test_init_moves_each_named_agent_through_the_audited_switch(cli_db, harness):
+    (tenant,) = _seed_tenants(cli_db, 1)
+    _research_on_openai(cli_db, tenant)
+    result = CliRunner().invoke(
+        app, _args("--default-model", FLASH, "--agent", "research", "--agent", "research")
+    )
+    assert result.exit_code == 0, result.output
+    assert "moved to self-hosted: research\n" in result.stdout, "a repeated name moves once"
+    events = _audited(cli_db, tenant)
+    assert [e.operation for e in events] == ["set"] and events[0].outcome == "allowed"
+
+    async def moved():
+        async with cli_db() as db:
+            rows = await agent_backends.current_by_name(db, tenant_id=tenant, agent_name="research")
+            return rows
+
+    revision = asyncio.run(moved())
+    assert (revision.backend, revision.model) == ("selfhosted", FLASH)
+
+
+def test_init_reports_an_agent_it_cannot_move_and_keeps_the_rest(cli_db, harness):
+    (tenant,) = _seed_tenants(cli_db, 1)
+    result = CliRunner().invoke(app, _args("--default-model", FLASH, "--agent", "ghost"))
+    assert result.exit_code == 1
+    assert "to do: Move ghost yourself: daimon agents backend set ghost selfhosted" in result.stdout
+    setup, models = _stored(cli_db, tenant)
+    assert setup is not None and len(models) == 2, "the setup stands"
+
+
+def test_init_does_not_move_agents_while_the_provider_list_leaves_selfhosted_out(cli_db, harness):
+    from daimon.core.access_policy import TenantAccessPolicy
+    from daimon.core.stores.access_policy import set_access_policy
+
+    (tenant,) = _seed_tenants(cli_db, 1)
+
+    async def restrict():
+        async with cli_db.begin() as db:
+            await set_access_policy(
+                db,
+                tenant_id=tenant,
+                policy=TenantAccessPolicy.model_validate({"enabled_backends": ["anthropic"]}),
+            )
+
+    asyncio.run(restrict())
+    _research_on_openai(cli_db, tenant)
+    result = CliRunner().invoke(app, _args("--default-model", FLASH, "--agent", "research"))
+    assert result.exit_code == 1
+    assert "to do: An admin must add selfhosted" in result.stdout
+    assert "to do: Move research yourself" in result.stdout
+    assert _audited(cli_db, tenant) == [], "nothing was switched"
+
+
+@pytest.mark.parametrize(
+    "flag",
+    ["--auth-mode", "--transport", "--agent-name", "--project-endpoint", "--environment-name"],
+)
+def test_init_no_longer_takes_the_flags_that_could_only_refuse(flag, harness):
+    result = CliRunner().invoke(app, _args(flag, "x"))
+    assert result.exit_code == 2 and "No such option" in _plain(result.output)
+
+
+def test_init_refuses_an_unset_token_before_writing_anything(cli_db, monkeypatch, harness):
+    (tenant,) = _seed_tenants(cli_db, 1)
+    monkeypatch.delenv(TOKEN_VAR)
+    result = CliRunner().invoke(app, _args("--default-model", FLASH, "--agent", "default"))
+    assert result.exit_code == 2 and TOKEN_VAR in _plain(result.output)
+    assert harness.calls == [] and _stored(cli_db, tenant) == (None, [])
+    assert _records(cli_db, tenant) == [], "no record was made"
+
+
+def test_init_refuses_a_health_answer_that_is_not_a_harness(cli_db, harness):
+    (tenant,) = _seed_tenants(cli_db, 1)
+    harness.health = {"ok": True}
+    result = CliRunner().invoke(app, _args("--default-model", FLASH))
+    assert result.exit_code == 2 and "unusable" in _plain(result.output)
+    assert _stored(cli_db, tenant) == (None, []) and _records(cli_db, tenant) == []
+
+
+def test_init_leaves_no_rows_of_a_replaced_environment_and_none_of_another_tenant(cli_db, harness):
+    first, other = _seed_tenants(cli_db, 2)
+    runner = CliRunner()
+    assert (
+        runner.invoke(
+            app,
+            _args(
+                "--default-model",
+                FLASH,
+                "--agent",
+                "default",
+                "--reply-limit-usd",
+                "0.75",
+                "--tenant-id",
+                str(other),
+            ),
+        ).exit_code
+        == 0
+    )
+    before = _stored(cli_db, other), _audited(cli_db, other), _records(cli_db, other)
+
+    one = runner.invoke(app, _args("--default-model", FLASH, "--tenant-id", str(first)))
+    assert one.exit_code == 0, one.output
+    old, _ = _stored(cli_db, first)
+    assert old is not None and old.reply_limit_cents == 50, "the other tenant's limit is not read"
+
+    async def archive_environment():
+        environments = SelfHostedEnvironments(cli_db)
+        scope = owned_scope(first, None)
+        record = await environments.retrieve(
+            scope, (await environments.resolve(scope, "default")).ref
+        )
+        await environments.archive(scope, record.ref, key="archive")
+
+    asyncio.run(archive_environment())
+    harness.models = [_entry(ASTRA, input="8", output="40")]
+    two = runner.invoke(app, _args("--default-model", ASTRA, "--tenant-id", str(first)))
+    assert two.exit_code == 0, two.output
+    setup, models = _stored(cli_db, first)
+    assert setup is not None and setup.environment_id != old.environment_id
+    assert [m.model_id for m in models] == [ASTRA]
+
+    async def left_over():
+        async with cli_db() as db:
+            return await selfhosted_catalog.load_models(
+                db, tenant_id=first, environment_id=old.environment_id
+            )
+
+    assert asyncio.run(left_over()) == [], "the replaced environment's rows are gone"
+    assert (_stored(cli_db, other), _audited(cli_db, other), _records(cli_db, other)) == before, (
+        "the other tenant's setup, catalog, records and audit trail are untouched"
+    )
+
+
+@pytest.mark.parametrize("option", ["--auth-ref", "--harness-url"])
+def test_init_invalid_config_does_not_echo_credentials(option, harness):
+    secret = "sk-secret-marker-never-print"
+    args = (
+        _args("--auth-ref", secret)
+        if option == "--auth-ref"
+        else _args(url=f"https://user:{secret}@harness.example")
+    )
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 2
+    assert "Invalid harness configuration" in result.output
+    assert secret not in result.output and result.stdout == ""
+
+
+@pytest.mark.parametrize(
+    "database_url",
+    [
+        "postgresql+asyncpg://user:DbPasswordMarker927",
+        "://user:DbPasswordMarker927@host/database",
+        "postgresql+asyncpg://user:DbPasswordMarker927@host:invalid/database",
+        "unsupported+asyncpg://user:DbPasswordMarker927@host/database",
+    ],
+)
+def test_main_invalid_database_url_never_echoes_password(
+    monkeypatch, capsys, harness, database_url
+):
+    from daimon.adapters.cli.main import main
+
+    monkeypatch.setattr(
+        "sys.argv", ["daimon", *_args("--tenant-id", str(uuid.uuid4()), database_url=database_url)]
+    )
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "database configuration invalid (scheme/host/port check)" in output.err
+    assert "DbPasswordMarker927" not in output.err and "Traceback" not in output.err
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, TypeError, OSError])
+def test_cli_unexpected_failures_do_not_echo_input(monkeypatch, capsys, harness, error_type):
+    from daimon.adapters.cli.main import main
+
+    async def fail(*args, **kwargs):
+        raise error_type("DbPasswordMarker927")
+
+    monkeypatch.setattr(selfhosted.selfhosted_catalog, "get_setup", fail)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "daimon",
+            *_args(
+                "--tenant-id",
+                str(uuid.uuid4()),
+                database_url="postgresql+asyncpg://user:DbPasswordMarker927@host/database",
+            ),
+        ],
+    )
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    output = capsys.readouterr()
+    assert output.out == "" and "Initialization failed" in output.err
+    assert "DbPasswordMarker927" not in output.err and "Traceback" not in output.err
 
 
 async def test_init_when_an_install_named_its_agent_daimon_then_default_reuses_it(
@@ -35,33 +666,37 @@ async def test_init_when_an_install_named_its_agent_daimon_then_default_reuses_i
     await db_session.commit()
     kwargs = dict(
         tenant_id=tenant.id,
-        model="gpt-6-luna",
+        model=FLASH,
         system="Help.",
         environment_name="default",
-        harness=HarnessConfig(harness_url="http://localhost:8080", auth_ref="HARNESS_TOKEN"),
+        harness=HarnessConfig(harness_url="http://localhost:8080", auth_ref=TOKEN_VAR),
     )
     before = await selfhosted.initialize(db_session_factory, name="daimon", **kwargs)
     after = await selfhosted.initialize(db_session_factory, name="default", **kwargs)
     assert after == before, "a re-run with the built-in name keeps the install's agent"
 
 
-async def test_init_reuses_matching_records_and_refuses_drift(db_session, db_session_factory):
+async def test_init_updates_matching_records_in_place(db_session, db_session_factory):
     tenant = await make_tenant(db_session)
     await db_session.commit()
     kwargs = dict(
         tenant_id=tenant.id,
         name="daimon",
-        model="gpt-6-luna",
+        model=FLASH,
         system="Help.",
         environment_name="default",
-        harness=HarnessConfig(harness_url="http://localhost:8080", auth_ref="HARNESS_TOKEN"),
+        harness=HarnessConfig(harness_url="http://localhost:8080", auth_ref=TOKEN_VAR),
     )
     first = await selfhosted.initialize(db_session_factory, **kwargs)
-    second = await selfhosted.initialize(db_session_factory, **kwargs)
-    assert first == second
+    assert await selfhosted.initialize(db_session_factory, **kwargs) == first
     assert first[0].startswith("sh_agent_") and first[1].startswith("sh_env_")
-    with pytest.raises(ValueError, match="different configuration"):
-        await selfhosted.initialize(db_session_factory, **{**kwargs, "model": "other-deployment"})
+    moved = {
+        **kwargs,
+        "model": ASTRA,
+        "system": "Other.",
+        "harness": HarnessConfig(harness_url="https://harness.example", auth_ref=TOKEN_VAR),
+    }
+    assert await selfhosted.initialize(db_session_factory, **moved) == first
     scope = Scope(
         tenant_id=str(tenant.id),
         account_id="operator",
@@ -69,125 +704,11 @@ async def test_init_reuses_matching_records_and_refuses_drift(db_session, db_ses
         authorization_id="cli-deployment-operator",
     )
     agent = await SelfHostedAgents(db_session_factory).resolve(scope, first[0])
-    assert agent.spec.system == "Help."
-
-
-@pytest.mark.parametrize(
-    "transport,harness_url,insecure",
-    [
-        ("direct", "http://localhost:8080", False),
-        ("direct", "http://harness:8080", True),
-        ("foundry_invocations", "https://harness.example", False),
-    ],
-)
-def test_cli_writes_the_grant_and_prints_the_settings_without_anthropic(
-    db_nullpool_engine,
-    db_clean,
-    monkeypatch,
-    tmp_path: Path,
-    transport,
-    harness_url,
-    insecure,
-):
-    import json
-
-    monkeypatch.delenv("DAIMON_ANTHROPIC__API_KEY", raising=False)
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
-
-    async def seed():
-        async with sessions.begin() as db:
-            return await make_tenant(db)
-
-    tenant = asyncio.run(seed())
-    monkeypatch.setattr(selfhosted, "build_engine", lambda url: db_nullpool_engine)
-    system = tmp_path / "system.txt"
-    system.write_text("Help.")
-    args = [
-        "selfhosted",
-        "init",
-        "--model",
-        "gpt-6-luna",
-        "--tenant-id",
-        str(tenant.id),
-        "--harness-url",
-        harness_url,
-        "--database-url",
-        "postgresql+asyncpg://localhost/test",
-        "--system-file",
-        str(system),
-        "--transport",
-        transport,
-        "--channel",
-        "discord:111",
-        "--channel",
-        "slack:C222",
-        "--account-id",
-        "acct-1",
-        "--input-usd",
-        "2.5",
-        "--output-usd",
-        "10",
-        "--manifest",
-        str(tmp_path / "runtime.json"),
-    ]
-    if insecure:
-        args += ["--allow-insecure-http"]
-    if transport == "foundry_invocations":
-        args += [
-            "--agent-name",
-            "daimon",
-            "--project-endpoint",
-            "https://foundry.example/api/projects/test",
-            "--auth-mode",
-            "entra",
-            "--auth-ref",
-            "api://audience",
-        ]
-    runner = CliRunner()
-    result = runner.invoke(app, args)
-    assert result.exit_code == 0, result.output
-    ids = result.stdout.splitlines()[:2]
-    assert ids[0].startswith("sh_agent_") and ids[1].startswith("sh_env_")
-    settings = dict(line.split("=", 1) for line in result.stdout.splitlines()[2:])
-    assert settings["DAIMON_SELFHOSTED__ADMISSION_ENABLED"] == "true"
-    assert json.loads(settings["DAIMON_BILLING__SELFHOSTED__DEPLOYMENTS"]) == {
-        "gpt-6-luna": "gpt-6-luna"
-    }
-    price = json.loads(settings["DAIMON_BILLING__SELFHOSTED__MODELS"])["gpt-6-luna"][0]
-    assert (price["input"], price["output"], price["cache_read"]) == ("2.5", "10", "2.5"), (
-        "the cached price follows the input price when none is given"
-    )
-    if harness_url.startswith("https://"):
-        binding = json.loads(settings["DAIMON_SELFHOSTED__HARNESS_AUTH_BINDINGS"])
-        assert binding[0]["tenants"] == [str(tenant.id)]
-    else:
-        assert "DAIMON_SELFHOSTED__HARNESS_AUTH_BINDINGS" not in settings
-    rows = json.loads((tmp_path / "runtime.json").read_text())
-    assert sorted((row["platform"], row["channel_id"]) for row in rows) == [
-        ("discord", "111"),
-        ("slack", "C222"),
-    ]
-    assert {row["agent_id"] for row in rows} == {ids[0]}
-    assert {row["environment_id"] for row in rows} == {ids[1]}
-    repeated = runner.invoke(app, args)
-    assert repeated.exit_code == 0, repeated.output
-    assert repeated.stdout == result.stdout
-    assert json.loads((tmp_path / "runtime.json").read_text()) == rows, (
-        "a repeat replaces the same rows, never adds more"
-    )
-
-    async def check():
-        scope = Scope(
-            tenant_id=str(tenant.id),
-            account_id="operator",
-            principal_id="cli",
-            authorization_id="cli-deployment-operator",
-        )
-        agent = await SelfHostedAgents(sessions).resolve(scope, ids[0])
-        assert agent.spec.system == "Help."
-
-    asyncio.run(check())
+    assert (agent.spec.model.id, agent.spec.system) == (ASTRA, "Other.")
+    environments = selfhosted.SelfHostedEnvironments(db_session_factory)
+    stored = (await environments.resolve(scope, first[1])).spec.native_config
+    assert stored is not None
+    assert json.loads(json.dumps(dict(stored.value)))["harness_url"] == "https://harness.example"
 
 
 async def test_init_can_replace_archived_and_deleted_names(db_session, db_session_factory):
@@ -196,10 +717,10 @@ async def test_init_can_replace_archived_and_deleted_names(db_session, db_sessio
     kwargs = dict(
         tenant_id=tenant.id,
         name="daimon",
-        model="gpt-6-luna",
+        model=FLASH,
         system=None,
         environment_name="default",
-        harness=HarnessConfig(harness_url="https://harness.example", auth_ref="TOKEN"),
+        harness=HarnessConfig(harness_url="https://harness.example", auth_ref=TOKEN_VAR),
     )
     first = await selfhosted.initialize(db_session_factory, **kwargs)
     scope = Scope(
@@ -218,285 +739,3 @@ async def test_init_can_replace_archived_and_deleted_names(db_session, db_sessio
     await agents.delete(scope, agent.ref, key="delete")
     third = await selfhosted.initialize(db_session_factory, **kwargs)
     assert third[0] not in (first[0], second[0]) and third[1] == first[1]
-
-
-async def test_init_reuses_existing_environment_with_implicit_schema_defaults(
-    db_session, db_session_factory
-):
-    from daimon.core.stores.selfhosted_resources import SelfHostedEnvironments
-    from mux.contracts.extensions import ExtensionConfig
-    from mux.contracts.resources import EnvironmentSpec
-
-    tenant = await make_tenant(db_session)
-    await db_session.commit()
-    scope = Scope(
-        tenant_id=str(tenant.id),
-        account_id="operator",
-        principal_id="cli",
-        authorization_id="cli-deployment-operator",
-    )
-    env = await SelfHostedEnvironments(db_session_factory).create(
-        scope,
-        EnvironmentSpec(
-            name="default",
-            execution="self_hosted",
-            native_config=ExtensionConfig(
-                namespace="selfhosted.environment",
-                version=1,
-                value={"harness_url": "https://harness.example", "auth_ref": "TOKEN"},
-            ),
-        ),
-        key="existing",
-    )
-    initialized = await selfhosted.initialize(
-        db_session_factory,
-        tenant_id=tenant.id,
-        name="daimon",
-        model="gpt-6-luna",
-        system=None,
-        environment_name="default",
-        harness=HarnessConfig(harness_url="https://harness.example", auth_ref="TOKEN"),
-    )
-    assert initialized[1] == env.ref.id
-
-
-@pytest.mark.parametrize("option", ["--auth-ref", "--harness-url"])
-def test_cli_invalid_config_does_not_echo_credentials(option):
-    from uuid import uuid4
-
-    secret = "sk-secret-marker-never-print"
-    args = [
-        "selfhosted",
-        "init",
-        *REQUIRED,
-        "--model",
-        "gpt-6-luna",
-        "--tenant-id",
-        str(uuid4()),
-        "--database-url",
-        "postgresql+asyncpg://localhost/test",
-        "--harness-url",
-        "https://harness.example",
-    ]
-    args += [option, secret if option == "--auth-ref" else f"https://user:{secret}@harness.example"]
-    result = CliRunner().invoke(app, args)
-    assert result.exit_code == 2
-    assert "Invalid harness configuration" in result.output
-    assert secret not in result.output
-    assert result.stdout == ""
-
-
-@pytest.mark.parametrize(
-    "database_url",
-    [
-        "postgresql+asyncpg://user:DbPasswordMarker927",
-        "://user:DbPasswordMarker927@host/database",
-        "postgresql+asyncpg://user:DbPasswordMarker927@host:invalid/database",
-        "unsupported+asyncpg://user:DbPasswordMarker927@host/database",
-    ],
-)
-def test_main_invalid_database_url_never_echoes_password(monkeypatch, capsys, database_url):
-    from daimon.adapters.cli.main import main
-
-    monkeypatch.setattr(
-        "sys.argv",
-        [
-            "daimon",
-            "selfhosted",
-            "init",
-            *REQUIRED,
-            "--model",
-            "gpt-6-luna",
-            "--tenant-id",
-            "11111111-2222-3333-4444-555555555555",
-            "--harness-url",
-            "https://harness.example",
-            "--database-url",
-            database_url,
-        ],
-    )
-    with pytest.raises(SystemExit) as error:
-        main()
-    assert error.value.code == 2
-    output = capsys.readouterr()
-    assert output.out == ""
-    assert "database configuration invalid (scheme/host/port check)" in output.err
-    assert "DbPasswordMarker927" not in output.err
-    assert database_url not in output.err
-    assert "Traceback" not in output.err
-
-
-@pytest.mark.parametrize("error_type", [RuntimeError, TypeError, OSError])
-def test_cli_unexpected_engine_construction_errors_do_not_echo_input(
-    monkeypatch, capsys, error_type
-):
-    from daimon.adapters.cli.main import main
-
-    def fail_engine(url):
-        raise error_type(f"DbPasswordMarker927: {url}")
-
-    monkeypatch.setattr(selfhosted, "build_engine", fail_engine)
-    monkeypatch.setattr(
-        "sys.argv",
-        [
-            "daimon",
-            "selfhosted",
-            "init",
-            *REQUIRED,
-            "--model",
-            "gpt-6-luna",
-            "--tenant-id",
-            "11111111-2222-3333-4444-555555555555",
-            "--harness-url",
-            "https://harness.example",
-            "--database-url",
-            "postgresql+asyncpg://user:DbPasswordMarker927@host/database",
-        ],
-    )
-    with pytest.raises(SystemExit) as error:
-        main()
-    assert error.value.code == 2
-    output = capsys.readouterr()
-    assert output.out == ""
-    assert "database configuration invalid (scheme/host/port check)" in output.err
-    assert "DbPasswordMarker927" not in output.err
-    assert "Traceback" not in output.err
-
-
-@pytest.mark.parametrize("failure", ["drift", "provider", "database", "file"])
-def test_main_expected_initialization_failures_are_friendly(monkeypatch, capsys, failure):
-    from daimon.adapters.cli.main import main
-    from mux.errors import ProviderError
-    from sqlalchemy.exc import SQLAlchemyError
-
-    async def fail_initialize(*args, **kwargs):
-        if failure == "drift":
-            raise ValueError("DbPasswordMarker927")
-        if failure == "provider":
-            raise ProviderError("invalid_request", retryable=False)
-        if failure == "database":
-            raise SQLAlchemyError("DbPasswordMarker927")
-        raise OSError("DbPasswordMarker927")
-
-    monkeypatch.setattr(selfhosted, "initialize", fail_initialize)
-    monkeypatch.setattr(
-        "sys.argv",
-        [
-            "daimon",
-            "selfhosted",
-            "init",
-            *REQUIRED,
-            "--model",
-            "gpt-6-luna",
-            "--tenant-id",
-            "11111111-2222-3333-4444-555555555555",
-            "--harness-url",
-            "https://harness.example",
-            "--database-url",
-            "postgresql+asyncpg://user:DbPasswordMarker927@host/database",
-        ],
-    )
-    with pytest.raises(SystemExit) as error:
-        main()
-    assert error.value.code == 2
-    output = capsys.readouterr()
-    assert output.out == ""
-    assert "Initialization refused" in output.err or "Initialization failed" in output.err
-    assert "Traceback" not in output.err
-    assert "DbPasswordMarker927" not in output.err
-
-
-def test_production_model_default_is_sol_without_calling_a_model():
-    import inspect
-
-    assert (
-        inspect.signature(selfhosted.selfhosted_init_command).parameters["model"].default
-        == "gpt-6.1-sol"
-    )
-
-
-@pytest.mark.parametrize("missing", ["--input-usd", "--output-usd"])
-def test_cli_refuses_to_run_without_a_price(monkeypatch, tmp_path: Path, missing):
-    args = [
-        "selfhosted",
-        "init",
-        "--tenant-id",
-        "00000000-0000-0000-0000-000000000001",
-        "--harness-url",
-        "https://harness.example",
-        "--database-url",
-        "postgresql+asyncpg://localhost/test",
-        "--channel",
-        "discord:111",
-        "--account-id",
-        "acct-1",
-        "--manifest",
-        str(tmp_path / "runtime.json"),
-        "--input-usd",
-        "2.5",
-        "--output-usd",
-        "10",
-    ]
-    at = args.index(missing)
-    del args[at : at + 2]
-
-    result = CliRunner().invoke(app, args)
-
-    # Typer forces rich styling under CI (GITHUB_ACTIONS), which splits the option name.
-    output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
-    assert result.exit_code != 0 and missing in output, "no default price is assumed"
-    assert not (tmp_path / "runtime.json").exists()
-
-
-def test_channel_rows_bind_the_default_config_digest_and_replace_repeats():
-    import uuid
-    from decimal import Decimal
-
-    from mux.contracts.config import ResolvedBackend
-
-    tenant = uuid.uuid4()
-    kwargs = dict(
-        tenant_id=tenant,
-        model="gpt-6-luna",
-        agent_id="sh_agent_1",
-        environment_id="sh_env_1",
-        account_id="acct-1",
-        infrastructure_usd=Decimal("0"),
-    )
-    first = selfhosted.channel_rows(**kwargs, channels=[("discord", "1")])
-    other = [{"profile": "gemini", "tenant_id": "x"}]
-    again = selfhosted.channel_rows(
-        **{**kwargs, "agent_id": "sh_agent_2"}, channels=[("discord", "1")]
-    )
-
-    merged = selfhosted.merge_rows([*other, *first], again)
-
-    assert merged == [*other, *again], "the same channel is replaced and other rows are kept"
-    assert (
-        first[0]["config_digest"]
-        == ResolvedBackend(
-            backend="selfhosted", profile="selfhosted.loop", model="gpt-6-luna"
-        ).content_digest()
-    ), "the row matches what a channel on this model resolves to"
-
-
-def test_agent_rows_grant_the_agent_anywhere_and_replace_only_themselves():
-    import uuid
-    from decimal import Decimal
-
-    tenant, agent = uuid.uuid4(), uuid.uuid4()
-    common = dict(
-        tenant_id=tenant,
-        model="gpt-6-luna",
-        agent_id="sh_agent_x",
-        environment_id="sh_env_x",
-        infrastructure_usd=Decimal(0),
-    )
-    channel = selfhosted.channel_rows(**common, account_id="acct-1", channels=[("slack", "C1")])
-    granted = selfhosted.channel_rows(**common, account_id=None, channels=[], agents=[agent])
-    assert [(r["platform"], r["channel_id"], r["account_id"]) for r in granted] == [("*", "*", "*")]
-    assert granted[0]["source_agent_id"] == str(agent) and channel[0]["source_agent_id"] is None
-    assert granted[0]["config_digest"] == channel[0]["config_digest"]
-    merged = selfhosted.merge_rows(channel, granted)
-    assert merged == [*channel, *granted], "an agent row never replaces a channel row"
-    assert selfhosted.merge_rows(merged, granted) == merged

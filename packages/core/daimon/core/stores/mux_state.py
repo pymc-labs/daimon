@@ -57,7 +57,7 @@ from daimon.core.stores import (
     thread_models,
 )
 from daimon.core.stores.domain import AgentBackendRevision
-from mux.contracts.config import ConfigRevision
+from mux.contracts.config import ConfigRevision, ResolvedBackend
 from mux.contracts.events import Event
 from mux.contracts.ids import ChannelRef, ResourceRef, Scope
 from mux.contracts.receipts import OperationStatus
@@ -80,7 +80,18 @@ from mux.state.store import (
 )
 from mux.state.usage_ledger import AppliedUsage, OutboxRow
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter, ValidationError
-from sqlalchemy import ColumnElement, and_, func, literal, or_, select, text, tuple_, update
+from sqlalchemy import (
+    ColumnElement,
+    Integer,
+    and_,
+    func,
+    literal,
+    or_,
+    select,
+    text,
+    tuple_,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -833,6 +844,32 @@ async def read_events(
     return [Event.model_validate(body) for body in bodies]
 
 
+async def running_turn_start(session: AsyncSession, session_id: str) -> int:
+    """The sequence just before the session's running root turn's first event, so
+    `read_events(after=...)` reads that turn and what follows it. Late events of earlier
+    turns (a reconciled end, a late usage record) sit inside that range and are skipped
+    by their type. A running turn with no event yet reads nothing; -1 reads all, as when
+    no turn is running."""
+    active = await session.scalar(
+        select(JournalSession.projection["active_root_turn"].astext).where(
+            JournalSession.session_id == session_id
+        )
+    )
+    if active is None:
+        return -1
+    first = await session.scalar(
+        select(func.min(Journal.sequence)).where(
+            Journal.session_id == session_id, Journal.event["turn_id"].astext == active
+        )
+    )
+    if first is not None:
+        return first - 1
+    last = await session.scalar(
+        select(func.max(Journal.sequence)).where(Journal.session_id == session_id)
+    )
+    return -1 if last is None else last
+
+
 async def projection(
     session: AsyncSession, session_id: str, *, read_persisted: bool = False
 ) -> ProjectionSnapshot | None:
@@ -1112,6 +1149,99 @@ async def slot_of_binding(session: AsyncSession, binding_id: str) -> Slot | None
     if generation is None:
         return None
     return binding_slot(await _binding(session, binding_id, generation))
+
+
+async def slots_of_thread(
+    session: AsyncSession, *, tenant_id: uuid.UUID, thread_id: str
+) -> list[tuple[Slot, int]]:
+    """Every bound slot of one thread in the tenant, with its generation."""
+    rows = await session.execute(
+        select(ProviderBindingSlot.binding_id, ProviderBindingSlot.generation).where(
+            ProviderBindingSlot.tenant_id == tenant_id,
+            ProviderBindingSlot.thread_id == thread_id,
+        )
+    )
+    return [
+        (binding_slot(await _binding(session, row.binding_id, row.generation)), row.generation)
+        for row in rows.all()
+    ]
+
+
+@dataclass(frozen=True)
+class AgentThread:
+    """One journaled session of a thread bound to an agent's provider revision."""
+
+    session_id: str
+    platform: str
+    channel_id: str
+    thread_id: str
+    account_id: str | None
+    created_at: datetime
+    last_appended_at: datetime
+    # The journal's projected state (`ProjectionSnapshot.state`): idle, running, ...
+    state: str = "idle"
+
+
+async def agent_threads(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    session_id: str | None = None,
+) -> list[AgentThread]:
+    """The journaled sessions whose slot's current binding runs one of `agent_id`'s
+    backend revisions, newest first (only `session_id`, given one)."""
+    statement = (
+        select(
+            JournalSession.session_id,
+            JournalSession.last_appended_at,
+            JournalSession.projection["state"].astext.label("state"),
+            ProviderBindingSlot.platform,
+            ProviderBindingSlot.channel_id,
+            ProviderBindingSlot.thread_id,
+            ProviderBindingSlot.account_id,
+            ProviderBinding.created_at,
+        )
+        .join(ProviderBindingSlot, ProviderBindingSlot.binding_id == JournalSession.binding_id)
+        .join(
+            ProviderBinding,
+            and_(
+                ProviderBinding.binding_id == ProviderBindingSlot.binding_id,
+                ProviderBinding.generation == ProviderBindingSlot.generation,
+            ),
+        )
+        .join(
+            ChannelConfigRevision,
+            and_(
+                ChannelConfigRevision.tenant_id == ProviderBindingSlot.tenant_id,
+                ChannelConfigRevision.platform == ProviderBindingSlot.platform,
+                ChannelConfigRevision.channel_id == ProviderBindingSlot.channel_id,
+                ChannelConfigRevision.local
+                == ProviderBinding.binding["config_revision"].astext.cast(Integer),
+            ),
+        )
+        .where(
+            JournalSession.tenant_id == tenant_id,
+            ChannelConfigRevision.origin.in_(("agent", "thread")),
+            ChannelConfigRevision.agent_backend_ref[0].astext == str(agent_id),
+        )
+        .order_by(JournalSession.last_appended_at.desc())
+    )
+    if session_id is not None:
+        statement = statement.where(JournalSession.session_id == session_id)
+    return [
+        AgentThread(
+            session_id=row.session_id,
+            platform=row.platform,
+            channel_id=row.channel_id,
+            thread_id=row.thread_id,
+            account_id=row.account_id,
+            created_at=row.created_at,
+            last_appended_at=row.last_appended_at,
+            state=row.state or "idle",
+        )
+        for row in (await session.execute(statement)).all()
+    ]
 
 
 async def agent_of_usage_session(
@@ -1422,6 +1552,69 @@ async def effective_revision(
         .limit(1)
     )
     return ConfigRevision.model_validate(body) if body is not None else None
+
+
+async def put_step_revision(
+    session: AsyncSession, lane: ConfigRevision, selection: ResolvedBackend
+) -> ConfigRevision:
+    """A workflow step's own model on its lane's revision `lane`: a revision of its own,
+    found again by content. It keeps an agent's or a conversation's association, so
+    preparation recovers the same agent revision; a channel pin's is stored as `step`,
+    which never reads as the channel's pin. Allocate under the policy write fence."""
+    channel = lane.channel
+    row = (
+        await session.execute(
+            select(ChannelConfigRevision.origin, ChannelConfigRevision.agent_backend_ref).where(
+                *_channel_where(channel), ChannelConfigRevision.local == lane.local
+            )
+        )
+    ).one_or_none()
+    origin, reference = (
+        tuple(row)
+        if row is not None and row[0] in ("agent", "thread")
+        else (
+            "step",
+            None,
+        )
+    )
+    digest = selection.content_digest()
+    for _ in range(3):
+        body = await session.scalar(
+            select(ChannelConfigRevision.revision)
+            .where(
+                *_channel_where(channel),
+                ChannelConfigRevision.origin == origin,
+                ChannelConfigRevision.digest == digest,
+                ChannelConfigRevision.agent_backend_ref == reference
+                if reference is not None
+                else ChannelConfigRevision.agent_backend_ref.is_(None),
+            )
+            .order_by(ChannelConfigRevision.local.desc())
+            .limit(1)
+        )
+        if body is not None:
+            return ConfigRevision.model_validate(body)
+        revision = ConfigRevision.create(
+            channel, await next_config_local(session, channel), selection
+        )
+        inserted = await session.scalar(
+            insert(ChannelConfigRevision)
+            .values(
+                tenant_id=_tenant(channel.tenant_id),
+                platform=channel.platform,
+                channel_id=channel.channel_id,
+                local=revision.local,
+                digest=revision.digest,
+                revision=_json(revision),
+                origin=origin,
+                agent_backend_ref=reference,
+            )
+            .on_conflict_do_nothing()
+            .returning(ChannelConfigRevision.local)
+        )
+        if inserted is not None:
+            return revision
+    raise ConfigRevisionConflict(channel.channel_id, lane.local)
 
 
 async def config_origin(session: AsyncSession, channel: ChannelRef, local: int) -> str | None:

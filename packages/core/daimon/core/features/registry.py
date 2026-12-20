@@ -15,6 +15,7 @@ from typing import Final, Literal, get_args
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.stores.domain import CHAT_PLATFORMS
 from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
+from mux.profiles.selfhosted import LOOP
 
 Tier = Literal["deployment", "workspace", "agent", "channel", "thread", "routine"]
 TIER_ORDER: Final[tuple[Tier, ...]] = get_args(Tier)
@@ -32,7 +33,7 @@ replacement (system prompt, skills, memory). ``provision``: on the agent's next 
 Category = Literal["model_input", "chat", "capabilities", "web", "limits", "guardrails"]
 Requirement = Literal[
     "platform_adapter",
-    "anthropic_key",
+    "memory_store",
     "compute_setup",
     "notebook_host",
     "report_host",
@@ -46,6 +47,7 @@ Requirement = Literal[
     "artifact_workspace",
 ]
 """``platform_adapter``: the chat platform's adapter is set up in this deployment.
+``memory_store``: the place's backend has a memory store (`snapshot._memory_store_set_up`).
 ``support_channel``: the platform has a request channel, the deployment's or the workspace's own.
 ``support_credits``: people have credits to ask (Everyone above 0, or any limit).
 ``artifact_workspace``: the workspace has artifacts (`DAIMON_ARTIFACT_PAGES__WORKSPACES`); outside
@@ -54,10 +56,11 @@ The rest name one integration's setup: its operator switch or host address, cred
 DEFAULT: Final = "default"
 """The value a control writes to drop its own setting and inherit."""
 
-_ANTHROPIC, _GEMINI, _OPENAI = (
+_ANTHROPIC, _GEMINI, _OPENAI, _SELFHOSTED = (
     MANAGED_AGENTS.provider,
     INLINE_REUSE.provider,
     PERSISTENT_WORKSPACE.provider,
+    LOOP.provider,
 )
 
 _BY_EFFECT: Final[Mapping[Effect, Combine]] = {
@@ -72,12 +75,11 @@ _OFF_ON: Final[Mapping[str, str]] = {"off": "Off", "on": "On"}
 """A guardrail's on/off: On is the stricter value, so it comes last."""
 EVERY_PLATFORM: Final[frozenset[str]] = frozenset({"*"})
 """`platforms` for a feature that applies wherever a turn runs, chat or not (web, CLI, MCP)."""
-_MANAGED_AGENTS_ONLY: Final[Mapping[str, tuple[Tier, ...]]] = {_GEMINI: (), _OPENAI: ()}
-"""Runs only on Claude agent turns; Gemini and OpenAI agents never get it."""
 BACKEND_NAMES: Final[Mapping[str, str]] = {
     _ANTHROPIC: "Claude",
     _GEMINI: "Gemini",
     _OPENAI: "OpenAI",
+    _SELFHOSTED: "Self-hosted",
 }
 BUILTIN_TOOLS: Final[tuple[str, ...]] = (
     "bash", "read", "edit", "write", "grep", "glob", "web_fetch", "web_search",
@@ -327,10 +329,9 @@ _MODEL_INPUT: Final[tuple[FeatureSpec, ...]] = (
         binds="turn",
         doc=(
             "Before each chat message, the agent's connected servers that offer a context tool "
-            "see the message, and their answers go in front of it as quoted text. Claude agents "
-            "only."
+            "see the message, and their answers go in front of it as quoted text. Other "
+            "providers: needs connectors on."
         ),
-        backend_tiers=_MANAGED_AGENTS_ONLY,
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         legacy_env=("DAIMON_MCP_CONTEXT__ENABLED",),
         page="features.md#connected-server-briefing",
@@ -405,9 +406,9 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         doc=(
             "The skills Daimon adds for the chat app, such as its formatting. They need the read "
             "tool, so they are off wherever it is. A conversation keeps what it started with "
-            "until /new. Claude agents only."
+            "until /new. Not for OpenAI or Gemini."
         ),
-        backend_tiers=_MANAGED_AGENTS_ONLY,
+        backend_tiers={_GEMINI: (), _OPENAI: ()},
         platforms=EVERY_PLATFORM,
         depends_on=("tool.read",),
         authority=Authority(DelegatedAction.SKILLS),
@@ -465,7 +466,7 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
             f"On never adds it anywhere else. {_KEPT}"
         ),
         platforms=EVERY_PLATFORM,
-        requires=("anthropic_key",),
+        requires=("memory_store",),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="isolation.md#agent-memory",
     ),
@@ -484,7 +485,7 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         ),
         backend_fixed=_FIXED_ON,
         platforms=EVERY_PLATFORM,
-        requires=("anthropic_key",),
+        requires=("memory_store",),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="isolation.md#agent-memory",
     ),
@@ -502,7 +503,7 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
             f"leaves such a channel with no memory at all. {_KEPT}"
         ),
         platforms=EVERY_PLATFORM,
-        requires=("anthropic_key",),
+        requires=("memory_store",),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="isolation.md#agent-memory",
     ),
@@ -965,7 +966,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
     ),
     FeatureSpec(
         key="host_call_gate",
-        name="Approve cards for OpenAI and Gemini",
+        name="Approve cards on other providers",
         category="guardrails",
         effect="guardrail",
         values=_OFF_ON,
@@ -973,16 +974,17 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment",),
         binds="turn",
         doc=(
-            "On an OpenAI or Gemini agent, a tool that needs approval posts an Approve card "
-            "and runs once the person presses it. Off refuses those tools there."
+            "On an OpenAI or Gemini agent, a tool needing approval posts an Approve card; "
+            "Off refuses it. Self-hosted agents always ask; Off refuses only relayed connector "
+            "asks."
         ),
         platforms=_CALL_GATE_PLATFORMS,
         authority=_ADMIN,
-        page="providers.md#what-daimon-adds-on-openai-and-gemini",
+        page="providers.md#what-daimon-adds-on-other-providers",
     ),
     FeatureSpec(
         key="mcp_connector_relay",
-        name="Connectors on OpenAI and Gemini",
+        name="Connectors on other providers",
         category="guardrails",
         effect="guardrail",
         values=_OFF_ON,
@@ -990,24 +992,39 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment",),
         binds="turn",
         doc=(
-            "An agent's own connectors work on OpenAI and Gemini agents with the person's "
-            "sign-in, and that provider receives what they return. Off leaves them out."
+            "Connectors work on OpenAI, Gemini and self-hosted agents with "
+            "the person's sign-in (agent-wide only in a shared thread); the provider gets "
+            "their answers. Off: none."
         ),
         platforms=_CALL_GATE_PLATFORMS,
         authority=_ADMIN,
-        page="providers.md#what-daimon-adds-on-openai-and-gemini",
+        page="providers.md#what-daimon-adds-on-other-providers",
     ),
     FeatureSpec(
         key="provider_keys_file",
-        name="Keys on OpenAI and Gemini",
+        name="Keys on other providers",
         category="guardrails",
         effect="guardrail",
         values=_ON_OFF,
         default="on",
         tiers=("deployment",),
         binds="turn",
-        doc="Sends the keys file to OpenAI and Gemini.",
-        page="providers.md#what-daimon-adds-on-openai-and-gemini",
+        doc="Sends the keys file to other providers.",
+        page="providers.md#what-daimon-adds-on-other-providers",
+        platforms=EVERY_PLATFORM,
+        authority=_ADMIN,
+    ),
+    FeatureSpec(
+        key="selfhosted_harness",
+        name="Self-hosted models",
+        category="guardrails",
+        effect="guardrail",
+        values=_ON_OFF,
+        default="on",
+        tiers=("deployment",),
+        binds="turn",
+        doc="Runs turns on the models a team's harness offers.",
+        page="self-hosted-harness.md#turn-it-off",
         platforms=EVERY_PLATFORM,
         authority=_ADMIN,
     ),
@@ -1101,7 +1118,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         binds="turn",
         doc=(
             "Ask shows a card to start or extend a cloud computer. Skip: no card, default time "
-            "only; OpenAI and Gemini still ask. Only a server admin sets it."
+            "only; OpenAI, Gemini and self-hosted agents still ask. Only a server admin sets it."
         ),
         page="compute.md#how-sessions-work",
         platforms=EVERY_PLATFORM,
@@ -1427,8 +1444,8 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment", "workspace", "agent"),
         binds="turn",
         doc=(
-            "Anyone who can change a conversation's model may pick an OpenAI or Gemini model "
-            "for it. Off, only the agent's owner or an admin can."
+            "Anyone who can change a conversation's model may pick an OpenAI, Gemini or "
+            "self-hosted model for it. Off, only the owner or an admin can."
         ),
         platforms=EVERY_PLATFORM,
         authority=_SETTINGS,
@@ -1749,9 +1766,9 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "daily_model_cap",
         "Daily spend per model",
         (
-            "The most the team may spend on one OpenAI or Gemini model a day, at list price. "
-            "The smallest setting wins, and the provider cap whoever runs Daimon sets still "
-            "applies."
+            "The most the team may spend on one OpenAI, Gemini or self-hosted model a day, at "
+            "list price. The smallest setting wins, and the provider cap whoever runs Daimon "
+            "sets still applies."
         ),
         {"20": "$20", "10": "$10", "5": "$5", "2": "$2", "1": "$1"},
         tiers=("deployment", "workspace", "agent"),
@@ -1862,9 +1879,8 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
         binds="turn",
         doc=(
             "A context provider set up for this channel or agent adds what it knows to each "
-            "message. Off skips it here. Claude agents only."
+            "message. Off skips it here."
         ),
-        backend_tiers=_MANAGED_AGENTS_ONLY,
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="context.md#bind-a-provider",
     ),

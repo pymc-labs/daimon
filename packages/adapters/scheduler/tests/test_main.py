@@ -18,7 +18,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import anthropic
 import httpx
@@ -29,6 +29,7 @@ from cryptography.fernet import Fernet
 from daimon.adapters.scheduler.main import (
     _build_fire,  # pyright: ignore[reportPrivateUsage]  # test seam for balance gate + debit binding
     _close_github_app_sessions,  # pyright: ignore[reportPrivateUsage]  # vault cleanup retry
+    _reattach_agent_chats,  # pyright: ignore[reportPrivateUsage]  # --once reattach pass
     _refresh_github_app_sessions,  # pyright: ignore[reportPrivateUsage]  # MCP token renewal
     _run_loops,  # pyright: ignore[reportPrivateUsage]  # tick and usage-sweep loops
     _settle_promo_credit,  # pyright: ignore[reportPrivateUsage]  # test seam for the promo settlement wrapper
@@ -2147,6 +2148,55 @@ async def test_fire_gates_on_and_attributes_to_the_routine_channel(
     assert partial.keywords["channel_id"] == "chan-9"
 
 
+async def test_fire_refuses_a_record_agent_that_would_answer_on_claude(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A name one of Daimon's own agents holds, at a place that answers on Claude: refused in
+    words before its environment is looked up or a turn starts."""
+    tenant = await make_tenant(db_session)
+    await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal("10"))
+    row = await create_routine(
+        db_session,
+        created_by_user_id="u3",
+        agent_id="agent_z",
+        agent_name="aria",
+        cron_expr="* * * * *",
+        timezone_="UTC",
+        trigger_message="trigger",
+        tenant_id=tenant.id,
+        channel_id="chan-9",
+    )
+    await db_session.commit()
+    run_turn, environment = unittest.mock.AsyncMock(), unittest.mock.AsyncMock()
+    fire = await _build_fire(
+        client=AsyncAnthropic(api_key="sk-test", base_url="http://localhost:99999"),
+        sm=db_session_factory,
+        settings=_make_test_settings(monkeypatch),
+        deployment_default=DeploymentDefault(),
+        resolver_cache=new_resolver_cache(),
+    )
+    with (
+        unittest.mock.patch("daimon.adapters.scheduler.main.run_turn", run_turn),
+        unittest.mock.patch(
+            "daimon.adapters.scheduler.main.resolve_agent",
+            unittest.mock.AsyncMock(return_value="sh_agent_aria"),
+        ),
+        unittest.mock.patch("daimon.adapters.scheduler.main.resolve_environment", environment),
+    ):
+        await fire(row)
+
+    async with db_session_factory() as s:
+        fetched = await get_routine(s, row.id, tenant_id=tenant.id)
+    assert fetched is not None and fetched.last_error == (
+        "aria is one of Daimon's own agents, which Claude can't run. Switch it to another"
+        " provider, or clear the Claude pin where it runs."
+    )
+    run_turn.assert_not_called()
+    environment.assert_not_called()
+
+
 async def test_fire_stamps_a_sealed_destinations_seal_on_the_routine_session(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -3878,6 +3928,77 @@ async def test_once_usage_pass_honours_the_switch(enabled: bool, expected: int) 
     assert calls == expected, f"usage pass ran {calls} times with enabled={enabled}"
 
 
+async def test_once_reattach_pass_waits_for_the_turns_it_resumes() -> None:
+    """`--once` exits only after the agent chat turns it went on with end."""
+    calls: list[str] = []
+
+    class Chats:
+        async def reattach_stale(self) -> int:
+            calls.append("reattach")
+            return 1
+
+        async def wait(self) -> None:
+            calls.append("wait")
+
+    await _reattach_agent_chats(cast(Any, Chats()), wait=True)
+    assert calls == ["reattach", "wait"]
+
+
+@pytest.mark.usefixtures("db_clean")
+async def test_once_runs_every_sweep_before_it_waits_for_resumed_chat_turns(
+    db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The providers start before the resumed turns, and billing sweeps do not wait for them."""
+    from daimon.adapters.scheduler import main as scheduler
+    from daimon.core.turn.deps import TurnDeps
+
+    settings = _make_test_settings(monkeypatch)
+    settings.observability.health_interval_s = 0
+    monkeypatch.setattr(scheduler, "load_settings", lambda: settings)
+    monkeypatch.setattr(scheduler, "configure_logging", lambda _level: None)
+    monkeypatch.setenv("DAIMON_SCHEDULER__ADVISORY_LOCK_KEY", str(uuid.uuid4().int >> 65))
+    monkeypatch.setenv("DAIMON_SCHEDULER__HEALTH_PORT", "0")
+    monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", lambda *_args: None)
+    calls: list[str] = []
+
+    def providers(_self: object) -> None:
+        calls.append("providers")
+
+    async def reattach(_chats: object, *, wait: bool = False) -> None:
+        calls.append("reattach+wait" if wait else "reattach")
+
+    async def pending_usage(*_args: object, **_kwargs: object) -> None:
+        calls.append("pending_usage")
+
+    async def headless_usage(*_args: object, **_kwargs: object) -> None:
+        calls.append("headless_usage")
+
+    monkeypatch.setattr(TurnDeps, "start_context_providers", providers)
+    monkeypatch.setattr(scheduler, "_reattach_agent_chats", reattach)
+    monkeypatch.setattr(scheduler, "_drain_pending_usage", pending_usage)
+    monkeypatch.setattr(scheduler, "_sweep_headless_usage", headless_usage)
+
+    async def client_for(_settings: Settings) -> AsyncAnthropic:
+        return AsyncAnthropic(
+            api_key="test-key",
+            max_retries=0,
+            http_client=httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda _request: httpx.Response(200, json={"data": [], "has_more": False})
+                )
+            ),
+        )
+
+    async with asyncio.timeout(60):
+        await scheduler.run(
+            ["--once"], _anthropic_factory=client_for, _engine_override=db_committing_engine
+        )
+
+    assert calls[0] == "providers", "the providers start before any resumed turn"
+    assert calls[-1] == "reattach+wait", "the wait for resumed turns comes last"
+    assert {"pending_usage", "headless_usage"} <= set(calls[:-1])
+
+
 async def test_only_a_routine_answering_its_owner_alone_reads_their_personal_memory(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -4522,14 +4643,16 @@ async def test_fire_has_no_sandbox_file_outputs_from_real_headless_turn(
 
 
 @pytest.mark.parametrize("at_destination", [False, True], ids=["origin", "destination"])
-async def test_selfhosted_routine_refuses_before_any_anthropic_access(
+async def test_selfhosted_routine_runs_as_a_provider_turn_without_anthropic(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     at_destination: bool,
 ) -> None:
+    """The destination's backend decides, as for OpenAI or Gemini (`admit_place`)."""
     from typing import cast
 
+    from daimon.core.anthropic_guard import without_anthropic
     from daimon.core.channel_backend import channel_ref, set_channel_backend
     from mux.contracts.config import BackendConfig
 
@@ -4558,30 +4681,72 @@ async def test_selfhosted_routine_refuses_before_any_anthropic_access(
         destination_id="dest",
     )
     await db_session.commit()
+    ran = await _fake_provider_routine(monkeypatch, db_session, tenant.id, "sh_agent_test")
     fire = await _build_fire(
         client=cast(AsyncAnthropic, NoAnthropic()),
         sm=db_session_factory,
         settings=_make_test_settings(monkeypatch),
         deployment_default=DeploymentDefault(),
         resolver_cache=new_resolver_cache(),
+        dm_turn_deps=cast("Any", SimpleNamespace()),
     )
-    await fire(row)
+    with without_anthropic():
+        await fire(row)
     after = await get_routine(db_session, row.id, tenant_id=tenant.id)
     assert after is not None
-    assert after.last_error == "selfhosted_routines_unsupported"
+    assert after.last_error is None and ran == ["test"], "the fire runs on the harness"
+
+
+async def _fake_provider_routine(
+    monkeypatch: pytest.MonkeyPatch, db_session: AsyncSession, tenant_id: uuid.UUID, agent_id: str
+) -> list[str]:
+    """A funded tenant whose provider routine admission and turn are faked; returns the
+    routines it admitted."""
+    from daimon.core.provider_routine import ProviderRoutineRun
+    from daimon.core.turn.state import TurnState
+
+    await tenant_ledger.insert_entry(
+        db_session,
+        tenant_id=tenant_id,
+        delta_usd=Decimal("10.00"),
+        reason="trial_credit",
+        idempotency_key=f"trial:{tenant_id}",
+    )
+    await db_session.commit()
+    admitted: list[str] = []
+
+    async def fake_admit(deps: object, routine: RoutineRow, **kwargs: object) -> object:
+        admitted.append(routine.agent_name)
+        return SimpleNamespace(agent=SimpleNamespace(id=agent_id, name="test", metadata={}))
+
+    async def fake_run(deps: object, admission: object, **kwargs: object) -> ProviderRoutineRun:
+        return ProviderRoutineRun("Weekly summary: all green.", TurnState(content=[]))
+
+    monkeypatch.setattr("daimon.adapters.scheduler.main.admit_provider_routine", fake_admit)
+    monkeypatch.setattr("daimon.adapters.scheduler.main.run_provider_routine", fake_run)
+    return admitted
+
+
+_NATIVE = {
+    "gemini": ("gemini.inline_reuse", "gemini-3.8-flash"),
+    "selfhosted": ("selfhosted.loop", "gpt-6-luna"),
+}
 
 
 @pytest.mark.parametrize("quiet", [False, True])
 @pytest.mark.parametrize("pinned", ["channel", "agent"])
+@pytest.mark.parametrize("backend", ["gemini", "selfhosted"])
 async def test_routine_on_a_gemini_channel_or_agent_runs_on_gemini_not_claude(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
+    backend: Literal["gemini", "selfhosted"],
     pinned: str,
     quiet: bool,
 ) -> None:
-    """A routine whose channel or agent is on Gemini runs as an unattended provider turn,
-    with no Anthropic access, and its reply is delivered (or kept quiet) as on Claude."""
+    """A routine whose channel or agent is on Gemini or a self-hosted harness runs as an
+    unattended provider turn, with no Anthropic access, and its reply is delivered (or kept
+    quiet) as on Claude."""
     from typing import cast
 
     from daimon.core.anthropic_guard import without_anthropic
@@ -4602,13 +4767,12 @@ async def test_routine_on_a_gemini_channel_or_agent_runs_on_gemini_not_claude(
         reason="trial_credit",
         idempotency_key=f"trial:{tenant.id}",
     )
+    profile, model = _NATIVE[backend]
     if pinned == "channel":
         await set_channel_backend(
             db_session,
             channel_ref(tenant.id, tenant.platform, "4200"),
-            BackendConfig(
-                backend="gemini", profile="gemini.inline_reuse", model="gemini-3.8-flash"
-            ),
+            BackendConfig(backend=backend, profile=profile, model=model),
         )
     else:
         await record_born_backend(
@@ -4616,8 +4780,8 @@ async def test_routine_on_a_gemini_channel_or_agent_runs_on_gemini_not_claude(
             tenant_id=tenant.id,
             record_id="agt_native",
             agent_name="test",
-            provider="gemini",
-            model="gemini-3.8-flash",
+            provider=backend,
+            model=model,
         )
     row = await create_routine(
         db_session,
@@ -4742,24 +4906,24 @@ async def test_thread_routine_checks_parent_and_retained_backend_before_anthropi
         destination_id=destination,
     )
     await db_session.commit()
+    ran = await _fake_provider_routine(monkeypatch, db_session, tenant.id, "agt_saved")
     fire = await _build_fire(
         client=cast(AsyncAnthropic, NoAnthropic()),
         sm=db_session_factory,
         settings=_make_test_settings(monkeypatch),
         deployment_default=DeploymentDefault(),
         resolver_cache=new_resolver_cache(),
+        dm_turn_deps=cast("Any", SimpleNamespace()),
     )
     with without_anthropic():
         await fire(row)
     after = await get_routine(db_session, row.id, tenant_id=tenant.id)
     assert after is not None
-    expected = (
-        "routine_destination_parent_unknown"
-        if platform == "discord" and backend_case == "legacy"
-        else "selfhosted_routines_unsupported"
-    )
-    assert after.last_error == expected
-    assert after.last_result_tail is None
+    if platform == "discord" and backend_case == "legacy":
+        assert after.last_error == "routine_destination_parent_unknown"
+        assert after.last_result_tail is None and ran == []
+    else:
+        assert after.last_error is None and ran == ["test"], "it runs on the harness"
 
 
 async def _role_gated_fire(

@@ -269,6 +269,8 @@ class TenantAccessPolicyRecord(Base):
     # (`default_enabled_backends`) and `enabled_backends` keeps Anthropic only,
     # which older builds still read safely.
     enabled_backends_explicit: Mapped[FalseFlag]
+    # The self-hosted model globs an admin allows, in order; NULL allows every offered model.
+    selfhosted_models: Mapped[list[str] | None] = mapped_column(JSONB)
 
 
 class AccessPolicyRevision(Base):
@@ -1121,6 +1123,13 @@ class UsageEvent(Base):
     web_searches: Mapped[int] = mapped_column(server_default=text("0"))
     free_web_searches: Mapped[int] = mapped_column(server_default=text("0"))
     paid_web_searches: Mapped[int] = mapped_column(server_default=text("0"))
+    # Cost before markup as settled from a host-admitted tariff, which no table can price
+    # again (a self-hosted request); NULL: spend reads price the row from the tables.
+    settled_usd: Mapped[Decimal | None] = mapped_column(Numeric())
+    # Billed at an estimate of work the provider never reported (`UsageObservation.estimated`).
+    estimated: Mapped[bool] = mapped_column(server_default=text("false"))
+    # Billed at its bound: the gateway reported more than ten times its listed price.
+    capped: Mapped[bool] = mapped_column(server_default=text("false"))
     # The workflow run and step that spent it; SET NULL so retention keeps the money.
     workflow_run_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("workflow_runs.id", ondelete="SET NULL", name="fk_usage_events_workflow_runs")
@@ -5279,6 +5288,8 @@ class NeutralSkillVersion(Base):
     display_title: Mapped[str]
     preview: Mapped[dict[str, Any]]
     zip_bytes: Mapped[bytes]
+    # Stamped by the catalog on insert, so a version stored before 0286 stays null (unknown).
+    created_at: Mapped[datetime | None] = mapped_column(default=func.now())
 
 
 class DiscordMessageAdmission(Base):
@@ -5413,8 +5424,7 @@ class AgentBackendRevisionRecord(Base):
             name="ck_agent_backend_provider",
         ),
         CheckConstraint(
-            "(environment IS NULL) = (backend IS DISTINCT FROM 'selfhosted')"
-            " AND (environment IS NULL OR left(environment, 7) = 'sh_env_')",
+            "environment IS NULL OR left(environment, 7) = 'sh_env_'",
             name="ck_agent_backend_environment",
         ),
         CheckConstraint(
@@ -5446,7 +5456,7 @@ class AgentBackendRevisionRecord(Base):
     thread_mode: Mapped[str | None]
     # The agent's reasoning effort on its non-default provider; null keeps the model's own.
     effort: Mapped[str | None]
-    # The self-hosted environment record a self-hosted agent runs in (0202).
+    # Set only by revisions from before 0276; the setup and catalog now pick the model.
     environment: Mapped[str | None]
 
 
@@ -6019,6 +6029,134 @@ class SelfHostedEnvironmentRecord(Base):
     archived_at: Mapped[datetime | None]
 
 
+class SelfHostedSetup(Base):
+    """A tenant's one harness: where it is, how it is reached and its defaults.
+
+    Written only by the operator's setup command. `harness_origin` is the trust anchor:
+    the environment record's harness URL must have this origin before `auth_ref` (the
+    environment variable holding the harness token) is read.
+    """
+
+    __tablename__ = "selfhosted_setups"
+    __table_args__ = (
+        CheckConstraint("infrastructure_usd >= 0", name="ck_selfhosted_setups_infrastructure"),
+        CheckConstraint("reply_limit_cents > 0", name="ck_selfhosted_setups_reply_limit"),
+    )
+
+    tenant_id: Mapped[TenantPk]
+    environment_id: Mapped[str] = mapped_column(ForeignKey("selfhosted_environments.id"))
+    agent_id: Mapped[str]
+    harness_origin: Mapped[str]
+    auth_ref: Mapped[str]
+    default_model: Mapped[str]
+    side_call_model: Mapped[str | None]
+    infrastructure_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6), server_default=text("0"))
+    reply_limit_cents: Mapped[int] = mapped_column(server_default=text("50"))
+    max_tool_calls: Mapped[int] = mapped_column(server_default=text("100"))
+    deadline_s: Mapped[float] = mapped_column(Double, server_default=text("300"))
+    created_at: Mapped[TsNow]
+    updated_at: Mapped[TsNow]
+
+
+class SelfHostedModel(Base):
+    """One model a tenant's harness offers, from its `GET /v0/models`.
+
+    Prices are USD per million tokens, `price_web_search` per search and `price_request`
+    per request. A NULL cache-write rate means no cache-write stage. The long-context
+    columns are set together: above that many input tokens a request bills its rates
+    times the multipliers.
+    """
+
+    __tablename__ = "selfhosted_models"
+    __table_args__ = (
+        CheckConstraint("length(model_id) <= 200", name="ck_selfhosted_models_id_length"),
+        CheckConstraint(
+            "price_source IN ('reported', 'table', 'free')", name="ck_selfhosted_models_source"
+        ),
+        CheckConstraint(
+            "(long_context_above_tokens IS NULL) = (long_context_input_multiplier IS NULL)"
+            " AND (long_context_above_tokens IS NULL) = (long_context_output_multiplier IS NULL)",
+            name="ck_selfhosted_models_long_context",
+        ),
+        Index("ix_selfhosted_models_fetched_at", "tenant_id", "environment_id", "fetched_at"),
+    )
+
+    tenant_id: Mapped[TenantPk]
+    environment_id: Mapped[str] = mapped_column(primary_key=True)
+    model_id: Mapped[str] = mapped_column(primary_key=True)
+    name: Mapped[str]
+    provider: Mapped[str]
+    context_window: Mapped[int | None]
+    max_output_tokens: Mapped[int | None]
+    input: Mapped[list[str]]
+    supports: Mapped[list[str]]
+    price_input: Mapped[Decimal] = mapped_column(Numeric)
+    price_output: Mapped[Decimal] = mapped_column(Numeric)
+    price_cache_read: Mapped[Decimal] = mapped_column(Numeric)
+    price_cache_write: Mapped[Decimal | None] = mapped_column(Numeric)
+    price_web_search: Mapped[Decimal | None] = mapped_column(Numeric)
+    price_request: Mapped[Decimal] = mapped_column(Numeric, server_default=text("0"))
+    long_context_above_tokens: Mapped[int | None]
+    long_context_input_multiplier: Mapped[Decimal | None] = mapped_column(Numeric)
+    long_context_output_multiplier: Mapped[Decimal | None] = mapped_column(Numeric)
+    price_source: Mapped[str]
+    price_as_of: Mapped[date]
+    fetched_at: Mapped[datetime]
+
+
+class SelfHostedMemoryStore(Base):
+    """A self-hosted turn's memory store: the agent's shared one, a person's or a held channel's.
+
+    `scope` is `shared`, `personal:<account id>` or `channel:<platform>:<channel id>`.
+    `account_id` is set on a personal store only, with no foreign key, as on
+    `agent_personal_memory_store`: erasure deletes the person's stores by it, archived
+    ones included. Archiving the agent stamps `archived_at`; an archived store is never
+    used again.
+    """
+
+    __tablename__ = "selfhosted_memory_stores"
+    __table_args__ = (
+        Index(
+            "uq_selfhosted_memory_stores_live",
+            "tenant_id",
+            "agent_id",
+            "scope",
+            unique=True,
+            postgresql_where=text("archived_at IS NULL"),
+        ),
+        Index("ix_selfhosted_memory_stores_account_id", "account_id"),
+    )
+
+    id: Mapped[UuidPk]
+    tenant_id: Mapped[TenantFK]
+    agent_id: Mapped[uuid.UUID]
+    scope: Mapped[str]
+    account_id: Mapped[uuid.UUID | None]
+    created_at: Mapped[TsNow]
+    archived_at: Mapped[datetime | None]
+
+
+class SelfHostedMemory(Base):
+    """One memory file in a `selfhosted_memory_stores` store."""
+
+    __tablename__ = "selfhosted_memories"
+    __table_args__ = (
+        UniqueConstraint("store_id", "path", name="uq_selfhosted_memories_path"),
+        Index("ix_selfhosted_memories_tenant_id", "tenant_id"),
+    )
+
+    id: Mapped[UuidPk]
+    store_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("selfhosted_memory_stores.id", ondelete="CASCADE")
+    )
+    tenant_id: Mapped[TenantFK]
+    path: Mapped[str]
+    content: Mapped[str]
+    content_sha256: Mapped[str]
+    created_at: Mapped[TsNow]
+    updated_at: Mapped[TsNow]
+
+
 class SelfHostedResourceOperation(Base):
     """Reference-only receipts, principal-owned and retained for seven days."""
 
@@ -6130,6 +6268,8 @@ class LongJobRecord(Base):
     exit_code: Mapped[int | None]
     output_files: Mapped[list[str]] = mapped_column(JSONB, server_default="[]")
     cost_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6), server_default="0")
+    #: Whether `cost_usd` holds a request billed at an estimate (`UsageEvent.estimated`).
+    cost_estimated: Mapped[FalseFlag]
     created_at: Mapped[TsNow]
     finished_at: Mapped[datetime | None]
 
@@ -6963,6 +7103,10 @@ class WebMessage(Base):
     turn_id: Mapped[uuid.UUID | None]
     status: Mapped[str] = mapped_column(server_default="done")
     cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 6))
+    # The reply's requests, which price `cost_usd` again when read (`web_chat.priced`).
+    usage_refs: Mapped[list[dict[str, str]]] = mapped_column(
+        JSONB, server_default=text("'[]'::jsonb")
+    )
     duration_ms: Mapped[int | None]
     feedback: Mapped[str | None]
     seq: Mapped[int] = mapped_column(BigInteger, Identity())
@@ -7773,6 +7917,8 @@ class WorkflowRun(Base):
     ended_at: Mapped[datetime | None]
     created_at: Mapped[TsNow]
     updated_at: Mapped[TsNowOnUpdate]
+    #: The requests in `cost_usd` still billed at an estimate (`UsageEvent.estimated`).
+    estimates: Mapped[int] = mapped_column(server_default=text("0"))
 
 
 class WorkflowStep(Base):
@@ -7864,6 +8010,8 @@ class WorkflowAttempt(Base):
     error_message: Mapped[str | None]
     started_at: Mapped[TsNow]
     ended_at: Mapped[datetime | None]
+    #: The requests in `cost_usd` still billed at an estimate (`UsageEvent.estimated`).
+    estimates: Mapped[int] = mapped_column(server_default=text("0"))
 
 
 class WorkflowLane(Base):
@@ -8564,3 +8712,93 @@ class WorkspaceMoveMap(Base):
     source_version: Mapped[str | None]
     copied_at: Mapped[TsNow]
     updated_at: Mapped[TsNowOnUpdate]
+
+
+class AgentChatConversation(Base):
+    """One conversation an agent key, the hub or the CLI opened with an agent on another
+    provider than Managed Agents (`daimon.core.agent_chat_turns`), and whom its turns are
+    admitted for: the caller on `platform`, in `channel_id`, on `surface`.
+
+    `turn_id` and `message` are the current turn, kept so a runner that stopped with its
+    process can be resumed; `next_turn_id` and `next_message` the follow-up queued behind
+    it. `session_id` is the provider session its turns run in, whose journal holds its
+    events. `cancel_requested` asks the runner, wherever it runs, to stop the turn.
+    `runner_seen_at` is the runner's last sign of life. `cost_usd` is the current
+    turn's raw provider cost, before markup; NULL until known. `turn_costs` keeps each turn's
+    start and cost and its self-hosted requests not measured yet
+    (`stores.agent_chat_conversations.TurnCost`), which `get_turn_cost` sums.
+    """
+
+    __tablename__ = "agent_chat_conversation"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('running', 'idle', 'failed')", name="ck_agent_chat_conversation_status"
+        ),
+        Index(
+            "ix_agent_chat_conversation_owner", "tenant_id", "account_id", "agent_id", "created_at"
+        ),
+        Index(
+            "ix_agent_chat_conversation_running",
+            "runner_seen_at",
+            postgresql_where=text("status = 'running'"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    tenant_id: Mapped[TenantFK]
+    account_id: Mapped[AccountFK]
+    external_user_id: Mapped[str]
+    agent_id: Mapped[str]
+    agent_name: Mapped[str]
+    platform: Mapped[str]
+    channel_id: Mapped[str]
+    surface: Mapped[str]
+    personal_memory: Mapped[FalseFlag]
+    billing_exempt: Mapped[str | None]
+    # The channel seal it started under (`format_seal_ids`): a later, wider one refuses it.
+    seal_ids: Mapped[str] = mapped_column(server_default="")
+    # The report bundle (`AgentChatBundle`) its turns carry until one ends without error.
+    bundle_id: Mapped[uuid.UUID | None]
+    # Started with a report bundle, so each of its turns runs isolated (`isolated_chat`).
+    isolated: Mapped[FalseFlag]
+    agent_revision: Mapped[str]
+    title: Mapped[str | None]
+    session_id: Mapped[str | None]
+    status: Mapped[str] = mapped_column(server_default="idle")
+    turn_id: Mapped[str | None]
+    message: Mapped[str | None]
+    # Who sent its message (`stores.agent_chat_conversations.Sender`) and the role facts it
+    # was admitted with, so a later admission of it, in any process, decides alike.
+    role: Mapped[str | None]
+    role_ids: Mapped[list[str]] = mapped_column(server_default="{}")
+    sender: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    turn_started_at: Mapped[datetime | None]
+    next_turn_id: Mapped[str | None]
+    next_message: Mapped[str | None]
+    next_role: Mapped[str | None]
+    next_role_ids: Mapped[list[str]] = mapped_column(server_default="{}")
+    next_sender: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    cancel_requested: Mapped[FalseFlag]
+    cost_usd: Mapped[Decimal | None] = mapped_column(Numeric)
+    turn_costs: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, server_default=text("'[]'::jsonb")
+    )
+    error: Mapped[str | None]
+    runner_seen_at: Mapped[datetime | None]
+    created_at: Mapped[TsNow]
+    updated_at: Mapped[TsNow]
+    archived_at: Mapped[datetime | None]
+
+
+class AgentChatBundle(Base):
+    """A report bundle uploaded for an agent on another provider, held until it expires."""
+
+    __tablename__ = "agent_chat_bundle"
+    __table_args__ = (Index("ix_agent_chat_bundle_expires_at", "expires_at"),)
+
+    id: Mapped[UuidPk]
+    tenant_id: Mapped[TenantFK]
+    agent_id: Mapped[str]
+    sha256: Mapped[str]
+    content: Mapped[bytes]
+    expires_at: Mapped[datetime]

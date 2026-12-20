@@ -1,0 +1,1 @@
+- **Self-hosted models have daily caps.** A team's spend on one self-hosted model each UTC day stops at `DAIMON_BILLING__SELFHOSTED_DAILY_MODEL_CAP_USD` (default $20), and every team's together at `DAIMON_PROVIDER_DAILY_CEILING_USD__SELFHOSTED` (default $200), as for OpenAI and Gemini.

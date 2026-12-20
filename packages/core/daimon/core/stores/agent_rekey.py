@@ -16,12 +16,26 @@ from daimon.core._models import Base, WriteProof
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ops_catalog import CATALOG, fingerprint_of
 from daimon.core.stores.access_policy import lock_access_policy
-from sqlalchemy import Column, DateTime, Table, and_, case, exists, func, or_, select, update
+from daimon.core.stores.neutral_catalog import library_owner
+from sqlalchemy import (
+    Column,
+    DateTime,
+    Table,
+    and_,
+    case,
+    delete,
+    exists,
+    func,
+    or_,
+    select,
+    update,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
     {
         ("agent_channel_memory_store", "agent_id"),
+        ("agent_chat_conversation", "agent_id"),
         ("agent_co_owners", "agent_id"),
         ("agent_creation_channels", "ma_agent_id"),
         ("agent_daimon_tool_allowlists", "agent_id"),
@@ -76,6 +90,7 @@ REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
         ("routines", "agent_id"),
         # A pending reveal rechecks Secret sharing for the share's agent.
         ("secret_shares", "agent_id"),
+        ("selfhosted_memory_stores", "agent_id"),
         # The agent whose rows a Space took over, and the listing it was prepared from.
         # Moved first (`_space_tables_first`), so a row the move re-keys finds its Space.
         ("space_agents", "agent_uuid"),
@@ -92,6 +107,8 @@ REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
         ("turn_origins", "responder_ma_agent_id"),
         # Per-agent spend caps read these; the agent keeps its month's spend.
         ("usage_events", "agent_id"),
+        # The skill-repo ledger keys an agent's rows by its derived uuid (`_rekey_skill_ledger`).
+        ("user_skills", "principal_id"),
         ("watches", "agent_id"),
         ("web_agent_grants", "agent_id"),
         ("web_invite_agents", "agent_id"),
@@ -102,11 +119,16 @@ REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
 KEPT: Final[dict[tuple[str, str], str]] = {
     ("write_proofs", "agent_id"): "the agent that presented the original signed decision",
     ("agent_helpers", "agent_id"): "nothing reads the old helper lists",
+    ("agent_chat_conversation", "agent_revision"): (
+        "what a conversation started on; a continue after the move answers that it changed"
+    ),
+    ("agent_chat_bundle", "agent_id"): "its handle names the old agent, refused as on Claude",
     ("agent_helpers", "helper_agent_id"): "nothing reads the old helper lists",
     ("agent_backend_revision", "agent_id"): "the new record states its own provider",
     ("agent_versions", "agent_id"): "the old record's provider versions",
     ("agent_toolset_versions", "agent_id"): "the old record's versions; the new one counts its own",
     ("selfhosted_agent_versions", "agent_id"): "the Daimon record's own history",
+    ("selfhosted_setups", "agent_id"): "the harness's own agent record, not a Daimon agent",
     ("agent_drafts", "agent_id"): "drafts were made against the old version",
     ("thread_model_consents", "agent_id"): "consent covered the old revision; dropped at the move",
     ("agent_tool_rule_history", "agent_id"): "history",
@@ -126,6 +148,20 @@ KEPT: Final[dict[tuple[str, str], str]] = {
 
 # Names and versions follow the agent by name, so they never need a move.
 _NOT_IDS: Final = ("agent_name", "agent_version")
+
+# A principal column holds an agent's derived uuid where a ledger is kept per agent, so every
+# one is checked too: those that hold only people, operations or the host are listed here.
+_NOT_AGENT_PRINCIPALS: Final = frozenset(
+    {
+        ("erased_principal", "principal_id"),
+        ("neutral_agent_revisions", "principal_id"),
+        ("neutral_skill_versions", "principal_id"),
+        ("operation", "principal_id"),
+        ("principal_links", "cli_principal_id"),
+        ("principal_links", "platform_principal_id"),
+        ("selfhosted_resource_operations", "principal_id"),
+    }
+)
 
 # Columns named for agent chat that describe a session (who drives it, which sends were
 # recorded, where it came from) and hold no agent id. Listed exactly, so a later column is
@@ -149,14 +185,20 @@ def _space_tables_first(column: tuple[str, str]) -> tuple[bool, tuple[str, str]]
 
 
 def agent_id_columns() -> set[tuple[str, str]]:
-    """Every metadata column whose name says it holds an agent id."""
+    """Every metadata column whose name says it holds an agent id, or a principal's."""
     return {
         (table.name, column.name)
         for table in Base.metadata.tables.values()
         for column in table.columns
-        if "agent" in column.name
-        and not any(part in column.name for part in _NOT_IDS)
-        and (table.name, column.name) not in _NOT_ID_COLUMNS
+        if (
+            "agent" in column.name
+            and not any(part in column.name for part in _NOT_IDS)
+            and (table.name, column.name) not in _NOT_ID_COLUMNS
+        )
+        or (
+            column.name.endswith("principal_id")
+            and (table.name, column.name) not in _NOT_AGENT_PRINCIPALS
+        )
     }
 
 
@@ -183,6 +225,9 @@ async def rekey_agent(
         tenant_id=tenant_id,
         spellings=(old_id, str(old_uuid)),
         renamed=lambda agent_id: new_id if agent_id == old_id else str(new_uuid),
+    )
+    await _rekey_skill_ledger(
+        session, tenant_id=tenant_id, old=old_uuid, new=new_uuid, new_id=new_id
     )
     for table_name, column_name in sorted(REKEYED, key=_space_tables_first):
         table: Table = Base.metadata.tables[table_name]
@@ -249,6 +294,67 @@ async def _rekey_issues(
             )
             .values(fingerprint=new)
         )
+
+
+async def _rekey_skill_ledger(
+    session: AsyncSession, *, tenant_id: uuid.UUID, old: uuid.UUID, new: uuid.UUID, new_id: str
+) -> None:
+    """Fit the skill ledger's rows to the new agent before `REKEYED` moves them, so its next
+    sync updates the skills the move carried over instead of clashing with them.
+
+    - A row the new agent already has under the same name (the convert's own copy on Claude)
+      gives its skill to the moved row, which keeps its repo, and goes.
+    - A Claude agent can't hold a skill only Daimon's catalog keeps, so a row naming one
+      forgets it, and the next sync makes it anew.
+    - A record's copy belongs to one account: a moved repo row names it as its writer.
+    """
+    # Imported here: the skills package imports the stores.
+    from daimon.core.skills.selfhosted import AGENT_ID_PREFIX, SKILL_ID_PREFIX
+
+    ledger = Base.metadata.tables["user_skills"]
+    other = ledger.alias()
+    moved = and_(ledger.c.tenant_id == tenant_id, ledger.c.principal_id == old)
+    twin = and_(
+        other.c.tenant_id == tenant_id,
+        other.c.agent_name == ledger.c.agent_name,
+        other.c.name == ledger.c.name,
+    )
+    await session.execute(
+        update(ledger)
+        .where(moved, twin, other.c.principal_id == new)
+        .values(
+            anthropic_id=other.c.anthropic_id,
+            anthropic_latest_version=other.c.anthropic_latest_version,
+        )
+    )
+    await session.execute(
+        delete(ledger).where(
+            ledger.c.tenant_id == tenant_id,
+            ledger.c.principal_id == new,
+            exists().where(twin, other.c.principal_id == old),
+        )
+    )
+    if not new_id.startswith(AGENT_ID_PREFIX):
+        await session.execute(
+            update(ledger)
+            .where(moved, ledger.c.anthropic_id.startswith(SKILL_ID_PREFIX))
+            .values(anthropic_id=None, anthropic_latest_version=None)
+        )
+        return
+    record = Base.metadata.tables["selfhosted_agents"]
+    attachments = await session.scalar(
+        select(record.c.skill_attachments).where(
+            record.c.tenant_id == tenant_id, record.c.id == new_id
+        )
+    )
+    library = library_owner(tenant_id)
+    for item in attachments or ():
+        if uuid.UUID(item["account_id"]) != library:
+            await session.execute(
+                update(ledger)
+                .where(moved, ledger.c.source == "repo", ledger.c.anthropic_id == item["skill_id"])
+                .values(added_by_account_id=uuid.UUID(item["account_id"]))
+            )
 
 
 async def open_agent_work(session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str) -> int:

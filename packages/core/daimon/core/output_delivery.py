@@ -60,6 +60,10 @@ _MIB = 1024 * 1024
 # Slack and Discord adapters pass their own limit instead, and the skip notice
 # quotes whichever limit the sweep applied.
 MAX_BYTES_PER_FILE = 20 * _MIB
+# Public. What an MCP reply delivers as its charts, on every provider: these images,
+# each up to this size.
+CHART_SUFFIXES = frozenset({".jpeg", ".jpg", ".png", ".svg"})
+CHART_MAX_BYTES = 10 * _MIB
 # Public. No destination's cap goes above this: the sweep downloads each file
 # whole into memory before the poster re-uploads it.
 MAX_BYTES_CEILING = 200 * _MIB

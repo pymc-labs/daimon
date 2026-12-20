@@ -53,15 +53,29 @@ async def recent_runs(
 
 
 async def spend_since(
-    session: AsyncSession, *, tenant_id: uuid.UUID, since: datetime
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    since: datetime,
+    estimated: set[uuid.UUID] | None = None,
 ) -> dict[uuid.UUID, Decimal]:
-    """What each workflow's runs cost since `since`, test runs included."""
+    """What each workflow's runs cost since `since`, test runs included; the workflows whose
+    spend holds an estimate go into `estimated`, when given."""
     rows = await session.execute(
-        select(WorkflowRun.workflow_id, func.sum(WorkflowRun.cost_usd))
+        select(
+            WorkflowRun.workflow_id,
+            func.sum(WorkflowRun.cost_usd),
+            func.bool_or(WorkflowRun.estimates > 0),
+        )
         .where(WorkflowRun.tenant_id == tenant_id, WorkflowRun.created_at >= since)
         .group_by(WorkflowRun.workflow_id)
     )
-    return {workflow_id: total or Decimal(0) for workflow_id, total in rows.tuples()}
+    spend: dict[uuid.UUID, Decimal] = {}
+    for workflow_id, total, marked in rows.tuples():
+        spend[workflow_id] = total or Decimal(0)
+        if marked and estimated is not None:
+            estimated.add(workflow_id)
+    return spend
 
 
 @dataclass(frozen=True)

@@ -1,10 +1,13 @@
 """Daimon-hosted memory tools over the agent's existing memory stores.
 
-A backend without native memory stores (OpenAI, Gemini) reaches the same
-shared, personal and channel stores a Claude session mounts, through the host.
+A backend without native memory stores (OpenAI, Gemini, a self-hosted model) reaches the
+same shared, personal and channel stores a Claude session mounts, through the host.
 The store follows the turn's credential (`choose_store`), never an argument
-that could name another place or person. Self-hosted turns never call
-Anthropic, so they get no memory at all (`tests/parity`).
+that could name another place or person. One memory per agent
+(`memory_store.keeps_daimon_memory`): a Claude, OpenAI or Gemini agent reaches its
+Anthropic stores on every model, a self-hosted one included, as records a self-hosted
+operation reaches with a key (`anthropic_guard.require_anthropic_key`); an agent that lives on
+self-hosted gets the same stores kept by Daimon and never calls Anthropic.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ from typing import Final, Literal
 
 import structlog
 from anthropic import AsyncAnthropic
+from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.channel_audience import audience_mode
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.memory_resource import (
@@ -22,9 +26,20 @@ from daimon.core.memory_resource import (
     ensure_memory_store_and_mount,
     ensure_personal_memory_store_and_mount,
 )
-from daimon.core.memory_view import MemoryRecord, list_memory_records
+from daimon.core.memory_store import (
+    ANTHROPIC_MEMORY_UNAVAILABLE,
+    AnthropicMemoryStore,
+    MemoryRecord,
+    MemoryStore,
+    selfhosted_store,
+)
 from daimon.core.mux_backend import resource_scope
-from daimon.core.mux_compat import create_memory, delete_memory, read_memory, update_memory
+from daimon.core.stores.selfhosted_memory import (
+    SHARED_SCOPE,
+    MemoryWriteRefused,
+    channel_scope,
+    personal_scope,
+)
 from daimon.core.turn_hold import TurnHold
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -83,6 +98,8 @@ class HostMemoryPlace:
     read_only: bool
     # A routine fire whose result reaches more than its owner (`mounts_personal_memory`).
     routine_posts: bool = False
+    # The agent lives on self-hosted: its memory is Daimon's own store, never Anthropic's.
+    daimon_memory: bool = False
 
 
 def choose_store(
@@ -119,6 +136,7 @@ def check_path(path: str) -> str:
     segments = path.split("/")[1:]
     if (
         not path.startswith("/")
+        or "\x00" in path
         or len(path.encode()) > _MAX_PATH_BYTES
         or any(segment in ("", ".", "..") for segment in segments[:-1])
         or segments[-1] in (".", "..")
@@ -140,15 +158,22 @@ def replace_once(content: str, old: str, new: str) -> str:
 def check_content(content: str) -> str:
     if len(content.encode()) > MAX_MEMORY_BYTES:
         raise HostMemoryError(f"A memory holds at most {MAX_MEMORY_BYTES} bytes.")
+    if "\x00" in content:
+        raise HostMemoryError("A memory can't hold a NUL character.")
     return content
 
 
 class HostMemory:
-    """One turn's memory store, provisioned on first use like a session mount."""
+    """One turn's memory store, provisioned on first use like a session mount.
+
+    A self-hosted agent's place (`HostMemoryPlace.daimon_memory`) keeps it in Daimon's store.
+    Any other agent's is on Anthropic, reached even from a self-hosted turn, whose guard
+    is lifted for these calls only.
+    """
 
     def __init__(
         self,
-        anthropic: AsyncAnthropic,
+        anthropic: AsyncAnthropic | None,
         session_factory: async_sessionmaker[AsyncSession],
         place: HostMemoryPlace,
         kind: StoreKind,
@@ -157,10 +182,30 @@ class HostMemory:
         self._session_factory = session_factory
         self._place = place
         self._kind = kind
-        self._scope = resource_scope(tenant_id=str(place.tenant_id))
 
-    async def _store_id(self) -> str:
-        place, common = self._place, (self._anthropic, self._session_factory)
+    async def _store(self) -> MemoryStore:
+        place = self._place
+        if place.daimon_memory:
+            if self._kind == "channel":
+                assert place.hold is not None  # choose_store
+                scope = channel_scope(place.hold.platform, place.hold.channel_id)
+            else:
+                scope = (
+                    personal_scope(place.account_id) if self._kind == "personal" else SHARED_SCOPE
+                )
+            store = await selfhosted_store(
+                self._session_factory,
+                tenant_id=place.tenant_id,
+                agent_id=place.agent_id,
+                scope=scope,
+                create=True,
+                account_id=place.account_id if self._kind == "personal" else None,
+            )
+            assert store is not None  # created
+            return store
+        if self._anthropic is None or not anthropic_configured(self._anthropic):
+            raise HostMemoryError(ANTHROPIC_MEMORY_UNAVAILABLE)
+        common = (self._anthropic, self._session_factory)
         if self._kind == "channel":
             assert place.hold is not None  # choose_store
             mount = await ensure_channel_memory_store_and_mount(
@@ -189,66 +234,71 @@ class HostMemory:
                 agent_name=place.agent_name,
                 read_only=place.read_only,
             )
-        return mount["memory_store_id"]
+        return AnthropicMemoryStore(
+            self._anthropic,
+            mount["memory_store_id"],
+            resource_scope(tenant_id=str(place.tenant_id)),
+        )
 
     def _writable(self) -> None:
         if self._place.read_only:
             raise HostMemoryError("Memory is read-only here.")
 
-    async def _records(self, store_id: str) -> list[MemoryRecord]:
-        return await list_memory_records(self._anthropic, store_id, scope=self._scope)
-
-    async def _record(self, store_id: str, path: str) -> MemoryRecord:
-        found = next((r for r in await self._records(store_id) if r.path == path), None)
+    @staticmethod
+    async def _record(store: MemoryStore, path: str) -> MemoryRecord:
+        found = next((r for r in await store.records() if r.path == path), None)
         if found is None:
             raise HostMemoryError(f"No memory at {path}.")
         return found
 
     async def view(self, path: str) -> str:
         """A file's content, or the paths under a directory."""
-        path, store_id = check_path(path), await self._store_id()
-        records = await self._records(store_id)
+        path, store = check_path(path), await self._store()
+        records = await store.records()
         exact = next((r for r in records if r.path == path), None)
         if exact is not None:
-            memory = await read_memory(self._anthropic, store_id, exact.id, scope=self._scope)
-            return memory.content or ""
+            content = await store.read(exact)
+            if content is None:
+                raise HostMemoryError(f"No memory at {path}.")
+            return content
         prefix = path if path.endswith("/") else f"{path}/"
         listed = [r.path for r in records if r.path.startswith(prefix)]
         return "\n".join(listed) if listed else f"No memories under {prefix}"
 
     async def create(self, path: str, content: str) -> str:
         self._writable()
-        path, content, store_id = check_path(path), check_content(content), await self._store_id()
-        if any(r.path == path for r in await self._records(store_id)):
-            raise HostMemoryError(f"A memory already exists at {path}.")
-        await create_memory(self._anthropic, store_id, path, content, scope=self._scope)
+        path, content, store = check_path(path), check_content(content), await self._store()
+        try:
+            if any(r.path == path for r in await store.records()) or not await store.create(
+                path, content
+            ):
+                raise HostMemoryError(f"A memory already exists at {path}.")
+        except MemoryWriteRefused as exc:
+            raise HostMemoryError(str(exc)) from exc
         return f"Saved {path}."
 
     async def str_replace(self, path: str, old: str, new: str) -> str:
         self._writable()
-        path, store_id = check_path(path), await self._store_id()
-        record = await self._record(store_id, path)
-        memory = await read_memory(self._anthropic, store_id, record.id, scope=self._scope)
-        content = check_content(replace_once(memory.content or "", old, new))
-        await update_memory(
-            self._anthropic,
-            store_id,
-            record.id,
-            content,
-            expected_content_sha256=record.content_sha256,
-            scope=self._scope,
-        )
+        changed = f"The memory at {path} changed meanwhile; view it and retry."
+        path, store = check_path(path), await self._store()
+        record = await self._record(store, path)
+        if (current := await store.read(record)) is None:
+            raise HostMemoryError(changed)
+        content = check_content(replace_once(current, old, new))
+        try:
+            if not await store.update(record, content):
+                raise HostMemoryError(changed)
+        except MemoryWriteRefused as exc:
+            raise HostMemoryError(str(exc)) from exc
         return f"Updated {path}."
 
     async def delete(self, path: str) -> str:
         self._writable()
-        path, store_id = check_path(path), await self._store_id()
-        record = await self._record(store_id, path)
-        await delete_memory(
-            self._anthropic,
-            store_id,
-            record.id,
-            expected_content_sha256=record.content_sha256,
-            scope=self._scope,
-        )
+        path, store = check_path(path), await self._store()
+        try:
+            deleted = await store.delete(await self._record(store, path))
+        except MemoryWriteRefused as exc:
+            raise HostMemoryError(str(exc)) from exc
+        if not deleted:
+            raise HostMemoryError(f"The memory at {path} changed meanwhile; view it and retry.")
         return f"Deleted {path}."

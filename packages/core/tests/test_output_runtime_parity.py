@@ -272,7 +272,7 @@ async def _selfhosted(client: httpx.AsyncClient) -> OutputRuntime:
         agents=cast(Agents, _Record(agent)),
         environments=cast(Environments, _Record(env)),
         authorization=lambda scope, kind, id_: scope == SCOPE,
-        deployment="model",
+        model="model",
     )
     session = await driver.sessions.create(
         SCOPE,

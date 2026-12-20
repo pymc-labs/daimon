@@ -19,7 +19,7 @@ from collections.abc import Collection, Sequence
 from datetime import datetime, timedelta
 from typing import Any, cast
 
-from daimon.core._models import FileUpload, WebMessage, WorkflowRun
+from daimon.core._models import AgentChatConversation, FileUpload, WebMessage, WorkflowRun
 from daimon.core.stores.domain import FileUploadRow, UploadedFile
 from daimon.core.stores.retention import Position
 from sqlalchemy import (
@@ -290,13 +290,20 @@ async def delete_stale_unowned_uploads(
 
     A file a message still carries stays, so with a `cursor` a batch starts after
     the last one deleted instead of reading those again. A workflow step's files live
-    as long as their run.
+    as long as their run, and an agent chat reply's charts as long as its conversation
+    (retention's `delete_idle_agent_chats` or a person's purge).
     """
+    chart_of = select(AgentChatConversation.id).where(
+        AgentChatConversation.tenant_id == FileUpload.tenant_id,
+        func.concat(AGENT_CHAT_OUTPUT_PREFIX, AgentChatConversation.id.cast(Text))
+        == FileUpload.title,
+    )
     stale = select(FileUpload.id).where(
         FileUpload.person_id.is_(None),
         FileUpload.created_at < created_before,
         FileUpload.title.is_distinct_from(ROUTINE_OUTPUT_TITLE),
         FileUpload.title.not_like(f"{WORKFLOW_OUTPUT_PREFIX}%"),
+        ~chart_of.exists(),
         ~_carrying_message().exists(),
     )
     if cursor is not None and cursor.after is not None:
@@ -320,6 +327,32 @@ WORKFLOW_OUTPUT_PREFIX = "workflow-output:"
 
 def workflow_output_title(run_id: uuid.UUID) -> str:
     return f"{WORKFLOW_OUTPUT_PREFIX}{run_id}"
+
+
+#: The charts of an agent chat conversation's newest reply on a provider other than Claude:
+#: the prefix and the conversation's id, replaced by each turn, deleted on archive and swept
+#: once the conversation is gone.
+AGENT_CHAT_OUTPUT_PREFIX = "agent-chat-output:"
+
+
+def agent_chat_output_title(conversation_id: uuid.UUID) -> str:
+    return f"{AGENT_CHAT_OUTPUT_PREFIX}{conversation_id}"
+
+
+async def list_titled_uploads(
+    session: AsyncSession, *, tenant_id: uuid.UUID, title: str
+) -> list[FileUploadRow]:
+    """The tenant's agent uploads with `title`, with their bytes, oldest first."""
+    rows = await session.scalars(
+        select(FileUpload)
+        .where(
+            FileUpload.tenant_id == tenant_id,
+            FileUpload.title == title,
+            FileUpload.person_id.is_(None),
+        )
+        .order_by(FileUpload.created_at, FileUpload.id)
+    )
+    return [FileUploadRow.model_validate(row) for row in rows]
 
 
 def is_staged_output(title: str) -> bool:

@@ -38,6 +38,7 @@ from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.turn_fakes import deps_for, read_running_origin
 from daimon.testing.turn_router import build_turn_router
 from mux.profiles.gemini import INLINE_REUSE_ID
+from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from sqlalchemy import text
@@ -124,12 +125,13 @@ async def test_a_timer_runs_in_a_fresh_private_scope_with_its_prompt(
     assert kwargs["prompt"] == "seed text" and kwargs["watch_row"] is None
 
 
-async def test_a_dm_timer_runs_on_gemini_as_its_owners_private_turn(
-    db_session_factory: async_sessionmaker, monkeypatch
+@pytest.mark.parametrize("profile", [INLINE_REUSE_ID, SELFHOSTED_LOOP.profile_id])
+async def test_a_dm_timer_runs_on_another_provider_as_its_owners_private_turn(
+    db_session_factory: async_sessionmaker, monkeypatch, profile: str
 ):
-    """A timer of a Gemini agent takes the DM routine's provider path, not a refusal."""
+    """A timer of a Gemini or self-hosted agent takes the DM routine's provider path."""
     tenant, account, row = await seed(db_session_factory)
-    revision = SimpleNamespace(profile=INLINE_REUSE_ID, backend="gemini")
+    revision = SimpleNamespace(profile=profile, backend=profile.split(".")[0])
     admission = replace(
         admission_for(tenant, account.id, "ag_target"),
         backend_revision=revision,  # pyright: ignore[reportArgumentType]
@@ -388,3 +390,39 @@ async def test_a_dm_watch_report_opens_its_owners_dm_before_its_turn_only_when_a
         assert (binding.dm_channel, binding.routine_id, binding.execution) == ("555", None, None)
     else:
         assert relay is None
+
+
+@pytest.mark.parametrize(
+    ("profile", "backend", "runs"),
+    [("selfhosted.loop", "selfhosted", True), (INLINE_REUSE_ID, "gemini", False)],
+)
+async def test_a_dm_watch_report_runs_on_a_self_hosted_harness_not_on_gemini(
+    db_session_factory: async_sessionmaker, monkeypatch, profile: str, backend: str, runs: bool
+):
+    """A self-hosted report takes the read-only turn its host gates (`run_prepared_turn`);
+    an OpenAI or Gemini one is refused."""
+    tenant, account, row = await seed(db_session_factory, reason="watch_report")
+    admission = replace(
+        admission_for(tenant, account.id, "ag_target"),
+        backend_revision=SimpleNamespace(profile=profile, backend=backend),  # pyright: ignore[reportArgumentType]
+        backend_revision_origin="agent",
+    )
+    patch_world(monkeypatch, admission)
+    bound = SimpleNamespace(admission=admission, backend=object(), ma_session_id="sesn")
+    monkeypatch.setattr(direct_messages, "bind_session", AsyncMock(return_value=bound))
+    unattended = AsyncMock(return_value=SimpleNamespace(text="report"))
+    monkeypatch.setattr(direct_messages, "_run_unattended_turn", unattended)
+    monkeypatch.setattr(
+        "daimon.core.stores.watches.record_delivery_session", AsyncMock(return_value=True)
+    )
+    report = run_dm_watch(
+        deps_for(None, db_session_factory), row, owner_user_id=OWNER, prompt="p", source=None,
+        budget_channel_id=None,
+    )  # fmt: skip
+    if runs:
+        assert (await report).text == "report"
+        assert unattended.await_args.kwargs["watch_row"] is row
+    else:
+        with pytest.raises(DirectMessageAccessRevoked):
+            await report
+        unattended.assert_not_awaited()

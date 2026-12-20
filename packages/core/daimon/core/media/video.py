@@ -1,10 +1,11 @@
 """Native video input: which clips a turn may carry as video blocks, and the blocks.
 
-Only a profile that declares `video_input` (Gemini) takes a video block; every other
-backend keeps the file's download link, which the turn text carries anyway. Adapters
-and `ask_helper` hand candidates in as `VideoAttachment`s with a lazy `read`, and
-`native_video_blocks` is the one rule that decides: profile, media type (from the
-bytes), and a per-turn byte cap, since inline base64 rides one request.
+Only a profile that declares `video_input` (Gemini, and a self-hosted model that lists video)
+takes a video block; every other backend keeps the file's download link, which the turn text
+carries anyway. Adapters and `ask_helper` hand candidates in as `VideoAttachment`s with a lazy
+`read`, and `native_video_blocks` is the one rule that decides: profile, the admitted model's
+inputs where the backend lists them, media type (from the bytes), and a per-turn byte cap,
+since inline base64 rides one request.
 """
 
 from __future__ import annotations
@@ -17,6 +18,12 @@ from typing import Literal, TypedDict
 
 import structlog
 from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
+from daimon.core.media.files import (
+    FileBlockParam,
+    WorkspaceFile,
+    safe_filename,
+    workspace_file_blocks,
+)
 from mux.contracts.profile import SUPPORTED
 from mux.profiles import get_profile
 
@@ -52,10 +59,12 @@ class VideoBlockParam(TypedDict):
 
     type: Literal["video"]
     source: VideoSourceParam
+    filename: str  # the shared file's safe name (`safe_filename`)
 
 
-#: A host `user.message` media block: an image any backend takes, or a video.
-MediaBlockParam = BetaManagedAgentsImageBlockParam | VideoBlockParam
+#: A host `user.message` media block: an image any backend takes, a video, or a file for a
+#: self-hosted workspace (`daimon.core.media.files`).
+MediaBlockParam = BetaManagedAgentsImageBlockParam | VideoBlockParam | FileBlockParam
 
 
 @dataclass(frozen=True)
@@ -91,19 +100,23 @@ def sniff_video_media_type(data: bytes) -> VideoMediaType | None:
     return None
 
 
-def build_video_block(data: bytes, media_type: VideoMediaType) -> VideoBlockParam:
-    """A base64 video content block for a `user.message` event."""
+def build_video_block(data: bytes, media_type: VideoMediaType, name: str) -> VideoBlockParam:
+    """A base64 video content block for a `user.message` event, named as the shared file."""
     return VideoBlockParam(
         type="video",
         source=VideoSourceParam(
             type="base64", media_type=media_type, data=base64.standard_b64encode(data).decode()
         ),
+        filename=safe_filename(name),
     )
 
 
-def takes_video(profile: str) -> bool:
-    """Whether a turn on `profile` can carry native video blocks."""
-    return get_profile(profile).support_for("video_input") in SUPPORTED
+def takes_video(profile: str, model_input: frozenset[str] | None = None) -> bool:
+    """Whether a turn on `profile` can carry native video blocks; with `model_input`, the
+    admitted model's input kinds where its backend lists them, only if they hold video."""
+    return get_profile(profile).support_for("video_input") in SUPPORTED and (
+        model_input is None or "video" in model_input
+    )
 
 
 @dataclass(frozen=True)
@@ -119,14 +132,18 @@ class NativeVideos:
         return f"[attachment] {listed} also attached as video you can watch directly."
 
 
-async def native_video_blocks(profile: str, videos: Sequence[VideoAttachment]) -> NativeVideos:
+async def native_video_blocks(
+    profile: str,
+    videos: Sequence[VideoAttachment],
+    model_input: frozenset[str] | None = None,
+) -> NativeVideos:
     """The clips a turn on `profile` carries natively, in order, within the caps.
 
     A clip that is too big, unreadable or not a recognised video is skipped: its link
-    stays in the turn text, so nothing is lost. No profile without `video_input` reads
+    stays in the turn text, so nothing is lost. No turn that `takes_video` refuses reads
     any bytes.
     """
-    if not videos or not takes_video(profile):
+    if not videos or not takes_video(profile, model_input):
         return NativeVideos()
     blocks: list[VideoBlockParam] = []
     names: list[str] = []
@@ -148,7 +165,7 @@ async def native_video_blocks(profile: str, videos: Sequence[VideoAttachment]) -
         media_type = sniff_video_media_type(data)
         if media_type is None:
             continue
-        blocks.append(build_video_block(data, media_type))
+        blocks.append(build_video_block(data, media_type, video.name))
         names.append(video.name)
         budget -= len(data)
     return NativeVideos(tuple(blocks), tuple(names))
@@ -159,9 +176,28 @@ async def with_native_videos(
     user_message: str,
     image_blocks: Sequence[BetaManagedAgentsImageBlockParam] | None,
     videos: Sequence[VideoAttachment],
+    model_input: frozenset[str] | None = None,
 ) -> tuple[str, list[MediaBlockParam]]:
-    """A turn's message and media blocks once its videos are resolved for `profile`:
-    the images as given, then each inlined clip, with a line naming what it can watch."""
-    native = await native_video_blocks(profile, videos)
+    """A turn's message and media blocks once its videos are resolved for `profile` (and the
+    admitted model's `model_input`): the images as given, then each inlined clip, with a line
+    naming what it can watch."""
+    native = await native_video_blocks(profile, videos, model_input)
     media: list[MediaBlockParam] = [*(image_blocks or []), *native.blocks]
     return (f"{user_message}\n\n{native.note()}" if native.blocks else user_message), media
+
+
+async def turn_media(
+    profile: str,
+    user_message: str,
+    image_blocks: Sequence[BetaManagedAgentsImageBlockParam] | None,
+    videos: Sequence[VideoAttachment],
+    files: Sequence[WorkspaceFile],
+    model_input: frozenset[str] | None = None,
+) -> tuple[str, list[MediaBlockParam]]:
+    """A message's text and media blocks, for a new reply or one it steers into a running
+    reply: `with_native_videos`, then the files a self-hosted agent saves in its workspace."""
+    user_message, media = await with_native_videos(
+        profile, user_message, image_blocks, videos, model_input
+    )
+    media.extend(await workspace_file_blocks(profile, files))
+    return user_message, media

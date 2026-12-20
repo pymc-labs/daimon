@@ -479,7 +479,8 @@ def run_card(run: run_views.RunDetail, web: TenantLinks | None) -> PostedCard:
         facts.append(f"Now: {run.step_title}")
     if run.status == "waiting":
         facts += _waiting_lines(run, next((s for s in top if s.key == run.current_step), None))
-    facts.append(f"Cost so far: ${run.cost_usd:.2f}" if active else f"Cost: ${run.cost_usd:.2f}")
+    cost = f"${run.cost_usd:.2f}" + (" (estimate)" if run.cost_estimated else "")
+    facts.append(f"Cost so far: {cost}" if active else f"Cost: {cost}")
     if run.failure is not None:
         facts.append(run.failure.message)
     elif run.outcome:

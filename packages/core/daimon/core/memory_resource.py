@@ -44,6 +44,7 @@ from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_K
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_memory_store, create_memory_store, delete_memory_store
 from daimon.core.session_exit import finish_door_recovery, is_protected
+from daimon.core.stores import selfhosted_memory
 from daimon.core.stores.agent_memory_stores import (
     clear_channel_memory_store,
     clear_memory_store,
@@ -440,8 +441,13 @@ async def archive_memory_store_for_agent(
     Each store is archived on its own, so one failure does not leave the rest
     live; the first API error is re-raised once every store has been tried.
     Idempotent: unbound agent → no-op; already-archived/missing store on the
-    MA side → binding still retired.
+    MA side → binding still retired. The agent's self-hosted stores are stamped archived
+    first, in Daimon's own database, whatever happens with Anthropic.
     """
+    async with session_factory() as session, session.begin():
+        await selfhosted_memory.archive_stores_for_agent(
+            session, tenant_id=tenant_id, agent_id=agent_id
+        )
     backend_scope = resource_scope(tenant_id=str(tenant_id))
     async with session_factory() as session:
         store_id = await get_memory_store_id(session, tenant_id=tenant_id, agent_id=agent_id)

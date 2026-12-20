@@ -10,7 +10,7 @@ export type Effort = "low" | "medium" | "high" | "xhigh" | "max"
 
 /** `effort` null runs the model's own default. */
 export type ModelChoice = { id: string; backend: Backend; speed: "standard" | "fast"; effort: Effort | null }
-export type CatalogModel = { id: string; label: string; backend: Backend; in_usd: number; out_usd: number; fast?: boolean; efforts?: Effort[] }
+export type CatalogModel = { id: string; label: string; backend: Backend; group: string; in_usd: number; out_usd: number; fast?: boolean; efforts?: Effort[]; web_search?: boolean }
 
 /** `agent_toolset_20260401` configs. */
 export type BuiltinTool = { name: string; enabled: boolean }
@@ -79,13 +79,15 @@ export type Agent = AgentConfig & {
   updated_by: PersonRef
   last_used_at: string | null
   spend_usd: number
+  /** Whether `spend_usd` holds an estimate. */
+  spend_estimated?: boolean
   can_edit: boolean
   /** Prompt, credentials and reach detail: owners, co-owners and admins. */
   can_view_details: boolean
   nodes: AgentNode[]
 }
 
-export type AgentSummary = Pick<Agent, "id" | "name" | "purpose" | "avatar" | "version" | "owner" | "updated_at" | "updated_by" | "last_used_at" | "spend_usd" | "can_edit" | "co_owners"> & {
+export type AgentSummary = Pick<Agent, "id" | "name" | "purpose" | "avatar" | "version" | "owner" | "updated_at" | "updated_by" | "last_used_at" | "spend_usd" | "spend_estimated" | "can_edit" | "co_owners"> & {
   /** Changes in the signed-in person's draft. */
   draft_changes: number
   model_label: string

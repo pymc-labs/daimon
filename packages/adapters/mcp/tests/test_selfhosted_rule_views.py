@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import cast
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
@@ -15,6 +15,7 @@ from daimon.adapters.mcp.tools.slack._models import SlackChannelRow
 from daimon.adapters.mcp.tools.tenant_summary import register_tenant_summary_tools
 from daimon.adapters.mcp.tools.timers import register_timer_tools
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
+from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.config import DatabaseSettings, Settings
 from daimon.core.continuity.timers import schedule_timer
 from daimon.core.ma_identity import derive_agent_uuid
@@ -23,21 +24,29 @@ from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, list_live_agent_facts
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.ma_models import ma_agent
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import AccessToken
 from mux.contracts.ids import ModelRef, Scope
 from mux.contracts.resources import AgentSpec
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from pydantic import PostgresDsn
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
-class NoAnthropic:
-    def __getattribute__(self, name: str) -> object:
-        raise AssertionError(f"neutral tool accessed Anthropic.{name}")
+def _no_anthropic() -> AsyncAnthropic:
+    """A keyless install's client: any request to Anthropic fails the test."""
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"neutral tool reached Anthropic: {request.url}")
+
+    client = build_fake_anthropic(refuse)
+    client.api_key = ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+    return client
 
 
-@pytest.mark.parametrize("identity", ["live", "unknown", "foreign", "archived"])
+@pytest.mark.parametrize("identity", ["live", "claude", "unknown", "foreign", "archived"])
 async def test_real_neutral_tools_resolve_local_isolation(
     db_session: AsyncSession,
     sessionmaker: async_sessionmaker[AsyncSession],
@@ -79,9 +88,17 @@ async def test_real_neutral_tools_resolve_local_isolation(
         principal_id="test",
         authorization_id="test",
     )
+    # "claude": with an Anthropic key, `local` is a Claude agent replying on a self-hosted model.
+    claude = ma_agent(id="agent_local", name="local", tenant_id=tenant.id)
+    records = MARouter()
+    records.add_agent_list(claude)
+    records.add_agent(claude)
     local = await agents.create(
         scope,
-        AgentSpec(name="local", model=ModelRef(provider="selfhosted", id="gpt-6-luna")),
+        AgentSpec(
+            name="local" if identity != "claude" else "unused",
+            model=ModelRef(provider="selfhosted", id="gpt-6-luna"),
+        ),
         key="local",
     )
     await agents.create(
@@ -89,7 +106,7 @@ async def test_real_neutral_tools_resolve_local_isolation(
         AgentSpec(name="secret", model=ModelRef(provider="selfhosted", id="gpt-6-luna")),
         key="secret",
     )
-    executing = local.ref.id
+    executing = claude.id if identity == "claude" else local.ref.id
     if identity == "foreign":
         foreign_agent = await agents.create(
             Scope(
@@ -109,11 +126,13 @@ async def test_real_neutral_tools_resolve_local_isolation(
     async with sessionmaker() as session:
         facts = await list_live_agent_facts(session, tenant_id=tenant.id)
     assert {a.name for a in facts} == (
-        {"secret"} if identity == "archived" else {"local", "secret"}
+        {"secret"}
+        if identity == "archived"
+        else {"unused" if identity == "claude" else "local", "secret"}
     )
     runtime = McpRuntime(
         session_factory=sessionmaker,
-        client=cast(AsyncAnthropic, NoAnthropic()),
+        client=build_fake_anthropic(records.dispatch) if identity == "claude" else _no_anthropic(),
         settings=Settings(
             database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@localhost/d")),
             _env_file=None,  # type: ignore[call-arg]
@@ -188,13 +207,13 @@ async def test_real_neutral_tools_resolve_local_isolation(
             thread_id=f"thread-{channel}",
             requester_account_id=account.id,
             requester_external_user_id="U_CALLER",
-            target_ma_agent_id=local.ref.id,
+            target_ma_agent_id=claude.id if identity == "claude" else local.ref.id,
             target_name=name,
             note=f"private note for {name}",
             fire_at=datetime.now(UTC) + timedelta(hours=2),
         )
     async with Client(mcp) as client:
-        if identity != "live":
+        if identity not in ("live", "claude"):
             for tool, args in (
                 ("list_timers", {}),
                 ("where_am_i", {"channel_id": "C_HOME"}),

@@ -53,7 +53,7 @@ import anthropic as anthropic_pkg
 import structlog
 from daimon.core.access_policy import TenantAccessPolicy, agent_invoker_roles
 from daimon.core.admin_actions import DelegatedAction
-from daimon.core.anthropic_guard import guard_selfhosted_channel
+from daimon.core.anthropic_guard import anthropic_disabled, independent_wake_provider_context
 from daimon.core.authz import (
     Action,
     AgentReach,
@@ -186,8 +186,14 @@ async def recorded_thread_sessions(
     """Every live session in the thread with the seal it recorded.
 
     Read before `hand_over_thread` takes its locks, so no MA call runs under
-    them. A session that can't be read counts as sealed.
+    them. A session that can't be read counts as sealed. A self-hosted thread's
+    sessions are never read at Anthropic: the seals recorded with them stand.
     """
+    if anthropic_disabled():
+        async with sessionmaker() as session:
+            return await locked_thread_sessions(
+                session, tenant_id=tenant_id, platform=platform, thread_id=thread_id
+            )
     async with sessionmaker() as session:
         rows = await list_live_thread_sessions(
             session, tenant_id=tenant_id, platform=platform, thread_id=thread_id
@@ -648,25 +654,13 @@ async def switch_thread_on_request(
     their live admin role (`caller.is_server_admin`). `channel` names the parent channel.
     `dm_groups` is the platform's group lookup for a DM's grant check (`switch_dm_groups`).
     """
-    async with guard_selfhosted_channel(
-        sessionmaker,
-        tenant_id=tenant_id,
-        platform=platform,
-        channel_id=parent_channel_id,
-        thread_id=thread_id,
-        caller_id=caller.platform_user_id,
-        force=ma_agent_id.startswith("sh_agent_"),
-    ) as selfhosted:
-        if selfhosted:
-            return SwitchOutcome(
-                switched=False,
-                text="Handing over a self-hosted conversation is not available yet. "
-                "Start a new conversation with the selected agent. Nothing was changed.",
-            )
     try:
-        agent = await get_setup_agent(
-            anthropic, tenant_id=tenant_id, ma_agent_id=ma_agent_id, records=sessionmaker
-        )
+        # Each agent is read where it lives: a Daimon record locally, a Managed Agents
+        # one on Anthropic, whichever provider this conversation ran on so far.
+        async with independent_wake_provider_context():
+            agent = await get_setup_agent(
+                anthropic, tenant_id=tenant_id, ma_agent_id=ma_agent_id, records=sessionmaker
+            )
     except DaimonError:
         return SwitchOutcome(
             switched=False,

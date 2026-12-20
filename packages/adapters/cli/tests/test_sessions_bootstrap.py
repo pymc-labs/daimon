@@ -355,3 +355,38 @@ async def test_resolve_raises_when_agent_not_found(
             door_names=frozenset(),
         )
     assert exc_info.value.kind == "agent_not_found"
+
+
+@pytest.mark.asyncio
+async def test_resolve_refuses_a_record_agent_in_words(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session runs on Claude, which can't run one of Daimon's own agents."""
+    from unittest.mock import AsyncMock
+
+    from daimon.adapters.cli import sessions_bootstrap
+
+    tenant = await make_tenant(db_session)
+    await db_session.flush()
+    monkeypatch.setattr(
+        sessions_bootstrap, "resolve_agent", AsyncMock(return_value="sh_agent_aria")
+    )
+    client = _make_client(tenant_id=tenant.id, env_name="e", env_id="env_e")
+    with pytest.raises(SessionBootstrapError) as exc_info:
+        await resolve_agent_and_environment(
+            db_session_factory,
+            client,  # type: ignore[arg-type]
+            tenant_id=tenant.id,
+            account_id=uuid.uuid4(),
+            agent_flag="aria",
+            environment_flag="e",
+            defaults_root=tmp_path,
+            default=DeploymentDefault(),
+            cache=new_resolver_cache(),
+            door_names=frozenset(),
+        )
+    assert exc_info.value.kind == "agent_backend"
+    assert exc_info.value.message.startswith("aria is one of Daimon's own agents")

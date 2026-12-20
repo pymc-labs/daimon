@@ -87,6 +87,7 @@ def change_deps(runtime: WebRuntime, caller: WebCaller | None = None) -> AgentCh
                 subject=Subject(is_admin=is_admin(caller.role), platform_user_id=None),
                 external_user_id=str(caller.person.id),
             ),
+            deployment=runtime.settings,
         ),
     )
 

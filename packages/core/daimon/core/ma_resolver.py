@@ -2,9 +2,10 @@
 
 Per fire/turn, the scheduler/Discord/CLI ask `resolve_agent` /
 `resolve_environment` for a live MA id by daimon-tag. Internal chain:
-cached_id retrieve (archived_at liveness + daimon_tenant ownership check) ->
-TTL cache hit -> daimon-tag lookup -> apply_callable + retry ->
-MAResolverMissError.
+the Daimon record the name holds (given `records`; an environment only for an
+agent that is a record) -> cached_id retrieve
+(archived_at liveness + daimon_tenant ownership check) -> TTL cache hit ->
+daimon-tag lookup -> apply_callable + retry -> MAResolverMissError.
 
 `archived_at is None` is the load-bearing liveness invariant. MA returns
 200 with `archived_at` populated for archived agents (probe P1) and for
@@ -18,15 +19,17 @@ import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 from time import monotonic
-from typing import Literal
+from typing import Literal, overload
 
 import structlog
 from anthropic import APIStatusError, AsyncAnthropic
 from anthropic.types.beta import BetaEnvironment, BetaManagedAgentsAgent
 from anthropic.types.beta.skill_list_response import SkillListResponse
 from cachetools import TTLCache
+from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.defaults.builtin_agent import route_builtin_agent
 from daimon.core.defaults.ma_index import (
+    environment_records,
     list_agents_by_tenant,
     list_environments_by_tenant,
     list_skills_lenient,
@@ -40,10 +43,14 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_TENANT,
     is_renamed_seeded_agent,
 )
+from daimon.core.defaults.owned import resolve_owned_agent
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent, retrieve_environment
-from mux.errors import ScopeViolation
+from daimon.core.stores.selfhosted_resources import SelfHostedEnvironments
+from mux.contracts.ids import Scope
+from mux.contracts.resources import Agent, Environment
+from mux.errors import ProviderError, ScopeViolation
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger(__name__)
@@ -94,6 +101,8 @@ class ResolverCache(TTLCache[_CacheKey, str]):
             tuple[uuid.UUID, uuid.UUID], str
         ](4096, 86400, timer=timer)
         self.derived_agent_listings: dict[uuid.UUID, asyncio.Task[_DerivedAgents]] = {}
+        # Keyless teams whose defaults were seeded lately: a name still missing is a miss.
+        self.seeded: TTLCache[uuid.UUID, bool] = TTLCache[uuid.UUID, bool](4096, ttl, timer=timer)
 
 
 async def _retrieve_shared[Resource: (BetaManagedAgentsAgent, BetaEnvironment)](
@@ -352,8 +361,14 @@ async def _is_live_environment(client: AsyncAnthropic, env_id: str, tenant_id: u
     return obj.archived_at is None and obj.metadata.get(MA_METADATA_KEY_TENANT) == str(tenant_id)
 
 
-async def _list_tag_ids(client: AsyncAnthropic, tenant_id: uuid.UUID, kind: Kind) -> dict[str, str]:
+async def _list_tag_ids(
+    client: AsyncAnthropic,
+    tenant_id: uuid.UUID,
+    kind: Kind,
+) -> dict[str, str]:
     agents: list[BetaManagedAgentsAgent] | None = None
+    # Anthropic's own only: a record's name is settled before this, and the cache
+    # these fill also serves callers that must never get a record.
     if kind == "agent":
         resources = agents = await list_agents_by_tenant(client, tenant_id=tenant_id)
     else:
@@ -410,7 +425,10 @@ def _route_builtin(
 
 
 async def _lookup_tags(
-    client: AsyncAnthropic, tenant_id: uuid.UUID, kind: Kind, cache: ResolverCache
+    client: AsyncAnthropic,
+    tenant_id: uuid.UUID,
+    kind: Kind,
+    cache: ResolverCache,
 ) -> dict[str, str]:
     scope = (tenant_id, kind)
     task = cache.inflight.get(scope)
@@ -435,11 +453,53 @@ async def _lookup_tags(
     return await asyncio.shield(task)
 
 
+@overload
+async def named_record(
+    records: async_sessionmaker[AsyncSession], scope: Scope, kind: Literal["agent"], name: str
+) -> Agent | None: ...
+@overload
+async def named_record(
+    records: async_sessionmaker[AsyncSession],
+    scope: Scope,
+    kind: Literal["environment"],
+    name: str,
+) -> Environment | None: ...
+@overload
+async def named_record(
+    records: async_sessionmaker[AsyncSession], scope: Scope, kind: Kind, name: str
+) -> Agent | Environment | None: ...
+async def named_record(
+    records: async_sessionmaker[AsyncSession], scope: Scope, kind: Kind, name: str
+) -> Agent | Environment | None:
+    """The Daimon record `name` names, else None. A name a record holds means that record on
+    every path; only other names go to Managed Agents. The built-in name follows
+    `resolve_owned_agent`."""
+    try:
+        if kind == "agent":
+            return await resolve_owned_agent(records, scope, name)
+        return await SelfHostedEnvironments(records).resolve(scope, name)
+    except ProviderError as miss:
+        if miss.category != "not_found":
+            raise
+        return None
+
+
 async def find_agent_id_cached(
-    client: AsyncAnthropic, cache: ResolverCache, *, tenant_id: uuid.UUID, name: str
+    client: AsyncAnthropic,
+    cache: ResolverCache,
+    *,
+    tenant_id: uuid.UUID,
+    name: str,
+    records: async_sessionmaker[AsyncSession] | None = None,
 ) -> str | None:
-    """The live agent `name` (its daimon tag) resolves to, from the cache or one shared
-    listing; None when there is none. Unlike `resolve_agent`, never applies defaults."""
+    """The live agent `name` (its daimon tag) resolves to: the Daimon record it names, else
+    from the cache or one shared listing; None when there is none or no Anthropic key.
+    Unlike `resolve_agent`, never applies defaults."""
+    scope = resource_scope(tenant_id=str(tenant_id))
+    if records is not None and (record := await named_record(records, scope, "agent", name)):
+        return record.ref.id
+    if not anthropic_configured(client):
+        return None
     found = cache.get((tenant_id, "agent", name))
     return found or (await _lookup_tags(client, tenant_id, "agent", cache)).get(name)
 
@@ -452,6 +512,7 @@ async def resolve_agent(
     apply_callable: Callable[[], Awaitable[object]],
     cache: ResolverCache,
     cached_id: str | None = None,
+    records: async_sessionmaker[AsyncSession] | None = None,
 ) -> str:
     return await _resolve(
         kind="agent",
@@ -462,6 +523,7 @@ async def resolve_agent(
         apply_callable=apply_callable,
         cache=cache,
         liveness=_is_live_agent,
+        records=records,
     )
 
 
@@ -473,7 +535,10 @@ async def resolve_environment(
     apply_callable: Callable[[], Awaitable[object]],
     cache: ResolverCache,
     cached_id: str | None = None,
+    records: async_sessionmaker[AsyncSession] | None = None,
+    agent_id: str | None = None,
 ) -> str:
+    """`agent_id` is the agent the environment serves (`environment_records`)."""
     return await _resolve(
         kind="environment",
         client=client,
@@ -483,6 +548,7 @@ async def resolve_environment(
         apply_callable=apply_callable,
         cache=cache,
         liveness=_is_live_environment,
+        records=environment_records(client, records, agent_id),
     )
 
 
@@ -496,8 +562,23 @@ async def _resolve(
     apply_callable: Callable[[], Awaitable[object]],
     cache: ResolverCache,
     liveness: Callable[[AsyncAnthropic, str, uuid.UUID], Awaitable[bool]],
+    records: async_sessionmaker[AsyncSession] | None = None,
 ) -> str:
     key: _CacheKey = (tenant_id, kind, daimon_tag)
+
+    # 0. a name a Daimon record holds means the record. With no Anthropic key there is
+    # nothing else: the defaults are seeded as records, then read again (as admission does).
+    if records is not None:
+        scope = resource_scope(tenant_id=str(tenant_id))
+        if record := await named_record(records, scope, kind, daimon_tag):
+            return record.ref.id
+        if not anthropic_configured(client):
+            if tenant_id not in cache.seeded:
+                await apply_callable()
+                cache.seeded[tenant_id] = True
+                if record := await named_record(records, scope, kind, daimon_tag):
+                    return record.ref.id
+            raise MAResolverMissError(kind=kind, tenant_id=tenant_id, daimon_tag=daimon_tag)
 
     # 1. cached_id liveness probe
     if cached_id is not None:

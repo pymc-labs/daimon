@@ -1,9 +1,10 @@
 """Which providers this deployment holds its own key for, and the default allowlist.
 
 A key makes a provider available and, for a tenant whose admin never chose, on:
-Anthropic plus every keyed provider, whether or not an Anthropic key exists. An
-admin narrows or widens it with `request_provider_allowlist`, the web admin
-settings or the CLI, and that saved list wins. Self-hosted stays off by default.
+Anthropic plus every keyed provider, whether or not an Anthropic key exists, and
+self-hosted wherever the tenant has a setup. An admin narrows or widens it with
+`request_provider_allowlist`, the web admin settings or the CLI, and that saved
+list wins.
 
 Only deployment keys count (`DEFAULT_KEY_ENV`), never a tenant's runtime row: one
 tenant's row must not make a provider available to another. The code runtime
@@ -17,6 +18,7 @@ import os
 
 from mux.contracts.ids import Provider
 from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
+from mux.profiles.selfhosted import LOOP
 
 # The deployment-wide key each provider's code runtime defaults use.
 DEFAULT_KEY_ENV: dict[Provider, str] = {
@@ -37,15 +39,16 @@ def provider_key_present(provider: Provider) -> bool:
     return env is not None and bool((os.environ.get(env) or "").strip())
 
 
-def default_enabled_backends() -> tuple[Provider, ...]:
-    """What a tenant whose admin never chose may use: Anthropic and each keyed provider.
+def default_enabled_backends(*, selfhosted_ready: bool = False) -> tuple[Provider, ...]:
+    """What a tenant whose admin never chose may use: Anthropic, each keyed provider, and
+    self-hosted when the tenant has a setup (`selfhosted_ready`).
 
-    Keys are the operator's choice to make a provider available, so no tenant
-    opts in one by one. An admin's own allowlist (`backends_explicit`) wins, and
+    Keys and setups are the operator's choice to make a provider available, so no
+    tenant opts in one by one. An admin's own allowlist (`backends_explicit`) wins, and
     an allowlist always lists Anthropic.
     """
     keyed: list[Provider] = [p for p in DEFAULT_KEY_ENV if provider_key_present(p)]
-    return (MANAGED_AGENTS.provider, *keyed)
+    return (MANAGED_AGENTS.provider, *keyed, *((LOOP.provider,) if selfhosted_ready else ()))
 
 
 def deployment_keyed_providers() -> frozenset[Provider]:

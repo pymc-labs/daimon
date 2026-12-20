@@ -6,9 +6,11 @@ import asyncio
 import json
 import time
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -57,6 +59,7 @@ from daimon.core.turn.mcp_context import (
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.wire import compare_wire, recorded_transport
+from mux.contracts.resources import AgentSpec
 from pydantic import JsonValue, PostgresDsn, SecretStr
 
 URL = "https://context.example.com/mcp"
@@ -678,6 +681,102 @@ async def test_prefix_asks_about_a_persons_chat_message_only() -> None:
         "thread_scope": SCOPE,
         "prompt": "what did we agree with acme?",
     }, "the words without the mention; a Slack thread is keyed by channel and timestamp"
+
+
+async def _selfhosted_mount(source: AgentSpec, relayed: Collection[str]) -> Any:
+    """A self-hosted runtime as `prepare_selfhosted` pins it, mounting `relayed`."""
+    from daimon.core.turn.selfhosted_host import (
+        SelfHostedHostRuntime,
+        _pin_planned_agent,  # pyright: ignore[reportPrivateUsage]
+    )
+    from daimon.core.turn.selfhosted_tools import build_turn_tools
+
+    tools = build_turn_tools(
+        daimon_mcp_url="https://d.invalid/mcp",
+        tenant_id=TENANT,
+        platform="slack",
+        channel_id="C1",
+        agent_names=("source",),
+        skill_bundles={},
+        mcp_servers=source.mcp_servers or (),
+        mcp_credential_bindings=(),
+        single_tenant=False,
+        mcp_allowed_http_hosts=(),
+        agent_skills=(),
+        platform_skills=(),
+        channel_skills=(),
+        relayed=relayed,
+    )
+    agent = SimpleNamespace(revision="r1", spec=source)
+
+    async def retrieve(_scope: object, _ref: object) -> object:
+        return agent
+
+    async def resolve(_scope: object, _spec: object) -> object:
+        return tools
+
+    none = cast(Any, None)
+    runtime = SelfHostedHostRuntime(
+        transport_factory=none,
+        journal=None,
+        usage_store=None,
+        account_scope_id=str(TENANT),
+        session_plan=none,
+        agents=cast(Any, SimpleNamespace(retrieve=retrieve)),
+        environments=none,
+        authorization=none,
+        model="m",
+        price=none,
+        infrastructure_usd=none,
+        tools_resolver=cast(Any, resolve),
+    )
+    plan = cast(Any, SimpleNamespace(agent=None, agent_revision="r1"))
+    return await _pin_planned_agent(runtime, cast(Any, None), plan, datetime.now(UTC))
+
+
+@pytest.mark.parametrize("relay_on", [True, False])
+@pytest.mark.parametrize("provider", ["openai", "gemini", "selfhosted", "anthropic"])
+async def test_a_provider_is_briefed_by_exactly_the_connectors_it_mounts(
+    provider: str, relay_on: bool
+) -> None:
+    """The connector switch decides the briefing as it decides the mount: off sends nothing
+    to OpenAI, Gemini or a self-hosted model. Claude mounts every server, so it is asked."""
+    from daimon.core.connector_relay import harness_connectors
+    from daimon.core.turn.run import _mounted_connectors  # pyright: ignore[reportPrivateUsage]
+    from daimon.core.turn.runtime_manifest import relayed_connectors
+    from mux.contracts.ids import ModelRef
+    from mux.contracts.resources import MCPConnection, ToolSpec
+
+    source = AgentSpec(
+        name="source",
+        model=ModelRef(provider="anthropic", id="m"),
+        mcp_servers=(MCPConnection(name="knowledge", url=URL),),
+        tools=(ToolSpec(name="knowledge", kind="mcp_toolset"),),
+    )
+    daimon = MCPConnection(name="daimon-mcp", url="https://d.invalid/mcp", credential_ref="turn")
+    runtime, native = None, source
+    if provider == "selfhosted":
+        runtime = await _selfhosted_mount(source, harness_connectors(source) if relay_on else ())
+    elif provider != "anthropic":
+        mount = relayed_connectors(
+            source, daimon, provider=provider, relay_on=relay_on, public_url=daimon.url
+        )
+        native = source.model_copy(update={"mcp_servers": (daimon, *mount)})
+    revision = None if provider == "anthropic" else SimpleNamespace(backend=provider)
+    prepared = SimpleNamespace(
+        runtime=runtime,
+        admission=SimpleNamespace(backend_revision=revision),
+        _native_spec=native,
+    )
+    fetch = RecordingFetch()
+
+    text = await _prefix(fetch, _admission(), mounted=_mounted_connectors(cast(Any, prepared)))
+
+    asked = relay_on or provider == "anthropic"
+    assert (text != "") is asked and bool(fetch.calls) is asked
+    assert await _prefix(RecordingFetch(), _admission(), mounted={"other"}) == "", (
+        "a server the reply does not mount is never asked"
+    )
 
 
 async def test_prefix_stops_waiting_when_the_turn_is_stopped() -> None:

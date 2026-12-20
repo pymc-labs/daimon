@@ -136,3 +136,22 @@ async def used_since(
         agent_id=agent_id,
     )
     return (Decimal(str(cost)) * markup).quantize(Decimal("0.000001"))
+
+
+async def used_estimated_since(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform_user_ids: Collection[str],
+    agent_id: str | None,
+    since: datetime,
+) -> bool:
+    """Whether what `used_since` counts holds an estimate: a request priced before its usage
+    was read."""
+    return await usage_events.estimated_in_tenant_since(
+        session,
+        tenant_id=tenant_id,
+        platform_user_ids=platform_user_ids,
+        agent_id=agent_id,
+        since=since,
+    )

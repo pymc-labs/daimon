@@ -39,6 +39,7 @@ def _ci() -> dict[str, Any]:
         ("README.md", "prose"),
         ("docs/quickstart.md", "docs"),
         ("docs/mcp-tools.md", "docs"),
+        ("docker-compose.yml", "compose"),
         ("defaults/skills/x/SKILL.md", "core"),
         ("packages/adapters/web/daimon/adapters/web/app.py", "web"),
         ("packages/adapters/web/README.md", "web"),
@@ -142,11 +143,19 @@ def test_test_helpers_run_every_pytest_job() -> None:
         "web",
         "docker-build",
         "harness-image",
+        "harness-pool",
         "eval-sandbox-image",
         "migration-upgrade",
         # It installs the door's wheel alone: no test helper is there.
         "door-standalone",
     }
+
+
+def test_the_pool_job_runs_for_the_harness_and_its_compose_service_only() -> None:
+    for path in ("apps/harness/src/daimon_harness/pool.py", "docker-compose.yml"):
+        assert "harness-pool" in _tests([path])[1], path
+    for path in ("docs/quickstart.md", "packages/core/daimon/core/x.py"):
+        assert "harness-pool" not in _tests([path])[1], path
 
 
 def test_a_migration_runs_the_upgrade_check_and_nothing_else_does() -> None:
@@ -490,6 +499,7 @@ _NO_DEPLOY = {
     "daimon_image": "false",
     "notebook_image": "false",
     "report_image": "false",
+    "harness_image": "false",
     "migrate": "false",
     "mcp": "false",
     "workers": "",
@@ -535,7 +545,7 @@ _NO_DEPLOY = {
         }),
         ([".github/workflows/deploy.yml"], {
             "full": "false", "migrate": "true", "workers": "all", "notebook_vm": "true",
-            "report_image": "true",
+            "report_image": "true", "harness_image": "true",
         }),
         (["tests/test_ci_plan.py", ".github/workflows/docs.yml", "deploy/azure/main.bicep"], {
             "daimon_image": "false", "migrate": "false", "workers": "", "notebook_vm": "false",
@@ -544,6 +554,12 @@ _NO_DEPLOY = {
             "report_image": "true", "notebook_image": "false", "daimon_image": "false",
             "notebook_vm": "true", "smoke": "false",
         }),
+        (["apps/harness/src/daimon_harness/pool.py"], {**_NO_DEPLOY, "harness_image": "true"}),
+        # The harness image builds mux too.
+        (["packages/mux/mux/drivers/selfhosted/wire.py"], {
+            "harness_image": "true", "daimon_image": "true", "workers": "all",
+        }),
+        (["apps/harness/tests/test_pool.py", "tests/harness_conformance/test_x.py"], _NO_DEPLOY),
     ],
 )  # fmt: skip
 def test_deploy_refreshes_only_changed_components(
@@ -581,9 +597,10 @@ def test_deploy_plan_falls_back_to_a_full_deploy(
         f'case "$1" in cat-file) exit {0 if have else 1} ;; fetch) exit {0 if fetch else 1} ;; esac\n',
     )
     _executable(bin_dir / "python3", 'printf "%s\\n" "$@"\n')
+    output = tmp_path / "outputs"
     result = subprocess.run(
         ["bash", str(_ROOT / "scripts/ci/deploy_plan.sh"), "vm", "zone"],
-        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(output)},
         capture_output=True,
         text=True,
         check=False,
@@ -592,6 +609,7 @@ def test_deploy_plan_falls_back_to_a_full_deploy(
     *notice, script, mode, flag, passed = result.stdout.splitlines()
     assert [script, mode, flag, passed] == ["scripts/ci/plan.py", "deploy", "--base", base]
     assert bool(notice) is not bool(base)
+    assert output.read_text() == f"base={base}\n", "deploy.yml checks the harness VM against it"
 
 
 #: Test folders no CI job runs, and why. Each folder that holds a test module is found from

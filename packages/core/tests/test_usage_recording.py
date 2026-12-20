@@ -734,3 +734,76 @@ async def test_record_auxiliary_usage_prices_summed_usage_at_the_base_tier(
     assert costs == [pytest.approx(rates.input), pytest.approx(rates.long_context.input)], (
         "summed turns never reach the long-context tier; one long prompt does"
     )
+
+
+async def test_a_selfhosted_side_call_is_billed_once_at_its_frozen_price(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """The reported cost, above the listed price too, up to the bound a side call bills
+    when past it, plus infrastructure; kept on the row so caps count it; one debit per
+    request id."""
+    from typing import Any, cast
+
+    from daimon.core.pricing import ProviderPrice
+    from daimon.core.selfhosted_models import SelfhostedSideCalls
+
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    today = datetime.now(UTC).date()
+    price = ProviderPrice(
+        "selfhosted", "m/x", today, Decimal(1), Decimal(2), Decimal(1), source="reported"
+    )
+    calls = SelfhostedSideCalls(cast(Any, None), price, infrastructure_usd=Decimal("0.0001"))
+
+    async def bill(request_id: str, reported: str) -> None:
+        await usage_recording.record_auxiliary_usage(
+            purpose="classifier",
+            provider="selfhosted",
+            sessionmaker=db_session_factory,
+            tenant_id=tenant.id,
+            platform_user_id="u1",
+            model_id="m/x",
+            input_tokens=1000,
+            output_tokens=100,
+            cache_read_input_tokens=0,
+            managed_session_id="classifier:thread",
+            event_id=request_id,
+            markup=Decimal(2),
+            selfhosted=calls,
+            reported_cost_usd=Decimal(reported),
+        )
+
+    for request_id, reported in (
+        ("gen-1", "0.0004"),
+        ("gen-1", "0.0004"),
+        ("gen-2", "0.005"),
+        ("gen-3", "1"),
+    ):
+        await bill(request_id, reported)
+    settled = await db_session.execute(
+        select(UsageEvent.event_id, UsageEvent.settled_usd, UsageEvent.capped)
+    )
+    assert {row[0]: row[1:] for row in settled.tuples().all()} == {
+        "gen-1": (Decimal("0.0005"), False),
+        "gen-2": (Decimal("0.0051"), False),
+        "gen-3": (Decimal("0.0121"), True),
+    }, "reported bills, past the listed 0.0012 too; past ten times it, the bound, marked"
+    ledger = await tenant_ledger.list_for_tenant(db_session, tenant_id=tenant.id)
+    assert sorted(e.delta_usd for e in ledger) == [
+        Decimal("-0.0242"),
+        Decimal("-0.0102"),
+        Decimal("-0.001"),
+    ]
+    with pytest.raises(ValueError):
+        await usage_recording.record_auxiliary_usage(
+            purpose="classifier",
+            provider="selfhosted",
+            sessionmaker=db_session_factory,
+            tenant_id=tenant.id,
+            platform_user_id="u1",
+            model_id="m/x",
+            input_tokens=1,
+            output_tokens=1,
+            cache_read_input_tokens=0,
+        )

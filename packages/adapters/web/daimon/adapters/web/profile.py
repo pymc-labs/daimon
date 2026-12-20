@@ -339,7 +339,7 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
             derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=a.id): str(
                 a.metadata.get(MA_METADATA_KEY_NAME) or a.name
             )
-            for a in await runtime.agents.agents(found, tenant_id)
+            for a in await runtime.agents.agents(found, tenant_id, records=runtime.sessionmaker)
         }
 
     def ref(names: dict[uuid.UUID, str], agent_id: uuid.UUID) -> AgentRef:

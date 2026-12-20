@@ -154,6 +154,12 @@ export function spentFor(c: Pick<Channel, "budget" | "spend">, window: ChannelBu
   return Math.max(own, window === "monthly" ? (c.spend?.month_usd ?? 0) : 0)
 }
 
+/** Whether `spentFor` is this month's spend, and that holds an estimate. */
+export function spentIsEstimate(c: Pick<Channel, "budget" | "spend">, window: ChannelBudget["window"]) {
+  const own = c.budget && c.budget.window === window ? c.budget.spent_usd : 0
+  return window === "monthly" && !!c.spend?.month_estimated && c.spend.month_usd > own
+}
+
 /** A limit at or below spend stops new turns at once. */
 export const budgetStops = (limit: number, spent: number) => limit > 0 && limit <= spent
 
@@ -296,22 +302,22 @@ const DAY_MS = 86_400_000
 const dayKey = (t: number) => new Date(t).toISOString().slice(0, 10)
 
 /** One bar per day for the last `days` days ending today (UTC), days with no spend as zero. */
-export function fillDays(rows: SpendAmount[], days: number, now: number): { day: string; usd: number }[] {
-  const byDay = new Map(rows.map((r) => [r.key, r.usd]))
+export function fillDays(rows: SpendAmount[], days: number, now: number): { day: string; usd: number; estimated: boolean }[] {
+  const byDay = new Map(rows.map((r) => [r.key, r]))
   const today = Math.floor(now / DAY_MS) * DAY_MS
   return Array.from({ length: days }, (_, i) => {
     const day = dayKey(today - (days - 1 - i) * DAY_MS)
-    return { day, usd: byDay.get(day) ?? 0 }
+    return { day, usd: byDay.get(day)?.usd ?? 0, estimated: byDay.get(day)?.estimated ?? false }
   })
 }
 
-export type SpendLine = { key: string; label: string; usd: number; share: number }
+export type SpendLine = { key: string; label: string; usd: number; estimated: boolean; share: number }
 
 /** Biggest first with each line's share of the total; spend with no id reads as `none`. */
 export function spendLines(rows: SpendAmount[], none: string): SpendLine[] {
   const total = rows.reduce((t, r) => t + r.usd, 0)
   return rows
-    .map((r) => ({ key: r.key ?? "none", label: r.name ?? (r.key ? "Unknown" : none), usd: r.usd, share: total > 0 ? r.usd / total : 0 }))
+    .map((r) => ({ key: r.key ?? "none", label: r.name ?? (r.key ? "Unknown" : none), usd: r.usd, estimated: r.estimated ?? false, share: total > 0 ? r.usd / total : 0 }))
     .sort((a, b) => b.usd - a.usd || a.label.localeCompare(b.label))
 }
 

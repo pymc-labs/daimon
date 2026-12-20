@@ -160,7 +160,8 @@ confirm that GitHub answers 404, and for a public one, and confirm that it reads
 ## How pushes resync skills
 
 A push to a bound repository's default branch refreshes the agent's skills from
-that repo. The webhook verifies the request signature, then stores a queue row
+that repo. A self-hosted agent keeps them in Daimon's catalog and pins each new
+version on the agent. The webhook verifies the request signature, then stores a queue row
 and delivery receipt before returning HTTP 200. The database keeps no webhook
 body, token or tenant identity.
 

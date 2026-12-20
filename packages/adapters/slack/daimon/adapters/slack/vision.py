@@ -14,11 +14,14 @@ token in an ``Authorization: Bearer`` header, so the byte fetch is authed here.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable, Sequence
 from typing import NotRequired, TypedDict
 
 import httpx
 import structlog
 from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
+from daimon.core.media.files import WorkspaceFile
+from daimon.core.media.video import VideoAttachment, looks_like_video
 from daimon.core.media.vision import (
     MAX_DOWNSCALE_SOURCE_BYTES,
     MAX_VISION_IMAGES,
@@ -137,3 +140,47 @@ async def _fetch_image_block(
         log.warning("slack.image.skipped.unfittable", name=name, size=len(resp.content))
         return UNFIT_REASON
     return build_image_block(*fitted)
+
+
+def _reader(
+    file: SlackFile, *, token: str, http_client: httpx.AsyncClient
+) -> Callable[[], Awaitable[bytes | None]]:
+    async def read() -> bytes | None:
+        resp = await http_client.get(
+            file["url_private"], headers={"Authorization": f"Bearer {token}"}
+        )
+        return resp.content if resp.is_success else None
+
+    return read
+
+
+def workspace_files(
+    files: Sequence[SlackFile], *, token: str, http_client: httpx.AsyncClient
+) -> tuple[WorkspaceFile, ...]:
+    """Every file of the message, read (with the bot token) only if the agent keeps files."""
+    return tuple(
+        WorkspaceFile(
+            f["name"],
+            f["size"],
+            _reader(f, token=token, http_client=http_client),
+            f["mimetype"] or None,
+        )
+        for f in files
+    )
+
+
+def video_attachments(
+    files: Sequence[SlackFile], *, token: str, http_client: httpx.AsyncClient
+) -> tuple[VideoAttachment, ...]:
+    """The files that may be videos, read (with the bot token) only if the turn's backend
+    watches them. Their link lines stay in the prefix either way."""
+    return tuple(
+        VideoAttachment(
+            f["name"],
+            f["size"],
+            _reader(f, token=token, http_client=http_client),
+            f["mimetype"] or None,
+        )
+        for f in files
+        if not is_vision_image(f) and looks_like_video(f["name"], f["mimetype"] or None)
+    )

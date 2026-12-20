@@ -114,6 +114,6 @@ export function AgentAvatar({ src, name, className }: { src?: string | null; nam
   return <img src={src} alt="" onError={() => setFailed(src)} className={cn("size-6 shrink-0 rounded-md object-cover", className)} />
 }
 
-export function Money({ usd: n, className }: { usd: number | null | undefined; className?: string }) {
-  return <span className={cn("tabular", className)}>{usd(n)}</span>
+export function Money({ usd: n, estimated, className }: { usd: number | null | undefined; estimated?: boolean; className?: string }) {
+  return <span className={cn("tabular", className)}>{usd(n, estimated)}</span>
 }

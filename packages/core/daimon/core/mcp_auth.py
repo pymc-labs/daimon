@@ -198,8 +198,7 @@ async def bind_execution_session(
     `requester_account_id` marks a shared thread's turn (signed only with the grant).
     """
     from daimon.core.ma_identity import derive_agent_uuid
-    from daimon.core.stores.accounts import get_account_with_tenant
-    from daimon.core.stores.turn_origins import bind_origin_session, get_active_origin
+    from daimon.core.stores.turn_origins import bind_origin_session, get_executing_origin
     from daimon.core.turn_origin import current_execution_origin_id
 
     origin_id = current_execution_origin_id.get()
@@ -211,18 +210,12 @@ async def bind_execution_session(
         # Derive a grant from that trusted context, keeping the SAME registry
         # owner, expiry and revocation as the validated source credential.
         async with sessionmaker.begin() as db:
-            identity = await get_account_with_tenant(db, account_id=uuid.UUID(scope.account_id))
-            origin = (
-                None
-                if identity is None
-                else await get_active_origin(
-                    db,
-                    origin_id=origin_id,
-                    tenant_id=uuid.UUID(scope.tenant_id),
-                    account_id=uuid.UUID(scope.account_id),
-                    platform=identity.platform,
-                    now=now,
-                )
+            origin = await get_executing_origin(
+                db,
+                origin_id=origin_id,
+                tenant_id=uuid.UUID(scope.tenant_id),
+                account_id=uuid.UUID(scope.account_id),
+                now=now,
             )
             if (
                 origin is None
@@ -264,6 +257,7 @@ def mint_jwt(
     anthropic_disabled: bool = False,
     seal_ids: Collection[str] = (),
     workflow_run_id: uuid.UUID | None = None,
+    host_builtins: bool = False,
 ) -> str:
     """Sign `{sub: <account_uuid>, iat: <unix ts>}` HS256 with `secret`.
 
@@ -288,6 +282,7 @@ def mint_jwt(
     - ``hold`` signs the channel a held turn is kept to (`daimon.core.mcp_hold`).
       The MCP server honours it only when the registry row names the same channel.
     - ``seal_ids`` signs a self-hosted turn's seals (`SEAL_CLAIM`).
+    - ``host_builtins`` signs `HOST_BUILTINS_CLAIM`, as on a provider turn's credential.
     - ``relay`` binds a signed-identity relay credential to its session
       (`daimon.core.mcp_identity.RelayBinding`); only the relay reads it.
     - When ``is_admin`` is ``True``, an ``"is_admin": True`` claim is added
@@ -331,6 +326,8 @@ def mint_jwt(
         claims[SEAL_CLAIM] = seal_claim(seal_ids)
     if anthropic_disabled:
         claims["anthropic_disabled"] = True
+    if host_builtins:
+        claims[HOST_BUILTINS_CLAIM] = True
     if is_admin:
         claims["is_admin"] = True
     return pyjwt.encode(claims, secret, algorithm="HS256")
@@ -698,6 +695,8 @@ async def mint_chat_mcp_token(
     anthropic_disabled: bool = False,
     seal_ids: Collection[str] = (),
     eval_item_id: uuid.UUID | None = None,
+    host_builtins: bool = False,
+    workflow_execution: WorkflowExecution | None = None,
 ) -> tuple[str, uuid.UUID, dt.datetime]:
     """Register one expiring ordinary-chat credential with the existing token owner.
 
@@ -707,6 +706,8 @@ async def mint_chat_mcp_token(
     a shared vault does not revoke credentials of an already-running turn.
     Self-hosted callers sign the Anthropic prohibition into the credential so it
     remains enforceable even if the underlying agent record is later removed.
+    They also sign ``host_builtins`` and an agent step's ``workflow_execution``, as
+    `mint_agent_mcp_token` does for a provider turn.
 
     A ``hold`` binds the credential to one channel twice: the row records its
     ``platform`` and ``channel_id`` (the verifier reads them live), and the JWT
@@ -738,7 +739,9 @@ async def mint_chat_mcp_token(
         channel_id=None if hold is None else hold.channel_id,
         eval_item_id=eval_item_id or current_eval_item.get(),
     )
-    execution = (routine_execution or current_intake_execution.get()) if chat_session_id else None
+    execution = workflow_execution or (
+        (routine_execution or current_intake_execution.get()) if chat_session_id else None
+    )
     run = isinstance(execution, WorkflowExecution)
     token = mint_jwt(
         routine_id=execution[0] if execution and not run else None,
@@ -747,6 +750,7 @@ async def mint_chat_mcp_token(
         account_id=account_id,
         chat_agent_id=agent_id,
         anthropic_disabled=anthropic_disabled,
+        host_builtins=host_builtins,
         secret=secret,
         now=now,
         slack_turn_context_id=slack_turn_context_id,

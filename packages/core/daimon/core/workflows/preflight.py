@@ -11,7 +11,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Final, Literal
 
@@ -25,13 +25,14 @@ from daimon.core.models_catalog import priced_claude_ids
 from daimon.core.permissions import agent_permissions, effective_channel_rule
 from daimon.core.pricing import SNAPSHOT_SUFFIX
 from daimon.core.provider_keys import DEFAULT_KEY_ENV, provider_key_present
+from daimon.core.selfhosted_models import ModelOffer, load_model_offer, pickable_models
 from daimon.core.spend_gate import (
     SpendPerson,
     SpendRequest,
     spend_gate,
     spend_person_of_account,
 )
-from daimon.core.stores import accounts, agent_backends, identity, tenants, workflow_runs, workflows
+from daimon.core.stores import accounts, identity, tenants, workflow_runs, workflows
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.workflows import WorkflowRow
 from daimon.core.tool_safety import ToolSafetyPolicy
@@ -62,7 +63,8 @@ from daimon.core.workflows.taint import catalog_of
 from daimon.core.workflows.validate import Grant, validate_spec
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
-from mux.profiles import PROVIDER_LABELS, backend_selection, selectable_models
+from mux.profiles import PROVIDER_LABELS, backend_profile
+from mux.profiles.selfhosted import LOOP
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -261,11 +263,7 @@ async def check(
         if features is None:
             return Refusal("not_found", "This workflow is gone.")
         refused = [r for r in feature_refusals(features, scoped.spec) if r.reason in RUN_FEATURES]
-        refused += [
-            r
-            for r in await provider_refusals(session, settings, scoped, tenant.platform)
-            if r.reason not in GOES_WITHOUT
-        ]
+        refused += await provider_refusals(session, settings, scoped, tenant.platform)
         if refused:
             return refused[0]
         account_id = place.run_as_account_id
@@ -305,11 +303,6 @@ async def check(
         return Cleared(default) if block is None else block
 
 
-#: What a step goes without instead of refusing: personal memory off Anthropic, which a
-#: routine fire there goes without too (`mounts_personal_memory` is Anthropic's).
-GOES_WITHOUT: Final = frozenset({"memory_unavailable"})
-
-
 def default_agent_name(settings: Settings) -> str:
     """The agent a step that names none runs on: the deployment default, as the run resolves it."""
     from daimon.core.defaults.loader import parse_deployment_default
@@ -327,10 +320,9 @@ async def provider_refusals(
     session: AsyncSession, settings: Settings, place: Place, platform: str
 ) -> list[Refusal]:
     """Each step its provider can't run: Code with no Managed Agents sandbox (Code always runs
-    there); an agent step on a self-hosted harness, which runs no routine turns
-    (`admit_place`); a provider this server has no key or runtime for; a model the provider
-    lacks; personal memory off Anthropic, which only its sessions read; OpenAI's always-on
-    shell without a built-ins grant (`require_explicit_execution`, the rule the turn applies).
+    there); a provider this server has no key or runtime for; a model the provider lacks;
+    personal memory off Anthropic, which only its sessions read; OpenAI's always-on shell
+    without a built-ins grant (`require_explicit_execution`, the rule the turn applies).
     A test run holds no grants up front, so its turn applies that rule to the one step
     (`builtins_grant`)."""
     found: list[Refusal] = []
@@ -341,91 +333,26 @@ async def provider_refusals(
             )
         )
     home = place.workflow.home_channel_id
+    offer: ModelOffer | None = None
     for node_id, node in place.spec.nodes.items():
         inner = node.do if isinstance(node, ForEachNode) else node
         if not isinstance(inner, AgentNode):
             continue
         provider = await _provider(session, settings, place, inner, platform, home)
-        if (refused := _step_refusal(node_id, inner, provider, place)) is not None:
+        if provider != DEFAULT_BACKEND and offer is None:
+            # The tenant's own harness setup is its runtime, not a key of this process.
+            offer = await load_model_offer(
+                session, place.tenant_id, settings=settings, now=datetime.now(UTC)
+            )
+        if (refused := _step_refusal(node_id, inner, provider, place, offer)) is not None:
             found.append(refused)
-        elif provider != DEFAULT_BACKEND and inner.model is not None:
-            found += await _step_model(session, place, node_id, inner, provider, platform)
     return found
 
 
-async def _step_model(
-    session: AsyncSession,
-    place: Place,
-    node_id: str,
-    node: AgentNode,
-    provider: Provider,
-    platform: str,
-) -> list[Refusal]:
-    """A step's own model on an OpenAI or Gemini lane must be its lane's: the channel's
-    revision, else the agent's own preference, as admission picks the lane's
-    (`lane_turn` refuses others as `step_model`)."""
-    from daimon.core.channel_backend import (
-        AgentBackendRefused,
-        channel_ref,
-        current_backend,
-        revision_selection,
-    )
-    from daimon.core.rule_views import routine_destination_channel
-    from daimon.core.workflows.place import workflow_subject
-
-    # The channel admission places the step in (a thread under its channel); a private
-    # step is configured by its workflow's home, as at run time.
-    home = place.workflow.home_channel_id
-    facts = workflow_subject(
-        place.workflow, node, home=home, run_as=None, agent_name="", agent_id="", platform=platform
-    )
-    channel = routine_destination_channel(facts) or facts.channel_id or home
-    revision = (
-        await current_backend(session, channel_ref(place.tenant_id, platform, channel))
-        if channel
-        else None
-    )
-    model = revision.model if revision is not None else None
-    if revision is None:
-        name = agent_of(place.spec, node)
-        own = (
-            await agent_backends.current_by_name(
-                session, tenant_id=place.tenant_id, agent_name=name
-            )
-            if name
-            else None
-        )
-        if own is None or own.backend != provider:
-            return []
-        try:  # the provider's default is stored as no model
-            selected = revision_selection(own)
-        except AgentBackendRefused:  # admission refuses the lane itself
-            return []
-        model = selected.model if selected is not None else None
-    if model == node.model:
-        return []
-    name = PROVIDER_LABELS.get(provider, provider)
-    return [
-        Refusal(
-            "step_model",
-            f"Step {node_id} runs on {name}, where a step can't pick its own model yet. "
-            "Remove the step's model, or change the agent's.",
-            node_id,
-        )
-    ]
-
-
 def _step_refusal(
-    node_id: str, node: AgentNode, provider: Provider, place: Place
+    node_id: str, node: AgentNode, provider: Provider, place: Place, offer: ModelOffer | None
 ) -> Refusal | None:
     name = PROVIDER_LABELS.get(provider, provider)
-    move = "Move it to a channel on Anthropic."
-    if provider == "selfhosted":
-        return Refusal(
-            "routines_unsupported",
-            f"Step {node_id} runs on {name}, which can't run workflow steps. {move}",
-            node_id,
-        )
     if provider == DEFAULT_BACKEND:
         if (
             node.model is not None
@@ -438,24 +365,10 @@ def _step_refusal(
                 node_id,
             )
         return None
-    if node.model is not None and node.model not in selectable_models(provider):
-        return Refusal(
-            "model_unavailable",
-            f"Step {node_id} asks for {node.model}, which {name} doesn't run. "
-            "Pick one of its models.",
-            node_id,
-        )
-    if node.memory == "personal":
-        return Refusal(
-            "memory_unavailable",
-            f"Step {node_id} reads personal memory, which {name} steps can't, so it runs "
-            f"without it, as a routine there does. {move}",
-            node_id,
-        )
     # A test run's turn refuses the one step instead (`ProviderLaneTurn`).
     granted = place.mode == "test" or node.builtins not in (None, "none")
     try:
-        require_explicit_execution(backend_selection(provider).profile, sandbox=granted)
+        require_explicit_execution(backend_profile(provider), sandbox=granted)
     except AdmissionDenied:
         return Refusal(
             "backend_unsupported",
@@ -463,11 +376,21 @@ def _step_refusal(
             "Turn on built-in tools for it, or move it to a channel on Anthropic.",
             node_id,
         )
-    if not _provider_configured(place.tenant_id, provider):
+    if not _provider_configured(place.tenant_id, provider, offer):
         return Refusal(
             "provider_not_configured",
             f"Step {node_id} runs on {name}, which this server isn't set up for. "
             "Ask whoever runs Daimon.",
+            node_id,
+        )
+    # The rule admission applies to a step's own model (`step_selection`).
+    if node.model is not None and (
+        offer is None or node.model not in pickable_models(offer, provider)
+    ):
+        return Refusal(
+            "model_unavailable",
+            f"Step {node_id} asks for {node.model}, which {name} doesn't offer here. "
+            "Pick one of its models.",
             node_id,
         )
     return None
@@ -537,13 +460,18 @@ async def _provider(
     return await place_provider(session, facts, platform=platform, home=home)
 
 
-def _provider_configured(tenant_id: uuid.UUID, provider: Provider) -> bool:
-    """Whether a turn on `provider` finds a runtime: the deployment's key for it, or an
-    operator manifest row for this workspace's profile (`select_runtime_manifest`). An
-    unreadable manifest is left to the turn, which refuses it."""
+def _provider_configured(
+    tenant_id: uuid.UUID, provider: Provider, offer: ModelOffer | None
+) -> bool:
+    """Whether a turn on `provider` finds a runtime: the tenant's harness setup (`offer`)
+    for self-hosted, the deployment's key for it, or an operator manifest row for this
+    workspace's profile (`select_runtime_manifest`). An unreadable manifest is left to the
+    turn, which refuses it."""
+    if provider == LOOP.provider:
+        return offer is not None and offer.selfhosted is not None
     if provider not in DEFAULT_KEY_ENV or provider_key_present(provider):
         return True
-    profile = backend_selection(provider).profile
+    profile = backend_profile(provider)
     try:
         rows = manifest_rows()
     except ManifestUnreadable:

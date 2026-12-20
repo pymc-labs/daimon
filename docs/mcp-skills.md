@@ -33,8 +33,8 @@ An update that adds or changes a script, or changes `allowed-tools`, waits
 until an admin approves it. Other changes, such as `.md` and `.txt` files,
 apply without approval.
 
-An agent switched to OpenAI or Gemini follows updates too. OpenAI uploads each
-version of a custom or channel skill, and a skill over its size limit is off
-there. Gemini carries the default skills only.
-Self-hosted channels use their deployment's own skills.
+An agent switched to OpenAI or Gemini follows updates too, from Daimon's own
+library. OpenAI uploads each version of a custom or channel skill, and a skill
+over its size limit is off there. Gemini carries the default skills only.
+Self-hosted agents follow too, from Daimon's own library.
 <!-- /knowledge -->

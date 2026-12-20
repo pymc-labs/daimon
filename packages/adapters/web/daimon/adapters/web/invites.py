@@ -90,7 +90,9 @@ def invites_router(runtime: WebRuntime) -> APIRouter:
         if runtime.turns is None:
             return []
         deps = runtime.turns.deps
-        listed = await runtime.agents.agents(deps.anthropic, tenant_id)
+        listed = await runtime.agents.agents(
+            deps.anthropic, tenant_id, records=runtime.sessionmaker
+        )
         picked: list[BetaManagedAgentsAgent] = [a for a in listed if a.id in agent_ids]
         if not picked and member:
             default = deps.deployment_default.agent_name

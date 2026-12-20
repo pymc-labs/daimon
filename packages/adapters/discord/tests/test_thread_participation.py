@@ -31,12 +31,13 @@ from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.thread_agent_bindings import create_binding
-from daimon.core.thread_classifier import ClassifierOutcome, ClassifierUsage
+from daimon.core.thread_classifier import ClassifierOutcome
 from daimon.core.thread_participation import (
     ClassifierMessage,
     ClassifierVerdict,
 )
 from daimon.testing.factories import make_channel_budget, make_tenant
+from mux.contracts.completions import CompletionUsage
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 BOT_ID = 999
@@ -96,7 +97,7 @@ class _FakeClassifier:
         self.calls.append(kwargs)
         return ClassifierOutcome(
             ClassifierVerdict(self.decision, "fake"),
-            ClassifierUsage(input_tokens=1200, output_tokens=20, cache_read_input_tokens=0),
+            CompletionUsage(input_tokens=1200, output_tokens=20, cache_read_input_tokens=0),
         )
 
 

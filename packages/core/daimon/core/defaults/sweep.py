@@ -35,7 +35,6 @@ from daimon.core.defaults.report import Action, ResourceOutcome
 from daimon.core.errors import DefaultsError
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_agent, archive_environment
-from daimon.core.skills.attachments import delete_skill_unless_attached
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _log = structlog.get_logger(__name__)
@@ -151,6 +150,9 @@ async def sweep_removed_skills(
     decision; _run_sweep's existing except (APIError, DaimonError) boundary converts
     it to ResourceOutcome(FAILED, "<sweep>") with zero deletions.
     """
+    # Imported here, as in `reconcile_skill`.
+    from daimon.core.skills.attachments import delete_skill_unless_attached
+
     all_skills = skills_view if skills_view is not None else await list_skills_strict(client)
     # Skills carry no daimon_managed marker (MA skills have no metadata field),
     # so — unlike the agent/env sweeps — we cannot tell a defaults-created skill

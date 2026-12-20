@@ -195,7 +195,7 @@ async def _detach_mcp_server_impl(
             "but some saved copies of that key could not be removed. "
             "Tell them an operator needs to remove those copies. Do not retry."
         )
-    return await _build_agent_info(runtime.client, updated, tenant_id=auth.tenant_id)
+    return await _build_agent_info(runtime, updated, tenant_id=auth.tenant_id)
 
 
 async def _remove_skill_impl(
@@ -221,7 +221,10 @@ async def _remove_skill_impl(
     )
 
     titles, _truncated = await resolve_custom_skill_titles(
-        runtime.client, agents=[agent], tenant_id=auth.tenant_id
+        runtime.client,
+        agents=[agent],
+        tenant_id=auth.tenant_id,
+        sessions=runtime.session_factory,
     )
     by_id = [sk.skill_id for sk in agent.skills if sk.skill_id == skill_id]
     by_title = [sk.skill_id for sk in agent.skills if titles.get(sk.skill_id) == skill_id]
@@ -274,7 +277,7 @@ async def _remove_skill_impl(
         await delete_uploaded_user_skills(
             session, tenant_id=auth.tenant_id, agent_name=agent_name, anthropic_id=target_id
         )
-    return await _build_agent_info(runtime.client, updated, tenant_id=auth.tenant_id)
+    return await _build_agent_info(runtime, updated, tenant_id=auth.tenant_id)
 
 
 async def _list_agent_keys_impl(

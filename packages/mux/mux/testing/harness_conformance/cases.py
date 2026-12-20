@@ -4,21 +4,43 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import Literal
 from uuid import uuid4
 
 from pydantic import JsonValue
 
-from mux.drivers.selfhosted.wire import ActionRequest, Event, InlineSkill, MCPServer
+from mux.drivers.selfhosted.wire import (
+    BUILTIN_TOOLS,
+    CALL_META,
+    ActionRequest,
+    CallRef,
+    Event,
+    InlineSkill,
+    MCPServer,
+)
 
-from ..fake_model_server import Usage, call_tool, say
+from ..fake_model_server import Shape, Usage, call_tool, say
 from ..fake_model_server.runner import serve_app
+from .cases_input import file_part, isolation, keys_file, search_tools
+from .cases_options import capabilities, effort, qualified_model, usage_cost, web_search
+from .cases_run import (
+    billed_by_estimate,
+    budget,
+    command_limit,
+    deadline,
+    steer,
+    steer_restart,
+    steer_undelivered,
+    workers,
+)
+from .cases_service import complete, complete_restart, models, models_stale
 from .client import parse_sse
 from .mcp_server import SERVER_NAME, TinyMCPServer
-from .target import CaseContext, SkipCase, check, text_of, tool_result
+from .target import CaseContext, SkipCase, check, text_of
 
-BUILTIN_TOOLS = {"bash", "read", "write", "edit"}
 WRITE_CALL = {"path": "conformance.txt", "content": "written"}
 
 
@@ -26,6 +48,8 @@ WRITE_CALL = {"path": "conformance.txt", "content": "written"}
 class Case:
     name: str
     run: Callable[[CaseContext], Awaitable[None]]
+    needs: tuple[str, ...] = ()
+    """Capabilities the harness must list; without them the case is skipped, with the reason."""
 
 
 def _position(events: list[Event], event_type: str) -> int:
@@ -235,7 +259,8 @@ async def _ask_for_approval(ctx: CaseContext, call_id: str) -> tuple[str, str, l
     await ctx.start(request)
     events = await ctx.client.wait_event(ctx.session_id, request.turn_id, "requires_action")
     [action] = [e for e in events if e.type == "requires_action"]
-    check(action.data["call_id"] == call_id, f"approval names call {action.data['call_id']}")
+    named = ctx.call_id(events, call_id)
+    check(action.data["call_id"] == named, f"approval names call {action.data['call_id']}")
     check(action.data["name"] == "write", f"approval names tool {action.data['name']}")
     check(not any(e.type == "tool_result" for e in events), "tool ran before the decision")
     return request.turn_id, str(action.data["action_id"]), events
@@ -246,7 +271,7 @@ async def approval_allow(ctx: CaseContext) -> None:
     answer = await ctx.client.act(turn_id, ActionRequest(action_id=action_id, decision="allow"))
     check(answer.status_code == 200, f"allow answered {answer.status_code}")
     events = await ctx.client.wait_ended(ctx.session_id, turn_id)
-    result = tool_result(events, "allow-call")
+    result = ctx.tool_result(events, "allow-call")
     check(result.data["is_error"] is False, f"allowed tool failed: {result.data['output']}")
     check(len(ctx.model_requests()) == 2, "model should continue after the tool result")
 
@@ -256,7 +281,9 @@ async def approval_deny(ctx: CaseContext) -> None:
     answer = await ctx.client.act(turn_id, ActionRequest(action_id=action_id, decision="deny"))
     check(answer.status_code == 200, f"deny answered {answer.status_code}")
     events = await ctx.client.wait_ended(ctx.session_id, turn_id)
-    check(tool_result(events, "deny-call").data["is_error"] is True, "denied tool did not error")
+    check(
+        ctx.tool_result(events, "deny-call").data["is_error"] is True, "denied tool did not error"
+    )
     check(len(ctx.model_requests()) == 2, "model should see the refusal and continue")
     follow_up = text_of(ctx.model_requests()[1].history)
     check("deny-call" in follow_up, "the refusal did not reach the model")
@@ -268,7 +295,7 @@ async def approval_client_result(ctx: CaseContext) -> None:
     action = ActionRequest(action_id=action_id, decision="result", result=supplied)
     check((await ctx.client.act(turn_id, action)).status_code == 200, "result decision refused")
     events = await ctx.client.wait_ended(ctx.session_id, turn_id)
-    result = tool_result(events, "result-call")
+    result = ctx.tool_result(events, "result-call")
     check(result.data["is_error"] is False, "client result marked as error")
     check(result.data["output"] == supplied, f"tool_result output {result.data['output']}")
     check("supplied_by" in text_of(ctx.model_requests()[1].history), "model never saw the result")
@@ -332,19 +359,88 @@ async def usage_per_model_request(ctx: CaseContext) -> None:
         )
         for u in usages
     ]
-    scripted = [(100, 25, 10, 4), (200, 50, 20, 0)]
+    # The Messages API has no separate reasoning count.
+    reasoning = 0 if ctx.model_requests()[0].api == "anthropic_messages" else 4
+    scripted = [(100, 25, 10, reasoning), (200, 50, 20, 0)]
     check(reported == scripted, f"usage {reported}, scripted {scripted}")
     check(all(u.data["model"] == ctx.conversation for u in usages), "usage names another model")
 
 
+async def _broken_stream(ctx: CaseContext, shape: Shape) -> None:
+    """A stream that breaks after its content, with no usage, is never billed as measured: it
+    ends as ``usage_unavailable``, then is billed once at most, by its estimate (once surely when
+    its start recorded one), and the turn only completes on a request that did end."""
+    ctx.script(say("half an answer", shape=shape), say("second try"))
+    run = await ctx.run_turn()
+    starts = [str(e.data["request_id"]) for e in run.of("model_request_started")]
+    usage = {str(e.data["request_id"]): e for e in run.of("usage")}
+    check(len(usage) == len(run.of("usage")), f"a model request was billed twice: {usage}")
+    lost = [
+        str(e.data.get("request_id"))
+        for e in run.of("error")
+        if e.data.get("kind") == "usage_unavailable"
+    ]
+    check(lost == starts[:1], f"usage_unavailable for {lost}, not the {shape} stream {starts}")
+    check(
+        set(usage) | set(lost) == set(starts),
+        f"usage for {sorted(usage)} and {lost} unavailable, for model requests {starts}",
+    )
+    broken = usage.get(starts[0])
+    check(
+        broken is None or broken.data.get("estimated") is True,
+        f"the {shape} stream was billed as measured: {broken}",
+    )
+    await billed_by_estimate(ctx, run.of("model_request_started")[0])
+    if run.outcome == "completed":
+        text = text_of(run.of("agent_message")[-1].data)
+        check(len(starts) == 2 and "second try" in text, f"completed on the {shape} stream")
+
+
+async def stream_error(ctx: CaseContext) -> None:
+    await _broken_stream(ctx, "error_midway")
+
+
+async def stream_cut(ctx: CaseContext) -> None:
+    await _broken_stream(ctx, "cut_short")
+
+
+async def split_arguments(ctx: CaseContext) -> None:
+    """Tool call arguments streamed in pieces reach the tool whole."""
+    write = call_tool(ctx.tool("write"), WRITE_CALL, call_id="split", shape="split_arguments")
+    ctx.script(write, say("saved"))
+    run = await ctx.run_turn()
+    check(run.outcome == "completed", f"outcome {run.outcome}")
+    [use] = run.of("tool_use")
+    check(use.data["input"] == WRITE_CALL, f"the tool got {use.data['input']}")
+    check(ctx.tool_result(run.events, "split").data.get("is_error") is not True, "the write failed")
+
+
 async def skills_delivery(ctx: CaseContext) -> None:
-    marker = f"SKILL-MARKER-{uuid4().hex}"
-    skill = InlineSkill(name="conformance-skill", files={"SKILL.md": f"# Conformance\n{marker}\n"})
-    ctx.script(say("skilled"))
+    """The prompt lists a skill by name, path and description, never its body; the model reads
+    the body from that path."""
+    name, description, body = "conformance-skill", f"SKILL-ABOUT-{uuid4().hex}", uuid4().hex
+    text = f"---\nname: {name}\ndescription: {description}\n---\n# Conformance\nSKILL-BODY-{body}\n"
+    skill = InlineSkill(name=name, files={"SKILL.md": text})
+    ctx.script(say("listed"))
     run = await ctx.run_turn(ctx.turn_request(skills=[skill]))
     check(run.outcome == "completed", f"outcome {run.outcome}")
     [seen] = ctx.model_requests()
-    check(marker in seen.text(), "the skill content never reached the model")
+    prompt = seen.text()
+    listed = re.search(rf"{name}[^/\"]*?(/[^\s\"\\]*/SKILL\.md)", prompt)
+    if listed is None:
+        raise AssertionError("the prompt does not list the skill by name and path")
+    check(description in prompt, "the prompt does not carry the skill's description")
+    check(body not in prompt, "the skill's body was put in the prompt")
+    read = call_tool(ctx.tool("read"), {"path": listed[1]}, call_id="skill")
+    ctx.script(read, say("read"))
+    run = await ctx.run_turn(ctx.turn_request(skills=[skill]))
+    check(run.outcome == "completed", f"outcome {run.outcome}")
+    result = ctx.tool_result(run.events, "skill").data
+    check(
+        result.get("is_error") is not True and body in text_of(result["output"]),
+        f"the file at the listed path does not hold the skill's body: {result}",
+    )
+    check(body in ctx.model_requests()[-1].text(), "the skill's body never reached the model")
 
 
 async def mcp_delivery(ctx: CaseContext) -> None:
@@ -362,11 +458,15 @@ async def mcp_delivery(ctx: CaseContext) -> None:
             f"{tool} not offered: {ctx.model_requests()[0].tool_names}",
         )
         check([c.get("name") for c in mcp.calls] == ["echo"], f"MCP server saw {mcp.calls}")
-        result = tool_result(run.events, "mcp-call")
+        result = ctx.tool_result(run.events, "mcp-call")
         check(result.data["is_error"] is False, f"MCP tool failed: {result.data['output']}")
         check("hello-mcp" in text_of(result.data["output"]), "MCP output missing")
-        use = [e for e in run.events if e.type == "tool_use" and e.data["call_id"] == "mcp-call"]
-        check(bool(use) and use[0].data["executor"] == "mcp", "tool_use should carry executor=mcp")
+        [use] = run.of("tool_use")
+        check(use.data["executor"] == "mcp", "tool_use should carry executor=mcp")
+        meta: dict[str, object] = mcp.calls[0].get("_meta") or {}
+        sent = CallRef.model_validate(meta.get(CALL_META) or {"call_id": "missing"})
+        named = CallRef(call_id=str(use.data["call_id"]), thread_id=use.thread_id)
+        check(sent == named, f"tools/call _meta names {sent}, its tool_use {named}")
 
         ctx.script(say("again"))
         denied = ctx.turn_request(mcp_servers=[server], tool_policy={f"{SERVER_NAME}/*": "deny"})
@@ -376,14 +476,21 @@ async def mcp_delivery(ctx: CaseContext) -> None:
 
 
 async def no_builtin_tools(ctx: CaseContext) -> None:
+    listed = set((await ctx.client.health()).capabilities)
+    offered_names = BUILTIN_TOOLS - {"delegate"}
+    if "search_tools" not in listed:
+        offered_names -= {"glob", "grep"}
+    builtins = {ctx.tool(name) for name in offered_names}
     ctx.script(say("with builtins"), say("without builtins"))
     await ctx.run_turn(ctx.turn_request())
-    builtins = {ctx.tool(name) for name in BUILTIN_TOOLS}
     offered = set(ctx.model_requests()[0].tool_names)
     check(builtins <= offered, f"default turn should offer built-ins, offered {sorted(offered)}")
-    none = {name: "deny" for name in BUILTIN_TOOLS}
-    await ctx.run_turn(ctx.turn_request(tool_policy=none))  # type: ignore[arg-type]
-    leaked = builtins & set(ctx.model_requests()[1].tool_names)
+    absent = {ctx.tool(name) for name in BUILTIN_TOOLS - offered_names} & offered
+    check(not absent, f"a built-in the harness does not list was offered: {sorted(absent)}")
+    denied = offered_names | ({"delegate"} if "workers" in listed else set[str]())
+    none: dict[str, Literal["auto", "ask", "deny"]] = {name: "deny" for name in denied}
+    await ctx.run_turn(ctx.turn_request(tool_policy=none))
+    leaked = {ctx.tool(name) for name in BUILTIN_TOOLS} & set(ctx.model_requests()[1].tool_names)
     check(not leaked, f"built-in tools reached the model with tools=[]: {sorted(leaked)}")
 
 
@@ -424,7 +531,7 @@ async def restart_without_rerun(ctx: CaseContext) -> None:
         say("ok"),
     )
     follow = await ctx.run_turn(ctx.turn_request("what ran"))
-    seen = text_of(tool_result(follow.events, "cat-call").data["output"])
+    seen = text_of(ctx.tool_result(follow.events, "cat-call").data["output"])
     check(
         seen.count(marker) == 1, f"tool side effect ran {seen.count(marker)} times, expected once"
     )
@@ -452,8 +559,31 @@ CASES: tuple[Case, ...] = (
     Case("cursor_fence_and_gap", cursor_fence_and_gap),
     Case("post_cursor_fence", post_cursor_fence),
     Case("usage_per_model_request", usage_per_model_request),
+    Case("stream_error", stream_error),
+    Case("stream_cut", stream_cut),
+    Case("split_arguments", split_arguments),
     Case("skills_delivery", skills_delivery),
     Case("mcp_delivery", mcp_delivery),
     Case("no_builtin_tools", no_builtin_tools),
     Case("restart_without_rerun", restart_without_rerun),
+    Case("capabilities", capabilities),
+    Case("qualified_model", qualified_model, needs=("providers",)),
+    Case("usage_cost", usage_cost, needs=("providers",)),
+    Case("effort", effort, needs=("providers", "effort")),
+    Case("web_search", web_search, needs=("providers", "web_search")),
+    Case("file_part", file_part, needs=("file_parts",)),
+    Case("keys_file", keys_file, needs=("keys_file",)),
+    Case("isolation", isolation, needs=("keys_file", "file_parts")),
+    Case("search_tools", search_tools, needs=("search_tools",)),
+    Case("steer", steer, needs=("steer",)),
+    Case("steer_undelivered", steer_undelivered, needs=("steer",)),
+    Case("steer_restart", steer_restart, needs=("steer",)),
+    Case("deadline", deadline),
+    Case("budget", budget, needs=("providers", "cost_limit")),
+    Case("command_limit", command_limit, needs=("command_limit",)),
+    Case("workers", workers, needs=("workers",)),
+    Case("models", models, needs=("providers",)),
+    Case("models_stale", models_stale, needs=("providers",)),
+    Case("complete", complete, needs=("providers", "complete")),
+    Case("complete_restart", complete_restart, needs=("providers", "complete")),
 )

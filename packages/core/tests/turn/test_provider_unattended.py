@@ -10,8 +10,8 @@ import pytest
 from daimon.core.stores.turn_origins import get_active_origin
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.unattended import (
+    provider_origin,
     require_native_unattended_capabilities,
-    unattended_provider_origin,
 )
 from daimon.core.turn.unattended_capabilities import UnattendedEntryPoint, capability_policy
 from daimon.testing.factories import make_account, make_tenant
@@ -135,8 +135,13 @@ async def test_unattended_provider_origin_is_unattended_and_removed_after(
             shared_channel=False,
         ),
     )
-    async with unattended_provider_origin(
-        db_session_factory, admission, tenant_id=tenant.id, platform="discord", thread_id="t"
+    async with provider_origin(
+        db_session_factory,
+        admission,
+        tenant_id=tenant.id,
+        platform="discord",
+        thread_id="t",
+        attended=False,
     ) as origin:
         assert not origin.attended, "the MCP gate must read this turn as unattended"
         assert (
@@ -205,3 +210,33 @@ async def test_native_owner_gate_refuses_a_role_gated_agent_once_the_owner_lost_
         await gate()
     owner_holds = True
     await gate()
+
+
+async def test_a_provider_origin_without_an_origin_channel_sits_at_its_thread(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """Origin-bound tools address the origin's channel: never the channel the turn is charged to."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    admission = cast(
+        "Admission",
+        SimpleNamespace(
+            account_id=account.id,
+            origin_channel_id=None,
+            budget_channel_id="charged",
+            agent=SimpleNamespace(id="agent", name="Agent"),
+            config=SimpleNamespace(agent_name=None),
+            hold=None,
+            shared_channel=False,
+        ),
+    )
+    async with provider_origin(
+        db_session_factory,
+        admission,
+        tenant_id=tenant.id,
+        platform="discord",
+        thread_id="t",
+        attended=True,
+    ) as origin:
+        assert origin.parent_channel_id == "t"

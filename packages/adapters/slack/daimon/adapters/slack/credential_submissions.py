@@ -1108,6 +1108,7 @@ async def run_skill_repo_credential_submission(
                     client, user_id=user_id, host_team_id=team_id, action=None
                 ),
                 token=value,
+                sessions=runtime.sessionmaker,
             )
         except DaimonError as err:
             # Keep upstream details in operator logs, never in the receipt.

@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.web.caller import WebCaller
 from daimon.adapters.web.runtime import WebRuntime
-from daimon.core.channel_backend import BackendUnsupported, effective_thread_backend
+from daimon.core.channel_backend import AnsweringAgent, BackendUnsupported, effective_thread_backend
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import agent_backends
 from daimon.core.stores.domain import AgentBackendRevision, WebThreadRow
@@ -17,7 +17,7 @@ from daimon.core.web_identity import place_of, thread_key
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
 from mux.errors import ScopeViolation
-from mux.profiles import backend_selection
+from mux.profiles import fixed_default_model
 
 
 def model_on(
@@ -32,7 +32,7 @@ def model_on(
         return agent.model.id
     if revision is not None and revision.backend == provider and revision.model:
         return revision.model
-    return backend_selection(provider).model or ""
+    return fixed_default_model(provider) or ""
 
 
 async def thread_model(
@@ -50,6 +50,7 @@ async def thread_model(
     if agent is None:
         return None
     tenant_id = caller.person.tenant_id
+    answering = AnsweringAgent.of(tenant_id, agent.id)
     async with runtime.sessionmaker() as session:
         chosen = await get_thread_choice(
             session, tenant_id=tenant_id, platform="web", thread_id=thread_key(thread.id)
@@ -64,6 +65,8 @@ async def thread_model(
                 channel_id=place_of(caller.person.id),
                 thread_id=thread_key(thread.id),
                 caller_id=str(caller.person.id),
+                agent_id=answering.agent_id,
+                daimon_record=answering.daimon_record,
             )
         except (ScopeViolation, BackendUnsupported):
             return agent.model.id

@@ -6,11 +6,16 @@ import uuid
 
 import pytest
 from anthropic import AsyncAnthropic
+from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.memory_store import selfhosted_store
 from daimon.core.memory_view import (
     ChannelAgent,
+    MemoryRequest,
     get_channel_memory_store,
     get_own_personal_memory_store,
+    get_shared_memory_store,
     parse_memory_args,
     personal_memory_reply,
     resolve_channel_agent,
@@ -26,9 +31,10 @@ from daimon.core.stores.identity import (
     get_or_create_platform_principal,
     mark_principal_foreign,
 )
+from daimon.core.stores.selfhosted_memory import personal_scope
 from daimon.core.stores.shared_channels import mark_channel_shared
 from daimon.core.turn_hold import RequesterOrg, TurnHold
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_account, make_tenant
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     build_fake_anthropic,
@@ -82,7 +88,7 @@ async def _show(
     channel_id: str = "C-SYN-1",
     user_id: str = "U-SYN-1",
 ) -> tuple[str, str] | None:
-    return await get_channel_memory_store(
+    found = await get_channel_memory_store(
         session_factory,
         client,
         tenant_id=tenant_id,
@@ -93,6 +99,7 @@ async def _show(
         requester_org=RequesterOrg.HOST,
         channel_shared=False,
     )
+    return None if found is None else (found[0], found[1].id)
 
 
 async def test_a_shared_channel_shows_its_own_store_and_others_show_the_agent_wide_one(
@@ -178,13 +185,13 @@ async def test_personal_memory_is_not_used_in_a_held_place(
 
     assert held.hold == TurnHold("slack", "C-SYN-1", client=False)
     assert unheld.hold is None
-    assert await get_own_personal_memory_store(db_session_factory, held) is None
-    assert await get_own_personal_memory_store(db_session_factory, unheld) == "memstore_personal"
+    assert await get_own_personal_memory_store(db_session_factory, client, held) is None
+    own = await get_own_personal_memory_store(db_session_factory, client, unheld)
+    assert own is not None and own.id == "memstore_personal", "unheld: the caller's own store"
     for text in ("mine", "mine /a.md", "forget-mine", "forget-mine abc123"):
         reply = await personal_memory_reply(
-            client,
+            await get_own_personal_memory_store(db_session_factory, client, held),
             agent_name="daimon",
-            store_id=await get_own_personal_memory_store(db_session_factory, held),
             request=parse_memory_args(text),
             command="/memory",
             held=True,
@@ -218,7 +225,7 @@ async def test_an_asker_not_proven_a_member_of_an_unshared_channel_never_reads_a
     await db_session.commit()
 
     async def show(org: RequesterOrg, shared: bool | None) -> tuple[str, str] | None:
-        return await get_channel_memory_store(
+        found = await get_channel_memory_store(
             db_session_factory,
             client,
             tenant_id=tenant.id,
@@ -229,6 +236,7 @@ async def test_an_asker_not_proven_a_member_of_an_unshared_channel_never_reads_a
             requester_org=org,
             channel_shared=shared,
         )
+        return None if found is None else (found[0], found[1].id)
 
     assert await show(requester_org, channel_shared) == ("daimon", own)
     assert await show(RequesterOrg.HOST, False) == ("daimon", wide)
@@ -238,3 +246,58 @@ async def test_an_asker_not_proven_a_member_of_an_unshared_channel_never_reads_a
             session, tenant_id=tenant.id, platform="slack", external_id="U-SYN-1"
         )
         assert principal is None, "nothing is recorded about an asker from here"
+
+
+async def test_forget_mine_clears_a_daimon_records_own_store_and_no_one_elses(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """One memory per agent: a Daimon record's `memory mine` and `forget-mine` act on
+    Daimon's store; a Claude record never reads it."""
+    tenant = await make_tenant(db_session)
+    me = await make_account(db_session, tenant=tenant)
+    them = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="sh_agent_1")
+    for account, path in ((me, "/mine.md"), (them, "/theirs.md")):
+        store = await selfhosted_store(
+            db_session_factory,
+            tenant_id=tenant.id,
+            agent_id=agent_id,
+            scope=personal_scope(account.id),
+            create=True,
+            account_id=account.id,
+        )
+        assert store is not None and await store.create(path, "x"), "seeded"
+    client = build_fake_anthropic(make_fake_memory_store_handler(FakeMemoryStoreState()))
+    agent = ChannelAgent("daimon", tenant.id, agent_id, me.id, daimon_memory=True)
+
+    async def reply(request: MemoryRequest, on: ChannelAgent = agent) -> str:
+        store = await get_own_personal_memory_store(db_session_factory, client, on)
+        answer = await personal_memory_reply(
+            store, agent_name="daimon", request=request, command="/memory"
+        )
+        return " ".join((answer.title, *answer.paths, answer.hint or ""))
+
+    claude = ChannelAgent("daimon", tenant.id, agent_id, me.id)
+    assert "no personal memory" in await reply(MemoryRequest("mine_list"), claude)
+    assert "/mine.md" in await reply(MemoryRequest("mine_list"))
+    code = (await reply(MemoryRequest("forget_ask"))).split()[-1]
+    assert (await reply(MemoryRequest("forget_confirm", code))).startswith("Deleted 1 file")
+    assert "no personal memory" in await reply(MemoryRequest("mine_list"))
+    other = ChannelAgent("daimon", tenant.id, agent_id, them.id, daimon_memory=True)
+    assert "/theirs.md" in await reply(MemoryRequest("mine_list"), other), "theirs is kept"
+
+
+async def test_memory_of_an_anthropic_kept_agent_with_no_anthropic_key_says_so(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """An OpenAI or Gemini agent keeps its memory on Anthropic: keyless, it says so plainly."""
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="dm_agent_1")
+    agent = ChannelAgent("daimon", tenant.id, agent_id, uuid.uuid4())
+    keyless = AsyncAnthropic(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER)
+    with pytest.raises(DaimonError, match="needs an Anthropic key"):
+        await get_shared_memory_store(db_session_factory, keyless, agent)
+    with pytest.raises(DaimonError, match="needs an Anthropic key"):
+        await get_own_personal_memory_store(db_session_factory, keyless, agent)

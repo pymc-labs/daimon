@@ -15,15 +15,11 @@ from urllib.parse import quote
 
 import structlog
 from anthropic import AsyncAnthropic
-from daimon.core.anthropic_guard import anthropic_configured, anthropic_disabled
 from daimon.core.config import Settings, WebModuleKey, WebSettings
-from daimon.core.defaults.owned import resolve_owned_agent
 from daimon.core.features.snapshot import FeaturePlace, Sessions, place_feature_or_none
 from daimon.core.ma_resolver import ResolverCache, find_agent_id_cached
-from daimon.core.mux_backend import resource_scope
 from daimon.core.scope import DeploymentDefault, ScopeContext
 from daimon.core.stores.scoped_config_read import resolve
-from mux.errors import ProviderError
 
 log = structlog.get_logger(__name__)
 
@@ -267,16 +263,12 @@ async def _assigned_agent(
         name = (await resolve(session, context=context, default=assignment.default)).agent_name
     if name is None:
         return None
-    try:
-        scope = resource_scope(tenant_id=str(place.tenant_id))
-        return (await resolve_owned_agent(sessions, scope, name)).ref.id
-    except ProviderError as miss:
-        if miss.category != "not_found":
-            raise
-    if anthropic_disabled() or not anthropic_configured(assignment.anthropic):
-        return None
     return await find_agent_id_cached(
-        assignment.anthropic, assignment.cache, tenant_id=place.tenant_id, name=name
+        assignment.anthropic,
+        assignment.cache,
+        tenant_id=place.tenant_id,
+        name=name,
+        records=sessions,
     )
 
 

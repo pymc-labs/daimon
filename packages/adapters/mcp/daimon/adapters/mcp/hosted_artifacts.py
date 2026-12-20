@@ -6,7 +6,7 @@ import asyncio
 import base64
 import datetime as dt
 import io
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
@@ -17,6 +17,7 @@ from daimon.adapters.mcp.resource_ports import walk_chart_files
 from daimon.core.artifacts import ArtifactStore
 from daimon.core.config import ArtifactsSettings
 from daimon.core.mux_backend import resource_scope
+from daimon.core.output_delivery import CHART_MAX_BYTES, CHART_SUFFIXES
 from daimon.core.output_ports_compat import read_output_record
 from mux.contracts.ids import Scope
 from PIL import Image
@@ -26,8 +27,8 @@ from mcp.types import ImageContent
 
 _log = structlog.get_logger(__name__)
 
-_ALLOWED_SUFFIXES = {".jpeg", ".jpg", ".png", ".svg"}
-_MAX_BYTES = 10 * 1024 * 1024
+_ALLOWED_SUFFIXES = CHART_SUFFIXES
+_MAX_BYTES = CHART_MAX_BYTES
 _MAX_CHARTS = 5
 _MAX_IMAGE_BLOCKS = 3
 _MAX_IMAGE_EDGE = 1000
@@ -65,10 +66,20 @@ class HostedChartDelivery:
 
 
 @dataclass(frozen=True, slots=True)
+class KeptChart:
+    """A chart whose bytes Daimon keeps: a reply's on a provider other than Claude."""
+
+    id: str
+    filename: str
+    content: bytes
+
+
+@dataclass(frozen=True, slots=True)
 class _ChartOutput:
     file_id: str
     filename: str
     size_bytes: int
+    content: bytes | None = None
 
 
 def _parse_created(value: object) -> dt.datetime | None:
@@ -197,6 +208,15 @@ async def _discover_chart_outputs(
     return tuple(outputs)
 
 
+def _kept_outputs(kept: Sequence[KeptChart]) -> tuple[_ChartOutput, ...]:
+    """The kept charts as the Files API discovery yields them: allowed images, at most five."""
+    return tuple(
+        _ChartOutput(chart.id, chart.filename, len(chart.content), chart.content)
+        for chart in kept
+        if PurePosixPath(chart.filename).suffix.lower() in _ALLOWED_SUFFIXES
+    )[:_MAX_CHARTS]
+
+
 async def _download_chart(
     anthropic: AsyncAnthropic, output: _ChartOutput, *, scope: Scope
 ) -> tuple[str, bytes, str]:
@@ -204,7 +224,9 @@ async def _download_chart(
     filename = _safe_filename(output.filename)
     if output.size_bytes > _MAX_BYTES:
         raise ValueError("artifact exceeds the per-chart byte limit")
-    content = await read_output_record(anthropic, output.file_id, scope=scope)
+    content = output.content
+    if content is None:
+        content = await read_output_record(anthropic, output.file_id, scope=scope)
     if len(content) > _MAX_BYTES:
         raise ValueError("artifact exceeds the per-chart byte limit")
     return filename, content, _image_content_type(filename, content)
@@ -222,17 +244,22 @@ async def _deliver_hosted_charts_impl(
     store: ArtifactStore | None = None,
     record_failure: Callable[..., None],
     upload_deadline: float,
+    kept: Sequence[KeptChart] | None = None,
 ) -> HostedChartDelivery:
     """Embed charts by default and add URLs only when storage is configured."""
     if settings is not None and store is None:
         _log.warning("mcp.hosted_artifact.store_unconfigured")
     scope = resource_scope(tenant_id=tenant_id, account_id=account_id, authorization_id="mcp-chart")
     try:
-        outputs = await _discover_chart_outputs(
-            anthropic,
-            session_id=session_id,
-            turn_started_at=turn_started_at,
-            scope=scope,
+        outputs = (
+            _kept_outputs(kept)
+            if kept is not None
+            else await _discover_chart_outputs(
+                anthropic,
+                session_id=session_id,
+                turn_started_at=turn_started_at,
+                scope=scope,
+            )
         )
     except Exception as exc:  # degrade-not-block boundary
         record_failure(stage="discovery", key=None, exc=exc)
@@ -345,8 +372,10 @@ async def deliver_hosted_charts(
     turn_started_at: dt.datetime,
     message: str,
     store: ArtifactStore | None = None,
+    kept: Sequence[KeptChart] | None = None,
 ) -> HostedChartDelivery:
-    """Deliver bounded chart images and optional URLs without blocking text."""
+    """Deliver bounded chart images and optional URLs without blocking text: the session's
+    Files API charts made since `turn_started_at`, or the `kept` ones given."""
     failure_count = 0
     first_failure: tuple[str, str | None, str] | None = None
 
@@ -382,6 +411,7 @@ async def deliver_hosted_charts(
                 store=store,
                 record_failure=record_failure,
                 upload_deadline=upload_deadline,
+                kept=kept,
             )
     except TimeoutError as exc:
         record_failure(stage="timeout", key=None, exc=exc)

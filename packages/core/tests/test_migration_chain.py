@@ -187,6 +187,7 @@ MAIN_BRANCH_COLUMNS = {
 # Columns added after the continuation migration; heads below HEAD skip them.
 AFTER_MERGE_COLUMNS = {
     ("watches", "last_fired_at"),
+    ("long_job", "cost_estimated"),
     ("direct_message_conversations", "updated_at"),
     ("turn_origins", "helper_of"),
     ("turn_origins", "serves_helpers"),
@@ -214,6 +215,7 @@ AFTER_MERGE_COLUMNS = {
     ("compute_sessions", "wake_turns"),
     ("mcp_tokens", "renewal_root"),
     ("mcp_tokens", "eval_item_id"),
+    ("tenant_access_policies", "selfhosted_models"),
 }
 AFTER_MERGE_OBJECTS = {
     "ix_usage_observation_provider_observed_at",

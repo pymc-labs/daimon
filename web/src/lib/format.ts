@@ -61,8 +61,9 @@ export const duration = (ms: number) => {
 }
 
 const money = new Intl.NumberFormat("en", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2 })
-// Spend under half a cent would round to $0.00 and read as unused.
-export const usd = (n: number | null | undefined) => (n == null ? "–" : n > 0 && n < 0.005 ? "<$0.01" : money.format(n))
+// Spend under half a cent would round to $0.00 and read as unused. An estimate says so, as chat does.
+export const usd = (n: number | null | undefined, estimated = false) =>
+  (n == null ? "–" : n > 0 && n < 0.005 ? "<$0.01" : money.format(n)) + (n != null && estimated ? " (estimate)" : "")
 
 export type ChannelKind = "channel" | "category" | "thread" | "forum_post" | "team"
 

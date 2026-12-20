@@ -11,7 +11,7 @@ import json
 import re
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Annotated, Any, Final, Literal, cast
 
@@ -700,6 +700,7 @@ class UsageEventRow(BaseModel):
     observation_revision: int | None = None
     channel_id: str | None = None
     agent_id: str | None = None
+    settled_usd: Decimal | None = None
 
 
 BudgetOnLimit = Literal["stop", "alert"]
@@ -1568,6 +1569,53 @@ class TenantBackendPolicy(_Facts):
     # False: the tenant follows the deployment default (`default_enabled_backends`). A snapshot from
     # before this field reads as an admin's choice, as it was then.
     explicit: bool = True
+    # The self-hosted model globs an admin allows, in order; None allows every offered model.
+    selfhosted_models: tuple[str, ...] | None = None
+
+
+PriceSource = Literal["reported", "table", "free"]
+
+
+class SelfHostedSetupRow(_Facts):
+    """A tenant's harness (`selfhosted_setups`)."""
+
+    tenant_id: uuid.UUID
+    environment_id: str
+    agent_id: str
+    harness_origin: str
+    auth_ref: str
+    default_model: str
+    side_call_model: str | None = None
+    infrastructure_usd: Decimal = Decimal(0)
+    reply_limit_cents: int = 50
+    max_tool_calls: int = 100
+    deadline_s: float = 300
+
+
+class SelfHostedModelRow(_Facts):
+    """One model a tenant's harness offers (`selfhosted_models`); rates as stored there."""
+
+    tenant_id: uuid.UUID
+    environment_id: str
+    model_id: str
+    name: str
+    provider: str
+    context_window: int | None
+    max_output_tokens: int | None
+    input: tuple[str, ...]
+    supports: tuple[str, ...]
+    price_input: Decimal
+    price_output: Decimal
+    price_cache_read: Decimal
+    price_cache_write: Decimal | None
+    price_web_search: Decimal | None
+    price_request: Decimal
+    long_context_above_tokens: int | None
+    long_context_input_multiplier: Decimal | None
+    long_context_output_multiplier: Decimal | None
+    price_source: PriceSource
+    price_as_of: date
+    fetched_at: datetime
 
 
 class AgentBackendRevision(_Facts):
@@ -2216,6 +2264,9 @@ class WebMessageRow(BaseModel):
     feedback: Literal["up", "down"] | None
     seq: int
     created_at: datetime
+    usage_refs: list[dict[str, str]] = []
+    #: Whether `cost_usd` holds a request billed at an estimate; set by `web_chat.priced`.
+    cost_estimated: bool = False
 
 
 MonitoredPlatform = Literal["discord", "slack", "teams", "web", "mcp"]

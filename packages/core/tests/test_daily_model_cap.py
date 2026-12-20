@@ -277,6 +277,80 @@ async def test_the_provider_ceiling_sums_every_tenant_and_refuses_at_its_limit(s
     assert "Today's OpenAI budget for this Daimon install is used up." in text, text
 
 
+@pytest.mark.parametrize("limit", ["cap", "ceiling"])
+async def test_a_selfhosted_turn_meets_the_daily_model_cap_and_the_ceiling(
+    sessions, monkeypatch, limit
+):
+    """A self-hosted turn is refused before any harness call once its model's spend today
+    reaches the cap, or every team's settled self-hosted spend today reaches the ceiling."""
+    from daimon.core import selfhosted_models
+    from daimon.core.selfhosted_models import OfferedModel
+    from daimon.core.stores.model_spend import provider_spend_today
+    from daimon.core.turn.daily_model_cap import ProviderCeiling
+    from daimon.core.turn.selfhosted_deployment import PROFILE, prepare_selfhosted_turn
+
+    async with sessions() as db, db.begin():
+        for tenant, at, settled in (
+            (TENANT, NOW, Decimal("0.25")),
+            (OTHER, NOW, Decimal("0.5")),
+            (TENANT, utc_midnight(NOW) - timedelta(minutes=1), Decimal(4)),
+            (TENANT, NOW, None),  # priced from the tables: another provider's
+        ):
+            db.add(
+                _models.UsageEvent(
+                    tenant_id=tenant,
+                    occurred_at=at,
+                    managed_session_id="s",
+                    event_id=str(uuid.uuid4()),
+                    model="m",
+                    settled_usd=settled,
+                )
+            )
+    async with sessions() as db:
+        assert await provider_spend_today(db, provider="selfhosted", now=NOW) == Decimal("0.75")
+    price = ProviderPrice("selfhosted", "m", NOW.date(), Decimal(1), Decimal(2), Decimal(0))
+    offered = OfferedModel(
+        id="m",
+        name="M",
+        provider="lab",
+        context_window=None,
+        max_output_tokens=None,
+        input=frozenset({"text"}),
+        supports=frozenset(),
+        price=price,
+        request_usd=Decimal(0),
+        price_source="table",
+        fetched_at=NOW,
+    )
+
+    async def load_turn_setup(*_, **__):
+        setup = SimpleNamespace(infrastructure_usd=Decimal(0), reply_limit_cents=None)
+        return SimpleNamespace(model=offered, setup=setup)
+
+    monkeypatch.setattr(selfhosted_models, "load_turn_setup", load_turn_setup)
+    request = SimpleNamespace(
+        admission=SimpleNamespace(
+            backend_revision=SimpleNamespace(profile=PROFILE, model="m"),
+            resolved=lambda key: None,
+        ),
+        selfhosted=None,
+        tenant_id=TENANT,
+        now=lambda: NOW,
+        deps=SimpleNamespace(
+            sessionmaker=sessions,
+            settings=None,
+            selfhosted_daily_model_cap_usd=Decimal(0) if limit == "cap" else Decimal(20),
+            provider_ceiling=ProviderCeiling(
+                {"selfhosted": Decimal(100) if limit == "cap" else Decimal("0.75")}
+            ),
+        ),
+    )
+    with pytest.raises(AdmissionDenied) as refused:
+        await prepare_selfhosted_turn(cast(Any, request))
+    reason = "provider_daily_cap_reached" if limit == "cap" else "provider_daily_ceiling_reached"
+    assert refused.value.reason == reason
+
+
 async def test_the_provider_ceiling_does_not_carry_a_read_across_midnight(sessions):
     """Yesterday's full ceiling must not refuse the first turns of the next UTC day."""
     from daimon.core.stores.model_spend import provider_spend_today

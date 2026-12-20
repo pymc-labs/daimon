@@ -10,7 +10,13 @@ from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.stores.domain import WebRefusalCard
 from daimon.core.turn.admission import AdmissionDenied, MissingTurnConfigError
 from daimon.core.turn.errors import SessionBusyError
-from daimon.core.turn.notices import RefusalNouns, admission_refusal_lines, provider_name
+from daimon.core.turn.notices import (
+    RefusalNouns,
+    admission_refusal_lines,
+    lost_files_copy,
+    provider_name,
+    stale_approval_copy,
+)
 
 # Every way spending is stopped reads the same to the person: ask an admin for credit.
 _OUT_OF_CREDIT = frozenset(
@@ -102,6 +108,15 @@ def backend_refusal(err: AdmissionDenied, *, agent: str | None, admin: bool) -> 
                 "Switch back to Claude, or turn the tools back on." if admin else ask,
                 way_back,
             )
+        case "network_limits":
+            return _refusal(
+                f"This chat limits internet access, and {named} runs on its host's network.",
+                _NO_ANSWER,
+                "Switch back to Claude, or pick an environment with open internet access."
+                if admin
+                else ask,
+                way_back,
+            )
         case "provider_busy":
             return _refusal(
                 f"{named} is busy with other chats.", _NO_ANSWER, "Try again in a minute."
@@ -114,13 +129,21 @@ def backend_refusal(err: AdmissionDenied, *, agent: str | None, admin: bool) -> 
             )
         case "anthropic_unconfigured":
             return _refusal(f"{who} runs on Anthropic, which isn't set up here.", _NO_ANSWER, ask)
-        case "session_lost":
+        case "record_on_claude":
+            return _refusal(
+                f"{who} is one of Daimon's own agents, which Claude can't run.",
+                _NO_ANSWER,
+                "Switch it to another provider." if admin else ask,
+            )
+        case "session_lost" | "model_unavailable":
             return _shared(err)
         case None:
             return _refusal(f"{named} can't run this chat here.", _NO_ANSWER, ask, way_back)
 
 
-def failed() -> WebRefusalCard:
+def failed(error: BaseException | None = None) -> WebRefusalCard:
+    if (lost := lost_files_copy(error) or stale_approval_copy(error)) is not None:
+        return _refusal(lost[0], _NO_ANSWER, lost[1])
     return _refusal("Something went wrong.", "No answer was given.", "Try again in a moment.")
 
 

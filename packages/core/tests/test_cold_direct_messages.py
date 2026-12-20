@@ -548,8 +548,8 @@ async def test_dm_turn_renders_through_the_adapters_card(
 
 @pytest.mark.parametrize(
     ("backend", "files_session"),
-    [(None, "sesn_dm"), ("selfhosted", None)],
-    ids=["managed-agents", "selfhosted"],
+    [(None, "sesn_dm"), ("selfhosted", "sesn_dm"), ("openai", "sesn_dm")],
+    ids=["managed-agents", "selfhosted", "openai"],
 )
 async def test_dm_reply_names_the_session_whose_files_the_adapter_sends(
     db_session_factory, monkeypatch, backend, files_session
@@ -621,7 +621,7 @@ async def test_dm_reply_names_the_session_whose_files_the_adapter_sends(
 
     assert reply is not None and reply.text == "the clip"
     assert (reply.outputs.session_id if reply.outputs else None) == files_session, (
-        "only a Managed Agents session has a file listing to sweep"
+        "every backend's reply carries the session whose files the adapter sends"
     )
 
 

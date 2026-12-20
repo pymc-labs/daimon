@@ -22,6 +22,7 @@ export function project(events: RunEvent[], spec?: Spec): RunState {
       if (st) st.cost_usd += cost
       if (last) last.cost_usd += cost
     }
+    if (d.cost_estimated === true) for (const c of [s, st, last]) if (c) c.cost_estimated = true
     const close = (status: AttemptStatus, err?: { class: ErrorClass; message: string }) => {
       if (last?.status !== "running") return
       Object.assign(last, { status, duration_ms: ms(e.at) - ms(last.started_at), error: err ?? null })
