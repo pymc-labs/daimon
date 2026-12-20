@@ -21,10 +21,21 @@ from daimon.adapters.discord.audience_raw import raw_facts_of
 from daimon.adapters.discord.audience_rest import rooms_from_snapshot
 from daimon.adapters.discord.member_sync import tenant_of
 from daimon.adapters.discord.signed_events import CertifiedProjection
+from daimon.core._models import Space
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.call_place import CallPlace
 from daimon.core.db import read_only_snapshot
 from daimon.core.member_reloads import MemberState
+from daimon.core.place_decision import Operation
 from daimon.core.signed_contents import ScanFacts
+from daimon.core.signed_evidence import (
+    EvidenceCandidate,
+    EvidenceRefused,
+    SignedEvidence,
+    confirm_signed_evidence,
+    signed_evidence_in,
+)
+from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores.access_policy import load_access_policy_and_revision, set_access_policy
 from daimon.core.stores.audience_facts import publish_facts
 from daimon.core.stores.discord_gateway_lease import DISCORD_GATEWAY_LOCK_KEY
@@ -40,11 +51,13 @@ from daimon.core.stores.discord_signed_evidence import (
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.mux_state import database_clock
+from daimon.core.stores.spaces import put_named_spaces, workspace_space_id
 from daimon.core.stores.tenants import set_provision_status
-from daimon.core.stores.workspace_members import replace_members
+from daimon.core.stores.workspace_members import apply_changes, replace_members
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.db import require_owned_sessionmaker
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_account, make_tenant
+from discord.gateway import DiscordWebSocket
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -54,7 +67,9 @@ from .signed_support import (
     Clock,
     ObservedWorker,
     PrimaryClock,
+    _SocketTransport,
     connect,
+    gateway_case_lock,
     wait_thread,
 )
 
@@ -226,7 +241,10 @@ async def installation(
             "permission_overwrites": [],
         }
     )
-    async with db_nullpool_engine.begin() as owner:
+    async with (
+        gateway_case_lock(db_preflight.url, exclusive=False),
+        db_nullpool_engine.begin() as owner,
+    ):
         await owner.execute(
             text("SELECT pg_advisory_xact_lock(:gateway), pg_advisory_xact_lock(:owner)"),
             {"gateway": DISCORD_GATEWAY_LOCK_KEY, "owner": owner_key},
@@ -417,6 +435,119 @@ class PhaseGate:
             future.get_loop().call_soon_threadsafe(future.set_result, None)
 
 
+G = str(fake.GUILD)
+
+
+def _thread(i="5", parent="1", *, archived=False, kind=11):
+    return {
+        "id": i,
+        "type": kind,
+        "name": "topic",
+        "parent_id": parent,
+        "thread_metadata": {"archived": archived},
+    }
+
+
+def _audit(action, target, *changes):
+    return {
+        "id": "900",
+        "guild_id": G,
+        "user_id": None,
+        "action_type": action,
+        "target_id": target,
+        "changes": [{"key": key, "old_value": old, "new_value": new} for key, old, new in changes],
+    }
+
+
+def _interaction(**fields):
+    return {
+        "guild_id": G,
+        "id": "901",
+        "application_id": "40",
+        "type": 2,
+        **fields,
+    }
+
+
+def _nested(path, thread):
+    msg = {"id": "902", "channel_id": thread["parent_id"], "thread": thread}
+    if path == "reply":
+        return "MESSAGE_CREATE", {
+            "guild_id": G,
+            "id": "903",
+            "channel_id": "1",
+            "referenced_message": msg,
+        }
+    if path == "update":
+        return "MESSAGE_UPDATE", dict(msg, guild_id=G)
+    if path == "interaction":
+        return "INTERACTION_CREATE", _interaction(channel=thread)
+    if path == "resolved":
+        return "INTERACTION_CREATE", _interaction(
+            data={"resolved": {"channels": {thread["id"]: thread}}}
+        )
+    if path == "resolved_message":
+        return "INTERACTION_CREATE", _interaction(data={"resolved": {"messages": {"902": msg}}})
+    assert path == "thread"
+    return "THREAD_UPDATE", dict(thread, guild_id=G)
+
+
+def _frame_effect(case, name, payload, expected):
+    frame = json.dumps({"op": 0, "t": name, "s": 2, "d": payload})
+    assert proof.classify_frame(frame, case.driver._projections) == (
+        proof.EventEffect(fake.GUILD, expected),
+    )
+    case.dispatch(name, payload)
+
+
+def _allocation_count(case):
+    return sum("nextval" in sql for sql in case.sql)
+
+
+async def _settled(case):
+    await case.applied()
+    await case.several_passes()
+    assert not case.handle.inbox.lost
+    assert not case.handle.inbox.failed
+
+
+async def _installed(case, generation):
+    row = await case.confirm(generation)
+
+    async def acknowledged():
+        current = case.driver._guilds[TENANT].proof
+        return current is not None and current.publication.generation == generation
+
+    await case.wait_for(acknowledged)
+    return row
+
+
+async def _fresh(case):
+    return await _installed(case, await case.publish(await case.take()))
+
+
+async def _assert_effect(case, first, name, payload, expected):
+    guild = case.driver._guilds[TENANT]
+    projection = case.driver._projections[fake.GUILD]
+    epoch = guild.epoch
+    reads = case.server.reads.copy()
+    _frame_effect(case, name, payload, expected)
+    await _settled(case)
+    assert case.server.reads == reads
+    if expected == "no":
+        assert guild.epoch == epoch
+        assert case.driver._projections.get(fake.GUILD) is projection
+        assert (await case.evidence()).confirmed_at == first.confirmed_at
+        return first
+    assert guild.epoch > epoch
+    assert fake.GUILD not in case.driver._projections
+    assert (await case.withdrawn()).certification == first.certification
+    replacement = await _fresh(case)
+    assert replacement.certification > first.certification
+    assert replacement.generation == first.generation + 1
+    return replacement
+
+
 @pytest.mark.parametrize("failure", [False, True])
 async def test_processed_advances_only_after_classification(monkeypatch, failure):
     clock = Clock()
@@ -465,39 +596,72 @@ async def test_crossing_and_consumption_replace_without_waiting_for_pass(install
     assert case.clock.now == 0, "neither replacement depends on a periodic refresh"
 
 
-async def test_popped_raw_batch_blocks_comparison_and_renewal(installation):
+@pytest.mark.parametrize(
+    ("due", "active"),
+    [(True, 0), (False, 1), (True, 1)],
+    ids=["queued", "popped", "queued_and_popped"],
+)
+async def test_popped_raw_batch_blocks_comparison_and_renewal(installation, due, active):
     case = installation
+    handle = case.handle
+
+    def raw(version, pending, running):
+        handle.writers_changed(
+            TENANT,
+            replace(
+                handle.writers[TENANT],
+                raw_version=version,
+                raw_due=pending,
+                raw_active=running,
+            ),
+        )
+
     ticket = await case.take()
-    case.handle.writers_changed(
-        TENANT, replace(case.handle.writers[TENANT], raw_active=1, raw_version=1)
-    )
+    raw(1, due, active)
     generation = await case.publish(ticket)
-    await case.applied()
-    assert not any("REPEATABLE READ" in statement for statement in case.sql), (
-        "a popped batch prevents comparison before any snapshot begins"
-    )
-    case.handle.writers_changed(
-        TENANT, replace(case.handle.writers[TENANT], raw_active=0, raw_version=2)
-    )
-    first = await case.confirm(generation)
-    case.handle.writers_changed(
-        TENANT, replace(case.handle.writers[TENANT], raw_active=1, raw_version=3)
-    )
-    await case.advance(3)
-    await case.advance(2)
-    await case.applied()
-    assert not any("FOR UPDATE" in statement for statement in case.sql), (
-        "a popped batch prevents renewal before the proof-row lock"
-    )
-    case.handle.writers_changed(
-        TENANT, replace(case.handle.writers[TENANT], raw_active=0, raw_version=4)
-    )
+    await _settled(case)
+    assert not case.driver._guilds[TENANT].quiet
+    assert not any("REPEATABLE READ" in sql for sql in case.sql)
+    assert await case.evidence() is None
+
+    raw(2, False, 0)
+    first = await _installed(case, generation)
+    raw(3, due, active)
+    await case.step_to(5)
+    await _settled(case)
+    assert not any("FOR UPDATE" in sql for sql in case.sql)
+    assert (await case.evidence()).confirmed_at == first.confirmed_at
+
+    raw(4, False, 0)
 
     async def renewed():
         row = await case.evidence()
         return row if row and row.confirmed_at > first.confirmed_at else None
 
     assert (await case.wait_for(renewed)).certification == first.certification
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("mirror_active", 1),
+        ("raw_due", True),
+        ("raw_active", 1),
+        ("retirement_due", True),
+        ("retirement_active", 1),
+        ("closure_due", True),
+        ("closure_active", 1),
+    ],
+)
+def test_each_writer_state_independently_prevents_quiet(field, value):
+    handle = ActiveHandle(7, guilds=(fake.GUILD,))
+    state = handle.writers[TENANT]
+    guild = proof._Guild(fake.GUILD, TENANT)
+    assert not guild.quiet
+    guild.writers = state
+    assert guild.quiet
+    guild.writers = replace(state, **{field: value})
+    assert not guild.quiet
 
 
 async def test_mirror_compares_every_human_and_normalizes_everyone(installation):
@@ -733,96 +897,298 @@ async def test_eligibility_change_after_read_cannot_move_confirmation_past_loss(
     )
 
 
+async def _install_reader(case):
+    policy = TenantAccessPolicy(
+        **from_yaml_spaces(
+            {
+                "north": {
+                    "member_roles": list(ROLES[0]),
+                    "rooms": ["1"],
+                    "mcp_servers": ["tools"],
+                }
+            }
+        ),
+        internal_role_ids=ROLES[0],
+        team_role_ids=ROLES[1],
+        team_room_ids=ROLES[2],
+    )
+    async with case.sessions.begin() as session:
+        tenant = await proof.get_tenant(session, TENANT)
+        account = await make_account(session, tenant=tenant)
+        session.add(
+            Space(
+                id=workspace_space_id(TENANT),
+                tenant_id=TENANT,
+                kind="workspace",
+                label="workspace",
+            )
+        )
+        await session.flush()
+        await set_access_policy(session, tenant_id=TENANT, policy=policy)
+        await put_named_spaces(session, tenant_id=TENANT, rooms={"north": ("1",)})
+    return CallPlace(
+        TENANT,
+        "turn",
+        "discord",
+        "channel",
+        account.id,
+        "11",
+        "1",
+        "5",
+        public_thread=True,
+        attended=True,
+    )
+
+
+@asynccontextmanager
+async def _room_reader(case, db_preflight):
+    engine = case.primary.engine(worker.WorkerConfig(db_preflight.url, (), True, 1), 2.0)
+    sessions = async_sessionmaker(engine, autoflush=False, expire_on_commit=False)
+    operation = Operation(
+        "agent_example", "tools", "https://app.example/mcp-identity/tools", "read"
+    )
+
+    async def candidate(caller):
+        async with read_only_snapshot(sessions) as session:
+            return await signed_evidence_in(session, caller=caller, operation=operation)
+
+    async def confirm(value):
+        async with sessions.begin() as session:
+            return await confirm_signed_evidence(session, candidate=value)
+
+    try:
+        yield candidate, confirm
+    finally:
+        await engine.dispose()
+
+
 @pytest.mark.parametrize("initial", [0, 32], ids=["gain", "loss"])
-async def test_manage_server_change_withdraws_authorizing_publication(installation, initial):
+@pytest.mark.parametrize("source", ["role", "inventory", "audit"])
+async def test_manage_server_change_withdraws_authorizing_publication(
+    installation, db_preflight, monkeypatch, initial, source
+):
     case = installation
-    case.server.roles[fake.FRIEND] = fake.VIEW_BIT | fake.READ_BIT | initial
-    first = await case.confirm(await case.publish(await case.take()))
-    case.dispatch(
-        "GUILD_ROLE_UPDATE",
-        {
-            "guild_id": str(fake.GUILD),
-            "role": {
-                "id": str(fake.FRIEND),
-                "permissions": str(fake.VIEW_BIT | fake.READ_BIT | initial | 1),
+    caller = await _install_reader(case)
+    case.server.threads.append(_thread())
+    base = fake.VIEW_BIT | fake.READ_BIT
+    original = base | initial
+    changed = base | (32 ^ initial)
+    case.server.roles[fake.CORE] = original
+    case.server.roles[fake.BOT_ROLE] = 40
+    first = await _fresh(case)
+    guild = case.driver._guilds[TENANT]
+
+    def role(bits, target=fake.CORE):
+        return {
+            "guild_id": G,
+            "role": {"id": str(target), "permissions": str(bits)},
+        }
+
+    def report(old, new):
+        if source == "role":
+            return "GUILD_ROLE_UPDATE", role(new)
+        if source == "inventory":
+            body = case.server.payload("guild", {})
+            for item in body["roles"]:
+                if item["id"] == str(fake.CORE):
+                    item["permissions"] = str(new)
+            return "GUILD_UPDATE", body
+        return "GUILD_AUDIT_LOG_ENTRY_CREATE", _audit(
+            31, str(fake.CORE), ("permissions", str(old), str(new))
+        )
+
+    async with _room_reader(case, db_preflight) as (candidate, confirm):
+        old = await candidate(caller)
+        assert isinstance(old, EvidenceCandidate), old
+        assert old.facts.asker_id == "11"
+        assert old.facts.asker_platform_admin is bool(initial)
+        accepted = await confirm(old)
+        assert isinstance(accepted, SignedEvidence), accepted
+        assert accepted.asker_platform_admin is bool(initial)
+
+        await _assert_effect(case, first, "GUILD_ROLE_UPDATE", role(41, fake.BOT_ROLE), "no")
+        room = deepcopy(case.server.channels[0])
+        room["permission_overwrites"][0]["allow"] = "32"
+        await _assert_effect(case, first, "CHANNEL_UPDATE", dict(room, guild_id=G), "no")
+
+        gate = PhaseGate()
+        actual_renew = proof.renew
+
+        async def held(session, **kwargs):
+            result = await actual_renew(session, **kwargs)
+            await gate.hold()
+            return result
+
+        monkeypatch.setattr(proof, "renew", held)
+        await case.step_to(4)
+        await case.advance(1)
+        try:
+            await gate.wait()
+            assert guild.submitted == first.certification
+            name, payload = report(original, changed)
+            _frame_effect(case, name, payload, "yes")
+            name, payload = report(changed, original)
+            case.dispatch(name, payload)
+        finally:
+            gate.release()
+        monkeypatch.setattr(proof, "renew", actual_renew)
+        await _settled(case)
+        assert guild.proof is None and guild.submitted is None
+        assert not case.driver._projections
+        tombstone = await case.withdrawn()
+        assert tombstone.certification == first.certification
+        assert isinstance(await confirm(old), EvidenceRefused)
+        assert isinstance(await candidate(caller), EvidenceRefused)
+
+        case.server.roles[fake.CORE] = changed
+        next_ticket = await case.take()
+        assert next_ticket.allocation.k > first.certification
+        second = await _installed(case, await case.publish(next_ticket))
+        assert second.generation == first.generation + 1
+        updated = await candidate(caller)
+        assert isinstance(updated, EvidenceCandidate), updated
+        assert updated.facts.certification == second.certification
+        assert updated.facts.asker_platform_admin is not bool(initial)
+        accepted = await confirm(updated)
+        assert isinstance(accepted, SignedEvidence), accepted
+        assert accepted.asker_platform_admin is not bool(initial)
+        assert isinstance(await confirm(old), EvidenceRefused)
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["reply", "update", "interaction", "resolved", "resolved_message", "thread"],
+)
+async def test_unprojected_archived_thread_pauses_until_fresh_publication(installation, path):
+    case = installation
+    case.server.threads.append(_thread())
+    first = await _fresh(case)
+
+    for thread in (
+        _thread("3", kind=12, archived=True),
+        _thread("9"),
+    ):
+        name, payload = _nested(path, thread)
+        await _assert_effect(case, first, name, payload, "no")
+
+    bare = {
+        "guild_id": G,
+        "id": "800",
+        "channel_id": "1",
+        "message_reference": {"channel_id": "9", "message_id": "801"},
+    }
+    await _assert_effect(case, first, "MESSAGE_CREATE", bare, "no")
+
+    name, payload = _nested(path, _thread(archived=True))
+    first = await _assert_effect(case, first, name, payload, "yes")
+
+    name, payload = _nested(path, _thread("9", archived=True))
+    for _ in range(2):
+        before = case.server.reads["guild"]
+        previous = first
+        first = await _assert_effect(case, previous, name, payload, "unknown")
+        assert case.server.reads["guild"] == before + 1
+        assert first.generation == previous.generation + 1
+        assert first.certification > previous.certification
+        assert case.clock.now == 0.0
+
+
+@pytest.mark.parametrize(
+    ("parents", "present", "expected"),
+    [
+        (["99"], False, "unknown"),
+        (["99"], True, "unknown"),
+        (["6", "99"], False, "unknown"),
+        (["6", "99"], True, "unknown"),
+        (["8"], False, "unknown"),
+        (["5"], False, "unknown"),
+        (["3"], False, "unknown"),
+        ([], False, "no"),
+        (None, False, "yes"),
+        (None, True, "no"),
+        (["6"], False, "yes"),
+        (["6"], True, "no"),
+        (["1"], False, "no"),
+    ],
+)
+async def test_thread_list_unknown_parent_withdraws_even_with_known_threads(
+    installation, parents, present, expected
+):
+    case = installation
+    case.server.channels.append({**deepcopy(case.server.channels[0]), "id": "6", "name": "another"})
+    known = _thread(parent="6")
+    case.server.threads.append(known)
+    first = await _fresh(case)
+    assert case.driver._projections[fake.GUILD].channels["5"][:2] == (11, "6")
+    payload = {
+        "guild_id": G,
+        "threads": [deepcopy(known)] if present else [],
+        "members": [],
+    }
+    if parents is not None:
+        payload["channel_ids"] = parents
+    await _assert_effect(case, first, "THREAD_LIST_SYNC", payload, expected)
+
+
+@pytest.mark.parametrize(
+    ("case_name", "expected"),
+    [
+        ("reply", "yes"),
+        ("interaction", "yes"),
+        ("resolved_archive", "yes"),
+        ("audit_type", "yes"),
+        ("audit_channel_missing", "unknown"),
+        ("audit_role_missing", "unknown"),
+        ("audit_topic", "no"),
+        ("integration_null_role", "no"),
+        ("audit_null_actor", "no"),
+    ],
+)
+async def test_stricter_classifier_results_drive_worker_invalidation(
+    installation, case_name, expected
+):
+    case = installation
+    case.server.threads.append(_thread())
+    first = await _fresh(case)
+    reported = _message(1, fake.FRIEND)
+    name, payload = {
+        "reply": (
+            "MESSAGE_CREATE",
+            {
+                "guild_id": G,
+                "id": "903",
+                "channel_id": "1",
+                "referenced_message": reported,
             },
-        },
-    )
-    await case.applied()
-    assert (await case.evidence()).certification == first.certification
-    changed = fake.VIEW_BIT | fake.READ_BIT | (32 ^ initial)
-    case.dispatch(
-        "GUILD_ROLE_UPDATE",
-        {
-            "guild_id": str(fake.GUILD),
-            "role": {"id": str(fake.FRIEND), "permissions": str(changed)},
-        },
-    )
-
-    async def withdrawn_or_applied():
-        return case.driver.processed >= case.handle.issued - 1 and not case.driver._projections
-
-    await case.wait_for(withdrawn_or_applied)
-    assert (await case.withdrawn()).certification == first.certification, (
-        "changing Manage Server withdraws the existing proof"
-    )
-    case.server.roles[fake.FRIEND] = changed
-    second = await case.confirm(await case.publish(await case.take()))
-    assert second.certification > first.certification
-
-
-@pytest.mark.parametrize("archived", [True, False], ids=["archived", "active"])
-async def test_unprojected_archived_thread_pauses_until_fresh_publication(installation, archived):
-    case = installation
-    first = await case.confirm(await case.publish(await case.take()))
-    case.dispatch(
-        "THREAD_UPDATE",
-        {
-            "guild_id": str(fake.GUILD),
-            "id": "9",
-            "parent_id": "1",
-            "type": 11,
-            "thread_metadata": {"archived": archived},
-        },
-    )
-    await case.applied()
-    if archived:
-        assert case.driver._projections == {}, (
-            "an unprojected archived public thread pauses signed evidence"
-        )
-        assert (await case.withdrawn()).certification == first.certification
-        assert (
-            await case.confirm(await case.publish(await case.take()))
-        ).certification > first.certification
-    else:
-        assert (await case.evidence()).confirmed_at == first.confirmed_at, (
-            "an otherwise compatible active thread is harmless"
-        )
-
-
-@pytest.mark.parametrize("parents", [["99"], ["1", "99"], ["8"], ["3"], []])
-async def test_thread_list_unknown_parent_withdraws_even_with_known_threads(installation, parents):
-    case = installation
-    first = await case.confirm(await case.publish(await case.take()))
-    case.dispatch(
-        "THREAD_LIST_SYNC",
-        {
-            "guild_id": str(fake.GUILD),
-            "channel_ids": parents,
-            "threads": [],
-            "members": [],
-        },
-    )
-    await case.applied()
-    if parents:
-        assert case.driver._projections == {}, (
-            "every unknown or invalid parent withdraws the scoped proof"
-        )
-        assert (await case.withdrawn()).certification == first.certification
-    else:
-        assert (await case.evidence()).confirmed_at == first.confirmed_at, (
-            "empty explicit coverage changes nothing"
-        )
+        ),
+        "interaction": ("INTERACTION_CREATE", _interaction(message=reported)),
+        "resolved_archive": _nested("resolved_message", _thread(archived=True)),
+        "audit_type": (
+            "GUILD_AUDIT_LOG_ENTRY_CREATE",
+            _audit(11, "1", ("type", 0, 5)),
+        ),
+        "audit_channel_missing": (
+            "GUILD_AUDIT_LOG_ENTRY_CREATE",
+            _audit(11, "1"),
+        ),
+        "audit_role_missing": (
+            "GUILD_AUDIT_LOG_ENTRY_CREATE",
+            _audit(31, str(fake.CORE)),
+        ),
+        "audit_topic": (
+            "GUILD_AUDIT_LOG_ENTRY_CREATE",
+            {**_audit(11, "1", ("topic", "old", "new")), "user_id": "11"},
+        ),
+        "integration_null_role": (
+            "INTEGRATION_UPDATE",
+            {"id": "20", "guild_id": G, "role_id": None},
+        ),
+        "audit_null_actor": (
+            "GUILD_AUDIT_LOG_ENTRY_CREATE",
+            _audit(11, "1", ("topic", "old", "new")),
+        ),
+    }[case_name]
+    await _assert_effect(case, first, name, payload, expected)
 
 
 async def test_ticket_callback_identity_and_abandonment(installation, monkeypatch):
@@ -851,31 +1217,119 @@ async def test_ticket_callback_identity_and_abandonment(installation, monkeypatc
     assert case.driver._projections == {}, "an unmatched ticket supplies no projection"
 
 
-async def test_failed_eligibility_refresh_withdraws_active_proof(installation, monkeypatch):
+async def test_duplicate_parsed_notice_clears_the_entire_take(installation):
     case = installation
-    first = await case.confirm(await case.publish(await case.take()))
-    actual = proof.SignedProof._eligible
+    ticket = await case.take()
+    await _settled(case)
+    for _ in range(2):
+        case.handle._offer("parsed", fake.GUILD, TENANT, ticket)
+    await _settled(case)
+    guild = case.driver._guilds[TENANT]
+    assert (guild.taken, guild.parsed) == (None, False)
 
-    async def timeout_on_allocation(driver, *args):
-        if driver._phase == "allocate":
+
+@pytest.mark.parametrize(
+    ("defect", "expected", "wait"),
+    [
+        ("off", ("ineligible", "spaces_not_on"), 5.0),
+        ("shadow", ("ineligible", "spaces_not_on"), 5.0),
+        ("unreadable", ("policy", "unreadable"), 5.0),
+        ("checkout", ("database", "eligibility"), 1.0),
+        ("engine_checkout", ("database", "eligibility"), 1.0),
+        ("policy", ("database", "eligibility"), 1.0),
+        ("feature", ("database", "eligibility"), 1.0),
+        ("timeout", ("timeout", "eligibility"), 1.0),
+    ],
+)
+async def test_failed_eligibility_refresh_withdraws_active_proof(
+    installation, monkeypatch, defect, expected, wait
+):
+    case = installation
+    first = await _fresh(case)
+    guild = case.driver._guilds[TENANT]
+    refusals = _record_refusals(monkeypatch)
+    original_policy = proof.load_access_policy_and_revision
+    original_feature = proof.spaces_on
+    original_sessions = case.driver.sessions
+
+    async def failing_policy(session, *, tenant_id):
+        if defect == "unreadable":
+            raise proof.AccessPolicyUnreadable(tenant_id=tenant_id)
+        raise ConnectionError
+
+    async def failing_feature(session, tenant_id):
+        if defect == "timeout":
             raise TimeoutError
-        return await actual(driver, *args)
+        raise ConnectionError
 
-    monkeypatch.setattr(proof.SignedProof, "_eligible", timeout_on_allocation)
+    def checkout_failure(*args, **kwargs):
+        if case.driver._phase == "allocate":
+            raise ConnectionError
+        return original_sessions(*args, **kwargs)
+
+    def fail_checkout(connection, record, proxy):
+        if case.driver._phase == "allocate":
+            raise ConnectionError
+
+    if defect in ("off", "shadow"):
+        await case.switch(defect)
+    elif defect == "checkout":
+        monkeypatch.setattr(case.driver, "sessions", checkout_failure)
+    elif defect == "engine_checkout":
+        event.listen(
+            original_sessions.kw["bind"].sync_engine,
+            "checkout",
+            fail_checkout,
+            once=True,
+        )
+    elif defect in ("policy", "unreadable"):
+        monkeypatch.setattr(proof, "load_access_policy_and_revision", failing_policy)
+    else:
+        monkeypatch.setattr(proof, "spaces_on", failing_feature)
+
     case.handle.writers_changed(
         TENANT, replace(case.handle.writers[TENANT], raw_active=1, raw_version=1)
     )
-    await case.advance(3)
-    await case.advance(2)
+    await case.step_to(5)
 
-    async def refresh_finished():
-        return case.driver._guilds[TENANT].last_refusal == ("timeout", "eligibility", None)
+    async def failed():
+        return any(item[:3] == ("allocate", *expected) for item in refusals)
 
-    await case.wait_for(refresh_finished)
-    assert case.driver._projections == {}, (
-        "an eligibility timeout withdraws the acknowledged projection"
-    )
+    await case.wait_for(failed)
     assert (await case.withdrawn()).certification == first.certification
+    await _settled(case)
+    assert guild.proof is None
+    assert guild.roles is None
+    assert guild.offered is None and guild.refresh_due == proof._NEVER
+    assert guild.allocate_due == 5.0 + wait
+    assert not case.driver._projections
+
+    monkeypatch.setattr(case.driver, "sessions", original_sessions)
+    monkeypatch.setattr(proof, "load_access_policy_and_revision", original_policy)
+    monkeypatch.setattr(proof, "spaces_on", original_feature)
+    if defect in ("off", "shadow"):
+        await case.switch("on")
+
+    before_sql = len(case.sql)
+    before_allocations = _allocation_count(case)
+    deadline = guild.allocate_due
+    for n in range(3):
+        case.dispatch("MESSAGE_CREATE", _message(n, fake.CORE))
+        case.handle._emit_report()
+        await _settled(case)
+        assert guild.allocate_due == deadline
+        assert len(case.sql) == before_sql
+
+    await case.step_to(deadline - 0.125)
+    case.dispatch("MESSAGE_CREATE", _message(10, fake.CORE))
+    await _settled(case)
+    assert len(case.sql) == before_sql
+    assert _allocation_count(case) == before_allocations
+    await case.step_to(deadline)
+    await _settled(case)
+    assert _allocation_count(case) == before_allocations + 1
+    assert guild.offered is not None
+    assert guild.proof is None
 
 
 async def test_frozen_clock_never_moves_during_commit_or_lock_wait(installation):
@@ -977,6 +1431,82 @@ async def test_owner_replacement_cannot_renew_old_publication(installation):
     )
 
 
+async def test_owner_reacquisition_requires_a_new_scan(installation):
+    case = installation
+    handle = case.handle
+    guild = case.driver._guilds[TENANT]
+    first = await _fresh(case)
+    old = await case.take()
+    await _settled(case)
+    old_epoch = guild.epoch
+    old_socket = handle.socket_epoch
+    owner = handle.owner_key
+
+    handle.ownership_probe_failed()
+    handle.ownership_discarding()
+    await _settled(case)
+    assert guild.proof is None
+    assert guild.taken is None
+    assert (await case.withdrawn()).certification == first.certification
+
+    acquired = case.started + timedelta(seconds=1)
+    async with case.sessions.begin() as session:
+        await session.execute(
+            text("""
+                UPDATE discord_gateway_lease SET acquired_at=:acquired
+                WHERE id=1 AND holder_owner_key=:owner
+            """),
+            {"acquired": acquired, "owner": owner},
+        )
+
+    await case.step_to(2)
+    handle.verified_owner_key = owner
+    handle._emit_report()
+    await _settled(case)
+    assert case.driver._owner_key is None
+    assert handle.take_ready_allocation(fake.GUILD, TENANT) is None
+
+    bot = handle.bot
+    handle.gateway_changed(replace(handle.gateway_state, connected=False))
+    socket = DiscordWebSocket(_SocketTransport(), loop=asyncio.get_running_loop())
+    socket.shard_id = 0
+    bot._connection._update_references(socket)
+    bot.ws = socket
+    socket.log_receive(json.dumps({"op": 0, "t": "RESUMED", "s": 2, "d": {}}))
+    handle.gateway_changed(
+        replace(
+            handle.gateway_state,
+            connected=True,
+            leased=True,
+            hook_current=True,
+            socket_epoch=handle.socket_epoch,
+        )
+    )
+    handle.ownership_restored()
+    await _settled(case)
+    assert handle.owner_key == owner
+    assert handle.socket_epoch > old_socket
+    assert guild.epoch > old_epoch
+    assert guild.proof is None
+    assert guild.taken is None
+    assert not case.driver._projections
+
+    before = len(case.sql)
+    await case.publish(old)
+    await _settled(case)
+    assert (await case.evidence()).confirmed_at is None
+    assert not any("REPEATABLE READ" in sql for sql in case.sql[before:])
+
+    ticket = await case.take()
+    assert ticket.allocation.owner_key == owner
+    assert ticket.allocation.socket_epoch == handle.socket_epoch
+    assert ticket.allocation.S > acquired  # noqa: SIM300 -- the allocation's S is the subject
+    assert ticket.allocation.k > first.certification
+    second = await _installed(case, await case.publish(ticket))
+    assert second.certification == ticket.allocation.k
+    assert second.generation > first.generation
+
+
 @pytest.mark.parametrize("protected", ["DISCOVERABLE", "PREVIEW_ENABLED"])
 async def test_restriction_transitions_withdraw_and_recover(installation, monkeypatch, protected):
     case = installation
@@ -1015,6 +1545,196 @@ async def test_restriction_transitions_withdraw_and_recover(installation, monkey
     assert (await case.evidence()).confirmed_at == first.confirmed_at, (
         "a room certified as unknown stays excluded, so a later known value needs no withdrawal"
     )
+
+
+@pytest.mark.parametrize(
+    "crossing",
+    [
+        "unknown_room",
+        "unknown_category",
+        "excluded_parent",
+        "excluded_category",
+        "unknown_thread",
+        "same_role",
+        "same_member",
+        "thread_inventory",
+        "profile",
+        "harmless",
+        "unrelated",
+    ],
+)
+async def test_replacement_scan_cannot_borrow_its_predecessors_no(
+    installation, monkeypatch, crossing
+):
+    case = installation
+    room = case.server.channels[0]
+    category = case.server.channels[-1]
+    thread = _thread()
+    case.server.threads.append(thread)
+    if crossing == "unknown_room":
+        room["nsfw"] = None
+    elif crossing == "unknown_category":
+        category["nsfw"] = None
+    elif crossing == "excluded_parent":
+        room["nsfw"] = True
+    elif crossing == "excluded_category":
+        category["nsfw"] = True
+    elif crossing == "unknown_thread":
+        thread["nsfw"] = True
+
+    first = await _fresh(case)
+    await _settled(case)
+    guild = case.driver._guilds[TENANT]
+    predecessor = guild.proof
+    projection = case.driver._projections[fake.GUILD]
+    epoch = guild.epoch
+    room["nsfw"] = False
+    category["nsfw"] = False
+    thread["nsfw"] = False
+    if crossing == "thread_inventory":
+        case.server.threads.append(_thread("9"))
+
+    ticket = await case.take()
+    await _settled(case)
+    unused = guild.offered
+    assert unused is not None
+    grants = []
+    actual = proof.grant
+
+    async def record(session, **kwargs):
+        grants.append(kwargs["sample"].certification)
+        return await actual(session, **kwargs)
+
+    monkeypatch.setattr(proof, "grant", record)
+    protected = crossing not in ("harmless", "unrelated")
+
+    async def receive():
+        if crossing == "unknown_room":
+            name, payload = "CHANNEL_UPDATE", dict(room, guild_id=G, nsfw=True)
+        elif crossing == "unknown_category":
+            name, payload = "CHANNEL_UPDATE", dict(category, guild_id=G, nsfw=True)
+        elif crossing in ("excluded_parent", "excluded_category", "unknown_thread"):
+            name, payload = "THREAD_UPDATE", dict(thread, guild_id=G, nsfw=True)
+        elif crossing == "same_role":
+            name, payload = "GUILD_ROLE_UPDATE", _role_update(fake.VIEW_BIT | fake.READ_BIT)
+        elif crossing == "same_member":
+            name, payload = "MESSAGE_CREATE", _message(1, fake.CORE)
+        elif crossing == "thread_inventory":
+            name, payload = (
+                "THREAD_LIST_SYNC",
+                {
+                    "guild_id": G,
+                    "channel_ids": ["1"],
+                    "threads": [deepcopy(thread)],
+                    "members": [],
+                },
+            )
+        elif crossing == "profile":
+            name, payload = (
+                "PRESENCE_UPDATE",
+                {
+                    "guild_id": G,
+                    "user": {"id": "99", "bot": True},
+                },
+            )
+        elif crossing == "unrelated":
+            name, payload = "MESSAGE_CREATE", dict(_message(1, fake.FRIEND), guild_id="4999")
+        else:
+            name, payload = "TYPING_START", _typing()
+
+        if crossing != "unrelated":
+            _frame_effect(case, name, payload, "no")
+        else:
+            case.dispatch(name, payload)
+        await _settled(case)
+        assert guild.proof is predecessor
+        assert case.driver._projections[fake.GUILD] is projection
+        assert guild.epoch == epoch
+        assert guild.offered is unused
+        assert guild.withdraw_through is None
+        assert (await case.evidence()).certification == first.certification
+        if protected:
+            assert guild.taken is None and not guild.parsed
+            case.dispatch("TYPING_START", _typing())
+            await _settled(case)
+            assert guild.taken is None
+        else:
+            assert guild.taken is not None and guild.taken.ticket is ticket
+
+    generation = await case.publish(ticket, before_commit=receive)
+    await _settled(case)
+    assert guild.publication.generation == generation
+    if protected:
+        assert grants == []
+        assert guild.candidate is None
+        assert not case.driver._projections
+        assert (await case.withdrawn()).certification == first.certification
+        assert TENANT not in case.handle.inbox._reservations
+        fresh = await _fresh(case)
+        assert fresh.generation == generation + 1
+        assert grants == [fresh.certification]
+    else:
+        second = await _installed(case, generation)
+        assert grants == [ticket.allocation.k]
+        assert second.certification == ticket.allocation.k
+
+
+def test_profile_ignored_by_predecessor_can_contradict_replacement():
+    old = CertifiedProjection(
+        "4000",
+        "10",
+        "40",
+        {"4000": 0},
+        {"10": (False, ()), "40": (True, ())},
+        {},
+        ScanFacts({}, {}, {}, frozenset(), 0, ()),
+    )
+    new = replace(old, members={**old.members, "99": (False, ())})
+    frame = json.dumps(
+        {
+            "op": 0,
+            "s": 2,
+            "t": "PRESENCE_UPDATE",
+            "d": {"guild_id": G, "user": {"id": "99", "bot": True}},
+        }
+    )
+    assert proof.classify_frame(frame, {fake.GUILD: old}) == (proof.EventEffect(fake.GUILD, "no"),)
+    assert proof.classify_frame(frame, {fake.GUILD: new}) == (
+        proof.EventEffect(fake.GUILD, "unknown"),
+    )
+    assert proof.classify_frame(frame, {}) == (proof.EventEffect(fake.GUILD, "unknown"),)
+
+
+async def test_replacement_crossed_before_parse_cannot_be_restored(installation, monkeypatch):
+    case = installation
+    case.server.channels[0]["nsfw"] = None
+    first = await _fresh(case)
+    guild = case.driver._guilds[TENANT]
+    ticket = await case.take()
+    await _settled(case)
+    assert guild.taken is not None and not guild.parsed
+    grants = []
+    actual = proof.grant
+
+    async def record(session, **kwargs):
+        grants.append(kwargs["sample"].certification)
+        return await actual(session, **kwargs)
+
+    monkeypatch.setattr(proof, "grant", record)
+    for value in (True, False):
+        case.dispatch(
+            "CHANNEL_UPDATE",
+            {**case.server.channels[0], "guild_id": G, "nsfw": value},
+        )
+    await _settled(case)
+    assert guild.taken is None and not guild.parsed
+    assert guild.proof is not None
+
+    case.server.channels[0]["nsfw"] = False
+    await case.publish(ticket)
+    await _settled(case)
+    assert grants == []
+    assert (await case.withdrawn()).certification == first.certification
 
 
 @pytest.mark.parametrize("boundary", ["report", "statement", "acknowledgement"])
@@ -1205,6 +1925,209 @@ async def test_mirror_transition_arithmetic_rejects_impossible_reports(before, a
         driver._watchdog_handle.cancel()
 
 
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"raw_due": True},
+        {"raw_active": 1},
+        {"retirement_due": True},
+        {"retirement_active": 1},
+        {"closure_due": True},
+        {"closure_active": 1},
+        {"raw_version": -1},
+        {"ordinary_version": -1},
+        {"raw_due": 1, "raw_version": 1},
+        {"closure_due": 0, "ordinary_version": 1},
+    ],
+)
+async def test_inconsistent_writer_report_latches_loss(installation, changes):
+    case = installation
+    first = await _fresh(case)
+    case.handle.writers_changed(TENANT, replace(case.handle.writers[TENANT], **changes))
+    assert (await case.withdrawn()).certification == first.certification
+    assert case.handle.inbox.lost
+    assert case.driver._lost
+    assert not case.driver._projections
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["retirement_due", "retirement_active", "closure_due", "closure_active"],
+)
+async def test_writer_versions_cover_entry_exit_pop_and_uncertainty(installation, field):
+    case = installation
+    handle = case.handle
+    guild = case.driver._guilds[TENANT]
+    first = await _fresh(case)
+    await _settled(case)
+    before = _allocation_count(case)
+    assert before == 2
+
+    def writer(**changes):
+        handle.writers_changed(TENANT, replace(handle.writers[TENANT], **changes))
+
+    epoch = guild.epoch
+    writer(raw_version=1, raw_due=True)
+    await _settled(case)
+    assert not guild.quiet
+    assert guild.epoch == epoch
+    writer(raw_version=2, raw_due=False)
+    await _settled(case)
+    assert guild.quiet and guild.epoch == epoch
+
+    writer(raw_version=3, raw_due=True)
+    writer(raw_version=4, raw_due=False, raw_active=1)
+    await _settled(case)
+    assert not guild.quiet and guild.epoch == epoch
+    writer(raw_version=5, raw_active=0)
+    await _settled(case)
+    assert guild.quiet and guild.proof is not None
+    assert _allocation_count(case) == before
+
+    value = True if field.endswith("_due") else 1
+    writer(ordinary_version=1, **{field: value})
+    await _settled(case)
+    assert not guild.quiet
+    assert guild.epoch == epoch + 1
+    assert guild.offered is None
+    assert (await case.withdrawn()).certification == first.certification
+    assert _allocation_count(case) == before
+
+    for _ in range(3):
+        handle._emit_report()
+        await _settled(case)
+        assert guild.epoch == epoch + 1
+        assert _allocation_count(case) == before
+
+    if field == "retirement_due":
+        writer(ordinary_version=2, retirement_due=False, retirement_active=1)
+        await _settled(case)
+        writer(ordinary_version=3, retirement_due=True, retirement_active=0)
+        await _settled(case)
+        pending_epoch = guild.epoch
+        for _ in range(3):
+            handle._emit_report()
+            await _settled(case)
+        assert guild.epoch == pending_epoch
+        assert _allocation_count(case) == before
+
+    await case.step_to(6)
+    await _settled(case)
+    assert _allocation_count(case) == before
+
+    writer(
+        ordinary_version=handle.writers[TENANT].ordinary_version + 1,
+        retirement_due=False,
+        retirement_active=0,
+        closure_due=False,
+        closure_active=0,
+    )
+    await _settled(case)
+    assert guild.quiet
+    assert _allocation_count(case) == before + 1
+
+    second = await _fresh(case)
+    await _settled(case)
+    assert second.certification > first.certification
+    prior = _allocation_count(case)
+    epoch = guild.epoch
+    handle.writers[TENANT] = replace(
+        handle.writers[TENANT],
+        ordinary_version=handle.writers[TENANT].ordinary_version + 2,
+    )
+    handle._emit_report()
+    await _settled(case)
+    assert guild.epoch == epoch + 1
+    assert (await case.withdrawn()).certification == second.certification
+    assert _allocation_count(case) == prior + 1
+
+    third = await _fresh(case)
+    handle.invalidate(TENANT, "commit_uncertain")
+    await _settled(case)
+    assert guild.proof is None
+    assert (await case.withdrawn()).certification == third.certification
+
+
+@pytest.mark.parametrize("work", ["reload", "late_overlay", "skip", "cancel"])
+async def test_any_mirror_entry_withdraws_until_fresh_qualification(installation, work):
+    case = installation
+    handle = case.handle
+    guild = case.driver._guilds[TENANT]
+    first = await _fresh(case)
+    old = await case.take()
+    await _settled(case)
+    before = _allocation_count(case)
+    epoch = guild.epoch
+
+    handle.mirror_started(TENANT)
+    await _settled(case)
+    assert guild.epoch == epoch + 1
+    assert guild.writers.mirror_active == 1
+    assert guild.proof is None and guild.taken is None
+    assert not case.driver._projections
+    assert (await case.withdrawn()).certification == first.certification
+
+    members = {
+        member["user"]["id"]: MemberState(False, tuple(member["roles"]))
+        for member in case.server.members
+        if not member["user"]["bot"]
+    }
+    if work in ("reload", "late_overlay"):
+        async with case.sessions.begin() as session:
+            await replace_members(
+                session,
+                tenant_id=TENANT,
+                members=members,
+                workspace_name="example",
+                now=case.started,
+            )
+    if work == "late_overlay":
+        async with case.sessions.begin() as session:
+            await apply_changes(
+                session,
+                tenant_id=TENANT,
+                changes={"20": MemberState(False, (str(fake.CORE),))},
+                now=case.started,
+            )
+        await _settled(case)
+        assert guild.writers.mirror_active == 1
+
+    await case.publish(old)
+    await _settled(case)
+    assert (await case.evidence()).confirmed_at is None
+    assert _allocation_count(case) == before
+
+    ok = work in ("reload", "late_overlay")
+    handle.mirror_finished(TENANT, ok=ok, is_reload=True)
+    await _settled(case)
+    assert guild.writers.mirror_active == 0
+    assert guild.writers.mirror_version == 2
+    assert guild.proof is None
+    assert _allocation_count(case) == before + 1
+    if not ok:
+        assert guild.epoch > epoch + 1
+
+    if work == "late_overlay":
+        await case.publish(await case.take())
+        await _settled(case)
+        assert (await case.evidence()).confirmed_at is None
+        handle.mirror_started(TENANT)
+        async with case.sessions.begin() as session:
+            await apply_changes(
+                session,
+                tenant_id=TENANT,
+                changes={"20": members["20"]},
+                now=case.started,
+            )
+        handle.mirror_finished(TENANT, ok=True, is_reload=False)
+        await _settled(case)
+        assert guild.proof is None
+
+    fresh = await _fresh(case)
+    assert fresh.certification > first.certification
+    assert fresh.generation > first.generation
+
+
 async def test_primary_regression_ends_all_intervals(installation):
     case = installation
     first = await case.confirm(await case.publish(await case.take()))
@@ -1232,6 +2155,27 @@ def test_cutoff_completion_preserves_a_higher_pending_number():
     assert (guild.withdraw_through, guild.withdraw_due) == (None, proof._NEVER)
 
 
+async def test_higher_submitted_loss_interrupts_only_the_lower_withdrawal_wait(installation):
+    case = installation
+    first = await _fresh(case)
+    current = case.driver._guilds[TENANT]
+    detached = proof._Guild(
+        fake.GUILD,
+        TENANT,
+        submitted=first.certification + 1,
+        withdraw_through=first.certification,
+        withdraw_due=9.0,
+        allocate_due=12.0,
+    )
+    driver = proof.SignedProof(case.driver.config, case.handle.inbox, case.driver.sessions)
+    driver._retire(detached, "writer", "commit_uncertain")
+    assert detached.withdraw_through == first.certification + 1
+    assert detached.withdraw_due == 0.0
+    assert detached.allocate_due == 12.0
+    assert detached.submitted is None
+    assert current.proof is not None
+
+
 @pytest.mark.parametrize(
     ("defect", "refusal"),
     [
@@ -1243,10 +2187,11 @@ def test_cutoff_completion_preserves_a_higher_pending_number():
         ("off", ("ineligible", "spaces_not_on")),
         ("shadow", ("ineligible", "spaces_not_on")),
         ("roles", ("ineligible", "internal_roles_empty")),
+        ("unreadable", ("policy", "unreadable")),
     ],
 )
 async def test_only_matching_active_on_tenant_qualifies(
-    db_clean, db_committing_engine, defect, refusal
+    db_clean, db_committing_engine, monkeypatch, defect, refusal
 ):
     require_owned_sessionmaker(db_committing_engine)
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
@@ -1279,6 +2224,12 @@ async def test_only_matching_active_on_tenant_qualifies(
             )
         if defect == "archived":
             await set_provision_status(sessions, tenant_id=TENANT, archive=True)
+    if defect == "unreadable":
+
+        async def unreadable(session, *, tenant_id):
+            raise proof.AccessPolicyUnreadable(tenant_id=tenant_id)
+
+        monkeypatch.setattr(proof, "load_access_policy_and_revision", unreadable)
     handle = ActiveHandle(7)
     driver = proof.SignedProof(
         worker.WorkerConfig("", (), True, 7), handle.bind(asyncio.get_running_loop()), sessions
@@ -1587,6 +2538,108 @@ async def test_sample_failure_after_eligibility_preserves_valid_offer(installati
     row = await case.evidence()
     assert row.certification == first.certification and row.confirmed_at is not None
     assert (await case.take()).allocation is offer.allocation, "the still-valid offer remains"
+
+
+@pytest.mark.parametrize("order", ["take_then_fail", "fail_then_take"])
+async def test_taken_offer_cannot_bypass_sampling_retry(installation, monkeypatch, order):
+    case = installation
+    guild = case.driver._guilds[TENANT]
+    original = case.offers[-1]
+    actual_sample = proof.sample
+    calls = []
+    gate = PhaseGate()
+    refusals = _record_refusals(monkeypatch)
+
+    async def fail_once(session, **kwargs):
+        calls.append(case.clock.now)
+        if len(calls) == 1:
+            if order == "take_then_fail":
+                await gate.hold()
+            raise ConnectionError
+        return await actual_sample(session, **kwargs)
+
+    monkeypatch.setattr(proof, "sample", fail_once)
+    await case.step_to(4)
+    if order == "take_then_fail":
+        ticket = await case.take()
+        try:
+            await gate.wait()
+            await case.advance(1)
+        finally:
+            gate.release()
+    else:
+        await case.step_to(5)
+
+    async def failed():
+        return ("allocate", "database", "sampling", "ConnectionError") in refusals
+
+    await case.wait_for(failed)
+    await _settled(case)
+    if order == "fail_then_take":
+        assert guild.offered is original
+        ticket = await case.take()
+        await _settled(case)
+    assert ticket.allocation is original.allocation
+    assert guild.offered is None
+    assert guild.refresh_due == proof._NEVER
+    assert guild.allocate_due == 6.0
+    assert calls == ([4.0] if order == "take_then_fail" else [5.0])
+
+    before = len(case.sql)
+    case.dispatch("MESSAGE_CREATE", _message(1, fake.CORE))
+    await _settled(case)
+    await case.step_to(5.875)
+    await _settled(case)
+    assert len(calls) == 1
+    assert len(case.sql) == before
+    await case.step_to(6)
+    await _settled(case)
+    assert calls[-1] == 6.0 and len(calls) == 2
+    assert guild.offered is not None
+    assert guild.allocate_due == 0.0
+    assert guild.refresh_due == 11.0
+
+
+async def test_withdrawal_precedes_allocation_wait_and_keeps_its_own_retry(
+    installation, monkeypatch
+):
+    case = installation
+    first = await _fresh(case)
+    guild = case.driver._guilds[TENANT]
+    actual = proof.withdraw
+    calls = []
+
+    async def fail_once(session, *, tenant_id, certification):
+        calls.append((case.clock.now, certification))
+        if len(calls) == 1:
+            raise ConnectionError
+        return await actual(session, tenant_id=tenant_id, certification=certification)
+
+    monkeypatch.setattr(proof, "withdraw", fail_once)
+    await case.switch("off")
+    await case.step_to(5)
+    await _settled(case)
+    assert calls == [(5.0, first.certification)]
+    assert guild.allocate_due == 10.0
+    assert guild.withdraw_due == 6.0
+    assert guild.withdraw_through == first.certification
+
+    case.handle.ownership_probe_failed()
+    case.handle.invalidate(TENANT, "commit_uncertain")
+    case.dispatch("MESSAGE_CREATE", _message(1, fake.CORE))
+    await case.step_to(5.875)
+    await _settled(case)
+    assert calls == [(5.0, first.certification)]
+    assert guild.withdraw_due == 6.0
+    assert guild.allocate_due == 10.0
+
+    await case.step_to(6)
+    assert (await case.withdrawn()).certification == first.certification
+    await _settled(case)
+    assert calls == [(5.0, first.certification), (6.0, first.certification)]
+    assert guild.withdraw_through is None
+    assert guild.withdraw_due == proof._NEVER
+    assert guild.allocate_due == 10.0
 
 
 async def test_all_active_notice_kinds_have_defined_payloads(installation, monkeypatch):
@@ -2026,6 +3079,92 @@ async def test_late_raw_insert_and_room_closure_refuse(installation, monkeypatch
 
     await case.wait_for(refused)
     assert await case.evidence() is None, "a late write after publication refuses the grant"
+
+
+async def test_committed_mirror_change_inside_snapshot_crosses_comparison(
+    installation, monkeypatch
+):
+    case = installation
+    gate = PhaseGate()
+    actual_rows = proof.list_channel_facts
+    actual_matches = proof.mirror_matches
+    actual_grant = proof.grant
+    observations = []
+    grants = []
+
+    async def held(session, **kwargs):
+        rows = await actual_rows(session, **kwargs)
+        await gate.hold()
+        observations.append(
+            await session.scalar(
+                text("""
+                    SELECT role_ids FROM workspace_members
+                    WHERE tenant_id=:tenant AND platform_user_id='20'
+                """),
+                {"tenant": TENANT},
+            )
+        )
+        return rows
+
+    async def matches(session, tenant, members):
+        result = await actual_matches(session, tenant, members)
+        observations.append(result)
+        return result
+
+    async def record(session, **kwargs):
+        grants.append(kwargs["sample"].certification)
+        return await actual_grant(session, **kwargs)
+
+    monkeypatch.setattr(proof, "list_channel_facts", held)
+    monkeypatch.setattr(proof, "mirror_matches", matches)
+    monkeypatch.setattr(proof, "grant", record)
+    await case.publish(await case.take())
+    try:
+        await gate.wait()
+        case.handle.mirror_started(TENANT)
+        async with case.sessions.begin() as session:
+            await apply_changes(
+                session,
+                tenant_id=TENANT,
+                changes={"20": MemberState(False, (str(fake.CORE),))},
+                now=case.started,
+            )
+        case.handle.mirror_finished(TENANT, ok=True, is_reload=False)
+        async with case.sessions() as session:
+            changed = await session.scalar(
+                text("""
+                    SELECT role_ids FROM workspace_members
+                    WHERE tenant_id=:tenant AND platform_user_id='20'
+                """),
+                {"tenant": TENANT},
+            )
+        assert tuple(changed) == (str(fake.CORE),)
+    finally:
+        gate.release()
+
+    await _settled(case)
+    assert tuple(observations[0]) == (str(fake.FRIEND),)
+    assert len(observations) == 1
+    assert grants == []
+    assert await case.evidence() is None
+
+
+async def test_ticketless_untracked_publication_does_not_expand_writer_scope(installation):
+    case = installation
+    first = await _fresh(case)
+    other = 4999
+    tenant = tenant_of(other)
+    case.handle._offer(
+        "published",
+        other,
+        tenant,
+        worker.Publication(1, False, ROLES, None, None, None),
+    )
+    case.handle._emit_report()
+    await _settled(case)
+    assert tenant not in case.driver._guilds
+    assert not case.driver._lost
+    assert (await case.evidence()).certification == first.certification
 
 
 async def test_startup_mirror_overlap_misses_no_ordinary_work(installation):
