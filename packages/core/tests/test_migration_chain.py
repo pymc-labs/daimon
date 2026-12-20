@@ -196,6 +196,7 @@ AFTER_MERGE_COLUMNS = {
     ("turn_origins", "door_release_revision"),
     ("turn_origins", "direct_mention_user_id"),
     ("turn_origins", "door_release_evidence"),
+    ("turn_origins", "private_answer_withheld"),
     ("mcp_tokens", "client"),
     ("thread_model_settings", "provider"),
     ("thread_model_settings", "effort"),

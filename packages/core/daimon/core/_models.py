@@ -3237,6 +3237,10 @@ class TurnOrigin(Base):
         deferred=True,
         deferred_raiseload=True,
     )
+    private_answer_withheld: Mapped[bool | None] = mapped_column(
+        deferred=True,
+        deferred_raiseload=True,
+    )
 
 
 class AgentHelper(Base):
