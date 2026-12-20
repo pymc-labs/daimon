@@ -161,6 +161,9 @@ class SignedInbox:
         self._requested_report = 0
         self._wake_sent = 0
         self._wake_seen: int = 0
+        self._failed_wake_request = -1
+        self._report_required_after = base_issued - 1
+        self._applied_report = (base_issued, 0)
 
         self._notices: deque[SignedNotice] | None = deque()
         self._admitted = self._released = 0
@@ -233,13 +236,37 @@ class SignedInbox:
             try:
                 self._gateway_loop.call_soon_threadsafe(self._service_wake)
             except BaseException:
+                # Service may already have captured this request before scheduling failed.
+                self._failed_wake_request = self._requested_report
                 self._wake_sent -= 1
                 raise
         return self._requested_report
 
     def _service_wake(self) -> None:
         self._wake_seen = self._wake_sent
-        self._service()
+        try:
+            self._service()
+        except BaseException:
+            self.lost = True
+            raise
+
+    def require_fresh_report(self) -> None:
+        """Record a service interruption on the gateway after its last issued notice."""
+        self._report_required_after = self.head().issued
+
+    def report_applied(self, n: int, report: Report) -> None:
+        """Acknowledge a healthy report after the worker applies its numbered notice."""
+        self._applied_report = (n, report.request)
+
+    def _transfer_allowed(self, head: Head, now: float) -> bool:
+        applied, request = self._applied_report
+        return (
+            self._available(head)
+            and applied > self._report_required_after
+            and request > self._failed_wake_request
+            and _within_age(now, head.gateway_at, SIGNED_MAX_GAP_S)
+            and _within_age(now, self.worker_at, SIGNED_MAX_GAP_S)
+        )
 
     def take(self, G: int, t: UUID, n: int, now: float) -> Claim | None:
         head = self.head()
@@ -248,15 +275,13 @@ class SignedInbox:
         try:
             ready = self._ready.get(t)
             if (
-                not self._available(head)
+                not self._transfer_allowed(head, now)
                 or ready is None
                 or ready.clearing
                 or ready.guild != G
                 or t in self._claims
                 or ready.offered.allocation.t != t
                 or ready.offered.allocation.socket_epoch != head.socket_epoch
-                or not _within_age(now, head.gateway_at, SIGNED_MAX_GAP_S)
-                or not _within_age(now, self.worker_at, SIGNED_MAX_GAP_S)
                 or not _within_age(now, ready.offered.sampled_at, SIGNED_SCAN_S)
             ):
                 return None
@@ -306,11 +331,12 @@ class SignedInbox:
             self._mailbox_lock.release()
 
     def reserve_scan(self, ticket: ScanTicket) -> bool:
+        now = self.clock()
         head = self.head()
         if not self._mailbox_lock.acquire(blocking=False):
             return False
         try:
-            if not self._available(head):
+            if not self._transfer_allowed(head, now):
                 return False
             self._prune_releases()
             t = ticket.tenant_id
@@ -516,14 +542,17 @@ class SignedWorker:
                 self._info("discord.signed.stopped")
 
     async def _run_runner(self, sessions: Sessions) -> None:
-        if self.inbox.stopped:
-            return
         try:
-            await self.runner(self.config, self.inbox, sessions)
-        except asyncio.CancelledError:
+            if not self.inbox.stopped:
+                await self.runner(self.config, self.inbox, sessions)
+        except asyncio.CancelledError as error:
+            if not self.inbox.stopped:
+                self._fail("service", error)
             raise
         except BaseException as error:
             self._fail("service", error)
+        finally:
+            self.inbox.stop()
 
     def _callback_failed(
         self, loop: asyncio.AbstractEventLoop, context: Mapping[str, object]

@@ -9,6 +9,7 @@ import sys
 import threading
 from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 from daimon.adapters.discord import signed_worker as worker
@@ -59,6 +60,7 @@ class GatewayCallbacks:
         self.immediate = []
         self.periodic = []
         self.fail_wake = False
+        self.fail_rearm = False
 
     def call_soon_threadsafe(self, callback):
         if self.fail_wake:
@@ -68,6 +70,8 @@ class GatewayCallbacks:
         return handle
 
     def call_later(self, delay, callback):
+        if self.fail_rearm:
+            raise RuntimeError("rearm rejected")
         handle = asyncio.TimerHandle(delay, callback, (), asyncio.get_running_loop())
         self.periodic.append(handle)
         return handle
@@ -122,23 +126,32 @@ async def test_failed_launch_and_engine_start_never_delay_gateway(active, config
     daemon = ObservedWorker(config, inbox, runner=Probe())
     daemon.start()
     assert (daemon.started, daemon.failed, daemon.exited) == (False, True, True), "launch failed"
+    with pytest.raises(RuntimeError, match="unavailable"):
+        inbox.request_report()
     await ws.received_message(FRAME)
+    assert handle.lost_through == handle.issued and parsed == [2], (
+        "launch failure refuses intake while its gateway parses"
+    )
     daemon.stop()
 
     monkeypatch.setattr(worker._thread, "start_new_thread", launch)
     other = ActiveHandle(OWNER, clock=Clock(), guilds=())
+    second_bot, second_ws, second_parsed = await connect(other)
     second = other.bind(asyncio.get_running_loop())
     daemon = ObservedWorker(config, second, runner=Probe(), engine_factory=fail_engine)
     try:
         daemon.start()
-        await ws.received_message(FRAME)
         await wait_thread(daemon)
+        await second_ws.received_message(FRAME)
         assert (daemon.started, daemon.failed) == (True, True), "engine failure is terminal"
-        assert parsed == [2, 2], "gateway parsing continues independently of launch and engine"
+        assert other.lost_through == other.issued and second_parsed == [2], (
+            "engine failure refuses intake while its own gateway parses"
+        )
     finally:
         other.stop()
         daemon.stop()
         await wait_thread(daemon)
+        await second_bot.close()
 
 
 async def test_worker_requires_a_runner_and_runs_it_once(active, config, factory):
@@ -158,6 +171,8 @@ async def test_worker_requires_a_runner_and_runs_it_once(active, config, factory
     assert seen_config is config and seen_inbox is inbox, "runner gets the exact handoff"
     assert sessions.kw["bind"] is probe.engine, "runner gets the worker-created session factory"
     assert not daemon.failed, "probe should run successfully"
+    with pytest.raises(RuntimeError, match="unavailable"):
+        inbox.request_report()
 
 
 async def test_worker_owns_loop_engine_and_only_one_checkout(
@@ -237,6 +252,7 @@ async def test_hostname_and_blocked_resolution_do_not_hold_process_exit(
             "blocked-resolution",
         ],
         capture_output=True,
+        cwd=Path(__file__).resolve().parents[4],
         text=True,
         timeout=8,
         check=False,
@@ -342,6 +358,7 @@ async def test_fifo_bounds_include_popped_and_oversize_frames(active, limit):
 
 async def test_scan_reservations_bound_all_retained_bundles(active):
     _, inbox, *_ = active
+    inbox.worker_at = 0.0
     tickets = [ScanTicket(n, n, tenant_of(n), offered(guild=n).allocation) for n in range(1, 6)]
     for ticket in tickets[:4]:
         assert inbox.reserve_scan(ticket), "four different tenants fit"
@@ -363,18 +380,20 @@ async def test_scan_reservations_bound_all_retained_bundles(active):
 
 async def test_take_never_waits_for_mailbox_or_reuses_a_ticket(active):
     handle, inbox, _, _, _, _, _ = active
-    drain(inbox)
+    probe = Probe()
+    probe.drain(inbox)
     inbox.worker_at = 0.0
     assert inbox.put_ready(GUILD, offered()), "offer is ready"
     with inbox._mailbox_lock:
         assert handle.take_ready_allocation(GUILD, TENANT) is None, "lock miss is ordinary-only"
     ticket = handle.take_ready_allocation(GUILD, TENANT)
     assert ticket is not None and ticket.n == 3, "take consumes one receipt and one exact offer"
-    take = inbox.pop()
-    assert take is not None and take.payload.ticket is ticket, "claim carried by numbered handoff"
-    claim = take.payload
+    claim = inbox._claims[TENANT]
+    assert claim.ticket is ticket, "the mailbox holds the exact claim"
+    handle._emit_report()
     with inbox._mailbox_lock:
-        assert inbox.accept_claim(claim) is None, "a contended claim must be retried"
+        probe.drain(inbox)
+        assert probe.processed == 2, "a contended take keeps the applied prefix unchanged"
     assert not inbox.accept_claim(replace(claim)), "an identical copy is not the claim"
     assert inbox.put_ready(GUILD, offered(certification=2)), (
         "replacement is separate from pending claim"
@@ -382,10 +401,14 @@ async def test_take_never_waits_for_mailbox_or_reuses_a_ticket(active):
     assert handle.take_ready_allocation(GUILD, TENANT) is None, (
         "pending claim prevents a second take"
     )
-    assert inbox.accept_claim(claim) is True, "exact claim accepted once"
+    probe.drain(inbox)
+    assert probe.processed == 4, "retry accepts the take before applying the later report"
     assert inbox.accept_claim(claim) is False, "claim cannot be reused"
     with inbox._mailbox_lock:
         inbox.clear_ready(TENANT)
+    assert handle.take_ready_allocation(GUILD, TENANT) is None, (
+        "deferred clear refuses the old offer"
+    )
     assert inbox.put_ready(GUILD, offered(certification=3)), "install after delayed clear"
     ticket = handle.take_ready_allocation(GUILD, TENANT)
     assert ticket is not None and ticket.allocation.k == 3, (
@@ -447,6 +470,8 @@ async def test_failed_handoff_and_missing_number_latch_loss(active, monkeypatch,
     assert probe.processed == 2, "loss cannot advance the acknowledged prefix"
     handle._emit_report()
     assert not inbox.put_ready(GUILD, offered()), "later service cannot repair loss"
+    with pytest.raises(RuntimeError, match="unavailable"):
+        inbox.request_report()
 
 
 async def test_head_ahead_of_enqueue_cannot_confirm(active, monkeypatch):
@@ -466,26 +491,62 @@ async def test_head_ahead_of_enqueue_cannot_confirm(active, monkeypatch):
     assert probe.prefix_complete(inbox) and probe.processed == 3, "application closes the prefix"
 
 
-async def test_post_clock_report_is_numbered_and_fresh(active):
+@pytest.mark.parametrize(
+    ("failure", "failed_request", "retry", "coalesced", "applied"),
+    [("wake", 1, 2, 3, 3), ("rearm", 0, 1, 2, 4)],
+)
+async def test_post_clock_report_is_numbered_and_fresh(
+    active, failure, failed_request, retry, coalesced, applied
+):
     handle, inbox, _, callbacks, *_ = active
     probe = Probe()
     probe.drain(inbox)
-    callbacks.fail_wake = True
-    with pytest.raises(RuntimeError, match="wake rejected"):
-        inbox.request_report()
-    assert inbox.requested_report == 1, "failed scheduling preserves the requested number"
-    assert not probe.report_received(inbox, 1), "empty FIFO does not acknowledge the failed wake"
-    callbacks.fail_wake = False
-    assert (inbox.request_report(), inbox.request_report()) == (2, 3), "requests increase"
+    inbox.worker_at = 0.0
+    assert inbox.put_ready(GUILD, offered()), "the allocation is ready before the failure"
+    scan = ScanTicket(1, GUILD, TENANT, offered().allocation)
+
+    def assert_transfers_refused():
+        assert handle.take_ready_allocation(GUILD, TENANT) is None, "take requires fresh service"
+        assert not inbox.reserve_scan(scan), "reservation requires fresh service"
+
+    if failure == "wake":
+        callbacks.fail_wake = True
+        with pytest.raises(RuntimeError, match="wake rejected"):
+            inbox.request_report()
+        callbacks.fail_wake = False
+        assert not probe.report_received(inbox, 1), (
+            "empty FIFO does not acknowledge the failed wake"
+        )
+    else:
+        callbacks.fail_rearm = True
+        callbacks.periodic.pop().cancel()
+        with pytest.raises(RuntimeError, match="rearm rejected"):
+            handle._tick()
+        probe.drain(inbox)
+    assert inbox.requested_report == failed_request, "scheduling failure preserves the request"
+    assert_transfers_refused()
+    assert (inbox.request_report(), inbox.request_report()) == (retry, coalesced), (
+        "requests increase"
+    )
     assert len(callbacks.immediate) == 1, "multiple requests coalesce"
-    assert not probe.report_received(inbox, 3), "scheduling does not acknowledge a report"
+    assert_transfers_refused()
     callbacks.service()
-    assert not probe.report_received(inbox, 3), "the report still needs numbered application"
+    assert_transfers_refused()
     probe.drain(inbox)
-    assert probe.processed == 3 and probe.report_received(inbox, 3), "current echo applied"
-    assert len(callbacks.periodic) == 1, "immediate service never rearms periodic service"
+    assert probe.processed == applied and probe.report_received(inbox, coalesced), (
+        "current echo applied"
+    )
+    assert handle.take_ready_allocation(GUILD, TENANT) is not None, "applied service reopens takes"
+    assert inbox.reserve_scan(scan), "applied service reopens reservations"
+    assert len(callbacks.periodic) == (1 if failure == "wake" else 0), (
+        "immediate service never rearms periodic service"
+    )
     handle.stop()
-    assert callbacks.periodic[0].cancelled(), "stop cancels the periodic timer"
+    assert all(timer.cancelled() for timer in callbacks.periodic), "stop cancels the periodic timer"
+    assert handle.lost_through == 0, "a non-full inbox admits the numbered stop"
+    assert drain(inbox)[-1].kind == "stop", "the numbered stop is available to the consumer"
+    with pytest.raises(RuntimeError, match="unavailable"):
+        inbox.request_report()
 
 
 async def test_service_request_racing_callback_entry_gets_a_later_report(active):
@@ -548,6 +609,16 @@ async def test_zero_is_a_valid_initialized_service_clock(active):
     assert inbox.head().gateway_at == 0.0, "zero is a valid gateway baseline"
     assert inbox.put_ready(GUILD, offered()), "offer installed"
     assert handle.take_ready_allocation(GUILD, TENANT) is None, "worker has not serviced yet"
+    clock.now = 5.0
+    inbox.worker_at = 5.0
+    assert handle.take_ready_allocation(GUILD, TENANT) is None, (
+        "gateway age alone reaches its limit"
+    )
+    handle._emit_report()
+    inbox.worker_at = 0.0
+    assert handle.take_ready_allocation(GUILD, TENANT) is None, "worker age alone reaches its limit"
+    clock.now = 0.0
+    handle.gateway_at = 0.0
     inbox.worker_at = 0.0
     assert handle.take_ready_allocation(GUILD, TENANT) is not None, "both zero baselines count"
     drain(inbox)
@@ -561,31 +632,52 @@ async def test_zero_is_a_valid_initialized_service_clock(active):
         ), "only a valid new reading can be reported"
 
 
-async def test_stop_wins_with_full_inbox_and_stalled_cleanup(active, config, factory, monkeypatch):
+@pytest.mark.parametrize("phase", ["runner", "disposal"])
+async def test_stop_wins_with_full_inbox_and_stalled_cleanup(
+    active, config, factory, monkeypatch, phase
+):
     handle, inbox, _, _, bot, ws, parsed = active
     monkeypatch.setattr(worker, "SIGNED_PENDING", 2)
-    probe = Probe()
+    probe = Probe(pause="classify" if phase == "runner" else None)
+    assert inbox.put_ready(GUILD, offered()), "a ready allocation survives until the barrier"
 
     def build(config, timeout):
         engine = factory(config, timeout)
-        event.listen(engine.sync_engine, "engine_disposed", lambda *_: probe.pause_here())
+        if phase == "disposal":
+            event.listen(engine.sync_engine, "engine_disposed", lambda *_: probe.pause_here())
         return engine
 
     await ws.received_message(FRAME)
     daemon = ObservedWorker(config, inbox, runner=probe, engine_factory=build)
     daemon.start()
-    assert await asyncio.to_thread(probe.entered.wait, 2), "worker reached disposal"
     try:
+        assert await asyncio.to_thread(probe.entered.wait, 2), "worker reached the selected barrier"
+        if phase == "disposal":
+            assert not handle.stopped and not daemon.exited, (
+                "cleanup has begun before explicit stop"
+            )
+            assert handle.take_ready_allocation(GUILD, TENANT) is None, (
+                "disposal refuses a ready allocation"
+            )
+            ticket = ScanTicket(1, GUILD, TENANT, offered().allocation)
+            assert not inbox.reserve_scan(ticket), "disposal refuses a scan reservation"
         await ws.received_message(FRAME)
-        await ws.received_message(FRAME)
+        if phase == "runner":
+            assert handle.lost_through == 0 and handle.issued == 4, (
+                "a paused runner can reach exact capacity"
+            )
+        else:
+            assert handle.lost_through == 4, "disposal refuses a frame before explicit stop"
         handle.stop()
-        assert handle.lost_through == handle.issued, "full queue cannot admit the numbered stop"
+        assert handle.lost_through == handle.issued, (
+            "a full or closed inbox refuses the numbered stop"
+        )
         daemon.stop()
         assert inbox.stopped and not daemon.exited, "independent stop does not join cleanup"
         assert not inbox.put_ready(GUILD, offered()), "stop forbids new positive transfers"
         await ws.received_message(FRAME)
         await bot.close()
-        assert parsed == [2, 2, 2, 2], "gateway parsed and closed with cleanup still blocked"
+        assert parsed == [2, 2, 2], "gateway parsed and closed while the daemon was paused"
     finally:
         probe.release.set()
         await wait_thread(daemon)
@@ -615,9 +707,9 @@ async def test_worker_logs_contain_only_closed_fields(active, config, factory, m
     daemon.start()
     await wait_thread(daemon)
     assert daemon.failed, "failure was captured"
-    relevant = [row for row in records if row[0] == "discord.signed.worker_failed"]
-    assert relevant == [
-        ("discord.signed.worker_failed", {"phase": "service", "err_type": "ProbeDeath"})
+    assert records == [
+        ("discord.signed.started", {}),
+        ("discord.signed.worker_failed", {"phase": "service", "err_type": "ProbeDeath"}),
     ], "only closed fields survive a failure with a secret message"
     assert "secret-fixture-key" not in repr(daemon.config), "config suppresses credentials"
 

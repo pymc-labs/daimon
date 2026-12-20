@@ -105,8 +105,12 @@ class ActiveHandle(SignedObservationHandle):
         if not self.stopped:
             self._emit_report()
             if not self.stopped:
-                assert self._loop is not None
-                self._timer = self._loop.call_later(worker.SIGNED_WATCHDOG_S, self._tick)
+                assert self._loop is not None and self.inbox is not None
+                try:
+                    self._timer = self._loop.call_later(worker.SIGNED_WATCHDOG_S, self._tick)
+                except BaseException:
+                    self.inbox.require_fresh_report()
+                    raise
 
     def _emit_report(self) -> None:
         inbox = self.inbox
@@ -142,6 +146,8 @@ class ActiveHandle(SignedObservationHandle):
         )
 
     def _invalid_clock(self) -> None:
+        assert self.inbox is not None
+        self.inbox.require_fresh_report()
         self._offer("invalidate", None, None, "elapsed_invalid")
 
     def ownership_probe_failed(self) -> None:
@@ -411,6 +417,7 @@ class Probe:
         self.backend_pid: int | None = None
         self.engine = None
         self.processed: int | None = None
+        self._pending_take: SignedNotice | None = None
         self.report_request: int | None = None
         self.effects: tuple[EventEffect, ...] | None = None
         self.executor_rejected = False
@@ -422,7 +429,8 @@ class Probe:
     def drain(self, inbox: worker.SignedInbox) -> None:
         if self.processed is None:
             self.processed = inbox.base_issued
-        while (notice := inbox.pop()) is not None:
+        while (notice := self._pending_take or inbox.pop()) is not None:
+            self._pending_take = None
             try:
                 if inbox.lost or inbox.stopped:
                     continue
@@ -436,12 +444,21 @@ class Probe:
                             raise ProbeDeath("secret-frame-payload")
                     assert isinstance(notice.payload, str)
                     self.effects = classify_frame(notice.payload, {})
-                elif notice.kind == "report":
+                elif notice.kind == "take":
+                    assert isinstance(notice.payload, worker.Claim)
+                    accepted = inbox.accept_claim(notice.payload)
+                    if accepted is None:
+                        self._pending_take = notice
+                        return
+                    assert accepted, "the notice must carry the exact claim"
+                self.processed = notice.n
+                if notice.kind == "report":
                     assert isinstance(notice.payload, worker.Report)
                     self.report_request = notice.payload.request
-                self.processed = notice.n
+                    inbox.report_applied(notice.n, notice.payload)
             finally:
-                inbox.released(notice)
+                if self._pending_take is None:
+                    inbox.released(notice)
 
     def prefix_complete(self, inbox: worker.SignedInbox) -> bool:
         return not inbox.lost and not inbox.stopped and self.processed == inbox.head().issued
