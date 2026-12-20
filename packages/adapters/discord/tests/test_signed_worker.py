@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import socket
 import subprocess
 import sys
@@ -40,6 +41,53 @@ from .signed_support import (
 TENANT = tenant_of(GUILD)
 SAMPLED = datetime(2026, 1, 1, tzinfo=UTC)
 ROLES = (("10",), (), ())
+
+
+async def test_frozen_then_dead_worker_leaves_gateway_work_and_release_unchanged():
+    root = Path(__file__).resolve().parents[4]
+    child = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "pytest",
+        "-q",
+        "-s",
+        "-n0",
+        "-p",
+        "no:cacheprovider",
+        "tests/simulated/signed_worker_case.py::test_signed_worker_case",
+        cwd=root,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+    try:
+        async with asyncio.timeout(45):
+            output, _ = await child.communicate()
+    except TimeoutError:
+        child.kill()
+        await child.communicate()
+        pytest.fail("the simulator did not exit normally with its blocked daemon")
+
+    lines = output.decode().splitlines()
+    assert child.returncode == 0, (
+        "offline cases failed: "
+        + "\n".join(line for line in lines if line.startswith(("FAILED ", "ERROR ", "E ")))[-1500:]
+    )
+    results = [
+        json.loads(line.split("SIGNED_WORKER_CASE ", 1)[1])
+        for line in lines
+        if "SIGNED_WORKER_CASE " in line
+    ]
+    assert [item["mode"] for item in results] == ["discard", "recoverable", "fatal", "permanent"], (
+        "each child case actually reached its final assertion and clean shutdown"
+    )
+    baseline, *active = results
+    for result in active:
+        for field in ("http", "ordinary", "owner_sql", "answers", "publications"):
+            assert result[field] == baseline[field], (
+                f"ordinary {field} matches the discard run during {result['mode']}"
+            )
+        assert result["peak"] == 1, "the active proof runner uses one signed checkout at a time"
+        assert result["signed_statements"] > 0, "the acceptance case runs the real proof store"
 
 
 def offered(*, guild=GUILD, certification=1, sampled_at=0.0, socket_epoch=1, **binding):
@@ -493,7 +541,7 @@ async def test_head_ahead_of_enqueue_cannot_confirm(active, monkeypatch):
 
 @pytest.mark.parametrize(
     ("failure", "failed_request", "retry", "coalesced", "applied"),
-    [("wake", 1, 2, 3, 3), ("rearm", 0, 1, 2, 4)],
+    [("wake", 1, 2, 3, 3), ("rearm", 0, 1, 2, 5)],
 )
 async def test_post_clock_report_is_numbered_and_fresh(
     active, failure, failed_request, retry, coalesced, applied

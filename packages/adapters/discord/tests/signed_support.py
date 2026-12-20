@@ -7,6 +7,7 @@ import math
 import threading
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -25,9 +26,10 @@ from daimon.adapters.discord.signed_events import (
     install_signed_observer,
     signed_hook_current,
 )
-from daimon.testing.db import require_owned_sessionmaker
+from daimon.testing.db import build_test_engine, require_owned_sessionmaker
 from discord.gateway import DiscordWebSocket
-from sqlalchemy import text
+from sqlalchemy import event, text
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 if TYPE_CHECKING:
     from daimon.adapters.discord.audience_rest import GuildSnapshot, ParsedScan
@@ -110,6 +112,9 @@ class ActiveHandle(SignedObservationHandle):
                     self._timer = self._loop.call_later(worker.SIGNED_WATCHDOG_S, self._tick)
                 except BaseException:
                     self.inbox.require_fresh_report()
+                    guard_observation(
+                        self, lambda: self._offer("invalidate", None, None, "wake_failed")
+                    )
                     raise
 
     def _emit_report(self) -> None:
@@ -368,7 +373,9 @@ class _SocketTransport:
         self.closed = True
 
 
-async def connect(handle: ActiveHandle) -> tuple[discord.Client, DiscordWebSocket, list[int]]:
+async def connect(
+    handle: ActiveHandle, *, bot_user_id: str = BOT
+) -> tuple[discord.Client, DiscordWebSocket, list[int]]:
     bot = discord.Client(intents=discord.Intents.all())
     await bot._async_setup_hook()
     ws = DiscordWebSocket(_SocketTransport(), loop=asyncio.get_running_loop())
@@ -386,7 +393,7 @@ async def connect(handle: ActiveHandle) -> tuple[discord.Client, DiscordWebSocke
         connected=True,
         leased=True,
         members_intent=True,
-        bot_user_id=BOT,
+        bot_user_id=bot_user_id,
         hook_current=True,
         socket_epoch=handle.socket_epoch,
     )
@@ -508,3 +515,61 @@ async def wait_thread(daemon: ObservedWorker) -> None:
     assert await asyncio.to_thread(daemon.done.wait, 3) and daemon.exited, (
         "worker reached terminal exit"
     )
+
+
+class PrimaryClock:
+    """A worker-only database clock in the test's own schema, moved by its control engine."""
+
+    origin = datetime(2020, 1, 1, tzinfo=UTC)
+
+    def __init__(self, schema: str, control: AsyncEngine) -> None:
+        self.schema = schema
+        self.control = control
+
+    async def install(self) -> datetime:
+        require_owned_sessionmaker(self.control)
+        async with self.control.begin() as conn:
+            # The schema outlives one case, so a later case reuses both objects.
+            await conn.execute(
+                text(f"""
+                    CREATE SEQUENCE IF NOT EXISTS "{self.schema}".signed_test_clock
+                    AS bigint MINVALUE 1 START WITH 1 CACHE 1
+                """)
+            )
+            await conn.execute(
+                text(f"""
+                    CREATE OR REPLACE FUNCTION "{self.schema}".clock_timestamp()
+                    RETURNS timestamptz LANGUAGE sql VOLATILE AS $$
+                        SELECT TIMESTAMPTZ '2020-01-01 00:00:00+00'
+                             + last_value * INTERVAL '1 microsecond'
+                        FROM "{self.schema}".signed_test_clock
+                    $$
+                """)
+            )
+            now = await conn.scalar(text("SELECT pg_catalog.clock_timestamp()"))
+        start = now + timedelta(seconds=1)
+        await self.set(start)
+        return start
+
+    async def set(self, stamp: datetime) -> None:
+        elapsed = stamp - self.origin
+        ticks = (elapsed.days * 86400 + elapsed.seconds) * 1000000 + elapsed.microseconds
+        async with self.control.begin() as conn:
+            await conn.execute(
+                text(f"""SELECT setval('"{self.schema}".signed_test_clock', :ticks)"""),
+                {"ticks": ticks},
+            )
+
+    def engine(self, config: worker.WorkerConfig, timeout_s: float) -> AsyncEngine:
+        engine = build_test_engine(
+            config.url, self.schema, pool_size=1, max_overflow=3, pool_timeout=timeout_s
+        )
+        require_owned_sessionmaker(engine)
+
+        @event.listens_for(engine.sync_engine, "do_connect")
+        def inject_clock(dialect, connection_record, args, params):
+            server_settings = dict(params["server_settings"])
+            server_settings["search_path"] = f"{self.schema}, pg_catalog, public"
+            params["server_settings"] = server_settings
+
+        return engine
