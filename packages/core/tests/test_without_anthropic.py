@@ -220,7 +220,9 @@ async def test_fork_archive_and_purge_without_anthropic(
     with pytest.raises(ProviderError):
         await SelfHostedAgents(db_session_factory).resolve(scope, "helper")
 
-    result = await purge_account(sm=db_session_factory, account_id=member.id, anthropic=client)
+    result = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=member.id, anthropic=client
+    )
     assert result.db.accounts == 1, f"the account purge finishes with no Anthropic key: {result}"
     assert calls.requests == [], f"no Anthropic request on a keyless install: {calls.requests}"
 

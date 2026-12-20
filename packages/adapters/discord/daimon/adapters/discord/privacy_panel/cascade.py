@@ -18,7 +18,11 @@ import discord
 
 
 def build_cascade_preview_container(
-    preview: PurgePreview, *, bot_display_name: str = "daimon", providers: tuple[str, ...] = ()
+    preview: PurgePreview,
+    *,
+    bot_display_name: str = "daimon",
+    providers: tuple[str, ...] = (),
+    scope: tuple[str, ...] | None = None,
 ) -> discord.ui.Container[discord.ui.LayoutView]:
     """V2 container for the cascade delete preview; its header says it is irreversible.
 
@@ -56,12 +60,14 @@ def build_cascade_preview_container(
         "",
         "-# you'll type your username to confirm on the next step",
     ]
+    if scope is None:
+        scope = delete_scope_lines(bot_display_name, providers)
     container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container(
         layout.header(
             "🗑 Confirm delete",
             subtext="**irreversible** — re-onboarding starts from scratch",
         ),
-        discord.ui.TextDisplay("\n\n".join(delete_scope_lines(bot_display_name, providers))),
+        discord.ui.TextDisplay("\n\n".join(scope)),
         layout.hairline(),
         discord.ui.TextDisplay("\n".join(body_rows)),
     )
@@ -73,16 +79,19 @@ class CascadePreviewView(discord.ui.LayoutView):
         self,
         *,
         runtime: DiscordRuntime,
+        tenant_id: uuid.UUID,
         account_id: uuid.UUID,
         allowed_user_id: int,
         user_name: str,
         preview: PurgePreview,
+        scope: tuple[str, ...],
         monitored: bool = False,
         providers: tuple[str, ...] = (),
     ) -> None:
         super().__init__(timeout=600)
         self.providers = providers
         self.runtime = runtime
+        self.tenant_id = tenant_id
         self.account_id = account_id
         self.allowed_user_id = allowed_user_id
         self.user_name = user_name
@@ -111,7 +120,7 @@ class CascadePreviewView(discord.ui.LayoutView):
             else "daimon"
         )
         container = build_cascade_preview_container(
-            preview, bot_display_name=bot_display_name, providers=providers
+            preview, bot_display_name=bot_display_name, providers=providers, scope=scope
         )
         container.add_item(layout.hairline())
         container.add_item(action_row)
@@ -124,7 +133,9 @@ class CascadePreviewView(discord.ui.LayoutView):
         await interaction.response.send_modal(
             DeleteConfirmModal(
                 runtime=self.runtime,
+                tenant_id=self.tenant_id,
                 account_id=self.account_id,
+                allowed_user_id=self.allowed_user_id,
                 user_name=self.user_name,
             )
         )
@@ -135,6 +146,7 @@ class CascadePreviewView(discord.ui.LayoutView):
 
         new_view = PrivacyPanelView(
             runtime=self.runtime,
+            tenant_id=self.tenant_id,
             account_id=self.account_id,
             allowed_user_id=self.allowed_user_id,
             user_name=self.user_name,

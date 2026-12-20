@@ -303,7 +303,11 @@ async def test_erasing_an_account_removes_its_ties_and_those_held_for_its_chat_i
     )
     await db_session.flush()
     preview = await collect_purge_preview(sm=db_session_factory, account_id=account.id)
-    report = (await purge_account(sm=db_session_factory, account_id=account.id)).db
+    report = (
+        await purge_account(
+            doors=(), confirmation=None, sm=db_session_factory, account_id=account.id
+        )
+    ).db
     assert (preview.account_external_ids.count, preview.pending_identity_links.count) == (1, 1)
     assert (report.account_external_ids, report.pending_identity_links) == (1, 1)
     assert (

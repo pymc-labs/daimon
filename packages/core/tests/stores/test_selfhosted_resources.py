@@ -500,7 +500,7 @@ async def test_account_erasure_serializes_resource_writes(
         return await agents.create(authorized, agent_spec(), key="concurrent")
 
     async def erase():
-        return await purge_account(sm=sessions, account_id=account.id)
+        return await purge_account(doors=(), confirmation=None, sm=sessions, account_id=account.id)
 
     first = asyncio.create_task(erase() if purge_first else write())
     second = None

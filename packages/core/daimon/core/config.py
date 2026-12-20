@@ -2642,6 +2642,13 @@ class DoorSettings(BaseModel):
         return frozenset(warnings)
 
 
+def valid_door_workspace(value: object) -> bool:
+    return (
+        type(value) is str
+        and re.fullmatch(r"(?:discord|slack|teams):[^\s\x00-\x1f\x7f-\x9f]+", value) is not None
+    )
+
+
 class DoorServer(SignedIdentityServer):
     """A signed receiver reserved by name and excluded from ordinary selection."""
 
@@ -2675,11 +2682,9 @@ class DoorServer(SignedIdentityServer):
         if len(values) != 1:
             raise ValueError("invalid door workspace")
         (workspace,) = values
-        if type(workspace) is not str or not re.fullmatch(
-            r"(?:discord|slack|teams):[^\s\x00-\x1f\x7f-\x9f]+", workspace
-        ):
+        if not valid_door_workspace(workspace):
             raise ValueError("invalid door workspace")
-        return frozenset((workspace,))
+        return frozenset((cast("str", workspace),))
 
     @model_validator(mode="after")
     def _reserved(self) -> DoorServer:
@@ -2731,7 +2736,9 @@ class McpIdentitySettings(BaseModel):
     requests, `personal_claims` covers reads from a person's own coding
     tools, and `private_answers` covers comparison with what the asker
     can read privately. Each takes true or false and defaults to false.
-    These declarations alone enable no requests.
+    With `erasure` enabled, deleting an account records a request for the receiver.
+    Removing a linked identity preserves work for eventual account deletion.
+    The scheduler authorizes delivery separately against the original declaration.
     """
 
     # The key is a secret: a validation error must not echo it.

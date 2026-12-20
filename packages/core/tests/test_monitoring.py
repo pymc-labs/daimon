@@ -484,7 +484,9 @@ async def test_account_erasure_previews_and_deletes_the_persons_rows(
     assert await _ask(db_session_factory, tenant.id, second.id, turn_ref="b")
 
     preview = await collect_purge_preview(sm=db_session_factory, account_id=first.id)
-    report = await purge_account(sm=db_session_factory, account_id=first.id)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=first.id
+    )
 
     assert preview.monitored_events.count == 2, preview.monitored_events
     assert report.db.monitored_events == 2, report.db

@@ -557,7 +557,7 @@ async def test_a_rerun_after_the_first_admin_is_deleted_attaches_the_copy_to_the
     _downloads(monkeypatch)
     router = _skill_router(tenant.id)
     converted = await _to_daimon(db_session_factory, router, tenant.id, first.id)
-    await purge_account(sm=db_session_factory, account_id=first.id)
+    await purge_account(doors=(), confirmation=None, sm=db_session_factory, account_id=first.id)
     source = ma_agent(id="agent_ma1", name="analyst", tenant_id=tenant.id, skills=_SKILLS)
 
     copied, kept, _ = await agent_convert._copy_skills_to_record(  # pyright: ignore[reportPrivateUsage]

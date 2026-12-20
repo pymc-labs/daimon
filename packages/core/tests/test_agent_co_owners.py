@@ -345,7 +345,7 @@ async def test_erasing_a_co_owner_removes_their_row_and_erasing_the_adder_keeps_
             )
             return [(account, added_by) for account, added_by in result.all()]
 
-    await purge_account(sm=sessions, account_id=admin.id)
+    await purge_account(doors=(), confirmation=None, sm=sessions, account_id=admin.id)
     assert await rows() == [(co_owner.id, None)]
-    await purge_account(sm=sessions, account_id=co_owner.id)
+    await purge_account(doors=(), confirmation=None, sm=sessions, account_id=co_owner.id)
     assert await rows() == []

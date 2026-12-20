@@ -1039,6 +1039,19 @@ def _named(text: str) -> set[str]:
     return set(re.findall(r"`([^`]+)`", text)) & _REASONS
 
 
+def test_door_permissions_distinguish_recording_from_read_authority() -> None:
+    document = (_DOCS / "mcp-servers.md").read_text()
+    before, after = document.split("| Permission | What it covers |", 1)
+    paragraph = " ".join(before.rstrip().rsplit("\n\n", 1)[-1].split())
+    assert "Declaring them alone enables no requests." not in " ".join(document.split())
+    assert "Enabling `erasure` records applicable deletion requests." in paragraph
+    assert "Neither `personal_claims` nor `private_answers` alone authorizes a read." in paragraph
+    assert (
+        "Account deletion saves opted-in requests in its own transaction. "
+        "The scheduler authorizes delivery separately." in " ".join(after.split())
+    )
+
+
 def test_the_docs_list_every_continuation_reason_in_one_place() -> None:
     """The `wake` table lists exactly the reasons the signer accepts for a queued turn. The
     tables of queued turns on the unattended page link to it and name no reason in their

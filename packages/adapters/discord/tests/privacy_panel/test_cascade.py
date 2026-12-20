@@ -15,7 +15,7 @@ from daimon.adapters.discord.privacy_panel.cascade import (
 )
 from daimon.adapters.discord.privacy_panel.state import PurgePreviewRow
 
-from .conftest import _find_button, _make_preview, _make_runtime
+from .conftest import TENANT_ID, _find_button, _make_preview, _make_runtime
 
 
 def _text_displays(container: discord.ui.Container[discord.ui.LayoutView]) -> list[str]:
@@ -30,10 +30,12 @@ def _joined_text(container: discord.ui.Container[discord.ui.LayoutView]) -> str:
 def _make_view(**overrides: Any) -> CascadePreviewView:
     base: dict[str, Any] = {
         "runtime": _make_runtime(),
+        "tenant_id": TENANT_ID,
         "account_id": uuid.uuid4(),
         "allowed_user_id": 111,
         "user_name": "carlos",
         "preview": _make_preview(),
+        "scope": ("First scope line.", "Second scope line."),
     }
     base.update(overrides)
     return CascadePreviewView(**base)

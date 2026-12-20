@@ -457,7 +457,9 @@ async def test_erasing_an_account_clears_the_notes_it_typed_and_keeps_others(
         )
     await db_session.flush()
     preview = await collect_purge_preview(sm=db_session_factory, account_id=ana.id)
-    report = (await purge_account(sm=db_session_factory, account_id=ana.id)).db
+    report = (
+        await purge_account(doors=(), confirmation=None, sm=db_session_factory, account_id=ana.id)
+    ).db
     assert (preview.access_policy_notes.count, report.access_policy_notes) == (1, 1)
     rows = (
         await db_session.execute(

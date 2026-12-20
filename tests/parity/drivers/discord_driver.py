@@ -588,6 +588,8 @@ class DiscordDriver:
         account_id: uuid.UUID,
     ) -> AccountPurgeResult:
         return await core_purge_account(
+            doors=(),
+            confirmation=None,
             sm=sessionmaker,
             account_id=account_id,
             anthropic=build_fake_anthropic(router.dispatch),

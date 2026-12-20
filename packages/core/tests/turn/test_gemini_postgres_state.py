@@ -550,7 +550,9 @@ async def test_account_purge_previews_and_deletes_records_but_retains_financial_
         )
     preview = await collect_purge_preview(sm=sessions, account_id=UUID(scope.account_id))
     assert preview.gemini_records.count == 2, "the account row and the drained blob's tombstone"
-    result = await purge_account(sm=sessions, account_id=UUID(scope.account_id))
+    result = await purge_account(
+        doors=(), confirmation=None, sm=sessions, account_id=UUID(scope.account_id)
+    )
     assert result.db.gemini_records == preview.gemini_records.count
     async with sessions() as db:
         rows = (

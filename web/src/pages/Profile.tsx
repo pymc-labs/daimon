@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useId, useState } from "react"
+import { useNavigate } from "react-router"
 import { toast } from "sonner"
 
 import { Ago } from "@/components/common"
@@ -17,6 +18,8 @@ import { plural, shortDate } from "@/lib/format"
 import { useMe } from "@/lib/hooks"
 import { Pill } from "@/modules/agents/bits"
 import { clientName } from "@/modules/agents/setup/clients"
+import { Notice } from "@/modules/channels/shared"
+import { reset } from "@/modules/chat/turns"
 
 type AgentRef = { id: string; name: string }
 export type Profile = {
@@ -37,6 +40,8 @@ export type DeletePreview = {
   place_label: string
   display_name: string
 }
+
+export type DeleteReceipt = { ok: true; receiver_cleanup_queued: boolean }
 
 async function readDeletePreview(): Promise<DeletePreview> {
   const p = await api.get<DeletePreview>("/api/profile/delete")
@@ -105,6 +110,7 @@ function Body({ d }: { d: Profile }) {
   const unlink = useMutation({ mutationFn: (id: string) => api.del(`/api/profile/sign-ins/${id}`), onSuccess: () => done("Sign-in removed") })
   const revoke = useMutation({ mutationFn: (id: string) => api.del(`/api/profile/keys/${id}`), onSuccess: () => done("Key revoked") })
   const [deleting, setDeleting] = useState(false)
+  const [commitUncertain, setCommitUncertain] = useState(false)
   return (
     <>
       <Section title="Memory">
@@ -188,14 +194,27 @@ function Body({ d }: { d: Profile }) {
           <span className="flex-1">Review what will be deleted and what will stay.</span>
           <Button variant="destructive" size="sm" onClick={() => setDeleting(true)}>Delete my data</Button>
         </Row>
+        {commitUncertain && (
+          <Notice out={{
+            error: "I couldn't confirm whether your account was deleted. Please check with the person who runs this service before trying again.",
+            notes: [],
+          }} />
+        )}
       </Section>
-      {deleting && <DeleteDialog onClose={() => setDeleting(false)} />}
+      {deleting && <DeleteDialog
+        onClose={() => setDeleting(false)}
+        onUncertain={() => {
+          setCommitUncertain(true)
+          setDeleting(false)
+        }}
+      />}
     </>
   )
 }
 
-function DeleteDialog({ onClose }: { onClose: () => void }) {
+function DeleteDialog({ onClose, onUncertain }: { onClose: () => void; onUncertain: () => void }) {
   const qc = useQueryClient()
+  const navigate = useNavigate()
   const [typed, setTyped] = useState("")
   const opening = useId()
   const preview = useQuery({
@@ -208,24 +227,29 @@ function DeleteDialog({ onClose }: { onClose: () => void }) {
   })
   const erase = useMutation({
     mutationFn: (body: { confirm: string; account_id: string }) =>
-      api.post<{ ok: true }>("/api/profile/delete", body),
-    onSuccess: () => {
+      api.post<DeleteReceipt>("/api/profile/delete", body),
+    onSuccess: ({ receiver_cleanup_queued }) => {
       qc.clear()
-      location.assign("/signed-out")
+      reset()
+      void navigate("/signed-out", { replace: true, state: { receiver_cleanup_queued } })
     },
     onError: (error) => {
+      if (error instanceof ApiError && error.status === 503 && error.code === "delete_commit_uncertain") {
+        onUncertain()
+        return
+      }
       if (
         error instanceof ApiError &&
         error.status === 403 &&
-        error.code === "stale_delete_preview"
+        (error.code === "stale_delete_preview" || error.code === "stale_delete_confirmation")
       ) {
         onClose()
         void qc.resetQueries({ queryKey: KEY, exact: true })
         void qc.invalidateQueries({ queryKey: ["me"], exact: true })
-        toast.error(
-          "Your workspace or account changed. Nothing was deleted. " +
-          "Check your workspace and open Delete my data again.",
-        )
+        toast.error(error.code === "stale_delete_confirmation"
+          ? "I couldn't verify that this is still your account. Nothing was deleted by this request. Open Delete my data again."
+          : "Your workspace or account changed. Nothing was deleted. " +
+            "Check your workspace and open Delete my data again.")
         return
       }
       toast.error(error.message)

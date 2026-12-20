@@ -674,7 +674,13 @@ async def test_exchange_requires_committed_account_absence(
         async def no_provider_calls(session_ids):
             assert not session_ids
 
-        await purge_account(sm=sessions, account_id=ACCOUNT, delete_provider=no_provider_calls)
+        await purge_account(
+            doors=(),
+            confirmation=None,
+            sm=sessions,
+            account_id=ACCOUNT,
+            delete_provider=no_provider_calls,
+        )
     else:
         async with sessions.begin() as deleting:
             assert await accounts.delete_account(deleting, account_id=ACCOUNT) == 1
@@ -702,19 +708,33 @@ async def test_exchange_requires_committed_account_absence(
 
 async def test_signed_preview_then_erase_commits_one_step_each(
     sessions,
-    live_work,
     key,
     wire,
 ) -> None:
-    assert live_work.request_id == REQUEST
     async with sessions.begin() as session:
+        home = await make_tenant(session, workspace_id="1")
+        await make_account(session, id=ACCOUNT, tenant=home)
         tenant = await make_tenant(session, workspace_id="2")
         await make_account(session, id=OTHER_ACCOUNT, tenant=tenant)
         untouched = await erasure_work.ensure_work(session, account_id=OTHER_ACCOUNT, **ROUTE)
         other = await erasure_work.ensure_work(session, account_id=ACCOUNT, **OTHER_ROUTE)
-        assert await accounts.delete_account(session, account_id=ACCOUNT) == 1
 
     settings = _settings(_declaration(), key=key)
+    deletion = await purge_account(
+        sm=sessions, account_id=ACCOUNT, doors=settings.mcp_identity.doors, confirmation=None
+    )
+    live_work = await _pending(sessions)
+    assert live_work == ErasureWorkRow(
+        UUID("3732b570-4f02-562a-86b0-cf1b31cef65b"),
+        ACCOUNT,
+        "discord:1",
+        "records",
+        "daimon",
+        "https://records.example:443",
+        "preview",
+    )
+    assert deletion.receiver_cleanup_queued is True
+
     signer = IdentitySigner(
         key,
         door_names=settings.mcp_identity.door_names,

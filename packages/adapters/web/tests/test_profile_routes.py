@@ -13,11 +13,17 @@ from pathlib import Path
 
 import httpx
 import pytest
+from daimon.adapters.web import profile as profile_module
+from daimon.core import privacy as privacy_module
+from daimon.core import purge as purge_module
+from daimon.core._models import WebPerson
 from daimon.core.config import Settings
+from daimon.core.errors import StoreError
 from daimon.core.features.registry import BACKEND_NAMES
 from daimon.core.platform_words import WORDS
 from daimon.core.stores import (
     accounts,
+    erasure_capture,
     erasure_work,
     mcp_tokens,
     privacy_session_deletes,
@@ -45,7 +51,9 @@ from mux.profiles import (
     PERSISTENT_WORKSPACE,
     PROVIDER_LABELS,
 )
+from sqlalchemy import event, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.orm import Session
 
 from .chat_support import (
     Workspace,
@@ -79,24 +87,42 @@ class Rig:
 
     @asynccontextmanager
     async def open(
-        self, *, delete_enabled: bool = True, visitor: bool = False
+        self, *, delete_enabled: bool = True, visitor: bool = False, enrolled: bool = False
     ) -> AsyncIterator[tuple[httpx.AsyncClient, Workspace]]:
         ws = await funded_workspace(self.factory)
         if visitor:
             ws = Workspace(ws.tenant_id, await visitor_of(self.factory, ws))
-        turns = build_turns(self.factory, build_turn_router(str(ws.tenant_id)), self.tmp_path)
-        token = await signed_in(self.factory, ws.person)
+        self.turns = build_turns(self.factory, build_turn_router(str(ws.tenant_id)), self.tmp_path)
+        self.token = await signed_in(self.factory, ws.person)
+        async with self.factory() as db:
+            tenant = await tenants.get_tenant(db, ws.tenant_id)
+        assert tenant is not None
+        self.workspace = f"{tenant.platform}:{tenant.external_id}"
+        self.declaration = {
+            "name": "records",
+            "url": "https://records.example/mcp",
+            "issuer": "example",
+            "audience": "records",
+            "workspaces": [self.workspace],
+            "door": {"tools": [], "erasure": True},
+        }
+        async with self.client_for(enrolled=enrolled, delete_enabled=delete_enabled) as client:
+            yield client, ws
+
+    @asynccontextmanager
+    async def client_for(self, *, enrolled: bool, delete_enabled: bool = True):
         settings = Settings(
             _env_file=None,  # pyright: ignore[reportCallIssue]
             database={"url": "postgresql+asyncpg://u:p@h/db"},  # pyright: ignore[reportArgumentType]
+            mcp_identity={"servers": [self.declaration] if enrolled else []},
             privacy={"delete_enabled": delete_enabled},  # pyright: ignore[reportArgumentType]
         )
         async with self.web_client(
-            web_settings(), sessionmaker=self.factory, turns=turns, settings=settings
+            web_settings(), sessionmaker=self.factory, turns=self.turns, settings=settings
         ) as client:
-            client.cookies.set(_SESSION, token, domain="web.example.com")
+            client.cookies.set(_SESSION, self.token, domain="web.example.com")
             client.headers.update(_OWN)
-            yield client, ws
+            yield client
 
 
 @pytest.fixture
@@ -285,7 +311,7 @@ async def test_deleting_removes_the_person_and_ends_the_session(rig: Rig, visito
             "/api/profile/delete", json={"confirm": confirm, "account_id": preview["account_id"]}
         )
         assert done.status_code == 200, done.text
-        assert done.json() == {"ok": True}
+        assert done.json() == {"ok": True, "receiver_cleanup_queued": False}
         assert done.headers["set-cookie"].startswith(f"{_SESSION}=")
         assert "max-age=0" in done.headers["set-cookie"].lower()
         assert _SESSION not in client.cookies
@@ -340,6 +366,7 @@ async def test_web_delete_rejects_another_tabs_workspace_switch(
 
         preview = (await client.get("/api/profile/delete")).json()
         _assert_preview_identity(preview, reviewed, f"{first.platform.title()} server")
+        assert preview["scope"].count(_RECEIVER_SCOPE) == 1
         assert reviewed.workspace_name != selected.workspace_name
         assert preview["held"] == ["1 linked account", "1 web app profile"]
         assert preview["kept"] == []
@@ -393,7 +420,7 @@ async def test_web_delete_rejects_another_tabs_workspace_switch(
             headers=_OWN,
         )
         assert done.status_code == 200, done.text
-        assert done.json() == {"ok": True}
+        assert done.json() == {"ok": True, "receiver_cleanup_queued": False}
         assert done.headers["set-cookie"].startswith(f"{_SESSION}=")
         assert "max-age=0" in done.headers["set-cookie"].lower()
         assert _SESSION not in client.cookies
@@ -623,6 +650,424 @@ async def test_delete_preview_distinguishes_repeated_and_empty_names(
             response = await client.get("/api/profile/delete")
             assert response.status_code == 200, response.text
             _assert_preview_identity(response.json(), a, labels[p], workspace_name="North")
+
+
+_RECEIVER_SCOPE = (
+    "Connected servers may also have records about your account, such as sign-ins, links "
+    "and search receipts. Deletion requests to those servers may finish later. "
+    "Copied messages and files follow their original sources."
+)
+
+
+@pytest.fixture
+def committed_rig(
+    web_client: WebClientFactory, db_clean: None, db_committing_engine: AsyncEngine, tmp_path: Path
+) -> Rig:
+    return Rig(
+        async_sessionmaker(db_committing_engine, expire_on_commit=False), tmp_path, web_client
+    )
+
+
+@pytest.mark.parametrize(
+    ("enrolled", "at_post", "preserved", "queued"),
+    [
+        (False, False, False, False),
+        (False, True, False, True),
+        (True, False, False, False),
+        (True, True, False, True),
+        (False, False, True, True),
+    ],
+)
+async def test_web_delete_receipt_follows_commit_when_enrollment_changes(
+    committed_rig: Rig,
+    enrolled: bool,
+    at_post: bool,
+    preserved: bool,
+    queued: bool,
+) -> None:
+    async with committed_rig.open(enrolled=enrolled) as (client, ws):
+        if preserved:
+            async with committed_rig.factory.begin() as db:
+                await erasure_work.ensure_work(
+                    db,
+                    account_id=ws.person.account_id,
+                    workspace=committed_rig.workspace,
+                    server="records",
+                    issuer="example",
+                    origin="https://records.example:443",
+                )
+        preview_response = await client.get("/api/profile/delete")
+        assert preview_response.status_code == 200
+        preview = preview_response.json()
+        _assert_preview_identity(preview, ws.person, "Discord server")
+        assert preview["scope"].count(_RECEIVER_SCOPE) == int(enrolled or preserved)
+        async with committed_rig.client_for(enrolled=at_post) as posting:
+            done = await posting.post(
+                "/api/profile/delete",
+                json={
+                    "confirm": preview["display_name"],
+                    "account_id": preview["account_id"],
+                },
+            )
+
+            assert done.status_code == 200, done.text
+            assert done.json() == {"ok": True, "receiver_cleanup_queued": queued}
+            assert done.headers["set-cookie"].startswith(f"{_SESSION}=")
+            assert "max-age=0" in done.headers["set-cookie"].lower()
+            assert _SESSION not in posting.cookies
+        async with committed_rig.factory() as db:
+            assert not await accounts.account_exists(db, account_id=ws.person.account_id)
+            assert [
+                row.workspace
+                for row in await erasure_work.for_account(db, account_id=ws.person.account_id)
+            ] == ([committed_rig.workspace] if queued else [])
+
+
+@pytest.mark.parametrize("disappears", [False, True])
+async def test_web_delete_preview_failure_is_explicit(
+    committed_rig: Rig,
+    monkeypatch: pytest.MonkeyPatch,
+    disappears: bool,
+) -> None:
+    async with committed_rig.open(enrolled=True) as (client, ws):
+        if disappears:
+            read = privacy_module.read_only_snapshot
+
+            @asynccontextmanager
+            async def missing(sessions):
+                await purge_module.purge_account(
+                    sm=sessions, account_id=ws.person.account_id, doors=(), confirmation=None
+                )
+                async with read(sessions) as db:
+                    yield db
+
+            monkeypatch.setattr(privacy_module, "read_only_snapshot", missing)
+        else:
+
+            async def failed(*_args, **_kwargs):
+                raise StoreError("routing unavailable")
+
+            monkeypatch.setattr(erasure_capture, "routes_for_tenants", failed)
+
+        preview = await client.get("/api/profile/delete")
+        if disappears:
+            assert preview.status_code == 200, preview.text
+            _assert_preview_identity(preview.json(), ws.person, "Discord server")
+            assert preview.json()["scope"] == [
+                "This deletes Daimon's records about you and tries to delete your conversations stored at Anthropic.",
+                "Shared agents and their memory stay, and other people may keep using them.",
+            ]
+        else:
+            assert preview.status_code == 503
+            assert preview.json() == {
+                "detail": (
+                    "I couldn't check which connected servers would receive deletion requests. Please try again."
+                )
+            }
+        async with committed_rig.factory() as db:
+            assert (
+                await accounts.account_exists(db, account_id=ws.person.account_id) is not disappears
+            )
+            assert await erasure_work.for_account(db, account_id=ws.person.account_id) == ()
+
+
+@pytest.mark.parametrize(
+    ("failure", "message", "code", "committed"),
+    [
+        (
+            "recording",
+            "I couldn't save the deletion requests, so nothing was deleted. Please try again.",
+            None,
+            False,
+        ),
+        (
+            "uncertain",
+            "I couldn't confirm whether your account was deleted. Please check with the person who runs this service before trying again.",
+            "delete_commit_uncertain",
+            True,
+        ),
+        (
+            "contention",
+            "Deleting your account didn't finish, so nothing was deleted. Try again in a minute.",
+            None,
+            False,
+        ),
+    ],
+)
+async def test_web_delete_recording_and_commit_errors(
+    committed_rig: Rig,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    message: str,
+    code: str | None,
+    committed: bool,
+) -> None:
+    async with committed_rig.open(enrolled=True) as (client, ws):
+        preview = (await client.get("/api/profile/delete")).json()
+        if failure == "recording":
+
+            async def failed(*_args, **_kwargs):
+                raise StoreError("routing unavailable")
+
+            monkeypatch.setattr(erasure_capture, "routes_for_tenants", failed)
+        elif failure == "uncertain":
+            commit = AsyncSession.commit
+
+            async def lose_acknowledgement(session):
+                await commit(session)
+                raise OSError("connection lost after commit")
+
+            monkeypatch.setattr(AsyncSession, "commit", lose_acknowledgement)
+        else:
+
+            async def lock_unavailable(db, **_kwargs):
+                await db.execute(
+                    text("DO $$ BEGIN RAISE EXCEPTION 'injected' USING ERRCODE='55P03'; END $$")
+                )
+
+            monkeypatch.setattr(erasure_capture, "lock_capture_tenants", lock_unavailable)
+            monkeypatch.setattr(purge_module, "PURGE_ATTEMPTS", 1)
+
+        result = await client.post(
+            "/api/profile/delete",
+            json={
+                "confirm": preview["display_name"],
+                "account_id": preview["account_id"],
+            },
+        )
+        assert result.status_code == 503
+        assert result.json() == {"detail": message}
+        assert result.headers.get("X-Daimon-Error") == code
+        assert "set-cookie" not in result.headers
+        assert _SESSION in client.cookies
+        async with committed_rig.factory() as db:
+            assert (
+                not await accounts.account_exists(db, account_id=ws.person.account_id)
+            ) is committed
+            assert bool(await erasure_work.pending_ids(db)) is committed
+
+
+@pytest.mark.parametrize(
+    "change", ["switch", "end", "suspend", "relink", "expire", "missing-session", "missing-person"]
+)
+async def test_web_delete_uses_locked_browser_identity(
+    committed_rig: Rig,
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    sm = committed_rig.factory
+    other = await funded_workspace(sm)
+    async with committed_rig.open(enrolled=True) as (client, ws):
+        preview = (await client.get("/api/profile/delete")).json()
+        token = token_sha256(client.cookies[_SESSION])
+        async with sm.begin() as db:
+            live = await web_sessions.get_live_session_with_person(
+                db, token_sha256=token, now=datetime.now(UTC)
+            )
+            assert live is not None
+            web_session, person = live
+            if change in ("switch", "missing-session"):
+                await web_sessions.add_people(db, session_id=web_session.id, people=[other.person])
+        checked = []
+        check = purge_module.lock_current_person
+
+        async def track(db, **kwargs):
+            checked.append(kwargs["person"].id)
+            return await check(db, **kwargs)
+
+        async def change_after_auth(**kwargs):
+            async with sm.begin() as db:
+                if change in ("switch", "missing-session"):
+                    assert (
+                        await web_sessions.switch_person(
+                            db, session_id=web_session.id, tenant_id=other.tenant_id
+                        )
+                        is not None
+                    )
+                    if change == "missing-session":
+                        await web_sessions.remove_people(
+                            db, session_id=web_session.id, person_ids=[person.id]
+                        )
+                elif change == "end":
+                    await web_sessions.delete_session(db, token_sha256=token)
+                elif change == "missing-person":
+                    await db.execute(
+                        text("DELETE FROM web_people WHERE id = :id"), {"id": person.id}
+                    )
+                elif change == "suspend":
+                    await web_people.update_person(db, person_id=person.id, status="suspended")
+                elif change == "relink":
+                    await db.execute(
+                        update(WebPerson)
+                        .where(WebPerson.id == person.id)
+                        .values(
+                            account_id=other.person.account_id,
+                        )
+                    )
+            return await purge_module.purge_account(**kwargs)
+
+        def database_clock(_conn, _cursor, statement, params, _context, _executemany):
+            if change == "expire":
+                statement = statement.replace(
+                    "clock_timestamp()", f"TIMESTAMPTZ '{web_session.expires_at.isoformat()}'"
+                )
+            return statement, params
+
+        monkeypatch.setattr(profile_module, "purge_account", change_after_auth)
+        monkeypatch.setattr(purge_module, "lock_current_person", track)
+        engine = db_committing_engine.sync_engine
+        event.listen(engine, "before_cursor_execute", database_clock, retval=True)
+        try:
+            done = await client.post(
+                "/api/profile/delete",
+                json={
+                    "confirm": preview["display_name"],
+                    "account_id": preview["account_id"],
+                },
+            )
+        finally:
+            event.remove(engine, "before_cursor_execute", database_clock)
+        assert done.status_code == 403, done.text
+        assert done.json() == {"detail": "That isn't here any more."}
+        assert done.headers.get("X-Daimon-Error") == "stale_delete_confirmation"
+        assert "set-cookie" not in done.headers
+        assert checked == (
+            [] if change in ("end", "relink", "missing-session", "missing-person") else [person.id]
+        )
+        async with sm() as db:
+            assert await accounts.account_exists(db, account_id=ws.person.account_id)
+            assert await accounts.account_exists(db, account_id=other.person.account_id)
+            assert await erasure_work.for_account(db, account_id=ws.person.account_id) == ()
+
+
+async def test_browser_confirmation_locks_the_current_person(
+    committed_rig: Rig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sm = committed_rig.factory
+    checked = asyncio.Event()
+    release = asyncio.Event()
+    changing = asyncio.Event()
+    backends = {}
+    check = purge_module.lock_current_person
+    accounts_at_commit: list[int] = []
+
+    def observe_commit(session: Session) -> None:
+        if session.in_nested_transaction():
+            return
+        query = text("SELECT count(*) FROM accounts WHERE id = :id")
+        rows = session.execute(query, {"id": ws.person.account_id})
+        accounts_at_commit.append(rows.scalar_one())
+
+    async def hold_confirmation(db, **kwargs):
+        result = await check(db, **kwargs)
+        assert result is None
+        event.listen(db.sync_session, "before_commit", observe_commit)
+        backends["delete"] = await db.scalar(text("SELECT pg_backend_pid()"))
+        checked.set()
+        await release.wait()
+        return result
+
+    monkeypatch.setattr(purge_module, "lock_current_person", hold_confirmation)
+    async with committed_rig.open(enrolled=True) as (client, ws):
+        preview = (await client.get("/api/profile/delete")).json()
+
+        async def suspend():
+            await checked.wait()
+            async with sm.begin() as writer:
+                backends["writer"] = await writer.scalar(text("SELECT pg_backend_pid()"))
+                changing.set()
+                await web_people.update_person(writer, person_id=ws.person.id, status="suspended")
+
+        deletion = asyncio.create_task(
+            client.post(
+                "/api/profile/delete",
+                json={"confirm": preview["display_name"], "account_id": preview["account_id"]},
+            )
+        )
+        writer = asyncio.create_task(suspend())
+        try:
+            async with asyncio.timeout(5):
+                await changing.wait()
+                await _wait_for_database_block(
+                    factory=sm, waiter=backends["writer"], blocker=backends["delete"]
+                )
+                async with sm() as db:
+                    assert await accounts.account_exists(db, account_id=ws.person.account_id)
+                    assert await erasure_work.pending_ids(db) == ()
+        finally:
+            release.set()
+            result, _ = await asyncio.gather(deletion, writer)
+
+        assert accounts_at_commit == [0]
+        assert result.status_code == 200 and result.json() == {
+            "ok": True,
+            "receiver_cleanup_queued": True,
+        }
+        async with sm() as db:
+            assert not await accounts.account_exists(db, account_id=ws.person.account_id)
+            assert len(await erasure_work.pending_ids(db)) == 1
+
+
+async def test_receiver_completion_before_render_keeps_the_committed_receipt(
+    committed_rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sm = committed_rig.factory
+    paused = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold_provider(_sessions):
+        paused.set()
+        await release.wait()
+
+    async def real_purge(**kwargs):
+        return await purge_module.purge_account(**kwargs, delete_provider=hold_provider)
+
+    monkeypatch.setattr(profile_module, "purge_account", real_purge)
+    async with committed_rig.open(enrolled=True) as (client, ws):
+        preview = (await client.get("/api/profile/delete")).json()
+        deletion = asyncio.create_task(
+            client.post(
+                "/api/profile/delete",
+                json={
+                    "confirm": preview["display_name"],
+                    "account_id": preview["account_id"],
+                },
+            )
+        )
+        try:
+            async with asyncio.timeout(5):
+                await paused.wait()
+                async with sm.begin() as db:
+                    assert not await accounts.account_exists(db, account_id=ws.person.account_id)
+                    (request_id,) = await erasure_work.pending_ids(db)
+                    work = await erasure_work.get_pending(db, request_id=request_id)
+                    assert isinstance(work, erasure_work.ErasureWorkRow)
+                    assert await erasure_work.apply_answer(
+                        db,
+                        work=work,
+                        body=b'{"v":1,"op":"preview","erased":false,"counts":{"records":3}}',
+                    )
+                async with sm.begin() as db:
+                    work = await erasure_work.get_pending(db, request_id=request_id)
+                    assert isinstance(work, erasure_work.ErasureWorkRow)
+                    assert await erasure_work.apply_answer(
+                        db,
+                        work=work,
+                        body=b'{"v":1,"op":"erase","erased":true,"counts":{"records":2}}',
+                    )
+                async with sm() as db:
+                    assert await erasure_work.get_pending(db, request_id=request_id) == "missing"
+                    assert await erasure_work.pending_ids(db) == ()
+        finally:
+            release.set()
+            result = await deletion
+
+        assert result.status_code == 200
+        assert result.json() == {"ok": True, "receiver_cleanup_queued": True}
+        async with sm() as db:
+            assert await erasure_work.get_pending(db, request_id=request_id) == "missing"
 
 
 _PERSONAL_KEYS = "/api/profile/personal-keys"
@@ -1081,7 +1526,9 @@ async def test_personal_key_rechecks_the_browser_after_the_dependency(
 
     async def commit_change():
         if change == "purged":
-            await purge_account(sm=factory, account_id=person.account_id)
+            await purge_account(
+                doors=(), confirmation=None, sm=factory, account_id=person.account_id
+            )
             return
         async with factory.begin() as db:
             if change.startswith("ended"):
@@ -1477,7 +1924,12 @@ async def test_account_erasure_and_personal_key_issuance_are_ordered(
     monkeypatch.setattr(purge.mux_erasure_store, "lock_for_erasure", observe)
     browser = asyncio.create_task(request)
     deletion = asyncio.create_task(
-        _start_after(entered, purge.purge_account(sm=factory, account_id=person.account_id))
+        _start_after(
+            entered,
+            purge.purge_account(
+                doors=(), confirmation=None, sm=factory, account_id=person.account_id
+            ),
+        )
     )
     try:
         await asyncio.wait_for(queued.wait(), timeout=3)
@@ -1500,6 +1952,86 @@ async def test_account_erasure_and_personal_key_issuance_are_ordered(
                 )
                 is None
             )
+
+
+async def test_browser_erasure_and_key_issuance_do_not_reverse_locks(
+    personal_web, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from daimon.core import personal_keys
+
+    client, factory, person, _, _, _, _ = personal_web
+    entered = asyncio.Event()
+    queued = asyncio.Event()
+    release = asyncio.Event()
+    backends = {}
+    web_lock = erasure_capture.lock_erasure_web_rows
+    key_fence = personal_keys.fence_writers
+    key_checks = []
+    check_key_browser = personal_keys.lock_current_person
+
+    async def hold_web_locks(db, **kwargs):
+        result = await web_lock(db, **kwargs)
+        backends["delete"] = await db.scalar(text("SELECT pg_backend_pid()"))
+        entered.set()
+        await release.wait()
+        return result
+
+    async def waiting_for_fence(db, *args, **kwargs):
+        backends["key"] = await db.scalar(text("SELECT pg_backend_pid()"))
+        queued.set()
+        return await key_fence(db, *args, **kwargs)
+
+    async def observe_key_browser(db, **kwargs):
+        key_checks.append(kwargs["person"].id)
+        return await check_key_browser(db, **kwargs)
+
+    async with factory.begin() as db:
+        home = await tenants.get_tenant(db, person.tenant_id)
+        assert home is not None
+        survivor = await make_account(db, tenant=home)
+
+    monkeypatch.setattr(erasure_capture, "lock_erasure_web_rows", hold_web_locks)
+    monkeypatch.setattr(personal_keys, "fence_writers", waiting_for_fence)
+    monkeypatch.setattr(personal_keys, "lock_current_person", observe_key_browser)
+    deleting = asyncio.create_task(
+        client.post(
+            "/api/profile/delete",
+            json={"confirm": person.display_name, "account_id": str(person.account_id)},
+        )
+    )
+    issuing = asyncio.create_task(_start_after(entered, client.post(_PERSONAL_KEYS)))
+    try:
+        async with asyncio.timeout(5):
+            await queued.wait()
+            await _wait_for_database_block(
+                factory, waiter=backends["key"], blocker=backends["delete"]
+            )
+            async with factory() as observer:
+                waiting = await observer.scalar(
+                    text(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = :pid "
+                        "AND locktype = 'advisory' AND mode = 'ShareLock' AND NOT granted "
+                        "AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint) "
+                        "= hashtextextended(:key, 0))"
+                    ),
+                    {"pid": backends["key"], "key": f"mux-erasure:{person.account_id}"},
+                )
+                assert waiting is True
+            assert key_checks == []
+    finally:
+        release.set()
+        removed, key = await asyncio.gather(deleting, issuing, return_exceptions=True)
+
+    assert removed.status_code == 200 and removed.json() == {
+        "ok": True,
+        "receiver_cleanup_queued": False,
+    }
+    assert key.status_code == 401 and key.json() == {"detail": "Sign in to continue."}
+    assert key_checks == []
+    async with factory() as db:
+        assert await accounts.account_exists(db, account_id=survivor.id)
+        assert not await accounts.account_exists(db, account_id=person.account_id)
+        assert await db.scalar(text("SELECT count(*) FROM mcp_tokens")) == 0
 
 
 async def test_personal_key_follows_membership_and_never_adopts_a_recreated_principal(personal_web):
@@ -1548,7 +2080,7 @@ async def test_personal_key_follows_membership_and_never_adopts_a_recreated_prin
     async with factory() as db:
         assert await verify_personal_read_key(db, settings=settings, token=token) is not None
 
-    await purge_principal(sm=factory, principal_id=principal.id, kind="platform")
+    await purge_principal(doors=(), sm=factory, principal_id=principal.id, kind="platform")
     async with factory() as db:
         row = await mcp_tokens.get_mcp_token(db, jti=jti)
         assert row is not None

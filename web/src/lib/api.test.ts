@@ -27,6 +27,19 @@ describe("refusal text", () => {
     await expect(api.post("/api/profile/delete")).rejects.toMatchObject({ status: 403, message, code: null })
   })
 
+  it.each([
+    [403, "stale_delete_confirmation", "That isn't here any more."],
+    [503, "delete_commit_uncertain", "I couldn't confirm whether your account was deleted. Please check with the person who runs this service before trying again."],
+  ] as const)("preserves deletion outcome %s %s", async (status, code, message) => {
+    fetchStub(() => {
+      const response = json({ detail: message }, status)
+      response.headers.set("X-Daimon-Error", code)
+      return response
+    })
+    await expect(api.post("/api/profile/delete")).rejects.toMatchObject({ status, message, code })
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
   it("passes on the reload instruction when a deletion confirmation is out of date", async () => {
     const message = "This page is out of date. Nothing was deleted. Reload the page and try again."
     fetchStub(() => json({ detail: message }, 422))

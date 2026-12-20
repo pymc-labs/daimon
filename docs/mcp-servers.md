@@ -100,15 +100,19 @@ sandbox.
    server's own URL, with no token. Daimon forwards each request with an
    `Authorization: Bearer <EdDSA JWT>` valid for two minutes.
 
-A `door` entry reserves the receiver's exact name. Its `tools` list declares
-tool names and kinds. The permissions take `true` or `false` and default to
-`false`. Declaring them alone enables no requests.
+A `door` entry reserves the receiver's exact name. `tools` lists tool names
+and kinds. Permissions accept `true` or `false` (the default).
+Enabling `erasure` records applicable deletion requests.
+Neither `personal_claims` nor `private_answers` alone authorizes a read.
 
 | Permission | What it covers | Effect on receiver credentials when changed |
 | --- | --- | --- |
 | `erasure` | Account deletion requests | Leaves the registration used to check credentials unchanged |
 | `personal_claims` | Reads from a person's own coding tool | Changes the registration used to check credentials |
 | `private_answers` | Comparison of a shared answer with what the asker can read privately | Changes the registration used to check credentials |
+
+Account deletion saves opted-in requests in its own transaction. The scheduler
+authorizes delivery separately.
 
 Personal reads require `door.personal_claims: true`, `channel_scoped: false`,
 a registered agent and a tool declared as `read`. List one workspace as
@@ -124,11 +128,10 @@ Both roots keep their deployment prefixes. Conflicts exclude the receiver.
 Personal access is pending endpoint activation and requires current workspace
 membership and access through a Space that attaches the receiver.
 
-Registered doors are excluded from ordinary server listings and their relay
-route returns an empty 503 response. The public settings dump omits doors, so
-do not use that dump as a backup of a mixed deployment configuration.
+Doors are hidden from ordinary listings and the public settings dump. Their relay route
+returns an empty 503. Keep the original configuration for backups.
 
-Ordinary JSON decoding keeps the last duplicate member and validation sees only the effective input.
+For duplicate JSON members, only the last value is validated.
 
 <p>Registering a door does not yet prevent another connection, including one under a different name, from sending its address an operator bearer, a signed identity, a personal, session, agent or watch token, a pasted token, OAuth codes, verifiers, refresh tokens or client secrets, requester and conversation details, wake links, message text, prompts, tool arguments or workflow and poll data.</p>
 <p>Do not register a door on a real deployment until outbound information protection and the private registration comparison have both passed.</p>
@@ -204,9 +207,10 @@ GPT and Gemini agents cannot.
 
 ### Review outstanding account erasure
 
-The scheduler retries recorded erasure requests with its existing identity signing key.
-If routine dispatch is unavailable, receiver cleanup can still run when a receiver
-is enrolled or a request is outstanding. This limited startup skips regular retention.
+Removing a linked identity preserves its workspace's receiver work. The scheduler
+retries requests after account deletion with its existing signing key. Limited startup
+can process enrolled or outstanding receiver work when routine dispatch is unavailable.
+It skips regular retention.
 
 List outstanding requests using valid deployment configuration and PostgreSQL read
 access to `accounts` and `erasure_work`.
@@ -215,8 +219,9 @@ access to `accounts` and `erasure_work`.
 daimon mcp identity-erasure-pending
 ```
 
-Look up a failed request in scheduler logs by its request ID. Restore the exact
-registration or the approved signing key, then restart the scheduler.
+Use the request ID to find failures in scheduler logs. Restore the original workspace,
+name, issuer, HTTPS origin and `erasure` setting, or the approved signing key. Then restart
+the scheduler.
 
 If you accept that deletion remains unconfirmed, close one reviewed request.
 You need an interactive terminal and update access to `erasure_work`.
@@ -225,9 +230,9 @@ You need an interactive terminal and update access to `erasure_work`.
 daimon mcp identity-erasure-acknowledge <request-id>
 ```
 
-The acknowledgement records the database login, local operator label and database
-time under the existing security audit retention. A shared login cannot identify
-who gave the confirmation. An empty list cannot establish deletion at the receiver.
+The acknowledgement records the database login, local operator label and database time
+under security audit retention. A shared login cannot identify the operator. An empty
+list cannot prove receiver deletion.
 
 ### Servers that attribute writes to the requester
 
