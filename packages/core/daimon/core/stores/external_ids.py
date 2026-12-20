@@ -26,6 +26,7 @@ from daimon.core._models import AccountExternalId, PendingIdentityLink
 from sqlalchemy import CursorResult, Select, delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 EMAIL: Final = "email"
 GITHUB: Final = "github"
@@ -185,22 +186,18 @@ async def get(session: AsyncSession, *, account_id: uuid.UUID, kind: str) -> Ext
     return None if row is None else _of(row)
 
 
-def _accounts_with_value(*, tenant_id: UUID, kind: str, value: str) -> Select[tuple[UUID]]:
-    return select(AccountExternalId.account_id).where(
-        AccountExternalId.tenant_id == tenant_id,
-        AccountExternalId.kind == kind,
-        func.lower(AccountExternalId.value) == value.lower(),
-    )
-
-
 async def accounts_with(
     session: AsyncSession, *, tenant_id: uuid.UUID, kind: str, value: str
 ) -> list[uuid.UUID]:
     """The tenant's accounts tied to `value` (any case), oldest tie first."""
     rows = await session.execute(
-        _accounts_with_value(tenant_id=tenant_id, kind=kind, value=value).order_by(
-            AccountExternalId.made_at, AccountExternalId.account_id
+        select(AccountExternalId.account_id)
+        .where(
+            AccountExternalId.tenant_id == tenant_id,
+            AccountExternalId.kind == kind,
+            func.lower(AccountExternalId.value) == value.lower(),
         )
+        .order_by(AccountExternalId.made_at, AccountExternalId.account_id)
     )
     return list(rows.scalars())
 
@@ -217,6 +214,19 @@ async def personal_email(
 ) -> str | None:
     from daimon.core.stores import read_persisted_columns
 
+    holder = aliased(AccountExternalId)
+    competing_holder = (
+        select(holder.account_id)
+        .where(
+            holder.tenant_id == tenant_id,
+            holder.kind == EMAIL,
+            func.lower(holder.value) == func.lower(AccountExternalId.value),
+            holder.account_id != account_id,
+        )
+        .exists()
+    )
+    # One statement, so the address and its competing holders share one snapshot even at
+    # READ COMMITTED, where a second statement could miss a holder whose tie was just removed.
     statement = select(
         AccountExternalId.tenant_id,
         AccountExternalId.value,
@@ -224,6 +234,7 @@ async def personal_email(
         AccountExternalId.platform,
         AccountExternalId.platform_user_id,
         AccountExternalId.status,
+        competing_holder.label("competing"),
     ).where(AccountExternalId.account_id == account_id, AccountExternalId.kind == EMAIL)
     row = (await read_persisted_columns(session, statement, reject_new=True)).one_or_none()
     if row is None or row.status != "active" or row.how != IMPORTED:
@@ -239,15 +250,7 @@ async def personal_email(
         canonical = normal_value(EMAIL, value)
     except ValueError as error:
         raise PersonalEmailUnreadable from error
-    if canonical != value:
-        raise PersonalEmailUnreadable
-
-    competing_holders = _accounts_with_value(tenant_id=tenant_id, kind=EMAIL, value=value).where(
-        AccountExternalId.account_id != account_id
-    )
-    if (
-        await read_persisted_columns(session, competing_holders, reject_new=True)
-    ).first() is not None:
+    if canonical != value or row.competing:
         raise PersonalEmailUnreadable
     return value
 

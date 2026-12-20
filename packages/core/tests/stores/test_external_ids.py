@@ -15,6 +15,7 @@ from daimon.core.stores import github_links
 from daimon.core.stores.external_ids import EMAIL, GITHUB, ExternalId
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from sqlalchemy import event, select
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -328,6 +329,8 @@ async def test_erasing_an_account_removes_its_ties_and_those_held_for_its_chat_i
         ("competing_import", "contradiction"),
         ("competing_broken", "contradiction"),
         ("competing_other_method", "contradiction"),
+        ("competing_other_workspace", "member@example.com"),
+        ("competing_removed_during_lookup", "contradiction"),
     ],
 )
 async def test_personal_email_requires_one_matching_import(
@@ -356,10 +359,13 @@ async def test_personal_email_requires_one_matching_import(
                 )
             )
         if case.startswith("competing_"):
-            holder = await make_account(writer, tenant=tenant)
+            holder_tenant = (
+                await make_tenant(writer) if case == "competing_other_workspace" else tenant
+            )
+            holder = await make_account(writer, tenant=holder_tenant)
             writer.add(
                 AccountExternalId(
-                    tenant_id=tenant.id,
+                    tenant_id=holder_tenant.id,
                     account_id=holder.id,
                     kind=EMAIL,
                     value="MEMBER@example.com",
@@ -368,15 +374,48 @@ async def test_personal_email_requires_one_matching_import(
                 )
             )
 
+    removed: list[str | None] = []
+
+    async def remove_both_links(_driver_connection: object) -> None:
+        async with sessions.begin() as other:
+            for linked in (account.id, holder.id):
+                removed.append(await store.unlink(other, account_id=linked, kind=EMAIL))
+
+    def after_first_statement(connection: Connection, *_args: object) -> None:
+        # The documented way to await from a synchronous event under an async driver.
+        connection.connection.dbapi_connection.run_async(remove_both_links)
+
     async with sessions() as reader:
         evidence = {"tenant_id": tenant.id, "account_id": account.id, "platform_user_id": "27"}
-        if expected == "contradiction":
-            with pytest.raises(store.PersonalEmailUnreadable):
-                await store.personal_email(reader, **evidence)
-        else:
-            assert await store.personal_email(reader, **evidence) == expected, (
-                "the email must be a matching active import or absent"
+        connection = await reader.connection(
+            execution_options={"isolation_level": "READ COMMITTED"}
+        )
+        during_lookup = case == "competing_removed_during_lookup"
+        if during_lookup:
+            event.listen(
+                connection.sync_connection,
+                "after_cursor_execute",
+                after_first_statement,
+                once=True,
             )
+        try:
+            if expected == "contradiction":
+                with pytest.raises(store.PersonalEmailUnreadable):
+                    email = await store.personal_email(reader, **evidence)
+                    pytest.fail(f"the reader returned {email!r} instead of refusing")
+            else:
+                assert await store.personal_email(reader, **evidence) == expected, (
+                    "the email must be a matching active import or absent"
+                )
+        finally:
+            if during_lookup:
+                event.remove(
+                    connection.sync_connection, "after_cursor_execute", after_first_statement
+                )
+    if during_lookup:
+        assert removed == ["member@example.com", "MEMBER@example.com"], (
+            "both conflicting links were removed and committed during the lookup"
+        )
 
 
 async def test_personal_email_lookup_failure_is_not_missing_evidence(
