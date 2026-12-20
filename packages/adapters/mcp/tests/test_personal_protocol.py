@@ -13,6 +13,7 @@ from daimon.adapters.mcp.door_transport import (
     DoorRequest,
     buffer_door_reply,
     parse_door_request,
+    public_door_answer,
 )
 from daimon.core.chat_history import DISCORD as WORKSPACE_PLATFORM
 from daimon.core.config import DoorServer, DoorSettings
@@ -26,7 +27,15 @@ WORKSPACE = f"{WORKSPACE_PLATFORM}:19"
 NOW = datetime(2026, 12, 18, 12, tzinfo=UTC)
 PING = b'{"jsonrpc":"2.0","id":9,"method":"ping"}'
 ACK = b'{"jsonrpc":"2.0","method":"notifications/initialized"}'
-TOOL_CALL = b'{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"summary"}}'
+BUSINESS = {"identity": "example", "_meta": {"daimon/audience": "business"}}
+TOOL_CALL = json.dumps(
+    {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {"name": "summary", "arguments": BUSINESS},
+    }
+).encode()
 LIST = {"jsonrpc": "2.0", "id": 9, "method": "tools/list"}
 READ = {"name": "summary", "inputSchema": {"type": "object"}}
 WRITE = {"name": "rewrite"}
@@ -525,7 +534,18 @@ async def test_personal_catalogue_never_guesses_a_read(
 
 async def test_personal_listing_contains_only_effective_reviewed_reads():
     declaration = DoorSettings(tools=(("first", "read"), ("summary", "read"), ("rewrite", "write")))
-    schema = {"type": "object", "properties": {"count": {"type": "integer"}}}
+    schema = {
+        "type": "object",
+        "$defs": {"_meta": {"type": "string"}},
+        "properties": {
+            "_meta": {"$ref": "#/$defs/_meta"},
+            "daimon/link": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "count": {"type": "integer", "description": "Count _meta and daimon/link."},
+        },
+        "required": ["_meta", "daimon/link"],
+        "dependentRequired": {"_meta": ["count"]},
+        "examples": [{"count": 7}],
+    }
     public_tool = {
         "name": "summary",
         "description": "Summary",
@@ -659,6 +679,7 @@ async def test_personal_projection_never_returns_private_receiver_material(answe
     request, _ = _request((TOOL_CALL,), raw_path=PATH.encode())
     admitted = await personal_protocol.parse_personal_request(request, path=PATH)
     assert isinstance(admitted, DoorRequest)
+    assert admitted.body["params"] == {"name": "summary", "arguments": BUSINESS}
     document = Document(
         "records",
         PersonalCaller(Person("00000000-0000-4000-8000-000000000001")),
@@ -732,3 +753,128 @@ async def test_personal_protocol_preserves_the_request_id_and_empty_ack(request_
     assert public == expected
     if public is not None:
         assert type(public["id"]) is type(request_id)
+
+
+_INIT = {
+    "protocolVersion": "2025-11-25",
+    "clientInfo": {"name": "editor", "version": "1"},
+    "capabilities": {},
+}
+_EXTRAS = {
+    "identity": "example",
+    "audience": "client-only",
+    "daimon/audience": "client-only",
+    "signing": "client-only",
+    "extension": {"private": True},
+}
+
+
+@pytest.mark.parametrize(
+    ("base", "params", "expected"),
+    [
+        pytest.param(
+            {"jsonrpc": "2.0", "id": "7", "method": "initialize"},
+            _INIT
+            | _EXTRAS
+            | {
+                "clientInfo": _INIT["clientInfo"] | {"title": "Editor", "identity": "example"},
+                "capabilities": {"roots": {"listChanged": True}, "experimental": _EXTRAS},
+            },
+            {"jsonrpc": "2.0", "id": "7", "method": "initialize", "params": _INIT},
+            id="initialize",
+        ),
+        pytest.param(json.loads(PING), _EXTRAS, json.loads(PING), id="ping"),
+        pytest.param(json.loads(ACK), _EXTRAS, json.loads(ACK), id="initialized"),
+    ],
+)
+async def test_personal_handshake_forwards_only_protocol_fields(base, params, expected):
+    original = base | {"params": params}
+    raw = json.dumps(original).encode()
+    chunks = (raw[:12], raw[12:])
+    request, reads = _request(chunks, raw_path=PATH.encode(), headers=(VERSION,))
+    admitted = await personal_protocol.parse_personal_request(request, path=PATH)
+    assert reads == [12, len(raw) - 12]
+    assert admitted == DoorRequest(expected, "2025-11-25")
+
+    response = (
+        httpx.Response(200, json={"jsonrpc": "2.0", "id": base["id"], "result": {}})
+        if "id" in base
+        else httpx.Response(204)
+    )
+    reply = await _exchange(READ_DECLARATION, admitted, response)
+    assert (reply.status, reply.audience) == (response.status_code, None)
+
+    ordinary, _ = _request(
+        chunks, path=ORDINARY_PATH, raw_path=ORDINARY_PATH.encode(), headers=(VERSION,)
+    )
+    assert await parse_door_request(ordinary, _registration(READ_DECLARATION)) == DoorRequest(
+        original, "2025-11-25"
+    )
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"identity": "example"},
+        _INIT | {"protocolVersion": "unsupported"},
+        _INIT | {"capabilities": []},
+        _INIT | {"clientInfo": {"name": "editor", "version": 1}},
+        _INIT | {"_meta": {}},
+    ],
+)
+async def test_personal_initialize_requires_valid_parameters(params):
+    raw = json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": params}).encode()
+    request, reads = _request((raw,), raw_path=PATH.encode())
+    admitted = await personal_protocol.parse_personal_request(request, path=PATH)
+    assert admitted == BufferedDoorReply(400)
+    assert reads == [len(raw)]
+
+
+@pytest.mark.parametrize("field", ["inputSchema", "outputSchema"])
+@pytest.mark.parametrize(
+    "fragment",
+    [
+        {"_meta": {"daimon/audience": "private-marker"}},
+        {"daimon/withheld": True},
+        {"properties": {"_meta": {"daimon/audience": "private-marker"}}},
+        {"$defs": {"row": {"anyOf": [{"items": {"_meta": "private-marker"}}]}}},
+        {"additionalProperties": {"privateComparison": {"value": "private-marker"}}},
+        {"if": {"headers": {"Authorization": "private-marker"}}},
+        {"then": {"AUTHORIZATION": "private-marker"}},
+        {"else": {"audience": "private-marker"}},
+        {"not": {"withheld": True}},
+        {"x-extra": [{"properties": {"daimon/link": {"type": "string"}}}]},
+        {"examples": [{"_meta": {"daimon/audience": "private-marker"}}]},
+        {"properties": {"daimon/audience": "private-marker"}},
+    ],
+    ids=[
+        "root",
+        "prefix",
+        "property",
+        "nested",
+        "comparison",
+        "headers",
+        "authorization",
+        "audience",
+        "withheld",
+        "extension",
+        "literal",
+        "bad-map",
+    ],
+)
+async def test_personal_listing_refuses_schema_metadata(field, fragment):
+    tool = READ | {field: {"type": "object"} | fragment}
+    reply = await _listing(READ_DECLARATION, {"tools": [tool]})
+    admitted = DoorRequest(LIST, "2025-06-18")
+    assert public_door_answer(admitted, reply) == {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "result": {"tools": [tool]},
+    }
+    with pytest.raises(ValueError, match="^invalid receiver response$"):
+        personal_protocol.public_personal_answer(
+            admitted, reply, declaration=READ_DECLARATION, permitted_reads=("summary",)
+        )
+    assert personal_protocol.public_personal_answer(
+        admitted, reply, declaration=READ_DECLARATION, permitted_reads=()
+    ) == {"jsonrpc": "2.0", "id": 9, "result": {"tools": []}}
