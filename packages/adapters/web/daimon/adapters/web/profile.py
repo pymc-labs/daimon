@@ -18,13 +18,7 @@ import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import jwt as pyjwt
 from anthropic import AsyncAnthropic
 from daimon.adapters.web.audit import audit
-from daimon.adapters.web.caller import (
-    WebCaller,
-    chat_standings,
-    current_caller,
-    has_left,
-    ttl_of,
-)
+from daimon.adapters.web.caller import WebCaller, current_caller, ttl_of
 from daimon.adapters.web.cookies import clear_cookie, session_cookie_name
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import coding_keys, profile
@@ -49,6 +43,7 @@ from daimon.core.purge import purge_account
 from daimon.core.stores import identity as identity_store
 from daimon.core.stores import mcp_tokens, platform_names, tenants, web_people, web_sessions
 from daimon.core.stores.domain import CHAT_PLATFORMS, Platform
+from daimon.core.web_roles_rules import chat_standings, has_left
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
