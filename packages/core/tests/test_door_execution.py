@@ -24,16 +24,25 @@ from daimon.core._models import (
     TurnOrigin,
 )
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.call_place import CallPlace
 from daimon.core.config import Settings
 from daimon.core.door_registration import eligible_door_registrations
+from daimon.core.door_release import DoorRelease, ReleasedReceiver
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import DoorAuthority, DoorTokenFacts, mint_door_mcp_token
 from daimon.core.mcp_identity import RelayBinding
 from daimon.core.mux_backend import resource_scope
 from daimon.core.session_preparation_gate import pool_headroom
 from daimon.core.session_snapshot import SessionSnapshot
-from daimon.core.stores import access_policy, mux_erasure, mux_state, turn_origins
-from daimon.core.stores.domain import Role
+from daimon.core.stores import (
+    UnflushedReadState,
+    access_policy,
+    mux_erasure,
+    mux_state,
+    turn_origins,
+)
+from daimon.core.stores.domain import ReadStamp, Role
+from daimon.core.turn_hold import TurnHold
 from daimon.testing.builders import new_thread_session
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
@@ -42,6 +51,7 @@ from mux.contracts.resources import ProviderBinding
 from mux.errors import ScopeViolation
 from mux.profiles.anthropic import MANAGED_AGENTS
 from mux.state.lease import Lease, Slot
+from pydantic import ValidationError
 from sqlalchemy import event, func, insert, select, text, update
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
@@ -301,6 +311,734 @@ async def _snapshot(locked):
 async def _decision(run, api, pin, **options):
     async with run.lock(api, pin, **options) as locked:
         await _snapshot(locked)
+
+
+async def _identify_read(run, api):
+    async with run.sessions() as db:
+        return await api.identify_read(db, facts=run.credential)
+
+
+async def _read_number(db, _facts, _caller):
+    return await db.scalar(text("SELECT 42"))
+
+
+def _lock_read(run, api, pin, *, phase, read_snapshot=_read_number, credential=None):
+    return api.locked_read(
+        run.sessions,
+        pin=pin,
+        phase=phase,
+        deadline=asyncio.get_running_loop().time() + 3,
+        verified_hold=(credential or run.credential).authority.hold,
+        read_snapshot=read_snapshot,
+    )
+
+
+async def _add_second_principal(run):
+    async with run.sessions.begin() as writer:
+        return await make_platform_principal(
+            writer,
+            platform="discord",
+            external_id="8",
+            tenant=SimpleNamespace(id=run.authority.tenant_id),
+            account=SimpleNamespace(id=run.authority.account_id),
+        )
+
+
+def _stamp_binding(pin):
+    return (pin.stamp.grant, pin.stamp.holder, pin.stamp.fence)
+
+
+async def _withdraw_stamp(db, pin):
+    await turn_origins.revoke_origin_read_stamp(
+        db, origin_id=pin.execution.origin_id, expected_binding=_stamp_binding(pin)
+    )
+
+
+async def _ordinary_origin(db, run):
+    return await turn_origins.get_session_origin(
+        db,
+        tenant_id=run.authority.tenant_id,
+        account_id=run.authority.account_id,
+        platform="discord",
+        chat_session_id=run.authority.relay.grant,
+        now=run.clock.now(),
+    )
+
+
+async def test_identify_read_pins_the_original_author_and_principal(
+    execution_api, running_execution, inspect_pool
+) -> None:
+    api = execution_api
+    async with running_execution() as run:
+        await _add_second_principal(run)
+        active, sql = inspect_pool(run.sessions.kw["bind"])
+        pin, facts = await _identify_read(run, api)
+
+        assert pin.execution == api.ExecutionPin(
+            tenant_id=run.authority.tenant_id,
+            account_id=run.authority.account_id,
+            agent_id=run.authority.agent_id,
+            agent_name="agent-a",
+            mapping_id=run.mapping_id,
+            ma_session_id="session-1",
+            ma_agent_id="agent-1",
+            grant=run.authority.relay.grant,
+            origin_id=run.origin_id,
+            message_id="13",
+            parent_id="11",
+            thread_id="12",
+            slot=run.lease.slot,
+            binding_id="item-a",
+            generation=1,
+            holder="worker-1",
+            fence=1,
+            turn_id="turn-1",
+        )
+        assert pin.stamp == ReadStamp(
+            run.origin_id, "13", "7", run.principal_id, run.authority.relay.grant, "worker-1", 1
+        )
+        assert facts.pin == pin.execution
+        assert facts.mapping.id == run.mapping_id
+        assert facts.mapping.effective_config == run.snapshot
+        assert sql and all(len(checked_out) == 1 for _, _, checked_out in sql)
+        assert not any(
+            "advisory" in query.lower() or " FOR SHARE" in query or " FOR UPDATE" in query
+            for _, query, _ in sql
+        )
+        assert not active
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("legacy-author", "changed"),
+        ("absent-principal", "changed"),
+        ("wrong-account", "changed"),
+        ("wrong-platform", "changed"),
+        ("changed-external-id", "changed"),
+        ("foreign-home", "changed"),
+        ("unattended", "changed"),
+        ("nonhuman", "changed"),
+        ("nonpublic", "changed"),
+        ("absent-mention", "invocation"),
+        ("partial-acquisition", "invalid"),
+    ],
+)
+async def test_identify_read_requires_committed_authority(
+    execution_api, running_execution, case, reason
+) -> None:
+    api = execution_api
+    async with running_execution() as run:
+        origin_changes = {
+            "legacy-author": {"direct_mention_user_id": None},
+            "unattended": {"attended": False},
+            "nonhuman": {"human_invocation": False},
+            "nonpublic": {"public_thread": False},
+            "absent-mention": {"direct_mention_message_id": None},
+            "partial-acquisition": {"lease_fence": None},
+        }
+        if case in origin_changes:
+            await run.set_origin(**origin_changes[case])
+        else:
+            async with run.sessions.begin() as writer:
+                principal = PlatformPrincipal.id == run.principal_id
+                if case == "absent-principal":
+                    await writer.execute(PlatformPrincipal.__table__.delete().where(principal))
+                else:
+                    changes = {
+                        "wrong-platform": {"platform": "slack"},
+                        "changed-external-id": {"external_id": "8"},
+                        "foreign-home": {"foreign_home_id": "example"},
+                    }
+                    if case == "wrong-account":
+                        other = await make_account(
+                            writer, tenant=SimpleNamespace(id=run.authority.tenant_id)
+                        )
+                        changes[case] = {"account_id": other.id}
+                    await writer.execute(
+                        update(PlatformPrincipal).where(principal).values(**changes[case])
+                    )
+
+        if reason == "changed":
+            assert (await run.identify(api)).pin.origin_id == run.origin_id
+        with pytest.raises(api.ExecutionRefused) as refused:
+            await _identify_read(run, api)
+        assert refused.value.reason == reason
+        async with run.sessions() as reader:
+            origin = await _ordinary_origin(reader, run)
+            assert origin is not None and origin.id == run.origin_id
+
+
+async def test_identify_read_rejects_split_observations(
+    execution_api, running_execution, monkeypatch
+) -> None:
+    api = execution_api
+    async with running_execution() as run:
+        identify = api.identify_execution
+
+        async def change_message(db, *, facts):
+            execution = await identify(db, facts=facts)
+            assert execution.pin.message_id == "13"
+            await run.set_origin(platform_message_id="14", direct_mention_message_id="14")
+            return execution
+
+        with monkeypatch.context() as patch:
+            patch.setattr(api, "identify_execution", change_message)
+            with pytest.raises(api.ExecutionRefused) as refused:
+                await _identify_read(run, api)
+            assert refused.value.reason == "changed"
+
+        pin, _ = await _identify_read(run, api)
+        assert pin.execution.message_id == pin.stamp.message_id == "14"
+
+
+@pytest.mark.parametrize("phase", ["dispatch", "release"])
+async def test_locked_read_confirms_before_snapshot(
+    execution_api, running_execution, inspect_pool, subtests, phase
+) -> None:
+    api = execution_api
+    async with running_execution() as run:
+        other = await _add_second_principal(run)
+        pin, _ = await _identify_read(run, api)
+        async with _lock_read(run, api, pin, phase=phase) as (_, answer):
+            assert answer == 42
+
+        active, sql = inspect_pool(run.sessions.kw["bind"])
+        calls = []
+
+        async def calculate(db, facts, caller):
+            calls.append(caller)
+            return await _read_number(db, facts, caller)
+
+        await run.set_origin(direct_mention_user_id="8")
+        replacement, _ = await _identify_read(run, api)
+        assert replacement.stamp.principal_id == other.id
+        with subtests.test("another eligible author"):
+            assert (await run.identify(api)).pin == pin.execution
+            with pytest.raises(api.ExecutionRefused) as refused:
+                async with _lock_read(run, api, pin, phase=phase, read_snapshot=calculate):
+                    pytest.fail("A changed stamp reached the protected body")
+            assert refused.value.reason == "changed"
+            assert not calls
+            assert not any("REPEATABLE READ" in statement for _, statement, _ in sql)
+            assert not active
+
+        calls.clear()
+        sql.clear()
+        await run.set_origin(public_thread=False)
+        with subtests.test("lost eligibility"):
+            assert (await run.identify(api)).pin == pin.execution
+            with pytest.raises(api.ExecutionRefused) as refused:
+                async with _lock_read(run, api, pin, phase=phase, read_snapshot=calculate):
+                    pytest.fail("A missing stamp reached the protected body")
+            assert refused.value.reason == "changed"
+            assert not calls
+            assert not any("REPEATABLE READ" in statement for _, statement, _ in sql)
+            assert not active
+
+        calls.clear()
+        async with run.sessions.begin() as writer:
+            await _withdraw_stamp(writer, pin)
+        with pytest.raises(api.ExecutionRefused) as refused:
+            async with _lock_read(run, api, pin, phase=phase, read_snapshot=calculate):
+                pytest.fail("A withdrawn mention reached the protected body")
+        assert refused.value.reason == "invocation"
+        assert not calls
+
+
+@pytest.mark.parametrize("phase", ["dispatch", "release"])
+async def test_locked_read_confirms_after_snapshot(
+    execution_api, running_execution, monkeypatch, subtests, phase
+) -> None:
+    api = execution_api
+    async with running_execution() as run:
+        other = await _add_second_principal(run)
+        pin, _ = await _identify_read(run, api)
+        async with _lock_read(run, api, pin, phase=phase) as (_, answer):
+            assert answer == 42
+
+        substitutions = {
+            "origin_id": uuid4(),
+            "message_id": "14",
+            "author_id": "8",
+            "principal_id": other.id,
+            "grant": str(uuid4()),
+            "holder": "worker-2",
+            "fence": 2,
+        }
+
+        async def check_change(change):
+            observations = []
+            snapshots = []
+            read = turn_origins.read_stamp_in
+
+            async def calculate(db, facts, caller):
+                snapshots.append(await db.connection())
+                return await _read_number(db, facts, caller)
+
+            async def change_second(db, **kwargs):
+                if not observations:
+                    stamp = await read(db, **kwargs)
+                    observations.append(stamp)
+                    return stamp
+                assert len(snapshots) == 1 and not snapshots[0].in_transaction()
+                if change == "sql":
+                    observations.append(None)
+                    raise OperationalError("read stamp", {}, RuntimeError("fixture"))
+                if change in {"author", "eligibility"}:
+                    columns = (
+                        {"direct_mention_user_id": "8"}
+                        if change == "author"
+                        else {"public_thread": False}
+                    )
+                    await db.execute(
+                        update(TurnOrigin).where(TurnOrigin.id == run.origin_id).values(**columns)
+                    )
+                stamp = await read(db, **kwargs)
+                if change == "author":
+                    assert stamp == ReadStamp(
+                        run.origin_id, "13", "8", other.id, pin.execution.grant, "worker-1", 1
+                    )
+                elif change == "eligibility":
+                    assert stamp is None
+                else:
+                    assert stamp == pin.stamp
+                    stamp = replace(stamp, **{change: substitutions[change]})
+                observations.append(stamp)
+                return stamp
+
+            with monkeypatch.context() as patch:
+                patch.setattr(api, "read_stamp_in", change_second, raising=False)
+                with pytest.raises(api.ExecutionRefused) as refused:
+                    async with _lock_read(run, api, pin, phase=phase, read_snapshot=calculate):
+                        pytest.fail("The second stamp check let the protected body run")
+                assert refused.value.reason == ("unavailable" if change == "sql" else "changed")
+            assert len(observations) == 2 and observations[0] == pin.stamp
+            assert len(snapshots) == 1
+            assert (await _identify_read(run, api))[0] == pin
+
+        for change in ("author", "eligibility", *substitutions, "sql"):
+            with subtests.test(change=change):
+                await check_change(change)
+
+        async with run.sessions.begin() as writer:
+            await _withdraw_stamp(writer, pin)
+        with pytest.raises(api.ExecutionRefused) as refused:
+            async with _lock_read(run, api, pin, phase=phase):
+                pytest.fail("A withdrawn mention reached the protected body")
+        assert refused.value.reason == "invocation"
+
+
+@pytest.mark.parametrize("phase", ["dispatch", "release"])
+@pytest.mark.parametrize("channel", [None, "11", "14"])
+@pytest.mark.parametrize("held", [False, True])
+async def test_locked_read_constructs_the_original_call_place(
+    execution_api, running_execution, phase, channel, held
+) -> None:
+    api = execution_api
+    async with running_execution(channel=channel) as run:
+        await _add_second_principal(run)
+        hold = TurnHold(platform="discord", channel_id="11", client=False) if held else None
+        credential = replace(run.credential, authority=replace(run.authority, hold=hold))
+        pin, _ = await _identify_read(run, api)
+
+        async def calculate(db, facts, caller):
+            assert facts.mapping.channel_id == channel
+            assert facts.pin.slot.thread.channel.channel_id == (channel or "")
+            assert caller == CallPlace(
+                tenant_id=run.authority.tenant_id,
+                entry="turn",
+                platform="discord",
+                kind="channel",
+                person=run.authority.account_id,
+                asker_user_id="7",
+                room_id="11",
+                thread_id="12",
+                public_thread=True,
+                held="11" if held else None,
+                reach=False,
+                attended=True,
+            )
+            return await _read_number(db, facts, caller)
+
+        async with _lock_read(
+            run, api, pin, phase=phase, read_snapshot=calculate, credential=credential
+        ) as (_, answer):
+            assert answer == 42
+
+
+@pytest.mark.parametrize("phase", ["dispatch", "release"])
+async def test_locked_read_uses_one_snapshot_and_the_original_outer_transaction(
+    execution_api, running_execution, inspect_pool, monkeypatch, phase
+) -> None:
+    api = execution_api
+    async with running_execution() as run:
+        checkouts = []
+        active, sql = inspect_pool(run.sessions.kw["bind"], checkout_order=checkouts)
+        observations = []
+        snapshot_connections = []
+
+        async def record(db, **kwargs):
+            connection = await db.connection()
+            observations.append((db, db.get_transaction(), frozenset(active.values())))
+            if len(observations) == 3:
+                assert len(snapshot_connections) == 1
+                assert not snapshot_connections[0].in_transaction()
+                assert connection.in_transaction()
+            return await turn_origins.read_stamp_in(db, **kwargs)
+
+        async def calculate(db, facts, caller):
+            assert len(observations) == 2
+            assert await db.scalar(text("SHOW transaction_isolation")) == "repeatable read"
+            assert await db.scalar(text("SHOW transaction_read_only")) == "on"
+            snapshot_connections.append(await db.connection())
+            return await _read_number(db, facts, caller)
+
+        monkeypatch.setattr(api, "read_stamp_in", record, raising=False)
+        pin, _ = await _identify_read(run, api)
+        assert not active
+        assert len(checkouts) == 1
+        begin = len(sql)
+        async with _lock_read(run, api, pin, phase=phase, read_snapshot=calculate) as (
+            locked,
+            answer,
+        ):
+            assert answer == 42
+            preliminary, first, second = observations
+            assert preliminary[0] is not locked.outer and len(preliminary[2]) == 1
+            assert (
+                first
+                == second
+                == (locked.outer, locked.outer.get_transaction(), frozenset(active.values()))
+            )
+            assert first[1] is not None and len(first[2]) == 2
+            assert await locked.outer.scalar(text("SHOW transaction_isolation")) == "read committed"
+            assert await locked.outer.scalar(text("SHOW transaction_read_only")) == "off"
+            assert snapshot_connections[0] is not await locked.outer.connection()
+        assert not active
+        assert len(checkouts) == 3 and set(checkouts[1:]) == first[2]
+        starts = [
+            (pid, reserved) for pid, query, reserved in sql[begin:] if "REPEATABLE READ" in query
+        ]
+        assert len(starts) == 1 and starts[0][1] == first[2]
+        assert {pid for pid, _, _ in sql[begin:]} == first[2]
+
+
+async def _replace_acquisition(run, pin):
+    async with run.sessions.begin() as writer:
+        await mux_state.release_lease(writer, run.lease)
+        lease = await mux_state.acquire_lease(
+            writer,
+            pin.execution.slot,
+            holder="worker-1",
+            turn_id="turn-1",
+            clock=run.clock.read,
+            ttl=TTL,
+        )
+        assert (
+            await turn_origins.bind_origin_session(
+                writer,
+                origin_id=run.origin_id,
+                chat_session_id=pin.execution.grant,
+                attended=True,
+                human_invocation=True,
+                memory_read_only=True,
+                lease=lease,
+                direct_mention_message_id="13",
+                direct_mention_user_id="7",
+                mention_check=lambda: True,
+            )
+        ) == (pin.execution.grant, "worker-1", 2)
+
+
+@pytest.mark.parametrize("boundary", ["acquisition-retry", "release"])
+async def test_locked_read_keeps_the_pin_across_attempts_and_release(
+    execution_api, running_execution, monkeypatch, inspect_pool, boundary
+) -> None:
+    api = execution_api
+    async with running_execution() as run:
+        pin, _ = await _identify_read(run, api)
+        if boundary == "release":
+            async with _lock_read(run, api, pin, phase="dispatch") as (_, answer):
+                assert answer == 42
+            await _replace_acquisition(run, pin)
+            phase = "release"
+        else:
+            engine = run.sessions.kw["bind"]
+            active, _ = inspect_pool(engine)
+            writer = run.sessions()
+            try:
+                await access_policy.lock_policy_writes_exclusive(
+                    writer, tenant_id=pin.execution.tenant_id
+                )
+                retries = []
+
+                async def after_miss(_delay):
+                    retries.append(None)
+                    assert len(retries) == 1
+                    assert len(active) == engine.pool.checkedout() == 1
+                    await writer.rollback()
+                    await _replace_acquisition(run, pin)
+
+                monkeypatch.setattr(
+                    session_fence_retry,
+                    "asyncio",
+                    SimpleNamespace(
+                        timeout_at=asyncio.timeout_at,
+                        get_running_loop=asyncio.get_running_loop,
+                        sleep=after_miss,
+                    ),
+                )
+                with pytest.raises(api.ExecutionRefused) as refused:
+                    async with _lock_read(run, api, pin, phase="dispatch"):
+                        pytest.fail("A retry used the successor acquisition")
+                assert refused.value.reason == "changed" and len(retries) == 1
+            finally:
+                await writer.close()
+            phase = "dispatch"
+
+        if boundary == "release":
+            with pytest.raises(api.ExecutionRefused) as refused:
+                async with _lock_read(run, api, pin, phase=phase):
+                    pytest.fail("Release used the successor acquisition")
+            assert refused.value.reason == "changed"
+        successor, _ = await _identify_read(run, api)
+        assert successor.execution.fence == successor.stamp.fence == 2
+        async with _lock_read(run, api, successor, phase=phase) as (_, answer):
+            assert answer == 42
+
+
+@pytest.mark.parametrize("phase", ["dispatch", "release"])
+@pytest.mark.parametrize("change", ["fence", "turn"])
+async def test_locked_read_accepts_renewal_but_never_a_new_acquisition(
+    execution_api, running_execution, monkeypatch, phase, change
+) -> None:
+    api = execution_api
+    async with running_execution() as run:
+        pin, original = await _identify_read(run, api)
+        assert original.lease.expires_at == INSTANT + timedelta(seconds=90)
+        await run.clock.set(INSTANT + timedelta(seconds=45))
+        async with run.sessions.begin() as writer:
+            await mux_state.renew_lease(writer, run.lease, clock=run.clock.read, ttl=TTL)
+        await run.clock.set(INSTANT + timedelta(seconds=91))
+        observed_expiries = []
+
+        async def record(db, *, origin_id, grant, lease):
+            observed_expiries.append(lease.expires_at)
+            return await turn_origins.read_stamp_in(
+                db, origin_id=origin_id, grant=grant, lease=lease
+            )
+
+        monkeypatch.setattr(api, "read_stamp_in", record, raising=False)
+        async with _lock_read(run, api, pin, phase=phase) as (locked, answer):
+            assert answer == 42
+            assert locked.facts.lease.expires_at == INSTANT + timedelta(seconds=135)
+        assert observed_expiries == [INSTANT + timedelta(seconds=135)] * 2
+        await run.clock.set(INSTANT + timedelta(seconds=105))
+        with pytest.raises(api.ExecutionRefused) as refused:
+            async with _lock_read(run, api, pin, phase=phase):
+                pytest.fail("A lease at the margin reached the protected body")
+        assert refused.value.reason == "expired"
+
+        if change == "fence":
+            await _replace_acquisition(run, pin)
+        else:
+            async with run.sessions.begin() as writer:
+                await writer.execute(
+                    update(ThreadLease).values(
+                        active=run.lease.model_dump(mode="json")
+                        | {
+                            "turn_id": "turn-2",
+                            "expires_at": (INSTANT + timedelta(seconds=135)).isoformat(),
+                        },
+                    )
+                )
+        with pytest.raises(api.ExecutionRefused) as refused:
+            async with _lock_read(run, api, pin, phase=phase):
+                pytest.fail("A changed acquisition reached the protected body")
+        assert refused.value.reason == "changed"
+
+
+@pytest.mark.parametrize("phase", ["dispatch", "release"])
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [("cancel", "cancelled"), ("origin-expiry", "expired"), ("margin", "expired")],
+)
+async def test_locked_read_rechecks_cancellation_and_time_after_snapshot(
+    execution_api, running_execution, phase, change, reason
+) -> None:
+    api = execution_api
+    async with running_execution() as run:
+        if change == "origin-expiry":
+            await run.set_origin(expires_at=INSTANT + timedelta(seconds=40))
+        pin, _ = await _identify_read(run, api)
+        snapshots = []
+
+        async def calculate(db, facts, caller):
+            snapshots.append(await _read_number(db, facts, caller))
+            if change == "cancel":
+                await run.cancel()
+            else:
+                seconds = 40 if change == "origin-expiry" else 60
+                await run.clock.set(INSTANT + timedelta(seconds=seconds))
+            return 42
+
+        with pytest.raises(api.ExecutionRefused) as refused:
+            async with _lock_read(run, api, pin, phase=phase, read_snapshot=calculate):
+                pytest.fail("Execution lost authority during the snapshot")
+        assert refused.value.reason == reason
+        assert snapshots == [42]
+
+
+@pytest.mark.parametrize(
+    ("stage", "phase"),
+    [
+        ("identify", None),
+        ("before", "dispatch"),
+        ("after", "dispatch"),
+        ("before", "release"),
+        ("after", "release"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (UnflushedReadState("pending change"), "invalid"),
+        (ValidationError.from_exception_data("Read stamp", []), "invalid"),
+        (OperationalError("read stamp", {}, RuntimeError("fixture")), "unavailable"),
+        (TimeoutError("fixture"), "unavailable"),
+    ],
+    ids=["guard", "validation", "sql", "timeout"],
+)
+async def test_locked_read_refuses_stamp_store_failures(
+    execution_api, running_execution, inspect_pool, monkeypatch, stage, phase, error, reason
+) -> None:
+    api = execution_api
+    async with running_execution() as run:
+        pin, _ = await _identify_read(run, api)
+        active, _ = inspect_pool(run.sessions.kw["bind"])
+        calls = 0
+        snapshots = []
+
+        async def fail_at_boundary(db, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == (2 if stage == "after" else 1):
+                raise error
+            return await turn_origins.read_stamp_in(db, **kwargs)
+
+        async def calculate(db, facts, caller):
+            snapshots.append(await _read_number(db, facts, caller))
+            return 42
+
+        with monkeypatch.context() as patch:
+            patch.setattr(api, "read_stamp_in", fail_at_boundary, raising=False)
+            with pytest.raises(api.ExecutionRefused) as refused:
+                if phase is None:
+                    await _identify_read(run, api)
+                else:
+                    async with _lock_read(run, api, pin, phase=phase, read_snapshot=calculate):
+                        pytest.fail("A failed stamp read reached the protected body")
+            assert refused.value.reason == reason
+        assert snapshots == ([42] if stage == "after" else [])
+        assert not active
+        async with _lock_read(run, api, pin, phase=phase or "dispatch") as (_, answer):
+            assert answer == 42
+
+
+@pytest.mark.parametrize(
+    ("stage", "phase"),
+    [
+        ("identify", None),
+        *[
+            (stage, phase)
+            for phase in ("dispatch", "release")
+            for stage in ("before", "after", "cancel-snapshot", "snapshot", "body")
+        ],
+    ],
+)
+async def test_locked_read_preserves_caller_failure_and_cancellation(
+    execution_api, running_execution, inspect_pool, monkeypatch, stage, phase
+) -> None:
+    api = execution_api
+    async with running_execution() as run:
+        pin, _ = await _identify_read(run, api)
+        active, _ = inspect_pool(run.sessions.kw["bind"])
+        error = OperationalError("caller calculation", {}, RuntimeError("fixture"))
+        reached = asyncio.Event()
+        pending = asyncio.Event()
+        calls = 0
+
+        async def wait_for_cancellation():
+            reached.set()
+            await pending.wait()
+
+        async def record(db, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                await _write_marker(run, db, "uncommitted")
+            if (calls == 1 and stage in {"identify", "before"}) or (
+                calls == 2 and stage == "after"
+            ):
+                await wait_for_cancellation()
+            return await turn_origins.read_stamp_in(db, **kwargs)
+
+        async def calculate(db, facts, caller):
+            assert await _read_number(db, facts, caller) == 42
+            if stage == "snapshot":
+                raise error
+            if stage == "cancel-snapshot":
+                await wait_for_cancellation()
+            return 42
+
+        async def caller():
+            if phase is None:
+                await _identify_read(run, api)
+                return
+            async with _lock_read(run, api, pin, phase=phase, read_snapshot=calculate):
+                if stage == "body":
+                    raise error
+                pytest.fail("An interrupted read reached the protected body")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(api, "read_stamp_in", record, raising=False)
+            if stage in {"snapshot", "body"}:
+                with pytest.raises(OperationalError) as failed:
+                    await caller()
+                assert failed.value is error
+            else:
+                task = asyncio.create_task(caller())
+                try:
+                    async with asyncio.timeout(2):
+                        await reached.wait()
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                finally:
+                    if not task.done():
+                        task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+        assert not active
+        assert await _read_marker(run) is None
+        async with _lock_read(run, api, pin, phase=phase or "dispatch") as (_, answer):
+            assert answer == 42
+
+
+@pytest.mark.parametrize("phase", ["dispatch", "release"])
+async def test_locked_read_does_not_replace_final_execution_checks(
+    execution_api, running_execution, phase
+) -> None:
+    api = execution_api
+    async with running_execution() as run:
+        pin, _ = await _identify_read(run, api)
+        with pytest.raises(api.ExecutionRefused) as refused:
+            async with _lock_read(run, api, pin, phase=phase) as (locked, answer):
+                assert answer == 42
+                await _write_marker(run, locked.outer, "uncommitted")
+                await run.cancel()
+        assert refused.value.reason == "cancelled"
+        assert await _read_marker(run) is None
 
 
 @pytest.mark.parametrize(
@@ -640,12 +1378,14 @@ async def test_cancel_zero_refuses_every_status_and_retry(
 
 @pytest.fixture
 def inspect_pool(request):
-    def instrument(engine):
+    def instrument(engine, *, checkout_order=None):
         checkouts = {}
         observations = []
 
         def checkout(dbapi, record, proxy):
             checkouts[record] = dbapi.driver_connection.get_server_pid()
+            if checkout_order is not None:
+                checkout_order.append(checkouts[record])
 
         def checkin(dbapi, record):
             checkouts.pop(record, None)
@@ -675,6 +1415,70 @@ def inspect_pool(request):
     return instrument
 
 
+async def _change_principal(db, run, *, erase):
+    if erase:
+        from daimon.core.stores.identity import lock_platform_principal
+
+        await lock_platform_principal(db, principal_id=run.principal_id, deleting=True)
+        await db.execute(
+            insert(ErasedPrincipal).values(
+                principal_id=run.principal_id, account_id=run.authority.account_id
+            )
+        )
+        await db.execute(
+            PlatformPrincipal.__table__.delete().where(PlatformPrincipal.id == run.principal_id)
+        )
+    else:
+        other = await make_account(db, tenant=SimpleNamespace(id=run.authority.tenant_id))
+        await db.execute(
+            update(PlatformPrincipal)
+            .where(PlatformPrincipal.id == run.principal_id)
+            .values(account_id=other.id)
+        )
+
+
+@pytest.mark.parametrize("phase", ["dispatch", "release"])
+@pytest.mark.parametrize("erase", [False, True], ids=["reassign", "erase"])
+async def test_locked_read_uses_the_pinned_principal(
+    execution_api, running_execution, monkeypatch, phase, erase
+) -> None:
+    api = execution_api
+    async with running_execution() as run:
+        await _add_second_principal(run)
+        pin, _ = await _identify_read(run, api)
+        observations = []
+        fence = api.fence_writers
+        lock = api.lock_platform_principal
+
+        async def record_fence(db, account_id, *, principal_ids):
+            observations.append(("erasure", account_id, principal_ids))
+            return await fence(db, account_id, principal_ids=principal_ids)
+
+        async def record_lock(db, *, principal_id):
+            observations.append(("principal", principal_id))
+            return await lock(db, principal_id=principal_id)
+
+        monkeypatch.setattr(api, "fence_writers", record_fence)
+        monkeypatch.setattr(api, "lock_platform_principal", record_lock)
+        async with run.sessions.begin() as writer, asyncio.TaskGroup() as group:
+            waiter = await writer.scalar(select(func.pg_backend_pid()))
+            async with _lock_read(run, api, pin, phase=phase) as (locked, answer):
+                assert answer == 42
+                assert observations == [
+                    ("erasure", str(run.authority.account_id), (str(run.principal_id),)),
+                    ("principal", run.principal_id),
+                ]
+                blocker = await locked.outer.scalar(select(func.pg_backend_pid()))
+                task = group.create_task(_change_principal(writer, run, erase=erase))
+                await wait_for_origin_lock(run.sessions, blocker=blocker, waiter=waiter)
+                assert not task.done()
+
+        with pytest.raises(api.ExecutionRefused) as refused:
+            async with _lock_read(run, api, pin, phase=phase):
+                pytest.fail("A changed principal reached the protected body")
+        assert refused.value.reason == "changed"
+
+
 @pytest.mark.parametrize("writer", ["account", "principal", "reassign", "policy", "mapping"])
 @pytest.mark.parametrize("writer_first", [False, True])
 async def test_erasure_and_policy_changes_serialize_with_the_decision(
@@ -696,27 +1500,8 @@ async def test_erasure_and_policy_changes_serialize_with_the_decision(
                 await mux_erasure.mark_erased(
                     db, account_id=pin.account_id, principal_ids=[run.principal_id]
                 )
-            elif writer == "principal":
-                from daimon.core.stores.identity import lock_platform_principal
-
-                await lock_platform_principal(db, principal_id=run.principal_id, deleting=True)
-                await db.execute(
-                    insert(ErasedPrincipal).values(
-                        principal_id=run.principal_id, account_id=pin.account_id
-                    )
-                )
-                await db.execute(
-                    PlatformPrincipal.__table__.delete().where(
-                        PlatformPrincipal.id == run.principal_id
-                    )
-                )
-            elif writer == "reassign":
-                account = await make_account(db, tenant=SimpleNamespace(id=pin.tenant_id))
-                await db.execute(
-                    update(PlatformPrincipal)
-                    .where(PlatformPrincipal.id == run.principal_id)
-                    .values(account_id=account.id)
-                )
+            elif writer in {"principal", "reassign"}:
+                await _change_principal(db, run, erase=writer == "principal")
             elif writer == "policy":
                 assert (
                     await access_policy.set_access_policy(
@@ -1188,7 +1973,15 @@ async def test_cancel_after_final_read_is_outside_the_guarantee(
 
 def test_no_provider_or_public_sender_is_installed(execution_api) -> None:
     root = Path(__file__).resolve().parents[3]
-    names = {"identify_execution", "locked_execution", "require_not_cancelled", "recheck_execution"}
+    names = {
+        "identify_execution",
+        "locked_execution",
+        "require_not_cancelled",
+        "recheck_execution",
+        "ReadPin",
+        "identify_read",
+        "locked_read",
+    }
     source = Path(execution_api.__file__)
     for package in (root / "packages").glob("**/daimon"):
         for path in package.rglob("*.py"):
@@ -1210,41 +2003,94 @@ def test_no_provider_or_public_sender_is_installed(execution_api) -> None:
             assert not forbidden.intersection(alias.name for alias in node.names)
 
 
+@pytest.mark.parametrize("populated", [False, True], ids=["null", "released"])
 async def test_stop_revocation_refuses_with_live_execution(
-    execution_api, running_execution
+    execution_api, running_execution, populated
 ) -> None:
     api = execution_api
     async with running_execution() as run:
-        pin = (await run.identify(api)).pin
-        await run.set_origin(door_release_revision=7)
+        pin, _ = await _identify_read(run, api)
+        revision, evidence, withheld = None, None, None
+        if populated:
+            revision, withheld = 7, True
+            evidence = DoorRelease(
+                v=1,
+                thread_type=11,
+                category_id="10",
+                viewer_ids=("7",),
+                policy_digest="0123456789abcdef" * 4,
+                receivers=(
+                    ReleasedReceiver(
+                        name="receiver-a",
+                        registration_digest=run.authority.registration.digest,
+                        space_name="example",
+                        operation_agent="agent-a",
+                        tool_key="receiver-a/summary",
+                        rooms=("discord:1:11",),
+                        open_threads=("discord:1:12",),
+                    ),
+                ),
+            ).model_dump(mode="json")
+            await run.set_origin(
+                door_release_revision=revision,
+                door_release_evidence=evidence,
+                private_answer_withheld=withheld,
+            )
         async with run.sessions() as reader:
             cached = await reader.get(TurnOrigin, run.origin_id)
-            before = (
-                cached.chat_session_id,
-                cached.lease_holder,
-                cached.lease_fence,
-                cached.memory_read_only,
-                cached.platform_message_id,
-                cached.door_release_revision,
+            assert cached.direct_mention_message_id == "13"
+            async with run.sessions.begin() as writer:
+                await _withdraw_stamp(writer, pin)
+            for identify in (api.identify_execution, api.identify_read):
+                with pytest.raises(api.ExecutionRefused) as refused:
+                    await identify(reader, facts=run.credential)
+                assert refused.value.reason == "invocation"
+            persisted = (
+                await reader.execute(
+                    select(
+                        TurnOrigin.direct_mention_message_id,
+                        TurnOrigin.platform_message_id,
+                        TurnOrigin.direct_mention_user_id,
+                        TurnOrigin.chat_session_id,
+                        TurnOrigin.lease_holder,
+                        TurnOrigin.lease_fence,
+                        TurnOrigin.memory_read_only,
+                        TurnOrigin.human_invocation,
+                        TurnOrigin.attended,
+                        TurnOrigin.door_release_revision,
+                        TurnOrigin.door_release_evidence,
+                        TurnOrigin.private_answer_withheld,
+                        TurnOrigin.door_release_evidence.is_(None),
+                    ).where(TurnOrigin.id == run.origin_id)
+                )
+            ).one()
+            assert persisted == (
+                None,
+                "13",
+                "7",
+                pin.execution.grant,
+                "worker-1",
+                1,
+                True,
+                True,
+                True,
+                revision,
+                evidence,
+                withheld,
+                not populated,
             )
-            assert before[-1] == 7
-            await run.set_origin(direct_mention_message_id=None)
-            with pytest.raises(api.ExecutionRefused, match="^invocation$"):
-                await api.identify_execution(reader, facts=run.credential)
-            await reader.refresh(cached)
-            assert cached.direct_mention_message_id is None
-            assert (
-                cached.chat_session_id,
-                cached.lease_holder,
-                cached.lease_fence,
-                cached.memory_read_only,
-                cached.platform_message_id,
-                cached.door_release_revision,
-            ) == before
             assert await reader.scalar(select(MuxOperation.key)) is None
+            origin = await _ordinary_origin(reader, run)
+            assert origin is not None and origin.id == run.origin_id
+            assert origin.memory_read_only is True
         for phase in ("dispatch", "release"):
-            with pytest.raises(api.ExecutionRefused, match="^invocation$"):
-                await _decision(run, api, pin, phase=phase)
+            with pytest.raises(api.ExecutionRefused) as refused:
+                await _decision(run, api, pin.execution, phase=phase)
+            assert refused.value.reason == "invocation"
+            with pytest.raises(api.ExecutionRefused) as refused:
+                async with _lock_read(run, api, pin, phase=phase):
+                    pytest.fail("A withdrawn mention reached the protected body")
+            assert refused.value.reason == "invocation"
 
 
 @pytest.mark.parametrize("phase", ["dispatch", "release"])
@@ -1258,7 +2104,7 @@ async def test_stop_races_both_origin_lock_modes(
 ) -> None:
     api = execution_api
     async with running_execution() as run:
-        pin = (await run.identify(api)).pin
+        pin, _ = await _identify_read(run, api)
         reached = asyncio.Event()
         waiter = None
         execute = AsyncSession.execute
@@ -1272,32 +2118,36 @@ async def test_stop_races_both_origin_lock_modes(
             return await execute(db, statement, *args, **kwargs)
 
         async def withdraw(db):
-            columns = (
-                {"chat_session_id": None, "lease_holder": None, "lease_fence": None}
-                if order == "clear-first"
-                else {"direct_mention_message_id": None}
-            )
-            await db.execute(
-                update(TurnOrigin).where(TurnOrigin.id == run.origin_id).values(**columns)
-            )
+            if order == "clear-first":
+                await turn_origins.bind_origin_session(
+                    db,
+                    origin_id=run.origin_id,
+                    chat_session_id=None,
+                    expected_binding=_stamp_binding(pin),
+                )
+            else:
+                await _withdraw_stamp(db, pin)
 
         async def decide():
             if order == "rollback":
-                await _decision(run, api, pin, phase=phase)
+                async with _lock_read(run, api, pin, phase=phase) as (_, answer):
+                    assert answer == 42
             else:
                 reason = "changed" if order == "clear-first" else "invocation"
-                with pytest.raises(api.ExecutionRefused, match=f"^{reason}$"):
-                    await _decision(run, api, pin, phase=phase)
+                with pytest.raises(api.ExecutionRefused) as refused:
+                    async with _lock_read(run, api, pin, phase=phase):
+                        pytest.fail("The original pin survived a committed withdrawal or clear")
+                assert refused.value.reason == reason
 
         monkeypatch.setattr(AsyncSession, "execute", observe)
         if order == "reader-first":
             async with run.sessions.begin() as writer, asyncio.TaskGroup() as group:
                 writer_pid = await writer.scalar(select(func.pg_backend_pid()))
-                async with run.lock(api, pin, phase=phase) as locked:
+                async with _lock_read(run, api, pin, phase=phase) as (_, answer):
+                    assert answer == 42
                     task = group.create_task(withdraw(writer))
                     await wait_for_origin_lock(run.sessions, blocker=waiter, waiter=writer_pid)
                     assert not task.done()
-                    await _snapshot(locked)
             await decide()
         else:
             async with (
@@ -1312,6 +2162,14 @@ async def test_stop_races_both_origin_lock_modes(
                 await wait_for_origin_lock(run.sessions, blocker=blocker, waiter=waiter)
                 if order == "rollback":
                     await writer.rollback()
+
+        async with run.sessions() as reader:
+            origin = await _ordinary_origin(reader, run)
+            if order == "clear-first":
+                assert origin is None
+            else:
+                assert origin is not None and origin.id == run.origin_id
+                assert origin.direct_mention_message_id == ("13" if order == "rollback" else None)
 
 
 class CallerError(Exception):
