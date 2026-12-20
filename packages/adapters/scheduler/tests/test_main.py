@@ -8,6 +8,7 @@ lifecycle (covered by ``tests/integration/test_routines_end_to_end.py``).
 from __future__ import annotations
 
 import asyncio
+import errno
 import functools
 import json
 import os
@@ -5605,6 +5606,33 @@ _DISCOVERY_WARNING = {
 }
 
 
+def _combined_refusal():
+    return OSError(
+        "Multiple exceptions: "
+        f"[Errno {errno.ECONNREFUSED}] Connect call failed ('::1', 5432, 0, 0), "
+        f"[Errno {errno.ECONNREFUSED}] Connect call failed ('192.0.2.1', 5432)"
+    )
+
+
+def _refusal():
+    return ConnectionRefusedError(_SECRET_DB_ERROR)
+
+
+def _programming_error():
+    return ProgrammingError("SELECT ...", None, Exception(_SECRET_DB_ERROR))
+
+
+def _assert_discovery_warning(logs):
+    assert [
+        entry
+        for entry in logs
+        if entry["event"] in (_DISCOVERY_WARNING["event"], "scheduler.step.failed")
+    ] == [_DISCOVERY_WARNING]
+    assert _SECRET_DB_ERROR not in repr(logs)
+    assert "192.0.2.1" not in repr(logs)
+    assert "Multiple exceptions:" not in repr(logs)
+
+
 @pytest.fixture
 def receiver_startup(db_clean, db_nullpool_engine, monkeypatch):
     def configure(*, missing=None, enrolled=True, signing=True, usage=False, interval=0):
@@ -5904,6 +5932,8 @@ async def test_limited_startup_runs_only_receiver_work(receiver_startup, monkeyp
         "build_turn_deps",
         "AgentChats",
         "LongJobExecutor",
+        "_sweep_retention",
+        "retention_sweep",
         "_sweep_selfhosted_catalogs",
         "runtime_health",
         "_run_loops",
@@ -5967,14 +5997,21 @@ async def test_missing_signer_does_not_disable_the_scheduler(
         pytest.param("eligibility", id="failed_eligibility_read_is_not_an_empty_queue"),
     ],
 )
-async def test_receiver_start_failure_is_closed_and_nonzero(receiver_startup, monkeypatch, phase):
+@pytest.mark.parametrize(
+    "make_error",
+    [_refusal, _combined_refusal],
+    ids=["refusal", "combined-refusal"],
+)
+async def test_receiver_start_failure_is_closed_and_nonzero(
+    receiver_startup, monkeypatch, phase, make_error
+):
     startup = receiver_startup(
         missing=None if phase == "normal-acquire" else "jwt",
         enrolled=phase != "eligibility",
     )
 
     async def fail(*_args):
-        raise ConnectionRefusedError(_SECRET_DB_ERROR)
+        raise make_error()
 
     if phase == "eligibility":
         monkeypatch.setattr(erasure_work, "pending_ids", fail)
@@ -5994,75 +6031,93 @@ async def test_receiver_start_failure_is_closed_and_nonzero(receiver_startup, mo
         report["detail"] = _MISSING_JWT
     assert [entry for entry in logs if entry["event"].startswith("scheduler.")] == [report]
     assert _SECRET_DB_ERROR not in repr(logs)
+    assert "192.0.2.1" not in repr(logs)
+    assert "Multiple exceptions:" not in repr(logs)
 
 
-@pytest.mark.parametrize("limited", [False, True])
+@pytest.mark.parametrize("limited", [False, True], ids=["normal", "limited"])
+@pytest.mark.parametrize(
+    "make_error",
+    [_programming_error, _combined_refusal],
+    ids=["programming", "combined-refusal"],
+)
 async def test_receiver_once_discovery_failure_is_closed_and_nonzero(
-    receiver_startup, monkeypatch, limited
+    receiver_startup, monkeypatch, limited, make_error
 ):
     startup = receiver_startup(missing="jwt" if limited else None)
     work = await _receiver_work(startup)
 
     async def refuse(_session):
-        raise ProgrammingError("SELECT ...", None, Exception(_SECRET_DB_ERROR))
+        raise make_error()
 
     monkeypatch.setattr(erasure_work, "pending_ids", refuse)
     monkeypatch.setattr(erasure_fanout, "_exchange", _forbid_receiver_calls)
     with structlog.testing.capture_logs() as logs:
         assert await startup.run("--once") == 1
-    assert [entry for entry in logs if entry["event"] == _DISCOVERY_WARNING["event"]] == [
-        _DISCOVERY_WARNING,
-    ]
-    assert not any(entry["event"] == "scheduler.step.failed" for entry in logs)
-    assert _SECRET_DB_ERROR not in repr(logs)
+
+    _assert_discovery_warning(logs)
     assert await _receiver_state(startup, work) == work
-
-
-@pytest.mark.parametrize("error", [RuntimeError, PermissionError, FileNotFoundError, OSError])
-async def test_receiver_discovery_propagates_unrelated_errors(receiver_startup, monkeypatch, error):
-    startup = receiver_startup(missing="jwt")
-
-    async def unrelated(_session):
-        raise error(_SECRET_DB_ERROR)
-
-    monkeypatch.setattr(erasure_work, "pending_ids", unrelated)
-    with pytest.raises(error, match=_SECRET_DB_ERROR):
-        await startup.run("--once")
 
 
 @pytest.mark.parametrize(
     "error",
     [
-        ConnectionRefusedError(_SECRET_DB_ERROR),
-        ProgrammingError("SELECT ...", None, Exception(_SECRET_DB_ERROR)),
+        RuntimeError(_SECRET_DB_ERROR),
+        PermissionError(_SECRET_DB_ERROR),
+        FileNotFoundError(_SECRET_DB_ERROR),
+        OSError(_SECRET_DB_ERROR),
+        OSError(
+            "Multiple exceptions: "
+            f"[Errno {errno.ECONNREFUSED}] Connect call failed ('192.0.2.1', 5432), "
+            f"[Errno {errno.EACCES}] Permission denied"
+        ),
     ],
-    ids=["refusal", "programming"],
+    ids=["runtime", "permission", "missing-file", "unclassified", "mixed-refusal"],
+)
+async def test_receiver_discovery_propagates_unrelated_errors(receiver_startup, monkeypatch, error):
+    startup = receiver_startup(missing="jwt")
+
+    async def unrelated(_session):
+        raise error
+
+    monkeypatch.setattr(erasure_work, "pending_ids", unrelated)
+    monkeypatch.setattr(erasure_fanout, "_exchange", _forbid_receiver_calls)
+    with pytest.raises(type(error)) as raised:
+        await startup.run("--once")
+    assert raised.value is error
+
+
+@pytest.mark.parametrize(
+    "make_error",
+    [_refusal, _programming_error, _combined_refusal],
+    ids=["refusal", "programming", "combined-refusal"],
 )
 async def test_receiver_discovery_refusal_does_not_stop_normal_loops(
-    receiver_startup, monkeypatch, error
+    receiver_startup, monkeypatch, make_error
 ):
     startup = receiver_startup()
     work = await _receiver_work(startup)
     discover = erasure_work.pending_ids
     failed = asyncio.Event()
     ticked = asyncio.Event()
-    exchanged = asyncio.Event()
+    requests = []
 
     async def discovery(session):
         if not failed.is_set():
             failed.set()
-            raise error
-        if exchanged.is_set():
+            raise make_error()
+        if requests:
             startup.handlers[signal.SIGTERM]()
         await ticked.wait()
         return await discover(session)
 
     async def tick(*_args, **_kwargs):
-        await failed.wait()
-        ticked.set()
+        if failed.is_set():
+            ticked.set()
 
-    async def exchange(**_kwargs):
-        exchanged.set()
+    async def exchange(*, body, **_kwargs):
+        assert ticked.is_set()
+        requests.append(body)
         return _RECEIVER_PREVIEW
 
     monkeypatch.setattr(erasure_work, "pending_ids", discovery)
@@ -6070,9 +6125,11 @@ async def test_receiver_discovery_refusal_does_not_stop_normal_loops(
     monkeypatch.setattr(erasure_fanout, "_exchange", exchange)
     with structlog.testing.capture_logs() as logs:
         assert await startup.run() == 0
-    assert [entry for entry in logs if entry["event"] == _DISCOVERY_WARNING["event"]] == [
-        _DISCOVERY_WARNING,
-    ]
+
+    assert failed.is_set()
+    assert ticked.is_set()
+    assert requests == [_RECEIVER_BODY]
+    _assert_discovery_warning(logs)
     assert (await _receiver_state(startup, work)).op == "erase"
 
 

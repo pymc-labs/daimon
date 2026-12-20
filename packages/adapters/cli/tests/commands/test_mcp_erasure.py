@@ -4,6 +4,7 @@ import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 from uuid import UUID
 
 import click
@@ -119,12 +120,12 @@ def _registration(name, url):
     ],
     indirect=True,
 )
-def test_pending_lists_every_outstanding_request(operator):
+def test_pending_lists_every_outstanding_request(operator, monkeypatch):
     sessions = operator
 
     async def seed():
         await _seed(sessions, 2, op="erase", remove_tenant=True)
-        await _seed(sessions, remove_tenant=True)
+        first = await _seed(sessions, remove_tenant=True)
         await _seed(sessions, 3, server="records-other", origin="https://other.example:9443")
         await _seed(sessions, 4, live=True)
         await _seed(sessions, 5, server="missing", origin="https://missing.example:443")
@@ -135,7 +136,18 @@ def test_pending_lists_every_outstanding_request(operator):
                 == "recorded"
             )
 
-    asyncio.run(seed())
+        return first
+
+    first = asyncio.run(seed())
+    pending_ids = erasure_work.pending_ids
+
+    async def advance_after_selection(session):
+        ids = await pending_ids(session)
+        async with sessions.begin() as writer:
+            assert await erasure_work.apply_answer(writer, work=first, body=_PREVIEW)
+        return ids
+
+    monkeypatch.setattr(erasure_work, "pending_ids", advance_after_selection)
     result = _invoke(*_PENDING)
     assert (result.exit_code, result.stderr) == (0, "")
     assert result.stdout == (
@@ -150,6 +162,7 @@ def test_pending_lists_every_outstanding_request(operator):
         "Workspace discord:1\nServer missing\nIssuer daimon\nOrigin https://missing.example:443\n"
         "Waiting for preview. The receiver is no longer registered.\n"
     )
+    assert asyncio.run(_state(sessions, first)).op == "erase"
 
 
 @pytest.mark.parametrize("failure", ["empty", "snapshot", "cleanup", "config"])
@@ -307,7 +320,8 @@ def test_acknowledge_refuses_unavailable_work(operator, state, diagnostic):
 
 
 @pytest.mark.parametrize(
-    "case", ["decline", "interrupt", "pipe", "bad-id", "missing-id", "yes", "force", "extra"]
+    "case",
+    ["decline", "interrupt", "ctrl-c", "pipe", "bad-id", "missing-id", "yes", "force", "extra"],
 )
 def test_acknowledge_requires_interactive_confirmation(operator, monkeypatch, case):
     sessions = operator
@@ -321,9 +335,22 @@ def test_acknowledge_requires_interactive_confirmation(operator, monkeypatch, ca
         "force": [_REQUEST, "--force"],
         "extra": [_REQUEST, _REQUEST],
     }.get(case, [_REQUEST])
-    if case == "interrupt":
+    if case in ("interrupt", "ctrl-c"):
         monkeypatch.setattr(cli_main.sys, "argv", ["daimon", *_ACKNOWLEDGE, _REQUEST])
-        result = ClickRunner().invoke(click.Command("daimon", callback=cli_main.main), input="")
+        interrupt = Mock(side_effect=KeyboardInterrupt)
+
+        def ctrl_c():
+            with patch("click.termui.visible_prompt_func", interrupt):
+                cli_main.main()
+
+        callback = ctrl_c if case == "ctrl-c" else cli_main.main
+        result = ClickRunner().invoke(
+            click.Command("daimon", callback=callback),
+            input="y\n" if case == "ctrl-c" else "",
+        )
+        if case == "ctrl-c":
+            interrupt.assert_called_once()
+            assert "Close this request without confirmation?" in result.stdout
     else:
         result = _invoke(*_ACKNOWLEDGE, *arguments, input="n\n" if case == "decline" else "y\n")
     if case == "pipe":
@@ -332,7 +359,7 @@ def test_acknowledge_requires_interactive_confirmation(operator, monkeypatch, ca
             _DISPLAY + "Waiting for preview. The receiver is no longer registered.\n",
             "Acknowledgement requires an interactive terminal. Nothing was changed.\n",
         )
-    elif case in ("decline", "interrupt"):
+    elif case in ("decline", "interrupt", "ctrl-c"):
         assert result.exit_code == 1
         assert result.stdout.startswith(_DISPLAY)
         if case == "decline":

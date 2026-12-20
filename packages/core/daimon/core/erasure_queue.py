@@ -5,10 +5,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import structlog
-from daimon.core.db_transient import database_failure_passes, sqlstate
+from daimon.core.db_transient import is_database_io_failure
 from daimon.core.erasure_fanout import exchange_erasure
 from daimon.core.stores import erasure_work
-from sqlalchemy.exc import SQLAlchemyError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -36,11 +35,7 @@ async def sweep_erasure(
         async with sessions() as session:
             request_ids = await erasure_work.pending_ids(session)
     except Exception as error:
-        if not (
-            isinstance(error, SQLAlchemyError)
-            or database_failure_passes(error, during_database_io=True)
-            or sqlstate(error) is not None
-        ):
+        if not is_database_io_failure(error):
             raise
         log.warning("scheduler.erasure_discovery_failed", reason="store_failed")
         return False

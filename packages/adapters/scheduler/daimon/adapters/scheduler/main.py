@@ -41,7 +41,7 @@ from daimon.core.config import (
 )
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.db import build_engine, build_session_factory
-from daimon.core.db_transient import database_failure_passes, sqlstate
+from daimon.core.db_transient import is_database_io_failure
 from daimon.core.defaults.loader import parse_deployment_default
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.direct_messages import run_dm_routine
@@ -1687,21 +1687,18 @@ async def run(
         signal_handlers = stack.enter_context(contextlib.ExitStack())
         normal_clients = await stack.enter_async_context(contextlib.AsyncExitStack())
         key = scheduler_settings.advisory_lock_key
+        enrolled = routine_error is not None and any(
+            door.door.erasure is True for door in settings.mcp_identity.doors
+        )
         try:
-            if routine_error is not None and not any(
-                door.door.erasure is True for door in settings.mcp_identity.doors
-            ):
+            if routine_error is not None and not enrolled:
                 async with sm() as session:
                     outstanding = await erasure_work.pending_ids(session)
                 if not outstanding:
                     raise routine_error
             lock_conn = await _acquire_advisory_lock(engine, key)
         except Exception as error:
-            if not (
-                isinstance(error, SQLAlchemyError)
-                or database_failure_passes(error, during_database_io=True)
-                or sqlstate(error) is not None
-            ):
+            if error is routine_error or not is_database_io_failure(error):
                 raise
             fields = {"reason": "store_failed"}
             if routine_error is not None:
