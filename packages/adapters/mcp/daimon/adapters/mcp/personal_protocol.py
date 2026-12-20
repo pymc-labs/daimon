@@ -215,7 +215,9 @@ def public_personal_answer(
         permitted = frozenset(permitted_reads)
         visible: list[JsonValue] = []
         for name, kind in declaration.tools:
-            if kind == "read" and name in permitted and name in advertised:
+            if kind == "read" and name in permitted:
+                if name not in advertised:
+                    raise ValueError("invalid receiver response")
                 tool = advertised[name]
                 _check_personal_schema(tool["inputSchema"])
                 if "outputSchema" in tool:

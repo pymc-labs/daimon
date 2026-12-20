@@ -429,6 +429,7 @@ async def test_personal_catalogue_requires_the_reviewed_name_set(
     assert personal_protocol.catalogue_agrees(declaration, reply.catalogue) is agrees
     if agrees:
         # A valid public list alone carries no evidence of the receiver's full catalogue.
+        assert not personal_protocol.catalogue_agrees(declaration, reply.catalogue * 2)
         reply = replace(reply, catalogue=None)
     with pytest.raises(ValueError, match="^invalid receiver response$"):
         personal_protocol.public_personal_answer(
@@ -529,6 +530,13 @@ async def test_personal_catalogue_never_guesses_a_read(
     assert reply.status == 200
     if agrees is UNREADABLE:
         assert reply.catalogue == UNREADABLE
+        with pytest.raises(ValueError, match="^invalid receiver response$"):
+            personal_protocol.public_personal_answer(
+                DoorRequest(LIST, "2025-06-18"),
+                reply,
+                declaration=declaration,
+                permitted_reads=("summary",),
+            )
     assert personal_protocol.catalogue_agrees(declaration, reply.catalogue) is (agrees is True)
 
 
@@ -585,6 +593,30 @@ async def test_personal_listing_contains_only_effective_reviewed_reads():
         "id": 9,
         "result": {"tools": [first, public_tool]},
     }
+    partial = replace(reply, answer={"jsonrpc": "2.0", "id": 9, "result": {"tools": [first]}})
+    assert personal_protocol.catalogue_agrees(declaration, partial.catalogue)
+    assert public_door_answer(admitted, partial) == partial.answer
+    visible = personal_protocol.public_personal_answer(
+        admitted, partial, declaration=declaration, permitted_reads=("first", "rewrite")
+    )
+    assert visible == partial.answer
+    with pytest.raises(ValueError, match="^invalid receiver response$"):
+        personal_protocol.public_personal_answer(
+            admitted, partial, declaration=declaration, permitted_reads=("first", "summary")
+        )
+
+
+BUSINESS_ROW = {
+    "authorization": "approved",
+    "headers": {"Authorization": "column title"},
+    "audience": "staff",
+    "withheld": 12,
+    "privateComparison": {"result": "prior quarter"},
+    "own": {"spaces": [], "history": {}},
+    "detail": [[{"authorization": "pending", "withheld": False}]],
+    "Daimon/link": "kept",
+    "note": "The _meta and daimon/audience fields are documented.",
+}
 
 
 @pytest.mark.parametrize(
@@ -630,6 +662,34 @@ async def test_personal_listing_contains_only_effective_reviewed_reads():
                 },
             },
             id="public-content-and-business-data",
+        ),
+        pytest.param(
+            {
+                "result": {
+                    "content": [],
+                    "structuredContent": {
+                        "rows": [
+                            {
+                                "_meta": {
+                                    "privateComparison": {"result": "private-comparison"},
+                                    "headers": {"Authorization": "private-authorization"},
+                                    "daimon/audience": "private-audience",
+                                    "daimon/withheld": True,
+                                },
+                                "daimon/comparison": {"result": "private-result"},
+                                "cells": [[{"_meta": None, "daimon/withheld": True}, 0]],
+                            }
+                        ]
+                    },
+                }
+            },
+            {"result": {"content": [], "structuredContent": {"rows": [{"cells": [[{}, 0]]}]}}},
+            id="nested-metadata",
+        ),
+        pytest.param(
+            {"result": {"content": [], "structuredContent": {"rows": [BUSINESS_ROW]}}},
+            {"result": {"content": [], "structuredContent": {"rows": [BUSINESS_ROW]}}},
+            id="business-names",
         ),
         pytest.param(
             {
@@ -721,7 +781,7 @@ async def test_personal_projection_never_returns_private_receiver_material(answe
             )
         except ValueError as error:
             failure = str(error)
-        assert (failure, "private-error" in json.dumps(public)) == (
+        assert (failure, public is not None) == (
             "invalid receiver response",
             False,
         )
@@ -830,6 +890,41 @@ async def test_personal_initialize_requires_valid_parameters(params):
     assert reads == [len(raw)]
 
 
+@pytest.mark.parametrize("failed", [False, True])
+def test_personal_initialize_projection(failed):
+    body = {"jsonrpc": "2.0", "id": 9, "method": "initialize", "params": _INIT}
+    admitted = DoorRequest(body, "2025-11-25")
+    info = {"name": "records", "version": "1"}
+    result = {
+        "protocolVersion": admitted.protocol,
+        "serverInfo": info | {"_meta": "private-info"},
+        "capabilities": {"tools": {"listChanged": True}, "other": "private-extra"},
+        "instructions": "private-text",
+        "isError": failed,
+    }
+    reply = BufferedDoorReply(200, {"jsonrpc": "2.0", "id": 9, "result": result})
+    expected = {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "result": {
+            "protocolVersion": admitted.protocol,
+            "serverInfo": info,
+            "capabilities": {"tools": {}},
+        },
+    }
+    assert public_door_answer(admitted, reply) == expected
+    if failed:
+        with pytest.raises(ValueError, match="^invalid receiver response$"):
+            personal_protocol.public_personal_answer(
+                admitted, reply, declaration=READ_DECLARATION, permitted_reads=()
+            )
+    else:
+        public = personal_protocol.public_personal_answer(
+            admitted, reply, declaration=READ_DECLARATION, permitted_reads=()
+        )
+        assert public == expected
+
+
 @pytest.mark.parametrize("field", ["inputSchema", "outputSchema"])
 @pytest.mark.parametrize(
     "fragment",
@@ -846,6 +941,8 @@ async def test_personal_initialize_requires_valid_parameters(params):
         {"x-extra": [{"properties": {"daimon/link": {"type": "string"}}}]},
         {"examples": [{"_meta": {"daimon/audience": "private-marker"}}]},
         {"properties": {"daimon/audience": "private-marker"}},
+        {"dependentRequired": {"row": {"type": "string"}}},
+        {"dependencies": {"row": ["count", 1]}},
     ],
     ids=[
         "root",
@@ -860,6 +957,8 @@ async def test_personal_initialize_requires_valid_parameters(params):
         "extension",
         "literal",
         "bad-map",
+        "bad-dependent-required",
+        "bad-dependencies",
     ],
 )
 async def test_personal_listing_refuses_schema_metadata(field, fragment):
