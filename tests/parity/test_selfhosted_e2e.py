@@ -67,6 +67,7 @@ from daimon.core.turn.termination import TerminationReason, termination_reason
 from daimon.testing.turn_fakes import RecordingLifecycle
 from daimon_harness import relay, workspace_archive
 from mux.contracts.config import BackendConfig
+from mux.contracts.events import Event
 from mux.contracts.ids import ModelRef, SkillRef
 from mux.contracts.resources import AgentPatch, AgentSpec, MCPConnection, ToolSpec
 from mux.testing.fake_model_server import Usage, say
@@ -193,10 +194,28 @@ def steered(e2e: E2E) -> list[str]:
 
 @pytest.mark.parametrize("with_file", [False, True])
 async def test_a_message_sent_while_a_reply_runs_reaches_the_loop_once(
-    e2e: E2E, with_file: bool
+    e2e: E2E, with_file: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """pi takes the message into the running reply, which answers both and ends as any
-    finished reply does: no Stopped notice, one bill, and the next reply leaves it be."""
+    """The running reply takes the follow-up once, with its files, and bills once."""
+    ready = asyncio.Event()
+
+    class ObserveStart(RecordingLifecycle):
+        async def on_provider_event(self, event: Event) -> None:
+            if (
+                event.type == "session.status_running"
+                and event.thread_id is None
+                and event.turn_id is not None
+                and e2e.steering is not None
+                and event.session_id == e2e.steering.session
+            ):
+                ready.set()
+
+    # Exercise the real stream without waiting out its poll intervals.
+    monkeypatch.setattr(
+        "mux.drivers.selfhosted.events.random",
+        SimpleNamespace(uniform=lambda *_: 0.0),
+    )
+
     took = {"role": "user", "content": [{"type": "text", "text": "{prompt}"}]}
     started = {"emit": {"type": "message_start", "message": took}}
     e2e.pi.script([PROMPT, ASK, {"expect": "steer"}, started, *replying("Both")[2:]])
@@ -206,12 +225,17 @@ async def test_a_message_sent_while_a_reply_runs_reaches_the_loop_once(
     async def load() -> Attached:
         return Attached("Also this", files=(notes,))
 
-    running = asyncio.create_task(e2e.reply("Start"))
-    await e2e.gateway.wait_for_requests(1, timeout_s=60)
-    files = load if with_file else None
-    assert await steering.offer(e2e.steering, PERSON, "Also this", "m2", files)
-    assert not await steering.offer(e2e.steering, PERSON, "Also this", "m2")
-    reply = await running
+    async with asyncio.timeout(60), asyncio.TaskGroup() as tasks:
+        running = tasks.create_task(e2e.reply("Start", lifecycle=ObserveStart()))
+        waiting = tasks.create_task(ready.wait())
+        await asyncio.wait((running, waiting), return_when=asyncio.FIRST_COMPLETED)
+        if running.done():
+            pytest.fail(f"Reply ended before steering: {running.result().outcome.state.error!r}")
+
+        files = load if with_file else None
+        assert await steering.offer(e2e.steering, PERSON, "Also this", "m2", files)
+        assert not await steering.offer(e2e.steering, PERSON, "Also this", "m2")
+        reply = await running
 
     assert reply.outcome.state.error is None
     assert [state.termination for state in reply.lifecycle.terminal_success] == [
