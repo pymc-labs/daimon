@@ -59,6 +59,7 @@ class Installation:
         self.api = fake.RestDiscord(server)
         self.signal = signal
         self.sql = []
+        self.passes = 0
         self.driver = None
         self.offers = []
 
@@ -75,11 +76,14 @@ class Installation:
             ).one_or_none()
 
     async def wait_for(self, condition):
-        async with asyncio.timeout(3):
-            while not (value := await condition()):
-                await self.signal.wait()
-                self.signal.clear()
-            return value
+        try:
+            async with asyncio.timeout(3):
+                while not (value := await condition()):
+                    await self.signal.wait()
+                    self.signal.clear()
+                return value
+        except TimeoutError:
+            pytest.fail(f"the worker never reached {condition.__name__}")
 
     async def take(self):
         async def take_ready():
@@ -246,6 +250,7 @@ async def installation(
             @event.listens_for(engine.sync_engine, "before_cursor_execute")
             def record(conn, cursor, statement, params, context, executemany):
                 case.sql.append(statement)
+                loop.call_soon_threadsafe(signal.set)
 
             @event.listens_for(engine.sync_engine, "checkin")
             def checked_in(conn, record):
@@ -261,6 +266,7 @@ async def installation(
             case.driver = driver
 
         async def observe_maintenance(driver):
+            case.passes += 1
             loop.call_soon_threadsafe(signal.set)
             return await original_maintain(driver)
 
@@ -339,6 +345,9 @@ async def test_renew_rereads_eligibility_after_its_frozen_clock(installation):
     await case.advance(3)
     assert (await case.withdrawn()).certification == first.certification, (
         "renewal withdraws the proof after Spaces switches off"
+    )
+    assert not any("SET confirmed_at" in statement for statement in case.sql), (
+        "renewal rereads eligibility instead of reusing the earlier pass"
     )
 
 
@@ -828,31 +837,22 @@ async def test_failed_eligibility_refresh_withdraws_active_proof(installation, m
     assert (await case.withdrawn()).certification == first.certification
 
 
-async def test_frozen_clock_never_moves_during_commit_or_lock_wait(installation, monkeypatch):
+async def test_frozen_clock_never_moves_during_commit_or_lock_wait(installation):
     case = installation
     first = await case.confirm(await case.publish(await case.take()))
-    gate = PhaseGate()
-    actual_renew = proof.renew
 
-    async def renew_at_lock(session, **kwargs):
-        checkpoint = kwargs["checkpoint"]
+    async def waiting_for_row():
+        return any("FOR UPDATE" in statement for statement in case.sql)
 
-        async def hold_after_lock(stage, stamp):
-            if stage == "write":
-                await gate.hold()
-            await checkpoint(stage, stamp)
-
-        kwargs["checkpoint"] = hold_after_lock
-        return await actual_renew(session, **kwargs)
-
-    monkeypatch.setattr(proof, "renew", renew_at_lock)
-    await case.advance(3)
-    await case.advance(2)
-    try:
-        await gate.wait()
+    async with case.sessions.begin() as holder:
+        await holder.execute(
+            text("SELECT 1 FROM discord_signed_evidence WHERE tenant_id = :tenant FOR UPDATE"),
+            {"tenant": TENANT},
+        )
+        await case.advance(3)
+        await case.advance(2)
+        await case.wait_for(waiting_for_row)
         await case.primary.set(case.started + timedelta(seconds=8))
-    finally:
-        gate.release()
 
     async def read_advanced():
         row = await case.evidence()
@@ -904,10 +904,20 @@ async def test_lost_worker_cannot_recover_from_healthy_reports(installation, mon
     case.handle.writers_changed(TENANT, replace(case.handle.writers[TENANT], raw_version=1))
     assert (await case.withdrawn()).certification == first.certification
     requests = inbox.requested_report
+    after_loss = len(case.sql)
     case.handle._emit_report()
     await case.advance(3)
+    passes = case.passes
+
+    async def several_passes():
+        return case.passes >= passes + 3
+
+    await case.wait_for(several_passes)
     assert inbox.lost and inbox.requested_report == requests, (
         "healthy service never resets observation loss"
+    )
+    assert not any("nextval" in statement for statement in case.sql[after_loss:]), (
+        "a lost worker allocates nothing after healthy reports"
     )
     assert case.handle.take_ready_allocation(fake.GUILD, TENANT) is None
 
