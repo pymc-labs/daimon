@@ -7,20 +7,27 @@ The workspace has two teams. "north" holds every room whose viewers all hold the
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
+import os
 import re
+import stat
+import subprocess
+import sys
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+import click
 import pytest
 import yaml
+from click.testing import Result
 from daimon.adapters.cli.commands import spaces as spaces_cmd
 from daimon.adapters.cli.commands.spaces import (
     SpacesRefused,
@@ -33,6 +40,7 @@ from daimon.adapters.cli.tenant import TenantSelector
 from daimon.core.access_policy import TenantAccessPolicy, is_discord_snowflake
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
+from daimon.core.config import Settings
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.space_access import Access, NoRoom, Place, Room, Standing, resolve_place
 from daimon.core.spaces import CARRIED_KEYS, WORKSPACE, Audience, Call, spaces_of
@@ -56,6 +64,7 @@ from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.spaces import Pin, named_space_id
+from daimon.core.turn.runtime_manifest import ProviderRuntimeConfigurationError
 from daimon.testing.factories import make_account, make_tenant, make_tenant_github_repo
 from hypothesis import given
 from hypothesis import strategies as st
@@ -177,9 +186,13 @@ async def _check(w: World, path: Path) -> str:
     return (await _checked(w, path))[0]
 
 
-@pytest.fixture
-def spaces_cli(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Awaitable[bytes]]:
-    async def run(w: World, *args: str) -> bytes:
+async def _invoke_spaces(*args: str, env: Mapping[str, str] | None = None) -> Result:
+    runner = CliRunner()
+    return await asyncio.to_thread(runner.invoke, app, ["spaces", *args], env=env)
+
+
+def _spaces_runner(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Awaitable[Result]]:
+    async def run(w: World, *args: str) -> Result:
         @asynccontextmanager
         async def runtime(_settings: object):
             yield SimpleNamespace(
@@ -188,20 +201,25 @@ def spaces_cli(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Awaitable[bytes
             )
 
         monkeypatch.setattr(spaces_cmd, "build_runtime", runtime)
-        result = await asyncio.to_thread(
-            CliRunner().invoke,
-            app,
-            ["spaces", *args, "--tenant", str(w.tenant)],
-            env={"COLUMNS": "80"},
-        )
-        assert result.exit_code == 0, (result.output, result.exception)
-        return result.stdout_bytes
+        return await _invoke_spaces(*args, "--tenant", str(w.tenant), env={"COLUMNS": "80"})
 
     monkeypatch.setattr(
         spaces_cmd,
         "load_settings",
         lambda: SimpleNamespace(cli=SimpleNamespace(local_user="operator")),
     )
+    return run
+
+
+@pytest.fixture
+def spaces_cli(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Awaitable[bytes]]:
+    invoke = _spaces_runner(monkeypatch)
+
+    async def run(w: World, *args: str) -> bytes:
+        result = await invoke(w, *args)
+        assert result.exit_code == 0, (result.output, result.exception)
+        return result.stdout_bytes
+
     return run
 
 
@@ -1323,6 +1341,12 @@ def _file_of(tmp_path: Path, doc: Mapping[str, object]) -> Path:
     return _file(tmp_path, yaml.safe_dump({"why": "test", "approved_by": "an admin", **doc}))
 
 
+CONVERSION_INSTRUCTION = (
+    "Old settings open nothing. Keep them unchanged, remove them, or place them on a signed "
+    "receiver with `daimon spaces convert --server NAME`."
+)
+
+
 async def test_check_and_apply_of_the_export_change_nothing_and_say_old_settings_open_nothing(
     schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
 ) -> None:
@@ -1338,11 +1362,12 @@ async def test_check_and_apply_of_the_export_change_nothing_and_say_old_settings
     assert code == 0, report
     assert "- Nothing: the Spaces are as stored." in report
     assert (
-        "Old settings open nothing. Keep the stored value unchanged or remove it. "
+        f"{CONVERSION_INSTRUCTION} "
         'Kept as stored: "alpha" (meetings, drive, integrations), "beta" (meetings, drive, '
         "integrations)."
     ) in report
-    await _apply(w, path, _base(report), stage_only=True)
+    applied = await _apply(w, path, _base(report), stage_only=True)
+    assert CONVERSION_INSTRUCTION in applied, applied
     assert json.dumps(await _stored_spaces(w), sort_keys=True) == json.dumps(before, sort_keys=True)
 
 
@@ -1403,7 +1428,9 @@ async def test_a_file_that_keeps_or_removes_old_settings_applies_and_the_earlier
 
     report, code = await _checked(w, path)
     assert code == 0, report
-    await _apply(w, path, _base(report), stage_only=True)
+    applied = await _apply(w, path, _base(report), stage_only=True)
+    assert CONVERSION_INSTRUCTION in report, report
+    assert CONVERSION_INSTRUCTION in applied, applied
 
     stored = await _stored_spaces(w)
     if kept is None:
@@ -1460,9 +1487,945 @@ async def test_a_file_that_adds_or_changes_an_old_setting_is_refused_by_check_an
     report, code = await _checked(w, path)
     assert code == spaces_cmd.REFUSES, report
     assert f"- {said} Old settings open nothing: a Spaces file may keep" in report
+    assert report.count(CONVERSION_INSTRUCTION) == 1, report
+    assert "Kept as stored:" in report, report
     stored = await _base_of(w)
     base = f"{stored.rev}:{stored.digest[:16]}:{_proposal(report)[:16]}"  # check prints none
-    with pytest.raises(SpacesRefused, match=re.escape(said)):
+    with pytest.raises(SpacesRefused, match=re.escape(said)) as refusal:
         await _apply(w, path, base, stage_only=True)
+    assert str(refusal.value).count(CONVERSION_INSTRUCTION) == 1, str(refusal.value)
     assert await _revision(w) == revision
     assert await _stored_spaces(w) == before
+
+
+def _records_declaration() -> dict[str, object]:
+    return {
+        "name": "records",
+        "url": "https://service.example/mcp",
+        "issuer": "example",
+        "audience": "records",
+        "agents": ["reader"],
+        "workspaces": [f"discord:{GUILD}"],
+        "channel_scoped": False,
+        "door": {"tools": [["summary", "read"]]},
+    }
+
+
+def _conversion_settings(
+    *servers: Mapping[str, object], public_url: str | None = "https://host.example/mcp"
+) -> Settings:
+    return Settings.model_validate(
+        {
+            "database": {"url": "postgresql+asyncpg://example.invalid/example"},
+            "cli": {"local_user": "operator"},
+            "mcp": {"public_url": public_url},
+            "mcp_identity": {"servers": list(servers) or [_records_declaration()]},
+        }
+    )
+
+
+def _forbid_conversion_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected_runtime(_settings: Settings) -> None:
+        pytest.fail("Conversion must run without a database runtime.")
+
+    monkeypatch.setattr(spaces_cmd, "build_runtime", unexpected_runtime)
+
+
+@pytest.fixture
+def conversion_settings(monkeypatch: pytest.MonkeyPatch) -> Settings:
+    settings = _conversion_settings()
+    _forbid_conversion_runtime(monkeypatch)
+    monkeypatch.setattr(spaces_cmd, "load_settings", lambda: settings)
+    return settings
+
+
+def _conversion_error_is(result: Result, code: int, message: str) -> None:
+    assert result.exit_code == code, (result.output, result.exception)
+    assert result.stdout_bytes == b"", result.stdout_bytes
+    assert result.stderr == message + "\n", result.stderr
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "message"),
+    [
+        pytest.param([], [], "Missing option", id="missing-server"),
+        pytest.param(
+            [], ["--server", "records", "--server=records"],
+            "Invalid value for --server: Give --server exactly once with the signed receiver's name.",
+            id="same-server",
+        ),
+        pytest.param(
+            [], ["--server", "records", "--server", "archive"],
+            "Invalid value for --server: Give --server exactly once with the signed receiver's name.",
+            id="different-server",
+        ),
+        pytest.param(
+            [], ["--server", " "],
+            "Invalid value for --server: Give --server exactly once with the signed receiver's name.",
+            id="blank-server",
+        ),
+        pytest.param(
+            [], ["--server", "records", "--dry-run"], "No such option: --dry-run", id="dry-run",
+        ),
+        pytest.param(
+            ["--tenant", "unused"], ["--server", "records"],
+            "Conversion reads a file. Leave out --tenant and --guild.", id="group-tenant",
+        ),
+        pytest.param(
+            ["--guild", GUILD], ["--server", "records"],
+            "Conversion reads a file. Leave out --tenant and --guild.", id="group-guild",
+        ),
+        pytest.param(
+            [], ["--server", "records", "--tenant", "unused"], "No such option: --tenant",
+            id="command-tenant",
+        ),
+        pytest.param(
+            [], ["--server", "records", "--guild", GUILD], "No such option: --guild",
+            id="command-guild",
+        ),
+    ],
+)  # fmt: skip
+async def test_convert_usage_errors_precede_loading_configuration(
+    conversion_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    before: list[str],
+    after: list[str],
+    message: str,
+) -> None:
+    source, output = tmp_path / "missing.yaml", tmp_path / "output.yaml"
+    if after:
+
+        def invalid_configuration() -> Settings:
+            raise ValueError("configuration should never be loaded for invalid usage")
+
+        monkeypatch.setattr(spaces_cmd, "load_settings", invalid_configuration)
+    result = await _invoke_spaces(*before, "convert", str(source), *after, "-o", str(output))
+    assert result.exit_code == 2, (result.output, result.exception)
+    assert result.stdout_bytes == b"", result.stdout_bytes
+    # Typer forces rich styling under CI, which splits the option name.
+    plain = click.unstyle(result.stderr)
+    diagnostic = " ".join(line.strip(" │") for line in plain.splitlines())
+    assert message in diagnostic, result.stderr
+    assert not list(tmp_path.iterdir()), "usage errors must not create files"
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ('case-sensitive', 'There is no signed receiver named "Records".'),
+        ("ordinary-signed", '"records" is an ordinary server. Choose a new signed receiver.'),
+        ("ordinary-bearer", '"records" is an ordinary server. Choose a new signed receiver.'),
+        ("no-public-url", 'The signed receiver "records" is unavailable for Space conversion. Check its registration.'),
+        ("unsuitable-public-url", 'The signed receiver "records" is unavailable for Space conversion. Check its registration.'),
+        ("no-agents", 'The signed receiver "records" is unavailable for Space conversion. Check its registration.'),
+        ("ordinary-upstream", 'The registered address for "records" conflicts with another connection.'),
+        ("own-relay", 'The registered address for "records" conflicts with another connection.'),
+        ("other-receiver", 'The registered address for "records" conflicts with another connection.'),
+    ],
+    ids=lambda value: value if " " not in value else "",
+)  # fmt: skip
+async def test_convert_refuses_ineligible_receivers_before_reading_input(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str, message: str
+) -> None:
+    records = _records_declaration()
+    servers = [records]
+    public_url = "https://host.example/mcp"
+    server = "records"
+    match case:
+        case "case-sensitive":
+            server = "Records"
+        case "ordinary-signed":
+            del records["door"]
+        case "ordinary-bearer":
+            del records["door"], records["issuer"], records["audience"]
+            records["auth"] = "bearer"
+        case "no-public-url":
+            public_url = None
+        case "unsuitable-public-url":
+            public_url += "?variant=1"
+        case "no-agents":
+            records["agents"] = []
+        case "ordinary-upstream":
+            servers.append(
+                {
+                    "name": "archive",
+                    "issuer": "example",
+                    "audience": "archive",
+                    "url": "https://host.example/mcp-identity/records/",
+                }
+            )
+        case "own-relay":
+            records["url"] = "https://host.example/mcp-identity/records"
+        case "other-receiver":
+            servers.append(
+                {
+                    **records,
+                    "name": "archive",
+                    "audience": "archive",
+                    "url": "https://service.example/mcp/",
+                }
+            )
+    settings = _conversion_settings(*servers, public_url=public_url)
+    _forbid_conversion_runtime(monkeypatch)
+    monkeypatch.setattr(spaces_cmd, "load_settings", lambda: settings)
+    output = tmp_path / "output.yaml"
+    result = await _invoke_spaces(
+        "convert", str(tmp_path / "missing.yaml"), "--server", server, "-o", str(output)
+    )
+    _conversion_error_is(result, 3, message + " Nothing was written.")
+    assert not list(tmp_path.iterdir()), "registration refusals must not create files"
+
+
+def _conversion_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _forbid_conversion_runtime(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    for name in tuple(os.environ):
+        if name.startswith("DAIMON_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("DAIMON_DATABASE__URL", "postgresql+asyncpg://example.invalid/example")
+    monkeypatch.setenv("DAIMON_CLI__LOCAL_USER", "operator")
+    monkeypatch.setenv("DAIMON_MCP__PUBLIC_URL", "https://host.example/mcp")
+    monkeypatch.setenv("DAIMON_MCP_IDENTITY__SERVERS", json.dumps([_records_declaration()]))
+
+
+@pytest.mark.parametrize("case", ["invalid-settings", "io", "manifest"])
+async def test_convert_reports_configuration_failure_before_reading_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    _conversion_environment(monkeypatch, tmp_path)
+    if case == "invalid-settings":
+        monkeypatch.setenv("DAIMON_MCP__PUBLIC_URL", "invalid-address")
+    else:
+
+        def unreadable_settings() -> Settings:
+            if case == "io":
+                raise OSError("private configuration path")
+            raise ProviderRuntimeConfigurationError("invalid_manifest")
+
+        monkeypatch.setattr(spaces_cmd, "load_settings", unreadable_settings)
+    result = await _invoke_spaces(
+        "convert", "missing.yaml", "--server", "records", "-o", "out.yaml"
+    )
+    _conversion_error_is(
+        result, 1, "Cannot load the server settings. Check the configuration. Nothing was written."
+    )
+    assert not list(tmp_path.iterdir()), "a configuration failure must not create files"
+
+
+@pytest.mark.parametrize(
+    ("content", "code", "message"),
+    [
+        pytest.param(None, 1, "Cannot read {path}: No such file or directory. Nothing was changed.", id="missing"),
+        pytest.param(b"spaces: \xff", 1, "Cannot read {path}: the file is not valid UTF-8. Nothing was changed.", id="encoding"),
+        pytest.param(
+            b"spaces:\n  north:\n    drive: {{folders: [], folders: []}}\n",
+            3,
+            "{path} names 'folders' twice in one place (line 3). Keep one and merge what the other said. Nothing was changed.",
+            id="duplicate-nested",
+        ),
+        pytest.param(
+            f'spaces:\n  north:\n    member_roles: ["{NORTH_ROLE}"]\n'
+            '    drive: {<<: {folders: [a], folders: [b]}}\n'.encode(),
+            3,
+            "{path} names 'folders' twice in one place (line 4). Keep one and merge what the other said. Nothing was changed.",
+            id="duplicate-merge",
+        ),
+        pytest.param(
+            f'spaces:\n  north:\n    member_roles: ["{NORTH_ROLE}"]\n'
+            '    drive: {<<: [{shared: false}, {<<: {folders: [a], folders: [b]}}]}\n'.encode(),
+            3,
+            "{path} names 'folders' twice in one place (line 4). Keep one and merge what the other said. Nothing was changed.",
+            id="duplicate-nested-merge-list",
+        ),
+        pytest.param(
+            f'spaces:\n  north:\n    member_roles: ["{NORTH_ROLE}"]\n'
+            '    drive: {<<: [&settings {<<: {folders: [a], folders: [b]}}, *settings]}\n'.encode(),
+            3,
+            "{path} names 'folders' twice in one place (line 4). Keep one and merge what the other said. Nothing was changed.",
+            id="duplicate-reused-anchor",
+        ),
+        pytest.param(
+            f'spaces: {{<<: {{1: {{member_roles: ["{NORTH_ROLE}"]}}, true: {{member_roles: ["{SOUTH_ROLE}"]}}}}}}'.encode(),
+            3,
+            "{path} names True twice in one place (line 1). Keep one and merge what the other said. Nothing was changed.",
+            id="duplicate-python-equality",
+        ),
+        pytest.param(
+            f'spaces: {{<<: {{1: {{member_roles: ["{NORTH_ROLE}"]}}}}, true: {{member_roles: ["{SOUTH_ROLE}"]}}}}'.encode(),
+            3,
+            "{path} names True twice in one place (line 1). Keep one and merge what the other said. Nothing was changed.",
+            id="duplicate-python-equality-across-merge",
+        ),
+        pytest.param(
+            f'spaces: {{<<: {{1: {{member_roles: ["{NORTH_ROLE}"]}}}}, "1": {{member_roles: ["{SOUTH_ROLE}"]}}}}'.encode(),
+            3,
+            "The Spaces file has a problem: space '1' is named twice. Nothing was written.",
+            id="number-and-text-space-names",
+        ),
+        pytest.param(
+            f'spaces:\n  north:\n    member_roles: ["{NORTH_ROLE}"]\n'
+            '    drive: {<<: {"é": a, "\\u00e9": b}}\n'.encode(),
+            3,
+            "{path} names 'é' twice in one place (line 4). Keep one and merge what the other said. Nothing was changed.",
+            id="duplicate-escaped-unicode",
+        ),
+        pytest.param(b"spaces: [", 3, "{path} is not valid YAML. Nothing was changed.", id="invalid-yaml"),
+        pytest.param(b"[north]", 3, "{path} must be a YAML mapping. Nothing was changed.", id="nonmapping"),
+    ],
+)  # fmt: skip
+async def test_convert_preserves_reader_errors_and_leaves_files_alone(
+    conversion_settings: Settings, tmp_path: Path, content: bytes | None, code: int, message: str
+) -> None:
+    source, output = tmp_path / "source.yaml", tmp_path / "output.yaml"
+    if content is not None:
+        source.write_bytes(content)
+    result = await _invoke_spaces("convert", str(source), "--server", "records", "-o", str(output))
+    _conversion_error_is(result, code, message.format(path=source))
+    assert set(tmp_path.iterdir()) == ({source} if content is not None else set()), result.output
+    if content is not None:
+        assert source.read_bytes() == content, "the reader must leave the input intact"
+
+
+@pytest.mark.parametrize(
+    ("kind", "problem"),
+    [
+        ("unreadable", "Permission denied"),
+        ("directory", "Is a directory"),
+        ("dangling-symlink", "No such file or directory"),
+    ],
+)
+async def test_convert_source_path_errors_are_read_failures(
+    conversion_settings: Settings, tmp_path: Path, kind: str, problem: str
+) -> None:
+    source, output = tmp_path / "source.yaml", tmp_path / "output.yaml"
+    missing = tmp_path / "missing.yaml"
+    match kind:
+        case "unreadable":
+            source.write_bytes(b"spaces: {}\n")
+            source.chmod(0)
+            if os.access(source, os.R_OK):
+                pytest.skip("This process bypasses file permissions")
+        case "directory":
+            source.mkdir()
+        case "dangling-symlink":
+            source.symlink_to(missing)
+    try:
+        result = await _invoke_spaces(
+            "convert", str(source), "--server", "records", "-o", str(output)
+        )
+        _conversion_error_is(result, 1, f"Cannot read {source}: {problem}. Nothing was changed.")
+        assert list(tmp_path.iterdir()) == [source], result.output
+    finally:
+        if kind == "unreadable":
+            assert stat.S_IMODE(source.stat().st_mode) == 0, "permissions must be preserved"
+            source.chmod(0o600)
+    match kind:
+        case "unreadable":
+            assert source.read_bytes() == b"spaces: {}\n", "the source must stay intact"
+        case "directory":
+            assert source.is_dir() and not list(source.iterdir()), "the directory must stay empty"
+        case "dangling-symlink":
+            assert source.readlink() == missing, "the dangling link must survive"
+
+
+async def test_check_and_apply_report_a_duplicate_inside_a_merge(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    w = await _world(schema_sessionmaker)
+    invoke = _spaces_runner(monkeypatch)
+    content = (
+        f'spaces:\n  north:\n    member_roles: ["{NORTH_ROLE}"]\n'
+        "    drive: {<<: {folders: [a], folders: [b]}}\n"
+    )
+    source = _file(tmp_path, content)
+    for args in [
+        ("check",),
+        ("apply", "--base", "0:0000000000000000:0000000000000000", "--stage-only"),
+    ]:
+        result = await invoke(w, *args, str(source))
+        assert result.exit_code == 1, (result.output, result.exception)
+        assert result.stdout == (
+            f"✗ {source} names 'folders' twice in one place (line 4). "
+            "Keep one and merge what the other said. Nothing was changed.\n"
+        ), result.stdout
+        assert result.stderr == "", result.stderr
+    assert source.read_text() == content, "the file must stay intact"
+    assert await _revision(w) == 0, "neither command may write a policy"
+
+
+@pytest.mark.parametrize(
+    ("extra", "problem"),
+    [
+        ("    mcp_servers: {archive: {v: 1.5}}\n", "space 'north' mcp_servers['archive'] must use integers for numbers"),
+        ("    rooms: [invalid-room]\n", "space 'north' rooms holds 'invalid-room', which is not a numeric id"),
+        ("resolved_repo_ids: {example-org/north-tools: invalid-id}\n", "resolved_repo_ids maps 'example-org/north-tools' to 'invalid-id', not a repository id"),
+        ("    mcp_servers: [{records: {drive: {folders: [private-sentinel]}}}]\n", "space 'north' mcp_servers holds an entry that is not an id or a name"),
+    ],
+    ids=["unrelated-block", "room-id", "repo-resolution", "compound-entry"],
+)  # fmt: skip
+async def test_convert_compiles_the_original_before_moving_settings(
+    conversion_settings: Settings, tmp_path: Path, extra: str, problem: str
+) -> None:
+    source = _file(
+        tmp_path,
+        f'spaces:\n  north:\n    member_roles: ["{NORTH_ROLE}"]\n    drive: {{v: .inf}}\n' + extra,
+    )
+    output = tmp_path / "output.yaml"
+    result = await _invoke_spaces("convert", str(source), "--server", "records", "-o", str(output))
+    _conversion_error_is(
+        result, 3, f"The Spaces file has a problem: {problem}. Nothing was written."
+    )
+    assert list(tmp_path.iterdir()) == [source], result.output
+
+
+@pytest.mark.parametrize("mode", ["file", "stdout"])
+async def test_convert_late_conflict_does_not_publish_earlier_spaces(
+    conversion_settings: Settings, tmp_path: Path, mode: str
+) -> None:
+    content = f"""\
+spaces:
+  south:
+    member_roles: ["{SOUTH_ROLE}"]
+    meetings: ["102"]
+  north:
+    member_roles: ["{NORTH_ROLE}"]
+    drive: {{folders: [{{shared: false}}]}}
+    mcp_servers:
+      records: {{drive: {{folders: [{{shared: 0}}]}}}}
+"""
+    source = _file(tmp_path, content)
+    output = tmp_path / "output.yaml"
+    args = ["-o", str(output)] if mode == "file" else []
+    result = await _invoke_spaces("convert", str(source), "--server", "records", *args)
+    _conversion_error_is(
+        result, 3, 'Space "north", server "records": drive differs. Nothing was written.'
+    )
+    assert list(tmp_path.iterdir()) == [source], result.output
+    assert source.read_bytes() == content.encode("utf-8"), "a refusal must leave the input intact"
+
+
+@pytest.mark.parametrize(
+    "value", ["2026-01-01", ".inf", "{1: invalid-key}"], ids=["date", "infinity", "integer-key"]
+)
+async def test_convert_names_a_late_carried_value_that_is_not_json(
+    conversion_settings: Settings, tmp_path: Path, value: str
+) -> None:
+    source = _file(
+        tmp_path,
+        f"""\
+spaces:
+  south:
+    member_roles: ["{SOUTH_ROLE}"]
+    meetings: ["102"]
+  north:
+    member_roles: ["{NORTH_ROLE}"]
+    drive: {{v: {value}}}
+""",
+    )
+    before = source.read_bytes()
+    output = tmp_path / "output.yaml"
+    result = await _invoke_spaces("convert", str(source), "--server", "records", "-o", str(output))
+    _conversion_error_is(
+        result, 3, 'Space "north", server "records": drive is not valid JSON. Nothing was written.'
+    )
+    assert list(tmp_path.iterdir()) == [source], result.output
+    assert source.read_bytes() == before, "a refusal must leave the input intact"
+
+
+@pytest.mark.parametrize(
+    ("value", "problem"),
+    [
+        ("1.5", "must use integers for numbers"),
+        (r'"a\u0000b"', "must not contain U+0000"),
+    ],
+    ids=["float", "nul"],
+)
+async def test_convert_validates_the_complete_result_before_rendering_or_publishing(
+    conversion_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    value: str,
+    problem: str,
+) -> None:
+    source = _file(
+        tmp_path,
+        f'spaces:\n  north:\n    member_roles: ["{NORTH_ROLE}"]\n    drive: {{v: {value}}}\n',
+    )
+    before = source.read_bytes()
+    output = tmp_path / "output.yaml"
+
+    def unexpected_render(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("The converted document must pass validation before rendering.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(spaces_cmd.yaml, "safe_dump", unexpected_render)
+        result = await _invoke_spaces(
+            "convert", str(source), "--server", "records", "-o", str(output)
+        )
+    _conversion_error_is(
+        result,
+        3,
+        f"The Spaces file has a problem: space 'north' mcp_servers['records'] {problem}. Nothing was written.",
+    )
+    assert list(tmp_path.iterdir()) == [source], result.output
+    assert source.read_bytes() == before, "a refusal must leave the input intact"
+
+
+@pytest.mark.parametrize(
+    "kind", ["file", "unreadable", "same-path", "directory", "symlink", "dangling-symlink"]
+)
+async def test_convert_never_replaces_an_existing_destination(
+    conversion_settings: Settings, tmp_path: Path, kind: str
+) -> None:
+    source = _file(tmp_path, "spaces: {}\n")
+    output = tmp_path / "output.yaml"
+    match kind:
+        case "file" | "unreadable":
+            output.write_bytes(b"keep this file")
+            if kind == "unreadable":
+                output.chmod(0)
+                if os.access(output, os.R_OK):
+                    pytest.skip("This process bypasses file permissions")
+        case "same-path":
+            output = source
+        case "directory":
+            output.mkdir()
+        case "symlink":
+            output.symlink_to(source)
+        case "dangling-symlink":
+            output.symlink_to(tmp_path / "missing.yaml")
+    before = set(tmp_path.iterdir())
+    result = await _invoke_spaces("convert", str(source), "--server", "records", "-o", str(output))
+    _conversion_error_is(
+        result, 3, f"{output} already exists. Choose another output file. Nothing was written."
+    )
+    assert set(tmp_path.iterdir()) == before, "the destination and directory entries must survive"
+    assert source.read_bytes() == b"spaces: {}\n", "the source must survive unchanged"
+    match kind:
+        case "file" | "unreadable":
+            if kind == "unreadable":
+                assert stat.S_IMODE(output.stat().st_mode) == 0, "permissions must be preserved"
+                output.chmod(0o600)
+            assert output.read_bytes() == b"keep this file", "the output bytes must survive"
+        case "directory":
+            assert output.is_dir() and not list(output.iterdir()), "the directory must stay empty"
+        case "symlink":
+            assert output.readlink() == source, "the existing symlink must survive"
+        case "dangling-symlink":
+            assert output.readlink() == tmp_path / "missing.yaml", "the dangling link must survive"
+
+
+@pytest.mark.parametrize("case", ["missing-parent", "write", "link"])
+async def test_convert_does_not_leave_output_or_temporary_files_on_publication_failure(
+    conversion_settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    source = _file(tmp_path, "spaces: {}\n")
+    output = tmp_path / "output.yaml"
+    real_fdopen = os.fdopen
+
+    class UnwritableFile:
+        def write(self, _data: bytes) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    @contextmanager
+    def open_unwritable(fd: int, mode: str):
+        with real_fdopen(fd, mode):
+            yield UnwritableFile()
+
+    def link_unavailable(_temporary: str, _output: Path) -> None:
+        raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+    with monkeypatch.context() as patch:
+        match case:
+            case "missing-parent":
+                output = tmp_path / "missing-directory" / "output.yaml"
+                problem = "No such file or directory"
+            case "write":
+                patch.setattr(spaces_cmd.os, "fdopen", open_unwritable)
+                problem = "No space left on device"
+            case "link":
+                patch.setattr(spaces_cmd.os, "link", link_unavailable)
+                problem = "Operation not supported"
+        result = await _invoke_spaces(
+            "convert", str(source), "--server", "records", "-o", str(output)
+        )
+    _conversion_error_is(result, 1, f"Cannot write {output}: {problem}. Nothing was written.")
+    assert list(tmp_path.iterdir()) == [source], result.output
+    assert source.read_bytes() == b"spaces: {}\n", "a write failure must leave the input intact"
+
+
+async def test_convert_leaves_a_competing_writers_bytes_in_place(
+    conversion_settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _file(tmp_path, "spaces: {}\n")
+    output = tmp_path / "output.yaml"
+    real_link = os.link
+
+    def competing_link(temporary: str, destination: Path) -> None:
+        destination.write_bytes(b"the other writer arrived first\n")
+        real_link(temporary, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(spaces_cmd.os, "link", competing_link)
+        result = await _invoke_spaces(
+            "convert", str(source), "--server", "records", "-o", str(output)
+        )
+    _conversion_error_is(
+        result, 3, f"{output} already exists. Choose another output file. Nothing was written."
+    )
+    assert output.read_bytes() == b"the other writer arrived first\n", "the first writer wins"
+    assert set(tmp_path.iterdir()) == {source, output}, result.output
+
+
+async def test_convert_reports_cleanup_failure_and_keeps_the_completed_file(
+    conversion_settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _file(tmp_path, "spaces: {}\n")
+    output = tmp_path / "output.yaml"
+    real_unlink = os.unlink
+
+    def refuse_unlink(path: str | Path, *, dir_fd: int | None = None) -> None:
+        if Path(path).parent == tmp_path:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        real_unlink(path, dir_fd=dir_fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(spaces_cmd.os, "unlink", refuse_unlink)
+        result = await _invoke_spaces(
+            "convert", str(source), "--server", "records", "-o", str(output)
+        )
+    assert output.read_bytes() == b"spaces: {}\n", "the published file should still be complete"
+    (temporary,) = set(tmp_path.iterdir()) - {source, output}
+    _conversion_error_is(
+        result,
+        1,
+        f"Wrote {output}. Could not remove the temporary file {temporary}. No policy was changed.",
+    )
+    assert temporary.read_bytes() == b"spaces: {}\n", (
+        "only the temporary name remains to be removed"
+    )
+
+
+@pytest.mark.parametrize("case", ["yaml", "encoding"])
+async def test_convert_reports_render_failure_before_writing(
+    conversion_settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    source = _file(tmp_path, "spaces: {}\n")
+    output = tmp_path / "output.yaml"
+
+    def broken_render(*_args: object, **_kwargs: object) -> str:
+        if case == "yaml":
+            raise yaml.YAMLError("unprintable value")
+        return "\ud800"
+
+    with monkeypatch.context() as patch:
+        patch.setattr(spaces_cmd.yaml, "safe_dump", broken_render)
+        result = await _invoke_spaces(
+            "convert", str(source), "--server", "records", "-o", str(output)
+        )
+    _conversion_error_is(result, 1, "Cannot write the converted Spaces file. Nothing was written.")
+    assert list(tmp_path.iterdir()) == [source], result.output
+
+
+@pytest.mark.parametrize(
+    ("case", "accepted"),
+    [("write", b""), ("flush", b"spaces: {}\n"), ("short-then-closed", b"spa"), ("zero", b"")],
+)
+async def test_convert_reports_a_stdout_device_failure(
+    conversion_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    accepted: bytes,
+) -> None:
+    source = _file(tmp_path, "spaces: {}\n")
+
+    class BrokenOutput(BytesIO):
+        accepted = b""
+
+        def write(self, data: bytes) -> int:
+            if case == "write":
+                raise OSError(errno.EIO, "Input/output error")
+            if case == "short-then-closed":
+                if self.tell():
+                    raise BrokenPipeError(errno.EPIPE, "Broken pipe")
+                return super().write(data[:3])
+            if case == "zero":
+                return 0
+            return super().write(data)
+
+        def flush(self) -> None:
+            if case == "flush":
+                raise OSError(errno.EIO, "Input/output error")
+
+        def close(self) -> None:
+            self.accepted = self.getvalue()
+            super().close()
+
+    buffer = BrokenOutput()
+    with monkeypatch.context() as patch:
+        patch.setattr(spaces_cmd, "sys", SimpleNamespace(stdout=SimpleNamespace(buffer=buffer)))
+        result = await _invoke_spaces("convert", str(source), "--server", "records")
+        _conversion_error_is(result, 1, "Cannot write the converted Spaces file to stdout.")
+        assert buffer.accepted == accepted, "a failed flush can follow accepted bytes"
+    assert source.read_bytes() == b"spaces: {}\n", "the source must stay intact"
+
+
+async def test_convert_keeps_exit_one_at_process_shutdown_after_a_stdout_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _conversion_environment(monkeypatch, tmp_path)
+    source = _file(tmp_path, "spaces: {}\n")
+    entry_point = """\
+from daimon.adapters.cli.commands import spaces
+from daimon.adapters.cli.main import main
+
+def unexpected_runtime(*args, **kwargs):
+    raise AssertionError("Conversion must run without a database runtime.")
+
+spaces.build_runtime = unexpected_runtime
+main()
+"""
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    with os.fdopen(write_fd, "wb") as stream:
+        result = await asyncio.to_thread(
+            subprocess.run,
+            [
+                sys.executable,
+                "-c",
+                entry_point,
+                "spaces",
+                "convert",
+                source.name,
+                "--server",
+                "records",
+            ],
+            stdout=stream,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=30,
+        )
+    assert result.returncode == 1, (result.returncode, result.stderr)
+    assert result.stderr == b"Cannot write the converted Spaces file to stdout.\n", result.stderr
+
+
+_NO_OLD = "No old settings were found. No policy was changed."
+_ONLY_DEFAULTS = "Removed empty old settings. No server was added. No policy was changed."
+
+
+@pytest.mark.parametrize(
+    ("content", "message", "servers"),
+    [
+        pytest.param("why: Keep the file\n", _NO_OLD, None, id="absent"),
+        pytest.param("spaces: null\n", _NO_OLD, None, id="null"),
+        pytest.param("spaces: {}\n", _NO_OLD, None, id="empty"),
+        pytest.param("    mcp_servers: [archive]\n", _NO_OLD, ["archive"], id="general"),
+        pytest.param("    drive: null\n", _ONLY_DEFAULTS, None, id="null-drive"),
+        pytest.param("    meetings: null\n    drive: null\n    integrations: null\n", _ONLY_DEFAULTS, None, id="all-null"),
+        pytest.param("    meetings: []\n    drive: {folders: [], personal_access: false}\n    integrations: []\n    mcp_servers: null\n", _ONLY_DEFAULTS, [], id="defaults"),
+    ],
+)  # fmt: skip
+async def test_convert_reports_no_move_when_no_old_setting_has_substance(
+    conversion_settings: Settings,
+    tmp_path: Path,
+    content: str,
+    message: str,
+    servers: list[str] | None,
+) -> None:
+    if content.startswith("    "):
+        content = f'spaces:\n  north:\n    member_roles: ["{NORTH_ROLE}"]\n' + content
+        entry: dict[str, object] = {"member_roles": [NORTH_ROLE]}
+        if servers is not None:
+            entry["mcp_servers"] = servers
+        expected = {"spaces": {"north": entry}}
+    else:
+        expected = yaml.safe_load(content)
+    source = _file(tmp_path, content)
+    result = await _invoke_spaces("convert", str(source), "--server", "records")
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert result.stderr == message + "\n", result.stderr
+    assert yaml.safe_load(result.stdout_bytes) == expected, result.stdout
+
+
+async def test_convert_counts_an_equal_target_value_as_moved_without_adding_a_server(
+    conversion_settings: Settings, tmp_path: Path
+) -> None:
+    source = _file(
+        tmp_path,
+        f"""\
+spaces:
+  north:
+    member_roles: ["{NORTH_ROLE}"]
+    meetings: ["101"]
+    mcp_servers:
+      records: {{meetings: ["101"]}}
+""",
+    )
+    result = await _invoke_spaces("convert", str(source), "--server", "records")
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert (
+        result.stderr == 'Moved old settings into "records" in 1 Space. No policy was changed.\n'
+    ), result.stderr
+    assert yaml.safe_load(result.stdout_bytes) == {
+        "spaces": {
+            "north": {
+                "member_roles": [NORTH_ROLE],
+                "mcp_servers": {"records": {"meetings": ["101"]}},
+            }
+        }
+    }, result.stdout
+
+
+@pytest.mark.parametrize("short_writes", [False, True], ids=["full-write", "short-writes"])
+async def test_convert_writes_only_yaml_to_stdout_and_reports_attachments_on_stderr(
+    conversion_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    short_writes: bool,
+) -> None:
+    source = _file(
+        tmp_path,
+        f'spaces:\n  north:\n    member_roles: ["{NORTH_ROLE}"]\n    meetings: [example]\n',
+    )
+
+    class ShortOutput(BytesIO):
+        def write(self, data: bytes) -> int:
+            return super().write(data[:3])
+
+    with ShortOutput() as buffer, monkeypatch.context() as patch:
+        if short_writes:
+            patch.setattr(spaces_cmd, "sys", SimpleNamespace(stdout=SimpleNamespace(buffer=buffer)))
+        result = await _invoke_spaces("convert", str(source), "--server=records")
+        if short_writes:
+            assert result.stdout_bytes == b"", result.stdout_bytes
+        written = buffer.getvalue() if short_writes else result.stdout_bytes
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert written == (
+        b"spaces:\n  north:\n    member_roles:\n"
+        + f"    - '{NORTH_ROLE}'\n".encode()
+        + b"    mcp_servers:\n      records:\n        meetings:\n        - example\n"
+    ), written
+    assert result.stderr == (
+        'Moved old settings into "records" in 1 Space. No policy was changed.\n'
+        'Added "records" to 1 Space. Review these attachments with `daimon spaces check FILE`.\n'
+    ), result.stderr
+
+
+async def test_convert_mixed_file_preserves_typed_values_and_converts_twice_to_identical_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _conversion_environment(monkeypatch, tmp_path)
+    source = _file(
+        tmp_path,
+        f"""\
+why: "Réunion"
+approved_by: Example admin
+spaces:
+  " north ": &north
+    member_roles: ["{NORTH_ROLE}"]
+    repos_read: &repos [example-org/north-tools]
+    repos_write: *repos
+    drive:
+      <<:
+        - &drive {{folders: [{{shared: false}}, ["a\\u0085b", null, 0]], "é": a}}
+        - *drive
+        - {{folders: [discarded]}}
+      <<: {{"e\\u0301": b}}
+    mcp_servers:
+      archive: {{}}
+      records:
+        drive: {{folders: [{{shared: false}}, ["a\\u0085b", null, 0]], "é": a, "e\\u0301": b}}
+        "a\\u0085b": "a\\u0085b"
+  east:
+    <<: *north
+    mcp_servers: [archive]
+  west:
+    member_roles: ["{SOUTH_ROLE}"]
+    meetings: [example]
+    drive: null
+  south:
+    member_roles: ["{SOUTH_ROLE}"]
+    integrations: []
+    mcp_servers: [archive]
+""",
+        name="source.yaml",
+    )
+    before = source.read_bytes()
+    source.chmod(0o644)
+    directory = tmp_path / "converted"
+    directory.mkdir()
+    output = Path("converted/first.yaml")
+    result = await _invoke_spaces("convert", source.name, "--server", "records", "-o", str(output))
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert result.stderr == "", result.stderr
+    assert result.stdout == (
+        'Wrote converted/first.yaml. Moved old settings into "records" in 3 Spaces. No policy was changed.\n'
+        'Added "records" to 2 Spaces. Review these attachments with `daimon spaces check converted/first.yaml`.\n'
+    ), result.stdout
+    assert stat.S_IMODE(output.stat().st_mode) == 0o600, (
+        "publication should keep the temporary file mode"
+    )
+    assert output.read_bytes().startswith(b"why: "), "converted YAML has no header"
+    document = yaml.safe_load(output.read_bytes())
+    assert document["why"] == "Réunion", document
+    assert document["approved_by"] == "Example admin", document
+    assert list(document["spaces"]) == [" north ", "east", "west", "south"], document
+    north, east, west, south = document["spaces"].values()
+    block = {"folders": [{"shared": False}, ["a\u0085b", None, 0]], "é": "a", "e\u0301": "b"}
+    assert list(north["mcp_servers"]) == ["archive", "records"], north
+    assert north["mcp_servers"] == {
+        "archive": {},
+        "records": {"drive": block, "a\u0085b": "a\u0085b"},
+    }, north
+    assert north["mcp_servers"]["records"]["drive"]["folders"][0]["shared"] is False, north
+    assert type(north["mcp_servers"]["records"]["drive"]["folders"][1][2]) is int, north
+    assert north["repos_read"] == ["example-org/north-tools"], north
+    assert north["repos_read"] is north["repos_write"], "shared lists survive the YAML round trip"
+    assert east["repos_read"] == ["example-org/north-tools"], east
+    assert east["mcp_servers"] == {"archive": {}, "records": {"drive": block}}, east
+    assert west["mcp_servers"] == {"records": {"meetings": ["example"], "drive": None}}, west
+    assert south["mcp_servers"] == ["archive"], south
+    assert all(not set(CARRIED_KEYS) & space.keys() for space in (north, east, west, south)), (
+        document
+    )
+
+    second = Path("converted/second.yaml")
+    result = await _invoke_spaces("convert", str(output), "--server", "records", "-o", str(second))
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert (
+        result.stdout
+        == "Wrote converted/second.yaml. No old settings were found. No policy was changed.\n"
+    ), result.stdout
+    assert result.stderr == "", result.stderr
+    assert second.read_bytes() == output.read_bytes(), (
+        "successive conversions must be byte-identical"
+    )
+    assert source.read_bytes() == before, "conversion must leave the original file alone"
+    assert set(directory.iterdir()) == {tmp_path / output, tmp_path / second}, (
+        "no temporary file remains"
+    )
+
+
+@pytest.mark.parametrize("mode", ["file", "stdout"])
+async def test_convert_refuses_if_rendered_yaml_cannot_be_read_back(
+    conversion_settings: Settings, tmp_path: Path, mode: str
+) -> None:
+    key = "🌎" * 110
+    content = (
+        f'spaces:\n  north:\n    member_roles: ["{NORTH_ROLE}"]\n'
+        f'    drive:\n      ? "{key}"\n      : value\n'
+    )
+    source = _file(tmp_path, content)
+    output_args = ["-o", str(tmp_path / "output.yaml")] if mode == "file" else []
+    result = await _invoke_spaces("convert", str(source), "--server", "records", *output_args)
+    _conversion_error_is(
+        result,
+        3,
+        "The Spaces file has a problem: the converted YAML could not be read back. Nothing was written.",
+    )
+    assert list(tmp_path.iterdir()) == [source], result.output
+    assert source.read_text() == content, "a refusal must leave the input intact"

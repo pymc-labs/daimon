@@ -278,6 +278,8 @@ def _json(value: object) -> Mapping[str, Any]:
 
 
 def _text(value: object, *, where: str) -> str:
+    if isinstance(value, Mapping | list | tuple | set | frozenset):
+        raise ValueError(f"{where} holds an entry that is not an id or a name")
     if isinstance(value, bool) or not isinstance(value, str | int):
         raise ValueError(f"{where} holds {value!r}, which is not an id or a name")
     text = str(value).strip()
