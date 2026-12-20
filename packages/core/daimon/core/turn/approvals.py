@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING
 import structlog
 from anthropic.types.beta.sessions import BetaManagedAgentsUserToolConfirmationEventParams
 from anthropic.types.beta.sessions.beta_managed_agents_session_status_idle_event import StopReason
+from daimon.core import door_approval
 from daimon.core.approval_gate import ApprovalGate
 from daimon.core.confirmation import (
     ApprovedConfirmation,
@@ -75,7 +76,12 @@ from daimon.core.turn.state import ToolUseBlock, TurnState
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
+    from daimon.core.config import Settings
+    from daimon.core.door_selection import DoorChoice
+    from daimon.core.place_decision import Restriction
+    from daimon.core.session_snapshot import DoorMount, DoorSlot
     from daimon.core.stores.domain import TurnOriginRow
+    from daimon_door import ToolKind
 
 log = structlog.get_logger(__name__)
 RuleLookup = Callable[[ToolCall], Awaitable[ResolvedAgentToolRule | None]]
@@ -427,6 +433,91 @@ def _is_unseen(call: ToolCall) -> bool:
 def _unseen_refusal(call: ToolCall) -> ToolConfirmationResult:
     log.warning("tool_safety.unseen_call_refused", tool_use_id=call.tool_use_id)
     return ToolConfirmationResult(allow=False, deny_message=_UNSEEN_MESSAGE)
+
+
+def door_pause(
+    call: ToolCall,
+    *,
+    slot: DoorSlot,
+    settings: Settings,
+    choice: DoorChoice | None,
+    policy: ToolSafetyPolicy,
+    restrictions: tuple[Restriction, ...],
+    direct_mention_message_id: str | None,
+) -> ToolConfirmationResult:
+    if _is_unseen(call):
+        return ToolConfirmationResult(allow=False, deny_message=_UNSEEN_MESSAGE)
+    access = ToolConfirmationResult(allow=False, deny_message="You can't use this tool here.")
+    if call.server_name != slot.name:
+        return access
+    if direct_mention_message_id is None or not direct_mention_message_id.strip():
+        return ToolConfirmationResult(
+            allow=False,
+            deny_message="Please mention me once more in this thread so I can check the data.",
+        )
+    if choice is None:
+        return access
+
+    from daimon.core.door_selection import door_declaration, operator_permits_door_read
+    from daimon.core.place_decision import is_receiver_tool_restricted
+
+    registration = choice.registration
+    declaration = door_declaration(settings, registration)
+    if (
+        declaration is None
+        or registration.name != slot.name
+        or registration.digest != slot.digest
+        or registration.local_url != slot.local_url
+        or declaration.channel_scoped != slot.channel_scoped
+        or declaration.channel_scoped is not False
+    ):
+        return access
+    reads = tuple(name for name, kind in declaration.door.tools if kind == "read")
+    if (
+        call.tool_name not in choice.reads
+        or not choice.reads
+        or choice.reads != tuple(name for name in reads if name in choice.reads)
+    ):
+        return access
+    declared_kind: ToolKind | None = next(
+        (kind for name, kind in declaration.door.tools if name == call.tool_name), None
+    )
+    operator_allowed = operator_permits_door_read(
+        policy, server=slot.name, tool=call.tool_name, arguments=call.input
+    )
+    decision = door_approval.decide(
+        reserved=True,
+        verified=True,
+        declared=declared_kind,
+        denied=not operator_allowed,
+        read_only=True,
+        explicit_ask=is_receiver_tool_restricted(
+            restrictions, server=slot.name, tool=call.tool_name
+        ),
+        operator_write=False,
+        attended_write=False,
+        automatic=False,
+    )
+    if decision is door_approval.Decision.READ:
+        return ToolConfirmationResult(allow=True)
+    return access
+
+
+def door_posture(
+    posture: PolicyApproval,
+    *,
+    mount: DoorMount,
+    decide: Callable[[ToolCall, DoorSlot], Awaitable[ToolConfirmationResult]],
+) -> PolicyApproval:
+    async def decide_call(call: ToolCall) -> ToolConfirmationResult:
+        if _is_unseen(call):
+            return _unseen_refusal(call)
+        for slot in mount.slots:
+            if slot.name == call.server_name:
+                return await decide(call, slot)
+        return await posture.decide(call)
+
+    return PolicyApproval(decide=decide_call, observe=posture.observe)
 
 
 def pending_confirmation_ids(
