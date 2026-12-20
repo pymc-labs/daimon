@@ -33,18 +33,25 @@ from daimon.core.mcp_auth import (
     mint_operator_mcp_token,
 )
 from daimon.core.operator_tokens import OperatorScope
-from daimon.core.stores.accounts import set_role
+from daimon.core.stores.accounts import get_account, set_role
 from daimon.core.stores.agent_owners import clear_owner, set_owner
 from daimon.core.stores.domain import Role, WorkspaceMoveMapRow
 from daimon.core.stores.mcp_tokens import get_mcp_token, revoke_mcp_token
 from daimon.core.stores.security_audit import list_events
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workspace_move import id_map_from_rows, rewrite_stored_ids, upsert_map_entry
 from daimon.core.turn_hold import TurnHold
-from daimon.testing.factories import make_account, make_cli_principal, make_tenant
+from daimon.testing.factories import (
+    make_account,
+    make_cli_principal,
+    make_platform_principal,
+    make_tenant,
+)
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .harness import seed_server_admin, seed_tenant_and_account
+from .test_owner_coding_key import coding_key_surface
 
 SECRET = b"a" * 32
 LEGACY_CUTOFF = dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)
@@ -1112,8 +1119,10 @@ class _KeyWorld:
 
 
 async def test_coding_key_follows_one_workspace_move(
-    sessionmaker: async_sessionmaker[AsyncSession],
+    pooled_sessionmaker: async_sessionmaker[AsyncSession],
+    subtests,
 ) -> None:
+    sessionmaker = pooled_sessionmaker
     world = _KeyWorld(sessionmaker)
     await world.build()
     move = WorkspaceMoveMapRow(
@@ -1122,7 +1131,19 @@ async def test_coding_key_follows_one_workspace_move(
     old = derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id=move.old_id)
     new = derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id=move.new_id)
     world.agent_id = old
+
     async with sessionmaker.begin() as s:
+        tenant = await get_tenant(s, world.tenant_id)
+        owner = await get_account(s, world.owner)
+        assert tenant is not None
+        assert owner is not None
+        await make_platform_principal(
+            s,
+            platform="discord",
+            external_id="u-owner",
+            tenant=tenant,
+            account=owner,
+        )
         await set_owner(
             s,
             tenant_id=world.tenant_id,
@@ -1130,26 +1151,60 @@ async def test_coding_key_follows_one_workspace_move(
             owner_account_id=world.owner,
             source="admin_assigned",
         )
+
     token = await world.mint(world.owner, bound=True)
     report = await world.mint(world.admin, purpose="report")
     assert await world.verifies(token)
+
+    async def exercise(bearer: str, agent_id: str) -> dict[str, object]:
+        return await coding_key_surface(
+            sessionmaker,
+            token=bearer,
+            tenant_id=world.tenant_id,
+            owner_id=world.owner,
+            other_id=world.member,
+            provider_agent_id=agent_id,
+        )
+
+    before = await exercise(token, move.old_id)
+
     async with sessionmaker.begin() as s:
         await upsert_map_entry(s, move)
-        # The test transaction started before the key was minted.
         await s.execute(text("UPDATE workspace_move_map SET copied_at = now() + interval '1 day'"))
         await rewrite_stored_ids(s, id_map_from_rows([move], tenant_ids=[world.tenant_id]))
 
-    result = await world.verifier.verify_token(token)
-    assert result is not None
-    assert result.claims["agent_id"] == str(new)
-    assert result.claims["bound_channel_id"] == "c-1"
+    with subtests.test("pre_switch_coding_key_keeps_the_same_tools_after_the_move"):
+        after = await exercise(token, move.new_id)
+        assert after == before
+
+    with subtests.test("bound_owner_key_keeps_its_permitted_session_read"):
+        result = await world.verifier.verify_token(token)
+        assert result is not None
+        assert result.claims["agent_id"] == str(new)
+        assert result.claims["bound_channel_id"] == "c-1"
+
     assert not await world.verifies(report)
     world.agent_id = new
-    assert await world.verifies(await world.mint(world.owner))
+
+    with subtests.test("new_coding_key_works_after_the_move"):
+        fresh = await world.mint(world.owner)
+        assert await world.verifies(fresh)
+        assert await exercise(fresh, move.new_id) == before
+
     async with sessionmaker.begin() as s:
         await clear_owner(s, tenant_id=world.tenant_id, agent_id=new)
     assert not await world.verifies(token)
-    assert await world.reasons() == ["agent_mismatch", "not_admin_or_owner"]
+
+    async with sessionmaker() as s:
+        refusals = await list_events(
+            s,
+            tenant_id=world.tenant_id,
+            tool_name=REFUSAL_AUDIT_TOOL,
+        )
+    assert [event.reason for event in refusals] == [
+        "agent_mismatch",
+        "not_admin_or_owner",
+    ]
 
 
 @pytest.mark.parametrize("bound", [False, True], ids=["unbound", "bound"])
