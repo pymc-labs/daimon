@@ -6,7 +6,17 @@ Daimon records model usage and checks each tenant's balance before work runs. Ad
 
 The unit is one model call, not one turn. A turn can make several calls. Daimon records and debits each call once, including calls made after a stream disconnects or an interruption. Calls that use a model for media or classification are metered too.
 
-Unreported usage remains unknown; Daimon does not record it as zero. Use `daimon usage pending <tenant-uuid> --limit 1000 --json` to review usage that still needs reconciliation. Add `--cursor <next-cursor>` to read another page. The command is read-only.
+A self-hosted request on a model priced by report is billed the cost its gateway reports, and on any other model its listed rates, plus the infrastructure cost set in `daimon selfhosted init`. A reported cost above ten times what the listed rates allow, as admitted, bills that bound instead. The request logs a warning, and `daimon usage turns` counts it under `capped_calls`.
+
+With no cost reported, the price when the turn was admitted bills: cache writes with no listed rate at the input rate. A search with no listed rate stays pending, or bills 0.05 USD in an estimate. Every spend that holds such an estimate is marked "(estimate)" wherever it is shown. A free model bills only the infrastructure cost.
+
+A self-hosted request bills the person, channel and agent of the reply that made it, even when the harness reports it later. If nobody writes in that conversation again, the scheduler reads every request in it until that reply could have ended, retrying for up to a day while the harness is unreachable. A request the harness closed with its own estimate is read ten minutes more. It reads those of a reply nobody pays for too, which still bill nothing.
+
+The cost of an agent chat conversation, a reply, a long job and a workflow run follows each read, a request not measured yet at its estimate, marked.
+
+Thread titles, reply checks and owner notices run on the setup's side-call model; each is checked against the balance and limits first and billed as one request. See [the self-hosted harness](self-hosted-harness.md#know-the-limits).
+
+A request the harness never reports bills its estimate, marked, once the scheduler stops reading it. Without an estimate it stays pending, never recorded as zero. A gateway that keeps records, such as OpenRouter, settles an estimate to the recorded cost if the harness named its generation and that record appears within a day; any other estimate is final. Use `daimon usage pending <tenant-uuid> --limit 1000 --json` to review usage that still needs reconciliation. Add `--cursor <next-cursor>` to read another page. The command is read-only.
 
 ## The gates
 

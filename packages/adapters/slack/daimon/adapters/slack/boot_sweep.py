@@ -97,6 +97,7 @@ async def run_boot_sweep(
     defaults_root: Path,
     deployment_default: DeploymentDefault,
     public_url: str | None,
+    door_names: frozenset[str],
 ) -> None:
     """Reconcile every registered, unarchived Slack tenant, bounded-concurrent.
 
@@ -119,6 +120,7 @@ async def run_boot_sweep(
                 defaults_root=defaults_root,
                 deployment_default=deployment_default,
                 public_url=public_url,
+                door_names=door_names,
                 tenant_id=tenant_id,
                 was_ready=was_ready,
             )
@@ -134,6 +136,7 @@ async def _seed_tenant_defaults(
     defaults_root: Path,
     deployment_default: DeploymentDefault,
     public_url: str | None,
+    door_names: frozenset[str],
     tenant_id: uuid.UUID,
     was_ready: bool,
 ) -> None:
@@ -158,6 +161,7 @@ async def _seed_tenant_defaults(
             defaults_root,
             tenant_id=tenant_id,
             public_url=public_url,
+            door_names=door_names,
         )
         seed_ok = not report.is_failure()
         roster_failure_reason: str | None = None

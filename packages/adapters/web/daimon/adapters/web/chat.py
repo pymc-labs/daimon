@@ -142,7 +142,7 @@ async def chattable_agents(
     """The agents this person may chat with on the web, the workspace's default first;
     with `only`, just that agent if they may."""
     deps, tenant_id = turns_of(runtime).deps, caller.person.tenant_id
-    listed = await runtime.agents.agents(deps.anthropic, tenant_id)
+    listed = await runtime.agents.agents(deps.anthropic, tenant_id, records=runtime.sessionmaker)
     if only is not None:
         listed = [a for a in listed if a.id == only]
     async with runtime.sessionmaker() as db:
@@ -346,6 +346,14 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
             model=await thread_model(runtime, caller, thread, agent),
         )
 
+    async def settled_json(message: WebMessageRow | None) -> dict[str, Any] | None:
+        """A reply whose card was answered, its cost priced as a read prices it."""
+        if message is None:
+            return None
+        async with runtime.sessionmaker() as db:
+            [row] = await chat_store.priced(db, [message], markup=runtime.settings.billing.markup)
+        return message_json(row)
+
     @router.get("/sessions/{session_id}")
     async def detail(  # pyright: ignore[reportUnusedFunction]
         session_id: uuid.UUID,
@@ -356,8 +364,12 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
         """The newest `limit` messages, oldest first; `next` is the `before` for earlier ones."""
         async with runtime.sessionmaker() as db:
             thread = await thread_of(db, caller, session_id)
-            rows = await chat_store.list_messages(
-                db, thread_id=thread.id, limit=limit + 1, before_seq=before
+            rows = await chat_store.priced(
+                db,
+                await chat_store.list_messages(
+                    db, thread_id=thread.id, limit=limit + 1, before_seq=before
+                ),
+                markup=runtime.settings.billing.markup,
             )
             pages = await page_titles(db, [thread])
         earlier = len(rows) > limit
@@ -522,7 +534,7 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
         except CredentialRefused as refused:
             raise HTTPException(status_code=409, detail=str(refused)) from None
         if answered.follow_up is None:
-            settled = None if answered.message is None else message_json(answered.message)
+            settled = await settled_json(answered.message)
             return JSONResponse({"type": "settled", "message": settled})
         return await carry_on(caller, thread, principal, answered.follow_up)
 
@@ -597,7 +609,7 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
             )
         )
         if prefix is None:
-            settled = None if answered.message is None else message_json(answered.message)
+            settled = await settled_json(answered.message)
             return JSONResponse({"type": "settled", "message": settled})
         return await carry_on(caller, thread, principal, WAKE_SEED, prefix)
 

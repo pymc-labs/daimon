@@ -62,6 +62,8 @@ class RunSummary(BaseModel):
     duration_ms: int | None
     current_step: str | None
     cost_usd: float
+    #: Whether `cost_usd` holds a request billed at an estimate.
+    cost_estimated: bool = False
     version: int
     test: bool
     step_title: str | None
@@ -105,6 +107,7 @@ class Attempt(BaseModel):
     started_at: str
     duration_ms: int | None = None
     cost_usd: float = 0
+    cost_estimated: bool = False
     session: str | None = None
     error: dict[str, str] | None = None
 
@@ -148,6 +151,7 @@ class StepRun(BaseModel):
     started_at: str | None = None
     ended_at: str | None = None
     cost_usd: float = 0
+    cost_estimated: bool = False
     route: str | None = None
     attempts: list[Attempt] = []
     wait: RunWait | None = None
@@ -181,6 +185,7 @@ class RunState(BaseModel):
     outcome: str | None = None
     ended_at: str | None = None
     cost_usd: float = 0
+    cost_estimated: bool = False
     steps: list[StepRun] = []
     lanes: list[Lane] = []
     current_step: str | None = None
@@ -488,17 +493,21 @@ async def _add_costs(session: AsyncSession, run: RunRow, views: Sequence[RunEven
     ends = [v for v in views if v.type in _ENDS_ATTEMPT and v.step]
     if not ends:
         return
-    by_key: dict[str, list[tuple[datetime, float]]] = {}
-    for node, visit, index, started, cost in await runs_store.list_attempt_costs(session, run.id):
+    by_key: dict[str, list[tuple[datetime, float, bool]]] = {}
+    for node, visit, index, started, cost, estimated in await runs_store.list_attempt_costs(
+        session, run.id
+    ):
         key = step_key(node, visit) if index is None else item_key(node, visit, index)
-        by_key.setdefault(key, []).append((started, float(cost)))
+        by_key.setdefault(key, []).append((started, float(cost), estimated))
     for v in ends:
         at = datetime.fromisoformat(v.at)
-        started, cost = next(
-            ((s, c) for s, c in reversed(by_key.get(v.step or "", [])) if s <= at), (None, 0.0)
+        started, cost, estimated = next(
+            (a for a in reversed(by_key.get(v.step or "", [])) if a[0] <= at), (None, 0.0, False)
         )
         if cost:
             v.data["cost"] = cost
+        if estimated:
+            v.data["cost_estimated"] = True
         if v.type == "step.succeeded" and started and not v.data.get("reused"):
             v.detail = f"Succeeded in {max(1, round((at - started).total_seconds()))}s"
 
@@ -702,6 +711,12 @@ def project(events: Sequence[RunEvent], spec: Mapping[str, Any] | None = None) -
                 st.cost_usd += cost
             if last:
                 last.cost_usd += cost
+        if d.get("cost_estimated") is True:
+            s.cost_estimated = True
+            if st:
+                st.cost_estimated = True
+            if last:
+                last.cost_estimated = True
         err = {
             "class": _str(d.get("error_class")) or "agent",
             "message": _str(d.get("message")) or e.detail,
@@ -923,6 +938,7 @@ async def summaries(
                 else None,
                 current_step=at,
                 cost_usd=round(float(run.cost_usd), 2),
+                cost_estimated=run.estimates > 0,
                 version=run.version,
                 test=run.mode == "test",
                 step_title=title_of(node_of(at), spec) if at else None,
@@ -985,6 +1001,7 @@ def _overlay(state: RunState, run: RunRow, *, secret: Collection[str]) -> RunSta
     state.waiting_reason = run.waiting_reason
     state.ended_at = iso(run.ended_at)
     state.cost_usd = round(float(run.cost_usd), 2)
+    state.cost_estimated = run.estimates > 0
     state.outcome = run.outcome
     state.failure = (
         RunFailure(

@@ -19,7 +19,7 @@ from daimon.adapters.cli.commands.defaults import (
     defaults_apply,
 )
 from daimon.adapters.cli.runtime import CliRuntime
-from daimon.core.config import Settings
+from daimon.core.config import McpIdentitySettings, Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED, MA_METADATA_KEY_NAME
 from daimon.core.defaults.provisioning import archive_tenant
 from daimon.core.defaults.report import Action, ApplyReport, ResourceOutcome
@@ -116,6 +116,8 @@ class _NoAnthropicSettings:
     class mcp:
         public_url = None
 
+    mcp_identity = McpIdentitySettings()
+
 
 def _keyless_runtime() -> CliRuntime:
     rt = object.__new__(CliRuntime)
@@ -134,24 +136,47 @@ def _run_defaults_apply(rt: CliRuntime) -> str:
     return buf.getvalue()
 
 
-def test_defaults_apply_with_no_provider_key_says_there_is_nothing_to_run_on(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("setup", [None, object()], ids=["no_setup", "selfhosted_setup"])
+def test_defaults_apply_with_no_provider_key_runs_only_on_a_selfhosted_setup(
+    monkeypatch: pytest.MonkeyPatch, setup: object | None
 ) -> None:
+    """Keyless: a local self-hosted setup runs the defaults on it; without one, nothing can."""
+    from daimon.core.stores import selfhosted_catalog
+
     for env in DEFAULT_KEY_ENV.values():
         monkeypatch.delenv(env, raising=False)
+    calls: list[Path] = []
 
     async def no_renames(*_args: Any, **_kwargs: Any) -> ApplyReport:
         return ApplyReport()
 
+    async def fake_apply(sessionmaker: Any, client: Any, root: Path, **kwargs: Any) -> ApplyReport:
+        calls.append(root)
+        return ApplyReport()
+
+    async def get_setup(_session: Any, *, tenant_id: uuid.UUID) -> object | None:
+        assert tenant_id == derive_tenant_uuid(platform="cli", workspace_id="local")
+        return setup
+
+    @asynccontextmanager
+    async def no_db() -> AsyncIterator[None]:
+        yield None
+
     monkeypatch.setattr(cmd_mod, "rename_selfhosted_defaults", no_renames)
+    monkeypatch.setattr(cmd_mod, "apply_defaults", fake_apply)
+    monkeypatch.setattr(selfhosted_catalog, "get_setup", get_setup)
     rt = _keyless_runtime()
-    object.__setattr__(rt, "sessionmaker", None)
+    object.__setattr__(rt, "sessionmaker", no_db)
+    object.__setattr__(rt, "anthropic", None)
 
     out = _run_defaults_apply(rt)
 
-    assert "no Anthropic, OpenAI or Gemini key is configured" in out, (
-        "a keyless install is told to set a provider key"
-    )
+    if setup is None:
+        assert calls == [] and "or run `daimon selfhosted init`" in out, (
+            "a keyless install without a setup is told what to configure"
+        )
+    else:
+        assert calls == [Path("unused")] and "nothing to run" not in out, "it runs on the setup"
 
 
 @pytest.mark.parametrize("provider", ["openai", "gemini"])
@@ -226,7 +251,7 @@ def test_defaults_apply_when_no_key_then_skips_anthropic_and_renames_selfhosted(
     )
 
     out = buf.getvalue()
-    assert "no Anthropic, OpenAI or Gemini key is configured" in out, out
+    assert "no Anthropic, OpenAI or Gemini key or self-hosted setup is configured" in out, out
     assert "renamed" in out, f"the report lists the self-hosted rename: {out}"
 
     async def names() -> list[str]:
@@ -253,6 +278,8 @@ class _KeyedSettings:
 
     class mcp:
         public_url = None
+
+    mcp_identity = McpIdentitySettings()
 
 
 _CLI_LOCAL = derive_tenant_uuid(platform="cli", workspace_id="local")
@@ -462,6 +489,7 @@ class _McpSettings:
 
 class _FakeSettings:
     mcp = _McpSettings()
+    mcp_identity = McpIdentitySettings()
 
 
 def _install_defaults_runtime(
@@ -506,7 +534,9 @@ def _install_verify_tenant_defaults(
         *,
         tenant_id: uuid.UUID,
         public_url: str | None = None,
+        door_names: frozenset[str],
     ) -> ApplyReport:
+        assert door_names == frozenset()
         calls.append(tenant_id)
         outcome = reports[tenant_id]
         if isinstance(outcome, Exception):

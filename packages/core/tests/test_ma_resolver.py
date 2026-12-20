@@ -41,6 +41,7 @@ from mux.testing.drivers.anthropic.ma import (
     not_found_response,
     skill_response,
 )
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 # ---------------------------------------------------------------------------
 # Local helpers (inline construction per guideline:testing)
@@ -1053,6 +1054,149 @@ async def test_resolve_environment_400_invalid_falls_through_to_tag_lookup(
     assert out == "env_fresh", "400 on cached env id should re-resolve via tag"
 
 
+async def test_resolve_environment_finds_the_record_selfhosted_init_made_on_a_keyed_install(
+    db_session, db_session_factory, resolver_cache: ResolverCache
+) -> None:
+    from daimon.core.stores.selfhosted_resources import SelfHostedEnvironments
+    from daimon.testing.factories import make_account, make_tenant
+
+    from .stores.test_selfhosted_resources import environment_spec, scope
+
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    made = await SelfHostedEnvironments(db_session_factory).create(
+        scope(str(tenant.id), str(account.id)), environment_spec("daimon"), key="init"
+    )
+    router = MARouter()
+    router.add("GET", r"/v1/environments$", lambda _r, _m: list_response([]))
+
+    out = await _resolve_environment(
+        build_fake_anthropic(router.dispatch),
+        tenant_id=tenant.id,
+        cache=resolver_cache,
+        records=db_session_factory,
+    )
+
+    assert out == made.ref.id
+
+
+@pytest.mark.parametrize(
+    ("agent_id", "takes_record"),
+    [("ag_1", False), ("sh_agent_1", True), ("dm_agent_1", True), (None, False)],
+    ids=["claude-agent", "selfhosted-agent", "daimon-agent", "no-agent"],
+)
+async def test_every_environment_lookup_takes_the_environment_its_agent_runs_in(
+    db_session,
+    db_session_factory,
+    resolver_cache: ResolverCache,
+    agent_id: str | None,
+    takes_record: bool,
+) -> None:
+    """After `daimon selfhosted init` a record shares the Anthropic environment's name and is
+    newer: an agent kept at Anthropic (or a person naming it) gets the Anthropic one, the only
+    kind Anthropic takes, and one of Daimon's own agents the record, by either lookup."""
+    from daimon.core.defaults.ma_index import find_environment_by_daimon_tag
+    from daimon.core.stores.selfhosted_resources import SelfHostedEnvironments
+    from daimon.testing.factories import make_account, make_tenant
+
+    from .stores.test_selfhosted_resources import environment_spec, scope
+
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    made = await SelfHostedEnvironments(db_session_factory).create(
+        scope(str(tenant.id), str(account.id)), environment_spec("daimon"), key="init"
+    )
+    anthropic_env = ma_environment(id="env_1", name="daimon", tenant_id=tenant.id)
+    router = MARouter()
+    router.add(
+        "GET", r"/v1/environments$", lambda _r, _m: list_response([_env_payload(anthropic_env)])
+    )
+    client = build_fake_anthropic(router.dispatch)
+    expected = made.ref.id if takes_record else "env_1"
+
+    found = await find_environment_by_daimon_tag(
+        client, tenant_id=tenant.id, name="daimon", agent_id=agent_id, records=db_session_factory
+    )
+
+    assert found is not None and found.id == expected
+    if agent_id is not None:
+        resolved = await _resolve_environment(
+            client,
+            tenant_id=tenant.id,
+            cache=resolver_cache,
+            records=db_session_factory,
+            agent_id=agent_id,
+        )
+        assert resolved == expected, "both lookups follow one rule"
+
+
+async def test_a_keyless_team_seeds_its_defaults_once_before_names_it_lacks_miss(
+    db_session, db_session_factory, resolver_cache: ResolverCache
+) -> None:
+    from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+    from daimon.testing.factories import make_tenant
+
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    client = build_fake_anthropic(MARouter().dispatch)
+    client.api_key = ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+    applied: list[None] = []
+
+    async def apply() -> None:
+        applied.append(None)
+
+    for _ in range(2):
+        with pytest.raises(MAResolverMissError):
+            await resolve_agent(
+                client,
+                tenant_id=tenant.id,
+                daimon_tag="missing",
+                apply_callable=apply,
+                cache=resolver_cache,
+                records=db_session_factory,
+            )
+
+    assert len(applied) == 1, "a name still missing after a seed misses without seeding again"
+
+
+async def test_resolve_agent_takes_the_record_a_name_holds_over_a_live_managed_agent(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    resolver_cache: ResolverCache,
+) -> None:
+    from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+    from daimon.testing.factories import make_account, make_tenant
+
+    from .stores.test_selfhosted_resources import agent_spec, scope
+
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    made = await SelfHostedAgents(db_session_factory).create(
+        scope(str(tenant.id), str(account.id)), agent_spec("aria"), key="convert"
+    )
+
+    def managed_agents(_r: httpx.Request, _m: re.Match[str]) -> httpx.Response:
+        raise AssertionError("a name a record holds never goes to Anthropic")
+
+    router = MARouter()
+    router.add("GET", r"/v1/agents", managed_agents)
+
+    out = await resolve_agent(
+        build_fake_anthropic(router.dispatch),
+        tenant_id=tenant.id,
+        daimon_tag="aria",
+        cached_id="ag_copy",  # a routine saved the Managed Agents copy's id before a convert
+        apply_callable=_noop_apply,
+        cache=resolver_cache,
+        records=db_session_factory,
+    )
+
+    assert out == made.ref.id, "the record, not the cached Managed Agents id"
+
+
 async def test_resolve_environment_archived_falls_through_to_tag_lookup(
     tenant_id: uuid.UUID,
     resolver_cache: ResolverCache,
@@ -1169,7 +1313,8 @@ def test_module_exports_public_api() -> None:
 
     agent_sig = inspect.signature(ma_resolver.resolve_agent)
     env_sig = inspect.signature(ma_resolver.resolve_environment)
-    assert list(agent_sig.parameters.keys()) == list(env_sig.parameters.keys()), (
+    # The environment resolver adds only the agent it serves.
+    assert [*agent_sig.parameters.keys(), "agent_id"] == list(env_sig.parameters.keys()), (
         "resolve_agent and resolve_environment must share the same parameter shape"
     )
 

@@ -1,8 +1,9 @@
 """`daimon sessions create` and `daimon sessions get`.
 
 `create` composes adapter preconditions, name resolution, and
-`daimon.core.sessions.create_session` (ephemeral MA session). `get` is a
-thin proxy through the session port under CLI operator authority.
+`daimon.core.sessions.create_session` (ephemeral MA session); an agent that is
+not on Claude gets a conversation instead (`agent_chat`). `get` is a thin proxy
+through the session port under CLI operator authority.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import json
 from typing import Annotated
 
 import typer
+from daimon.adapters.cli import agent_chat
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.flags import JSON_OPTION
 from daimon.adapters.cli.logging import configure_admin_logging
@@ -18,9 +20,11 @@ from daimon.adapters.cli.output import emit_rows
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
 from daimon.adapters.cli.sessions_bootstrap import (
     check_preconditions,
+    configured_names,
     resolve_agent_and_environment,
 )
 from daimon.adapters.cli.tenant import discover_tenant
+from daimon.core.agent_chat_turns import conversation_of
 from daimon.core.config import get_repo_memory_settings, load_settings
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.features.toolset import place_session
@@ -33,6 +37,7 @@ from mux.profiles import MANAGED_AGENTS
 from rich.console import Console
 
 sessions_app = typer.Typer(help="Sessions: create, get")
+_GET_COLUMNS = ("id", "status", "environment_id", "title", "created_at", "updated_at")
 
 
 @sessions_app.command("create")
@@ -77,6 +82,30 @@ async def sessions_create(
             db, tenant_id=tenant_id, os_user=rt.settings.cli.local_user
         )
         await db.commit()
+    agent_name, configured_env = await configured_names(
+        rt.sessionmaker,
+        tenant_id=tenant_id,
+        account_id=principal.account_id,
+        agent_flag=agent_flag,
+        default=rt.deployment_default,
+    )
+    provider = await agent_chat.other_provider(rt, tenant_id=tenant_id, agent_name=agent_name)
+    if provider is not None:
+        handle = await agent_chat.create_conversation(
+            rt,
+            tenant_id=tenant_id,
+            account_id=principal.account_id,
+            agent_name=agent_name,
+            provider=provider,
+            environment_flag=environment_flag,
+            configured_environment=configured_env,
+        )
+        if as_json:
+            env = environment_flag or configured_env
+            print(json.dumps({"session_id": handle, "agent": agent_name, "environment": env}))
+        else:
+            print(handle)
+        return
     agent_row, env_row = await resolve_agent_and_environment(
         rt.sessionmaker,
         rt.anthropic,
@@ -87,6 +116,7 @@ async def sessions_create(
         defaults_root=rt.settings.defaults_root,
         default=rt.deployment_default,
         cache=rt.resolver_cache,
+        door_names=rt.settings.mcp_identity.door_names,
     )
     agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent_row.id))
     toolset, identity = await place_session(
@@ -136,7 +166,7 @@ async def sessions_create(
 
 @sessions_app.command("get")
 def sessions_get_command(
-    session_id: Annotated[str, typer.Argument(help="MA session id")],
+    session_id: Annotated[str, typer.Argument(help="Session id (sesn_... or chat_...)")],
     as_json: Annotated[bool, JSON_OPTION] = False,
 ) -> None:
     settings = load_settings()
@@ -151,6 +181,10 @@ def sessions_get_command(
 
 async def sessions_get(*, rt: CliRuntime, console: Console, session_id: str, as_json: bool) -> None:
     configure_admin_logging()
+    if (conversation_id := conversation_of(session_id)) is not None:
+        chat = await agent_chat.get_conversation(rt, conversation_id)
+        emit_rows(console, [chat], columns=_GET_COLUMNS, as_json=as_json)
+        return
     session = await retrieve_session_record(
         rt.anthropic,
         session_id,
@@ -159,6 +193,6 @@ async def sessions_get(*, rt: CliRuntime, console: Console, session_id: str, as_
     emit_rows(
         console,
         [session],
-        columns=("id", "status", "environment_id", "title", "created_at", "updated_at"),
+        columns=_GET_COLUMNS,
         as_json=as_json,
     )

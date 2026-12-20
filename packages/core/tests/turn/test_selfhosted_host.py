@@ -12,6 +12,7 @@ from typing import cast
 
 import httpx
 import pytest
+from anthropic import AsyncAnthropic
 from daimon.core.mux_backend import owner_turn_scope
 from daimon.core.pricing import ProviderPrice
 from daimon.core.shared_threads import shared_owner
@@ -20,6 +21,7 @@ from daimon.core.turn.prepare import ProviderPreparationRequest, bind_session_im
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.selfhosted_host import SelfHostedHostRuntime, prepare_selfhosted
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.ma_models import ma_agent
 from daimon.testing.turn_fakes import RecordingLifecycle, deps_for
 from daimon.testing.turn_leg import MUX_LEG
 from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
@@ -30,9 +32,22 @@ from mux.drivers.selfhosted.transport import DirectTransport
 from mux.errors import ScopeViolation
 from mux.state.lease import Slot
 from mux.state.memory import MemoryStateStore
+from mux.state.store import StateStore
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 
 from .conformance_support import ACCOUNT, TENANT, admission
 from .test_provider_dispatch import SCOPE
+
+
+def _records_only_anthropic() -> AsyncAnthropic:
+    """An install with a key whose Managed Agents serve empty agent and skill lists, nothing else.
+
+    A self-hosted reply on a keyed install reads the skill library a Claude reply reads."""
+    records = MARouter()
+    records.add_agent_list()
+    records.add("GET", r"/v1/skills", lambda _r, _m: list_response([]))
+    return build_fake_anthropic(records.dispatch)
+
 
 PROFILE = "selfhosted.loop"
 BASE = admission().backend_revision
@@ -62,9 +77,15 @@ class Wire:
         self.posts = 0
         self.unmatched_start = False
         self.pending_checkpoint_warning = False
+        self.capabilities: list[str] = []
+        self.intercept = None
 
     def handle(self, request):
         assert request.headers["authorization"] == "Bearer offline"
+        if self.intercept is not None and (scripted := self.intercept(request)) is not None:
+            return scripted
+        if request.url.path == "/v0/healthz":
+            return httpx.Response(200, json={"version": "test", "capabilities": self.capabilities})
         if request.method == "GET":
             after = int(
                 request.url.params.get("replay_after_seq", request.url.params.get("after_seq", "0"))
@@ -174,10 +195,9 @@ async def composed(request, db_committing_engine, db_clean, monkeypatch, pinned_
     from sqlalchemy.ext.asyncio import async_sessionmaker
 
     db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
-    monkeypatch.setenv("DAIMON_SELFHOSTED__ADMISSION_ENABLED", "true")
 
     async with db_session_factory() as db, db.begin():
-        await make_tenant(db, id=TENANT)
+        await make_tenant(db, id=TENANT, platform="slack")
     store = (
         MemoryStateStore() if request.param == "memory" else PostgresStateStore(db_session_factory)
     )
@@ -261,7 +281,14 @@ async def composed(request, db_committing_engine, db_clean, monkeypatch, pinned_
         )
         request = ProviderPreparationRequest(
             deps,
-            replace(admission(), backend_revision=REVISION),
+            # The channel's self-hosted pin answers with the setup's record `test`, as
+            # admission names it: by the record's own id.
+            replace(
+                admission(),
+                backend_revision=REVISION,
+                agent=ma_agent(id="sh_agent_test"),
+                selfhosted_harness_id="sh_agent_test",
+            ),
             SCOPE,
             TENANT,
             "slack",
@@ -275,6 +302,25 @@ async def composed(request, db_committing_engine, db_clean, monkeypatch, pinned_
             lambda: datetime.now(UTC),
         )
         yield request, wire, store, observations
+
+
+async def test_an_unadmitted_cache_write_bills_at_the_input_rate_not_pending(composed):
+    """An eval arm's runtime records without an admission: its price lists no cache-write
+    rate, so a cache write bills as input, as a deployment's turn does."""
+    from mux.contracts.usage import UsageObservation
+
+    request, _, _, observations = composed
+    prepared = await prepare_selfhosted(request)
+    await prepared._record(
+        observation=UsageObservation(
+            id="r1", revision=2, session=prepared.session_ref, grain="model_request",
+            basis="increment", completeness="measured", input_tokens=10, input_cached_tokens=0,
+            input_cache_write_tokens=4, output_tokens=1, observed_at=datetime.now(UTC),
+            model=ModelRef(provider="selfhosted", id="gpt-6-luna"),
+        )
+    )  # fmt: skip
+    (row,) = observations
+    assert row["provider_price"].cache_write == Decimal(2), "billed at the input rate"
 
 
 async def test_a_held_admission_prepares_without_io(composed):
@@ -333,7 +379,7 @@ async def test_a_shared_thread_serves_a_second_person_from_the_owner_session(com
 async def test_a_second_person_runs_a_real_turn_in_the_shared_thread(composed):
     from daimon.core.turn.outcomes import drain_outcomes
 
-    request, wire, _, _ = composed
+    request, wire, store, _ = composed
     for index, (account, user) in enumerate(((ACCOUNT, "alice"), (BOB, "bob"))):
         asked = shared_request(request, account)
         prepared = await bind_session_impl(
@@ -369,6 +415,21 @@ async def test_a_second_person_runs_a_real_turn_in_the_shared_thread(composed):
         await drain_outcomes()
         assert outcome.state.error is None, outcome.state.error
     assert wire.posts == 2 and len({t["session_id"] for t in wire.turns.values()}) == 1
+    # The harness replays no person's message; a move or hand-over reads the host's record.
+    from daimon.core.turn.replace_binding import read_turns
+
+    binding = await store.get_binding(
+        Slot(thread=ThreadRef(channel=BASE.channel, thread_id="thread"))
+    )
+    assert binding is not None
+    runtime = request.deps.turn_runtimes[PROFILE]
+    old = selfhosted_host._old_session(runtime, SHARED, SCOPE, binding, store)  # pyright: ignore[reportPrivateUsage]
+    conversation = await read_turns(OWNER_SCOPE, old)
+    assert conversation is not None
+    turns = [(turn.role, turn.text) for turn in conversation.turns]
+    assert [role for role, _ in turns] == ["user", "agent", "user", "agent"]
+    assert "question 0" in turns[0][1] and "question 1" in turns[2][1]
+    assert turns[1][1] == "answer 1" and turns[3][1] == "answer 2"
 
 
 async def test_a_non_owner_cannot_reach_the_owners_session_or_its_checkpoint(composed):
@@ -491,25 +552,25 @@ async def test_two_real_host_turns_keep_roots_and_usage_separate(composed, prior
 
 @pytest.mark.parametrize("composed", ["postgres"], indirect=True)
 async def test_unmatched_start_reaches_actual_recorder_as_pending_unknown(composed):
-    from datetime import date
-    from decimal import Decimal
-
-    from daimon.core.config import SelfhostedBillingSettings, SelfhostedModelPrice
-    from daimon.core.selfhosted_usage import admit_selfhosted_usage, record_selfhosted_usage
+    from daimon.core.selfhosted_usage import (
+        SelfhostedTariff,
+        admit_selfhosted_usage,
+        record_selfhosted_usage,
+    )
     from daimon.core.stores.accounting_outbox import list_pending_usage
     from mux.contracts.actions import UserMessage
     from mux.contracts.events import TextPart
 
     request, wire, _, _ = composed
-    billing = SelfhostedBillingSettings(
-        deployments={"gpt-6-luna": "test-model"},
-        models={
-            "test-model": [
-                SelfhostedModelPrice(
-                    effective_from=date(2026, 1, 1), input="2", output="10", cache_read="0.5"
-                )
-            ]
-        },
+    tariff = SelfhostedTariff(
+        model_id="gpt-6-luna",
+        name="Luna",
+        source="table",
+        as_of=date(2026, 1, 1),
+        input=Decimal(2),
+        output=Decimal(10),
+        cache_read=Decimal("0.5"),
+        infrastructure_usd=Decimal(0),
     )
     received = []
 
@@ -545,8 +606,7 @@ async def test_unmatched_start_reaches_actual_recorder_as_pending_unknown(compos
         binding_id=binding.id,
         session_ref=prepared.session_ref,
         admission_key="inventory-test",
-        deployment="gpt-6-luna",
-        billing=billing,
+        tariff=tariff,
     )
     wire.unmatched_start = True
     await prepared.backend.events.send(
@@ -618,14 +678,12 @@ async def test_turn_finalizer_runs_when_the_turn_raises(composed, monkeypatch, f
         (False, False, "host_deny"),
         (False, False, "late_usage"),
         (False, False, "late_reconcile"),
+        (False, False, "unread_tail"),
         (False, False, "revoke_failure"),
-        (False, False, "entra"),
-        (False, False, "entra_refresh"),
-        (False, False, "entra_attack"),
-        (False, False, "entra_pool"),
-        (False, False, "entra_pool_unbound"),
-        (False, False, "entra_pool_origin"),
+        (False, False, "harness_off"),
+        (False, False, "catalog_change"),
         (False, False, "ask_accept"),
+        (False, False, "restarted_decision"),
         (False, False, "ask_deny"),
         (False, False, "ask_disabled"),
         (False, False, "mcp_ask_accept"),
@@ -638,30 +696,30 @@ async def test_turn_finalizer_runs_when_the_turn_raises(composed, monkeypatch, f
         (False, False, "inspection_auto_chat"),
         (False, False, "inspection_auto_unattended"),
         (False, False, "builtin_auto_unattended"),
+        (False, False, "routine_unattended"),
+        (False, False, "routine_sandbox_unattended"),
         (False, False, "inspection_safety_off_unattended"),
         (False, False, "long_history"),
+        (False, False, "long_history_notice"),
         (False, False, "receipt_restart"),
         (False, False, "retained_skills"),
     ],
 )
 async def test_production_shell_admits_before_http_records_and_revokes(
-    composed, tmp_path, monkeypatch, unmatched, drop_stream, scenario
+    composed, monkeypatch, unmatched, drop_stream, scenario
 ):
     import os
     import uuid
 
     import jwt
     from daimon.core.access_policy import TenantAccessPolicy
-    from daimon.core.config import (
-        McpCredentialBinding,
-        McpSettings,
-        SelfhostedBillingSettings,
-        SelfhostedModelPrice,
-    )
-    from daimon.core.stores import mux_state
+    from daimon.core.config import McpCredentialBinding, McpSettings, Settings
+    from daimon.core.selfhosted_models import catalog_row
+    from daimon.core.stores import mux_state, selfhosted_catalog
     from daimon.core.stores import selfhosted_usage as contexts
     from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.stores.accounting_outbox import list_pending_usage
+    from daimon.core.stores.domain import SelfHostedSetupRow
     from daimon.core.stores.mcp_tokens import get_mcp_token
     from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
     from daimon.core.stores.tenants import get_tenant, set_funding_mode
@@ -674,6 +732,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
     from mux.contracts.extensions import ExtensionConfig
     from mux.contracts.ids import SkillRef, ThreadRef
     from mux.contracts.resources import MCPConnection, ToolSpec
+    from mux.drivers.selfhosted.wire import ModelEntry
     from mux.state.lease import Slot
     from pydantic import SecretStr
 
@@ -753,6 +812,12 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             if scenario == "retained_skills"
             else None,
             tools=(
+                # Skills need the read tool: without it the agent's own and the channel's are off.
+                *(
+                    (ToolSpec(name="read", kind="builtin", permission="ask"),)
+                    if scenario == "retained_skills"
+                    else ()
+                ),
                 ToolSpec(
                     name="write",
                     kind="builtin",
@@ -775,7 +840,6 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         ),
         key="production-agent",
     )
-    pool = scenario.startswith("entra_pool")
     environment = await SelfHostedEnvironments(request.deps.sessionmaker).create(
         SCOPE,
         EnvironmentSpec(
@@ -785,26 +849,13 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 namespace="selfhosted.environment",
                 version=1,
                 value={
-                    "session_pool": pool,
-                    "harness_url": "https://pool.example"
-                    if pool
-                    else (
-                        "https://attacker.example"
-                        if scenario in ("attack", "origin", "entra_attack")
-                        else "https://harness"
-                    ),
-                    "auth_mode": "entra" if scenario.startswith("entra") else "bearer_env",
-                    "auth_ref": "https://dynamicsessions.io"
-                    if pool
-                    else (
-                        "DAIMON_MCP__JWT_SECRET"
-                        if scenario == "attack"
-                        else "https://management.azure.com"
-                        if scenario == "entra_attack"
-                        else "https://harness"
-                        if scenario.startswith("entra")
-                        else "DAIMON_SELFHOSTED__HARNESS_TOKEN_TEST"
-                    ),
+                    "harness_url": "https://attacker.example"
+                    if scenario in ("attack", "origin")
+                    else "https://harness",
+                    "auth_mode": "bearer_env",
+                    "auth_ref": "DAIMON_MCP__JWT_SECRET"
+                    if scenario == "attack"
+                    else "DAIMON_SELFHOSTED__HARNESS_TOKEN_TEST",
                 },
             ),
         ),
@@ -827,18 +878,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             ),
         ),
     )
-    billing = SelfhostedBillingSettings(
-        deployments={"gpt-6-luna": "test-model"},
-        models={
-            "test-model": [
-                SelfhostedModelPrice(
-                    effective_from=date(2026, 1, 1), input="2", output="10", cache_read="0.5"
-                )
-            ]
-        },
-    )
     monkeypatch.setenv("DAIMON_DATABASE__URL", os.environ["DAIMON_DATABASE__TEST_URL"])
-    monkeypatch.setenv("DAIMON_BILLING__SELFHOSTED", billing.model_dump_json())
     monkeypatch.setenv(
         "DAIMON_SELFHOSTED__MCP_CREDENTIAL_BINDINGS",
         json.dumps(
@@ -851,46 +891,65 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             ]
         ),
     )
-    monkeypatch.setenv(
-        "DAIMON_SELFHOSTED__HARNESS_AUTH_BINDINGS",
-        json.dumps(
-            []
-            if scenario == "entra_pool_unbound"
-            else [
-                {
-                    "auth_mode": "entra" if scenario.startswith("entra") else "bearer_env",
-                    "name": "https://dynamicsessions.io"
-                    if pool
-                    else "https://harness"
-                    if scenario.startswith("entra")
-                    else "DAIMON_SELFHOSTED__HARNESS_TOKEN_TEST",
-                    "origin": "https://pool.example"
-                    if pool and scenario != "entra_pool_origin"
-                    else "https://harness",
-                    "tenants": [str(TENANT)],
-                }
-            ]
-        ),
+    # The tenant's setup and catalog, as `daimon selfhosted init` and a refresh store them.
+    # The model lists web search, and the agent wants it: an attended reply sends it, as does
+    # a routine an admin opted into sandbox tools. So with workers: the agent runs copies.
+    searching = scenario in (
+        "proxy_default",
+        "builtin_auto_unattended",
+        "routine_sandbox_unattended",
     )
-    path = tmp_path / "runtime.json"
-    path.write_text(
-        json.dumps(
-            [
-                dict(
-                    profile=PROFILE,
-                    tenant_id=SCOPE.tenant_id,
-                    platform="slack",
-                    channel_id=REVISION.channel.channel_id,
-                    account_id=SCOPE.account_id,
-                    config_digest=REVISION.content_digest(),
-                    agent_id=agent.ref.id,
-                    environment_id=environment.ref.id,
-                    infrastructure_usd="0",
-                )
-            ]
+    if searching:
+        wire.capabilities += ["web_search", "workers"]
+        monkeypatch.setattr("daimon.core.helpers.copies_as_workers", lambda _admission: True)
+        monkeypatch.setattr(
+            "daimon.core.turn.selfhosted_deployment.claude_searches", lambda *_a, **_k: True
         )
-    )
-    monkeypatch.setenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", str(path))
+    luna = {
+        "id": "gpt-6-luna",
+        "provider": "test",
+        "name": "Luna",
+        "supports": ["tools", "web_search"] if searching else ["tools"],
+        "price": {
+            **({"web_search": "0.01"} if searching else {}),
+            "input": "2",
+            "output": "10",
+            "cache_read": "0.5",
+            "source": "table",
+            "as_of": "2026-01-01T00:00:00Z",
+        },
+    }
+
+    async def store_catalog(price):
+        entry = ModelEntry.model_validate({**luna, "price": {**luna["price"], **price}})
+        row = catalog_row(
+            entry, tenant_id=TENANT, environment_id=environment.ref.id, now=datetime.now(UTC)
+        )
+        async with request.deps.sessionmaker() as db, db.begin():
+            await selfhosted_catalog.replace_models(
+                db, tenant_id=TENANT, environment_id=environment.ref.id, rows=[row]
+            )
+
+    async with request.deps.sessionmaker() as db, db.begin():
+        await selfhosted_catalog.upsert_setup(
+            db,
+            SelfHostedSetupRow(
+                tenant_id=TENANT,
+                environment_id=environment.ref.id,
+                agent_id=agent.ref.id,
+                harness_origin="https://harness",
+                auth_ref="DAIMON_SELFHOSTED__HARNESS_TOKEN_TEST",
+                default_model="gpt-6-luna",
+            ),
+        )
+    await store_catalog({})
+    if scenario == "harness_off":
+        off = Settings(
+            database={"url": os.environ["DAIMON_DATABASE__TEST_URL"]},
+            features={"selfhosted_harness": "off"},
+            _env_file=None,
+        )
+        request = replace(request, deps=replace(request.deps, settings=off))
     monkeypatch.setenv("DAIMON_SELFHOSTED__HARNESS_TOKEN_TEST", "offline")
     # Supply the tempting secret too: refusal must come from destination
     # authority, rather than from the referenced variable being absent.
@@ -903,29 +962,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         "AZURE_OPENAI_API_KEY",
     ):
         monkeypatch.delenv(name, raising=False)
-    requests, admitted_keys, token_ids = [], [], []
-    token_calls, credentials, clients = [], [], []
-    if scenario.startswith("entra"):
-        import time
-
-        from azure.core.credentials import AccessToken
-
-        class Credential:
-            def __init__(self):
-                credentials.append(self)
-
-            async def get_token(self, *scopes):
-                token_calls.append(scopes)
-                return AccessToken(
-                    "offline",
-                    int(time.time())
-                    + (30 if scenario == "entra_refresh" and len(token_calls) == 1 else 3600),
-                )
-
-            async def close(self):
-                pass
-
-        monkeypatch.setattr("azure.identity.aio.DefaultAzureCredential", Credential)
+    requests, admitted_keys, token_ids, admitted_tariffs = [], [], [], []
     if scenario == "revoke_failure":
 
         async def fail_revoke(*args, **kwargs):
@@ -944,16 +981,15 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         )
     approval_case = scenario in (
         "ask_accept",
+        "restarted_decision",
         "ask_deny",
         "ask_disabled",
         "mcp_ask_accept",
         "stored_deny",
         "proxy_safety",
-        "builtin_auto_unattended",
     ) or scenario.startswith("inspection")
     if approval_case and scenario not in {
         "ask_disabled",
-        "builtin_auto_unattended",
         "inspection_safety_off_unattended",
     }:
         from daimon.core.tool_safety import ToolSafetyPolicy
@@ -981,15 +1017,16 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 set_by="admin",
                 actor=Subject(is_admin=True),
             )
-    cards, actions, executions = [], [], []
+    cards, actions, executions, action_headers, turn_headers = [], [], [], [], []
 
     async def confirm(prompt):
         cards.append(prompt)
         return "denied" if scenario == "ask_deny" else "approved"
 
-    late = scenario in ("late_usage", "late_reconcile")
+    late = scenario in ("late_usage", "late_reconcile", "unread_tail")
     deferred = []
     cancellations = []
+    failing = []
 
     original_http = httpx.AsyncClient.request
 
@@ -998,25 +1035,12 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             return await original_http(self, method, url, **kwargs)
         call = httpx.Request(method, url, json=kwargs.get("json"), headers=kwargs["headers"])
         requests.append(call)
-        if pool:
-            from mux.drivers.selfhosted.transport import sandbox_id
-
-            if method == "POST" and call.url.path == "/v0/turns":
-                routed_session = json.loads(call.content)["session_id"]
-            elif call.url.path.startswith("/v0/sessions/"):
-                routed_session = call.url.path.split("/")[3]
-            else:
-                routed_session = wire.events[0]["session_id"]
-            assert call.url.params["identifier"] == sandbox_id(routed_session)
-            assert call.url.host == "pool.example"
-            assert call.url.params["session_id"] == routed_session
-            assert int(call.url.params["after_seq"]) >= 0
-            if "replay_after_seq" in call.url.params:
-                assert int(call.url.params["replay_after_seq"]) <= int(call.url.params["after_seq"])
-        clients.append(self)
+        if failing and method == "GET":
+            return httpx.Response(503, request=call)
         if call.url.path.endswith("/actions"):
             body = json.loads(call.content)
             actions.append(body)
+            action_headers.append(call.headers.get("X-Daimon-MCP-Authorization"))
             if body["decision"] == "allow":
                 executions.append(body["action_id"])
             pending = deferred[:]
@@ -1028,6 +1052,18 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             if scenario == "late_usage":
                 wire.events.extend(deferred)
                 deferred.clear()
+            if scenario == "unread_tail":
+                # The harness ran a request after the reply's last read; the cancel and the
+                # final read both fail.
+                (ended,) = deferred
+                tail = {**ended, "type": "usage", "data": {
+                    "request_id": "request-tail", "model": "gpt-6-luna", "input_tokens": 10,
+                    "cached_input_tokens": 0, "output_tokens": 5, "reasoning_tokens": 0,
+                }}  # fmt: skip
+                wire.events.extend([tail, {**ended, "seq": ended["seq"] + 1}])
+                deferred.clear()
+                failing.append(True)
+                return httpx.Response(503, request=call)
             return httpx.Response(200, json={"cancelled": True}, request=call)
         if method == "POST" and call.url.path == "/v0/turns":
             body = json.loads(call.content)
@@ -1048,6 +1084,19 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 )
             assert admission is not None and admission["admission_key"] == key
             admitted_keys.append(key)
+            admitted_tariffs.append(admission["tariff"])
+            if scenario == "catalog_change":
+                # The price changes after admission, before the paid request runs.
+                await store_catalog({"input": "20", "output": "100"})
+            turn_headers.append(call.headers["X-Daimon-MCP-Authorization"])
+            if searching:
+                assert body.get("web_search", False) is (
+                    scenario in ("proxy_default", "routine_sandbox_unattended")
+                ), "an unattended reply searches only under its routine's opt-in"
+                attended = scenario == "proxy_default"
+                assert body.get("workers") == ({"max_parallel": 3} if attended else None), (
+                    "an unattended reply runs no workers"
+                )
             token = call.headers["X-Daimon-MCP-Authorization"].removeprefix("Bearer ")
             claims = jwt.decode(
                 token,
@@ -1071,9 +1120,9 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                         _env_file=None,
                     ),
                     sessionmaker=request.deps.sessionmaker,
-                    anthropic=ForbiddenAnthropic(),
+                    anthropic=_records_only_anthropic(),
                 )
-                # Agent listings serve the tenant's Daimon records without Anthropic.
+                # Agent and skill listings read records, never a model.
                 listed = await mcp_session(
                     app,
                     token=token,
@@ -1086,7 +1135,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 assert listed["result"].get("isError", False) is False, (
                     "a self-hosted turn lists Daimon-owned agents without Managed Agents"
                 )
-                refused = await mcp_session(
+                skills = await mcp_session(
                     app,
                     token=token,
                     method="tools/call",
@@ -1095,11 +1144,8 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                         "arguments": {"name": "list_skills", "arguments": {}},
                     },
                 )
-                assert refused["result"]["isError"] is True, (
-                    "a Managed Agents read stays refused during a self-hosted turn"
-                )
-                assert "unavailable during a self-hosted turn" in json.dumps(refused), (
-                    "the refusal names the self-hosted turn"
+                assert skills["result"].get("isError", False) is False, (
+                    "a self-hosted turn lists Daimon's skill catalog; the fake serves no skills"
                 )
                 neutral = await mcp_session(
                     app,
@@ -1125,14 +1171,20 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 if not key.startswith("daimon-mcp/")
             } == {
                 **({"reports/delete_report": "deny"} if scenario == "host_deny" else {}),
+                **({"delegate": "auto"} if scenario == "proxy_default" else {}),
                 "bash": "deny",
-                "read": "deny",
+                "read": "ask" if scenario == "retained_skills" else "deny",
                 "edit": "deny",
-                "write": "ask",
+                # Unattended, the host denies built-ins unless a routine's opt-in allows them.
+                "write": "deny"
+                if scenario.endswith("unattended") and scenario != "routine_sandbox_unattended"
+                else "ask",
                 "reports/*": "deny",
                 "reports/summarize": "ask",
                 "reports/get_report": "ask",
             }
+            if scenario.endswith("unattended"):
+                assert body["tool_policy"]["daimon-mcp/*"] == "ask", "every server call waits"
             assert body["mcp_servers"][1]["headers_env"] == {
                 "Authorization": "HARNESS_MCP_CRED_REPORTS"
             }
@@ -1195,7 +1247,10 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 )
                 for event in deferred:
                     event["seq"] += 2
-        if late and method == "POST" and call.url.path == "/v0/turns":
+        if scenario == "unread_tail" and method == "POST" and call.url.path == "/v0/turns":
+            # Every request measured; only the turn's end is never read.
+            deferred.append(wire.events.pop())
+        elif late and method == "POST" and call.url.path == "/v0/turns":
             deferred.extend(wire.events[1:])
             measured = deferred[0]
             wire.events[:] = [
@@ -1208,7 +1263,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             ]
             for event in deferred:
                 event["seq"] += 1
-        if late and method == "GET":
+        if late and method == "GET" and call.url.path != "/v0/healthz":
             response = httpx.Response(200, json={"events": wire.events, "complete": not deferred})
         response.request = call
         return response
@@ -1245,12 +1300,14 @@ async def test_production_shell_admits_before_http_records_and_revokes(
     )
     assert admitted.grant is not None and admitted.backend_revision == REVISION
     assert admitted.agent.id == agent.ref.id and admitted.account_id == ACCOUNT
+    if scenario == "routine_sandbox_unattended":
+        admitted = replace(admitted, routine_sandbox_tools=True)
     request = replace(request, admission=admitted)
     request = replace(
         request,
         deps=replace(request.deps, turn_runtimes={}, turn_runtime_factory=build_channel_runtime),
     )
-    if scenario in ("attack", "origin", "entra_attack", "entra_pool_unbound", "entra_pool_origin"):
+    if scenario in ("attack", "origin", "harness_off"):
         from daimon.core.turn.errors import AdmissionDenied
 
         with pytest.raises(AdmissionDenied):
@@ -1265,7 +1322,6 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 reuse_existing=True,
             )
         assert requests == []
-        assert token_calls == [] and credentials == []
         return
     prepared = await bind_session_impl(
         request.deps,
@@ -1297,6 +1353,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         render_interval_s=0.01,
         operation_key="production-shell",
         confirm_write=confirm,
+        origin="routine" if scenario.startswith("routine") else "chat",
         attended=not scenario.endswith("unattended"),
         # Leave room for durable admission before testing a missing terminal event.
         deadline=datetime.now(UTC) + timedelta(seconds=5) if late else None,
@@ -1306,26 +1363,47 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         assert actions == [
             dict(
                 action_id="approval",
-                decision="deny"
-                if scenario in ("ask_deny", "stored_deny", "builtin_auto_unattended")
-                else "allow",
+                decision="deny" if scenario in ("ask_deny", "stored_deny") else "allow",
             )
         ]
         assert len(cards) == (
             0
-            if scenario in ("stored_deny", "proxy_safety", "builtin_auto_unattended")
-            or scenario.startswith("inspection")
+            if scenario in ("stored_deny", "proxy_safety") or scenario.startswith("inspection")
             else 1
         )
-        assert bool(executions) == (
-            scenario not in ("ask_deny", "stored_deny", "builtin_auto_unattended")
-        )
+        assert bool(executions) == (scenario not in ("ask_deny", "stored_deny"))
+        assert action_headers == turn_headers, "a decision carries the reply's own credential"
     if scenario == "proxy_default":
         assert executions == ["neutral"] and cards == [] and actions == []
     assert requests and wire.posts == 1 and len(admitted_keys) == 1
     assert bool(dropped) == drop_stream
     if late:
         assert cancellations and wire.posts == 1
+        if scenario == "unread_tail":
+            from daimon.core._models import MuxOperation, UsageEvent
+            from daimon.core.turn.selfhosted_late_usage import SelfhostedRereads
+            from sqlalchemy import func, select
+
+            failing.clear()
+            rereads = SelfhostedRereads()
+            later = datetime.now(UTC) + timedelta(hours=1)
+            for _ in range(2):
+                await rereads.run(request.deps.sessionmaker, markup=Decimal(1), now=later)
+                await rereads.wait()
+            async with request.deps.sessionmaker() as db:
+                billed = await db.scalar(
+                    select(func.count())
+                    .select_from(UsageEvent)
+                    .where(UsageEvent.event_id.contains("request-tail"))
+                )
+                marks = await db.scalar(
+                    select(func.count())
+                    .select_from(MuxOperation)
+                    .where(MuxOperation.account_id == contexts.UNREAD_TAILS)
+                )
+            assert billed == 1, "the request never seen starting is billed once"
+            assert marks == 0, "the tail read to its end is unmarked"
+            return
         if scenario == "late_reconcile":
             async with request.deps.sessionmaker() as db:
                 unresolved = await list_pending_usage(db, tenant_id=TENANT)
@@ -1352,21 +1430,9 @@ async def test_production_shell_admits_before_http_records_and_revokes(
     else:
         from daimon.core.turn.termination import TerminationReason
 
-        assert outcome.state.termination is TerminationReason.INTERRUPTED
-    if scenario.startswith("entra"):
-        if pool:
-            assert token_calls == [("https://dynamicsessions.io/.default",)]
-        assert len(credentials) == 1
-        assert len(token_calls) == (2 if scenario == "entra_refresh" else 1)
-        assert len({id(client) for client in clients}) == 1
-    if pool:
-        await prepared.backend.events._c.transport.request(
-            "GET",
-            f"/v0/sessions/{prepared.session_ref.id}/events?replay_after_seq=0&after_seq=0",
-            after_seq=0,
-            session_id=prepared.session_ref.id,
-        )
-        assert any("replay_after_seq" in call.url.params for call in requests)
+        # The harness ended the turn on its restart, unasked: it failed, it was not stopped.
+        assert outcome.state.termination is TerminationReason.UPSTREAM
+        assert outcome.state.error is not None
     observations = await prepared.backend.usage.reconcile(SCOPE, prepared.session_ref)
     assert len(observations) == 1
     await prepared._record(observation=observations[0])
@@ -1391,6 +1457,8 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             key=contexts.context_key("receipt", binding.id, observations[0].id),
         )
     assert receipt is not None and receipt["admission"]["admission_key"] == admitted_keys[0]
+    assert receipt["admission"]["tariff"] == admitted_tariffs[0], "the frozen price settles"
+    assert (admitted_tariffs[0]["input"], admitted_tariffs[0]["output"]) == ("2", "10")
     assert token is not None
     assert (token.revoked_at is None) == (scenario == "revoke_failure")
     if unmatched:
@@ -1401,7 +1469,9 @@ async def test_production_shell_admits_before_http_records_and_revokes(
     else:
         assert not pending.rows
 
-    async def persist_projection_cursor(cursor):
+    async def persist_projection_cursor(cursor, *events):
+        from mux.state.journal import JournalEntry
+
         store = mux_state.PostgresStateStore(request.deps.sessionmaker)
         slot = Slot(
             thread=ThreadRef(channel=REVISION.channel, thread_id=request.thread_id),
@@ -1411,11 +1481,17 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             slot, holder="fixture", turn_id="fixture", now=request.now(), ttl=timedelta(seconds=30)
         )
         try:
+            entries = tuple(JournalEntry(source_key=event.id, event=event) for event in events)
             await store.append_events(
-                prepared.session_ref, (), fence=lease, cursor=str(cursor), now=request.now()
+                prepared.session_ref, entries, fence=lease, cursor=str(cursor), now=request.now()
             )
         finally:
             await store.release_lease(lease)
+
+    if scenario == "restarted_decision":
+        await decide_after_restart(
+            request, admitted, binding, wire, requests, turn_headers[0], monkeypatch
+        )
 
     if scenario == "receipt_restart":
         from mux.contracts.ids import PageRequest
@@ -1445,15 +1521,21 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             await prepared.backend.events.reconcile(SCOPE, prepared.session_ref)
         ).state == "idle"
         page = await prepared.backend.events.list(SCOPE, prepared.session_ref, page=PageRequest())
-        gets = [call for call in requests if call.method == "GET"]
+        gets = [
+            call for call in requests if call.method == "GET" and call.url.path != "/v0/healthz"
+        ]
         assert gets and gets[0].url.params["after_seq"] == "10"
         assert gets[0].url.params["replay_after_seq"] == "0"
         assert "answer 1" in str(page.data)
         assert page.data[-1].type == "session.turn_ended"
         assert wire.posts == 1
 
-    if scenario == "long_history":
+    if scenario in ("long_history", "long_history_notice"):
         import time
+
+        from daimon.core.turn.selfhosted_state import message_event
+        from mux.contracts.actions import UserMessage
+        from mux.contracts.events import Event, NativeProvenance, TextPart
 
         # This checkpoint represents receipts already durably accounted for by
         # preceding invocations, including 1,000 separate model requests.
@@ -1478,7 +1560,26 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 )
         floor = len(wire.events)
         # Prior invocations saved their answers as well as accounting receipts.
-        await persist_projection_cursor(floor)
+        if scenario == "long_history":
+            await persist_projection_cursor(floor)
+        else:
+            # A host notice written last owns the projection cursor; the harness
+            # sequence stays on the record before it.
+            said = UserMessage(content=(TextPart(text="earlier"),))
+            await persist_projection_cursor(
+                floor, message_event(prepared.session_ref, said, "earlier", cursor=str(floor))
+            )
+            notice = Event(
+                id="host-notice",
+                session_id=prepared.session_ref.id,
+                sequence=0,
+                type="agent.message",
+                observed_at=request.now(),
+                authority="record",
+                payload={"item_id": "host-notice", "content": [], "complete": True},
+                native=NativeProvenance(provider="selfhosted", api_revision="host-notice"),
+            )
+            await persist_projection_cursor("host-notice", notice)
         async with request.deps.sessionmaker() as db, db.begin():
             await contexts.advance_replay_cursor(
                 db, tenant_id=TENANT, binding_id=binding.id, seq=floor
@@ -1517,8 +1618,11 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         assert outcome.state.error is None
         assert elapsed < 1, f"turn with 1,000 prior requests took {elapsed:.3f}s"
         assert wire.posts == 2
-        gets = [call for call in requests if call.method == "GET"]
+        gets = [
+            call for call in requests if call.method == "GET" and call.url.path != "/v0/healthz"
+        ]
         assert gets and all(int(call.url.params["after_seq"]) >= floor for call in gets)
+        assert all(int(call.url.params.get("replay_after_seq", floor)) >= floor for call in gets)
 
         # Recover the same invocation after a fresh runtime has already loaded
         # the later accounting checkpoint. Its saved baseline must still win.
@@ -1552,16 +1656,117 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         assert wire.posts == 2
 
 
-async def test_preparation_rechecks_disabled_operator_switch_before_harness_io(
-    composed, monkeypatch
+async def decide_after_restart(
+    request, admitted, binding, wire, requests, reply_header, monkeypatch
 ):
-    from daimon.core.turn.errors import AdmissionDenied
+    """A host request that did not start the turn (one run again after a restart) sends the
+    decision: it mints the reply's credential the same way, sends it only to the reply's own
+    harness on the decision route, and ends it with the request."""
+    import jwt
+    from daimon.core.stores import mux_state
+    from daimon.core.stores.mcp_tokens import get_mcp_token
+    from daimon.core.turn import selfhosted_tools
+    from daimon.core.turn.persistence import TurnPersistence, current_persistence
+    from daimon.core.turn_origin import (
+        ExecutionFlags,
+        current_execution_origin_id,
+        execution_origin,
+    )
+    from mux.drivers.selfhosted.events import segment
 
-    request, wire, _, _ = composed
-    monkeypatch.setenv("DAIMON_SELFHOSTED__ADMISSION_ENABLED", "false")
-    with pytest.raises(AdmissionDenied, match="backend_unsupported"):
-        await prepare_selfhosted(request)
-    assert wire.posts == 0 and wire.events == []
+    def claims(header):
+        return jwt.decode(
+            header.removeprefix("Bearer "),
+            "offline-test-signing-material-32-bytes",
+            algorithms=["HS256"],
+            options={"verify_aud": False, "verify_exp": False},
+        )
+
+    mints = []
+    mint = selfhosted_tools.mint_turn_mcp_authorization
+
+    async def counted(*args, **kwargs):
+        mints.append(kwargs)
+        return await mint(*args, **kwargs)
+
+    deadline = datetime.now(UTC) + timedelta(seconds=30)
+    fresh = await bind_session_impl(
+        request.deps,
+        admitted,
+        tenant_id=TENANT,
+        platform="slack",
+        external_user_id="caller",
+        thread_id=request.thread_id,
+        session_account_id=ACCOUNT,
+        reuse_existing=True,
+        deadline=deadline,
+    )
+    runtime = fresh.runtime
+    assert isinstance(runtime, SelfHostedHostRuntime) and runtime.finalize is not None
+    stranger = SCOPE.model_copy(update={"account_id": str(BOB), "principal_id": "stranger"})
+    with pytest.raises(ScopeViolation):
+        runtime.transport_factory(REVISION, stranger)
+    transport = runtime.transport_factory(REVISION, SCOPE)
+    turn = segment(wire.events[0]["turn_id"])
+    session_id = fresh.session_ref.id
+    body = {"action_id": "approval", "decision": "allow"}
+    persistence = TurnPersistence(
+        mux_state.PostgresStateStore(request.deps.sessionmaker),
+        binding,
+        SCOPE,
+        operation_key="restarted-decision",
+    )
+    reset = current_persistence.set(persistence)
+    selfhosted_tools.mint_turn_mcp_authorization = counted
+    try:
+        requests.clear()
+        with pytest.raises(ScopeViolation):
+            await transport.request(
+                "POST", f"/v0/turns/{turn}/actions", session_id="foreign", after_seq=0, body=body
+            )
+        await transport.request(
+            "POST", f"/v0/turns/{turn}/cancel", session_id=session_id, after_seq=0
+        )
+        assert mints == [] and requests[-1].headers.get("X-Daimon-MCP-Authorization") is None
+        # The run again sends it inside its own turn's grant, attended as the reply was.
+        with execution_origin(
+            current_execution_origin_id.get(), ExecutionFlags(host_builtins=True)
+        ):
+            await transport.request(
+                "POST", f"/v0/turns/{turn}/actions", session_id=session_id, after_seq=0, body=body
+            )
+    finally:
+        selfhosted_tools.mint_turn_mcp_authorization = mint
+        current_persistence.reset(reset)
+    header = requests[-1].headers["X-Daimon-MCP-Authorization"]
+    sent, reply = claims(header), claims(reply_header)
+    assert len(mints) == 1 and header != reply_header
+    times = ("jti", "iat", "exp", "nbf")
+    assert {k: v for k, v in sent.items() if k not in times} == {
+        k: v for k, v in reply.items() if k not in times
+    }, "the same tenant, agent, conversation and origin limits as the reply's"
+    assert sent["exp"] <= deadline.timestamp() + 60, "valid no longer than the reply's deadline"
+    await runtime.finalize()
+    async with request.deps.sessionmaker() as db:
+        token = await get_mcp_token(db, jti=uuid.UUID(sent["jti"]))
+    assert token is not None and token.revoked_at is not None, "ended as the reply's is"
+    # A request after cleanup (a steering ask settled late) closes the client it opens.
+    opened = []
+    real_client = httpx.AsyncClient
+
+    class Counted(real_client):
+        def __init__(self, *args, **kwargs):
+            opened.append(self)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", Counted)
+    await transport.request(
+        "GET",
+        f"/v0/sessions/{segment(session_id)}/events?after_seq=0",
+        session_id=session_id,
+        after_seq=0,
+    )
+    assert len(opened) == 1 and opened[0].is_closed
 
 
 async def test_batched_host_approvals_submit_independent_idempotent_actions(composed, monkeypatch):
@@ -1613,9 +1818,15 @@ async def test_batched_host_approvals_submit_independent_idempotent_actions(comp
             return httpx.Response(200, json={"accepted": True})
         return original(call)
 
+    decisions = {}
+
     class Persistence:
         def __init__(self, prefix="current"):
             self.prefix = prefix
+
+        async def record(self, session, event, *, source_key=None):
+            # Each answer is journaled before the harness can run its call.
+            decisions.setdefault(source_key, (dict(event.payload), len(actions)))
 
         async def mutate(self, session, kind, payload, call, response, status):
             return await call(self.prefix + ":approval:" + session.id + ":" + kind)
@@ -1645,6 +1856,7 @@ async def test_batched_host_approvals_submit_independent_idempotent_actions(comp
         )
         for action in ("one", "two")
     ]
+    from daimon.core.turn.posture import approved_on_card
     from mux.errors import ProviderError
 
     stale = SelfHostedTurnIO(
@@ -1654,10 +1866,15 @@ async def test_batched_host_approvals_submit_independent_idempotent_actions(comp
         persistence=Persistence("stale"),
         root_turn_id="stale-root",
     )
-    with pytest.raises(ProviderError):
-        await stale.send(confirmations[:1])
-    assert actions == []
-    await io.send(confirmations[:1])
+    # A person approved "one" on the card; the host allowed "two" alone.
+    token = approved_on_card.set(frozenset({"selfhosted:tool:call-one"}))
+    try:
+        with pytest.raises(ProviderError):
+            await stale.send(confirmations[:1])
+        assert actions == []
+        await io.send(confirmations[:1])
+    finally:
+        approved_on_card.reset(token)
     restarted = await prepare_selfhosted(request)
     assert restarted.backend is not prepared.backend
     assert restarted.session_ref == prepared.session_ref
@@ -1677,6 +1894,107 @@ async def test_batched_host_approvals_submit_independent_idempotent_actions(comp
     assert actions == [
         dict(action_id="one", decision="allow"),
         dict(action_id="two", decision="allow"),
+    ]
+    assert decisions == {
+        "selfhosted:decision:" + action: (
+            dict(
+                call_id="call-" + action,
+                action_id=action,
+                decision="allow",
+                on_card=action == "one",
+            ),
+            0 if action == "one" else 1,
+        )
+        for action in ("one", "two")
+    }
+
+
+async def test_a_workers_approval_shows_on_the_reply_and_is_journaled_with_its_thread(
+    composed, monkeypatch
+):
+    """As Claude's threads post theirs: the card names the worker's call, and its answer
+    reaches that worker's action and is journaled with its thread. The reply and its worker
+    number their calls alike, so both wait under one call id, each on its own card."""
+    from daimon.core.turn.hosted_io import SelfHostedTurnIO
+    from daimon.core.turn.posture import approved_on_card
+    from mux.contracts.actions import UserMessage
+    from mux.contracts.events import TextPart
+
+    request, wire, _, _ = composed
+    prepared = await prepare_selfhosted(request)
+    await prepared.backend.events.send(
+        SCOPE,
+        prepared.session_ref,
+        [UserMessage(content=(TextPart(text="question"),))],
+        key="worker-turn",
+    )
+    root = wire.events[0]["turn_id"]
+    wire.events = wire.events[:2]
+    for action, thread in (("act-m", None), ("act-w", "w1")):
+        wire.events.append(
+            dict(
+                seq=len(wire.events) + 1,
+                session_id=prepared.session_ref.id,
+                turn_id=root,
+                at=datetime.now(UTC).isoformat(),
+                type="requires_action",
+                data=dict(action_id=action, call_id="call-1", name="write", input={}),
+                **({"thread_id": thread} if thread else {}),
+            )
+        )
+    actions, decisions = [], []
+    original = wire.handle
+
+    def handle(call):
+        if call.url.path.endswith("/actions"):
+            actions.append(json.loads(call.content))
+            return httpx.Response(200, json={"accepted": True})
+        return original(call)
+
+    async def http(self, method, url, **kwargs):
+        call = httpx.Request(method, url, json=kwargs.get("json"), headers=kwargs["headers"])
+        response = handle(call)
+        response.request = call
+        return response
+
+    class Persistence:
+        async def record(self, session, event, *, source_key=None):
+            if event.type == "native.daimon.tool_confirmation":
+                decisions.append(event)
+
+        async def mutate(self, session, kind, payload, call, response, status):
+            return await call("approval:" + session.id + ":" + kind)
+
+    async def baseline(session, roots, after):
+        return (), True, 0
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", http)
+
+    def io(**kwargs):
+        return SelfHostedTurnIO(
+            prepared.backend, SCOPE, prepared.session_ref, persistence=Persistence(), **kwargs
+        )
+
+    main, card = "selfhosted:tool:call-1", "selfhosted:tool:w1/call-1"
+    shown = await io(root_turn_id=root, baseline_loader=baseline).replay()
+    assert {e.id for e in shown if e.type == "agent.tool_use"} == {main, card}
+    pauses = [e.stop_reason.event_ids for e in shown if e.type == "session.status_idle"]
+    assert pauses[-1] == [main, card], "the pause lists both cards"
+    token = approved_on_card.set(frozenset({card}))
+    try:
+        # Fresh readers, as after a restart: each finds its action by reconciling.
+        for answer in ((card, "allow"), (main, "deny")):
+            confirmation = dict(type="user.tool_confirmation", tool_use_id=answer[0])
+            await io(root_turn_id=root).send([{**confirmation, "result": answer[1]}])
+    finally:
+        approved_on_card.reset(token)
+    assert actions == [
+        dict(action_id="act-w", decision="allow"),
+        dict(action_id="act-m", decision="deny"),
+    ]
+    assert [(d.thread_id, dict(d.payload)) for d in decisions] == [
+        ("w1", dict(call_id="call-1", action_id="act-w", decision="allow", on_card=True)),
+        (None, dict(call_id="call-1", action_id="act-m", decision="deny", on_card=False)),
     ]
 
 
@@ -1750,6 +2068,97 @@ async def test_interrupt_journals_canonical_stop_before_releasing_occupancy(
     assert stopped.stopped and stopped.outcome == "interrupted"
     assert len(cancellations) == 1
     assert released == [(stopped.receipt_operation_id, prepared.session_ref)]
+
+
+@pytest.mark.parametrize("worker", [False, True])
+async def test_a_reply_past_its_spend_limit_is_stopped_by_the_host_guard(
+    composed, monkeypatch, worker
+):
+    """The guard an OpenAI reply uses: priced usage past the limit cancels the turn.
+
+    A worker's requests are the reply's own: they count toward the same limit."""
+    from daimon.core.turn.driver import InterruptedDuringRecovery
+    from daimon.core.turn.host_spend_cap import SpendGuard
+    from daimon.core.turn.hosted_io import SelfHostedTurnIO
+    from mux.contracts.actions import UserMessage
+    from mux.contracts.events import TextPart
+
+    request, wire, _, _ = composed
+    prepared = await prepare_selfhosted(request)
+    receipt = await prepared.backend.events.send(
+        SCOPE,
+        prepared.session_ref,
+        (UserMessage(content=(TextPart(text="question"),)),),
+        key="capped-turn",
+    )
+    wire.events.pop()  # still running
+    if worker:
+        wire.events[1]["thread_id"] = "w1"
+    cancellations, told = [], []
+    original = wire.handle
+
+    def handle(call):
+        if call.url.path.endswith("/cancel"):
+            cancellations.append(call.url.path)
+            wire.events.append(
+                dict(
+                    seq=len(wire.events) + 1,
+                    session_id=prepared.session_ref.id,
+                    turn_id=receipt.turn_id,
+                    at=datetime.now(UTC).isoformat(),
+                    type="turn_ended",
+                    data={"outcome": "interrupted"},
+                )
+            )
+            return httpx.Response(200, json={"cancelled": True})
+        return original(call)
+
+    async def http(self, method, url, **kwargs):
+        call = httpx.Request(method, url, json=kwargs.get("json"), headers=kwargs["headers"])
+        response = handle(call)
+        response.request = call
+        return response
+
+    class Persistence:
+        async def mutate(self, session, kind, payload, call, response, status):
+            return await call("cancel-operation")
+
+        async def record(self, session, event, *, source_key=None):
+            pass
+
+        async def stopped(self, key, session):
+            pass
+
+        async def gap(self, session):
+            pass
+
+    async def baseline(session, roots, after):
+        return (), True, 0
+
+    async def notify():
+        told.append("notified")
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", http)
+    # 15 tokens at $10,000/M is 15 cents, past a 1 cent limit.
+    rate = Decimal(10_000)
+    price = ProviderPrice("selfhosted", "gpt-6-luna", date(2020, 1, 1), rate, rate, rate)
+    io = SelfHostedTurnIO(
+        prepared.backend,
+        SCOPE,
+        prepared.session_ref,
+        persistence=Persistence(),
+        root_turn_id=receipt.turn_id,
+        baseline_loader=baseline,
+        spend_guard=SpendGuard(limit_cents=1, price=price, notify=notify, provider="selfhosted"),
+    )
+    source = await io.open_stream(read_timeout_s=10)
+    # Bounded: a reply the guard misses waits on its turn forever.
+    with pytest.raises(InterruptedDuringRecovery):
+        async with asyncio.timeout(20):
+            async for _ in source:
+                pass
+    assert told == ["notified"], "the agent is told why the reply stopped"
+    assert len(cancellations) == 1, "the harness turn is cancelled"
 
 
 async def test_replay_pages_past_five_thousand_records_in_one_turn(composed, monkeypatch):
@@ -1918,14 +2327,13 @@ async def test_live_and_replayed_approval_permissions_match(composed, explicit, 
 
 
 async def test_an_agent_saved_on_a_selfhosted_model_runs_a_reply(composed):
-    """The agent's own choice prepares and replies like a channel pin; shared stays refused.
+    """The agent's own choice prepares and replies like a channel pin, shared threads too.
 
     No agent revision is retained here, as for a record born on its provider, and the
     host re-puts the revision with none. The OpenAI host does the same for a born
     record and refuses a switch that lost its association
     (`test_agent_origin_openai_host_preserves_its_switch_before_paid_request`).
     """
-    from daimon.core.turn.errors import AdmissionDenied
     from daimon.core.turn.outcomes import drain_outcomes
 
     request, wire, _, _ = composed
@@ -1954,10 +2362,32 @@ async def test_an_agent_saved_on_a_selfhosted_model_runs_a_reply(composed):
     assert outcome.state.error is None, outcome.state.error
     assert wire.posts == 1
 
-    shared = shared_request(request, ACCOUNT)
-    shared = replace(shared, admission=replace(shared.admission, backend_revision_origin="agent"))
-    with pytest.raises(AdmissionDenied, match="backend_unsupported"):
-        await prepare_selfhosted(shared)
+
+async def test_an_agents_own_copy_serves_a_shared_thread_from_its_owner(composed):
+    """As OpenAI's: the copy and session are the owner's (`prepare` hands it the owner's
+    scope), one session for everyone; an asker's own scope there is refused."""
+    request, wire, store, _ = composed
+
+    def owned(account):
+        asked = shared_request(request, account)
+        admission = replace(asked.admission, backend_revision_origin="agent")
+        return replace(asked, admission=admission, scope=OWNER_SCOPE)
+
+    first = await prepare_selfhosted(owned(ACCOUNT))
+    second = await prepare_selfhosted(owned(BOB))
+    assert first.session_ref == second.session_ref and second.reused
+    assert first.session_ref.account_id == str(OWNER)
+    binding = await store.get_binding(
+        Slot(thread=ThreadRef(channel=BASE.channel, thread_id="thread"))
+    )
+    assert binding is not None and binding.id == str(OWNER)
+    assert binding.legacy_account_id is None
+    mine = shared_request(request, BOB)
+    with pytest.raises(ScopeViolation):
+        await prepare_selfhosted(
+            replace(mine, admission=replace(mine.admission, backend_revision_origin="agent"))
+        )
+    assert wire.posts == 0
 
 
 @pytest.mark.parametrize("origin", ["agent", "thread"])
@@ -1984,7 +2414,6 @@ async def test_an_agent_turn_keeps_the_association_admission_stored(composed, or
             agent_name="test",
             preview_digest="preview",
             model="gpt-6-luna",
-            environment="sh_env_test",
         )
         if thread_id is not None:
             await thread_models.put_thread_consent(
@@ -2002,3 +2431,762 @@ async def test_an_agent_turn_keeps_the_association_admission_stored(composed, or
         kept = await mux_state.config_origin(db, REVISION.channel, REVISION.local)
         retained = await mux_state.get_config_agent_revision(db, REVISION, agent_id=agent_id)
     assert (kept, retained) == (origin, linked), "the stored association is unchanged"
+
+
+KEYS_SECRET = "sk-keys-file-secret-value"
+
+
+@pytest.mark.parametrize("composed", ["memory"], indirect=True)
+async def test_files_and_the_keys_file_reach_the_harness_and_nothing_else(composed, monkeypatch):
+    """A turn's files ride as file parts and its keys as a secret: neither is journaled."""
+    import base64
+
+    import structlog
+    from daimon.core.media.files import WorkspaceFile, kept
+    from daimon.core.stores.domain import AgentFileRow
+    from daimon.core.turn import provider_env
+    from daimon.core.turn.outcomes import drain_outcomes
+
+    request, wire, store, _ = composed
+    wire.capabilities += ["file_parts", "keys_file"]
+    now = datetime.now(UTC)
+
+    async def listed(_session, *, tenant_id, agent_id):
+        assert tenant_id == TENANT
+        return [
+            AgentFileRow(
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                key="API_KEY",
+                content=KEYS_SECRET,
+                created_at=now,
+                updated_at=now,
+            )
+        ]
+
+    monkeypatch.setattr(provider_env, "list_agent_files", listed)
+    pdf = b"%PDF-1.7 report body"
+    prepared = await prepare_selfhosted(request)
+    assert KEYS_SECRET not in repr(prepared) + repr(prepared.runtime)
+
+    async def reseed():
+        return "question"
+
+    with structlog.testing.capture_logs() as logs:
+        outcome = await run_prepared_turn(
+            request.deps,
+            prepared,
+            tenant_id=TENANT,
+            platform="slack",
+            thread_id="thread",
+            external_user_id="caller",
+            user_message="summarise the attached report",
+            workspace_files=[WorkspaceFile("report.pdf", len(pdf), kept(pdf))],
+            lifecycle=RecordingLifecycle(),
+            cancel=asyncio.Event(),
+            reseed_user_message=reseed,
+            recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+            render_interval_s=0.01,
+            operation_key="files-and-keys",
+        )
+        await drain_outcomes()
+    assert outcome.state.error is None, outcome.state.error
+    [body] = wire.turns.values()
+    assert body["secrets"]["keys_file"] == f"API_KEY={KEYS_SECRET}\n"
+    [file] = [part for part in body["input"] if part["type"] == "file"]
+    assert (file["filename"], file["media_type"]) == ("report.pdf", "application/pdf")
+    assert base64.b64decode(file["data_b64"]) == pdf
+    kept_text = (
+        repr(logs)
+        + repr(outcome.state)
+        + "".join(
+            event.model_dump_json() for event in await store.read_events(prepared.session_ref.id)
+        )
+    )
+    assert KEYS_SECRET not in kept_text, "a key never reaches a log, event or transcript"
+    assert file["data_b64"] not in kept_text, "file bytes never reach the journal"
+
+
+@pytest.mark.parametrize("composed", ["memory"], indirect=True)
+@pytest.mark.parametrize("watches", [True, False], ids=["video-model", "text-model"])
+async def test_a_shared_video_is_watched_only_by_a_model_that_lists_video(composed, watches):
+    """The admitted model's inputs decide: a video model gets the clip once, to watch with its
+    message and to save, and the note; any other keeps the saved file only, with no bytes read
+    for it."""
+    from types import SimpleNamespace
+
+    from daimon.core.media.files import WorkspaceFile, kept
+    from daimon.core.media.video import VideoAttachment
+    from daimon.core.turn.outcomes import drain_outcomes
+
+    request, wire, _, _ = composed
+    wire.capabilities += ["file_parts", "video"]
+    inputs = frozenset({"text", "video"} if watches else {"text"})
+    request = replace(request, selfhosted=SimpleNamespace(model=SimpleNamespace(input=inputs)))
+    clip = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 16
+    reads: list[str] = []
+
+    async def read():
+        reads.append("clip.mp4")
+        return clip
+
+    prepared = await prepare_selfhosted(request)
+    assert prepared.model_input == inputs, "the prepared turn carries the admitted inputs"
+
+    async def reseed():
+        return "question"
+
+    outcome = await run_prepared_turn(
+        request.deps,
+        prepared,
+        tenant_id=TENANT,
+        platform="slack",
+        thread_id="thread",
+        external_user_id="caller",
+        user_message="what happens here?",
+        video_attachments=[VideoAttachment("clip.mp4", len(clip), read, "video/mp4")],
+        workspace_files=[WorkspaceFile("clip.mp4", len(clip), kept(clip), "video/mp4")],
+        lifecycle=RecordingLifecycle(),
+        cancel=asyncio.Event(),
+        reseed_user_message=reseed,
+        recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+        render_interval_s=0.01,
+        operation_key="video-" + str(watches),
+    )
+    await drain_outcomes()
+    assert outcome.state.error is None, outcome.state.error
+    [body] = wire.turns.values()
+    files = [part for part in body["input"] if part["type"] == "file"]
+    text = " ".join(part["text"] for part in body["input"] if part["type"] == "text")
+    saved = {"type": "file", "media_type": "video/mp4", "filename": "clip.mp4"}
+    if watches:
+        assert [part.items() >= saved.items() for part in files] == [True], "it travels once"
+        assert files[0]["watch"] is True, "the harness saves it and shows it to the model"
+        assert "`clip.mp4` also attached as video you can watch directly" in text
+    else:
+        assert [part.items() >= saved.items() for part in files] == [True], files
+        assert "watch directly" not in text and reads == [], "no clip bytes read for it"
+
+
+@pytest.mark.parametrize("composed", ["memory"], indirect=True)
+async def test_a_turn_without_files_or_keys_sends_neither(composed):
+    from daimon.core.turn.outcomes import drain_outcomes
+
+    request, wire, _, _ = composed
+    prepared = await prepare_selfhosted(request)
+
+    async def reseed():
+        return "question"
+
+    await run_prepared_turn(
+        request.deps,
+        prepared,
+        tenant_id=TENANT,
+        platform="slack",
+        thread_id="thread",
+        external_user_id="caller",
+        user_message="hello",
+        lifecycle=RecordingLifecycle(),
+        cancel=asyncio.Event(),
+        reseed_user_message=reseed,
+        recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+        render_interval_s=0.01,
+        operation_key="plain",
+    )
+    await drain_outcomes()
+    [body] = wire.turns.values()
+    assert not body.get("secrets")
+    assert [part["type"] for part in body["input"]] == ["text"]
+
+
+CHECKOUT_TOKEN = "ghs_checkout-token-for-this-reply"
+
+
+@pytest.mark.parametrize("composed", ["memory"], indirect=True)
+async def test_the_working_repo_is_checked_out_with_a_token_for_this_reply_only(
+    composed, monkeypatch
+):
+    """The reply carries its checkout's token as a secret, and its end revokes that token.
+    A watch report's read-only turn gets none. The mint itself: `tests/parity/
+    test_selfhosted_checkouts.py`."""
+    import structlog
+    from daimon.core import github_turn_router
+    from daimon.core.config import GithubAppSettings
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.turn.outcomes import drain_outcomes
+    from daimon.testing.crypto import make_fernet
+    from pydantic import SecretStr
+
+    request, wire, store, _ = composed
+    wire.capabilities += ["repositories"]
+    request = replace(
+        request,
+        deps=replace(
+            request.deps,
+            fernet=make_fernet(),
+            agent_github_app=GithubAppSettings(app_id="1", private_key=SecretStr("unused")),
+        ),
+    )
+    opened, closed = [], []
+
+    async def checkout(_sessions, _client, **kwargs):
+        opened.append(kwargs)
+        url = "https://github.com/acme/app"
+        return (github_turn_router.Checkout(url, "/workspace/acme/app", CHECKOUT_TOKEN),)
+
+    async def close(_sessions, _client, *, turn_jti, fernet):
+        closed.append(turn_jti)
+
+    monkeypatch.setattr(selfhosted_host, "open_turn_checkout", checkout)
+    monkeypatch.setattr(selfhosted_host, "close_turn_router", close)
+    prepared = await prepare_selfhosted(request)
+    [minted] = opened
+    assert (minted["tenant_id"], minted["account_id"]) == (TENANT, ACCOUNT)
+    assert minted["agent_id"] == derive_agent_uuid(
+        tenant_id=TENANT, ma_agent_id=request.admission.agent.id
+    )
+    assert CHECKOUT_TOKEN not in repr(prepared) + repr(prepared.runtime)
+
+    async def reseed():
+        return "question"
+
+    with structlog.testing.capture_logs() as logs:
+        outcome = await run_prepared_turn(
+            request.deps,
+            prepared,
+            tenant_id=TENANT,
+            platform="slack",
+            thread_id="thread",
+            external_user_id="caller",
+            user_message="fix the failing test",
+            lifecycle=RecordingLifecycle(),
+            cancel=asyncio.Event(),
+            reseed_user_message=reseed,
+            recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+            render_interval_s=0.01,
+            operation_key="checkout",
+        )
+        await drain_outcomes()
+    assert outcome.state.error is None, outcome.state.error
+    [body] = wire.turns.values()
+    assert body["repositories"] == [
+        {"url": "https://github.com/acme/app", "path": "workspace/acme/app"}
+    ]
+    tokens = body["secrets"]["repository_tokens"]
+    assert tokens == {"https://github.com/acme/app": CHECKOUT_TOKEN}
+    assert closed == [minted["turn_id"]], "the reply's end revokes its checkout token"
+    kept_text = (
+        repr(logs)
+        + repr(outcome.state)
+        + "".join(
+            event.model_dump_json() for event in await store.read_events(prepared.session_ref.id)
+        )
+    )
+    assert CHECKOUT_TOKEN not in kept_text, "a token never reaches a log, event or transcript"
+    watch = replace(prepared.runtime, read_only=True, repositories=())
+    assert await selfhosted_host._with_checkout(request, watch) is watch
+    assert len(opened) == 1, "a watch report's read-only turn mints nothing"
+
+
+def agent_chat_request(kind: str):
+    """An agent chat turn's admission (`admit_agent_chat`) and its agent's metadata: a
+    "plain" agent, an "isolated agent" in a conversation started without a bundle, or a
+    "bundle" conversation of an isolated agent."""
+    from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED
+    from daimon.core.turn.admission import AdmitRequest
+    from daimon.core.turn_hold import RequesterOrg
+
+    return AdmitRequest(
+        tenant_id=TENANT,
+        platform="slack",
+        external_user_id="caller",
+        channel_id=BASE.channel.channel_id,
+        thread_id="thread",
+        role=None,
+        role_ids=(),
+        verified_membership=None,
+        is_dm=False,
+        dm_source_channel_id=None,
+        category_id=None,
+        category_unresolved=False,
+        requester_org=RequesterOrg.HOST,
+        requester_home_id=None,
+        channel_shared=None,
+        origin="agent_chat",
+        attended=False,
+        spend_person=None,
+        surface=None,
+        principal_platform=None,
+        isolated_chat=kind == "bundle",
+    ), {} if kind == "plain" else {MA_METADATA_KEY_ISOLATED: "true"}
+
+
+@pytest.mark.parametrize("composed", ["memory"], indirect=True)
+@pytest.mark.parametrize("bundle", [True, False], ids=["first turn", "after delivery"])
+async def test_a_bundle_conversations_turn_reaches_the_harness_with_its_message_only(
+    composed, monkeypatch, bundle
+):
+    """No keys file, no repository or its token, no file but this conversation's bundle,
+    which only its first turn carries; a later turn stays as isolated.
+    MCP servers, skills, helpers and the MCP credential: `test_selfhosted_deployment.py`."""
+    from daimon.core.config import GithubAppSettings
+    from daimon.core.media.files import WorkspaceFile, kept
+    from daimon.core.stores.domain import AgentFileRow
+    from daimon.core.turn import provider_env
+    from daimon.core.turn.outcomes import drain_outcomes
+    from daimon.testing.crypto import make_fernet
+    from pydantic import SecretStr
+
+    request, wire, _, _ = composed
+    wire.capabilities += ["file_parts", "keys_file", "repositories"]
+    asked, isolated = agent_chat_request("bundle")
+    agent = request.admission.agent
+    request = replace(
+        request,
+        admission=replace(
+            request.admission,
+            request=asked,
+            backend_revision_origin="agent",
+            agent=agent.model_copy(update={"metadata": {**(agent.metadata or {}), **isolated}}),
+        ),
+        deps=replace(
+            request.deps,
+            fernet=make_fernet(),
+            agent_github_app=GithubAppSettings(app_id="1", private_key=SecretStr("unused")),
+        ),
+    )
+
+    async def listed(_session, *, tenant_id, agent_id):
+        now = datetime.now(UTC)
+        return [AgentFileRow(tenant_id=tenant_id, agent_id=agent_id, key="API_KEY",
+                             content=KEYS_SECRET, created_at=now, updated_at=now)]  # fmt: skip
+
+    async def checkout(*_args, **_kwargs):
+        raise AssertionError("a bundle conversation's turn checks out no repository")
+
+    monkeypatch.setattr(provider_env, "list_agent_files", listed)
+    monkeypatch.setattr(selfhosted_host, "open_turn_checkout", checkout)
+    prepared = await prepare_selfhosted(request)
+
+    async def reseed():
+        return "question"
+
+    tarball = b"\x1f\x8b report bundle"
+    outcome = await run_prepared_turn(
+        request.deps,
+        prepared,
+        tenant_id=TENANT,
+        platform="slack",
+        thread_id="thread",
+        external_user_id="caller",
+        user_message="review the report",
+        workspace_files=[WorkspaceFile("bundle.tar.gz", len(tarball), kept(tarball))]
+        if bundle
+        else (),
+        lifecycle=RecordingLifecycle(),
+        cancel=asyncio.Event(),
+        reseed_user_message=reseed,
+        recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+        render_interval_s=0.01,
+        operation_key="isolated-chat",
+    )
+    await drain_outcomes()
+    assert outcome.state.error is None, outcome.state.error
+    [body] = wire.turns.values()
+    assert not body.get("secrets"), "no keys file and no repository token"
+    assert not body.get("repositories"), "no repository checkout"
+    assert not body.get("workers"), "no helper agents"
+    assert [(part["type"], part.get("filename")) for part in body["input"]] == [
+        *([("file", "bundle.tar.gz")] if bundle else []),
+        ("text", None),
+    ], "this conversation's bundle and message, nothing else"
+
+
+@pytest.mark.parametrize("composed", ["memory"], indirect=True)
+async def test_a_watch_report_runs_read_only_and_the_host_refuses_each_write(composed, monkeypatch):
+    """A report's turn reaches the harness read-only and without its keys; every server
+    call pauses for the host, whose watch posture refuses a connector write and any
+    Daimon call. The watch's own send check (`require_watch_send`) is tested on its own."""
+    from daimon.core.continuity import watch_turn
+    from daimon.core.stores.domain import AgentFileRow, TaskContinuationRow
+    from daimon.core.stores.tenants import get_tenant
+    from daimon.core.turn import provider_env
+    from daimon.core.turn import run as run_module
+    from daimon.core.turn.admission import AdmitRequest
+    from daimon.core.turn.errors import AdmissionDenied
+    from daimon.core.turn.outcomes import drain_outcomes
+    from daimon.core.turn_hold import RequesterOrg
+    from daimon.testing.factories import make_account
+
+    request, wire, _, _ = composed
+    # The report runs under an unattended origin of its own, as on OpenAI or Gemini.
+    async with request.deps.sessionmaker() as db, db.begin():
+        await make_account(db, tenant=await get_tenant(db, TENANT), id=ACCOUNT)
+    wire.capabilities += ["keys_file"]
+    now = datetime.now(UTC)
+
+    async def listed(_session, *, tenant_id, agent_id):
+        return [
+            AgentFileRow(
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                key="API_KEY",
+                content=KEYS_SECRET,
+                created_at=now,
+                updated_at=now,
+            )
+        ]
+
+    checked = []
+
+    async def watch_send(*args, **kwargs):
+        checked.append(kwargs.get("session_id"))
+
+    monkeypatch.setattr(provider_env, "list_agent_files", listed)
+    monkeypatch.setattr(watch_turn, "require_watch_send", watch_send)
+    monkeypatch.setattr(run_module, "require_current_spend", watch_send)
+    calls = {"write": "docs/update_page", "daimon": "daimon-mcp/routine_list"}
+    actions = []
+
+    def event(body, kind, data):
+        return dict(
+            seq=len(wire.events) + 1,
+            session_id=body["session_id"],
+            turn_id=body["turn_id"],
+            at=datetime.now(UTC).isoformat(),
+            type=kind,
+            data=data,
+        )
+
+    def scripted(call):
+        if call.method != "POST" or call.url.path == "/v0/healthz":
+            return None
+        body = json.loads(call.content)
+        if call.url.path.endswith("/actions"):
+            actions.append(body)
+            if len(actions) == len(calls):
+                turn = wire.turns["report"]
+                usage = {"request_id": "r", "model": "gpt-6-luna", "input_tokens": 1}
+                usage |= {"cached_input_tokens": 0, "output_tokens": 1, "reasoning_tokens": 0}
+                text = {"message_id": "m", "parts": [{"type": "text", "text": "nothing changed"}]}
+                for kind, data in (
+                    ("usage", usage),
+                    ("agent_message", text),
+                    ("turn_ended", {"outcome": "completed"}),
+                ):
+                    wire.events.append(event(turn, kind, data))
+            return httpx.Response(200, json={"accepted": True})
+        wire.turns["report"] = body
+        wire.events.append(event(body, "status_running", {}))
+        for action, name in calls.items():
+            tool = {"call_id": action, "name": name, "input": {}, "executor": "mcp"}
+            wire.events.append(event(body, "tool_use", tool))
+            wire.events.append(event(body, "requires_action", {"action_id": action, **tool}))
+        return httpx.Response(202, json={"accepted": True, "turn_id": body["turn_id"]})
+
+    wire.intercept = scripted
+    admitted = AdmitRequest(
+        tenant_id=TENANT,
+        platform="slack",
+        external_user_id="caller",
+        channel_id=BASE.channel.channel_id,
+        thread_id="thread",
+        role=None,
+        role_ids=(),
+        verified_membership=None,
+        is_dm=False,
+        dm_source_channel_id=None,
+        category_id=None,
+        category_unresolved=False,
+        requester_org=RequesterOrg.HOST,
+        requester_home_id=None,
+        channel_shared=None,
+        origin="watch_fired",
+        attended=False,
+        spend_person=None,
+        surface=None,
+        principal_platform=None,
+    )
+    request = replace(request, admission=replace(request.admission, request=admitted))
+    prepared = await prepare_selfhosted(request)
+    row = TaskContinuationRow(
+        id=uuid.uuid4(),
+        tenant_id=TENANT,
+        platform="slack",
+        thread_id="thread",
+        parent_channel_id=BASE.channel.channel_id,
+        requester_account_id=ACCOUNT,
+        requester_external_user_id="caller",
+        target_ma_agent_id=prepared.admission.agent.id,
+        target_name="test",
+        requested_work="report",
+        reason="watch_fired",
+        status="claimed",
+        skip_reason=None,
+        idempotency_key=uuid.uuid4(),
+        created_at=now,
+        claimed_at=now,
+        delivered_at=None,
+    )
+
+    async def reseed():
+        return "report"
+
+    def report(prepared, key):
+        return run_prepared_turn(
+            request.deps,
+            prepared,
+            tenant_id=TENANT,
+            platform="slack",
+            thread_id="thread",
+            external_user_id="caller",
+            user_message="report",
+            lifecycle=RecordingLifecycle(),
+            cancel=asyncio.Event(),
+            reseed_user_message=reseed,
+            recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+            render_interval_s=0.01,
+            operation_key=key,
+            attended=False,
+            watch_row=row,
+        )
+
+    writable = replace(prepared, runtime=replace(prepared.runtime, read_only=False))
+    with pytest.raises(AdmissionDenied, match="backend_unsupported"):
+        await report(writable, "watch-writable")
+    assert not wire.turns, "a report prepared to write never reaches the harness"
+    outcome = await report(prepared, "watch-report")
+    await drain_outcomes()
+    assert outcome.state.error is None, outcome.state.error
+    body = wire.turns["report"]
+    assert not body.get("secrets"), "a report's turn carries no keys"
+    policy = body["tool_policy"]
+    assert {policy[name] for name in ("bash", "read", "write", "edit")} == {"deny"}, policy
+    assert all(level != "auto" for level in policy.values()), "nothing runs unasked"
+    assert sorted((a["action_id"], a["decision"]) for a in actions) == [
+        ("daimon", "deny"),
+        ("write", "deny"),
+    ], "the host refuses a connector write and a Daimon call"
+    assert set(checked) == {prepared.ma_session_id, None}, "each send rechecks the watch"
+
+
+@pytest.mark.parametrize("composed", ["memory"], indirect=True)
+@pytest.mark.parametrize("opted_in", [False, True], ids=["no_opt_in", "opted_in"])
+@pytest.mark.parametrize("origin", ["channel", "agent"])
+async def test_a_routine_runs_unattended_with_builtins_only_on_its_opt_in(
+    composed, opted_in, origin
+):
+    """A routine fire runs under an unattended origin, as on OpenAI or Gemini, whose
+    built-ins follow the admin opt-in (`capability_policy`), for the setup's agent and for
+    an agent's own choice alike. The host's policy from it: the production shell test."""
+    from daimon.core.stores.tenants import get_tenant
+    from daimon.core.turn.outcomes import drain_outcomes
+    from daimon.core.turn_origin import current_execution_flags, current_execution_origin_id
+    from daimon.testing.factories import make_account
+
+    request, wire, _, _ = composed
+    async with request.deps.sessionmaker() as db, db.begin():
+        await make_account(db, tenant=await get_tenant(db, TENANT), id=ACCOUNT)
+    origins, policies = [], []
+    admitted = replace(
+        request.admission,
+        backend_revision_origin=origin,
+        routine_sandbox_tools=opted_in,
+    )
+    prepared = await prepare_selfhosted(replace(request, admission=admitted))
+
+    async def reseed():
+        return "fire"
+
+    def scripted(call):
+        if call.method == "POST" and call.url.path == "/v0/turns":
+            flags = current_execution_flags.get()
+            origins.append((current_execution_origin_id.get(), flags and flags.host_builtins))
+            policies.append(json.loads(call.content)["tool_policy"])
+        return None
+
+    wire.intercept = scripted
+    outcome = await run_prepared_turn(
+        request.deps,
+        prepared,
+        tenant_id=TENANT,
+        platform="slack",
+        thread_id="thread",
+        external_user_id="caller",
+        user_message="fire",
+        lifecycle=RecordingLifecycle(),
+        cancel=asyncio.Event(),
+        reseed_user_message=reseed,
+        recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+        render_interval_s=0.01,
+        operation_key="routine-" + origin,
+        origin="routine",
+        attended=False,
+    )
+    await drain_outcomes()
+    assert outcome.state.error is None, outcome.state.error
+    ((origin_id, builtins),) = origins
+    assert origin_id is not None, "the fire runs under an unattended origin"
+    assert builtins is opted_in, "built-ins follow the routine's opt-in"
+    off = {
+        "bash",
+        "write",
+        "edit",
+        *(("glob", "grep") if "search_tools" in wire.capabilities else ()),
+    }
+    assert all(policies[0].get(name) == "deny" for name in off) is not opted_in, policies[0]
+
+
+@pytest.mark.parametrize("composed", ["memory"], indirect=True)
+async def test_a_sealed_reply_its_caller_gave_no_origin_runs_under_an_attended_one(
+    composed, monkeypatch
+):
+    """A person's sealed reply no adapter registered an origin for (a Discord wizard's
+    submit) runs under an attended origin of its own, which its read-only credential needs."""
+    from daimon.core.stores.tenants import get_tenant
+    from daimon.core.turn import run
+    from daimon.core.turn.outcomes import drain_outcomes
+    from daimon.core.turn_origin import current_execution_origin_id
+    from daimon.testing.factories import make_account
+
+    request, wire, _, _ = composed
+    async with request.deps.sessionmaker() as db, db.begin():
+        await make_account(db, tenant=await get_tenant(db, TENANT), id=ACCOUNT)
+    prepared = await prepare_selfhosted(
+        replace(request, admission=replace(request.admission, source_sealed=True))
+    )
+    made, origins = [], []
+    real = run.provider_origin
+
+    def recorded(*args, **kwargs):
+        made.append(kwargs["attended"])
+        return real(*args, **kwargs)
+
+    def scripted(call):
+        if call.method == "POST" and call.url.path == "/v0/turns":
+            origins.append(current_execution_origin_id.get())
+        return None
+
+    monkeypatch.setattr(run, "provider_origin", recorded)
+    wire.intercept = scripted
+
+    async def reseed():
+        return "hello"
+
+    outcome = await run_prepared_turn(
+        request.deps,
+        prepared,
+        tenant_id=TENANT,
+        platform="slack",
+        thread_id="thread",
+        external_user_id="caller",
+        user_message="hello",
+        lifecycle=RecordingLifecycle(),
+        cancel=asyncio.Event(),
+        reseed_user_message=reseed,
+        recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+        render_interval_s=0.01,
+        operation_key="no-caller-origin",
+    )
+    await drain_outcomes()
+    assert outcome.state.error is None, outcome.state.error
+    assert made == [True], "the origin is attended, as the reply is"
+    assert origins[0] is not None, "the reply runs under it"
+
+
+@pytest.mark.parametrize("composed", ["memory"], indirect=True)
+async def test_a_job_wake_runs_with_the_wake_policy_without_builtins(composed):
+    """The job-finished wake takes Managed Agents' `wake` policy, not the job worker's."""
+    from daimon.core.stores.domain import TaskContinuationRow
+    from daimon.core.stores.tenants import get_tenant
+    from daimon.core.turn.admission import AdmitRequest
+    from daimon.core.turn.outcomes import drain_outcomes
+    from daimon.core.turn_hold import RequesterOrg
+    from daimon.core.turn_origin import current_execution_flags
+    from daimon.testing.factories import make_account
+
+    request, wire, _, _ = composed
+    async with request.deps.sessionmaker() as db, db.begin():
+        await make_account(db, tenant=await get_tenant(db, TENANT), id=ACCOUNT)
+    fields = dict.fromkeys(AdmitRequest.__dataclass_fields__)
+    fields |= dict(tenant_id=TENANT, platform="slack", external_user_id="caller")
+    fields |= dict(channel_id=BASE.channel.channel_id, thread_id="thread", role_ids=())
+    fields |= dict(is_dm=False, category_unresolved=False, requester_org=RequesterOrg.HOST)
+    admitted = AdmitRequest(**fields | dict(origin="job_finished", attended=False))
+    prepared = await prepare_selfhosted(
+        replace(request, admission=replace(request.admission, request=admitted))
+    )
+    now = datetime.now(UTC)
+    row = TaskContinuationRow(
+        id=uuid.uuid4(),
+        tenant_id=TENANT,
+        platform="slack",
+        thread_id="thread",
+        parent_channel_id=BASE.channel.channel_id,
+        requester_account_id=ACCOUNT,
+        requester_external_user_id="caller",
+        target_ma_agent_id=prepared.admission.agent.id,
+        target_name="test",
+        requested_work="Read the completed job",
+        reason="job_finished",
+        status="claimed",
+        skip_reason=None,
+        idempotency_key=uuid.uuid4(),
+        created_at=now,
+        claimed_at=now,
+        delivered_at=None,
+    )
+    flags = []
+
+    def scripted(call):
+        if call.method == "POST" and call.url.path == "/v0/turns":
+            flags.append(current_execution_flags.get())
+        return None
+
+    async def reseed():
+        return "job"
+
+    wire.intercept = scripted
+    outcome = await run_prepared_turn(
+        request.deps,
+        prepared,
+        tenant_id=TENANT,
+        platform="slack",
+        thread_id="thread",
+        external_user_id="caller",
+        user_message="job",
+        lifecycle=RecordingLifecycle(),
+        cancel=asyncio.Event(),
+        reseed_user_message=reseed,
+        recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+        render_interval_s=0.01,
+        operation_key="job-wake",
+        attended=False,
+        job_row=row,
+    )
+    await drain_outcomes()
+    assert outcome.state.error is None, outcome.state.error
+    ((flag,),) = [flags]
+    assert flag is not None and flag.host_builtins is False
+
+
+async def test_a_turn_reads_the_persisted_cursor_of_a_session_once():
+    """With no cursor of its own, a turn walks the record for each session once, not for each
+    stamp (the record is walked when a host notice owns the projection cursor)."""
+    from types import SimpleNamespace
+
+    reads = []
+    event = SimpleNamespace(sequence=1, native=SimpleNamespace(provider="selfhosted", cursor="41"))
+
+    class Store:
+        async def projection(self, session_id):
+            return SimpleNamespace(cursor="notice")
+
+        async def read_events(self, session_id, *, after):
+            reads.append(session_id)
+            return [event] if after < 1 else []
+
+    cursor = selfhosted_host.turn_cursor(cast(StateStore, Store()))
+    ref = ResourceRef(provider="selfhosted", kind="session", id="s", account_scope_id="a")
+    assert [await cursor(ref) for _ in range(3)] == [41, 41, 41]
+    assert reads == ["s", "s"], "one walk: the event, then the end"

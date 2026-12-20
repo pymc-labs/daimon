@@ -155,6 +155,10 @@ a link back. Later messages go straight to the app, and running `/dm-me` again r
 the scope. It carries recent channel text, not thread replies or attachments,
 and it refuses in channels with limited readers.
 
+Files and images sent in the chat reach the agent as they do in a channel.
+Files the agent saves are uploaded to the chat after the answer; before each
+one Daimon checks you may still receive it, and a refusal stops the upload.
+
 Finish the DM setup in the manifest: the two scopes, the
 `message.im` event and the App Home messages tab. Without them people see
 "Daimon can't use DMs in this workspace yet", and the log shows

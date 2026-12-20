@@ -18,14 +18,18 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Final, Literal
 
 from anthropic import AsyncAnthropic
 from daimon.core.auxiliary_calls import auxiliary_complete
 from daimon.core.auxiliary_models import AUXILIARY_MODELS
 from daimon.core.name_mentions import strip_name_mentions
+from mux.contracts.completions import CompletionUsage
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
+
+if TYPE_CHECKING:
+    from daimon.core.selfhosted_models import SelfhostedSideCalls
 
 # Priced in AGENT_MODEL_PRICING; a title must never run on an unmetered model.
 THREAD_NAMING_MODEL = AUXILIARY_MODELS[DEFAULT_BACKEND]
@@ -96,20 +100,11 @@ _USER_TURN = "<message>\n{text}\n</message>"
 
 
 @dataclass(frozen=True)
-class ThreadNamingUsage:
-    """Token counts of one naming call, for metering."""
-
-    input_tokens: int
-    output_tokens: int
-    cache_read_input_tokens: int
-
-
-@dataclass(frozen=True)
 class ThreadNameSuggestion:
     """``name`` is None when the model answered blank."""
 
     name: str | None
-    usage: ThreadNamingUsage
+    usage: CompletionUsage
     provider: Provider
     model_id: str
     """What the call ran on, for metering."""
@@ -193,6 +188,7 @@ async def suggest_thread_name(
     provider: Provider | None = None,
     style: TitleStyle = "sentence",
     openai_project: str | None = None,
+    selfhosted: SelfhostedSideCalls | None = None,
 ) -> ThreadNameSuggestion:
     """One small-model call over the (truncated) opening message.
 
@@ -207,6 +203,7 @@ async def suggest_thread_name(
         anthropic,
         provider=provider,
         openai_project=openai_project,
+        selfhosted=selfhosted,
         purpose="thread_naming",
         system=system_prompt(style),
         prompt=_USER_TURN.format(text=message_text[:max_input_chars]),
@@ -217,11 +214,7 @@ async def suggest_thread_name(
     )
     return ThreadNameSuggestion(
         name=None if done.refused else parse_thread_name(done.text, TITLE_MAX_CHARS[style]),
-        usage=ThreadNamingUsage(
-            input_tokens=done.usage.input_tokens,
-            output_tokens=done.usage.output_tokens,
-            cache_read_input_tokens=done.usage.cache_read_input_tokens,
-        ),
+        usage=done.usage,
         provider=done.provider,
         model_id=done.model_id,
     )

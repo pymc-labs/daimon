@@ -106,6 +106,32 @@ def test_removed_field_of_a_lenient_block_starts_with_a_warning_naming_it(
     assert variable in _variables_warned(logs), logs
 
 
+@pytest.mark.parametrize(
+    ("variable", "value", "warned"),
+    [
+        ("DAIMON_SELFHOSTED__ADMISSION_ENABLED", "true", "DAIMON_SELFHOSTED__ADMISSION_ENABLED"),
+        (
+            "DAIMON_SELFHOSTED__HARNESS_AUTH_BINDINGS",
+            "[]",
+            "DAIMON_SELFHOSTED__HARNESS_AUTH_BINDINGS",
+        ),
+        ("DAIMON_BILLING__SELFHOSTED__DEPLOYMENTS", '{"d": "m"}', "DAIMON_BILLING__SELFHOSTED"),
+        ("DAIMON_BILLING__SELFHOSTED__MODELS", '{"m": []}', "DAIMON_BILLING__SELFHOSTED"),
+        ("DAIMON_BILLING__SELFHOSTED__ADMISSION_CLOCK_SKEW_S", "5", "DAIMON_BILLING__SELFHOSTED"),
+    ],
+)
+def test_removed_selfhosted_setting_warns_and_names_the_init_command(
+    variable: str, value: str, warned: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Self-hosted turns read each tenant's setup and catalog now, never these variables."""
+    monkeypatch.setenv(variable, value)
+    with capture_logs() as logs:
+        load_settings(_env_file=None)
+    (entry,) = [e for e in logs if e["event"] == "settings.removed_variable_ignored"]
+    assert entry["variable"] == warned, logs
+    assert "daimon selfhosted init" in str(entry["hint"])
+
+
 # What the release with the history store accepted and this one does not read, each with the
 # parts of its made-up value that must never reach a log line or an error. Named here, not
 # taken from the removed lists, so dropping one from those lists fails a case.

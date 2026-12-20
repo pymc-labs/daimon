@@ -20,7 +20,7 @@ from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivat
 from daimon.adapters.mcp.tools._owner import caller_owned_ids, owned_in
 from daimon.adapters.mcp.tools._rule_view import load_caller_view, load_policy_or_refuse
 from daimon.adapters.mcp.tools.setup_target import refuse_helper, require_turn_origin
-from daimon.core.anthropic_guard import anthropic_disabled
+from daimon.core.anthropic_guard import independent_wake_provider_context
 from daimon.core.authz import Action, AgentReach, Place, authorize, build_agent_ref, build_subject
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
@@ -32,7 +32,6 @@ from daimon.core.stores import helper_asks
 from daimon.core.stores.domain import HelperAskRow, HelperAskStatus, TurnOriginRow
 from daimon.core.stores.file_uploads import list_landed_uploads
 from daimon.core.stores.scoped_config_read import resolve
-from daimon.core.stores.selfhosted_resources import list_live_agent_facts
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
@@ -117,13 +116,13 @@ async def _asks_others(runtime: McpRuntime, auth: AuthIdentity, origin: TurnOrig
 async def _workspace_agents(
     runtime: McpRuntime, auth: AuthIdentity
 ) -> list[BetaManagedAgentsAgent]:
-    """The workspace's agents; a self-hosted turn reads its own records, with no Anthropic call."""
-    if auth.anthropic_disabled or anthropic_disabled():
-        async with runtime.session_factory() as session:
-            return await list_live_agent_facts(session, tenant_id=auth.tenant_id)
-    return await list_agents_by_tenant(
-        runtime.client, tenant_id=auth.tenant_id, records=runtime.session_factory
-    )
+    """The workspace's agents, Claude's too wherever this install holds an Anthropic key,
+    even in a self-hosted turn (the one read its guard allows); with no key, Daimon's own
+    records only, with no Anthropic call."""
+    async with independent_wake_provider_context():
+        return await list_agents_by_tenant(
+            runtime.client, tenant_id=auth.tenant_id, records=runtime.session_factory
+        )
 
 
 async def askable_agents(

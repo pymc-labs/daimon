@@ -264,3 +264,31 @@ def test_every_non_ma_profile_mounts_connectors_never_a_loss(profile: str) -> No
         source, daimon, provider=provider, relay_on=False, public_url=daimon.url
     )
     assert off == (), "with the relay off nothing mounts"
+
+
+@pytest.mark.parametrize(
+    ("provider", "switch", "asks"),
+    [
+        ("selfhosted", "off", True),
+        ("selfhosted", "on", True),
+        ("openai", "on", True),
+        ("openai", "off", False),
+    ],
+)
+def test_a_self_hosted_agent_asks_before_a_gated_call_whatever_the_switch_says(
+    provider: str, switch: str, asks: bool
+) -> None:
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from daimon.core.config import Settings
+    from daimon.core.turn.runtime_manifest import asks_before_gated_calls
+
+    settings = Settings(
+        database={"url": "postgresql+asyncpg://offline/unused"},
+        features={"host_call_gate": switch},
+        _env_file=None,
+    )
+    request = cast(Any, SimpleNamespace(answers_on=None, platform="slack"))
+
+    assert asks_before_gated_calls(provider, settings, request) is asks

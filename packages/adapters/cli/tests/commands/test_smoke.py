@@ -14,7 +14,7 @@ from anthropic import AsyncAnthropic
 from daimon.adapters.cli import main as main_mod
 from daimon.adapters.cli.commands import smoke as cmd_mod
 from daimon.adapters.cli.runtime import CliRuntime
-from daimon.core.config import Settings
+from daimon.core.config import McpIdentitySettings, Settings
 from daimon.core.ma_resolver import ResolverCache
 from daimon.core.scope import DeploymentDefault
 from daimon.core.smoke import SmokeCheckError, SmokeResult
@@ -33,6 +33,7 @@ class _BillingSettings:
 
 class _FakeSettings:
     mcp = _McpSettings()
+    mcp_identity = McpIdentitySettings()
     billing = _BillingSettings()
     tool_safety = ToolSafetyPolicy(enabled=True)
 

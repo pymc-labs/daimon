@@ -17,6 +17,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import agent_memory as tools
 from daimon.core import host_memory
+from daimon.core.agent_chat_turns import agent_chat_scope
 from daimon.core.host_memory import HostMemoryPlace, choose_store
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.provider_routine import routine_scope_thread
@@ -31,7 +32,13 @@ ROOM = "room-thread"
 
 
 def _origin(
-    tenant: uuid.UUID, account: uuid.UUID, thread: str, *, read_only: bool
+    tenant: uuid.UUID,
+    account: uuid.UUID,
+    thread: str,
+    *,
+    read_only: bool,
+    attended: bool = True,
+    record: str = "ma_agent",
 ) -> TurnOriginRow:
     return TurnOriginRow(
         id=uuid.uuid4(),
@@ -40,11 +47,11 @@ def _origin(
         chat_session_id="signed-session",
         memory_read_only=read_only,
         human_invocation=True,
-        attended=True,
+        attended=attended,
         platform="discord",
         parent_channel_id="channel",
         thread_id=thread,
-        responder_ma_agent_id="ma_agent",
+        responder_ma_agent_id=record,
         responder_name="Agent",
         configuration_target_ma_agent_id=None,
         configuration_target_name=None,
@@ -70,6 +77,11 @@ async def _open(
     read_only: bool = False,
     switch: bool = False,
     personal: bool = False,
+    selfhosted: bool = False,
+    chat_personal: bool | None = None,
+    record: str = "ma_agent",
+    keyed: bool = True,
+    step: bool = False,
 ) -> HostMemoryPlace:
     tenant, account = uuid.uuid4(), uuid.uuid4()
     auth: AuthIdentity = auth_identity(
@@ -77,8 +89,10 @@ async def _open(
         tenant,
         role=Role.USER,
         platform="discord",
-        chat_agent_id=derive_agent_uuid(tenant_id=tenant, ma_agent_id="ma_agent"),
-        no_confirmation_surface=True,
+        chat_agent_id=derive_agent_uuid(tenant_id=tenant, ma_agent_id=record),
+        no_confirmation_surface=not selfhosted,
+        anthropic_disabled=selfhosted,
+        **({"workflow_run_id": uuid.uuid4(), "execution_id": uuid.uuid4()} if step else {}),
     )
     runtime = cast(
         "McpRuntime",
@@ -90,12 +104,32 @@ async def _open(
 
     on: Callable[[str], bool] = lambda key: key != "dm_memory_read_only" or switch  # noqa: E731
     monkeypatch.setattr(host_memory, "audience_mode", read_mode)
-    monkeypatch.setattr(tools, "anthropic_configured", lambda _client: True)
+
+    def configured(_client: object) -> bool:
+        return keyed
+
+    monkeypatch.setattr(tools, "anthropic_configured", configured)
     monkeypatch.setattr(
         tools,
         "require_turn_origin",
-        AsyncMock(return_value=_origin(tenant, account, thread, read_only=read_only)),
+        AsyncMock(
+            return_value=_origin(
+                tenant,
+                account,
+                thread,
+                read_only=read_only,
+                attended=chat_personal is None,
+                record=record,
+            )
+        ),
     )
+    if chat_personal is not None:
+        # An agent chat turn: unattended, its conversation opened with or without it.
+        chat = SimpleNamespace(account_id=account, personal_memory=chat_personal)
+        monkeypatch.setattr(tools.conversations, "get", AsyncMock(return_value=chat))
+    if step:
+        found = AsyncMock(return_value=SimpleNamespace(personal=False, subject=None))
+        monkeypatch.setattr(tools, "bound_step", found)
     monkeypatch.setattr(tools, "resolve_features", AsyncMock(return_value=SimpleNamespace(on=on)))
     memory = await tools.open_host_memory(
         runtime, auth, origin_context_id="origin", personal=personal
@@ -126,6 +160,29 @@ async def test_a_dm_turns_shared_memory_follows_the_mode(
 ) -> None:
     place = await _open(monkeypatch, mode=mode, thread=thread, read_only=read_only, switch=switch)
     assert place.read_only is expected
+
+
+async def test_a_daimon_records_self_hosted_turn_opens_daimons_own_memory_with_no_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Daimon record's self-hosted turn gets memory without a key, in Daimon's own store."""
+    place = await _open(
+        monkeypatch, mode="off", thread=ROOM, selfhosted=True, record="sh_agent_1", keyed=False
+    )
+    assert place.daimon_memory, "the agent's memory is Daimon's own store"
+    resolve = cast("AsyncMock", getattr(tools, "resolve_features"))  # noqa: B009
+    assert resolve.await_args is not None, "features were read"
+    assert resolve.await_args.args[2].backend == "selfhosted", "features judged as self-hosted"
+
+
+async def test_a_claude_records_self_hosted_turn_opens_its_anthropic_memory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One memory per agent: the record decides the store, never the reply's model."""
+    place = await _open(monkeypatch, mode="off", thread=ROOM, selfhosted=True)
+    assert not place.daimon_memory, "a Claude record keeps its Anthropic memory"
+    with pytest.raises(ToolError, match="needs an Anthropic key"):
+        await _open(monkeypatch, mode="off", thread=ROOM, selfhosted=True, keyed=False)
 
 
 async def test_shadow_logs_the_turn_on_would_change_and_never_text(
@@ -181,3 +238,52 @@ async def test_a_provider_routine_fire_reads_personal_memory_only_where_claude_m
         return
     with pytest.raises(ToolError, match="no personal memory"):
         await _open(monkeypatch, mode="off", thread=thread, personal=True)
+
+
+@pytest.mark.parametrize("opened_with", [True, False], ids=["hub", "agent-key"])
+async def test_an_agent_chat_reads_personal_memory_only_when_opened_with_it(
+    monkeypatch: pytest.MonkeyPatch, opened_with: bool
+) -> None:
+    """As its Claude session mounts it: the caller's own store, read-only, only on request."""
+    thread = agent_chat_scope(uuid.uuid4())
+    if opened_with:
+        place = await _open(
+            monkeypatch,
+            mode="off",
+            thread=thread,
+            personal=True,
+            selfhosted=True,
+            chat_personal=True,
+            record="sh_agent_1",
+        )
+        assert place.read_only, "an agent chat turn has no built-ins to write with"
+        assert place.account_id is not None, "the caller's own personal memory"
+        return
+    with pytest.raises(ToolError, match="without personal memory"):
+        await _open(
+            monkeypatch,
+            mode="off",
+            thread=thread,
+            personal=True,
+            selfhosted=True,
+            chat_personal=False,
+            record="sh_agent_1",
+        )
+
+
+async def test_a_workflow_step_can_not_create_edit_or_delete_memory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A step with read built-ins is offered the memory tools; the server makes them read-only."""
+    place = await _open(
+        monkeypatch, mode="off", thread=ROOM, selfhosted=True, record="sh_agent_1", step=True
+    )
+    assert place.read_only, "a step reads memory as a Claude step mounts it"
+    memory = host_memory.HostMemory(cast("Any", None), cast("Any", _Session), place, "shared")
+    for refused in (
+        memory.create("a.md", "x"),
+        memory.str_replace("a.md", "x", "y"),
+        memory.delete("a.md"),
+    ):
+        with pytest.raises(host_memory.HostMemoryError, match="read-only"):
+            await refused

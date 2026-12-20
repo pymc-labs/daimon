@@ -15,7 +15,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, localcontext
 from types import MappingProxyType
-from typing import Protocol
+from typing import Literal, Protocol
 
 import structlog
 from mux.contracts.usage import UsageObservation
@@ -266,14 +266,13 @@ def cost_of_totals(
     return short_cost + long_cost
 
 
-def format_cost(amount: float | None) -> str | None:
-    """Max 3 decimals, trailing zeros stripped. Amounts < $0.001 render as `<$0.001`."""
+def format_cost(amount: float | None, *, estimated: bool = False) -> str | None:
+    """Max 3 decimals, trailing zeros stripped. Amounts < $0.001 render as `<$0.001`; an
+    `estimated` one ends in "(estimate)"."""
     if amount is None:
         return None
-    if amount < 0.001:
-        return "<$0.001"
-    s = f"{amount:.3f}".rstrip("0").rstrip(".")
-    return f"${s}"
+    s = "<$0.001" if amount < 0.001 else "$" + f"{amount:.3f}".rstrip("0").rstrip(".")
+    return s + " (estimate)" if estimated else s
 
 
 @dataclass(frozen=True)
@@ -305,7 +304,8 @@ class ProviderPrice:
     than asserting that the provider reported a zero count. Reasoning is
     already included in output. Actual infrastructure cost is supplied
     separately for the observation's grain and revision. A host-admitted tariff
-    pins its validity check to admitted_on; ordinary prices use the receipt date.
+    pins its validity check to admitted_on; ordinary prices use the receipt date. No table
+    can price an admitted tariff's usage again, so its rows keep their settled cost.
     """
 
     provider: str
@@ -324,6 +324,11 @@ class ProviderPrice:
     admitted_on: date | None = None
     # None: the tariff prices no web search, so a turn that ran one stays pending.
     web_search: WebSearchPrice | None = None
+    # USD per model request, on top of tokens and searches.
+    request: Decimal = Decimal(0)
+    # `reported`: the provider's reported cost bills; this price bills when none is.
+    # `free`: the rates are zero, so only infrastructure bills.
+    source: Literal["reported", "table", "free"] = "table"
 
     def current_on(self, on: date) -> bool:
         """Check the frozen admission date when the host admitted this tariff."""
@@ -348,7 +353,7 @@ class ProviderPrice:
             raise ValueError("pricing validity must extend beyond its checked date")
         if not self.provider or not self.model:
             raise ValueError("provider pricing requires provider and model identity")
-        for rate in (self.input, self.output, self.cache_read, self.cache_write):
+        for rate in (self.input, self.output, self.cache_read, self.cache_write, self.request):
             if rate is not None and (not rate.is_finite() or rate < 0):
                 raise ValueError("provider rates must be finite nonnegative Decimals")
 
@@ -377,9 +382,10 @@ def provider_uncached_input_tokens(usage: UsageObservation, price: ProviderPrice
         raise ValueError("usage and dated provider pricing identity differ")
     written = usage.input_cache_write_tokens
     if price.cache_write is None:
-        if written not in (None, 0):
+        # A free model's every stage is free, cache writes included.
+        if written not in (None, 0) and price.source != "free":
             raise ValueError("provider reported an inapplicable cache-write stage")
-        written = 0
+        written = written or 0
     elif unreported_cache_writes(usage, price):
         written = 0
     if usage.input_tokens is None or usage.input_cached_tokens is None or written is None:
@@ -420,6 +426,7 @@ def provider_cost_of(
     A caller may explicitly supply zero for inapplicable infrastructure.
     Equal cached/uncached rates permit exact inclusive-input pricing even
     when the split is unreported. No missing native count is filled in.
+    A `reported` price bills the provider's reported cost, when there is one.
     """
     tokens = provider_usage_tokens(usage, price)
     if (
@@ -441,11 +448,10 @@ def provider_cost_of(
     if not infrastructure_usd.is_finite() or infrastructure_usd < 0:
         raise ValueError("actual infrastructure cost must be finite and nonnegative")
     searches = web_search_cost(usage, price, paid_web_searches)
-    if searches is None:
+    if searches is None or (price.request and usage.grain != "model_request"):
         return None
     with localcontext() as context:
         context.prec = 80
-        infrastructure_usd += searches
         if tokens is None:
             if (
                 usage.input_tokens is None
@@ -456,10 +462,15 @@ def provider_cost_of(
             ):
                 return None
             incoming = Decimal(usage.input_tokens) * price.input
-            return (incoming + Decimal(usage.output_tokens or 0) * price.output) / Decimal(
+            model = (incoming + Decimal(usage.output_tokens or 0) * price.output) / Decimal(
                 1_000_000
-            ) + infrastructure_usd
-        return _token_cost(tokens, price) + infrastructure_usd
+            )
+        else:
+            model = _token_cost(tokens, price)
+        model += searches + price.request
+        if price.source == "reported" and usage.reported_cost_usd is not None:
+            model = usage.reported_cost_usd
+        return model + infrastructure_usd
 
 
 def web_search_cost(
@@ -469,7 +480,7 @@ def web_search_cost(
     paid = usage.web_searches if paid is None else paid
     if not 0 <= paid <= usage.web_searches:
         raise ValueError("paid web searches exceed the searches the usage ran")
-    if not usage.web_searches:
+    if not usage.web_searches or price.source == "free":
         return Decimal(0)
     if price.web_search is None:
         return None

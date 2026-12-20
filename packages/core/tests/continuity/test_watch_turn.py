@@ -914,12 +914,22 @@ async def test_dm_watch_waits_for_its_owner_rather_than_skipping(db_session_fact
             )
 
 
-def _send_world(monkeypatch, *, delivery, row, origin_place, session_id="sess_new", **firing):
+def _send_world(
+    monkeypatch,
+    *,
+    delivery,
+    row,
+    origin_place,
+    session_id="sess_new",
+    selfhosted=False,
+    **firing,
+):
     """Patch the stores `require_watch_send` reads, around one watch and its firing."""
     from contextlib import asynccontextmanager
     from datetime import UTC, datetime
 
     from daimon.core.stores.domain import WatchFiringRow
+    from daimon.core.stores.watches import LiveConversation
     from daimon.core.turn_origin import current_execution_origin_id
 
     watch = MagicMock(delivery=delivery, session_id="sess_bound" if delivery == "thread" else None)
@@ -936,18 +946,20 @@ def _send_world(monkeypatch, *, delivery, row, origin_place, session_id="sess_ne
     parent, thread = origin_place
     origin = MagicMock(
         attended=False,
-        chat_session_id="chat",
+        # A self-hosted turn's grant is its origin's own (`bind_execution_session`).
+        chat_session_id="origin" if selfhosted else "chat",
         responder_ma_agent_id="ag_target",
         parent_channel_id=parent,
         thread_id=thread,
     )
-    live = MagicMock(ma_session_id=session_id)
-    live.effective_config.chat_session_id = "chat"
+    live = LiveConversation(
+        session_id, "ag_target", parent, None if selfhosted else "chat", selfhosted=selfhosted
+    )
     monkeypatch.setattr(watch_turn, "watch_seed", AsyncMock(return_value="seed"))
     monkeypatch.setattr(watch_turn, "get_firing", AsyncMock(return_value=record))
     monkeypatch.setattr(watch_turn, "get_watch", AsyncMock(return_value=watch))
     monkeypatch.setattr(watch_turn, "get_active_origin", AsyncMock(return_value=origin))
-    monkeypatch.setattr(watch_turn, "get_live_thread_session", AsyncMock(return_value=live))
+    monkeypatch.setattr(watch_turn, "live_conversation", AsyncMock(return_value=live))
     current_execution_origin_id.set(uuid.uuid4())
 
     @asynccontextmanager
@@ -959,6 +971,7 @@ def _send_world(monkeypatch, *, delivery, row, origin_place, session_id="sess_ne
     return sessions, admission
 
 
+@pytest.mark.parametrize("selfhosted", [False, True])
 @pytest.mark.parametrize(
     "recorded,place,allowed",
     [
@@ -969,7 +982,7 @@ def _send_world(monkeypatch, *, delivery, row, origin_place, session_id="sess_ne
     ],
 )
 async def test_dm_report_sends_only_on_the_session_its_firing_recorded(
-    monkeypatch, recorded, place, allowed
+    monkeypatch, recorded, place, allowed, selfhosted
 ):
     from daimon.core.turn.errors import AdmissionDenied
 
@@ -980,6 +993,7 @@ async def test_dm_report_sends_only_on_the_session_its_firing_recorded(
         row=row,
         origin_place=(place, place),
         delivery_session_id=recorded,
+        selfhosted=selfhosted,
     )
     send = watch_turn.require_watch_send(
         sessions,
@@ -1066,3 +1080,46 @@ async def test_a_dm_routine_runs_to_the_unattended_limit(db_session_factory, mon
     assert (
         before + timedelta(minutes=90) <= deadline <= datetime.now(UTC) + timedelta(minutes=90)
     ), "the fire runs to the unattended run limit its admission read"
+
+
+@pytest.mark.parametrize(
+    "live_session,selfhosted,allowed",
+    [
+        ("sess_new", True, True),
+        ("sess_other", True, False),  # the thread moved on to another session
+        ("sess_new", False, False),  # an Anthropic grant must be the conversation's own
+    ],
+)
+async def test_a_thread_report_sends_only_on_the_conversations_live_session(
+    monkeypatch, live_session, selfhosted, allowed
+):
+    """A self-hosted conversation's grant is the origin's own, never Anthropic's chat
+    session: the report still sends only on the thread's live session."""
+    from daimon.core.stores.watches import LiveConversation
+    from daimon.core.turn.errors import AdmissionDenied
+
+    row = _report_row(reason="watch_fired")
+    sessions, admission = _send_world(
+        monkeypatch, delivery="thread", row=row, origin_place=("4241", "4242"), selfhosted=True
+    )
+    live = LiveConversation(live_session, "ag_target", "4241", None, selfhosted=selfhosted)
+    monkeypatch.setattr(watch_turn, "live_conversation", AsyncMock(return_value=live))
+    monkeypatch.setattr(
+        watch_turn,
+        "get_watch",
+        AsyncMock(return_value=MagicMock(delivery="thread", session_id="sess_new")),
+    )
+    send = watch_turn.require_watch_send(
+        sessions,
+        row,
+        admission,
+        session_id="sess_new",
+        tenant_id=row.tenant_id,
+        platform="discord",
+        thread_id="4242",
+    )
+    if allowed:
+        await send
+    else:
+        with pytest.raises(AdmissionDenied):
+            await send

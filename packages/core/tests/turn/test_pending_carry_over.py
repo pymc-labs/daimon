@@ -47,6 +47,7 @@ class _Prepared:
     admission: Any
     continuity: ContinuityOutcome
     ma_session_id: str = "sess_new"
+    model_input: None = None
     watermark: str | None = None
     reused: bool = True
     mapping_id: uuid.UUID | None = None

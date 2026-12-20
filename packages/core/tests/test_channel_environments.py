@@ -24,6 +24,7 @@ from daimon.core.channel_environments import (
     environment_choices,
     environment_option_value,
     has_open_network,
+    has_unrestricted_network,
     hidden_environment_names,
     limited_readers_network_warning,
     list_environment_names,
@@ -308,6 +309,23 @@ def test_has_open_network_counts_any_allowed_host_as_open(
     )
 
 
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        (EMPTY_CLOUD_CONFIG, True),
+        (_limited(), False),
+        (_limited("example.com"), False),
+    ],
+    ids=["unrestricted", "limited", "allowed-host"],
+)
+def test_has_unrestricted_network_refuses_any_limited_environment(
+    config: BetaCloudConfig, expected: bool
+) -> None:
+    """A sealed self-hosted reply runs on its host's whole network, which an allowed-host
+    list never confirmed."""
+    assert has_unrestricted_network(ma_environment(config=config)) is expected
+
+
 async def test_sealed_network_warning_flags_only_a_channels_own_open_pick(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -342,6 +360,62 @@ async def test_sealed_network_warning_flags_only_a_channels_own_open_pick(
     assert await warning("c_open") == LIMITED_OPEN_NETWORK_WARNING, "its own open pick warns"
     assert await warning("c_closed") is None, "a limited network needs no confirmation"
     assert await warning("c_inherits") is None, "the open default is a server admin's pick"
+
+
+async def test_sealed_network_warning_counts_a_record_that_shares_the_pick(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """`daimon selfhosted init` names a record after an Anthropic environment: a channel's pick
+    serves both kinds of agent, so a closed Anthropic one with a newer twin still warns."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await set_fields(
+        db_session,
+        scope=ChannelScopeRef(tenant_id=tenant.id, channel_id="c_pick"),
+        tenant_id=tenant.id,
+        environment_name="closed",
+    )
+    await db_session.commit()
+    await create_owned_environment(
+        None,
+        EnvironmentSpec(
+            name="closed",
+            execution="self_hosted",
+            native_config=ExtensionConfig(
+                namespace="selfhosted.environment",
+                version=1,
+                value={
+                    "harness_url": "https://harness.example",
+                    "auth_mode": "bearer_env",
+                    "auth_ref": "HARNESS_TOKEN",
+                },
+            ),
+        ),
+        scope=resource_scope(tenant_id=str(tenant.id), account_id=str(account.id)),
+        records=db_session_factory,
+    )
+    router = MARouter()
+    router.add_environment_list(
+        ma_environment(
+            id="env_closed",
+            name="closed",
+            tenant_id=tenant.id,
+            config=_limited(),
+            created_at="2099-01-01T00:00:00Z",
+        )
+    )
+
+    warning = await limited_readers_network_warning(
+        db_session,
+        build_fake_anthropic(router.dispatch),
+        tenant_id=tenant.id,
+        channel_id="c_pick",
+        default=DeploymentDefault(environment_name="closed"),
+        records=db_session_factory,
+    )
+
+    assert warning == LIMITED_OPEN_NETWORK_WARNING, "the self-hosted twin's network is open"
 
 
 async def test_sealed_network_warning_survives_a_failed_lookup(

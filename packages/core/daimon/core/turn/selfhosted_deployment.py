@@ -5,36 +5,32 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import time
-import uuid
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import httpx
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.host_spend_cap import SpendGuard, spend_cap_notifier
 from daimon.core.turn.hosted_codec import SELFHOSTED
+from daimon.core.turn.isolated_chat import isolated_chat
 from daimon.core.turn.prepare import ProviderPreparationRequest
-from daimon.core.turn.selfhosted_host import HOST, SelfHostedHostRuntime
+from daimon.core.turn.selfhosted_host import HOST, SelfHostedHostRuntime, persisted_cursor
+from daimon.core.turn.web_search_sources import claude_searches, selfhosted_searches
 from mux.contracts.config import ConfigRevision
-from mux.contracts.ids import ResourceRef, Scope, SkillRef
+from mux.contracts.ids import ResourceRef, Revision, Scope, SkillRef
 from mux.contracts.resources import Agent, AgentSpec, SessionSpec
-from mux.drivers.selfhosted import DirectTransport, FoundryInvocationsTransport
-from mux.errors import ProviderError, ScopeViolation
+from mux.drivers.selfhosted import DirectTransport, ModelAbilities, carries_mcp_authorization
+from mux.drivers.selfhosted.wire import Workers
+from mux.errors import ScopeViolation
 from mux.profiles.anthropic import MANAGED_AGENTS
 from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
     JsonValue,
 )
 
 if TYPE_CHECKING:
-    from daimon.core.config import SelfHostedSettings
-    from daimon.core.pricing import ProviderPrice
     from daimon.core.stores.neutral_catalog import AgentRevision
     from daimon.core.tool_safety import ToolSafetyPolicy
     from mux.drivers.selfhosted import HarnessConfig
@@ -42,55 +38,11 @@ if TYPE_CHECKING:
 PROFILE = SELFHOSTED.profile
 
 
-class EntraTokenProvider:
-    """One credential and expiring token for an admitted deployment transport."""
-
-    def __init__(self, audience: str) -> None:
-        from azure.core.credentials import AccessToken
-        from azure.identity.aio import DefaultAzureCredential
-
-        self._credential = DefaultAzureCredential()
-        audience = audience.rstrip("/")
-        self._scope = audience if audience.endswith("/.default") else audience + "/.default"
-        self._token: AccessToken | None = None
-        self._lock = asyncio.Lock()
-
-    async def __call__(self) -> str:
-        async with self._lock:
-            try:
-                if self._token is None or self._token.expires_on <= time.time() + 60:
-                    self._token = await self._credential.get_token(self._scope)
-                return self._token.token
-            except Exception:
-                raise ProviderError(
-                    "transient_network", retryable=True, native_code="entra_token"
-                ) from None
-
-    async def close(self) -> None:
-        await self._credential.close()
-
-
-def validate_harness_auth(config: HarnessConfig, settings: SelfHostedSettings, tenant: str) -> None:
-    """Validate origin, audience and tenant before resolving any credential."""
-    bindings = {
-        (binding.auth_mode, binding.name): binding for binding in settings.harness_auth_bindings
-    }
-    binding = bindings.get((config.auth_mode, config.auth_ref))
-    parsed = urlsplit(config.project_endpoint or config.harness_url)
-    origin = f"{parsed.scheme}://{parsed.netloc}"
-    if (
-        (
-            config.auth_mode == "bearer_env"
-            and not config.auth_ref.startswith("DAIMON_SELFHOSTED__HARNESS_TOKEN_")
-        )
-        or binding is None
-        or origin != binding.origin
-        or not (
-            tenant in tuple(map(str, binding.tenants))
-            or (settings.single_tenant and binding.tenants == ("*",))
-        )
-    ):
-        raise AdmissionDenied(reason="backend_unsupported")
+def pins_holder(served: Agent, agent_id: str, version: int) -> Agent:
+    """The served agent as the answering agent's own record at its admitted version: the
+    record whose pins, through their recorded uploaders, a reply's skills load from."""
+    ref = served.ref.model_copy(update={"id": agent_id})
+    return served.model_copy(update={"ref": ref, "revision": Revision(local=version)})
 
 
 def host_tool_policy(
@@ -141,124 +93,100 @@ def merge_tool_policy(
     }
 
 
-class SelfHostedDeployment(BaseModel):
-    """A credential-free operator grant for one exact channel configuration.
+async def prepare_selfhosted_turn(
+    request: ProviderPreparationRequest,
+) -> ProviderPreparationRequest:
+    """Read the tenant's setup and the turn's offered model, once, before the runtime."""
+    from daimon.core.selfhosted_models import load_turn_setup
 
-    With `source_agent_id` it grants that agent's own configuration instead: the
-    agent's spec runs on the harness as `agent_id`, in `environment_id`, wherever
-    the row's platform, channel and account match (`"*"`: any). Never a channel pin.
-    """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    profile: Literal["selfhosted.loop"] = "selfhosted.loop"
-    tenant_id: str = Field(min_length=1)
-    platform: str = Field(min_length=1)
-    channel_id: str = Field(min_length=1)
-    account_id: str = Field(min_length=1)
-    config_digest: str = Field(min_length=1)
-    agent_id: str = Field(pattern=r"^sh_agent_")
-    environment_id: str = Field(pattern=r"^sh_env_")
-    infrastructure_usd: Decimal = Field(ge=0, allow_inf_nan=False)
-    max_tool_calls: int = Field(default=100, ge=0)
-    deadline_s: float = Field(default=300, gt=0, allow_inf_nan=False)
-    source_agent_id: uuid.UUID | None = None
-
-    @property
-    def project(self) -> str:
-        return self.tenant_id
-
-    def grants_agent_turn(
-        self, agent_id: uuid.UUID, *, platform: str, channel_id: str, account_id: str
-    ) -> bool:
-        return (
-            self.source_agent_id == agent_id
-            and self.platform in ("*", platform)
-            and self.channel_id in ("*", channel_id)
-            and self.account_id in ("*", account_id)
+    revision = request.admission.backend_revision
+    if (
+        revision is None
+        or revision.profile != PROFILE
+        or revision.model is None
+        or request.selfhosted is not None
+    ):
+        return request
+    async with request.deps.sessionmaker() as session:
+        turn = await load_turn_setup(
+            session,
+            request.tenant_id,
+            revision.model,
+            settings=request.deps.settings,
+            now=request.now(),
         )
+    from daimon.core.selfhosted_usage import SelfhostedTariff
+    from daimon.core.turn.daily_model_cap import check_daily_model_cap
 
-
-def authorized_deployments(tenant_id: str) -> tuple[SelfHostedDeployment, ...]:
-    """The tenant's channel grants."""
-    return tuple(row for row in _all_deployments(tenant_id) if row.source_agent_id is None)
-
-
-def agent_deployments(tenant_id: str) -> tuple[SelfHostedDeployment, ...]:
-    """The tenant's per-agent grants."""
-    return tuple(row for row in _all_deployments(tenant_id) if row.source_agent_id is not None)
-
-
-def _all_deployments(tenant_id: str) -> tuple[SelfHostedDeployment, ...]:
-    from daimon.core.turn.runtime_manifest import tenant_deployments
-
-    return tenant_deployments(SelfHostedDeployment, PROFILE, tenant_id)
+    # No harness call yet: the daily model cap and the deployment's ceiling refuse plainly.
+    await check_daily_model_cap(
+        request,
+        provider="selfhosted",
+        model=turn.model.id,
+        price=SelfhostedTariff.offered(turn.model, turn.setup).price(request.now().date()),
+        cap=request.deps.selfhosted_daily_model_cap_usd,
+    )
+    return replace(request, selfhosted=turn)
 
 
 def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedHostRuntime:
     from daimon.core.channel_backend import BackendUnsupported, check_backend
-    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.helpers import MAX_RUNNING, runs_workers
 
-    revision, scope = request.admission.backend_revision, request.scope
-    if revision is None or revision.profile != PROFILE or revision.model is None:
+    revision, scope, turn = request.admission.backend_revision, request.scope, request.selfhosted
+    if (
+        revision is None
+        or revision.profile != PROFILE
+        or revision.model is None
+        or turn is None
+        or turn.model.id != revision.model
+        or str(turn.setup.tenant_id) != scope.tenant_id
+    ):
         raise AdmissionDenied(reason="backend_unsupported")
     try:
         check_backend(revision)
     except BackendUnsupported as error:
         raise AdmissionDenied(reason="backend_unsupported") from error
-    # The agent's own choice runs only on a row granting that agent, never a channel's.
-    agent_origin = request.admission.backend_revision_origin == "agent"
+    setup = turn.setup
+    from daimon.core.turn.runtime_manifest import serves_source
+
+    # A turn that runs its agent's source serves that spec on the setup's harness record.
+    agent_origin = serves_source(request.admission)
     served = request.target_spec if agent_origin else None
-    if agent_origin and (served is None or request.admission.shared_owner is not None):
+    if agent_origin and served is None:
         raise AdmissionDenied(reason="backend_unsupported")
-    source_agent_id = (
-        derive_agent_uuid(tenant_id=request.tenant_id, ma_agent_id=request.admission.agent.id)
-        if agent_origin
-        else None
-    )
-    matches = tuple(
-        deployment
-        for deployment in (
-            agent_deployments(scope.tenant_id)
-            if agent_origin
-            else authorized_deployments(scope.tenant_id)
-        )
-        if deployment.config_digest == revision.content_digest()
-        and (
-            deployment.grants_agent_turn(
-                source_agent_id,
-                platform=request.platform,
-                channel_id=revision.channel.channel_id,
-                account_id=scope.account_id,
-            )
-            if source_agent_id is not None
-            else deployment.platform == request.platform
-            and deployment.channel_id == revision.channel.channel_id
-            and deployment.account_id == scope.account_id
-        )
-    )
-    if len(matches) != 1:
-        raise AdmissionDenied(reason="backend_unsupported")
-    deployment = matches[0]
     if not agent_origin and (
-        request.admission.agent.id != deployment.agent_id
-        or request.admission.environment.id != deployment.environment_id
+        request.admission.agent.id != setup.agent_id
+        or request.admission.environment.id != setup.environment_id
     ):
-        raise ScopeViolation(
-            request.thread_id, "self-hosted manifest differs from admitted resources"
-        )
+        raise ScopeViolation(request.thread_id, "self-hosted setup differs from admitted resources")
+    from daimon.core.channel_environments import has_unrestricted_network
     from daimon.core.config import load_settings
+    from daimon.core.selfhosted_models import harness_matches
     from daimon.core.selfhosted_usage import (
+        ChargedTo,
+        SelfhostedTariff,
         admit_selfhosted_usage,
         record_selfhosted_usage,
-        require_selfhosted_price,
+        turn_admission_key,
     )
     from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
     from mux.drivers.selfhosted import HarnessConfig
 
     model = revision.model
     settings = load_settings()
-    billing = settings.billing.selfhosted
-    price = require_selfhosted_price(billing, revision.model)
+    # An isolated agent chat turn runs its isolated target (`prepare_source`), with
+    # no skill but its own and no MCP credential.
+    isolated = isolated_chat(request.admission)
+    if isolated and not agent_origin:
+        raise AdmissionDenied(reason="backend_unsupported")
+    tariff = SelfhostedTariff.offered(turn.model, setup)
+    charged_to = ChargedTo(
+        platform_user_id=request.external_user_id,
+        channel_id=revision.channel.channel_id,
+        agent_id=request.admission.agent.id,
+        exempt=request.admission.billing_exempt is not None,
+    )
     from daimon.core.mux_backend import owner_turn_scope
 
     # A shared thread's session is the thread owner's; its grant and credential stay the caller's.
@@ -290,8 +218,8 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         )
 
     agent_ref, environment_ref = (
-        ref("agent", deployment.agent_id),
-        ref("environment", deployment.environment_id),
+        ref("agent", setup.agent_id),
+        ref("environment", setup.environment_id),
     )
     from daimon.core.turn.selfhosted_tools import MintedMcpAuthorization, TurnTools
 
@@ -300,9 +228,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
     prepared_spec: AgentSpec | None = None
     minted: MintedMcpAuthorization | None = None
     client: httpx.AsyncClient | None = None
-    from mux.contracts.ids import Revision
-
-    credential: EntraTokenProvider | None = None
+    finalized = False  # cleaned up: a later request opens a client of its own and closes it
     transport_impl: DirectTransport | None = None
     environment_pin: Revision | None = None
     active_turn: tuple[str, str] | None = None
@@ -313,9 +239,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
     ended_turns: set[str] = set()
     agent_policy: dict[str, JsonValue] = {}
     host_policy: dict[str, Literal["auto", "ask", "deny"]] = {}
-    token_deadline_s = min(
-        deployment.deadline_s, (request.deadline - request.now()).total_seconds()
-    )
+    token_deadline_s = min(setup.deadline_s, (request.deadline - request.now()).total_seconds())
     if token_deadline_s <= 0:
         raise ValueError("self-hosted MCP token requires a positive remaining turn deadline")
 
@@ -330,16 +254,24 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         if preparation.admission.backend_revision is None:
             raise AdmissionDenied(reason="backend_unsupported")
         check(preparation.admission.backend_revision, preparation.scope)
-        if source_agent_id is not None:
-            await _require_pinned_environment(preparation, source_agent_id, deployment)
         agent = await agents.retrieve(scope, agent_ref)
         environment = await environments.retrieve(scope, environment_ref)
+        admitted = preparation.admission
+        if (
+            admitted.source_sealed
+            and admitted.environment.id != setup.environment_id
+            and not has_unrestricted_network(admitted.environment)
+        ):
+            # Every reply here runs in the setup's environment, whose network is the host's:
+            # a sealed place on another, limited one (even to some hosts) never confirmed it.
+            raise AdmissionDenied(
+                reason="backend_unsupported", cause="network_limits", provider=revision.backend
+            )
         extension = environment.spec.native_config
         if (
             agent.lifecycle != "active"
             or environment.lifecycle != "active"
             or agent.spec.model.provider != "selfhosted"
-            or agent.spec.model.id != revision.model
             or extension is None
             or extension.namespace != "selfhosted.environment"
             or extension.version != 1
@@ -347,7 +279,8 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             raise AdmissionDenied(reason="backend_unsupported")
         environment_pin = environment.revision
         config = HarnessConfig.model_validate(extension.value)
-        validate_harness_auth(config, settings.selfhosted, scope.tenant_id)
+        if not harness_matches(config, setup):
+            raise AdmissionDenied(reason="backend_unsupported")
         from mux.drivers.selfhosted import agent_tool_policy
 
         agent_policy.update(agent_tool_policy(agent.spec))
@@ -363,45 +296,68 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             {name: "deny" for name, enabled in toolset.builtins.items() if not enabled}
         )
         if not toolset.daimon_tools:
-            host_policy["daimon-mcp/*"] = "deny"
+            from daimon.core.host_memory import HOST_MEMORY_TOOLS
+
+            # An agent marked isolated has no Daimon tools, as Claude hides its server; its
+            # own memory stays, as Claude mounts the store (`SessionToolset`).
+            own = {f"daimon-mcp/{name}" for name in HOST_MEMORY_TOOLS}
+            for key in {*host_policy, "daimon-mcp/*"} - own:
+                if key.startswith("daimon-mcp/"):
+                    host_policy[key] = "deny"
+            for key in own:
+                host_policy.setdefault(key, "auto")
         host_policy.update({f"daimon-mcp/{name}": "deny" for name in toolset.hidden_daimon_tools})
         from daimon.core.channel_skills import feature_skill_refs, platform_skill_refs
         from daimon.core.stores.channel_skills import list_channel_skills
         from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
         from daimon.core.turn.selfhosted_tools import (
+            DAIMON_MCP_SERVER,
             build_turn_tools,
             load_turn_skill_bundles,
+            switched_skills,
         )
 
         public_url, signing_secret = request.deps.mcp.public_url, request.deps.mcp.jwt_secret
         if public_url is None or signing_secret is None:
             raise AdmissionDenied(reason="backend_unsupported")
+        # An isolated agent chat turn keeps its own skills only.
         platform_authored = (
-            *platform_skill_refs(
-                preparation.admission.agent, request.platform, request.deps.platform_skills
+            ()
+            if isolated
+            else (
+                *platform_skill_refs(
+                    preparation.admission.agent, request.platform, request.deps.platform_skills
+                ),
+                *feature_skill_refs(preparation.admission.features),
+            )
+        )
+        channel_rows = []
+        if not isolated:
+            async with request.deps.sessionmaker() as session:
+                channel_rows = await list_channel_skills(
+                    session,
+                    tenant_id=request.tenant_id,
+                    platform=request.platform,
+                    channel_id=revision.channel.channel_id,
+                )
+        own_refs, platform_refs, channel_rows = switched_skills(
+            preparation.admission.identity,
+            agent=agent.spec.skills or (),
+            platform=tuple(
+                SkillRef(
+                    id=skill.skill_id,
+                    source=MANAGED_AGENTS.provider if skill.type != "custom" else None,
+                )
+                for skill in platform_authored
             ),
-            *feature_skill_refs(preparation.admission.features),
+            channel=channel_rows,
         )
-        platform_refs = tuple(
-            SkillRef(
-                id=skill.skill_id,
-                source=MANAGED_AGENTS.provider if skill.type != "custom" else None,
-            )
-            for skill in platform_authored
-        )
-        async with request.deps.sessionmaker() as session:
-            channel_rows = await list_channel_skills(
-                session,
-                tenant_id=request.tenant_id,
-                platform=request.platform,
-                channel_id=revision.channel.channel_id,
-            )
         names = tuple(
             dict.fromkeys(
                 name for name in (agent.spec.name, preparation.admission.config.agent_name) if name
             )
         )
-        refs = tuple(agent.spec.skills or ()) + platform_refs
+        refs = own_refs + platform_refs
         held = {skill.id for skill in refs}
         refs += tuple(
             SkillRef(id=row.skill_id, version=row.version)
@@ -420,7 +376,11 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             channel_id=revision.channel.channel_id,
             agent_names=names,
             channel_skills=channel_rows,
-            agent=agent,
+            agent=pins_holder(
+                agent, preparation.admission.agent.id, preparation.admission.agent.version
+            )
+            if agent_origin
+            else agent,
         )
         from daimon.core.connector_relay import harness_connectors
         from daimon.core.features.snapshot import deployment_on
@@ -438,15 +398,18 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             mcp_credential_bindings=settings.selfhosted.mcp_credential_bindings,
             single_tenant=settings.selfhosted.single_tenant,
             mcp_allowed_http_hosts=settings.selfhosted.mcp_allowed_http_hosts,
-            daimon_tools=toolset.daimon_tools,
+            # An isolated agent keeps the server for its memory; an isolated chat has none.
+            daimon_tools=toolset.daimon_tools or not isolated,
             relayed=relayed,
             # The driver compiles permissions from the original pinned spec;
-            # this builder only resolves credential-free connection fields.
+            # this builder only resolves credential-free connection fields. A Claude
+            # agent's Daimon connection is the turn's own, which the builder adds.
             mcp_servers=tuple(
                 connection.model_copy(update={"tool_policy": {}})
                 for connection in agent.spec.mcp_servers or ()
+                if connection.name != DAIMON_MCP_SERVER
             ),
-            agent_skills=agent.spec.skills or (),
+            agent_skills=own_refs,
             platform_skills=platform_refs,
             channel_skills=channel_rows,
         )
@@ -457,6 +420,73 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             environment=environment_ref,
             config_revision=revision.local,
         )
+
+    def session_ref(session_id: str) -> ResourceRef:
+        return ResourceRef(
+            id=session_id,
+            kind="session",
+            provider="selfhosted",
+            account_scope_id=scope.tenant_id,
+            tenant_id=scope.tenant_id,
+            account_id=turn_scope.account_id,
+        )
+
+    def left_s() -> float:
+        return min(token_deadline_s, (request.deadline - request.now()).total_seconds())
+
+    async def mint_reply_credential() -> MintedMcpAuthorization:
+        """This reply's MCP credential: its limits, valid to its deadline at most."""
+        from daimon.core.turn.runtime_manifest import caller_scope
+        from daimon.core.turn.selfhosted_tools import mint_turn_mcp_authorization
+        from daimon.core.turn.template_mcp import (
+            current_workflow_step,
+            host_builtins_allowed,
+            origin_read_only,
+        )
+
+        signing_secret = request.deps.mcp.jwt_secret
+        if signing_secret is None:
+            raise AdmissionDenied(reason="backend_unsupported")
+        return await mint_turn_mcp_authorization(
+            request.deps.sessionmaker,
+            scope=caller_scope(request),
+            agent=agent_ref,
+            agents=agents,
+            secret=signing_secret.get_secret_value().encode(),
+            now=request.now(),
+            deadline_s=left_s(),
+            slack_turn_context_id=request.admission.slack_turn_context_id,
+            hold=request.admission.hold,
+            seal_ids=request.admission.origin_seal_ids,
+            memory_read_only=origin_read_only(request.admission),
+            requester_account_id=request.admission.account_id if shared is not None else None,
+            answering_agent_id=request.admission.agent.id if agent_origin else None,
+            host_builtins=host_builtins_allowed(),
+            workflow_execution=current_workflow_step(),
+        )
+
+    async def abilities(session: ResourceRef, turn_id: str) -> ModelAbilities:
+        """The turn's model abilities from its admission snapshot, the one a retry reads again.
+
+        The snapshot is committed here when the paid send has not yet, with this turn's tariff."""
+        from daimon.core.turn.persistence import current_persistence
+
+        active = current_persistence.get()
+        if active is None:
+            raise AdmissionDenied(reason="backend_unsupported")
+        # Built as the paid send builds it, so both name the same session.
+        ref = session_ref(session.id)
+        active.check_session(turn_scope, ref)
+        admitted = await admit_selfhosted_usage(
+            sessionmaker=request.deps.sessionmaker,
+            tenant_id=request.tenant_id,
+            binding_id=active.binding.id,
+            session_ref=ref,
+            admission_key=turn_admission_key(turn_id),
+            tariff=tariff,
+            charged_to=charged_to,
+        )
+        return admitted.tariff.abilities()
 
     class ConfiguredTransport:
         async def request(
@@ -470,7 +500,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             mcp_authorization: str | None = None,
             deadline: datetime | None = None,
         ) -> JsonValue:
-            nonlocal minted, client, credential, transport_impl, active_turn
+            nonlocal minted, client, transport_impl, active_turn
             if config is None:
                 raise AdmissionDenied(reason="backend_unsupported")
             environment = await environments.retrieve(scope, environment_ref)
@@ -478,11 +508,11 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                 raise ScopeViolation(
                     environment_ref.id, "self-hosted environment changed before transport"
                 )
-            validate_harness_auth(config, settings.selfhosted, scope.tenant_id)
-            # Check before GET as well as POST. The paid send additionally
-            # commits its immutable tariff under the same durable wire turn id.
-            require_selfhosted_price(billing, model)
-            if method == "POST" and urlsplit(path).path == "/v0/turns":
+            if not harness_matches(config, setup):
+                raise AdmissionDenied(reason="backend_unsupported")
+            route = urlsplit(path).path
+            # The paid send commits the turn's tariff under its durable wire turn id.
+            if method == "POST" and route == "/v0/turns":
                 if body is not None:
                     body = dict(body)
                     original_policy = body.get("tool_policy", {})
@@ -490,97 +520,69 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                         raise AdmissionDenied(reason="backend_unsupported")
                     agent_policy.update(original_policy)
                     from daimon.core.turn.mutation_gate import unattended_execution
+                    from daimon.core.turn.template_mcp import host_builtins_allowed
 
+                    if not selfhosted_searches(
+                        asked=bool(body.get("web_search")),
+                        unattended=unattended_execution.get(),
+                        builtins=host_builtins_allowed(),
+                    ):
+                        body.pop("web_search", None)
+                    if unattended_execution.get() and body.pop("workers", None) is not None:
+                        # As helpers, copies serve only a reply a person asked for.
+                        original_policy.pop("delegate", None)
                     effective_host_policy = dict(host_policy)
                     if unattended_execution.get():
-                        # Automatic execution must not bypass the unattended
-                        # decider: builtins are off, and writes need explicit
-                        # unattended authority. Preserve any stronger deny.
-                        for name in original_policy:
-                            effective_host_policy.setdefault(name, "ask")
+                        # Automatic execution must not bypass the unattended decider:
+                        # every server tool waits for it (built-ins: `_builtins_allowed`).
+                        # Preserve any stronger deny.
+                        from mux.drivers.selfhosted.wire import BUILTIN_TOOLS
+
+                        servers = body.get("mcp_servers")
+                        names = list(original_policy)
+                        for server in servers if isinstance(servers, list) else ():
+                            if isinstance(server, dict) and isinstance(server.get("name"), str):
+                                names.append(f"{server['name']}/*")
+                        for name in names:
+                            if name not in BUILTIN_TOOLS:
+                                effective_host_policy.setdefault(name, "ask")
                     body["tool_policy"] = merge_tool_policy(original_policy, effective_host_policy)
                 from daimon.core.turn.persistence import current_persistence
-                from daimon.core.turn.selfhosted_tools import mint_turn_mcp_authorization
-                from daimon.core.turn.template_mcp import origin_read_only
-                from mux.contracts.ids import ResourceRef
 
                 active = current_persistence.get()
                 if active is None or body is None or not isinstance(body.get("turn_id"), str):
                     raise AdmissionDenied(reason="backend_unsupported")
-                ref = ResourceRef(
-                    id=session_id,
-                    kind="session",
-                    provider="selfhosted",
-                    account_scope_id=scope.tenant_id,
-                    tenant_id=scope.tenant_id,
-                    account_id=turn_scope.account_id,
-                )
+                ref = session_ref(session_id)
                 active.check_session(turn_scope, ref)
                 await admit_selfhosted_usage(
                     sessionmaker=request.deps.sessionmaker,
                     tenant_id=request.tenant_id,
                     binding_id=active.binding.id,
                     session_ref=ref,
-                    admission_key="selfhosted:turn:" + str(body["turn_id"]),
-                    deployment=model,
-                    billing=billing,
+                    admission_key=turn_admission_key(str(body["turn_id"])),
+                    tariff=tariff,
+                    charged_to=charged_to,
                 )
                 active_turn = session_id, str(body["turn_id"])
                 session_bindings[session_id] = active.binding.id
-                if minted is None:
-                    signing_secret = request.deps.mcp.jwt_secret
-                    if signing_secret is None:
-                        raise AdmissionDenied(reason="backend_unsupported")
-                    minted = await mint_turn_mcp_authorization(
-                        request.deps.sessionmaker,
-                        scope=scope,
-                        agent=agent_ref,
-                        agents=agents,
-                        secret=signing_secret.get_secret_value().encode(),
-                        now=request.now(),
-                        deadline_s=token_deadline_s,
-                        slack_turn_context_id=request.admission.slack_turn_context_id,
-                        hold=request.admission.hold,
-                        seal_ids=request.admission.origin_seal_ids,
-                        memory_read_only=origin_read_only(request.admission),
-                        bind_session=bool(prepared_tools and prepared_tools.relayed),
-                        requester_account_id=request.admission.account_id
-                        if shared is not None
-                        else None,
-                        answering_agent_id=request.admission.agent.id if agent_origin else None,
-                    )
+                if minted is None and not isolated:
+                    minted = await mint_reply_credential()
+            elif (
+                carries_mcp_authorization(method, route)
+                and minted is None
+                and not isolated
+                and left_s() > 0
+            ):
+                # A decision sent by a host request that did not start the turn (one run
+                # again after a restart) continues it with this reply's own credential.
+                from daimon.core.turn.persistence import current_persistence
 
-            async def token_provider() -> str:
-                if config is None:
+                active = current_persistence.get()
+                if active is None:
                     raise AdmissionDenied(reason="backend_unsupported")
-                if config.auth_mode == "bearer_env":
-                    token = os.environ.get(config.auth_ref)
-                    if not token or not token.strip():
-                        raise AdmissionDenied(reason="backend_unsupported")
-                    return token
-                nonlocal credential
-                if credential is None:
-                    credential = EntraTokenProvider(config.auth_ref)
-                return await credential()
+                active.check_session(turn_scope, session_ref(session_id))
+                minted = await mint_reply_credential()
 
-            if transport_impl is None:
-                client = httpx.AsyncClient(timeout=30)
-                if config.transport == "foundry_invocations":
-                    if config.project_endpoint is None or config.agent_name is None:
-                        raise AdmissionDenied(reason="backend_unsupported")
-                    transport_impl = FoundryInvocationsTransport(
-                        client,
-                        project_endpoint=config.project_endpoint,
-                        agent_name=config.agent_name,
-                        token_provider=token_provider,
-                    )
-                else:
-                    transport_impl = DirectTransport(
-                        client,
-                        base_url=config.harness_url,
-                        token_provider=token_provider,
-                        session_pool=config.session_pool,
-                    )
             # Cleanup and reconciliation need a small independent budget after the host deadline.
             limit = (
                 request.deadline
@@ -603,17 +605,35 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                 if "replay_after_seq" in query or replay_cursor < fence:
                     query["replay_after_seq"] = str(replay_cursor)
                 path = parsed.path + "?" + urlencode(query)
-            result = await transport_impl.request(
-                method,
-                path,
-                session_id=session_id,
-                after_seq=after_seq,
-                body=body,
-                deadline=min(limit, deadline) if deadline is not None else limit,
-                mcp_authorization=minted.header.get_secret_value()
-                if method == "POST" and urlsplit(path).path == "/v0/turns" and minted is not None
-                else None,
-            )
+            own, transport = None, transport_impl
+            if transport is None:
+                token = os.environ.get(setup.auth_ref, "")
+                if not token.strip():
+                    raise AdmissionDenied(reason="backend_unsupported")
+                own = httpx.AsyncClient(timeout=30)
+                transport = DirectTransport(
+                    own,
+                    base_url=config.harness_url,
+                    token=token,
+                    plain_http=config.allow_insecure_http,
+                )
+                if not finalized:
+                    client, transport_impl, own = own, transport, None
+            try:
+                result = await transport.request(
+                    method,
+                    path,
+                    session_id=session_id,
+                    after_seq=after_seq,
+                    body=body,
+                    deadline=min(limit, deadline) if deadline is not None else limit,
+                    mcp_authorization=minted.header.get_secret_value()
+                    if carries_mcp_authorization(method, route) and minted is not None
+                    else None,
+                )
+            finally:
+                if own is not None:
+                    await own.aclose()
             if method == "GET" and "/events?" in path:
                 await reconcile_receipts(session_id, result)
             return result
@@ -669,9 +689,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             from daimon.core.stores.mux_state import PostgresStateStore
 
             store = request.deps.state_store or PostgresStateStore(request.deps.sessionmaker)
-            projection = await store.projection(session_id)
-            cursor = projection.cursor if projection is not None else ""
-            floor = int(cursor) if cursor.isdecimal() else 0
+            floor = await persisted_cursor(store, session_id)
             if active is not None:
                 baseline = await active.store.get_operation(
                     active.scope, active.operation_key + ":baseline:0"
@@ -684,50 +702,27 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         return history_floors[key]
 
     async def reconcile_receipts(session_id: str, raw: JsonValue) -> None:
-        from daimon.core.stores.selfhosted_usage import advance_replay_cursor
+        from daimon.core.selfhosted_usage import replay_usage
         from mux.drivers.selfhosted import wire
-        from mux.drivers.selfhosted.normalize import usage
 
         binding_id = await replay_binding(session_id)
         if binding_id is None:
             return
         after = await receipt_cursor(session_id)
-        native = ResourceRef(
-            id=session_id,
-            kind="session",
-            provider="selfhosted",
-            account_scope_id=scope.tenant_id,
-            tenant_id=scope.tenant_id,
-            account_id=turn_scope.account_id,
-        )
-        receipts: dict[str, UsageObservation] = {}
         events = wire.EventsResponse.model_validate(raw).events
-        for event in events:
-            if event.session_id != session_id:
-                raise ScopeViolation(session_id, "foreign usage replay")
-            if event.seq <= after:
-                continue
-            if event.type == "turn_ended":
-                ended_turns.add(event.turn_id)
-            if event.type in ("usage", "model_request_started") or (
-                event.type == "error"
-                and event.data.get("kind") in ("usage_missing", "usage_unavailable")
-            ):
-                value = usage(event, native)
-                prior = receipts.get(value.id)
-                if prior is None or prior.revision < value.revision:
-                    receipts[value.id] = value
-        # Include earlier turns: a deadline can end the host reader before the
-        # harness durably reports usage. The original admission survives restart.
-        for value in receipts.values():
-            await record(value, binding_id)
-        cursor = max((event.seq for event in events), default=after)
-        if cursor > after:
-            async with request.deps.sessionmaker() as db, db.begin():
-                await advance_replay_cursor(
-                    db, tenant_id=request.tenant_id, binding_id=binding_id, seq=cursor
-                )
-            receipt_cursors[session_id] = cursor
+        receipt_cursors[session_id] = await replay_usage(
+            request.deps.sessionmaker,
+            tenant_id=request.tenant_id,
+            binding_id=binding_id,
+            native=session_ref(session_id),
+            events=events,
+            after=after,
+            record=lambda value: record(value, binding_id),
+            turn_id=None if active_turn is None else active_turn[1],
+        )
+        ended_turns.update(
+            event.turn_id for event in events if event.seq > after and event.type == "turn_ended"
+        )
 
     def transport(configured: ConfigRevision, authorized: Scope) -> ConfiguredTransport:
         check(configured, authorized)
@@ -736,11 +731,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
     def authorize(authorized: Scope, kind: str, id_: str | None) -> bool:
         return authorized in (scope, turn_scope) and (
             kind == "session"
-            or (kind, id_)
-            in {
-                ("agent", deployment.agent_id),
-                ("environment", deployment.environment_id),
-            }
+            or (kind, id_) in {("agent", setup.agent_id), ("environment", setup.environment_id)}
         )
 
     async def tools(authorized: Scope, spec: AgentSpec) -> TurnTools:
@@ -757,17 +748,36 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             observation=observation,
             tenant_id=request.tenant_id,
             platform_user_id=request.external_user_id,
-            admission_key="selfhosted:turn:" + observation.turn_id
+            admission_key=turn_admission_key(observation.turn_id)
             if observation.turn_id is not None
             else None,
             markup=request.deps.markup,
             channel_id=revision.channel.channel_id,
-            infrastructure_usd=deployment.infrastructure_usd,
+            infrastructure_usd=setup.infrastructure_usd,
             agent_id=request.admission.agent.id,
         )
 
+    async def mark_unread(session_id: str) -> None:
+        """Requests the harness ran after the reply's last read: the scheduler reads them."""
+        from daimon.core.stores.selfhosted_usage import note_unread_tail
+
+        binding_id = await replay_binding(session_id)
+        if binding_id is None:
+            return
+        async with request.deps.sessionmaker() as db, db.begin():
+            await note_unread_tail(
+                db,
+                tenant_id=request.tenant_id,
+                binding_id=binding_id,
+                native=session_ref(session_id),
+                platform_user_id=request.external_user_id,
+                channel_id=revision.channel.channel_id,
+                at=datetime.now(UTC),
+            )
+
     async def finalize() -> None:
-        nonlocal minted, client, credential, transport_impl
+        nonlocal minted, client, transport_impl, finalized
+        unread = False
         try:
             if active_turn is not None:
                 session_id, turn_id = active_turn
@@ -787,6 +797,8 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                                 ),
                             )
                         except Exception:
+                            # The turn may run on past this read.
+                            unread = True
                             logging.getLogger(__name__).warning(
                                 "self-hosted cancellation unconfirmed"
                             )
@@ -801,26 +813,28 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                         ),
                     )
         except Exception:
+            unread = True
             logging.getLogger(__name__).warning("self-hosted cleanup pending reconciliation")
+        if unread and active_turn is not None:
+            try:
+                await mark_unread(active_turn[0])
+            except Exception:
+                logging.getLogger(__name__).exception("self-hosted unread tail unmarked")
         try:
             if minted is not None:
-                from daimon.core.stores.mcp_tokens import revoke_mcp_token
+                from daimon.core.turn.template_mcp import end_turn_credential
 
-                async with request.deps.sessionmaker() as session, session.begin():
-                    await revoke_mcp_token(session, jti=minted.jti, now=request.now())
+                await end_turn_credential(request, minted.jti)
                 minted = None
         except Exception:
             logging.getLogger(__name__).warning("self-hosted MCP token revocation failed")
-        for resource in (client, credential):
-            if resource is not None:
-                try:
-                    if isinstance(resource, httpx.AsyncClient):
-                        await resource.aclose()
-                    else:
-                        await resource.close()
-                except Exception:
-                    logging.getLogger(__name__).warning("self-hosted transport cleanup failed")
-        client = credential = transport_impl = None
+        finalized = True
+        if client is not None:
+            try:
+                await client.aclose()
+            except Exception:
+                logging.getLogger(__name__).warning("self-hosted transport cleanup failed")
+        client = transport_impl = None
 
     def skipped_notice() -> str:
         if prepared_tools is None or not prepared_tools.skipped:
@@ -839,7 +853,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         check(check_admitted, preparation.scope)
         agent = await agents.retrieve(scope, agent_ref)
         return AgentRevision(
-            catalog_id="selfhosted:" + deployment.agent_id,
+            catalog_id="selfhosted:" + setup.agent_id,
             local_revision=agent.revision.local,
             agent=agent,
             principal_id=scope.principal_id,
@@ -859,45 +873,37 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             agent_policy.get(name, agent_policy.get(name.split("/")[0] + "/*", "auto")) == "ask"
         ),
         tools_resolver=tools,
-        price=price,
-        infrastructure_usd=deployment.infrastructure_usd,
+        price=tariff.price(),
+        abilities=abilities,
+        web_search=tariff.abilities().web_search
+        and claude_searches(
+            [tool.model_dump(mode="json") for tool in request.admission.agent.tools],
+            request.admission.toolset,
+        ),
+        workers=Workers(max_parallel=MAX_RUNNING)
+        if runs_workers(request.admission) and not isolated
+        else None,
+        infrastructure_usd=setup.infrastructure_usd,
+        spend_guard=SpendGuard(
+            limit_cents=setup.reply_limit_cents,
+            price=tariff.price(),
+            notify=spend_cap_notifier(request),
+            provider="selfhosted",
+            infrastructure_usd=setup.infrastructure_usd,
+        ),
         session_plan=plan,
         agents=agents,
         environments=environments,
         authorization=authorize,
         model=model,
-        max_tool_calls=deployment.max_tool_calls,
-        deadline_s=min(deployment.deadline_s, (request.deadline - request.now()).total_seconds()),
+        max_tool_calls=setup.max_tool_calls,
+        deadline_s=min(setup.deadline_s, (request.deadline - request.now()).total_seconds()),
     )
-
-
-def _tariffs() -> Mapping[tuple[str, str], ProviderPrice]:
-    from daimon.core.config import load_billing_settings
-    from daimon.core.selfhosted_usage import selfhosted_prices
-
-    return selfhosted_prices(load_billing_settings().selfhosted)
-
-
-async def _require_pinned_environment(
-    request: ProviderPreparationRequest, agent_id: uuid.UUID, deployment: SelfHostedDeployment
-) -> None:
-    """The agent's consented revision pins the granted row's environment."""
-    from daimon.core.stores import mux_state
-
-    revision = request.admission.backend_revision
-    if revision is None:
-        raise AdmissionDenied(reason="backend_unsupported")
-    async with request.deps.sessionmaker() as session:
-        setting = await mux_state.get_config_agent_revision(session, revision, agent_id=agent_id)
-    pinned = setting if setting is not None else request.admission.backend_agent_revision
-    if pinned is None or pinned.environment != deployment.environment_id:
-        raise AdmissionDenied(reason="backend_unsupported")
 
 
 BACKEND = replace(
     HOST,
     runtime=build_selfhosted_runtime,
-    authorizations=authorized_deployments,
-    tariffs=_tariffs,
-    agent_grants=agent_deployments,
+    prepare_runtime=prepare_selfhosted_turn,
+    shares_agent_threads=True,
 )

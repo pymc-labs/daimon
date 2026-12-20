@@ -24,7 +24,7 @@ from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import structlog
 from daimon.core._models import AccessPolicyRevision, Tenant, TenantAccessPolicyRecord
@@ -38,19 +38,30 @@ from daimon.core.access_policy import (
 )
 from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.provider_keys import default_enabled_backends
-from daimon.core.session_fence_retry import FenceUnavailable, retry_fences, try_fence
+from daimon.core.session_fence_retry import (
+    FenceUnavailable,
+    retry_fences,
+    try_fence,
+    try_fence_or_busy,
+)
+from daimon.core.stores import selfhosted_catalog
 from daimon.core.stores.audience_facts import (
     StoredChannelFact,
     list_channel_facts,
     read_status,
     retire_facts,
 )
+from daimon.core.stores.domain import TenantBackendPolicy
+from mux.contracts.ids import Provider
 from mux.profiles import MANAGED_AGENTS
 from pydantic import ValidationError
 from sqlalchemy import CursorResult, delete, func, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql.elements import ColumnElement
+
+if TYPE_CHECKING:
+    from daimon.core.spaces import SpaceSpec
 
 log = structlog.get_logger(__name__)
 
@@ -153,7 +164,16 @@ class PolicyBusyError(DaimonError):
 
 
 async def lock_policy_writes_shared(session: AsyncSession, *, tenant_id: uuid.UUID) -> None:
-    """Try once; retry_fences must unwind the tidy transaction AND gate on a miss."""
+    await try_fence_or_busy(
+        session,
+        _policy_write_key(tenant_id),
+        shared=True,
+        timeout_s=POLICY_WRITE_TIMEOUT_S,
+        schema_scoped=True,
+    )
+
+
+async def lock_policy_writes_shared_once(session: AsyncSession, *, tenant_id: uuid.UUID) -> None:
     await try_fence(
         session,
         _policy_write_key(tenant_id),
@@ -172,7 +192,7 @@ async def lock_policy_writes_exclusive(session: AsyncSession, *, tenant_id: uuid
     work. Writers never take tidy, post, preparation/mutation or support fences.
     """
     try:
-        await try_fence(
+        await try_fence_or_busy(
             session,
             _policy_write_key(tenant_id),
             timeout_s=POLICY_WRITE_TIMEOUT_S,
@@ -227,7 +247,7 @@ async def policy_write_transaction(
         session: AsyncSession | None = None
         try:
             session = await stack.enter_async_context(factory.begin())
-            await try_fence(
+            await try_fence_or_busy(
                 session,
                 _policy_write_key(tenant_id),
                 timeout_s=POLICY_WRITE_TIMEOUT_S,
@@ -281,8 +301,17 @@ async def _roles_supported(
     )
 
 
-def _with_default_backends(policy: TenantAccessPolicy) -> TenantAccessPolicy:
-    default = default_enabled_backends()
+async def tenant_default_backends(
+    session: AsyncSession, tenant_id: uuid.UUID
+) -> tuple[Provider, ...]:
+    """The deployment default for this tenant: self-hosted joins it once the tenant has a setup."""
+    setup = await selfhosted_catalog.get_setup(session, tenant_id=tenant_id)
+    return default_enabled_backends(selfhosted_ready=setup is not None)
+
+
+def _with_default_backends(
+    policy: TenantAccessPolicy, default: tuple[Provider, ...]
+) -> TenantAccessPolicy:
     if policy.enabled_backends == default:
         return policy
     return policy.model_copy(update={"enabled_backends": default})
@@ -297,6 +326,41 @@ async def load_access_policy(session: AsyncSession, *, tenant_id: uuid.UUID) -> 
     )
 
 
+async def selfhosted_allowlist(
+    session: AsyncSession, *, tenant_id: uuid.UUID
+) -> tuple[str, ...] | None:
+    """The tenant's self-hosted model allowlist; None: every model. Read apart from the
+    policy, so it is listed even when the policy row is unreadable."""
+    allowed = await session.scalar(
+        select(TenantAccessPolicyRecord.selfhosted_models).where(
+            TenantAccessPolicyRecord.tenant_id == tenant_id
+        )
+    )
+    return None if allowed is None else tuple(allowed)
+
+
+async def load_backend_policy(
+    session: AsyncSession, *, tenant_id: uuid.UUID
+) -> TenantBackendPolicy:
+    """The tenant's provider choices: enabled providers and the self-hosted model allowlist.
+
+    `revision` changes whenever either changes, so an editor can refuse a stale write.
+    """
+    policy = await load_access_policy(session, tenant_id=tenant_id)
+    models = await selfhosted_allowlist(session, tenant_id=tenant_id)
+    facts = policy.model_dump(mode="json")
+    if models is not None:
+        facts["selfhosted_models"] = list(models)
+    digest = json.dumps(facts, sort_keys=True, separators=(",", ":"), default=str)
+    return TenantBackendPolicy(
+        tenant_id=tenant_id,
+        revision=hashlib.sha256(digest.encode()).hexdigest(),
+        enabled_backends=policy.enabled_backends,
+        explicit=policy.backends_explicit,
+        selfhosted_models=models,
+    )
+
+
 async def spaces_on(session: AsyncSession, tenant_id: uuid.UUID) -> bool:
     """Whether the workspace's `spaces` switch is On. Imported here, not at the top: the
     feature modules import this store."""
@@ -305,14 +369,19 @@ async def spaces_on(session: AsyncSession, tenant_id: uuid.UUID) -> bool:
     return await switch_on(session, tenant_id, "spaces")
 
 
-def _check_spaces(policy: TenantAccessPolicy) -> None:
-    """Raise `ValueError` when the policy's Spaces do not pass `daimon.core.spaces.spaces_of`.
+def _check_spaces(policy: TenantAccessPolicy) -> dict[str, SpaceSpec]:
+    """Compile the Spaces, raising `ValueError` when they fail validation.
     Imported here: `daimon.core.spaces` imports this store through the permissions."""
     if not policy.spaces and not policy.excluded_room_ids:
-        return
+        return {}
     from daimon.core.spaces import spaces_of
 
-    spaces_of(policy.model_dump(mode="json", include={"spaces", "excluded_room_ids"}))
+    return spaces_of(
+        {
+            "spaces": policy.spaces,
+            "excluded_room_ids": policy.excluded_room_ids,
+        }
+    )
 
 
 _SHADOW_LOGGED: dict[uuid.UUID, float] = {}
@@ -431,8 +500,9 @@ async def _stored_policy_of(
     session: AsyncSession, tenant_id: uuid.UUID, record: TenantAccessPolicyRecord | None
 ) -> TenantAccessPolicy:
     """The stored row as the model reads it; no row is the open default."""
+    default = await tenant_default_backends(session, tenant_id)
     if record is None:
-        return _with_default_backends(OPEN_ACCESS_POLICY)
+        return _with_default_backends(OPEN_ACCESS_POLICY, default)
     payload = cast(object, record.policy)
     if isinstance(payload, dict):
         if "enabled_backends" in payload or "backends_explicit" in payload:
@@ -440,9 +510,7 @@ async def _stored_policy_of(
         explicit = record.enabled_backends_explicit
         payload = {
             **cast("dict[str, Any]", payload),
-            "enabled_backends": record.enabled_backends
-            if explicit
-            else list(default_enabled_backends()),
+            "enabled_backends": record.enabled_backends if explicit else list(default),
             "backends_explicit": explicit,
         }
     try:
@@ -572,13 +640,17 @@ async def set_access_policy(
         raise ValueError(
             "Discord roles require a Discord tenant and cannot include @everyone (guild id)"
         )
-    _check_spaces(policy)
-    await _role_lists_changed(session, tenant_id, policy)
+    spaces = _check_spaces(policy)
     payload = policy.model_dump(mode="json")
+    # Compilation preserves order but can normalize Space names. Keep the payload's keys.
+    for stored_space, spec in zip(payload.get("spaces", {}).values(), spaces.values(), strict=True):
+        if "mcp_servers" in stored_space:
+            stored_space["mcp_servers"] = spec.to_json()["mcp_servers"]
+    await _role_lists_changed(session, tenant_id, policy)
     # A list that differs from the deployment default is a choice even when the
     # caller rebuilt the policy from a defaulted one (a model_dump round trip).
     explicit = payload.pop("backends_explicit") or tuple(policy.enabled_backends) != (
-        default_enabled_backends()
+        await tenant_default_backends(session, tenant_id)
     )
     # A tenant on the deployment default keeps following it: its loaded default is
     # never written back as a choice, and older builds read Anthropic only.
@@ -627,6 +699,22 @@ async def set_access_policy(
     )
     await session.flush()
     return rev
+
+
+async def set_selfhosted_models(
+    session: AsyncSession, *, tenant_id: uuid.UUID, patterns: tuple[str, ...] | None
+) -> int:
+    """Save the tenant's self-hosted model list (None: every model) and number it as a
+    revision; the new revision. The policy itself is saved as it stands, so the row exists."""
+    await set_access_policy(
+        session, tenant_id=tenant_id, policy=await load_access_policy(session, tenant_id=tenant_id)
+    )
+    await session.execute(
+        update(TenantAccessPolicyRecord)
+        .where(TenantAccessPolicyRecord.tenant_id == tenant_id)
+        .values(selfhosted_models=None if patterns is None else list(patterns))
+    )
+    return await policy_revision(session, tenant_id=tenant_id)
 
 
 async def clear_access_policy(

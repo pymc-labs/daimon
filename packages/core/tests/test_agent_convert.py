@@ -4,14 +4,15 @@ import io
 import re
 import uuid
 import zipfile
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, cast
 
 import anthropic
 import httpx
 import pytest
-from daimon.core import agent_convert, agent_lifecycle
-from daimon.core._models import NeutralSkillVersion
+from daimon.core import agent_convert, agent_lifecycle, memory_carry, memory_store
+from daimon.core._models import NeutralSkillVersion, WriteProof
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_convert import convert_agent_to_anthropic, convert_agent_to_daimon
 from daimon.core.authz import Subject
@@ -23,24 +24,48 @@ from daimon.core.defaults.metadata import (
 )
 from daimon.core.defaults.owned import owned_scope
 from daimon.core.errors import UserFacingError
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.memory_store import keeps_daimon_memory, selfhosted_store
+from daimon.core.memory_view import (
+    ChannelAgent,
+    get_own_personal_memory_store,
+    get_shared_memory_store,
+)
 from daimon.core.mux_backend import resource_scope
+from daimon.core.mux_compat import archive_memory_store
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
+from daimon.core.selfhosted_models import catalog_row
+from daimon.core.skills import selfhosted
 from daimon.core.skills.add import SkillAddResult
-from daimon.core.stores import connections
+from daimon.core.stores import agent_memory_stores as bindings
+from daimon.core.stores import connections, selfhosted_catalog, selfhosted_memory
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
-from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
+from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog, library_owner
+from daimon.core.stores.selfhosted_memory import SHARED_SCOPE, channel_scope, personal_scope
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn import session_skills
-from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
-from mux.contracts.ids import SkillRef
+from mux.contracts.ids import ModelRef, Provider, SkillRef
+from mux.drivers.selfhosted.wire import ModelEntry
 from mux.errors import ProviderError
 from mux.profiles import PERSISTENT_WORKSPACE
-from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
-from sqlalchemy import select
+from mux.profiles.selfhosted import LOOP
+from mux.testing.drivers.anthropic.ma import (
+    FakeMemoryStoreState,
+    MARouter,
+    build_fake_anthropic,
+    combine_handlers,
+    make_fake_memory_store_handler,
+)
+from sqlalchemy import insert, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from .factories.write_proofs import proof_values
 from .stores.test_selfhosted_resources import agent_spec
+from .test_selfhosted_models import FLASH, selfhosted_setup
+from .test_selfhosted_models import _entry as entry  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.fixture(autouse=True)
@@ -92,7 +117,7 @@ async def test_convert_keeps_rules_and_archives_the_twin_raw(
     )
     assert record.spec.model.provider == "openai", "the record runs on the keyed provider"
     assert record.spec.system == "Analyse.", "the definition carries over"
-    assert record.spec.metadata.get(MA_METADATA_KEY_CONVERTED_FROM) == "agent_ma1", (
+    assert (record.spec.metadata or {}).get(MA_METADATA_KEY_CONVERTED_FROM) == "agent_ma1", (
         "the record names its old id, so tokens signed for it keep working"
     )
     assert archived == ["agent_ma1"], f"the MA twin is archived once: {archived}"
@@ -229,7 +254,7 @@ async def test_an_agent_stamped_as_a_reader_is_never_converted(
         with pytest.raises(ProviderError):
             await record
     else:
-        assert (await record).spec.metadata.get(MA_METADATA_KEY_READER_OF) == "hash", (
+        assert ((await record).spec.metadata or {}).get(MA_METADATA_KEY_READER_OF) == "hash", (
             "the record stays where it was"
         )
 
@@ -273,7 +298,7 @@ def _downloads(monkeypatch: pytest.MonkeyPatch, *, refuse: str | None = None) ->
             raise SkillVersionNotFoundError(skill_id)
         return _skill_zip(f"{skill_id.replace('_', '-')}-v{version}")
 
-    monkeypatch.setattr(agent_convert, "download_skill_version", download)
+    monkeypatch.setattr(selfhosted, "download_skill_version", download)
 
 
 async def _to_daimon(
@@ -281,6 +306,7 @@ async def _to_daimon(
     router: MARouter,
     tenant_id: uuid.UUID,
     account_id: uuid.UUID | None,
+    provider: Provider | None = None,
 ) -> agent_convert.ConvertedAgent:
     return await convert_agent_to_daimon(
         build_fake_anthropic(router.dispatch),
@@ -288,6 +314,7 @@ async def _to_daimon(
         tenant_id=tenant_id,
         name="analyst",
         subject=Subject(is_admin=True),
+        provider=provider,
         account_id=account_id,
     )
 
@@ -323,9 +350,7 @@ async def test_convert_copies_custom_skills_as_the_person_and_survives_a_rerun(
     assert converted.copied_skills == ("skill-a-v1", "skill-b-v2"), (
         f"both custom skills are copied: {converted.copied_skills}"
     )
-    assert converted.dropped_skills == ("xlsx (built in)",), (
-        f"the built-in one is named: {converted.dropped_skills}"
-    )
+    assert converted.dropped_skills == (), f"nothing is left off: {converted.dropped_skills}"
     assert await _catalog_rows(db_session) == [
         ("skill_a", "1", person.id),
         ("skill_b", "2", person.id),
@@ -335,7 +360,8 @@ async def test_convert_copies_custom_skills_as_the_person_and_survives_a_rerun(
     assert record.spec.skills == (
         SkillRef(id="skill_a", version="1", source="custom"),
         SkillRef(id="skill_b", version="2", source="custom"),
-    ), f"the record pins each skill once: {record.spec.skills}"
+        SkillRef(id="xlsx", version="latest", source="anthropic"),
+    ), f"the record pins each skill once, and keeps the office one: {record.spec.skills}"
     catalog = PostgresNeutralCatalog(
         db_session_factory, provider="selfhosted", account_scope_id=str(tenant.id)
     )
@@ -360,33 +386,81 @@ async def test_convert_lists_a_skill_it_could_not_download(
 
     assert converted.agent.id.startswith("dm_agent_"), "the move finishes"
     assert converted.copied_skills == ("skill-a-v1",), f"the other copies: {converted}"
-    assert converted.dropped_skills == (
-        "xlsx (built in)",
-        "skill_b (couldn't be downloaded)",
-    ), f"the refused one is named in plain words: {converted.dropped_skills}"
+    assert converted.dropped_skills == ("skill_b (couldn't be downloaded)",), (
+        f"the refused one is named in plain words: {converted.dropped_skills}"
+    )
 
 
-async def test_convert_without_a_person_only_lists_the_skills(
+async def test_convert_to_a_self_hosted_model_carries_skills_as_to_openai(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Run as the operator, no one would own a copy: the skills are listed, not copied."""
+    """`--to selfhosted` lands on the team's default self-hosted model, and custom skills
+    are copied and named in the receipt as on a move to OpenAI or Gemini."""
+    setup = await selfhosted_setup(db_session)
+    row = catalog_row(
+        ModelEntry.model_validate(entry(FLASH)),
+        tenant_id=setup.tenant_id,
+        environment_id=setup.environment_id,
+        now=datetime.now(UTC),
+    )
+    await selfhosted_catalog.replace_models(
+        db_session, tenant_id=setup.tenant_id, environment_id=setup.environment_id, rows=[row]
+    )
+    person = await make_account(db_session, tenant=await get_tenant(db_session, setup.tenant_id))
+    await db_session.commit()
+    _downloads(monkeypatch)
+    router = _skill_router(setup.tenant_id)
+
+    converted = await _to_daimon(
+        db_session_factory, router, setup.tenant_id, person.id, provider=LOOP.provider
+    )
+
+    assert converted.agent.id.startswith("sh_agent_"), f"a self-hosted record: {converted}"
+    record = await SelfHostedAgents(db_session_factory).resolve(
+        resource_scope(tenant_id=str(setup.tenant_id)), "analyst"
+    )
+    assert record.spec.model == ModelRef(provider=LOOP.provider, id=FLASH["id"])
+    assert agent_convert.move_receipt(converted) == (
+        "No memory to copy.",
+        "Skills copied: skill-a-v1, skill-b-v2.",
+    ), "the receipt names what came along"
+
+
+async def test_convert_without_a_person_copies_the_skills_to_the_team_library(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Run as the operator, no one would own a copy: the team library holds it instead."""
     tenant = await make_tenant(db_session)
+    reader = await make_account(db_session, tenant=tenant)
     await db_session.commit()
     _downloads(monkeypatch, refuse="skill_a")
 
     converted = await _to_daimon(db_session_factory, _skill_router(tenant.id), tenant.id, None)
 
-    assert converted.copied_skills == (), "nothing is copied"
-    assert converted.dropped_skills == (
-        "skill_a (not copied: no person ran the move)",
-        "skill_b (not copied: no person ran the move)",
-        "xlsx (built in)",
-    ), f"each skill is listed with why: {converted.dropped_skills}"
-    assert await _catalog_rows(db_session) == [], "no catalog copy without an owner"
-    assert agent_convert.skill_receipt(converted)[-1].startswith("Skills left off: skill_a"), (
-        "the receipt names them"
+    assert converted.copied_skills == ("skill-b-v2",), f"the readable one is copied: {converted}"
+    assert converted.dropped_skills == ("skill_a (couldn't be downloaded)",), (
+        f"the other is listed with why: {converted.dropped_skills}"
+    )
+    assert await _catalog_rows(db_session) == [("skill_b", "2", library_owner(tenant.id))], (
+        "the copy is the team library's"
+    )
+    record = await SelfHostedAgents(db_session_factory).resolve(
+        resource_scope(tenant_id=str(tenant.id)), "analyst"
+    )
+    pin = SkillRef(id="skill_b", version="2", source="custom")
+    assert record.spec.skills == (pin, SkillRef(id="xlsx", version="latest", source="anthropic")), (
+        record.spec.skills
+    )
+    catalog = PostgresNeutralCatalog(
+        db_session_factory, provider="selfhosted", account_scope_id=str(tenant.id)
+    )
+    reader_scope = resource_scope(tenant_id=str(tenant.id), account_id=str(reader.id))
+    assert await catalog.get_agent_skill(reader_scope, record, pin) is not None, (
+        "the pin is attached, so the record's turns load the skill"
     )
 
 
@@ -403,11 +477,13 @@ async def test_convert_back_adds_the_records_skills_to_claude_as_the_person(
     await _to_daimon(db_session_factory, _skill_router(tenant.id), tenant.id, person.id)
     created = ma_agent(id="agent_ma2", name="analyst", tenant_id=tenant.id)
     added: list[tuple[str, str, uuid.UUID | None]] = []
+    payloads: list[Any] = []
 
     async def no_tagged(*_a: object, **_k: object) -> list[object]:
         return []
 
-    async def create(*_a: object, **_k: object) -> object:
+    async def create(_client: object, payload: Any, **_k: object) -> object:
+        payloads.append(payload)
         return created
 
     async def retrieve(*_a: object, **_k: object) -> object:
@@ -441,6 +517,9 @@ async def test_convert_back_adds_the_records_skills_to_claude_as_the_person(
 
     assert added == [("agent_ma2", "skill-a-v1", person.id)], f"added as the person: {added}"
     assert converted.copied_skills == ("skill-a-v1",), f"the receipt names it: {converted}"
+    assert payloads[0]["skills"] == [
+        {"type": "anthropic", "skill_id": "xlsx", "version": "latest"}
+    ], "Anthropic's office skill goes back as it is"
 
 
 async def test_a_rerun_by_another_admin_keeps_the_first_copy(
@@ -469,14 +548,11 @@ async def test_a_rerun_by_another_admin_keeps_the_first_copy(
     )
 
     assert (copied, kept) == ((), ("skill-a-v1", "skill-b-v2")), "nothing is copied twice"
-    assert dropped == ("xlsx (built in)",)
-    receipt = agent_convert.skill_receipt(
+    assert dropped == ()
+    receipt = agent_convert.move_receipt(
         agent_convert.ConvertedAgent(converted.agent, dropped, copied, kept)
     )
-    assert receipt == (
-        "Skills already copied: skill-a-v1, skill-b-v2.",
-        "Skills left off: xlsx (built in).",
-    ), receipt
+    assert receipt == ("Skills already copied: skill-a-v1, skill-b-v2.",), receipt
     assert await _catalog_rows(db_session) == [
         ("skill_a", "1", first.id),
         ("skill_b", "2", first.id),
@@ -504,9 +580,11 @@ async def test_pinning_a_skill_again_replaces_its_other_version(
     record = await SelfHostedAgents(db_session_factory).resolve(
         resource_scope(tenant_id=str(tenant.id)), "analyst"
     )
-    assert record.spec.skills == (SkillRef(id="skill_b", version="2", source="custom"), newer), (
-        f"skill_a is pinned once, at the new version: {record.spec.skills}"
-    )
+    assert record.spec.skills == (
+        SkillRef(id="skill_b", version="2", source="custom"),
+        SkillRef(id="xlsx", version="latest", source="anthropic"),
+        newer,
+    ), f"skill_a is pinned once, at the new version: {record.spec.skills}"
 
 
 async def test_a_rerun_after_the_first_admin_is_deleted_attaches_the_copy_to_the_new_one(
@@ -547,12 +625,13 @@ async def test_a_rerun_after_the_first_admin_is_deleted_attaches_the_copy_to_the
     assert record.spec.skills == (
         SkillRef(id="skill_a", version="1", source="custom"),
         SkillRef(id="skill_b", version="2", source="custom"),
+        SkillRef(id="xlsx", version="latest", source="anthropic"),
     ), f"the pins are unchanged: {record.spec.skills}"
     catalog = PostgresNeutralCatalog(
         db_session_factory, provider="selfhosted", account_scope_id=str(tenant.id)
     )
     person_scope = resource_scope(tenant_id=str(tenant.id), account_id=str(second.id))
-    for pin in record.spec.skills or ():
+    for pin in (record.spec.skills or ())[:2]:
         assert await catalog.get_agent_skill(person_scope, record, pin) is not None, (
             f"{pin.id} loads again through the new admin"
         )
@@ -641,11 +720,11 @@ async def test_a_turn_reads_a_converted_records_skills_from_its_catalog_copy(
     )
     pins = (SkillRef(id="skill_a", version="1"),)
     monkeypatch.setattr(session_skills, "download_skill_version", deleted)
-    monkeypatch.setattr(
-        runtime_manifest,
-        "represented_source",
-        lambda *_a: SimpleNamespace(session_skills=pins, skill_names={}),
-    )
+
+    def represented(*_a: object) -> SimpleNamespace:
+        return SimpleNamespace(session_skills=pins, skill_names={})
+
+    monkeypatch.setattr(runtime_manifest, "represented_source", represented)
     request = SimpleNamespace(
         admission=SimpleNamespace(backend_revision_origin="agent"),
         source=SimpleNamespace(source=record),
@@ -666,3 +745,533 @@ async def test_a_turn_reads_a_converted_records_skills_from_its_catalog_copy(
 
     assert copies == (SkillRef(id="copy-a", version="1"),), f"the copy still uploads: {copies}"
     assert uploaded == [("SKILL.md",)], f"from the catalog bundle: {uploaded}"
+
+
+_SEEDED = {
+    SHARED_SCOPE: "team",
+    channel_scope("discord", "c1"): "room\x00",
+}
+
+
+async def _memory_on_anthropic(
+    db: AsyncSession,
+    router: MARouter,
+    tenant_id: uuid.UUID,
+    person: uuid.UUID,
+    agent: str = "agent_ma1",
+) -> tuple[anthropic.AsyncAnthropic, FakeMemoryStoreState, dict[str, str]]:
+    """`agent` with a shared, a personal and a channel store on Anthropic."""
+    state = FakeMemoryStoreState()
+    client = build_fake_anthropic(
+        combine_handlers(make_fake_memory_store_handler(state), router.dispatch)
+    )
+    seeded: dict[str, str] = {}
+    for scope, content in (*_SEEDED.items(), (personal_scope(person), "mine")):
+        store = await client.beta.memory_stores.create(name=scope)
+        await client.beta.memory_stores.memories.create(store.id, path="/m.md", content=content)
+        seeded[scope] = store.id
+    keys = {
+        "tenant_id": tenant_id,
+        "agent_id": derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent),
+    }
+    await bindings.insert_memory_store(db, memory_store_id=seeded[SHARED_SCOPE], **keys)
+    await bindings.insert_personal_memory_store(
+        db, account_id=person, memory_store_id=seeded[personal_scope(person)], **keys
+    )
+    await bindings.insert_channel_memory_store(
+        db,
+        platform="discord",
+        channel_id="c1",
+        memory_store_id=seeded[channel_scope("discord", "c1")],
+        **keys,
+    )
+    await db.commit()
+    return client, state, seeded
+
+
+async def _selfhosted_tenant(db: AsyncSession) -> tuple[uuid.UUID, uuid.UUID]:
+    """A tenant whose default self-hosted model is set up, and a person in it."""
+    setup = await selfhosted_setup(db)
+    row = catalog_row(
+        ModelEntry.model_validate(entry(FLASH)),
+        tenant_id=setup.tenant_id,
+        environment_id=setup.environment_id,
+        now=datetime.now(UTC),
+    )
+    await selfhosted_catalog.replace_models(
+        db, tenant_id=setup.tenant_id, environment_id=setup.environment_id, rows=[row]
+    )
+    person = await make_account(db, tenant=await get_tenant(db, setup.tenant_id))
+    await db.commit()
+    return setup.tenant_id, person.id
+
+
+async def _to(
+    client: anthropic.AsyncAnthropic,
+    sessions: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    person: uuid.UUID,
+    provider: Provider,
+) -> agent_convert.ConvertedAgent:
+    return await convert_agent_to_daimon(
+        client,
+        sessions,
+        tenant_id=tenant_id,
+        name="analyst",
+        subject=Subject(is_admin=True),
+        provider=provider,
+        account_id=person,
+    )
+
+
+async def test_convert_to_and_from_self_hosted_carries_every_memory_and_names_it(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One memory per agent: a move to self-hosted copies the shared, personal and channel
+    memory into Daimon's database, retires the Anthropic stores and names what came along;
+    a move back copies it to Anthropic again."""
+    tenant_id, person = await _selfhosted_tenant(db_session)
+    client, state, seeded = await _memory_on_anthropic(
+        db_session, _skill_router(tenant_id), tenant_id, person
+    )
+    _downloads(monkeypatch)
+    moved = await _to(client, db_session_factory, tenant_id, person, LOOP.provider)
+
+    assert agent_convert.move_receipt(moved)[0] == (
+        "Memory copied: shared memory (1 file), personal memory of 1 person (1 file),"
+        " memory of 1 channel (1 file)."
+    ), moved
+    new = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=moved.agent.id)
+    for scope, content in (
+        (SHARED_SCOPE, "team"),
+        (personal_scope(person), "mine"),
+        (channel_scope("discord", "c1"), "room\ufffd"),
+    ):
+        store = await selfhosted_store(
+            db_session_factory, tenant_id=tenant_id, agent_id=new, scope=scope
+        )
+        assert store is not None, f"copied into Daimon's store: {scope}"
+        [record] = await store.records()
+        assert await store.read(record) == content, scope
+    assert state.stores[seeded[SHARED_SCOPE]]["archived_at"], "the shared store is archived"
+    assert seeded[personal_scope(person)] not in state.stores, "a person's is deleted"
+    async with db_session_factory() as session:
+        assert (
+            await bindings.get_memory_store_id(session, tenant_id=tenant_id, agent_id=new) is None
+        )
+
+    created = ma_agent(id="agent_ma2", name="analyst", tenant_id=tenant_id)
+
+    async def none(*_a: object, **_k: object) -> list[object]:
+        return []
+
+    async def agent(*_a: object, **_k: object) -> object:
+        return created
+
+    monkeypatch.setattr(agent_convert, "find_agents_by_daimon_tag", none)
+    monkeypatch.setattr(agent_convert, "create_agent", agent)
+    monkeypatch.setattr(agent_convert, "retrieve_agent", agent)
+    back = await convert_agent_to_anthropic(
+        client,
+        db_session_factory,
+        tenant_id=tenant_id,
+        name="analyst",
+        subject=Subject(is_admin=True),
+        public_url=None,
+    )
+
+    assert agent_convert.move_receipt(back)[0] == agent_convert.move_receipt(moved)[0]
+    claude = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="agent_ma2")
+    async with db_session_factory() as session:
+        shared = await bindings.get_memory_store_id(session, tenant_id=tenant_id, agent_id=claude)
+    assert shared is not None and [m["content"] for m in state.memories[shared]] == ["team"]
+    assert (
+        await selfhosted_store(
+            db_session_factory, tenant_id=tenant_id, agent_id=claude, scope=SHARED_SCOPE
+        )
+        is None
+    ), "Daimon's copy is retired"
+
+
+async def test_convert_between_claude_and_openai_leaves_every_memory_on_anthropic(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An OpenAI agent keeps its memory on Anthropic: the move copies and retires nothing,
+    and the new record reads every store it had."""
+    tenant = await make_tenant(db_session)
+    person = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    client, state, seeded = await _memory_on_anthropic(
+        db_session, _skill_router(tenant.id), tenant.id, person.id
+    )
+    _downloads(monkeypatch)
+    moved = await _to(client, db_session_factory, tenant.id, person.id, "openai")
+
+    assert moved.agent.id.startswith("dm_agent_") and moved.memory is None, moved
+    assert not any("emory" in line for line in agent_convert.move_receipt(moved))
+    assert all(not store.get("archived_at") for store in state.stores.values()), "none retired"
+    agent = ChannelAgent(
+        "analyst",
+        tenant.id,
+        derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=moved.agent.id),
+        person.id,
+        daimon_memory=keeps_daimon_memory(moved.agent.id),
+    )
+    for store in (
+        await get_shared_memory_store(db_session_factory, client, agent),
+        await get_own_personal_memory_store(db_session_factory, client, agent),
+    ):
+        assert store is not None and store.id in seeded.values(), "the same Anthropic store"
+        [record] = await store.records()
+        assert await store.read(record) in ("team", "mine")
+
+
+async def test_a_carry_that_fails_part_way_loses_nothing_and_a_rerun_finishes_it(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An old store is retired only after its copy is read back: a failure leaves it bound
+    and readable, and the rerun (a convert rerun carries again) completes the move."""
+    tenant = await make_tenant(db_session)
+    person = (await make_account(db_session, tenant=tenant)).id
+    await db_session.commit()
+    client, state, seeded = await _memory_on_anthropic(
+        db_session, _skill_router(tenant.id), tenant.id, person, agent="sh_agent_1"
+    )
+    calls: list[str] = []
+
+    async def fail_once(*args: Any, **kwargs: Any) -> None:
+        calls.append(args[1])
+        if len(calls) == 1:
+            raise RuntimeError("cut")
+        await archive_memory_store(*args, **kwargs)
+
+    async def carry() -> memory_carry.CarriedMemory | None:
+        return await memory_carry.carry_memory(
+            client,
+            db_session_factory,
+            tenant_id=tenant.id,
+            old_ma_agent_id="agent_ma1",
+            ma_agent_id="sh_agent_1",
+            agent_name="analyst",
+        )
+
+    monkeypatch.setattr(memory_carry, "archive_memory_store", fail_once)
+    with pytest.raises(RuntimeError, match="cut"):
+        await carry()
+    failed = calls[0]
+    assert not state.stores[failed].get("archived_at"), "the store whose retire failed stays"
+    assert [m["content"] for m in state.memories[failed]] == ["room\x00"], "with its memory"
+    new = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="sh_agent_1")
+    async with db_session_factory() as session:
+        bound = await bindings.list_channel_memory_stores_for_agent(
+            session, tenant_id=tenant.id, agent_id=new
+        )
+    assert [store for *_, store in bound] == [failed], "and stays bound, so a rerun finds it"
+
+    await carry()
+
+    for scope, content in (
+        (SHARED_SCOPE, "team"),
+        (channel_scope("discord", "c1"), "room\ufffd"),
+        (personal_scope(person), "mine"),
+    ):
+        store = await selfhosted_store(
+            db_session_factory, tenant_id=tenant.id, agent_id=new, scope=scope
+        )
+        assert store is not None, scope
+        [record] = await store.records()
+        assert await store.read(record) == content, f"copied once: {scope}"
+    assert all(state.stores[seeded[s]]["archived_at"] for s in _SEEDED), "the rerun retires"
+    async with db_session_factory() as session:
+        assert not await bindings.list_channel_memory_stores_for_agent(
+            session, tenant_id=tenant.id, agent_id=new
+        ), "no store is left bound"
+
+
+async def _contents(store: Any) -> dict[str, str | None]:
+    return {record.path: await store.read(record) for record in await store.records()}
+
+
+async def test_a_rerun_after_the_new_record_wrote_memory_finishes_and_keeps_both_versions(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """To self-hosted: a run fails part-way, the new record then writes to a store not yet
+    copied and edits one already copied. The rerun finishes; every version is kept once."""
+    tenant = await make_tenant(db_session)
+    person = (await make_account(db_session, tenant=tenant)).id
+    await db_session.commit()
+    client, state, seeded = await _memory_on_anthropic(
+        db_session, _skill_router(tenant.id), tenant.id, person, agent="sh_agent_1"
+    )
+    failed: list[str] = []
+
+    async def fail_once(*args: Any, **kwargs: Any) -> None:
+        if not failed:
+            failed.append(args[1])
+            raise RuntimeError("cut")
+        await archive_memory_store(*args, **kwargs)
+
+    async def carry() -> memory_carry.CarriedMemory | None:
+        return await memory_carry.carry_memory(
+            client,
+            db_session_factory,
+            tenant_id=tenant.id,
+            old_ma_agent_id="agent_ma1",
+            ma_agent_id="sh_agent_1",
+            agent_name="analyst",
+        )
+
+    monkeypatch.setattr(memory_carry, "archive_memory_store", fail_once)
+    with pytest.raises(RuntimeError, match="cut"):
+        await carry()
+    assert failed == [seeded[channel_scope("discord", "c1")]], "the channel store's retire"
+    new = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="sh_agent_1")
+
+    async def daimon(scope: str) -> Any:
+        return await selfhosted_store(
+            db_session_factory, tenant_id=tenant.id, agent_id=new, scope=scope, create=True
+        )
+
+    assert await (await daimon(SHARED_SCOPE)).create("/m.md", "new"), "not copied yet"
+    room = await daimon(channel_scope("discord", "c1"))
+    [copied] = await room.records()
+    assert await room.update(copied, "room edited"), "an edit of the copy"
+
+    carried = await carry()
+
+    assert carried is not None
+    assert await _contents(await daimon(SHARED_SCOPE)) == {
+        "/m.md": "new",
+        "/m (before the move).md": "team",
+    }
+    assert await _contents(room) == {
+        "/m.md": "room edited",
+        "/m (before the move).md": "room�",
+    }
+    assert await _contents(await daimon(personal_scope(person))) == {"/m.md": "mine"}
+    assert "Both versions of /m.md kept" in memory_carry.memory_receipt(carried), carried
+    assert all(state.stores[seeded[s]]["archived_at"] for s in _SEEDED), "the rerun retires"
+    assert seeded[personal_scope(person)] not in state.stores
+
+
+async def test_a_rerun_back_to_claude_after_the_new_agent_wrote_memory_finishes(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """To Claude: a copy fails part-way, the new Claude agent writes a path not yet copied,
+    and the rerun finishes with both versions, each once, and Daimon's stores retired."""
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    client = build_fake_anthropic(make_fake_memory_store_handler(state := FakeMemoryStoreState()))
+    claude = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_ma2")
+    for scope, memories in (
+        (SHARED_SCOPE, {"/a.md": "one", "/b.md": "two"}),
+        (channel_scope("discord", "c1"), {"/c.md": "three"}),
+    ):
+        store = await selfhosted_store(
+            db_session_factory, tenant_id=tenant.id, agent_id=claude, scope=scope, create=True
+        )
+        assert store is not None
+        for path, content in memories.items():
+            await store.create(path, content)
+    creates: list[str] = []
+    real_create = memory_store.create_memory
+
+    async def fail_second(*args: Any, **kwargs: Any) -> Any:
+        creates.append(args[2])
+        if len(creates) == 2:
+            raise RuntimeError("cut")
+        return await real_create(*args, **kwargs)
+
+    async def carry() -> memory_carry.CarriedMemory | None:
+        return await memory_carry.carry_memory(
+            client,
+            db_session_factory,
+            tenant_id=tenant.id,
+            old_ma_agent_id="sh_agent_1",
+            ma_agent_id="agent_ma2",
+            agent_name="analyst",
+        )
+
+    monkeypatch.setattr(memory_store, "create_memory", fail_second)
+    with pytest.raises(RuntimeError, match="cut"):
+        await carry()
+    async with db_session_factory() as session:
+        shared = await bindings.get_memory_store_id(session, tenant_id=tenant.id, agent_id=claude)
+    assert shared is not None, "the new agent's store exists"
+    await client.beta.memory_stores.memories.create(shared, path="/b.md", content="theirs")
+
+    await carry()
+
+    def held(store_id: str) -> dict[str, str]:
+        return {m["path"]: m["content"] for m in state.memories[store_id]}
+
+    assert held(shared) == {"/a.md": "one", "/b.md": "theirs", "/b (before the move).md": "two"}
+    async with db_session_factory() as session:
+        [(_, _, room)] = await bindings.list_channel_memory_stores_for_agent(
+            session, tenant_id=tenant.id, agent_id=claude
+        )
+        assert not await selfhosted_memory.list_live_stores_for_agent(
+            session, tenant_id=tenant.id, agent_id=claude
+        ), "Daimon's stores are retired"
+    assert held(room) == {"/c.md": "three"}
+
+
+async def test_a_write_to_a_daimon_store_just_before_it_is_retired_is_carried(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """To Claude: a late write lands before the store's archive takes its lock, so the carry
+    copies it; after the archive, the store takes no write."""
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    client = build_fake_anthropic(make_fake_memory_store_handler(state := FakeMemoryStoreState()))
+    claude = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_ma2")
+    old = await selfhosted_store(
+        db_session_factory, tenant_id=tenant.id, agent_id=claude, scope=SHARED_SCOPE, create=True
+    )
+    assert old is not None
+    await old.create("/a.md", "one")
+    real_archive = selfhosted_memory.archive_store
+    late: list[str] = []
+
+    async def write_first(session: AsyncSession, **kwargs: Any) -> None:
+        if not late:
+            late.append("/late.md")
+            assert await old.create("/late.md", "late")
+        await real_archive(session, **kwargs)
+
+    monkeypatch.setattr(selfhosted_memory, "archive_store", write_first)
+    carried = await memory_carry.carry_memory(
+        client,
+        db_session_factory,
+        tenant_id=tenant.id,
+        old_ma_agent_id="sh_agent_1",
+        ma_agent_id="agent_ma2",
+        agent_name="analyst",
+    )
+
+    assert carried is not None and carried.shared == 2, carried
+    async with db_session_factory() as session:
+        shared = await bindings.get_memory_store_id(session, tenant_id=tenant.id, agent_id=claude)
+    assert shared is not None
+    assert {m["path"]: m["content"] for m in state.memories[shared]} == {
+        "/a.md": "one",
+        "/late.md": "late",
+    }
+    with pytest.raises(selfhosted_memory.MemoryWriteRefused):
+        await old.create("/after.md", "lost")
+
+
+async def test_a_write_to_an_anthropic_store_during_the_copy_is_carried(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """To self-hosted: a file written to the old store after it was listed is copied too."""
+    tenant_id, person = await _selfhosted_tenant(db_session)
+    client, _, seeded = await _memory_on_anthropic(
+        db_session, MARouter(), tenant_id, person, agent="sh_agent_1"
+    )  # its rows already moved to the new record, as a convert moves them first
+    real_create = memory_store.SelfHostedMemoryStore.create
+    late: list[str] = []
+
+    async def write_first(
+        self: memory_store.SelfHostedMemoryStore, path: str, content: str
+    ) -> bool:
+        if not late:
+            late.append(path)
+            await client.beta.memory_stores.memories.create(
+                seeded[SHARED_SCOPE], path="/late.md", content="late"
+            )
+        return await real_create(self, path, content)
+
+    monkeypatch.setattr(memory_store.SelfHostedMemoryStore, "create", write_first)
+    carried = await memory_carry.carry_memory(
+        client,
+        db_session_factory,
+        tenant_id=tenant_id,
+        old_ma_agent_id="agent_ma1",
+        ma_agent_id="sh_agent_1",
+        agent_name="analyst",
+    )
+
+    assert carried is not None
+    new = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="sh_agent_1")
+    store = await selfhosted_store(
+        db_session_factory, tenant_id=tenant_id, agent_id=new, scope=SHARED_SCOPE
+    )
+    assert store is not None
+    assert "/late.md" in await _contents(store), "the late file came along"
+
+
+@pytest.mark.parametrize("status", ["pending", "approved", "claimed"])
+@pytest.mark.parametrize("to_anthropic", [False, True])
+async def test_conversion_refuses_and_asks_to_retry_with_an_open_signed_approval(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    status: str,
+    to_anthropic: bool,
+) -> None:
+    tenant = await make_tenant(db_session)
+    principal = await make_platform_principal(
+        db_session, tenant=tenant, platform="discord", external_id="requester"
+    )
+    source = ma_agent(id="agent_ma1", name="analyst", tenant_id=tenant.id, system="Analyse.")
+    agent_id = source.id
+    if to_anthropic:
+        await db_session.commit()
+        agent = await SelfHostedAgents(db_session_factory).create(
+            owned_scope(tenant.id, None),
+            agent_spec("analyst"),
+            key="approval-test",
+        )
+        agent_id = agent.ref.id
+    record = proof_values(tenant.id, principal.account_id, principal.id)
+    record.update(
+        status=status, agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_id)
+    )
+    if status != "pending":
+        record.update(
+            card={"posted": True, "message_ids": ["card"]}, answered_at=record["created_at"]
+        )
+    if status == "claimed":
+        record.update(claimed_at=record["answered_at"])
+    await db_session.execute(insert(WriteProof.__table__).values(record))
+    await db_session.commit()
+    router = MARouter()
+    router.add_agent_list(source)
+
+    client = build_fake_anthropic(router.dispatch)
+    with pytest.raises(UserFacingError, match="still working.*Try again"):
+        if to_anthropic:
+            await convert_agent_to_anthropic(
+                client,
+                db_session_factory,
+                tenant_id=tenant.id,
+                name="analyst",
+                subject=Subject(is_admin=True),
+                public_url=None,
+            )
+        else:
+            await convert_agent_to_daimon(
+                client,
+                db_session_factory,
+                tenant_id=tenant.id,
+                name="analyst",
+                subject=Subject(is_admin=True),
+            )
+    assert (
+        await db_session.scalar(select(WriteProof.status).where(WriteProof.id == record["id"]))
+        == status
+    )

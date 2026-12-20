@@ -20,7 +20,7 @@ from daimon.core.ops_events import drain_ops_events
 from daimon.core.scope import DeploymentDefault
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.turn.outcomes import drain_outcomes
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
     # Typing only: the default CLI path never imports the neutral resource host.
@@ -204,13 +204,18 @@ class CliRuntime:
 
 
 @asynccontextmanager
-async def build_runtime(settings: Settings) -> AsyncIterator[CliRuntime]:
-    engine = build_engine(
-        str(settings.database.url),
-        pool_size=settings.database.pool_size,
-        max_overflow=settings.database.max_overflow,
-        pool_timeout=settings.database.pool_timeout,
-    )
+async def build_runtime(
+    settings: Settings, *, engine: AsyncEngine | None = None
+) -> AsyncIterator[CliRuntime]:
+    """The CLI runtime. A caller's own `engine` is used as given and left for it to dispose."""
+    own_engine = engine is None
+    if engine is None:
+        engine = build_engine(
+            str(settings.database.url),
+            pool_size=settings.database.pool_size,
+            max_overflow=settings.database.max_overflow,
+            pool_timeout=settings.database.pool_timeout,
+        )
     sessionmaker = build_session_factory(
         engine,
         crypto_keys=tuple(k.get_secret_value() for k in settings.crypto.keys),
@@ -241,4 +246,5 @@ async def build_runtime(settings: Settings) -> AsyncIterator[CliRuntime]:
         finally:
             await drain_outcomes()
             await drain_ops_events()
-            await engine.dispose()
+            if own_engine:
+                await engine.dispose()

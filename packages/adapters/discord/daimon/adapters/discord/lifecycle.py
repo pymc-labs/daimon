@@ -1267,7 +1267,10 @@ class DiscordTurnLifecycle(OutputGate):
         if self._provider_draft is not None or isinstance(t, ProviderUsageTotals):
             # Compatibility counters never become an MA meter: priced from the observations.
             cost = LATE_TURN_COSTS.turn_debit(t, markup=self._markup, show=self._show_late_debit)
-            self._state = dataclasses.replace(self._state, cost_str=format_cost(cost))
+            estimated = LATE_TURN_COSTS.estimated(t)
+            self._state = dataclasses.replace(
+                self._state, cost_str=format_cost(cost, estimated=estimated)
+            )
             return
         cost = cost_of_totals(
             state.usage_totals,
@@ -1723,12 +1726,14 @@ class DiscordTurnLifecycle(OutputGate):
 
         log.info("turn.terminal_success")
 
-    async def _show_late_debit(self, debit: float) -> bool:
+    async def _show_late_debit(self, debit: float, *, estimated: bool = False) -> bool:
         """Edit a debit priced after the turn ended into the summary the turn posted."""
         message = self._summary_ref or self._summary_card
         if message is None or self._summary is None or self._thread_stopped():
             return False
-        self._state = dataclasses.replace(self._state, cost_str=format_cost(debit))
+        self._state = dataclasses.replace(
+            self._state, cost_str=format_cost(debit, estimated=estimated)
+        )
         await self._apply_balance()
         summary = summary_line(to_embed_data(self._state, now=self._terminal_at))
         if summary is None:

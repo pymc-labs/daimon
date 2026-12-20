@@ -21,8 +21,10 @@ from mux.contracts.resources import ProviderBinding
 from mux.state.store import binding_slot
 from mux.state.usage_ledger import AppliedUsage, OutboxRow
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import case, func, select, tuple_
+from sqlalchemy import Select, case, column, func, select, tuple_
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import InstrumentedAttribute
 from sqlalchemy.sql.elements import ColumnElement
 
 
@@ -265,6 +267,8 @@ class TurnUsageRow(BaseModel):
     cost_usd: Decimal | None
     unpriced_calls: int | None
     billing_posture: str | None
+    estimated_calls: int
+    capped_calls: int
 
 
 class ChannelUsageRow(BaseModel):
@@ -282,6 +286,52 @@ class ChannelUsageRow(BaseModel):
     cost_usd: Decimal | None
     known_cost_usd: Decimal
     unpriced_calls: int
+    estimated_calls: int
+    capped_calls: int
+
+
+def marked_calls(mark: InstrumentedAttribute[bool]) -> ColumnElement[int]:
+    """The turn's requests with `mark`: billed at an estimate until reported
+    (`UsageEvent.estimated`), or at their bound (`UsageEvent.capped`)."""
+    return _over_requests(func.count()).where(mark).scalar_subquery()
+
+
+def turn_cost() -> ColumnElement[Decimal | None]:
+    """The turn's cost: its requests' settled costs once each has one, so a request read
+    after the turn ended corrects it in any process; the cost stored at its end otherwise."""
+    settled = (
+        _over_requests(func.sum(UsageEvent.settled_usd))
+        .having(
+            func.count(UsageEvent.settled_usd) == func.jsonb_array_length(TurnOutcome.usage_refs)
+        )
+        .scalar_subquery()
+    )
+    return func.coalesce(settled, TurnOutcome.cost_usd)
+
+
+def turn_unpriced() -> ColumnElement[int | None]:
+    """The turn's unpriced requests: none once `turn_cost` prices each from its usage."""
+    return case((turn_cost().is_not(None), 0), else_=TurnOutcome.unpriced_calls)
+
+
+def _over_requests[T](value: ColumnElement[T]) -> Select[tuple[T]]:
+    """`value` over the outer turn's usage rows, one per request it made."""
+    ref = (
+        func.jsonb_array_elements(TurnOutcome.usage_refs)
+        .table_valued(column("value", JSONB))
+        .alias("ref")
+    )
+    return (
+        select(value)
+        .select_from(ref)
+        .join(
+            UsageEvent,
+            (UsageEvent.managed_session_id == ref.c.value["session_id"].astext)
+            & (UsageEvent.event_id == ref.c.value["event_id"].astext),
+        )
+        .where(UsageEvent.tenant_id == TurnOutcome.tenant_id)
+        .correlate(TurnOutcome)
+    )
 
 
 def _filters(
@@ -327,9 +377,15 @@ async def list_turn_usage(
     those that recorded a cost."""
     if not 1 <= limit <= 1000:
         raise ValueError("limit must be between 1 and 1000")
-    extra = [TurnOutcome.cost_usd.is_not(None)] if priced_only else []
+    extra = [turn_cost().is_not(None)] if priced_only else []
     stmt = (
-        select(TurnOutcome.__table__)
+        select(
+            *(c for c in TurnOutcome.__table__.c if c.name not in ("cost_usd", "unpriced_calls")),
+            turn_cost().label("cost_usd"),
+            turn_unpriced().label("unpriced_calls"),
+            marked_calls(UsageEvent.estimated).label("estimated_calls"),
+            marked_calls(UsageEvent.capped).label("capped_calls"),
+        )
         .where(*_filters(tenant_id, since, channel_id, origin, account_id=account_id), *extra)
         .order_by(TurnOutcome.started_at.desc(), TurnOutcome.id)
         .limit(limit)
@@ -351,8 +407,8 @@ async def usage_by_channel(
     # Workflow turns are stored as `routine`: group by channel only and name the origin after.
     keys = (TurnOutcome.platform, TurnOutcome.channel_id)
     keys += () if origin == WORKFLOW else (TurnOutcome.origin,)
-    known_cost = func.coalesce(func.sum(TurnOutcome.cost_usd), 0)
-    unknown_cost = func.count().filter(TurnOutcome.cost_usd.is_(None))
+    known_cost = func.coalesce(func.sum(turn_cost()), 0)
+    unknown_cost = func.count().filter(turn_cost().is_(None))
     stmt = (
         select(
             *keys,
@@ -369,7 +425,9 @@ async def usage_by_channel(
             func.coalesce(func.sum(TurnOutcome.model_calls), 0).label("model_calls"),
             case((unknown_cost > 0, None), else_=known_cost).label("cost_usd"),
             known_cost.label("known_cost_usd"),
-            func.coalesce(func.sum(TurnOutcome.unpriced_calls), 0).label("unpriced_calls"),
+            func.coalesce(func.sum(turn_unpriced()), 0).label("unpriced_calls"),
+            func.coalesce(func.sum(marked_calls(UsageEvent.estimated)), 0).label("estimated_calls"),
+            func.coalesce(func.sum(marked_calls(UsageEvent.capped)), 0).label("capped_calls"),
         )
         .where(*_filters(tenant_id, since, channel_id, origin, until=until))
         .group_by(*keys)

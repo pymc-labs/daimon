@@ -10,7 +10,7 @@ import re
 import tarfile
 import uuid
 from collections.abc import AsyncIterator, Callable
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
@@ -19,12 +19,8 @@ import httpx
 import pytest
 from anthropic import AsyncAnthropic
 from anthropic.types import MessageParam, ToolResultBlockParam
-from daimon.core._models import EvalRun
-from daimon.core.config import (
-    McpSettings,
-    SelfhostedBillingSettings,
-    SelfhostedModelPrice,
-)
+from daimon.core._models import EvalRun, SelfHostedEnvironmentRecord
+from daimon.core.config import McpSettings
 from daimon.core.confirmation import ConfirmationPrompt
 from daimon.core.evals import spend
 from daimon.core.evals.access import Subject, WorkspaceRole
@@ -32,7 +28,7 @@ from daimon.core.evals.chat.cards import EvalCardNotice, pending_cards, press_ev
 from daimon.core.evals.chat.events import ChatLog
 from daimon.core.evals.chat.script import ScriptPlayer
 from daimon.core.evals.chat.surface import EvalSurfaceLifecycle
-from daimon.core.evals.eval_tenant import eval_tenant
+from daimon.core.evals.eval_tenant import EVAL_TENANT_ID, eval_tenant
 from daimon.core.evals.format import (
     Arm,
     JsonObject,
@@ -82,6 +78,7 @@ from daimon.testing.eval_world import eval_case
 from daimon.testing.factories import make_ledger_entry, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.settings_mock import bare_settings
+from daimon.testing.turn_fakes import read_running_origin
 from mux.drivers.gemini.flash import FLASH_PRIMARY
 from mux.profiles.openai import LUNA_MODEL
 from mux.testing.drivers.anthropic.ma import (
@@ -96,7 +93,9 @@ from mux.testing.drivers.anthropic.ma_models import DEFAULT_MODEL_ID, ma_session
 from mux.testing.drivers.gemini.fake import FakeTransport as GeminiFake
 from mux.testing.fake_model_server import FakeModelServer
 from mux.testing.fake_model_server.script import call_tool, say
+from mux.testing.isolated_sdk import build_async_anthropic
 from pydantic_core import to_jsonable_python
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .test_sandbox import fixture_ca
@@ -265,7 +264,7 @@ class SpendingTurns:
     async def turn(self, request: TurnRequest) -> None:
         request.meter.live = lambda: Usage(cost_usd=1000.0)
         try:
-            await asyncio.wait_for(request.cancel.wait(), 10)
+            await request.cancel.wait()
         finally:
             request.meter.settle()
 
@@ -274,14 +273,24 @@ class SpendingTurns:
 
 
 async def test_cap_when_a_running_turn_passes_it_then_the_item_and_run_stop_mid_turn(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+    db_committing_engine: AsyncEngine, db_clean: None, tmp_path: Path
 ) -> None:
-    runs, alex, run_id, _ = await _start(db_session, db_session_factory, repeats=1)
-    world = FakeWorld(db_session_factory, None, tmp_path)
-    await run_next(ItemDeps(db_session_factory, SpendingTurns(), world, poll_s=0.01))
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions() as session:
+        runs, alex, run_id, _ = await _start(session, sessions, repeats=1, commit=True)
+    world = FakeWorld(sessions, None, tmp_path)
+    # The watcher and turn use separate connections, and the turn waits for the watcher's stop.
+    async with asyncio.timeout(10):
+        item = await run_next(ItemDeps(sessions, SpendingTurns(), world, poll_s=0))
+
+    assert item and not isinstance(item, bool)
+    assert item.status == "cancelled"
+    assert item.error is None
     run = await runs.status(alex, run_id)
-    assert isinstance(run, Run) and run.status in ("partial", "failed"), run.status
-    assert run.spend and run.spend.total_usd and run.spend.total_usd >= 1000, run.spend
+    assert isinstance(run, Run)
+    assert run.status == "partial"
+    assert run.spend is not None
+    assert run.spend.total_usd == 1000.0
 
 
 async def test_update_run_when_another_worker_settled_since_the_read_then_no_spend_is_lost(
@@ -440,11 +449,49 @@ def _mcp_service(world: FakeWorld) -> McpService:
 
 
 async def test_production_port_when_item_runs_then_fork_pod_turn_and_files_reach_the_chat(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+    db_committing_engine: AsyncEngine, db_clean: None, tmp_path: Path
 ) -> None:
-    runs, alex, run_id, _ = await _start(db_session, db_session_factory, repeats=1)
+    db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with db_session_factory() as db_session:
+        runs, alex, run_id, _ = await _start(db_session, db_session_factory, repeats=1, commit=True)
     created: list[dict[str, Any]] = []
-    anthropic = build_fake_anthropic(_provider(alex.tenant_id, created).dispatch)
+    observed: list[tuple[str | None, str | None, int | None]] = []
+    provider = _provider(alex.tenant_id, created)
+
+    async def transport(request: httpx.Request) -> httpx.Response:
+        if (
+            request.method == "POST"
+            and request.url.path.endswith("/events")
+            and any(
+                event["type"] == "user.message" for event in json.loads(request.content)["events"]
+            )
+        ):
+            origin = await read_running_origin(db_session_factory, EVAL_TENANT_ID, "web")
+            async with db_session_factory() as evidence_db:
+                assert (
+                    await evidence_db.scalar(
+                        text(
+                            "SELECT direct_mention_user_id IS NULL AND door_release_evidence IS NULL "
+                            "FROM turn_origins WHERE id = :id"
+                        ),
+                        {"id": origin.id},
+                    )
+                    is True
+                )
+            observed.append(
+                (
+                    origin.direct_mention_message_id,
+                    origin.lease_holder,
+                    origin.door_release_revision,
+                )
+            )
+        return provider.dispatch(request)
+
+    anthropic = build_async_anthropic(
+        api_key="offline",
+        base_url="https://provider.invalid",
+        transport=httpx.MockTransport(transport),
+    )
     turn_deps = plain_turn_deps(anthropic, db_session_factory, defaults_root=tmp_path)
     world, pods = FakeWorld(db_session_factory, None, tmp_path), FakePods()
     settings = PodSettings(runtime=pods, image="sandbox@sha256:0", ca=fixture_ca(),
@@ -455,6 +502,7 @@ async def test_production_port_when_item_runs_then_fork_pod_turn_and_files_reach
     item = await run_next(deps)
     assert item and not isinstance(item, bool), "the queued item runs"
     assert item.status == "done", item.error
+    assert observed == [(None, None, None)], "a simulated conversation carries no gateway evidence"
     eval_id = str(await eval_tenant(db_session_factory))
     fork, tag = (next(c for c in created if c["kind"] == k) for k in ("agents", "update"))
     assert fork["metadata"]["daimon_tenant"] == eval_id, "the fork lives in the eval tenant"
@@ -730,6 +778,10 @@ class FakeHarness:
         assert request.url.host == "10.0.0.5" and request.url.port == 8088, request.url
         assert request.headers["authorization"].startswith("Bearer "), "the item's token"
         session = request.url.params["session_id"]
+        if request.url.path == "/v0/healthz":
+            return httpx.Response(
+                200, json={"ok": True, "protocol": "daimon-harness/0", "version": "test"}
+            )
         if request.method == "GET":
             after = int(request.url.params.get("replay_after_seq",
                                                request.url.params.get("after_seq", "0")))  # fmt: skip
@@ -760,15 +812,54 @@ class FakeHarness:
         return httpx.Response(200, json={"accepted": True})
 
 
+async def _offer_harness_model(sessions: async_sessionmaker[AsyncSession]) -> None:
+    """The eval workspace's self-hosted catalog offers `harness-model`, as a refresh stores it."""
+    from daimon.core.selfhosted_models import catalog_row
+    from daimon.core.stores import selfhosted_catalog
+    from daimon.core.stores.domain import SelfHostedSetupRow
+    from mux.drivers.selfhosted.wire import ModelEntry
+
+    tenant_id, environment_id = await eval_tenant(sessions), "sh_env_eval_offer"
+    entry = ModelEntry.model_validate({
+        "id": "harness-model", "provider": "test", "name": "Harness model", "supports": ["tools"],
+        "price": {"input": "2", "output": "10", "cache_read": "1", "source": "table",
+                  "as_of": "2026-01-01T00:00:00Z"},
+    })  # fmt: skip
+    async with sessions() as db, db.begin():
+        db.add(SelfHostedEnvironmentRecord(id=environment_id, tenant_id=tenant_id, name="offer",
+                                           spec={"name": "offer", "execution": "self_hosted"}))  # fmt: skip
+        await db.flush()
+        await selfhosted_catalog.upsert_setup(db, SelfHostedSetupRow(
+            tenant_id=tenant_id, environment_id=environment_id, agent_id="sh_agent_eval_offer",
+            harness_origin="https://harness.example", auth_ref="DAIMON_SELFHOSTED__HARNESS_TOKEN_EVAL",
+            default_model="harness-model",
+        ))  # fmt: skip
+        await selfhosted_catalog.replace_models(db, tenant_id=tenant_id, environment_id=environment_id,
+                                                rows=[catalog_row(entry, tenant_id=tenant_id,
+                                                                  environment_id=environment_id,
+                                                                  now=datetime.now(UTC))])  # fmt: skip
+
+
+async def test_harness_price_when_offered_then_admitted_today_so_rows_keep_their_cost(
+    db_committing_engine: AsyncEngine, db_clean: None,
+) -> None:  # fmt: skip
+    from daimon.core.evals.runner.harness import harness_price
+
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    await _offer_harness_model(sessions)
+    async with sessions() as db:
+        price = await harness_price(db, await eval_tenant(sessions), "harness-model", settings=None)
+    assert price is not None and price.admitted_on == datetime.now(UTC).date(), (
+        "settled usage rows record their cost only for an admitted price"
+    )
+
+
 async def test_production_port_when_harness_item_runs_then_its_pod_harness_and_tools_answer(
     db_committing_engine: AsyncEngine, db_clean: None, tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
-    monkeypatch.setenv("DAIMON_SELFHOSTED__ADMISSION_ENABLED", "true")
-    prices = SelfhostedBillingSettings(models={"harness-model": [SelfhostedModelPrice(
-        effective_from=date(2026, 1, 1), input="2", output="10", cache_read="1")]})  # fmt: skip
-    monkeypatch.setenv("DAIMON_BILLING__SELFHOSTED", prices.model_dump_json())
     db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    await _offer_harness_model(db_session_factory)
     async with db_session_factory() as db_session:
         runs, alex, run_id, _ = await _start(
             db_session, db_session_factory, repeats=1, commit=True,

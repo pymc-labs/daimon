@@ -50,8 +50,11 @@ from daimon_door import (
     key_id,
     read_document,
     request_method,
+    strict_json,
+    validate_tools,
     write_result,
 )
+from daimon_door import digest as receiver_digest
 from hypothesis import assume, example, given
 from hypothesis import strategies as st
 
@@ -114,6 +117,11 @@ def b64(raw: bytes) -> str:
 
 def digest(text: str) -> str:
     return b64(hashlib.sha256(text.encode()).digest())
+
+
+@pytest.mark.parametrize("text", ["", " ", " a\n", "é", "e\u0301", "雪", "\t{}\r\n"])
+def test_public_digest_hashes_exact_utf8_bytes(text: str) -> None:
+    assert receiver_digest(text) == b64(hashlib.sha256(text.encode("utf-8")).digest())
 
 
 def door(
@@ -920,6 +928,10 @@ VALID_TOOLS = {
 def test_tool_registration_preserves_exact_kinds_in_an_immutable_table(
     tools: tuple[tuple[str, str], ...],
 ) -> None:
+    declared = validate_tools(tools)
+    assert list(declared.items()) == list(tools), "the public validator keeps declaration order"
+    with pytest.raises(TypeError):
+        declared["other"] = "read"
     for _ in range(2):
         built = Door(
             NAME, [KEY.public_key()], workspace=WORKSPACE, spent=MemorySpentIds(), tools=tools
@@ -956,6 +968,8 @@ INVALID_TOOLS: dict[str, object] = {
 
 @pytest.mark.parametrize("tools", INVALID_TOOLS.values(), ids=INVALID_TOOLS.keys())
 def test_invalid_tool_registration_is_refused_before_serving(tools: object) -> None:
+    with pytest.raises(ValueError):
+        validate_tools(tools)
     with pytest.raises(ValueError):
         Door(NAME, [KEY.public_key()], workspace=WORKSPACE, spent=MemorySpentIds(), tools=tools)
 
@@ -2073,6 +2087,9 @@ def test_each_signed_json_value_has_one_meaning(location: str, members: str) -> 
     surrogate can only be an extra member there, so it is sent only where an object's members
     are free: a Space's settings, the approved arguments and the erasure body."""
     valid = {"header": f'"k":"{KID}"', "claims": '"k":"t"'}.get(location, '"k":1')
+    assert strict_json("{" + valid + "}") is not None
+    with pytest.raises(ValueError):
+        strict_json("{" + members + "}")
     run(_send_with(location, valid))
     assert sent(_send_with(location, members)) == SIGNED_AT[location]
 

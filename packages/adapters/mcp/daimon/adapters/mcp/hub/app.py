@@ -17,6 +17,7 @@ from collections.abc import AsyncIterator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
+import httpx
 import structlog
 from cryptography.fernet import MultiFernet
 from daimon.adapters.mcp.hub.connections import (
@@ -25,6 +26,17 @@ from daimon.adapters.mcp.hub.connections import (
 from daimon.adapters.mcp.hub.connections import ConnectionsHub, register_connection_tools
 from daimon.adapters.mcp.hub.discord_provider import DaimonDiscordProvider
 from daimon.adapters.mcp.hub.identity import HUB_AUTH_STATE_KEY, HubIdentity, HubIdentityMiddleware
+from daimon.adapters.mcp.hub.personal import (
+    BindableHubOAuthProxy,
+    HubPlatform,
+    PersonalBinding,
+    PersonalOAuth,
+    PersonalProvider,
+    PersonalResource,
+    Sessions,
+    configured_root,
+    personal_resource,
+)
 from daimon.adapters.mcp.hub.slack_provider import SlackHubProvider
 from daimon.adapters.mcp.hub.storage import asyncpg_dsn, build_hub_kv_base, hub_kv_for
 from daimon.adapters.mcp.middleware.ma_errors import MaErrorMiddleware
@@ -38,11 +50,14 @@ from daimon.core.errors import BootstrapError
 from daimon.core.features.deployment import in_workspace
 from daimon.core.features.registry import FEATURES
 from daimon.core.stores.domain import Platform
+from daimon_door import digest
 from fastmcp import FastMCP
 from fastmcp.server.auth.auth import AuthProvider
+from fastmcp.server.auth.oauth_proxy import OAuthProxy
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import Tool
 from key_value.aio.protocols import AsyncKeyValue
+from key_value.aio.wrappers.prefix_collections import PrefixCollectionsWrapper
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 from starlette.routing import Mount
@@ -101,49 +116,124 @@ def build_hub_app(
     return mcp
 
 
+def _platform_provider(
+    *,
+    settings: Settings,
+    sessionmaker: Sessions,
+    storage: AsyncKeyValue,
+    signing_key: bytes,
+    app_root_url: str,
+    platform: HubPlatform,
+    http_client: httpx.AsyncClient | None = None,
+) -> BindableHubOAuthProxy:
+    hub = settings.hub
+    if platform == "slack":
+        provider_type = SlackHubProvider
+        client_id, secret = hub.slack_client_id, hub.slack_client_secret
+    else:
+        provider_type = DaimonDiscordProvider
+        client_id, secret = hub.discord_client_id, hub.discord_client_secret
+    if client_id is None or secret is None:
+        raise RuntimeError("personal OAuth assembly mismatch")
+    return provider_type(
+        client_id=client_id,
+        client_secret=secret.get_secret_value(),
+        base_url=f"{app_root_url}/{platform}",
+        session_factory=sessionmaker,
+        client_storage=storage,
+        jwt_signing_key=signing_key,
+        allowed_client_redirect_uris=hub.allowed_client_redirect_uris,
+        http_client=http_client,
+    )
+
+
 def _providers(
     *,
     settings: Settings,
-    sessionmaker: async_sessionmaker[AsyncSession],
+    sessionmaker: Sessions,
     hub_kv: AsyncKeyValue,
     signing_key: bytes,
     app_root_url: str,
 ) -> list[tuple[Platform, AuthProvider]]:
-    out: list[tuple[Platform, AuthProvider]] = []
-    hub = settings.hub
-    if hub.slack_configured:
-        assert hub.slack_client_id is not None and hub.slack_client_secret is not None
-        out.append(
-            (
-                "slack",
-                SlackHubProvider(
-                    client_id=hub.slack_client_id,
-                    client_secret=hub.slack_client_secret.get_secret_value(),
-                    base_url=f"{app_root_url}/slack",
-                    session_factory=sessionmaker,
-                    client_storage=hub_kv_for(hub_kv, platform="slack"),
-                    jwt_signing_key=signing_key,
-                    allowed_client_redirect_uris=hub.allowed_client_redirect_uris,
-                ),
-            )
+    configured: tuple[tuple[HubPlatform, bool], ...] = (
+        ("slack", settings.hub.slack_configured),
+        ("discord", settings.hub.discord_configured),
+    )
+    return [
+        (
+            platform,
+            _platform_provider(
+                settings=settings,
+                sessionmaker=sessionmaker,
+                storage=hub_kv_for(hub_kv, platform=platform),
+                signing_key=signing_key,
+                app_root_url=app_root_url,
+                platform=platform,
+            ),
         )
-    if hub.discord_configured:
-        assert hub.discord_client_id is not None and hub.discord_client_secret is not None
-        out.append(
-            (
-                "discord",
-                DaimonDiscordProvider(
-                    client_id=hub.discord_client_id,
-                    client_secret=hub.discord_client_secret.get_secret_value(),
-                    base_url=f"{app_root_url}/discord",
-                    session_factory=sessionmaker,
-                    client_storage=hub_kv_for(hub_kv, platform="discord"),
-                    jwt_signing_key=signing_key,
-                    allowed_client_redirect_uris=hub.allowed_client_redirect_uris,
-                ),
-            )
+        for platform, enabled in configured
+        if enabled
+    ]
+
+
+def build_personal_oauth(
+    *,
+    settings: Settings,
+    sessionmaker: Sessions,
+    hub_kv: AsyncKeyValue,
+    signing_key: bytes,
+    app_root_url: str,
+    platform: HubPlatform,
+    ordinary: OAuthProxy,
+    http_client: httpx.AsyncClient,
+    resources: Sequence[PersonalResource],
+) -> PersonalOAuth:
+    root = configured_root(app_root_url, platform)
+    ordinary.get_routes(mcp_path=HUB_MCP_PATH)
+    if (
+        ordinary.jwt_issuer.issuer != f"{root}/{platform}"
+        or ordinary.jwt_issuer.audience != f"{root}/{platform}{HUB_MCP_PATH}"
+    ):
+        raise RuntimeError("personal OAuth assembly mismatch")
+
+    seen: set[str] = set()
+    for resource in resources:
+        if resource != personal_resource(root, platform, resource.workspace_id, resource.server):
+            raise ValueError("invalid personal resource")
+        if resource.url in seen:
+            raise ValueError("duplicate personal resource")
+        seen.add(resource.url)
+
+    providers: list[PersonalProvider] = []
+    for resource in resources:
+        storage = PrefixCollectionsWrapper(
+            hub_kv_for(hub_kv, platform=platform), prefix=digest(resource.url)
         )
-    return out
+        proxy = _platform_provider(
+            settings=settings,
+            sessionmaker=sessionmaker,
+            storage=storage,
+            signing_key=signing_key,
+            app_root_url=root,
+            platform=platform,
+            http_client=http_client,
+        )
+        proxy.bind_personal(PersonalBinding(resource, ordinary, sessionmaker))
+        routes = proxy.get_routes(mcp_path=resource.mcp_path)
+        discovery = proxy.get_well_known_routes(mcp_path=resource.mcp_path)
+        if (
+            proxy.jwt_issuer.audience != resource.url
+            or proxy.jwt_issuer.issuer != ordinary.jwt_issuer.issuer
+        ):
+            raise RuntimeError("personal OAuth assembly mismatch")
+        routes = [route for route in routes if not route.path.startswith("/.well-known/")]
+        routes.extend(
+            route
+            for route in discovery
+            if route.path.startswith("/.well-known/oauth-protected-resource")
+        )
+        providers.append(PersonalProvider(resource, proxy, storage, tuple(routes)))
+    return PersonalOAuth(platform=platform, ordinary=ordinary, providers=providers)
 
 
 def mount_hub_apps(

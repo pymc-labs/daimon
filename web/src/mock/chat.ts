@@ -325,9 +325,9 @@ function continuation(pid: string, sid: string, card: Card, a: CardAnswer) {
 
 let chatPick: string | null = null
 const CHAT_MODELS = [
-  { value: "anthropic:claude-haiku-5-5", label: "Claude Haiku 5.5", price: "$1 / $5", provider: "anthropic" },
-  { value: "anthropic:claude-sonnet-5-5", label: "Claude Sonnet 5.5", price: "$3 / $15", provider: "anthropic" },
-  { value: "openai:gpt-6-luna", label: "GPT-6 Luna", price: "$2 / $10", provider: "openai" },
+  { value: "anthropic:claude-haiku-5-5", label: "Claude Haiku 5.5", price: "$1 / $5", provider: "anthropic", group: "Anthropic" },
+  { value: "anthropic:claude-sonnet-5-5", label: "Claude Sonnet 5.5", price: "$3 / $15", provider: "anthropic", group: "Anthropic" },
+  { value: "openai:gpt-6-luna", label: "GPT-6 Luna", price: "$2 / $10", provider: "openai", group: "OpenAI" },
 ]
 
 export const chatHandlers: HttpHandler[] = [

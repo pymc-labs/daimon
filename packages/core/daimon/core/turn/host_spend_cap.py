@@ -1,13 +1,16 @@
 """The host-side spend cap of a turn, for a profile with no native session spend control.
 
-OpenAI answers `spend_control` with HTTP 400 on this project and Gemini has none, so
-the limit a row carries (`spend_limit_usd_cents`) is enforced here: the turn's priced
-usage is polled while it streams and the turn is cancelled once it passes the limit.
+OpenAI answers `spend_control` with HTTP 400 on this project and Gemini and the
+self-hosted harness have none, so the limit a row or setup carries is enforced here:
+the turn's priced usage is polled while it streams and the turn is cancelled once it
+passes the limit.
 
 Usage is priced at the tariff without cache writes: the meter reports none, so such a
 turn counts as writing nothing to the cache (`pricing.unreported_cache_writes`, an
 estimate that never exceeds what the counts prove). Container time is not counted; the
-cap bounds tokens.
+cap bounds tokens. A self-hosted request counts as `selfhosted_usage.billable_price`
+bills it, its infrastructure cost included; elsewhere a request the tariff cannot price
+(a cache write with no listed rate) stays unpriced.
 
 Past a tariff's priced input limit with no sourced long-context rate, the usage is
 counted at the base rate: a lower bound, so the cap still fires.
@@ -52,42 +55,64 @@ def priced_cents(
     names no model: `provider` and the price's model stand for the admitted one. Usage
     past the priced input limit with no long-context rate counts at the base rate.
     """
-    floor = (
-        replace(price, max_priced_input_tokens=None, long_context_multipliers=None)
-        if price.max_priced_input_tokens is not None and price.long_context_multipliers is None
-        else None
-    )
+    total = Decimal(0)
+    for each in _latest(observations).values():
+        cents = _cents(each, price, provider)
+        if cents is None:
+            return None
+        total += cents
+    return total
+
+
+def _latest(observations: Iterable[UsageObservation]) -> dict[str, UsageObservation]:
+    """The newest revision of each observation, by id."""
     latest: dict[str, UsageObservation] = {}
     for each in observations:
         held = latest.get(each.id)
         if held is None or each.revision > held.revision:
             latest[each.id] = each
-    total = Decimal(0)
-    for each in latest.values():
-        if each.completeness == "unknown":
-            return None
-        # The meter names no model; the admitted one is the model of the turn.
-        counted = each.model_copy(
-            update={
-                "model": ModelRef(provider=provider, id=price.model),
-                **({"completeness": "measured"} if each.completeness == "partial" else {}),
-            }
-        )
-        cost = provider_cost_of(counted, price, infrastructure_usd=Decimal(0))
-        if cost is None and floor is not None:
-            cost = provider_cost_of(counted, floor, infrastructure_usd=Decimal(0))
-            if cost is not None:
-                log.warning("turn.spend_priced_at_base_rate", model=price.model)
-        if cost is None:
-            return None
-        total += cost
-    return total * 100
+    return latest
+
+
+def _cents(
+    each: UsageObservation,
+    price: ProviderPrice,
+    provider: Provider,
+    infrastructure_usd: Decimal = Decimal(0),
+) -> Decimal | None:
+    """One observation's cost in US cents, as `priced_cents` counts it; None if unpriceable."""
+    from daimon.core.selfhosted_usage import billable_price
+
+    if each.completeness == "unknown":
+        return None
+    # The meter names no model; the admitted one is the model of the turn.
+    counted = each.model_copy(
+        update={
+            "model": ModelRef(provider=provider, id=price.model),
+            **({"completeness": "measured"} if each.completeness == "partial" else {}),
+        }
+    )
+    billable = billable_price(counted, price) if provider == "selfhosted" else price
+    if billable is None:
+        return None
+    cost = provider_cost_of(counted, billable, infrastructure_usd=infrastructure_usd)
+    tiered = price.max_priced_input_tokens is not None
+    if cost is None and tiered and price.long_context_multipliers is None:
+        floor = replace(billable, max_priced_input_tokens=None)
+        cost = provider_cost_of(counted, floor, infrastructure_usd=infrastructure_usd)
+        if cost is not None:
+            log.warning("turn.spend_priced_at_base_rate", model=price.model)
+    return None if cost is None else cost * 100
 
 
 class SpendGuard:
     """Says when a turn's priced usage passes `limit_cents`, asking the meter at most every
-    `interval_s`. A meter that cannot be read or priced keeps the last known total and
-    warns; it never ends a turn on its own."""
+    `interval_s`. A meter that cannot be read keeps the last known total and warns; it
+    never ends a turn on its own. A request that cannot be priced keeps its last known
+    cost (none at first) and warns, while the others count on. A request started but not
+    yet measured, or stopped before it was, is held at the dearest one measured so far,
+    without a warning, so requests running side by side stop the turn before they all
+    land. `infrastructure_usd` is counted once per request, as it is billed."""
 
     def __init__(
         self,
@@ -96,6 +121,7 @@ class SpendGuard:
         price: ProviderPrice,
         notify: Callable[[], Awaitable[None]],
         provider: Provider = PERSISTENT_WORKSPACE.provider,
+        infrastructure_usd: Decimal = Decimal(0),
         clock: Callable[[], float] = time.monotonic,
         interval_s: float = POLL_INTERVAL_S,
     ) -> None:
@@ -103,20 +129,36 @@ class SpendGuard:
             raise ValueError("a spend limit must be positive")
         self._limit, self._price, self.notify = Decimal(limit_cents), price, notify
         self._provider: Provider = provider
+        self._infrastructure = infrastructure_usd
         self._clock, self._interval = clock, interval_s
         self._next = float("-inf")
-        self._spent, self._misses = Decimal(0), 0
+        self._spent, self._held, self._misses = Decimal(0), Decimal(0), 0
+        self._counted: dict[str, Decimal] = {}
 
     async def exceeded(self, read: Callable[[], Awaitable[Iterable[UsageObservation]]]) -> bool:
         now = self._clock()
         if now < self._next:
             return False
         self._next = now + self._interval
-        spent = priced_cents(await read(), self._price, self._provider)
-        if spent is None:
+        unpriced, started = 0, 0
+        for key, each in _latest(await read()).items():
+            if each.completeness == "unknown":
+                started += key not in self._counted
+                continue
+            try:
+                cents = _cents(each, self._price, self._provider, self._infrastructure)
+            except (ValueError, ArithmeticError):
+                cents = None  # e.g. a cache write the tariff does not price
+            if cents is None:
+                unpriced += 1
+            else:
+                self._counted[key] = max(self._counted.get(key, Decimal(0)), cents)
+        self._spent = max(self._spent, sum(self._counted.values(), Decimal(0)))
+        self._held = started * max(self._counted.values(), default=Decimal(0))
+        if unpriced:
             return self._missed("unpriced")
-        self._spent, self._misses = max(self._spent, spent), 0
-        return self._spent > self._limit
+        self._misses = 0
+        return self._spent + self._held > self._limit
 
     def unread(self, error: Exception) -> bool:
         """The meter could not be read: keep the last known total."""
@@ -130,7 +172,7 @@ class SpendGuard:
             misses=self._misses,
             spent_cents=str(self._spent),
         )
-        return self._spent > self._limit
+        return self._spent + self._held > self._limit
 
 
 def spend_cap_notifier(request: ProviderPreparationRequest) -> Callable[[], Awaitable[None]]:

@@ -36,6 +36,7 @@ from daimon.core.handoff_context import TranscriptTurn, render_previous_session
 from daimon.core.ma import interrupt_orphaned_session
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.mcp_identity import DmRoutineRelay
+from daimon.core.media.files import WorkspaceFile
 from daimon.core.media.video import VideoAttachment
 from daimon.core.membership_subject import resolve_subject
 from daimon.core.mux_backend import resource_scope
@@ -45,7 +46,7 @@ from daimon.core.permissions import dm_source_limited, limited_among, limited_id
 from daimon.core.platform_words import words_for
 from daimon.core.routine_sandbox import RoutineSandbox
 from daimon.core.scope import ChannelScopeRef
-from daimon.core.session_fence_retry import FenceUnavailable, retry_fences, try_fence
+from daimon.core.session_fence_retry import FenceUnavailable, retry_fences, try_fence_or_busy
 from daimon.core.setup_conversations import BoundAgentUnavailable
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.direct_messages import (
@@ -96,6 +97,7 @@ from daimon.core.turn.unattended import dm_routine_sandbox, is_provider_turn
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.turn_origin import render_turn_origin, turn_origin
 from mux.profiles import MANAGED_AGENTS
+from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
@@ -137,7 +139,7 @@ class DirectMessageReply:
     """Text and the exact agent authority used for this private model turn.
 
     ``outputs`` is the session whose saved files the adapter delivers after
-    the answer; None when the turn has none (self-hosted). A reply under way
+    the answer; None when the turn has none. A reply under way
     carries the claimed ``conversation``, so a later claim stops its output;
     a finished reply's has its claim released.
     """
@@ -897,6 +899,7 @@ async def _run_admitted_dm_turn(
     platform_message_id: str | None = None,
     image_blocks: Sequence[BetaManagedAgentsImageBlockParam] | None = None,
     video_attachments: Sequence[VideoAttachment] = (),
+    workspace_files: Sequence[WorkspaceFile] = (),
     reseed_prompt: Callable[[], Awaitable[str]] | None = None,
     own_dm_reach: bool = False,
     may_end_empty: bool = False,
@@ -968,6 +971,7 @@ async def _run_admitted_dm_turn(
                 continues=watch_row,
                 image_blocks=image_blocks,
                 video_attachments=video_attachments,
+                workspace_files=workspace_files,
                 lifecycle=lifecycle,
                 cancel=cancel,
                 reseed_user_message=reseed,
@@ -1053,6 +1057,7 @@ async def reply_to_dm_result(
     reseed_prefix: Callable[[], Awaitable[str]] | None = None,
     image_blocks: Sequence[BetaManagedAgentsImageBlockParam] | None = None,
     video_attachments: Sequence[VideoAttachment] = (),
+    workspace_files: Sequence[WorkspaceFile] = (),
     history_notes: Sequence[str] = (),
     verified_membership: bool | None = None,
     on_agent: Callable[[str], Awaitable[None]] | None = None,
@@ -1241,6 +1246,7 @@ async def reply_to_dm_result(
                 platform_message_id=message_id if platform_channel_id is not None else None,
                 image_blocks=image_blocks,
                 video_attachments=video_attachments,
+                workspace_files=workspace_files,
                 reseed_prompt=(
                     reseed_whole
                     if reseed_prefix is None
@@ -1263,14 +1269,11 @@ async def reply_to_dm_result(
                 raise DirectMessageAccessRevoked(
                     "authorization_missing", message="Private authority unavailable."
                 )
-            revision = prepared.admission.backend_revision
             reply = DirectMessageReply(
                 text=done.text,
                 conversation=conversation.model_copy(update={"claimed_at": None}),
                 grant=grant,
-                outputs=None
-                if revision is not None and revision.backend == "selfhosted"
-                else done.outputs,
+                outputs=done.outputs,
             )
         except (BoundAgentUnavailable, AccessPolicyUnreadable, MAResolverMissError) as error:
             raise _revoked(error) from error
@@ -1305,8 +1308,7 @@ class DmRoutineReply:
     state: TurnState | None = None
 
 
-#: Recorded on a watch whose agent runs on another provider, or a fire on the
-#: self-hosted harness.
+#: Recorded on a watch whose agent runs on OpenAI or Gemini.
 MANAGED_AGENTS_ONLY = "This needs a Managed Agents agent"
 
 
@@ -1370,8 +1372,8 @@ async def run_dm_watch(
     """Run a DM watch's fire as a fresh private DM turn of its owner, under watch posture.
 
     The same cold-DM admission and `dm_enabled` rules as a DM routine, on Managed
-    Agents only, serialised per owner the same way. The turn reads and reports only
-    (`watch_turn.watch_posture`), never routine posture. The fresh session is
+    Agents or a self-hosted harness, serialised per owner the same way. The turn
+    reads and reports only (`watch_turn.watch_posture`), never routine posture. The fresh session is
     recorded on the firing before anything is sent, and each send checks it.
     `source` is the DM conversation's own source (`dm_watch_source`), None for a cold
     DM; nothing is posted there. While the
@@ -1494,12 +1496,6 @@ async def run_channel_timer(
                 "invoker_not_allowed", message="The timer's agent changed."
             )
         provider = is_provider_turn(admission)
-        if (
-            admission.backend_revision is not None
-            and admission.backend_revision.profile != MANAGED_AGENTS.profile_id
-            and not provider
-        ):
-            raise DirectMessageAccessRevoked(MANAGED_AGENTS_ONLY, message=MANAGED_AGENTS_ONLY)
         if provider:
             from daimon.core.provider_routine import TIMER_NEEDS_NO_SHELL, with_routine_sandbox
 
@@ -1585,13 +1581,20 @@ async def _run_dm_fire(
                 dm_agent_name=agent_name,
                 cold_dm=True,
             )
-            # A routine or timer also runs on OpenAI or Gemini, gated at the host
-            # (`run_prepared_turn`); a watch's read-only posture needs Managed Agents.
+            # A routine or timer also runs on OpenAI, Gemini or a self-hosted harness,
+            # gated at the host (`run_prepared_turn`); a watch's read-only turn needs
+            # Managed Agents or a self-hosted harness, which the host gates the same way.
             provider = is_provider_turn(admission) and watch_row is None
+            revision = admission.backend_revision
+            hosted = provider or (
+                watch_row is not None
+                and revision is not None
+                and revision.profile == SELFHOSTED_LOOP.profile_id
+            )
             if (
-                admission.backend_revision is not None
-                and admission.backend_revision.profile != MANAGED_AGENTS.profile_id
-                and not provider
+                revision is not None
+                and revision.profile != MANAGED_AGENTS.profile_id
+                and not hosted
             ):
                 raise DirectMessageAccessRevoked(MANAGED_AGENTS_ONLY, message=MANAGED_AGENTS_ONLY)
             if provider:
@@ -1619,7 +1622,7 @@ async def _run_dm_fire(
                 # Re-asked by `reauthorize` right before the session is built.
                 grant=replace(admission.grant, dm_source=source, act_for_creator=True),
             )
-            if deps.backend is not None and not provider:
+            if deps.backend is not None and not hosted:
                 from mux.drivers.anthropic import (
                     SESSION_READS_NAMESPACE,
                     SessionReads,
@@ -1635,7 +1638,7 @@ async def _run_dm_fire(
                         MANAGED_AGENTS_ONLY,
                         message="DM routines require a gateable Managed Agents runtime.",
                     ) from error
-            if relay is not None and open_dm is not None and not provider:
+            if relay is not None and open_dm is not None and not hosted:
                 admission = await _with_owner_dm(
                     deps, admission, relay, open_dm, tenant_id=tenant_id
                 )
@@ -1658,7 +1661,7 @@ async def _run_dm_fire(
         except (BoundAgentUnavailable, AccessPolicyUnreadable, MAResolverMissError) as error:
             raise _revoked(error) from error
         grant = prepared.admission.grant
-        if grant is None or (prepared.backend is not None) != provider:
+        if grant is None or (prepared.backend is not None) != hosted:
             raise DirectMessageAccessRevoked(MANAGED_AGENTS_ONLY, message=MANAGED_AGENTS_ONLY)
         if timer_row is not None and prepared.admission.agent.id != timer_row.target_ma_agent_id:
             raise DirectMessageAccessRevoked(
@@ -1955,7 +1958,7 @@ async def owner_dm_turn(
             db = await stack.enter_async_context(AsyncSession(bind=connection))
             await stack.enter_async_context(db.begin())
             # The holder may run for hours; a sender waits at most the standard window.
-            await try_fence(
+            await try_fence_or_busy(
                 db,
                 owner_dm_fence(platform, owner),
                 schema_scoped=True,

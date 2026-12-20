@@ -18,7 +18,7 @@ from daimon.core.defaults.metadata import (
 from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
-from mux.errors import ScopeViolation
+from mux.errors import ProviderError, ScopeViolation
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 # Copy for the surfaces that open or describe a setup conversation. It lives
@@ -86,6 +86,13 @@ async def get_setup_agent(
                 "That agent no longer exists. Choose another agent for setup."
             ) from error
         raise
+    except ProviderError as error:
+        # A Daimon-owned agent's record, missing or another tenant's.
+        if error.category != "not_found":
+            raise
+        raise BoundAgentUnavailable(
+            "That agent no longer exists. Choose another agent for setup."
+        ) from error
     except ScopeViolation:
         raise BoundAgentUnavailable(
             "That agent is no longer available here. Choose another agent."

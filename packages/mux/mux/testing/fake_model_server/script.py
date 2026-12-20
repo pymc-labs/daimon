@@ -6,6 +6,7 @@ import asyncio
 import json
 from collections import deque
 from collections.abc import Sequence
+from decimal import Decimal
 from typing import Annotated, Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -15,7 +16,13 @@ CONVERSATION_HEADER = "x-fake-conversation"
 
 
 class Usage(BaseModel):
-    """Token counts reported with one scripted response."""
+    """What one scripted response reports: token counts, and what a gateway adds.
+
+    ``cost`` (USD, sent as a JSON number with exactly these digits), ``cache_write_tokens``
+    (a subset of ``input_tokens``), ``provider`` (who served it) and ``id`` (the generation id)
+    are left out of the response while unset. ``web_search_requests`` is how many searches the
+    request ran; it is reported only when above zero. Each API puts them where a gateway does.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -23,6 +30,11 @@ class Usage(BaseModel):
     cached_input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=5, ge=0)
     reasoning_tokens: int = Field(default=0, ge=0)
+    cost: Decimal | None = Field(default=None, ge=0)
+    cache_write_tokens: int | None = Field(default=None, ge=0)
+    web_search_requests: int = Field(default=0, ge=0)
+    provider: str | None = None
+    id: str | None = None
 
 
 class ToolCall(BaseModel):
@@ -35,16 +47,30 @@ class ToolCall(BaseModel):
     call_id: str | None = None
 
 
+Shape = Literal["whole", "split_arguments", "error_midway", "cut_short"]
+"""How a streamed reply is framed, as a real gateway may: ``split_arguments`` sends each tool
+call's arguments in pieces of a few characters; ``error_midway`` sends the content, then the
+API's error event on the open HTTP 200 stream in place of its end and usage; ``cut_short``
+ends the stream after the content, with no end, usage or ``[DONE]``. Not streamed, an
+``error_midway`` reply is the API's error body on HTTP 200, a ``cut_short`` one is its body
+cut in half, and ``split_arguments`` is whole."""
+
+
 class Reply(BaseModel):
-    """A successful model response: optional text, then optional tool calls."""
+    """A successful model response: optional text, then optional tool calls.
+
+    With ``when`` set it answers the first request whose body contains that text, in
+    whatever order requests come, such as parallel workers each sent its own task."""
 
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["reply"] = "reply"
+    when: str | None = None
     text: str = ""
     tool_calls: list[ToolCall] = Field(default_factory=list[ToolCall])
     usage: Usage = Field(default_factory=Usage)
     delay_s: float = Field(default=0, ge=0)
+    shape: Shape = "whole"
 
 
 class Fail(BaseModel):
@@ -53,6 +79,7 @@ class Fail(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["fail"] = "fail"
+    when: str | None = None
     status: int = Field(default=500, ge=400, le=599)
     message: str = "scripted failure"
     error_type: str | None = None
@@ -63,8 +90,15 @@ class Fail(BaseModel):
 Step = Annotated[Reply | Fail, Field(discriminator="kind")]
 
 
-def say(text: str, *, usage: Usage | None = None, delay_s: float = 0) -> Reply:
-    return Reply(text=text, usage=usage or Usage(), delay_s=delay_s)
+def say(
+    text: str,
+    *,
+    usage: Usage | None = None,
+    delay_s: float = 0,
+    when: str | None = None,
+    shape: Shape = "whole",
+) -> Reply:
+    return Reply(text=text, usage=usage or Usage(), delay_s=delay_s, when=when, shape=shape)
 
 
 def call_tool(
@@ -75,12 +109,14 @@ def call_tool(
     text: str = "",
     usage: Usage | None = None,
     delay_s: float = 0,
+    shape: Shape = "whole",
 ) -> Reply:
     return Reply(
         text=text,
         tool_calls=[ToolCall(name=name, arguments=arguments or {}, call_id=call_id)],
         usage=usage or Usage(),
         delay_s=delay_s,
+        shape=shape,
     )
 
 
@@ -193,9 +229,14 @@ class ScriptBook:
     def has(self, conversation: str) -> bool:
         return conversation in self._queues
 
-    def next_step(self, conversation: str) -> Step | None:
-        queue = self._queues.get(conversation)
-        return queue.popleft() if queue else None
+    def next_step(self, conversation: str, text: str = "") -> Step | None:
+        """The first step whose ``when`` is in ``text``, else the first without one."""
+        queue = self._queues.get(conversation, deque[Step]())
+        chosen = next((step for step in queue if step.when and step.when in text), None)
+        chosen = chosen or next((step for step in queue if not step.when), None)
+        if chosen is not None:
+            queue.remove(chosen)
+        return chosen
 
     def remaining(self, conversation: str = DEFAULT_CONVERSATION) -> int:
         return len(self._queues.get(conversation, ()))

@@ -56,7 +56,7 @@ def change_deps(runtime: WebRuntime, caller: WebCaller | None = None) -> AgentCh
             url=base,
             secret=secret.get_secret_value().encode(),
             now=runtime.now,
-            relay_names=frozenset(s.name for s in runtime.settings.mcp_identity.servers),
+            relay_names=frozenset(s.name for s in runtime.settings.mcp_identity.ordinary_servers),
         )
         if base is not None and secret is not None
         else None
@@ -66,6 +66,7 @@ def change_deps(runtime: WebRuntime, caller: WebCaller | None = None) -> AgentCh
             client=client,
             session_factory=runtime.sessionmaker,
             public_url=base,
+            door_names=runtime.settings.mcp_identity.door_names,
             denied_tools=runtime.settings.tool_safety.denied,
             resolver_cache=runtime.resolver_cache,
             deployment_default=runtime.deployment_default,
@@ -93,6 +94,7 @@ def change_deps(runtime: WebRuntime, caller: WebCaller | None = None) -> AgentCh
                 subject=Subject(is_admin=is_admin(caller.role), platform_user_id=None),
                 external_user_id=str(caller.person.id),
             ),
+            deployment=runtime.settings,
         ),
     )
 

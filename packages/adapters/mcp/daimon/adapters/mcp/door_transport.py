@@ -1,0 +1,486 @@
+"""Strict transport for a signed receiver."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import ssl
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import cast
+
+import httpx
+import structlog
+from daimon.adapters.mcp.identity_relay import read_capped_body
+from daimon.core.config import DoorServer
+from daimon.core.mcp_identity import RELAY_PATH, IdentitySigner, ReservedAudience
+from daimon.core.mcp_rpc import MAX_RESPONSE_BYTES, PROTOCOL_VERSION, mcp_headers
+from daimon.core.mcp_tool_call import McpCallError, read_bounded_response, sse_data
+from daimon_door import Document, JsonValue, strict_json
+from starlette.requests import ClientDisconnect, Request
+
+log = structlog.get_logger(__name__)
+_METHODS = frozenset(
+    {"initialize", "notifications/initialized", "ping", "tools/list", "tools/call"}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogueTool:
+    name: str
+    read_only: bool | None
+    destructive: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogueUnreadable:
+    pass
+
+
+type CatalogueEvidence = tuple[CatalogueTool, ...] | CatalogueUnreadable
+
+
+@dataclass(frozen=True)
+class BufferedDoorReply:
+    status: int
+    answer: dict[str, JsonValue] | None = None
+    call_id_digest: str | None = None
+    audience: str | None = None
+    catalogue: CatalogueEvidence | None = field(default=None, repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class DoorRequest:
+    body: dict[str, JsonValue]
+    protocol: str
+
+
+def request_envelope(content: bytes) -> dict[str, JsonValue]:
+    """Refuse batches and caller-supplied signing metadata before dispatch."""
+    body = strict_json(content.decode("utf-8"))
+    if (
+        not isinstance(body, dict)
+        or body.get("jsonrpc") != "2.0"
+        or set(body) - {"jsonrpc", "id", "method", "params"}
+    ):
+        raise ValueError("invalid envelope")
+    method = body.get("method")
+    if not isinstance(method, str) or method not in _METHODS:
+        raise ValueError("invalid method")
+    if method == "notifications/initialized":
+        if "id" in body:
+            raise ValueError("invalid notification")
+    elif not isinstance(body.get("id"), int | str) or isinstance(body["id"], bool):
+        raise ValueError("invalid request ID")
+    params = body.get("params", {})
+    if not isinstance(params, dict) or "_meta" in params:
+        raise ValueError("invalid params")
+    if method == "tools/call":
+        args = params.get("arguments")
+        if (
+            set(params) - {"name", "arguments"}
+            or not isinstance(params.get("name"), str)
+            or (args is not None and not isinstance(args, dict))
+        ):
+            raise ValueError("invalid call")
+        body["params"] = {"name": params["name"], "arguments": {} if args is None else args}
+    if method == "tools/list" and params:
+        raise ValueError("paginated listing")
+    return body
+
+
+def _response_envelope(
+    content: bytes, media_type: str, request_id: JsonValue
+) -> dict[str, JsonValue]:
+    """Require one complete answer for this exact request, including errors."""
+    decoded = content.decode("utf-8")
+    if media_type == "text/event-stream":
+        decoded = decoded.replace("\r\n", "\n").replace("\r", "\n")
+        if not decoded.endswith("\n\n"):
+            raise ValueError("unfinished response event")
+        frames = sse_data(decoded.split("\n"))
+        decoded = next(frames, "")
+        if next(frames, None) is not None:
+            raise ValueError("expected one response event")
+    elif media_type != "application/json":
+        raise ValueError("unexpected response type")
+    answer = strict_json(decoded)
+    if (
+        not isinstance(answer, dict)
+        or answer.get("jsonrpc") != "2.0"
+        or set(answer) - {"jsonrpc", "id", "result", "error"}
+        or type(answer.get("id")) is not type(request_id)
+        or answer.get("id") != request_id
+        or ("result" in answer) == ("error" in answer)
+    ):
+        raise ValueError("invalid response envelope")
+    if "result" in answer:
+        if not isinstance(answer["result"], dict):
+            raise ValueError("invalid response result")
+    elif (
+        not isinstance(error := answer["error"], dict)
+        or type(error.get("code")) is not int
+        or not isinstance(error.get("message"), str)
+    ):
+        raise ValueError("invalid response error")
+    return answer
+
+
+def _catalogue(result: dict[str, JsonValue], reads: frozenset[str]) -> None:
+    """Release a single catalogue page containing only authorized reads."""
+    tools = result.get("tools")
+    if not isinstance(tools, list) or "nextCursor" in result:
+        raise ValueError("partial tool catalogue")
+    found: dict[str, JsonValue] = {}
+    for tool in tools:
+        if (
+            not isinstance(tool, dict)
+            or not isinstance(name := tool.get("name"), str)
+            or name in found
+        ):
+            raise ValueError("invalid tool catalogue")
+        found[name] = tool
+    result["tools"] = [tool for name, tool in found.items() if name in reads]
+
+
+def _public_object(value: object) -> dict[str, JsonValue]:
+    if not isinstance(value, dict) or not all(
+        isinstance(key, str) for key in cast("dict[object, JsonValue]", value)
+    ):
+        raise ValueError("invalid receiver response")
+    return cast("dict[str, JsonValue]", value)
+
+
+def _public_array(value: JsonValue) -> list[JsonValue]:
+    if not isinstance(value, list):
+        raise ValueError("invalid receiver response")
+    return value
+
+
+def _catalogue_evidence(result: dict[str, JsonValue]) -> CatalogueEvidence:
+    evidence: list[CatalogueTool] = []
+    for item in _public_array(result.get("tools")):
+        tool = _public_object(item)
+        name = tool.get("name")
+        if not isinstance(name, str):
+            raise ValueError("invalid tool catalogue")
+        if "annotations" not in tool:
+            evidence.append(CatalogueTool(name, None, None))
+            continue
+        annotations = tool["annotations"]
+        if not isinstance(annotations, dict):
+            return CatalogueUnreadable()
+        read_only = annotations.get("readOnlyHint")
+        destructive = annotations.get("destructiveHint")
+        if ("readOnlyHint" in annotations and not isinstance(read_only, bool)) or (
+            "destructiveHint" in annotations and not isinstance(destructive, bool)
+        ):
+            return CatalogueUnreadable()
+        evidence.append(
+            CatalogueTool(name, cast("bool | None", read_only), cast("bool | None", destructive))
+        )
+    return tuple(evidence)
+
+
+def _public_fields(
+    source: dict[str, JsonValue], *required: str, optional: tuple[str, ...] = ()
+) -> dict[str, JsonValue]:
+    fields: dict[str, JsonValue] = {}
+    for key in (*required, *(key for key in optional if key in source)):
+        value = source.get(key)
+        if not isinstance(value, str):
+            raise ValueError("invalid receiver response")
+        fields[key] = value
+    return fields
+
+
+def _copy_public_data(value: object, *, strip_metadata: bool) -> JsonValue:
+    if isinstance(value, dict):
+        members = _public_object(cast("dict[object, object]", value))
+        return {
+            key: _copy_public_data(item, strip_metadata=strip_metadata)
+            for key, item in members.items()
+            if not (strip_metadata and (key == "_meta" or key.startswith("daimon/")))
+        }
+    if isinstance(value, list):
+        return [
+            _copy_public_data(item, strip_metadata=strip_metadata)
+            for item in cast("list[object]", value)
+        ]
+    if value is None or isinstance(value, bool | str | int):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    raise ValueError("invalid receiver response")
+
+
+def _public_content(value: JsonValue) -> dict[str, JsonValue]:
+    block = _public_object(value)
+    kind = block.get("type")
+    match kind:
+        case "text":
+            return _public_fields(block, "type", "text")
+        case "image" | "audio":
+            return _public_fields(block, "type", "data", "mimeType")
+        case "resource":
+            resource = _public_object(block.get("resource"))
+            if ("text" in resource) == ("blob" in resource):
+                raise ValueError("invalid receiver response")
+            payload = "text" if "text" in resource else "blob"
+            return {
+                "type": kind,
+                "resource": _public_fields(resource, "uri", payload, optional=("mimeType",)),
+            }
+        case "resource_link":
+            link = _public_fields(
+                block, "type", "name", "uri", optional=("description", "mimeType")
+            )
+            if "size" in block:
+                size = block["size"]
+                if type(size) is not int or size < 0:
+                    raise ValueError("invalid receiver response")
+                link["size"] = size
+            return link
+        case _:
+            raise ValueError("invalid receiver response")
+
+
+def _public_catalogue(result: dict[str, JsonValue]) -> list[JsonValue]:
+    if "nextCursor" in result:
+        raise ValueError("invalid receiver response")
+    projected: list[JsonValue] = []
+    names: set[str] = set()
+    for item in _public_array(result.get("tools")):
+        tool = _public_object(item)
+        name = tool.get("name")
+        if not isinstance(name, str) or name in names:
+            raise ValueError("invalid receiver response")
+        names.add(name)
+        public = _public_fields(tool, "name", optional=("description",))
+        public["inputSchema"] = _copy_public_data(
+            _public_object(tool.get("inputSchema")), strip_metadata=False
+        )
+        if "outputSchema" in tool:
+            public["outputSchema"] = _copy_public_data(
+                _public_object(tool["outputSchema"]), strip_metadata=False
+            )
+        projected.append(public)
+    return projected
+
+
+def _public_result(method: str, result: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    if method == "initialize":
+        capabilities = _public_object(result.get("capabilities"))
+        public_capabilities: dict[str, JsonValue] = {}
+        if "tools" in capabilities:
+            _public_object(capabilities["tools"])
+            public_capabilities["tools"] = {}
+        public = _public_fields(result, "protocolVersion")
+        public["capabilities"] = public_capabilities
+        public["serverInfo"] = _public_fields(
+            _public_object(result.get("serverInfo")), "name", "version"
+        )
+        return public
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        return {"tools": _public_catalogue(result)}
+
+    public: dict[str, JsonValue] = {
+        "content": [_public_content(item) for item in _public_array(result.get("content"))]
+    }
+    if "structuredContent" in result:
+        public["structuredContent"] = _copy_public_data(
+            _public_object(result["structuredContent"]), strip_metadata=True
+        )
+    if "isError" in result:
+        is_error = result["isError"]
+        if type(is_error) is not bool:
+            raise ValueError("invalid receiver response")
+        public["isError"] = is_error
+    return public
+
+
+def public_door_answer(
+    admitted: DoorRequest,
+    reply: BufferedDoorReply,
+) -> dict[str, JsonValue] | None:
+    method = admitted.body.get("method")
+    if not isinstance(method, str) or method not in _METHODS or type(reply.status) is not int:
+        raise ValueError("invalid receiver response")
+    if method == "notifications/initialized":
+        if "id" not in admitted.body and reply.answer is None and reply.status in (200, 202, 204):
+            return None
+        raise ValueError("invalid receiver response")
+
+    request_id = admitted.body.get("id")
+    if type(request_id) not in (int, str) or reply.status != 200:
+        raise ValueError("invalid receiver response")
+    answer = _public_object(reply.answer)
+    answer_id = answer.get("id")
+    if (
+        answer.get("jsonrpc") != "2.0"
+        or type(answer_id) is not type(request_id)
+        or answer_id != request_id
+        or ("result" in answer) == ("error" in answer)
+    ):
+        raise ValueError("invalid receiver response")
+
+    public: dict[str, JsonValue] = {"jsonrpc": "2.0", "id": request_id}
+    if "error" in answer:
+        error = _public_object(answer["error"])
+        code = error.get("code")
+        message = error.get("message")
+        if type(code) is not int or not isinstance(message, str):
+            raise ValueError("invalid receiver response")
+        public["error"] = {"code": code, "message": message}
+    else:
+        try:
+            public["result"] = _public_result(method, _public_object(answer["result"]))
+        except (ValueError, RecursionError):
+            raise ValueError("invalid receiver response") from None
+    return public
+
+
+def canonical_door_post(request: Request, name: str) -> bool:
+    return canonical_post(request, f"{RELAY_PATH}/{name}")
+
+
+def canonical_post(request: Request, path: str) -> bool:
+    # ASGI routing establishes the mount. A proxy may have terminated TLS or removed
+    # a path prefix before handing off the request.
+    root = request.scope.get("root_path", "").rstrip("/")
+    actual = request.scope["path"]
+    return (
+        request.method == "POST"
+        and actual in (path, root + path)
+        and request.scope.get("raw_path") == actual.encode("utf-8")
+        and not request.scope.get("query_string")
+    )
+
+
+async def parse_door_request(
+    request: Request,
+    server: DoorServer,
+) -> DoorRequest | BufferedDoorReply:
+    if not canonical_door_post(request, server.name):
+        return BufferedDoorReply(503)
+    return await parse_door_body(request)
+
+
+def supported_door_protocol(protocol: str) -> bool:
+    return protocol in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
+
+
+async def parse_door_body(
+    request: Request,
+) -> DoorRequest | BufferedDoorReply:
+    try:
+        content = await read_capped_body(request, limit=MAX_RESPONSE_BYTES)
+        if content is None:
+            return BufferedDoorReply(413)
+        body = request_envelope(content)
+    except (ValueError, ClientDisconnect):
+        return BufferedDoorReply(400)
+    protocol = request.headers.get("MCP-Protocol-Version", PROTOCOL_VERSION)
+    if not supported_door_protocol(protocol):
+        return BufferedDoorReply(400)
+    return DoorRequest(body, protocol)
+
+
+async def buffer_door_reply(
+    admitted: DoorRequest,
+    server: DoorServer,
+    signer: IdentitySigner,
+    workspace: str,
+    now: datetime,
+    document: Document | None,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> BufferedDoorReply:
+    """Buffer one exchange using an authorized audience. The caller must recheck before release."""
+    method = admitted.body["method"]
+    protocol = admitted.protocol
+    reads = frozenset(tool for tool, kind in server.door.tools if kind == "read")
+    if method == "tools/call":
+        params = admitted.body["params"]
+        assert isinstance(params, dict)
+        name = params["name"]
+        assert isinstance(name, str)
+        if document is None or name not in reads:
+            return BufferedDoorReply(403)
+    elif document is not None:
+        return BufferedDoorReply(400)
+
+    try:
+        token, audience, call_digest = signer.door_token(server, workspace, now, document)
+    except ReservedAudience:
+        return BufferedDoorReply(503)
+    body = dict(admitted.body)
+    if audience is not None:
+        params = admitted.body["params"]
+        assert isinstance(params, dict)
+        signed_params = dict(params)
+        body["params"] = signed_params
+        signed_params["_meta"] = {"daimon/audience": audience}
+    outbound = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode()
+    if len(outbound) > MAX_RESPONSE_BYTES:
+        return BufferedDoorReply(413)
+    trust = ssl.create_default_context()
+    if server.ca_certificate is not None:
+        trust.load_verify_locations(cadata=server.ca_certificate)
+    if audience is not None:
+        log.info("door.read_signed", server=server.name, call_id_digest=call_digest)
+    catalogue = None
+    try:
+        status, answer = await _exchange(
+            server, trust, token, outbound, protocol, body.get("id"), transport
+        )
+        if method == "tools/list" and answer is not None and "result" in answer:
+            result = answer["result"]
+            assert isinstance(result, dict)
+            catalogue = _catalogue_evidence(result)
+            _catalogue(result, reads)
+    except (ValueError, McpCallError, httpx.HTTPError, TimeoutError):
+        return BufferedDoorReply(502)
+    return BufferedDoorReply(status, answer, call_digest, audience, catalogue)
+
+
+async def _exchange(
+    door: DoorServer,
+    trust: ssl.SSLContext,
+    token: str,
+    outbound: bytes,
+    protocol: str,
+    request_id: JsonValue,
+    transport: httpx.AsyncBaseTransport | None,
+) -> tuple[int, dict[str, JsonValue] | None]:
+    """Send only to the registered URL and buffer one bounded, stateless answer."""
+    headers = mcp_headers(token)
+    headers.update(
+        {
+            "MCP-Protocol-Version": protocol,
+            "Content-Type": "application/json",
+            "Accept-Encoding": "identity",
+        }
+    )
+    async with (
+        asyncio.timeout(30),
+        httpx.AsyncClient(
+            verify=trust, trust_env=False, follow_redirects=False, timeout=30, transport=transport
+        ) as http,
+        http.stream("POST", door.url, content=outbound, headers=headers) as upstream,
+    ):
+        status = upstream.status_code
+        if "mcp-session-id" in upstream.headers:
+            raise ValueError("stateful receiver")
+        if status != 200 and not (request_id is None and status in (202, 204)):
+            raise ValueError("unexpected receiver response")
+        data = await read_bounded_response(upstream, limit=MAX_RESPONSE_BYTES)
+        if request_id is None:
+            if data:
+                raise ValueError("notification response carried content")
+            return status, None
+        media_type = upstream.headers.get("content-type", "").partition(";")[0].strip().lower()
+        return status, _response_envelope(data, media_type, request_id)

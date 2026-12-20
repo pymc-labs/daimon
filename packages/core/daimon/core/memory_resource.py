@@ -29,6 +29,7 @@ the DB binding is the isolation boundary).
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 
@@ -42,6 +43,8 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_TENANT
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_memory_store, create_memory_store, delete_memory_store
+from daimon.core.session_exit import finish_door_recovery, is_protected
+from daimon.core.stores import selfhosted_memory
 from daimon.core.stores.agent_memory_stores import (
     clear_channel_memory_store,
     clear_memory_store,
@@ -184,33 +187,37 @@ async def _ensure_store(
         {"name": name, "description": description, "metadata": metadata},
         scope=scope,
     )
+
+    async def delete_orphan() -> None:
+        try:
+            await delete_memory_store(anthropic, created.id, scope=scope)
+        except anthropic_errors.APIError as error:
+            _log.warning(
+                "memory_store.orphan_delete_failed",
+                orphan=created.id,
+                causes=backend_refusal_causes(error),
+            )
+
     try:
         async with session_factory() as session, session.begin():
             store_id = await insert_binding(session, created.id)
-    except Exception:
-        # The binding never landed, so nothing references the store we
-        # just created — delete it, or a DB outage mints one unreferenced
-        # active store per session attempt.
-        try:
-            await delete_memory_store(anthropic, created.id, scope=scope)
-        except anthropic_errors.APIError as error:
-            _log.warning(
-                "memory_store.orphan_delete_failed",
-                orphan=created.id,
-                causes=backend_refusal_causes(error),
-            )
+    except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+        if is_protected(session_factory) and store_id != created.id:
+            await finish_door_recovery(session_factory, delete_orphan)
         raise
+    except Exception:
+        if is_protected(session_factory):
+            await finish_door_recovery(session_factory, delete_orphan)
+        else:
+            await delete_orphan()
+        raise
+
     if store_id != created.id:
-        # Lost the provisioning race — discard the orphan store.
         _log.info("memory_store.race_lost", orphan=created.id, winner=store_id)
-        try:
-            await delete_memory_store(anthropic, created.id, scope=scope)
-        except anthropic_errors.APIError as error:
-            _log.warning(
-                "memory_store.orphan_delete_failed",
-                orphan=created.id,
-                causes=backend_refusal_causes(error),
-            )
+        if is_protected(session_factory):
+            await finish_door_recovery(session_factory, delete_orphan)
+        else:
+            await delete_orphan()
     else:
         _log.info("memory_store.provisioned", memory_store_id=store_id, name=name)
     return store_id
@@ -434,8 +441,13 @@ async def archive_memory_store_for_agent(
     Each store is archived on its own, so one failure does not leave the rest
     live; the first API error is re-raised once every store has been tried.
     Idempotent: unbound agent → no-op; already-archived/missing store on the
-    MA side → binding still retired.
+    MA side → binding still retired. The agent's self-hosted stores are stamped archived
+    first, in Daimon's own database, whatever happens with Anthropic.
     """
+    async with session_factory() as session, session.begin():
+        await selfhosted_memory.archive_stores_for_agent(
+            session, tenant_id=tenant_id, agent_id=agent_id
+        )
     backend_scope = resource_scope(tenant_id=str(tenant_id))
     async with session_factory() as session:
         store_id = await get_memory_store_id(session, tenant_id=tenant_id, agent_id=agent_id)

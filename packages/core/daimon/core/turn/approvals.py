@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING
 import structlog
 from anthropic.types.beta.sessions import BetaManagedAgentsUserToolConfirmationEventParams
 from anthropic.types.beta.sessions.beta_managed_agents_session_status_idle_event import StopReason
+from daimon.core import door_approval
 from daimon.core.approval_gate import ApprovalGate
 from daimon.core.confirmation import (
     ApprovedConfirmation,
@@ -75,7 +76,12 @@ from daimon.core.turn.state import ToolUseBlock, TurnState
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
+    from daimon.core.config import Settings
+    from daimon.core.door_selection import DoorChoice
+    from daimon.core.place_decision import Restriction
+    from daimon.core.session_snapshot import DoorMount, DoorSlot
     from daimon.core.stores.domain import TurnOriginRow
+    from daimon_door import ToolKind
 
 log = structlog.get_logger(__name__)
 RuleLookup = Callable[[ToolCall], Awaitable[ResolvedAgentToolRule | None]]
@@ -141,58 +147,69 @@ def agent_rule_lookup(
 
     async def _lookup(call: ToolCall) -> ResolvedAgentToolRule | None:
         name = call.server_name or ""
-        urls = [
-            url
-            for url in dict.fromkeys((server_urls.get(name), (also_urls or {}).get(name)))
-            if url is not None
-        ]
-        if not urls:
+        if name not in server_urls and name not in (also_urls or {}):
             return None
-        resolved: ResolvedAgentToolRule | None = None
-        # Only the deployment's own daimon server has a wildcard, and only when
-        # the caller named its endpoint (`also_urls`), as the session does.
-        wildcard = name == DAIMON_SERVER_NAME and name in (also_urls or {})
         async with factory() as session:
-            for url in urls:
-                resolved = stricter_agent_tool_rule(
-                    resolved,
-                    await agent_tool_rules.get_for_call(
-                        session,
-                        tenant_id=tenant_id,
-                        agent_id=agent_id,
-                        tool_key=call.key,
-                        server_url=url,
-                        channel_id=channel_id,
-                    ),
+
+            async def read_key(tool_key: str, url: str, channel: str | None) -> RuleRead[None]:
+                rule = await agent_tool_rules.get_for_call(
+                    session,
+                    tenant_id=tenant_id,
+                    agent_id=agent_id,
+                    tool_key=tool_key,
+                    server_url=url,
+                    channel_id=channel,
                 )
-                if name == DAIMON_SERVER_NAME:
-                    # A new own tool keeps the rules of the older tools the call stands for.
-                    for old in candidate_old_names(call.tool_name, call.input):
-                        resolved = stricter_agent_tool_rule(
-                            resolved,
-                            await agent_tool_rules.get_for_call(
-                                session,
-                                tenant_id=tenant_id,
-                                agent_id=agent_id,
-                                tool_key=f"{name}/{old}",
-                                server_url=url,
-                                channel_id=channel_id,
-                            ),
-                        )
-                if wildcard:
-                    # `daimon-mcp/*`: only an agent-wide deny means anything.
-                    sweeping = await agent_tool_rules.get_for_call(
-                        session,
-                        tenant_id=tenant_id,
-                        agent_id=agent_id,
-                        tool_key=f"{name}/{WILDCARD_TOOL}",
-                        server_url=url,
-                    )
-                    if sweeping is not None and sweeping.rule == "deny":
-                        resolved = stricter_agent_tool_rule(resolved, sweeping)
-        return resolved
+                return rule, ()
+
+            rule, _ = await resolve_bound_rule(
+                call,
+                read_key,
+                server_urls=server_urls,
+                channel_id=channel_id,
+                also_urls=also_urls,
+            )
+            return rule
 
     return _lookup
+
+
+type RuleRead[Match] = tuple[ResolvedAgentToolRule | None, tuple[Match, ...]]
+
+
+async def resolve_bound_rule[Match](
+    call: ToolCall,
+    read_key: Callable[[str, str, str | None], Awaitable[RuleRead[Match]]],
+    *,
+    server_urls: Mapping[str, str],
+    channel_id: str | None = None,
+    also_urls: Mapping[str, str] | None = None,
+) -> RuleRead[Match]:
+    name = call.server_name or ""
+    additional = also_urls or {}
+    urls = dict.fromkeys((server_urls.get(name), additional.get(name)))
+    resolved: ResolvedAgentToolRule | None = None
+    matches: list[Match] = []
+
+    async def read(key: str, url: str, channel: str | None, *, wildcard: bool = False) -> None:
+        nonlocal resolved
+        rule, rows = await read_key(key, url, channel)
+        if wildcard and (rule is None or rule.rule != "deny"):
+            return
+        resolved = stricter_agent_tool_rule(resolved, rule)
+        matches.extend(rows)
+
+    for url in urls:
+        if url is None:
+            continue
+        await read(call.key, url, channel_id)
+        if name == DAIMON_SERVER_NAME:
+            for old in candidate_old_names(call.tool_name, call.input):
+                await read(f"{name}/{old}", url, channel_id)
+            if name in additional:
+                # A wildcard on the deployment's own server means an agent-wide deny.
+                await read(f"{name}/{WILDCARD_TOOL}", url, None, wildcard=True)
+    return resolved, tuple(matches)
 
 
 def origin_rule_lookup(
@@ -416,6 +433,91 @@ def _is_unseen(call: ToolCall) -> bool:
 def _unseen_refusal(call: ToolCall) -> ToolConfirmationResult:
     log.warning("tool_safety.unseen_call_refused", tool_use_id=call.tool_use_id)
     return ToolConfirmationResult(allow=False, deny_message=_UNSEEN_MESSAGE)
+
+
+def door_pause(
+    call: ToolCall,
+    *,
+    slot: DoorSlot,
+    settings: Settings,
+    choice: DoorChoice | None,
+    policy: ToolSafetyPolicy,
+    restrictions: tuple[Restriction, ...],
+    direct_mention_message_id: str | None,
+) -> ToolConfirmationResult:
+    if _is_unseen(call):
+        return ToolConfirmationResult(allow=False, deny_message=_UNSEEN_MESSAGE)
+    access = ToolConfirmationResult(allow=False, deny_message="You can't use this tool here.")
+    if call.server_name != slot.name:
+        return access
+    if direct_mention_message_id is None or not direct_mention_message_id.strip():
+        return ToolConfirmationResult(
+            allow=False,
+            deny_message="Please mention me once more in this thread so I can check the data.",
+        )
+    if choice is None:
+        return access
+
+    from daimon.core.door_selection import door_declaration, operator_permits_door_read
+    from daimon.core.place_decision import is_receiver_tool_restricted
+
+    registration = choice.registration
+    declaration = door_declaration(settings, registration)
+    if (
+        declaration is None
+        or registration.name != slot.name
+        or registration.digest != slot.digest
+        or registration.local_url != slot.local_url
+        or declaration.channel_scoped != slot.channel_scoped
+        or declaration.channel_scoped is not False
+    ):
+        return access
+    reads = tuple(name for name, kind in declaration.door.tools if kind == "read")
+    if (
+        call.tool_name not in choice.reads
+        or not choice.reads
+        or choice.reads != tuple(name for name in reads if name in choice.reads)
+    ):
+        return access
+    declared_kind: ToolKind | None = next(
+        (kind for name, kind in declaration.door.tools if name == call.tool_name), None
+    )
+    operator_allowed = operator_permits_door_read(
+        policy, server=slot.name, tool=call.tool_name, arguments=call.input
+    )
+    decision = door_approval.decide(
+        reserved=True,
+        verified=True,
+        declared=declared_kind,
+        denied=not operator_allowed,
+        read_only=True,
+        explicit_ask=is_receiver_tool_restricted(
+            restrictions, server=slot.name, tool=call.tool_name
+        ),
+        operator_write=False,
+        attended_write=False,
+        automatic=False,
+    )
+    if decision is door_approval.Decision.READ:
+        return ToolConfirmationResult(allow=True)
+    return access
+
+
+def door_posture(
+    posture: PolicyApproval,
+    *,
+    mount: DoorMount,
+    decide: Callable[[ToolCall, DoorSlot], Awaitable[ToolConfirmationResult]],
+) -> PolicyApproval:
+    async def decide_call(call: ToolCall) -> ToolConfirmationResult:
+        if _is_unseen(call):
+            return _unseen_refusal(call)
+        for slot in mount.slots:
+            if slot.name == call.server_name:
+                return await decide(call, slot)
+        return await posture.decide(call)
+
+    return PolicyApproval(decide=decide_call, observe=posture.observe)
 
 
 def pending_confirmation_ids(
@@ -858,6 +960,7 @@ def interactive_decider(
                 retire_unsent=response.retire_unsent
                 if isinstance(response, ApprovedConfirmation)
                 else None,
+                on_card=True,
             )
         return ToolConfirmationResult(allow=False, deny_message=_answer_message(call, answer))
 

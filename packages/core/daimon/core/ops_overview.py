@@ -191,6 +191,8 @@ class AnswerFacts(_Shape):
     busy: int
     recovered: int
     cost_per_answer_usd: float | None
+    cost_estimated: bool = False
+    """Whether `cost_per_answer_usd` holds an estimate (priced before its usage was read)."""
 
 
 class WorkspaceFacts(_Shape):
@@ -783,6 +785,7 @@ async def load_ops_overview(
             busy=stats.busy,
             recovered=stats.recovered,
             cost_per_answer_usd=float(stats.cost_usd / stats.costed) if stats.costed else None,
+            cost_estimated=stats.estimated,
         ),
         workspace=WorkspaceFacts(
             agents=agents,

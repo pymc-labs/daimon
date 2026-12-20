@@ -167,7 +167,9 @@ def workflows_router(runtime: WebRuntime) -> APIRouter:
         """The agents the caller may chat with: the ones they build with."""
         if (anthropic := client()) is None:
             return []
-        listed = await runtime.agents.agents(anthropic, caller.person.tenant_id)
+        listed = await runtime.agents.agents(
+            anthropic, caller.person.tenant_id, records=runtime.sessionmaker
+        )
         async with runtime.sessionmaker() as db:
             return await chattable(
                 db,

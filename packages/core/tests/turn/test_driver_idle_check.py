@@ -32,12 +32,19 @@ from daimon.testing.turn_fakes import (
     FakeAnthropic,
     RecordingLifecycle,
     YieldEvent,
+    run_turn_on_leg,
 )
 from daimon.testing.turn_leg import LEG_SCOPE
 from mux.contracts.receipts import StopObservation
 from mux.errors import ProviderError
 
-from .conftest import make_agent_message, make_end_turn, make_status_idle
+from .conftest import (
+    TurnCancelProbe,
+    future_deadline,
+    make_agent_message,
+    make_end_turn,
+    make_status_idle,
+)
 
 
 class IdleChecked:
@@ -100,6 +107,40 @@ def _answered_but_silent(fake: FakeAnthropic) -> None:
     done = make_status_idle(event_id="done", stop_reason=make_end_turn())
     fake.beta.sessions.events.stream_scripts = [[YieldEvent(answer), BlockForever()]]
     fake.beta.sessions.events.replay_events = [answer, done]
+
+
+async def test_ceiling_during_idle_read_cleanup(
+    monkeypatch: pytest.MonkeyPatch, turn_cancel_probe: TurnCancelProbe
+) -> None:
+    probe = turn_cancel_probe
+    fake = FakeAnthropic()
+    events = fake.beta.sessions.events
+    events.stream_scripts = [[BlockForever()]]
+    events.replay_events = [make_status_idle(event_id="idle", stop_reason=make_end_turn())]
+    fake.beta.sessions.retrieve_statuses = ["idle", "idle"]
+    io = IdleChecked(fake)
+    io.idle_check_s = 0
+    _install(monkeypatch, io)
+    lifecycle = RecordingLifecycle()
+
+    def select(name, task):
+        if name == "turn.stream_next" and len(probe.tasks[name]) == 1:
+            probe.arm(task, mode="driver")
+
+    probe.install_timers()
+    probe.install_streams()
+    probe.install_tasks(select)
+    async with asyncio.timeout(5):
+        state = await run_turn_on_leg(
+            fake, lifecycle=lifecycle, deadline=future_deadline(), render_interval_s=3600
+        )
+    assert (io.checks, io.replays) == (1, 0)
+    probe.assert_ceiling(state, lifecycle)
+    assert events.stream_calls == 1
+    assert lifecycle.reconnects == []
+    assert probe.close_started == probe.close_finished == [0]
+    probe.assert_join()
+    await probe.assert_clean()
 
 
 async def test_a_running_session_keeps_waiting_until_it_reports_idle(

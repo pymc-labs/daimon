@@ -25,7 +25,7 @@ _ADAPTERS = Path(__file__).parents[2] / "packages" / "adapters"
 _CLAIMS = ("claim_message", "claim_event", "claim_inbound")
 #: (file, handler, the call that starts admission), one per inbound message path.
 HANDLERS = [
-    ("discord/daimon/adapters/discord/bot.py", "on_message", "discord_message_admissions"),
+    ("discord/daimon/adapters/discord/bot.py", "_receive_message", "discord_message_admissions"),
     ("discord/daimon/adapters/discord/commands/direct_messages.py", "on_message", "bursts.join"),
     ("slack/daimon/adapters/slack/app.py", "_handle_app_mention", "protection_state"),
     ("slack/daimon/adapters/slack/direct_messages.py", "handle_direct_message", "bursts.join"),
@@ -102,7 +102,7 @@ def test_the_ask_claim_returns_before_admission(path: str, handler: str, admits:
 @pytest.mark.parametrize(
     ("path", "handler"),
     [
-        ("discord/daimon/adapters/discord/bot.py", "on_message"),
+        ("discord/daimon/adapters/discord/bot.py", "_receive_message"),
         ("teams/daimon/adapters/teams/app.py", "catch_up_graph_messages"),
     ],
 )

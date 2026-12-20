@@ -5,9 +5,11 @@ person, so nobody reaches anyone's data through it. The caller reads the account
 session and passes the acting `Subject`, which must not be an agent key: a long-lived key never
 manages a person's data on their behalf.
 
-Memory is the personal store each agent keeps for the person. A connected account is a saved
-Microsoft 365 or Slack access, or an MCP server the person signed in to. Disconnecting deletes
-what Daimon holds; it does not ask the other service to revoke the grant.
+Memory is the personal store each agent keeps for the person, with Anthropic or, for an
+agent whose record is Daimon's, in Daimon's own database (`stores.selfhosted_memory`). A
+connected account is a saved Microsoft 365 or Slack access, or an MCP server the person signed
+in to. Disconnecting deletes what Daimon holds; it does not ask the other service to revoke the
+grant.
 """
 
 from __future__ import annotations
@@ -22,11 +24,18 @@ from daimon.core.authz import Subject
 from daimon.core.errors import UserFacingError
 from daimon.core.mcp_server_url import same_mcp_url
 from daimon.core.mcp_vault import hold_agent_vault_lock
-from daimon.core.memory_view import delete_memory_records, list_memory_records
+from daimon.core.memory_store import AnthropicMemoryStore
+from daimon.core.memory_view import delete_memory_records
 from daimon.core.mux_backend import platform_scope, resource_scope
 from daimon.core.mux_compat import delete_credential, list_credentials, list_vaults
 from daimon.core.platform_words import words_for
-from daimon.core.stores import agent_memory_stores, identity, tenants, web_identities
+from daimon.core.stores import (
+    agent_memory_stores,
+    identity,
+    selfhosted_memory,
+    tenants,
+    web_identities,
+)
 from daimon.core.stores import mcp_oauth_flows as flows_store
 from daimon.core.stores import microsoft_user_tokens as microsoft_store
 from daimon.core.stores import slack_user_tokens as slack_store
@@ -63,18 +72,24 @@ async def list_personal_memory(
     """The person's personal memory with each agent that holds any, files listed."""
     _own_data(subject)
     scope = resource_scope(tenant_id=str(tenant_id), account_id=str(account_id))
-    found: list[PersonalMemory] = []
     stores = await agent_memory_stores.list_live_personal_memory_stores(
         session, tenant_id=tenant_id, account_id=account_id
     )
+    paths: dict[uuid.UUID, list[str]] = {}
     for agent_id, store_id in stores:
         try:
-            records = await list_memory_records(client, store_id, scope=scope)
+            records = await AnthropicMemoryStore(client, store_id, scope).records()
         except anthropic.NotFoundError:
             continue  # the store is gone, so is the memory
-        if records:
-            found.append(PersonalMemory(agent_id, tuple(r.path for r in records)))
-    return found
+        paths.setdefault(agent_id, []).extend(r.path for r in records)
+    for agent_id, daimon_id in await selfhosted_memory.list_live_personal_stores(
+        session, tenant_id=tenant_id, account_id=account_id
+    ):
+        rows = await selfhosted_memory.list_memories(
+            session, tenant_id=tenant_id, store_id=daimon_id
+        )
+        paths.setdefault(agent_id, []).extend(path for _, path, _ in rows)
+    return [PersonalMemory(agent_id, tuple(sorted(p))) for agent_id, p in paths.items() if p]
 
 
 async def forget_personal_memory(
@@ -86,10 +101,11 @@ async def forget_personal_memory(
     account_id: uuid.UUID,
     agent_id: uuid.UUID,
 ) -> int:
-    """Delete the memories listed now from the person's store with one agent; how many went.
+    """Delete the person's memories with one agent; how many went.
 
-    A memory written or changed since the listing stays, as in the `memory` command.
-    The store and its binding stay.
+    Daimon's store is cleared in one statement. On Anthropic each memory listed here is
+    deleted only while unchanged, so one written meanwhile stays, as in the `memory`
+    command. The stores and their bindings stay.
     """
     _own_data(subject)
     scope = resource_scope(tenant_id=str(tenant_id), account_id=str(account_id))
@@ -98,14 +114,29 @@ async def forget_personal_memory(
             session, tenant_id=tenant_id, account_id=account_id
         )
     )
+    daimon_id = dict(
+        await selfhosted_memory.list_live_personal_stores(
+            session, tenant_id=tenant_id, account_id=account_id
+        )
+    ).get(agent_id)
     store_id = stores.get(agent_id)
-    if store_id is None:
+    if store_id is None and daimon_id is None:
         raise ProfileRefused("You have no memory with this agent.")
+    removed = 0
+    if daimon_id is not None:
+        removed = await selfhosted_memory.clear_memories(
+            session, tenant_id=tenant_id, store_id=daimon_id
+        )
+    if store_id is None:
+        return removed
+    store = AnthropicMemoryStore(client, store_id, scope)
     try:
-        records = await list_memory_records(client, store_id, scope=scope)
+        records = await store.records()
     except anthropic.NotFoundError:
-        raise ProfileRefused("You have no memory with this agent.") from None
-    return await delete_memory_records(client, store_id, records, scope=scope)
+        if daimon_id is None:
+            raise ProfileRefused("You have no memory with this agent.") from None
+        return removed
+    return removed + await delete_memory_records(store, records)
 
 
 @dataclass(frozen=True, slots=True)

@@ -21,19 +21,21 @@ import hashlib
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Final, TypedDict
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Final, TypedDict
 
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsModelConfig
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.agent_model_names import model_name
 from daimon.core.authz import Action, authorize, build_subject, build_turn_place
 from daimon.core.channel_backend import ThreadBackend
+from daimon.core.config import Settings
 from daimon.core.constants import MODEL_DISPLAY_NAMES
 from daimon.core.errors import UserFacingError
 from daimon.core.membership import MembershipResolver
 from daimon.core.membership_subject import resolve_subject
 from daimon.core.models_catalog import is_priced_claude_model
-from daimon.core.stores import agent_backends
+from daimon.core.stores import agent_backends, mux_state
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.domain import AgentBackendRevision
 from daimon.core.stores.thread_models import (
@@ -43,10 +45,14 @@ from daimon.core.stores.thread_models import (
     get_thread_effort,
     set_thread_model,
 )
-from mux.contracts.config import DEFAULT_BACKEND
+from mux.contracts.config import DEFAULT_BACKEND, ConfigRevision, ResolvedBackend
 from mux.contracts.ids import ModelRef, Provider
-from mux.profiles import backend_selection
+from mux.profiles import fixed_default_model, open_models
+from mux.state.store import ConfigRevisionConflict
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+if TYPE_CHECKING:
+    from daimon.core.selfhosted_models import ModelOffer
 
 # What someone can pick, by the word they would use. "default" is the agent's own.
 THREAD_MODEL_CHOICES: Final[Mapping[str, str]] = {
@@ -107,12 +113,27 @@ def conversation_efforts(provider: Provider, model_id: str | None) -> tuple[str,
     return provider_efforts(provider)
 
 
-def effort_refusal(provider: Provider, model_id: str | None) -> str:
+async def thread_efforts(
+    session: AsyncSession, tenant_id: uuid.UUID, provider: Provider, model_id: str | None
+) -> tuple[str, ...]:
+    """`conversation_efforts`, where a self-hosted model's catalog entry decides."""
+    if provider == DEFAULT_BACKEND or not open_models(provider):
+        return conversation_efforts(provider, model_id)
+    from daimon.core.selfhosted_models import load_model_offer, pickable_efforts
+
+    offer = await load_model_offer(session, tenant_id, settings=None, now=datetime.now(UTC))
+    return pickable_efforts(offer, provider, model_id)
+
+
+def effort_refusal(
+    provider: Provider, model_id: str | None, takes: tuple[str, ...] | None = None
+) -> str:
     """Why `provider` takes no such effort, in words for the person; it names what it takes."""
     from daimon.core.turn.notices import provider_name
 
     claude = provider == DEFAULT_BACKEND and model_id is not None
-    takes = conversation_efforts(provider, model_id)
+    if takes is None:
+        takes = conversation_efforts(provider, model_id)
     subject = model_label(model_id or "") if claude else f"{provider_name(provider)} models"
     if not takes:
         return f"{subject} {'doesn' if claude else 'don'}'t take an effort."
@@ -190,13 +211,15 @@ async def choose_thread_model(
     choice: str | None = None,
     effort: str | None = None,
     agent_provider: Provider | None = None,
+    agent_model: str | None = None,
 ) -> ThreadModelChange:
     """Keep `choice` and/or `effort` for this conversation; refuses before any write.
 
     A pick without a model keeps the one already chosen, and one without an effort
     keeps that. "default" returns the model (or, for the effort, the effort) to the
     agent's own; "default" alone clears both. `agent_provider` is where the agent runs
-    when the conversation chose no model: the effort must suit that provider.
+    when the conversation chose no model, and `agent_model` its model there: the effort
+    must suit them.
     """
     if choice is None and effort is None:
         raise ThreadModelRefused("Pick a model, an effort, or both.")
@@ -212,10 +235,11 @@ async def choose_thread_model(
                     session, tenant_id=tenant_id, platform=platform, thread_id=thread_id
                 )
             provider = running.provider if running is not None else agent_provider
-            if provider is not None and (
-                chosen not in conversation_efforts(provider, running.id if running else None)
-            ):
-                raise ThreadModelRefused(effort_refusal(provider, running.id if running else None))
+            if provider is not None:
+                model_of = running.id if running else agent_model
+                takes = await thread_efforts(session, tenant_id, provider, model_of)
+                if chosen not in takes:
+                    raise ThreadModelRefused(effort_refusal(provider, model_of, takes))
         if choice is not None and model_id is None:
             await clear_thread_model(
                 session, tenant_id=tenant_id, platform=platform, thread_id=thread_id
@@ -236,7 +260,13 @@ async def choose_thread_model(
         kept = await get_thread_effort(
             session, tenant_id=tenant_id, platform=platform, thread_id=thread_id
         )
-    kept = _shown_effort(current or _agent_ref(agent_provider), kept)
+        shown = current or _agent_ref(agent_provider, agent_model)
+        takes = (
+            await thread_efforts(session, tenant_id, shown.provider, shown.id)
+            if shown is not None
+            else ()
+        )
+    kept = _shown_effort(shown, kept, takes)
     return ThreadModelChange(
         model_id=current.id if current is not None else None,
         note=_change_note(current, kept),
@@ -244,16 +274,16 @@ async def choose_thread_model(
     )
 
 
-def _agent_ref(provider: Provider | None) -> ModelRef | None:
-    """The agent's provider with no model named, for the effort it takes."""
-    return None if provider is None else ModelRef(provider=provider, id="")
+def _agent_ref(provider: Provider | None, model: str | None = None) -> ModelRef | None:
+    """The agent's provider and model, for the effort it takes."""
+    return None if provider is None else ModelRef(provider=provider, id=model or "")
 
 
-def _shown_effort(model: ModelRef | None, effort: str | None) -> str | None:
+def _shown_effort(model: ModelRef | None, effort: str | None, takes: tuple[str, ...]) -> str | None:
     """The stored effort, only where the model it runs on takes it."""
     if effort is None or model is None:
         return effort
-    return effort if effort in conversation_efforts(model.provider, model.id) else None
+    return effort if effort in takes else None
 
 
 def _change_note(model: ModelRef | None, effort: str | None) -> str:
@@ -281,7 +311,12 @@ async def describe_thread_model(
         effort = await get_thread_effort(
             session, tenant_id=tenant_id, platform=platform, thread_id=thread_id
         )
-    effort = _shown_effort(choice, effort)
+        takes = (
+            await thread_efforts(session, tenant_id, choice.provider, choice.id)
+            if choice is not None
+            else ()
+        )
+    effort = _shown_effort(choice, effort, takes)
     if choice is None and effort is None:
         return "This conversation runs on the agent's own model."
     name = chosen_label(choice) if choice is not None else "the agent's own model"
@@ -387,7 +422,7 @@ class AppliedThreadModel:
 
 def _consented(model: ModelRef, provider: str | None, picked: str | None) -> bool:
     return model.provider == provider and model.id == (
-        picked or backend_selection(model.provider).model
+        picked or fixed_default_model(model.provider)
     )
 
 
@@ -416,7 +451,9 @@ async def thread_backend(
     if choice is None:
         # No pick: an effort alone still reaches an agent that runs on another provider.
         own = await agent_backends.current(session, tenant_id, agent_id) if effort else None
-        return _with_effort(conversation_id, own, effort)
+        return _with_effort(
+            conversation_id, own, effort, await _revision_efforts(session, tenant_id, own)
+        )
     consent = await get_thread_consent(session, agent_id=agent_id, **key)
     if consent is None:
         return None
@@ -425,18 +462,32 @@ async def thread_backend(
         return ThreadBackend(conversation_id, None) if claude else None
     if not _consented(choice, consent.backend, consent.model):
         return None
-    return _with_effort(conversation_id, consent, effort) or ThreadBackend(conversation_id, consent)
+    takes = await _revision_efforts(session, tenant_id, consent)
+    return _with_effort(conversation_id, consent, effort, takes) or ThreadBackend(
+        conversation_id, consent
+    )
+
+
+async def _revision_efforts(
+    session: AsyncSession, tenant_id: uuid.UUID, revision: AgentBackendRevision | None
+) -> tuple[str, ...]:
+    if revision is None or revision.backend in (None, DEFAULT_BACKEND):
+        return ()
+    return await thread_efforts(session, tenant_id, revision.backend, revision.model)
 
 
 def _with_effort(
-    conversation_id: str, revision: AgentBackendRevision | None, effort: str | None
+    conversation_id: str,
+    revision: AgentBackendRevision | None,
+    effort: str | None,
+    takes: tuple[str, ...],
 ) -> ThreadBackend | None:
     """The conversation's own run of `revision` at `effort`; None when it changes nothing."""
     if (
         revision is None
         or effort is None
         or revision.backend in (None, DEFAULT_BACKEND)
-        or effort not in conversation_efforts(revision.backend, revision.model)
+        or effort not in takes
         or effort == revision.effort
     ):
         return None
@@ -444,6 +495,45 @@ def _with_effort(
     return ThreadBackend(
         conversation_id, revision.model_copy(update={"effort": effort, "digest": digest})
     )
+
+
+def step_selection(offer: ModelOffer, revision: ConfigRevision, model: str) -> ResolvedBackend:
+    """`revision` on a workflow step's own `model`, which its provider must offer here
+    (`AdmissionDenied`, `model_unavailable`, when not). Its effort stays where `model` takes it."""
+    from daimon.core.selfhosted_models import pickable_efforts, pickable_models
+    from daimon.core.turn.errors import AdmissionDenied
+
+    if model not in pickable_models(offer, revision.backend):
+        raise AdmissionDenied(
+            reason="backend_unsupported", cause="model_unavailable", provider=revision.backend
+        )
+    takes = pickable_efforts(offer, revision.backend, model)
+    fields = revision.model_dump(include=set(ResolvedBackend.model_fields))
+    effort = revision.effort if revision.effort in takes else None
+    return ResolvedBackend.model_validate({**fields, "model": model, "effort": effort})
+
+
+async def step_revision(
+    session: AsyncSession, revision: ConfigRevision, model: str, *, settings: Settings | None
+) -> ConfigRevision:
+    """The revision a workflow step runs: its lane's on the step's own `model`
+    (`step_selection`), stored as one of its own (`mux_state.put_step_revision`). A Claude
+    lane's is unchanged: there the step's model is its session's override."""
+    if revision.backend == DEFAULT_BACKEND or model == revision.model:
+        return revision
+    from daimon.core.selfhosted_models import load_model_offer
+    from daimon.core.turn.errors import AdmissionDenied
+
+    tenant_id = uuid.UUID(revision.channel.tenant_id)
+    offer = await load_model_offer(session, tenant_id, settings=settings, now=datetime.now(UTC))
+    try:
+        return await mux_state.put_step_revision(
+            session, revision, step_selection(offer, revision, model)
+        )
+    except ConfigRevisionConflict as error:
+        raise AdmissionDenied(
+            reason="backend_unsupported", cause="preparation_busy", provider=revision.backend
+        ) from error
 
 
 async def apply_thread_model(

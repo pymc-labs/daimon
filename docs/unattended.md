@@ -173,15 +173,16 @@ feature on, an OpenAI or Gemini turn nobody watches keeps its Daimon tools:
 each call gets the unattended verdict above. DM routines and DM timers run
 there too, as their owner's private turn, and channel timers as unattended
 replies. Before each send Daimon rechecks the source's seal and the owner's
-roles. Watch reports run only on Anthropic. Automatic custom tools are always
-refused before the first message.
+roles. Watch reports run only on Anthropic and self-hosted harnesses.
+Automatic custom tools are always refused before the first message.
 
 OpenAI's persistent workspace always has a shell, so its unattended turns run
 only where sandbox tools are allowed, such as a long job. A timer has no
 sandbox opt-in, so an OpenAI timer is refused. With the feature off,
 native turns that need MCP, sandbox, bash or custom tools are refused before
-the first message. A self-hosted harness inspects every tool at the host, so
-allowed reads continue while sandbox calls and unapproved writes are refused.
+the first message. A self-hosted harness runs DM routines and timers the same
+way and checks every tool at the host: unattended, built-ins run only where
+sandbox tools are allowed, and each server tool call waits for the verdict.
 
 ## Reads from a signed server
 

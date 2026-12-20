@@ -8,10 +8,12 @@ from pathlib import Path
 
 import httpx
 import pytest
+from agents.tool_context import ToolContext
 from daimon_harness import model_adapter
 from daimon_harness.journal import Journal
 from daimon_harness.model_adapter import AzureModelAdapter
 from daimon_harness.runtime import TurnContext
+from daimon_harness.tools import HarnessTool, ToolOutput
 from mux.drivers.selfhosted.wire import TurnRequest
 from openai import AsyncAzureOpenAI
 
@@ -183,9 +185,19 @@ async def test_live_azure_responses(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert [data["message_id"] for data in deltas] == [data["message_id"] for data in messages]
 
 
-@pytest.mark.parametrize("failure", ["http", "missing_usage", "cancelled"])
-async def test_sdk_unmeasured_request_never_invents_usage(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+@pytest.mark.parametrize(
+    ("failure", "estimated"),
+    [
+        ("refused", False),
+        ("unsent", False),
+        ("timeout", True),
+        ("cut", True),
+        ("missing_usage", True),
+        ("cancelled", True),
+    ],
+)
+async def test_sdk_request_refused_or_never_sent_bills_nothing_else_its_estimate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, estimated: bool
 ) -> None:
     import asyncio
 
@@ -200,9 +212,15 @@ async def test_sdk_unmeasured_request_never_invents_usage(
         started.set()
         if failure == "cancelled":
             await asyncio.Event().wait()
-        if failure == "http":
+        if failure in {"unsent", "timeout", "cut"}:
+            raise {
+                "unsent": httpx.ConnectError,
+                "timeout": httpx.ReadTimeout,
+                "cut": httpx.RemoteProtocolError,
+            }[failure]("upstream", request=request)
+        if failure == "refused":
             return httpx.Response(
-                500,
+                429,
                 headers={"x-request-id": "failed-request"},
                 json={"error": {"message": "private-error", "type": "server_error"}},
             )
@@ -246,8 +264,8 @@ async def test_sdk_unmeasured_request_never_invents_usage(
 
     context = TurnContext(TurnRequest.model_validate(turn()), tmp_path, collect)
     task = asyncio.create_task(AzureModelAdapter().run(context, []))
-    await asyncio.wait_for(started.wait(), 5)
     if failure == "cancelled":
+        await asyncio.wait_for(started.wait(), 30)  # the first run loads the SDK
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -255,12 +273,20 @@ async def test_sdk_unmeasured_request_never_invents_usage(
         with pytest.raises(HarnessError):
             await task
     assert calls == 1
-    assert not any(kind == "usage" for kind, _ in events)
-    error = next(data for kind, data in events if kind == "error")
-    assert error["kind"] == "usage_unavailable"
     start = next(data for kind, data in events if kind == "model_request_started")
-    assert start["request_id"] == error["request_id"]
-    assert error["request_id"]
+    usages = [data for kind, data in events if kind == "usage"]
+    assert [data["request_id"] for data in usages] == [start["request_id"]], "billed once"
+    errors = [data for kind, data in events if kind == "error"]
+    if estimated:
+        assert usages[0]["estimated"] is True, "a request sent and never reported is estimated"
+        assert usages[0]["input_tokens"] == start["estimated_input_tokens"]
+        assert [(e["kind"], e["request_id"]) for e in errors] == [
+            ("usage_unavailable", start["request_id"])
+        ], "it is closed as unreported first"
+    else:
+        assert usages[0]["cost_usd"] == "0", "a refused or unsent request bills nothing"
+        assert usages[0]["input_tokens"] == 0 and "estimated" not in usages[0], usages[0]
+        assert not errors, "a refused request is no unreported request"
     assert "private-error" not in str(events)
 
 
@@ -465,8 +491,10 @@ async def test_denied_call_retains_reasoning_and_paired_output_in_next_turn(tmp_
     await AzureModelAdapter().run(second, history)
     assert len(requests) == 3
     assert not (runtime.work / "forbidden").exists()
+    use = next(data for kind, data in events if kind == "tool_use")
     result = next(data for kind, data in events if kind == "tool_result")
-    assert result["call_id"] == "denied-call" and result["is_error"] is True
+    assert result["is_error"] is True
+    assert result["call_id"] == use["call_id"] != "denied-call", "the harness's own id"
 
 
 @pytest.mark.parametrize(
@@ -667,7 +695,9 @@ async def test_sdk_cancel_joins_tool_workers_before_terminal_and_session_reuse(
 
     async def delayed_spawn(*args, **kwargs):
         nonlocal held
-        if held:
+        # Hold the first tool spawn, not the workspace setup (and its disk count) every turn
+        # starts with.
+        if held or not str(args[2]).endswith(("sandbox_exec.py", "file_exec.py")):
             return await create(*args, **kwargs)
         held = True
         if spawned:
@@ -801,3 +831,18 @@ def test_openai_probe_refused_in_production_or_with_azure(
         RuntimeError, match="production mode|Azure configuration|file-based credentials"
     ):
         adapter()
+
+
+async def test_each_call_runs_under_its_own_harness_id_whatever_the_model_names_it():
+    seen: list[str] = []
+
+    async def invoke(call_id, arguments):
+        seen.append(call_id)
+        return ToolOutput("ok")
+
+    schema = {"type": "object", "properties": {}}
+    tool = model_adapter.agents_sdk_tool(HarnessTool("t", "t", "", schema, invoke))
+    for _ in range(2):  # an empty id, repeated
+        context = ToolContext(None, tool_name="t", tool_call_id="", tool_arguments="{}")
+        await tool.on_invoke_tool(context, "{}")
+    assert len(set(seen)) == 2 and "" not in seen

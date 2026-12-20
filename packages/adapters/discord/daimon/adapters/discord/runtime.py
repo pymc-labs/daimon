@@ -16,6 +16,7 @@ from asyncpg import (  # pyright: ignore[reportMissingTypeStubs]
     InternalClientError,
     PostgresError,
 )
+from daimon.adapters.discord.signed_events import SignedObservationHandle, guard_observation
 from daimon.core.billing import BillingConfig, load_billing_config
 from daimon.core.channel_budget_notice import drain_budget_notices
 from daimon.core.config import Settings
@@ -67,6 +68,7 @@ async def hold_worker_owner(
     ownership_lost: asyncio.Event,
     probe_interval_s: float = OWNER_PROBE_INTERVAL_S,
     gateway_lock_key: int | None = None,
+    signed_observer: SignedObservationHandle | None = None,
 ) -> AsyncIterator[GatewayLease]:
     """Retry brief owner-connection loss; fail stop before reclaim becomes safe.
 
@@ -146,9 +148,13 @@ async def hold_worker_owner(
 
     async with asyncio.timeout(OWNER_PROBE_TIMEOUT_S):
         connection = await acquire()
+    if signed_observer is not None:
+        guard_observation(signed_observer, signed_observer.ownership_restored)
 
     async def discard() -> None:
         nonlocal connection
+        if connection is not None and signed_observer is not None:
+            guard_observation(signed_observer, signed_observer.ownership_discarding)
         stale, connection = connection, None
         if stale is not None:
             try:
@@ -173,6 +179,8 @@ async def hold_worker_owner(
                     await connection.commit()
                 continue
             except Exception as err:
+                if signed_observer is not None:
+                    guard_observation(signed_observer, signed_observer.ownership_probe_failed)
                 log.warning("discord.worker_owner_probe_failed", error_type=type(err).__name__)
             deadline = asyncio.get_running_loop().time() + OWNER_RETRY_BUDGET_S
             try:
@@ -182,6 +190,10 @@ async def hold_worker_owner(
                         try:
                             async with asyncio.timeout(OWNER_PROBE_TIMEOUT_S):
                                 connection = await acquire(reconnect=True)
+                            if signed_observer is not None:
+                                guard_observation(
+                                    signed_observer, signed_observer.ownership_restored
+                                )
                             log.info("discord.worker_owner_recovered")
                             break
                         except OwnershipExpired:
@@ -206,6 +218,8 @@ async def hold_worker_owner(
         with suppress(asyncio.CancelledError):
             await guard_task
         if connection is not None:  # pyright: ignore[reportUnnecessaryComparison]  # guard can discard it
+            if signed_observer is not None:
+                guard_observation(signed_observer, signed_observer.ownership_discarding)
             try:
                 # The lock: a lease call still on this connection must finish first.
                 async with asyncio.timeout(OWNER_PROBE_TIMEOUT_S), connection_lock:
@@ -246,6 +260,7 @@ class DiscordRuntime:
     # Connections, made once so every press and card shares one; None where no encryption
     # key is set.
     connections: CallDeps | None = None
+    signed_observer: SignedObservationHandle | None = None
 
 
 @asynccontextmanager
@@ -297,8 +312,12 @@ async def build_runtime(
         owner_engine = build_engine(str(settings.database.url), pool_size=1, max_overflow=3)
         try:
             turn_deps.start_context_providers()
+            signed_observer = guard_observation(None, SignedObservationHandle)
             async with hold_worker_owner(
-                owner_engine, owner_key=owner_key, ownership_lost=ownership_lost
+                owner_engine,
+                owner_key=owner_key,
+                ownership_lost=ownership_lost,
+                signed_observer=signed_observer,
             ) as gateway_lease:
                 yield DiscordRuntime(
                     owner_key=owner_key,
@@ -321,6 +340,7 @@ async def build_runtime(
                     )
                     if turn_deps.fernet is not None
                     else None,
+                    signed_observer=signed_observer,
                 )
         finally:
             try:

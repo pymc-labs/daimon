@@ -13,6 +13,7 @@ classifier outage must never turn into a chattier bot.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import structlog
 from anthropic import AsyncAnthropic
@@ -26,8 +27,12 @@ from daimon.core.thread_participation import (
     classifier_system_prompt,
     parse_classifier_response,
 )
+from mux.contracts.completions import CompletionUsage
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
+
+if TYPE_CHECKING:
+    from daimon.core.selfhosted_models import SelfhostedSideCalls
 
 log = structlog.get_logger()
 
@@ -38,18 +43,9 @@ _MAX_OUTPUT_TOKENS = 1024
 
 
 @dataclass(frozen=True)
-class ClassifierUsage:
-    """Token counts of one classifier call, for metering."""
-
-    input_tokens: int
-    output_tokens: int
-    cache_read_input_tokens: int
-
-
-@dataclass(frozen=True)
 class ClassifierOutcome:
     verdict: ClassifierVerdict
-    usage: ClassifierUsage | None
+    usage: CompletionUsage | None
     """`None` when the call failed before the API answered: nothing to meter."""
     provider: Provider = DEFAULT_BACKEND
     model_id: str | None = None
@@ -65,14 +61,17 @@ async def classify(
     candidates: list[ClassifierMessage],
     provider: Provider | None = None,
     openai_project: str | None = None,
+    selfhosted: SelfhostedSideCalls | None = None,
 ) -> ClassifierOutcome:
-    require_anthropic_allowed()
+    if provider != "selfhosted":
+        require_anthropic_allowed()
     prompt = build_classifier_prompt(recent, candidates, bot_display_name=bot_display_name)
     try:
         done = await auxiliary_complete(
             anthropic,
             provider=provider,
             openai_project=openai_project,
+            selfhosted=selfhosted,
             purpose="classifier",
             system=classifier_system_prompt(bot_display_name),
             prompt=prompt,
@@ -85,11 +84,7 @@ async def classify(
     except Exception:  # fail-closed boundary: any failure means silence
         log.warning("thread_participation.classifier_failed", exc_info=True)
         return ClassifierOutcome(SILENCE_ON_ERROR, None)
-    usage = ClassifierUsage(
-        input_tokens=done.usage.input_tokens,
-        output_tokens=done.usage.output_tokens,
-        cache_read_input_tokens=done.usage.cache_read_input_tokens,
-    )
+    usage = done.usage
     try:
         if done.refused:
             raise ValueError("classifier call was refused")

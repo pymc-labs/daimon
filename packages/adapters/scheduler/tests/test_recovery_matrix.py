@@ -454,6 +454,12 @@ SHUTDOWN_LANES: dict[str, tuple[str, str]] = {
         "packages/core/tests/workflows/test_runs.py"
         "::test_lost_worker_after_a_send_is_unknown_until_the_owner_decides",
     ),
+    "_reattach_agent_chats": (
+        "a turn whose runner stops beating is claimed by the next pass: a self-hosted one "
+        "goes on under its own key, any other ends as restarted, and its queued message runs",
+        "packages/core/tests/test_agent_chat_turns.py"
+        "::test_a_stale_turn_and_its_follow_up_go_on_with_no_reader",
+    ),
     "_sweep_long_jobs": (
         "the job keeps its lease; once it lapses, the next scheduler resumes the same worker "
         "and never sends its task twice",
@@ -474,6 +480,7 @@ RUNS_NO_AGENT = frozenset(
         "_send_held_owner_notices",
         "_settle_promo_credit",
         "_sweep_compute",
+        "_sweep_erasure",
         "_sweep_github_app_tokens",
         "_sweep_github_connect_flows",
         "_sweep_github_issued_tokens",
@@ -488,8 +495,10 @@ RUNS_NO_AGENT = frozenset(
         "_sweep_retired_turn_card_intents",
         "_sweep_routine_outputs",
         "_sweep_secret_shares",
+        "_sweep_selfhosted_catalogs",
         "_sweep_slack_event_dedup",
         "_sweep_wizard_sessions",
+        "_sweep_write_proofs",
         "_usage_sweep_once",
         # Every staged loop: each is a background refresh behind its switch, never a turn.
         "staged.run_staged_loop",

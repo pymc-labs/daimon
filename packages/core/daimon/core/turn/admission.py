@@ -34,13 +34,14 @@ from anthropic import APIError, APIStatusError
 from anthropic.types.beta import BetaEnvironment, BetaManagedAgentsAgent
 from daimon.core import channel_backend
 from daimon.core.access_policy import (
+    CHANNEL_SCOPE_PREFIX,
     TenantAccessPolicy,
     agent_invoker_roles,
     with_public_thread_room,
 )
 from daimon.core.agent_identity import shown_name
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
-from daimon.core.anthropic_guard import anthropic_configured
+from daimon.core.anthropic_guard import anthropic_configured, independent_wake_provider_context
 from daimon.core.approval_gate import ApprovalGate, resolve_approval_gate
 from daimon.core.authz import (
     Action,
@@ -158,8 +159,12 @@ from daimon.core.spend_gate import (
     spend_gate,
     spend_gate_in_new_session,
 )
-from daimon.core.stores import agent_backends, agent_owners, mux_state
-from daimon.core.stores.access_policy import PolicyBusyError, load_access_policy
+from daimon.core.stores import agent_owners, mux_state
+from daimon.core.stores.access_policy import (
+    PolicyBusyError,
+    load_access_policy,
+    lock_policy_writes_shared,
+)
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.audience_facts import FACTS_WAIT_S, wait_for_usable_facts
 from daimon.core.stores.channel_skills import list_channel_skills
@@ -174,7 +179,12 @@ from daimon.core.stores.scoped_config_read import resolve as resolve_config
 from daimon.core.stores.scoped_config_write import clear_agent_references
 from daimon.core.stores.shared_channels import mark_channel_shared
 from daimon.core.stores.thread_sessions import get_thread_session_at
-from daimon.core.thread_models import apply_thread_model, conversation_key, thread_backend
+from daimon.core.thread_models import (
+    apply_thread_model,
+    conversation_key,
+    step_revision,
+    thread_backend,
+)
 from daimon.core.thread_release import (
     apply_thread_release,
     release_due,
@@ -194,6 +204,7 @@ from daimon.core.turn.errors import (
 )
 from daimon.core.turn.invocation import unattended_invocation
 from daimon.core.turn.outcomes import TurnObservation, backend_label, current_outcome
+from daimon.core.turn.posture import ExemptReason
 from daimon.core.turn.slots import register_spend_recheck
 from daimon.core.turn.stage_timing import elapsed_ms, stage_timer
 from daimon.core.turn_hold import RequesterOrg, TurnHold
@@ -202,6 +213,7 @@ from daimon.core.web_roles_rules import is_admin as is_web_admin
 from daimon.core.web_roles_rules import role_of_account
 from mux.contracts.admission import Admission as BackendAdmission
 from mux.contracts.config import BackendConfig, ConfigRevision, ResolvedBackend, resolve_default
+from mux.contracts.errors import InvalidConfig
 from mux.contracts.ids import ChannelRef, Provider, Scope, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.errors import ScopeViolation
@@ -320,9 +332,9 @@ class ThreadFollow:
 
 def _effective_model(provider: Provider, model: str | None) -> str | None:
     """A provider default stored as None is that provider's default model."""
-    from mux.profiles import backend_selection
+    from mux.profiles import fixed_default_model
 
-    return model or backend_selection(provider).model
+    return model or fixed_default_model(provider)
 
 
 async def _thread_follow(
@@ -368,8 +380,6 @@ async def _thread_follow(
         if preference is not None and preference.backend is not None
         else MANAGED_AGENTS.provider
     )
-    if provider == LOOP.provider:
-        return None
     model = _effective_model(provider, preference.model if preference is not None else None)
     pin = (
         await mux_state.config_thread_pin(session, channel, retained_local)
@@ -392,14 +402,12 @@ async def _thread_follow(
         return None
     # Only toward a provider that can run here: an unavailable preference never
     # strands a conversation that still works where it is.
-    selection = backend_selection(provider)
-    if model is not None:
-        selection = selection.model_copy(update={"model": model})
     try:
         check_backend(
-            ConfigRevision.create(channel, 0, selection), enabled_backends=enabled_backends
+            ConfigRevision.create(channel, 0, backend_selection(provider, model)),
+            enabled_backends=enabled_backends,
         )
-    except BackendUnsupported:
+    except (BackendUnsupported, InvalidConfig):
         return None
     return ThreadFollow("stays" if shared else "moved", provider, model)
 
@@ -454,6 +462,14 @@ class AdmitRequest:
     relay_scoped: bool = False
     # The standing the turn read for its person (`Admission.person`); its helpers take it.
     person: Standing | None = None
+    # The turn is not charged (`Admission.billing_exempt`); nor are its helpers.
+    billing_exempt: ExemptReason | None = None
+    # The account a caller with no person runs under (`admit(personless_account_id=...)`).
+    personless_account_id: uuid.UUID | None = None
+    #: An agent chat conversation started with a report bundle (`isolated_chat`).
+    isolated_chat: bool = False
+    #: An agent chat message a signed-in person sent, not an agent's key (`helpers.person_asked`).
+    signed_in_person: bool = False
 
 
 @dataclass
@@ -547,6 +563,9 @@ class Admission:
         default=None, compare=False, repr=False
     )
     backend_footer_profile: str | None = field(default=None, compare=False, repr=False)
+    # The team's self-hosted harness agent, read with a channel's self-hosted pin: every
+    # other agent behind the pin runs its own source there (`serves_source`).
+    selfhosted_harness_id: str | None = field(default=None, compare=False, repr=False)
     # M03: this conversation moved to the agent's switched model provider on this
     # message ("moved"), or is shared and stays on its own ("stays", with the
     # agent's selection for new conversations).
@@ -575,6 +594,9 @@ class Admission:
     features: FeatureSnapshot | None = field(default=None, compare=False, repr=False)
     # A routine fire whose admin opt-in matched this run keeps its built-in tools.
     routine_sandbox_tools: bool = field(default=False, compare=False, repr=False)
+    # No person pays for this turn (`admit(billing_exempt=...)`): no spend gate ran,
+    # and its usage is not charged (`daimon.core.turn.run.prepared_billing`).
+    billing_exempt: ExemptReason | None = None
     # The GitHub answer of the room rule (`daimon.core.outside_access`), decided again by
     # `reauthorize` when the session is built. Only mode `on` applies it.
     github: GithubAccess = KEEP_GITHUB
@@ -665,6 +687,28 @@ class Admission:
         ):
             _log_backend_unsupported("admission_origin")
             raise AdmissionDenied(reason="backend_unsupported")
+
+
+def is_direct_mention_admission(admission: Admission, *, thread_id: str) -> bool:
+    grant = admission.grant
+    return (
+        grant is not None
+        and grant.platform == "discord"
+        and grant.thread_id == thread_id
+        and grant.human_invocation
+        and grant.public_thread
+        and not grant.is_dm
+        and grant.asked_by is None
+        and not grant.subject.client
+        and admission.shared_owner is None
+        and not admission.shared_channel
+        and not (admission.hold and admission.hold.client)
+        and admission.config.thread_binding_kind is None
+        and (
+            admission.backend_revision is None
+            or admission.backend_revision.profile == MANAGED_AGENTS.profile_id
+        )
+    )
 
 
 async def counterpart_pin(
@@ -802,7 +846,7 @@ def _refuse_managed_fallback(
         return
     raise AdmissionDenied(
         reason="backend_unsupported",
-        cause="agent_backend",
+        cause="record_on_claude",
         provider=MANAGED_AGENTS.provider if revision is None else revision.backend,
     )
 
@@ -822,8 +866,12 @@ async def admit(
     is_dm: bool = False,
     dm_source_channel_id: str | None = None,
     dm_agent_name: str | None = None,
-    routine_agent_name: str | None = None,
+    own_agent_name: str | None = None,
+    own_agent_id: str | None = None,
+    billing_exempt: ExemptReason | None = None,
+    personless_account_id: uuid.UUID | None = None,
     routine_thread_id: str | None = None,
+    step_model: str | None = None,
     dm_no_source: bool = False,
     cold_dm: bool = False,
     category_id: str | None = None,
@@ -856,8 +904,13 @@ async def admit(
     `principal_platform` names the platform `external_user_id` belongs to when it
     is not the one the turn runs on (a web person linked to a platform account).
     `helper` admits a helper's turn as its agent (`admit_helper`), and
-    `routine_agent_name` a routine's fire as the routine's own agent, and
-    `routine_thread_id` the thread it posts to, whose kept provider it runs on.
+    `own_agent_name` a turn as a named agent rather than the channel's (a routine's
+    fire, an agent chat), by its record `own_agent_id` when the caller knows it,
+    `billing_exempt` a turn no person pays for (no spend gate),
+    `personless_account_id` the account a caller with no person behind it runs under, as
+    the principal `external_user_id` names without reading or recording one,
+    `routine_thread_id` the thread it posts to, whose kept provider it runs on, and
+    `step_model` a workflow step's own model, which replaces its place's (`step_revision`).
     """
     observation = current_outcome.get() or TurnObservation(
         deps.sessionmaker, tenant_id, platform, channel_id, thread_id
@@ -880,8 +933,12 @@ async def admit(
                 is_dm=is_dm,
                 dm_source_channel_id=dm_source_channel_id,
                 dm_agent_name=dm_agent_name,
-                routine_agent_name=routine_agent_name,
+                own_agent_name=own_agent_name,
+                own_agent_id=own_agent_id,
+                billing_exempt=billing_exempt,
+                personless_account_id=personless_account_id,
                 routine_thread_id=routine_thread_id,
+                step_model=step_model,
                 dm_no_source=dm_no_source,
                 cold_dm=cold_dm,
                 category_id=category_id,
@@ -954,6 +1011,8 @@ async def admit(
         public_thread=public_thread,
         relay_scoped=result.relay_scoped,
         person=result.person,
+        billing_exempt=billing_exempt,
+        personless_account_id=personless_account_id,
     )
     return replace(result, observation=observation, request=request)
 
@@ -991,6 +1050,8 @@ async def admit_helper(
         surface=request.surface,
         principal_platform=request.principal_platform,
         public_thread=request.public_thread,
+        billing_exempt=request.billing_exempt,
+        personless_account_id=request.personless_account_id,
         helper=replace(helper, relay_scoped=request.relay_scoped, person=request.person),
     )
 
@@ -1021,8 +1082,12 @@ async def admit_impl(
     is_dm: bool = False,
     dm_source_channel_id: str | None = None,
     dm_agent_name: str | None = None,
-    routine_agent_name: str | None = None,
+    own_agent_name: str | None = None,
+    own_agent_id: str | None = None,
+    billing_exempt: ExemptReason | None = None,
+    personless_account_id: uuid.UUID | None = None,
     routine_thread_id: str | None = None,
+    step_model: str | None = None,
     dm_no_source: bool = False,
     cold_dm: bool = False,
     category_id: str | None = None,
@@ -1063,8 +1128,12 @@ async def admit_impl(
         is_dm=is_dm,
         dm_source_channel_id=dm_source_channel_id,
         dm_agent_name=dm_agent_name,
-        routine_agent_name=routine_agent_name,
+        own_agent_name=own_agent_name,
+        own_agent_id=own_agent_id,
+        billing_exempt=billing_exempt,
+        personless_account_id=personless_account_id,
         routine_thread_id=routine_thread_id,
+        step_model=step_model,
         dm_no_source=dm_no_source,
         cold_dm=cold_dm,
         category_id=category_id,
@@ -1107,8 +1176,12 @@ async def _admit_gates(
     is_dm: bool = False,
     dm_source_channel_id: str | None = None,
     dm_agent_name: str | None = None,
-    routine_agent_name: str | None = None,
+    own_agent_name: str | None = None,
+    own_agent_id: str | None = None,
+    billing_exempt: ExemptReason | None = None,
+    personless_account_id: uuid.UUID | None = None,
     routine_thread_id: str | None = None,
+    step_model: str | None = None,
     dm_no_source: bool = False,
     cold_dm: bool = False,
     category_id: str | None = None,
@@ -1143,12 +1216,20 @@ async def _admit_gates(
 
     # --- Identity resolution ---
     async with deps.sessionmaker() as session:
-        principal = await get_or_create_platform_principal(
-            session,
-            tenant_id=tenant_id,
-            platform=principal_platform or platform,
-            external_id=external_user_id,
+        # A caller with no person behind it has no principal of record and makes none.
+        principal = (
+            await get_or_create_platform_principal(
+                session,
+                tenant_id=tenant_id,
+                platform=principal_platform or platform,
+                external_id=external_user_id,
+            )
+            if personless_account_id is None
+            else None
         )
+        account_id = principal.account_id if principal is not None else personless_account_id
+        assert account_id is not None, "a turn runs under an account"
+        foreign = principal is not None and principal.foreign_home_id is not None
         # Only a Discord server has a mode; every other platform is `off`. One read
         # serves this admission's standing, hold and facts.
         mode: AudienceMode = (
@@ -1164,7 +1245,7 @@ async def _admit_gates(
             principal_platform=principal_platform,
             external_user_id=external_user_id,
             requester_org=requester_org,
-            foreign=principal.foreign_home_id is not None,
+            foreign=foreign,
             mode=mode,
             event_role_ids=None if standing is None else standing.event_role_ids,
             helper_person=None if helper is None else helper.person,
@@ -1180,18 +1261,19 @@ async def _admit_gates(
                 resolver=deps.membership_resolver,
                 mode=mode,
                 # The same sources, already read; a helper's standing is its asker's.
-                known=person if helper is None and principal.foreign_home_id is None else None,
+                known=person if helper is None and not foreign else None,
             )
-        client = requester_org is not RequesterOrg.HOST or principal.foreign_home_id is not None
-        await _record_requester(
-            session,
-            principal_id=principal.id,
-            account_id=principal.account_id,
-            requester_org=requester_org,
-            requester_home_id=requester_home_id,
-            role=role,
-            already_foreign=principal.foreign_home_id is not None,
-        )
+        client = requester_org is not RequesterOrg.HOST or foreign
+        if principal is not None:
+            await _record_requester(
+                session,
+                principal_id=principal.id,
+                account_id=account_id,
+                requester_org=requester_org,
+                requester_home_id=requester_home_id,
+                role=role,
+                already_foreign=foreign,
+            )
         shared = False
         source_shared = False
         audience: ChannelAudience | None = None
@@ -1236,7 +1318,7 @@ async def _admit_gates(
                 channel=channel_ref(tenant_id, platform, channel_id),
                 thread_id=slot_thread_id or "",
             ),
-            account_id=str(principal.account_id),
+            account_id=str(account_id),
         )
         if deps.backend_selection_enabled and slot_thread_id is not None and not is_dm:
             released = await release_due(deps.sessionmaker, state_store, own_slot)
@@ -1287,10 +1369,8 @@ async def _admit_gates(
         subject = replace(subject, is_admin=platform_admin and hold is None, client=client)
         # Stored authority belongs only to live platform admins. A grant affects
         # this subject, never the hub's account/transcript admin exception.
-        if role is not None and requester_org is RequesterOrg.HOST:
-            await set_role(
-                session, principal.account_id, Role.ADMIN if platform_admin else Role.USER
-            )
+        if role is not None and requester_org is RequesterOrg.HOST and principal is not None:
+            await set_role(session, account_id, Role.ADMIN if platform_admin else Role.USER)
         await session.commit()
         if (
             platform == "discord"
@@ -1316,10 +1396,10 @@ async def _admit_gates(
         mark("start_policy")
 
         if (observation := current_outcome.get()) is not None:
-            observation.account_id = principal.account_id
+            observation.account_id = account_id
 
         scope = ScopeContext(
-            account_id=principal.account_id,
+            account_id=account_id,
             tenant_id=tenant_id,
             channel_id=channel_id,
             platform=platform,
@@ -1333,12 +1413,12 @@ async def _admit_gates(
             config = config.model_copy(
                 update={"agent_name": dm_agent_name, "responder_ma_agent_id": None}
             )
-        if routine_agent_name is not None:
-            # A routine runs its own agent, not the channel's, in a fresh scope.
+        if own_agent_name is not None:
+            # A routine or an agent chat runs its own agent, not the channel's, in a fresh scope.
             if thread_id is not None:
-                raise ValueError("A routine's agent override requires a fresh scope")
+                raise ValueError("An own-agent override requires a fresh scope")
             config = config.model_copy(
-                update={"agent_name": routine_agent_name, "responder_ma_agent_id": None}
+                update={"agent_name": own_agent_name, "responder_ma_agent_id": own_agent_id}
             )
         # Feature-disabled turns retain the existing channel read and skip all
         # agent preference, materialization and thread-pinning work.
@@ -1392,7 +1472,7 @@ async def _admit_gates(
             nonlocal backend_revision, backend_revision_origin, backend_footer_profile
             assert channel is not None and provider_thread_id is not None
             thread = ThreadRef(channel=channel, thread_id=provider_thread_id)
-            slots = [Slot(thread=thread, account_id=str(principal.account_id))]
+            slots = [Slot(thread=thread, account_id=str(account_id))]
             if backend_ever_shared:
                 slots.insert(0, Slot(thread=thread))
             for slot in slots:
@@ -1448,7 +1528,7 @@ async def _admit_gates(
                     tenant_id=tenant_id,
                     platform=platform,
                     thread_id=provider_thread_id,
-                    account_id=principal.account_id,
+                    account_id=account_id,
                     at=now,
                 )
                 if previous is not None:
@@ -1470,7 +1550,7 @@ async def _admit_gates(
                 session,
                 Slot(
                     thread=ThreadRef(channel=channel, thread_id=routine_thread_id),
-                    account_id=str(principal.account_id),
+                    account_id=str(account_id),
                 ),
             )
         if (
@@ -1514,45 +1594,6 @@ async def _admit_gates(
             environment_name_tier=config.environment_name_tier,
         )
 
-    # A self-hosted agent preference without its operator grant is refused before
-    # resolving its source through Anthropic. The name lookup can only deny; it never
-    # selects a backend or grants authority to another resource with the same name.
-    if (
-        selection_enabled
-        and channel is not None
-        and not configured_channel
-        and retained_revision is None
-    ):
-        async with deps.sessionmaker() as session:
-            if config.responder_ma_agent_id is not None:
-                preference = await agent_backends.current(
-                    session,
-                    tenant_id,
-                    derive_agent_uuid(
-                        tenant_id=tenant_id, ma_agent_id=config.responder_ma_agent_id
-                    ),
-                )
-                refused = (
-                    preference is not None
-                    and preference.backend == LOOP.provider
-                    and not channel_backend.agent_grant_holds(tenant_id, preference)
-                )
-            else:
-                from daimon.core.turn.runtimes import has_agent_grants
-
-                refused = not has_agent_grants(
-                    LOOP.profile_id, str(tenant_id)
-                ) and await agent_backends.has_backend_preference_by_name(
-                    session,
-                    tenant_id=tenant_id,
-                    agent_name=config.agent_name,
-                    backend=LOOP.provider,
-                )
-        if refused:
-            raise AdmissionDenied(
-                reason="backend_unsupported", cause="agent_backend", provider=LOOP.provider
-            )
-
     # --- Channel backend: its profile must meet the channel's configuration
     # and be runnable here. Before any MA call; a channel never configured has
     # no revision and skips it. ---
@@ -1573,7 +1614,8 @@ async def _admit_gates(
             policy.enabled_backends if selection_enabled else None,
         ) from err
 
-    # A channel's self-hosted pin runs a harness record; an agent's own choice runs its source.
+    # A channel's self-hosted pin runs a Daimon record, or a Claude agent's source as an
+    # agent's own choice does.
     selfhosted = (
         backend_revision is not None
         and backend_revision.backend == LOOP.provider
@@ -1581,18 +1623,16 @@ async def _admit_gates(
     )
     keyed = anthropic_configured(deps.anthropic)
     responder = config.responder_ma_agent_id
-    # A Daimon record: self-hosted, a `dm_` responder, a name a record holds, or any
-    # agent on a keyless install. Everything else is a Managed Agents agent, which needs the key.
+    # A Daimon record: a `dm_` responder, a name a record holds, or any agent on a keyless
+    # install. Everything else is a Managed Agents agent, which needs the key.
     record_scope = Scope(
         tenant_id=str(tenant_id),
-        account_id=str(principal.account_id),
+        account_id=str(account_id),
         principal_id=external_user_id,
         authorization_id="turn-admission",
     )
-    daimon_record = (
-        selfhosted
-        or (responder is not None and responder.startswith(DAIMON_ID_PREFIXES))
-        or (not keyed and responder is None)
+    daimon_record = (responder is not None and responder.startswith(DAIMON_ID_PREFIXES)) or (
+        not keyed and (responder is None or selfhosted)
     )
     if not daimon_record and responder is None:
         from daimon.core.turn.selfhosted_records import names_a_record
@@ -1605,6 +1645,7 @@ async def _admit_gates(
             cause="anthropic_unconfigured",
             provider=MANAGED_AGENTS.provider,
         )
+    selfhosted_harness_id: str | None = None
     if daimon_record:
         from daimon.core.turn.selfhosted_records import resolve_records
 
@@ -1628,6 +1669,7 @@ async def _admit_gates(
                 deps.defaults_root,
                 tenant_id=tenant_id,
                 public_url=deps.public_url,
+                door_names=deps.settings.mcp_identity.door_names if deps.settings else frozenset(),
             )
             try:
                 agent, environment = await resolve()
@@ -1641,6 +1683,12 @@ async def _admit_gates(
                     provider=MANAGED_AGENTS.provider,
                 ) from miss
         agent_id, env_id = agent.id, environment.id
+        if selfhosted:
+            from daimon.core.stores import selfhosted_catalog
+
+            async with deps.sessionmaker() as setup_session:
+                setup = await selfhosted_catalog.get_setup(setup_session, tenant_id=tenant_id)
+            selfhosted_harness_id = None if setup is None else setup.agent_id
         if (observation := current_outcome.get()) is not None:
             observation.agent_id = agent.id
     else:
@@ -1654,71 +1702,88 @@ async def _admit_gates(
                 deps.defaults_root,
                 tenant_id=tenant_id,
                 public_url=deps.public_url,
+                door_names=deps.settings.mcp_identity.door_names if deps.settings else frozenset(),
             )
 
-        # --- Resolve agent/environment via ma_resolver (self-heals on
-        # archive/recreate); MAResolverMissError propagates unwrapped. This path
-        # always passes cached_id=None, so the resolver's own liveness step never
-        # runs here, and its short TTL cache can hand back an id for an agent
-        # archived since it was cached -- the retrieve below is what settles it. ---
-        agent_id = config.responder_ma_agent_id
-        if agent_id is None:
-            agent_id = await resolve_agent(
+        # A Managed Agents agent lives on Anthropic: its record is read there even when
+        # its reply runs self-hosted, whose guard forbids every other Anthropic call.
+        async with independent_wake_provider_context():
+            # --- Resolve agent/environment via ma_resolver (self-heals on
+            # archive/recreate); MAResolverMissError propagates unwrapped. This path
+            # always passes cached_id=None, so the resolver's own liveness step never
+            # runs here, and its short TTL cache can hand back an id for an agent
+            # archived since it was cached -- the retrieve below is what settles it. ---
+            agent_id = config.responder_ma_agent_id
+            if agent_id is None:
+                agent_id = await resolve_agent(
+                    deps.anthropic,
+                    tenant_id=tenant_id,
+                    daimon_tag=config.agent_name,
+                    cached_id=None,
+                    apply_callable=_apply,
+                    cache=deps.resolver_cache,
+                    records=deps.sessionmaker,
+                )
+            env_id = await resolve_environment(
                 deps.anthropic,
                 tenant_id=tenant_id,
-                daimon_tag=config.agent_name,
+                daimon_tag=config.environment_name,
                 cached_id=None,
                 apply_callable=_apply,
                 cache=deps.resolver_cache,
+                records=deps.sessionmaker,
+                agent_id=agent_id,
             )
-        env_id = await resolve_environment(
-            deps.anthropic,
-            tenant_id=tenant_id,
-            daimon_tag=config.environment_name,
-            cached_id=None,
-            apply_callable=_apply,
-            cache=deps.resolver_cache,
-        )
 
-        # A bound thread resolves its responder by concrete id, never by name: a
-        # recreated namesake must not inherit the conversation. Which concrete
-        # lookup depends on why the thread is bound -- a setup conversation must
-        # answer as the built-in Daimon (`get_setup_responder` asserts that), while
-        # a thread whose task was handed to another agent answers as that agent,
-        # which is an ordinary tenant-and-archive-checked retrieve.
-        if config.thread_binding_kind in ("handoff", "owner", "web", "helper"):
-            agent = await get_setup_agent(
-                deps.anthropic, tenant_id=tenant_id, ma_agent_id=agent_id, records=deps.sessionmaker
-            )
-        elif config.thread_binding_id is not None:
-            agent = await get_setup_responder(
-                deps.anthropic, tenant_id=tenant_id, ma_agent_id=agent_id, records=deps.sessionmaker
-            )
-        else:
+            # A bound thread resolves its responder by concrete id, never by name: a
+            # recreated namesake must not inherit the conversation. Which concrete
+            # lookup depends on why the thread is bound -- a setup conversation must
+            # answer as the built-in Daimon (`get_setup_responder` asserts that), while
+            # a thread whose task was handed to another agent answers as that agent,
+            # which is an ordinary tenant-and-archive-checked retrieve.
+            if config.thread_binding_kind in ("handoff", "owner", "web", "helper"):
+                agent = await get_setup_agent(
+                    deps.anthropic,
+                    tenant_id=tenant_id,
+                    ma_agent_id=agent_id,
+                    records=deps.sessionmaker,
+                )
+            elif config.thread_binding_id is not None:
+                agent = await get_setup_responder(
+                    deps.anthropic,
+                    tenant_id=tenant_id,
+                    ma_agent_id=agent_id,
+                    records=deps.sessionmaker,
+                )
+            else:
+                try:
+                    agent = await retrieve_agent_cached(
+                        deps.anthropic, deps.resolver_cache, tenant_id, agent_id
+                    )
+                except APIStatusError as err:
+                    if err.status_code not in (400, 404):
+                        raise
+                    deps.resolver_cache.pop((tenant_id, "agent", config.agent_name), None)
+                    raise MAResolverMissError(
+                        kind="agent", tenant_id=tenant_id, daimon_tag=config.agent_name
+                    ) from err
+            if (observation := current_outcome.get()) is not None:
+                observation.agent_id = agent.id
             try:
-                agent = await retrieve_agent_cached(
-                    deps.anthropic, deps.resolver_cache, tenant_id, agent_id
+                environment = await retrieve_environment_cached(
+                    deps.anthropic,
+                    deps.resolver_cache,
+                    tenant_id,
+                    env_id,
+                    records=deps.sessionmaker,
                 )
             except APIStatusError as err:
                 if err.status_code not in (400, 404):
                     raise
-                deps.resolver_cache.pop((tenant_id, "agent", config.agent_name), None)
+                deps.resolver_cache.pop((tenant_id, "environment", config.environment_name), None)
                 raise MAResolverMissError(
-                    kind="agent", tenant_id=tenant_id, daimon_tag=config.agent_name
+                    kind="environment", tenant_id=tenant_id, daimon_tag=config.environment_name
                 ) from err
-        if (observation := current_outcome.get()) is not None:
-            observation.agent_id = agent.id
-        try:
-            environment = await retrieve_environment_cached(
-                deps.anthropic, deps.resolver_cache, tenant_id, env_id, records=deps.sessionmaker
-            )
-        except APIStatusError as err:
-            if err.status_code not in (400, 404):
-                raise
-            deps.resolver_cache.pop((tenant_id, "environment", config.environment_name), None)
-            raise MAResolverMissError(
-                kind="environment", tenant_id=tenant_id, daimon_tag=config.environment_name
-            ) from err
     mark("agent_environment")
 
     # --- Liveness check on the already-retrieved agent: it was archived out of
@@ -1819,7 +1884,7 @@ async def _admit_gates(
     )
     if helper is not None:
         here, owned = await _helper_reach(
-            deps, tenant_id, platform, channel_id, helper, account_id=principal.account_id
+            deps, tenant_id, platform, channel_id, helper, account_id=account_id
         )
         grant = replace(grant, helper_here=here, helper_owned=owned)
     if agent_invoker_roles(policy, grant.agent.names):
@@ -1901,7 +1966,7 @@ async def _admit_gates(
         provisional = Admission(
             is_platform_admin=platform_admin,
             effective_is_admin=effective_admin,
-            account_id=principal.account_id,
+            account_id=account_id,
             agent=agent,
             environment=environment,
             config=config.model_copy(update={"responder_ma_agent_id": agent.id}),
@@ -2112,12 +2177,46 @@ async def _admit_gates(
                 if preference is not None and preference.backend is not None:
                     backend_footer_profile = resolve_default(BackendConfig()).profile
 
+    async def take_step_model() -> None:
+        """A workflow step's own model replaces its place's, whichever tier chose that
+        (a pin, a conversation's pick or the agent), so pricing and the session run it."""
+        nonlocal backend_revision, backend
+        lane, model = backend_revision, step_model
+        if model is None or lane is None:
+            return
+
+        async def stepped() -> ConfigRevision:
+            # Allocated under the policy fence, as `resolve_turn_backend` allocates its own.
+            async with deps.sessionmaker() as step_session:
+                await lock_policy_writes_shared(step_session, tenant_id=tenant_id)
+                revision = await step_revision(step_session, lane, model, settings=deps.settings)
+                await step_session.commit()
+                return revision
+
+        backend_revision = await retry_fences(stepped, busy_error=PolicyBusyError)
+        try:
+            backend = check_backend(
+                backend_revision,
+                enabled_backends=policy.enabled_backends if selection_enabled else None,
+            )
+        except BackendUnsupported as err:
+            _log_backend_unsupported("step_model", err)
+            raise AdmissionDenied(
+                reason="backend_unsupported",
+                cause="model_unavailable",
+                provider=backend_revision.backend,
+            ) from err
+
     if not deps.agent_backends:
         await resolve_preference()
+        await take_step_model()
         _name_backend(backend_revision)
 
+    # An agent chat's own scope is no channel: as on Claude, a conversation outside one
+    # counts toward no channel budget and is no channel in a spend report.
+    own_scope = origin == "agent_chat" and channel_id.startswith(CHANNEL_SCOPE_PREFIX)
     budget_channel_id = agent_permissions(policy, grant.agent.names).budget_channel or (
-        dm_source_channel_id if is_dm else channel_id
+        dm_source_channel_id if is_dm else None if own_scope else channel_id
     )
     spend_request = SpendRequest(
         tenant_id=tenant_id,
@@ -2128,13 +2227,17 @@ async def _admit_gates(
         person=spend_person,
     )
     # One gate decides balance, channel budget and allowance, in that order, on
-    # one checked-out connection under READ COMMITTED.
+    # one checked-out connection under READ COMMITTED. A turn no person pays for skips it.
     async with deps.sessionmaker() as billing_session:
-        block = await spend_gate(
-            billing_session,
-            request=spend_request,
-            markup=deps.markup,
-            now=now,
+        block = (
+            None
+            if billing_exempt is not None
+            else await spend_gate(
+                billing_session,
+                request=spend_request,
+                markup=deps.markup,
+                now=now,
+            )
         )
         mark("spend_gate")
         if block == "balance_depleted":
@@ -2174,15 +2277,16 @@ async def _admit_gates(
                 server_admins=deps.server_admins,
             )
         raise AdmissionDenied(reason="channel_budget_exceeded")
-    register_spend_recheck(
-        partial(
-            spend_gate_in_new_session,
-            deps.sessionmaker,
-            request=spend_request,
-            markup=deps.markup,
-            checks=AFTER_QUEUE_CHECKS,
+    if billing_exempt is None:
+        register_spend_recheck(
+            partial(
+                spend_gate_in_new_session,
+                deps.sessionmaker,
+                request=spend_request,
+                markup=deps.markup,
+                checks=AFTER_QUEUE_CHECKS,
+            )
         )
-    )
 
     if daimon_record:
         # Daimon record skills are record references, resolved by the harness's
@@ -2221,6 +2325,7 @@ async def _admit_gates(
 
     if deps.agent_backends:
         await resolve_preference()
+        await take_step_model()
         _name_backend(backend_revision)
     _refuse_managed_fallback(daimon_record=daimon_record, revision=backend_revision)
     platform_skills = backend_platform_skills(
@@ -2262,6 +2367,7 @@ async def _admit_gates(
         backend_agent_revision=backend_agent_revision,
         backend_thread_id=backend_thread_id,
         backend_footer_profile=backend_footer_profile,
+        selfhosted_harness_id=selfhosted_harness_id,
         backend_follow=backend_follow,
         backend_ever_shared=backend_ever_shared,
         backend=backend,
@@ -2282,18 +2388,19 @@ async def _admit_gates(
         # it to anyone but its own execution grant, admins included. /dm-me
         # replaces this with its execution-specific grant.
         private_dm_id=(thread_id or channel_id) if is_dm else None,
-        account_id=principal.account_id,
+        account_id=account_id,
         agent=agent,
         environment=environment,
         config=config.model_copy(update={"responder_ma_agent_id": agent.id}),
         budget_channel_id=budget_channel_id,
+        billing_exempt=billing_exempt,
         channel_skills=channel_skills,
         platform_skill_ids=frozenset(skill.skill_id for skill in platform_skills),
         grant=grant,
         model_override=thread_model.model_override,
         model_effort=thread_model.model_effort,
         model_fell_back=thread_model.fell_back,
-        web=await _web_links(deps, tenant_id, principal.account_id, chat_admin=effective_admin),
+        web=await _web_links(deps, tenant_id, account_id, chat_admin=effective_admin),
         **_room_rule(github_mode, None if is_dm or platform != "discord" else audience, person),
     )
     result = replace(result, features=await features_at(result))
@@ -2311,7 +2418,7 @@ async def _admit_gates(
             own_slot,
             generation=follow_generation,
             tenant_id=tenant_id,
-            account_id=principal.account_id,
+            account_id=account_id,
             now=now,
             openai_project=deps.openai_project,
         )
@@ -2322,7 +2429,7 @@ async def _admit_gates(
             state_store,
             own_slot,
             tenant_id=tenant_id,
-            account_id=principal.account_id,
+            account_id=account_id,
             now=now,
             openai_project=deps.openai_project,
         )
@@ -2593,7 +2700,7 @@ def _require_run_agent(policy: TenantAccessPolicy, grant: AdmissionGrant) -> Non
     ):
         raise AdmissionDenied(reason="own_agents_only")
     # A helper's turn: its agent must also belong here, as a hand-off's must.
-    decision = authorize(
+    _require_agent_action(
         policy,
         subject=subject,
         action=Action.RUN_AGENT if grant.asked_by is None else Action.ASK_AGENT,
@@ -2604,6 +2711,31 @@ def _require_run_agent(policy: TenantAccessPolicy, grant: AdmissionGrant) -> Non
         answers_here=grant.helper_here,
         reach=AgentReach(owned=grant.helper_owned),
     )
+
+
+def _require_agent_action(
+    policy: TenantAccessPolicy,
+    *,
+    subject: Subject,
+    action: Action,
+    surface: Surface,
+    agent: AgentRef,
+    place: Place,
+    hold: TurnHold | None,
+    answers_here: bool,
+    reach: AgentReach,
+) -> None:
+    decision = authorize(
+        policy,
+        subject=subject,
+        action=action,
+        surface=surface,
+        agent=agent,
+        place=place,
+        hold=hold,
+        answers_here=answers_here,
+        reach=reach,
+    )
     if not decision:
         if decision.reason in ("own_agents_only", "invoker_not_allowed"):
             raise AdmissionDenied(reason=decision.reason)
@@ -2613,6 +2745,27 @@ def _require_run_agent(policy: TenantAccessPolicy, grant: AdmissionGrant) -> Non
             if decision.reason == "admin_required"
             else "runs_elsewhere"
         )
+
+
+def require_public_discord_permission(
+    policy: TenantAccessPolicy,
+    *,
+    subject: Subject,
+    agent: AgentRef,
+    place: Place,
+) -> None:
+    _require_turn_start(policy, subject, place, None)
+    _require_agent_action(
+        policy,
+        subject=subject,
+        action=Action.RUN_AGENT,
+        surface=Surface.CHANNEL,
+        agent=agent,
+        place=place,
+        hold=None,
+        answers_here=False,
+        reach=AgentReach(owned=False),
+    )
 
 
 def _approval_gate_for(
@@ -2674,14 +2827,21 @@ def _asks_before_publishing(policy: TenantAccessPolicy, grant: AdmissionGrant) -
     )
 
 
-def _is_own_agent(policy: TenantAccessPolicy, grant: AdmissionGrant) -> bool:
+def own_agent_here(policy: TenantAccessPolicy, agent: AgentRef, place: Place) -> bool:
     """An isolated channel's own agent at work there, whose memory stays writable."""
     here = channel_permissions(
         policy,
-        channel_id=grant.run_place.channel_id,
-        parent_channel_id=grant.run_place.parent_channel_id,
+        channel_id=place.channel_id,
+        parent_channel_id=place.parent_channel_id,
     )
-    return at_home(agent_permissions(policy, grant.agent.names), here)
+    return at_home(agent_permissions(policy, agent.names), here)
+
+
+# Keep the grant-shaped entry point alongside the pure calculation.
+def _is_own_agent(  # pyright: ignore[reportUnusedFunction]
+    policy: TenantAccessPolicy, grant: AdmissionGrant
+) -> bool:
+    return own_agent_here(policy, grant.agent, grant.run_place)
 
 
 async def _tightened_hold(
@@ -2948,6 +3108,29 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
     )
 
 
+def inherited_memory_read_only(
+    policy: TenantAccessPolicy,
+    agent: AgentRef,
+    place: Place,
+    thread_id: str | None,
+    seals: frozenset[str],
+) -> bool:
+    if not seals:
+        return False
+    own_channel = agent_permissions(policy, agent.names).home
+    own = own_agent_here(policy, agent, place) and all(
+        seal
+        in {
+            own_channel,
+            thread_id,
+            f"{own_channel}:{thread_id}" if thread_id is not None else None,
+        }
+        or home_of(policy, seal) == own_channel
+        for seal in seals
+    )
+    return not own
+
+
 async def restrict_inherited_memory(
     deps: TurnDeps, admission: Admission, seals: frozenset[str]
 ) -> Admission:
@@ -2955,22 +3138,14 @@ async def restrict_inherited_memory(
     if not seals or admission.memory_read_only:
         return admission
     grant = admission.grant
-    own = False
     if grant is not None:
         async with deps.sessionmaker() as db:
             policy = await load_access_policy(db, tenant_id=grant.tenant_id)
-        own_channel = agent_permissions(policy, grant.agent.names).home
-        own = _is_own_agent(policy, grant) and all(
-            seal
-            in {
-                own_channel,
-                grant.thread_id,
-                f"{own_channel}:{grant.thread_id}" if grant.thread_id is not None else None,
-            }
-            or home_of(policy, seal) == own_channel
-            for seal in seals
-        )
-    return admission if own else replace(admission, memory_read_only=True)
+        if not inherited_memory_read_only(
+            policy, grant.agent, grant.run_place, grant.thread_id, seals
+        ):
+            return admission
+    return replace(admission, memory_read_only=True)
 
 
 async def require_current_spend(
@@ -3073,12 +3248,24 @@ async def _dm_memory_read_only(deps: TurnDeps, grant: AdmissionGrant) -> bool:
         )
 
 
+def place_memory_read_only(
+    policy: TenantAccessPolicy,
+    agent: AgentRef,
+    place: Place,
+    sealed: bool,
+    narrow_room: bool,
+    dm_read_only: bool,
+) -> bool:
+    """A narrow room makes memory read-only even for its own agent."""
+    return (sealed and not own_agent_here(policy, agent, place)) or dm_read_only or narrow_room
+
+
 def _memory_read_only(
     policy: TenantAccessPolicy, grant: AdmissionGrant, sealed: bool, dm_read_only: bool
 ) -> bool:
-    """A sealed room is read-only for every agent but its own; a narrow room (by its
-    stored facts) is read-only for its own agent too."""
-    return (sealed and not _is_own_agent(policy, grant)) or dm_read_only or grant.narrow_room
+    return place_memory_read_only(
+        policy, grant.agent, grant.run_place, sealed, grant.narrow_room, dm_read_only
+    )
 
 
 async def _awaits_its_switch_here(
@@ -3292,6 +3479,7 @@ async def _capture_backend_source(
                     deps.anthropic,
                     tenant_id=context.tenant_id,
                     name=config.environment_name,
+                    agent_id=source.source.ref.id,
                     records=deps.sessionmaker,
                 ),
             )

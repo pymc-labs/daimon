@@ -6,6 +6,7 @@ from secrets import randbits
 from uuid import uuid4
 
 from daimon.core.stores.discord_message_admissions import (
+    MessageClaim,
     claim_message,
     finish_messages,
     replay_channels,
@@ -31,7 +32,7 @@ async def test_two_startup_workers_admit_a_missed_message_once(
         await owner_b.execute(text("SELECT pg_advisory_lock(:key)"), {"key": owner_key + 1})
         try:
 
-            async def worker(owner: int) -> bool:
+            async def worker(owner: int) -> MessageClaim | None:
                 async with db_session_factory() as session:
                     result = await claim_message(
                         session,
@@ -45,10 +46,10 @@ async def test_two_startup_workers_admit_a_missed_message_once(
                     await session.commit()
                     return result
 
-            assert sorted(await asyncio.gather(worker(owner_key), worker(owner_key + 1))) == [
-                False,
-                True,
-            ]
+            assert set(await asyncio.gather(worker(owner_key), worker(owner_key + 1))) == {
+                None,
+                MessageClaim.NEW,
+            }, "only the first claim is new"
             await finish_messages(db_session, tenant_id=tenant.id, message_ids=("2",))
             await db_session.commit()
         finally:
@@ -81,6 +82,18 @@ async def test_pending_followup_is_reclaimed_only_after_its_process_exits(
                     owner_key=owner_key,
                 )
                 await session.commit()
+            assert (
+                await claim_message(
+                    db_session,
+                    tenant_id=tenant.id,
+                    channel_id="1",
+                    message_id="2",
+                    owner_key=owner_key,
+                    resume_owned=True,
+                )
+                is MessageClaim.RECLAIMED
+            ), "a local queue handoff resumes the original receipt"
+            await db_session.commit()
             assert not await claim_message(
                 db_session,
                 tenant_id=tenant.id,
@@ -91,9 +104,10 @@ async def test_pending_followup_is_reclaimed_only_after_its_process_exits(
             await db_session.commit()
         finally:
             await owner.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": owner_key})
-    assert await claim_message(
+    reclaimed = await claim_message(
         db_session, tenant_id=tenant.id, channel_id="1", message_id="2", owner_key=owner_key + 1
     )
+    assert reclaimed is MessageClaim.RECLAIMED, "takeover keeps the original receipt's provenance"
     await finish_messages(db_session, tenant_id=tenant.id, message_ids=("2",))
     await db_session.commit()
     assert not await claim_message(

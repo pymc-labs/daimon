@@ -208,6 +208,7 @@ async def handle_here_command(runtime: SlackRuntime, payload: dict[str, Any]) ->
                 channel_id=channel_id,
                 thread_id=None,
                 caller_id=user_id,
+                default=runtime.deployment_default,
             ),
             runtime.sessionmaker() as session,
         ):

@@ -151,3 +151,71 @@ def test_checkpoint_warning_displays_one_stable_nonterminal_notice():
     replay = value.model_copy(update={"id": "later-warning", "turn_id": "later-turn"})
     (repeated,) = display_batch(replay, session_id="session")
     assert repeated.id == notice.id  # Existing display reducers replace by id.
+
+
+@pytest.mark.parametrize(("asked", "restarted"), [(False, False), (True, False), (False, True)])
+async def test_a_root_the_harness_interrupted_unasked_fails_live_and_on_replay(asked, restarted):
+    """A harness restart ends the root interrupted: the reply fails with the usual notice,
+    live and on replay. Only a stop Daimon asked for (`interrupt`) reads as stopped, and a
+    stop asked before a restart is read back from its durable cancel."""
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from daimon.core.turn.driver import InterruptedDuringRecovery
+    from daimon.core.turn.hosted_io import SelfHostedTurnIO
+    from mux.contracts.ids import ResourceRef, Scope
+    from mux.errors import ProviderError
+
+    ended = event(
+        "session.turn_ended",
+        {"root_turn_id": "turn", "outcome": "interrupted", "native_reason": "process_interrupted"},
+    )
+    session = ResourceRef(
+        id="session",
+        kind="session",
+        provider="selfhosted",
+        account_scope_id="t",
+        tenant_id="t",
+        account_id="a",
+    )
+
+    class Events:
+        async def list(self, scope, ref, *, page):
+            return SimpleNamespace(data=[ended], has_more=False, next_cursor=None)
+
+        async def reconcile(self, scope, ref):
+            return SimpleNamespace(session=session)
+
+    class Journal:
+        async def record(self, ref, value, *, source_key=None):
+            pass
+
+        async def cancel_asked(self, ref):
+            return restarted
+
+    def turn_io() -> SelfHostedTurnIO:
+        backend = SimpleNamespace(
+            events=Events(), capabilities=lambda: SimpleNamespace(profile_id="selfhosted.loop")
+        )
+        io = SelfHostedTurnIO(
+            cast(Any, backend),
+            Scope(tenant_id="t", account_id="a", principal_id="p", authorization_id="z"),
+            session,
+            persistence=cast(Any, Journal()),
+            root_turn_id="turn",
+        )
+        io._stop_asked = asked  # what `interrupt` sets first
+        return io
+
+    if asked or restarted:
+        if asked:
+            (frame,) = turn_io()._frames(ended)
+            assert frame.native is not None and frame.native.type == "session.status_idle"
+        with pytest.raises(InterruptedDuringRecovery):
+            await turn_io().replay()
+        return
+    with pytest.raises(ProviderError) as live:
+        turn_io()._frames(ended)
+    with pytest.raises(ProviderError) as replayed:
+        await turn_io().replay()
+    assert live.value.native_code == replayed.value.native_code == "host_root_failed"

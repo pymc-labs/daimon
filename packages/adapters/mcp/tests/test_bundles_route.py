@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 
 import httpx
+import pytest
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import FileMetadata
 from daimon.adapters.mcp.server import create_mcp_app
@@ -19,7 +20,10 @@ from daimon.core.config import (
     McpSettings,
     Settings,
 )
+from daimon.core.stores import agent_backends
+from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores.pending_file_deletes import list_due_pending_file_deletes
+from daimon.testing.factories import make_account
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -317,3 +321,76 @@ async def test_bundles_happy_path_returns_signed_handle_and_enqueues_delete(
     )
     matching = [row for row in due if row.file_id == "file_happy_path"]
     assert len(matching) == 1, "exactly one pending-delete row must exist for the uploaded file_id"
+
+
+async def _hosted_app(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    capture: _FilesUploadCapture,
+    token: dict[str, object],
+) -> tuple[Starlette, uuid.UUID, uuid.UUID]:
+    """An app whose token names an agent that runs on a self-hosted harness."""
+    async with sessionmaker.begin() as db:
+        tenant_id = (await make_account(db)).tenant_id
+        agent_id = uuid.uuid4()
+        await agent_backends.put_revision(
+            db,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            local=1,
+            backend="selfhosted",
+            digest="d",
+            previous_local=None,
+            agent_name="helper",
+            preview_digest="d",
+        )
+    claims = {"client_id": "test", "tenant_id": str(tenant_id), "agent_id": str(agent_id), **token}
+    app = _build_app(sessionmaker, anthropic=_client_for(capture), tokens={_VALID_TOKEN: claims})
+    return app, tenant_id, agent_id
+
+
+async def test_a_bundle_for_an_agent_on_another_provider_is_kept_by_daimon(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    capture = _FilesUploadCapture()
+    app, tenant_id, agent_id = await _hosted_app(sessionmaker, capture, {})
+    body = gzip.compress(b"a small real gzip bundle body")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as ac:
+        r = await ac.put(
+            "/bundles", content=body, headers={"Authorization": f"Bearer {_VALID_TOKEN}"}
+        )
+    assert r.status_code == 200, f"expected 200, got {r.status_code}: {r.text}"
+    assert capture.upload_count == 0, "no Files API object is made for it"
+    claims = bundle_handle.verify(
+        _SECRET, r.json()["bundle"], tenant_id=tenant_id, agent_id=agent_id, now=datetime.now(UTC)
+    )
+    held_id = claims and bundle_handle.held_bundle_id(claims.file_id)
+    assert held_id is not None, "the handle names the row Daimon keeps"
+    async with sessionmaker() as db:
+        kept = await conversations.get_bundle(
+            db,
+            tenant_id=tenant_id,
+            agent_id=str(agent_id),
+            bundle_id=held_id,
+            now=datetime.now(UTC),
+        )
+    assert kept is not None and kept.content == body, "the row holds the uploaded bytes"
+    assert kept.sha256 == hashlib.sha256(body).hexdigest(), "and their hash"
+
+
+async def test_a_bundle_too_big_to_ride_in_a_message_is_refused_at_upload(
+    sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("daimon.adapters.mcp.bundles.MAX_FILE_BYTES", 100)
+    app, _, _ = await _hosted_app(sessionmaker, _FilesUploadCapture(), {})
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as ac:
+        r = await ac.put(
+            "/bundles",
+            content=_chunked_body(500),
+            headers={"Authorization": f"Bearer {_VALID_TOKEN}"},
+        )
+    assert r.status_code == 413, "a file a conversation would drop is refused when sent"
+    assert "100 byte limit" in r.text, "and says the limit that applies"

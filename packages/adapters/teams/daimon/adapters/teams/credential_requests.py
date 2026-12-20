@@ -85,6 +85,7 @@ from daimon.core.mcp_attach import (
     McpServerReplaceRefusedError,
     decide_mcp_connect,
 )
+from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
 from daimon.core.mcp_oauth import INVITE_BUTTON_LABEL, invite_copy, start_url
 from daimon.core.mcp_token_check import check_token, rejected_token_message
 from daimon.core.mcp_token_connect import (
@@ -403,6 +404,7 @@ class TeamsCredentialRequests:
                 agent=agent,
                 app_root_url=root,
                 now=now,
+                door_names=self._runtime.settings.mcp_identity.door_names,
                 location_verified=True,
             )
         except FormPinRefused as refused:
@@ -488,6 +490,8 @@ class TeamsCredentialRequests:
         elif row.kind == "env_file":
             work = self._save_env_file(row, agent, entries, service_url=url)
         elif row.kind == "mcp":
+            if row.target in self._runtime.settings.mcp_identity.door_names:
+                return dialog_message(DOOR_CONNECTION_REFUSAL)
             connect = await self._decide_mcp(row, agent, is_admin=is_admin)
             if not connect.refused:
                 rejected = await self._mcp_token_refusal(row, secret, url)
@@ -826,6 +830,7 @@ class TeamsCredentialRequests:
                     seeded_skill_names=seeded,
                     is_admin=is_admin,
                     token=pat,
+                    sessions=self._runtime.sessionmaker,
                 )
             except Exception as err:
                 # Upstream details stay in operator logs, never on the card.
@@ -1021,6 +1026,7 @@ class TeamsCredentialRequests:
                     agent_id=consumed.agent_id,
                     account_id=consumed.account_id,
                     server_name=consumed.target,
+                    door_names=self._runtime.settings.mcp_identity.door_names,
                     mcp_server_url=url,
                     token=secret,
                     replace_allowed=connect.replace_allowed,

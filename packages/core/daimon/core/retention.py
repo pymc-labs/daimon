@@ -26,8 +26,10 @@ from daimon.core.features.snapshot import FeaturePlace, feature_in, resolve_one
 from daimon.core.monitoring_sweep import sweep_monitored_events
 from daimon.core.ops_events_sweep import sweep_ops_events
 from daimon.core.stores import (
+    agent_chat_conversations,
     agent_posts,
     delivered_files,
+    erasure_work,
     file_uploads,
     mux_erasure,
     retention,
@@ -118,8 +120,30 @@ async def _security_audit(sm: async_sessionmaker[AsyncSession], days: int, now: 
                 if removed < BATCH:
                     break
 
+    global_failure: Exception | None = None
+    global_reason = "Receiver acknowledgement retention failed"
     try:
-        await _each_tenant(sm, tenant)
+        try:
+            while True:
+                async with sm() as session, session.begin():
+                    removed = await erasure_work.prune_acknowledgements(
+                        session, older_than=cutoff, limit=BATCH
+                    )
+                totals["erasure_acknowledgements.deleted"] += removed
+                if removed < BATCH:
+                    break
+        except Exception as exc:
+            # A global prune failure must leave the tenant prunes a chance to finish.
+            global_failure = exc
+
+        try:
+            await _each_tenant(sm, tenant)
+        except Incomplete as exc:
+            if global_failure is not None:
+                raise Incomplete(f"{exc}. {global_reason}") from exc
+            raise
+        if global_failure is not None:
+            raise Incomplete(global_reason) from global_failure
     finally:
         for event, count in totals.items():
             if count:
@@ -164,6 +188,10 @@ async def _conversations(
     totals: Counter[str] = Counter()
 
     async def tenant(tenant_id: uuid.UUID, cutoff: datetime) -> None:
+        # Before the journal: a continue finds no conversation, never one with no history.
+        totals["agent_chats.deleted"] += await _drain(
+            sm, retention.delete_idle_agent_chats, tenant_id=tenant_id, before=cutoff
+        )
         totals["thread_sessions.deleted"] += await _drain(
             sm, retention.delete_idle_thread_sessions, tenant_id=tenant_id, before=cutoff
         )
@@ -232,6 +260,13 @@ async def _uploads(sm: async_sessionmaker[AsyncSession], now: datetime) -> None:
         log.info("file_uploads.deleted", count=removed)
 
 
+async def _chat_bundles(sm: async_sessionmaker[AsyncSession], now: datetime) -> None:
+    async with sm.begin() as session:
+        removed = await agent_chat_conversations.delete_expired_bundles(session, now=now)
+    if removed:
+        log.info("agent_chat_bundles.deleted", count=removed)
+
+
 async def _logins(sm: async_sessionmaker[AsyncSession], now: datetime) -> None:
     removed = await _drain(sm, retention.delete_unreferenced_logins, before=now - LOGIN_GRACE)
     if removed:
@@ -297,6 +332,11 @@ def rules(settings: Settings) -> list[tuple[str, int, Run, timedelta]]:
     async def logins(sm: async_sessionmaker[AsyncSession], _: Settings, now: datetime) -> None:
         await _logins(sm, now)
 
+    async def chat_bundles(
+        sm: async_sessionmaker[AsyncSession], _: Settings, now: datetime
+    ) -> None:
+        await _chat_bundles(sm, now)
+
     async def monitored(sm: async_sessionmaker[AsyncSession], _: Settings, now: datetime) -> None:
         await sweep_monitored_events(sm, now=now, retention_days=settings.monitoring.retention_days)
 
@@ -312,6 +352,7 @@ def rules(settings: Settings) -> list[tuple[str, int, Run, timedelta]]:
         ("conversations", 1, _conversations, RERUN_EVERY),
         ("file_uploads", 1, uploads, RERUN_EVERY),
         ("web_logins", 1, logins, RERUN_EVERY),
+        ("agent_chat_bundles", 1, chat_bundles, HOURLY),
         ("archived_tenants", keep.archived_tenants_days, archived, RERUN_EVERY),
         ("monitored_events", settings.monitoring.retention_days, monitored, HOURLY),
         ("ops_events", settings.ops_events.retention_days, ops, HOURLY),

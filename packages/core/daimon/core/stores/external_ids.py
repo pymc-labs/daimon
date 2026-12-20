@@ -20,11 +20,13 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final, cast
+from uuid import UUID
 
 from daimon.core._models import AccountExternalId, PendingIdentityLink
 from sqlalchemy import CursorResult, Select, delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 EMAIL: Final = "email"
 GITHUB: Final = "github"
@@ -198,6 +200,59 @@ async def accounts_with(
         .order_by(AccountExternalId.made_at, AccountExternalId.account_id)
     )
     return list(rows.scalars())
+
+
+class PersonalEmailUnreadable(Exception): ...
+
+
+async def personal_email(
+    session: AsyncSession,
+    *,
+    tenant_id: UUID,
+    account_id: UUID,
+    platform_user_id: str,
+) -> str | None:
+    from daimon.core.stores import read_persisted_columns
+
+    holder = aliased(AccountExternalId)
+    competing_holder = (
+        select(holder.account_id)
+        .where(
+            holder.tenant_id == tenant_id,
+            holder.kind == EMAIL,
+            func.lower(holder.value) == func.lower(AccountExternalId.value),
+            holder.account_id != account_id,
+        )
+        .exists()
+    )
+    # One statement, so the address and its competing holders share one snapshot even at
+    # READ COMMITTED, where a second statement could miss a holder whose tie was just removed.
+    statement = select(
+        AccountExternalId.tenant_id,
+        AccountExternalId.value,
+        AccountExternalId.how,
+        AccountExternalId.platform,
+        AccountExternalId.platform_user_id,
+        AccountExternalId.status,
+        competing_holder.label("competing"),
+    ).where(AccountExternalId.account_id == account_id, AccountExternalId.kind == EMAIL)
+    row = (await read_persisted_columns(session, statement, reject_new=True)).one_or_none()
+    if row is None or row.status != "active" or row.how != IMPORTED:
+        return None
+    if (
+        row.tenant_id != tenant_id
+        or row.platform != "discord"
+        or row.platform_user_id != platform_user_id
+    ):
+        raise PersonalEmailUnreadable
+    value: str = row.value
+    try:
+        canonical = normal_value(EMAIL, value)
+    except ValueError as error:
+        raise PersonalEmailUnreadable from error
+    if canonical != value or row.competing:
+        raise PersonalEmailUnreadable
+    return value
 
 
 async def unlink(session: AsyncSession, *, account_id: uuid.UUID, kind: str) -> str | None:

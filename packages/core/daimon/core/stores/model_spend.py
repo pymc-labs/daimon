@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 import structlog
-from daimon.core._models import UsageObservation
+from daimon.core._models import UsageEvent, UsageObservation
 from daimon.core.pricing import (
     ProviderPrice,
     minimum_cost_of,
@@ -16,7 +16,7 @@ from daimon.core.pricing import (
 )
 from mux.state.usage_ledger import AppliedUsage
 from pydantic import ValidationError
-from sqlalchemy import ColumnElement, DateTime, and_, cast, or_, select
+from sqlalchemy import ColumnElement, DateTime, and_, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger(__name__)
@@ -65,8 +65,16 @@ async def provider_spend_today(session: AsyncSession, *, provider: str, now: dat
 
     Priced as `model_spend_today` prices one model. A model with no tariff current
     today is skipped and logged: no such model is run (`CappedFlashAccounting`, the
-    OpenAI daily cap), so only usage from before its tariff lapsed is left out.
+    OpenAI daily cap), so only usage from before its tariff lapsed is left out. No
+    table prices a self-hosted model: its requests count at the cost they settled at.
     """
+    if provider == "selfhosted":
+        settled = await session.scalar(
+            select(func.coalesce(func.sum(UsageEvent.settled_usd), 0)).where(
+                UsageEvent.settled_usd.is_not(None), UsageEvent.occurred_at >= utc_midnight(now)
+            )
+        )
+        return Decimal(settled or 0)
     rows = await _latest_today(session, now, provider)
     spent = Decimal(0)
     for usage in rows:

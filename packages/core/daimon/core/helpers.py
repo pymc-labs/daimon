@@ -23,7 +23,7 @@ import contextvars
 import mimetypes
 import shlex
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -31,13 +31,18 @@ from functools import partial
 
 import structlog
 from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
-from daimon.core.anthropic_guard import anthropic_disabled, without_anthropic
+from daimon.core.anthropic_guard import (
+    guard_selfhosted_channel,
+    independent_wake_provider_context,
+)
 from daimon.core.billing_panel import spend_over_cap
+from daimon.core.channel_backend import AnsweringAgent
 from daimon.core.confirmation import ConfirmationHook
 from daimon.core.context_prompt import TurnContext
 from daimon.core.errors import UserFacingError
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.media.filenames import sanitize_title
+from daimon.core.media.files import WorkspaceFile
 from daimon.core.media.video import VideoAttachment, looks_like_video
 from daimon.core.media.vision import (
     MAX_DOWNSCALE_SOURCE_BYTES,
@@ -50,6 +55,7 @@ from daimon.core.pricing import ProviderPrice, provider_prices
 from daimon.core.scope import HelperTarget
 from daimon.core.self_helpers import (
     TURN_BUDGET_USD,
+    WORKERS_PROFILE,
     is_self_roster,
     self_helper_thread_key,
     translates_self_roster,
@@ -174,11 +180,13 @@ def helper_message(
 @dataclass(frozen=True)
 class HelperMedia:
     """An ask's files a helper sees directly: images for every backend, videos where the
-    helper's backend watches them. Each file keeps its download line as well."""
+    helper's backend watches them, and every file for a self-hosted helper's workspace. Each
+    file keeps its download line as well."""
 
     image_blocks: tuple[BetaManagedAgentsImageBlockParam, ...] = ()
     image_names: tuple[str, ...] = ()
     videos: tuple[VideoAttachment, ...] = ()
+    files: tuple[WorkspaceFile, ...] = ()
 
     def note(self) -> str:
         if not self.image_names:
@@ -206,6 +214,9 @@ async def helper_media(
             )
         return None if row is None else row.content
 
+    shared = tuple(
+        WorkspaceFile(file.name, file.size, partial(read, file.id)) for file in ask.files
+    )
     for file in ask.files:
         media_type = mimetypes.guess_type(file.name)[0]
         if looks_like_video(file.name, media_type):
@@ -234,7 +245,7 @@ async def helper_media(
         if fitted is not None:
             images.append(build_image_block(*fitted))
             names.append(file.name)
-    return HelperMedia(tuple(images), tuple(names), tuple(videos))
+    return HelperMedia(tuple(images), tuple(names), tuple(videos), shared)
 
 
 def _price_of(profile: str, model: str) -> ProviderPrice | None:
@@ -262,8 +273,6 @@ class _Desk:
     deadline: datetime
     confirm_write: ConfirmationHook | None
     provider_action: ProviderActionHook | None
-    # The asking run's self-hosted guard, which a helper's fresh context would drop.
-    no_anthropic: bool
     # The asking agent's id when it may ask copies of itself.
     self_id: str | None = None
     # Runs an ask; `_run` unless a test hands in its own.
@@ -355,7 +364,7 @@ class _Desk:
         status: HelperAskStatus
         spent: Decimal | None = None
         try:
-            with without_anthropic() if self.no_anthropic else nullcontext():
+            async with self._provider_context(ask, lane):
                 status, reply, spent = await (self.runner or self._run)(ask, cancel, lane)
         # A helper's turn is a named boundary: whatever stops it is the asking
         # agent's to hear about, and must never end the asking turn.
@@ -365,6 +374,29 @@ class _Desk:
         if lane is not None:
             self._count_copy(lane, spent)
         await self._finish(ask, status, reply)
+
+    @asynccontextmanager
+    async def _provider_context(self, ask: HelperAskRow, lane: str | None) -> AsyncIterator[None]:
+        """A helper's turn runs under its own backend's guard, as a wake does, never its asker's.
+
+        Whoever asks, a self-hosted helper never calls Anthropic; a helper on another backend
+        may call that provider (it receives the ask).
+        """
+        request, asking = self.request, self.origin
+        async with (
+            independent_wake_provider_context(),
+            guard_selfhosted_channel(
+                self.deps.sessionmaker,
+                tenant_id=request.tenant_id,
+                platform=request.platform,
+                channel_id=request.channel_id,
+                thread_id=lane or helper_thread_key(asking.thread_id, ask.helper_agent_id),
+                caller_id=request.external_user_id,
+                force=ask.helper_agent_id.startswith("sh_agent_"),
+                agent=AnsweringAgent.of(request.tenant_id, ask.helper_agent_id),
+            ),
+        ):
+            yield
 
     def _count_copy(self, lane: str, spent: Decimal | None) -> None:
         """Add a finished copy's cost; past the budget, the copies still running stop."""
@@ -476,6 +508,7 @@ class _Desk:
                 user_message=message,
                 image_blocks=media.image_blocks or None,
                 video_attachments=media.videos,
+                workspace_files=media.files,
                 request_text=ask.message,
                 lifecycle=lifecycle,
                 cancel=cancel,
@@ -517,17 +550,49 @@ def _in_thread(hook: ProviderActionHook | None, thread_id: str) -> ProviderActio
     return placed
 
 
-def asks_copies(admission: Admission) -> bool:
-    """Whether the turn's agent asks copies of itself: its roster is `[self]` and its
-    provider has no native multiagent, which would run the roster itself."""
+def _copies_profile(admission: Admission) -> str | None:
+    """The turn's profile when its agent's roster is `[self]` and the provider has no
+    native multiagent, which would run the roster itself."""
     revision = admission.backend_revision
     roster = admission.agent.multiagent
+    if (
+        revision is None
+        or roster is None
+        or not translates_self_roster(revision.profile)
+        or not is_self_roster(roster.agents, admission.agent.id)
+    ):
+        return None
+    return revision.profile
+
+
+def asks_copies(admission: Admission) -> bool:
+    """Whether the turn's agent asks copies of itself through `ask_helper`."""
+    return _copies_profile(admission) not in (None, WORKERS_PROFILE)
+
+
+def copies_as_workers(admission: Admission) -> bool:
+    """Whether the harness runs the copies as workers of the reply, `MAX_RUNNING` at once."""
+    return _copies_profile(admission) == WORKERS_PROFILE
+
+
+def person_asked(admission: Admission) -> bool:
+    """Whether a person asked for this reply: their message, or an agent chat message a
+    signed-in person sent; never a wake, an agent's key or a helper's own turn."""
+    grant, request = admission.grant, admission.request
     return (
-        revision is not None
-        and roster is not None
-        and translates_self_roster(revision.profile)
-        and is_self_roster(roster.agents, admission.agent.id)
+        grant is not None
+        and grant.asked_by is None
+        and (
+            grant.human_invocation
+            or (request is not None and request.origin == "agent_chat" and request.signed_in_person)
+        )
     )
+
+
+def runs_workers(admission: Admission) -> bool:
+    """Whether this reply runs its agent's copies as workers: by the rule helpers serve by,
+    only a reply a person asked for (`person_asked`)."""
+    return copies_as_workers(admission) and person_asked(admission)
 
 
 async def _wind_down(serving: asyncio.Task[None], desk: _Desk) -> None:
@@ -556,8 +621,7 @@ async def serve_helpers(
     if (
         origin not in SERVING_ORIGINS
         or origin_id is None
-        or admission.grant is None
-        or not admission.grant.human_invocation
+        or not person_asked(admission)
         or admission.request is None
     ):
         yield
@@ -586,7 +650,6 @@ async def serve_helpers(
         deadline=deadline or turn_deadline(now=datetime.now(UTC)),
         confirm_write=confirm_write,
         provider_action=provider_action,
-        no_anthropic=anthropic_disabled(),
         self_id=admission.agent.id if copies else None,
     )
     async with deps.sessionmaker.begin() as session:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -9,10 +10,9 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import httpx
-import pytest
 from daimon.core.billing import BillingConfig
 from daimon.core.config import Settings
 from daimon.core.promo_codes import build_promo_code_terms, hash_promo_code, normalize_promo_code
@@ -395,6 +395,9 @@ async def test_allowances_are_added_listed_and_removed(
         # An allowance counts what is spent once it exists.
         await _spend(db_session_factory, ws.tenant_id, user=str(member.id), n=1)
         listed = (await client.get("/api/credits/allowances")).json()
+        async with db_session_factory.begin() as db:
+            await db.execute(text("update usage_events set estimated = true"))
+        marked = (await client.get("/api/credits/allowances")).json()
         edited = await client.patch(
             f"/api/credits/allowances/{person.json()['id']}", json={"amount_usd": 25}
         )
@@ -403,6 +406,9 @@ async def test_allowances_are_added_listed_and_removed(
         after = (await client.get("/api/credits/allowances")).json()
     assert person.status_code == 200 and group.status_code == 200, (person.text, group.text)
     mia = listed[1]
+    assert "used_estimated" not in mia and marked[1]["used_estimated"] is True, (
+        "an allowance marks the use that holds an estimate"
+    )
     assert mia["subject"] == {"kind": "person", "id": str(member.id), "name": "Mia"}
     assert mia["agent"]["id"] == AGENT_ID and mia["agent"]["name"] == DEFAULT_AGENT_NAME
     assert (mia["amount_usd"], mia["used_usd"], mia["window"]) == (20.0, 5.0, "month")
@@ -575,7 +581,7 @@ async def test_checkout_amounts_are_limited_and_return_the_checkout_url(
 ) -> None:
     rig = Rig(db_session_factory, tmp_path, web_client)
     created: list[dict[str, Any]] = []
-    async with rig.open(billing_config=_BILLING, stripe=cast(Any, _stripe(created))) as (
+    async with rig.open(billing_config=_BILLING, stripe=_stripe(created)) as (
         client,
         ws,
         _,
@@ -686,13 +692,17 @@ async def test_one_turn_is_the_same_charge_in_the_reply_the_meter_and_every_tota
             overview = (await client.get("/api/credits/overview")).json()
             meter = (await client.get("/api/me")).json()["credit"]
 
-    assert streamed["cost_usd"] == pytest.approx(3.703701), "the reply carries the turn's cost"
+    assert math.isclose(streamed["cost_usd"], 3.703701, rel_tol=1e-6), (
+        "the reply carries the turn's cost"
+    )
     assert [m["cost_usd"] for m in saved] == [streamed["cost_usd"]], "and keeps it once saved"
     assert mine["turns"][0]["usd"] == 3.7, "recent turns show it to the cent"
     assert (mine["spent_usd"], mine["by_agent"][0]["usd"]) == (3.7, 3.7)
     assert (overview["spent_usd"], overview["spent_month_usd"]) == (3.7, 3.7), "the totals"
     assert sum(d["usd"] for d in overview["daily"]) == 3.7, "the chart adds up to the total"
-    assert meter["left_usd"] == pytest.approx(20 - 3.703701), "the meter counts the same turn"
+    assert math.isclose(meter["left_usd"], 20 - 3.703701, rel_tol=1e-6), (
+        "the meter counts the same turn"
+    )
 
 
 async def _promo(

@@ -39,7 +39,7 @@ export function SpendTab() {
         </ToggleGroup>
         <PeriodToggle value={period} onChange={setPeriod} />
         <SearchInput value={search} onChange={(v) => setSearch(v || null)} className="w-48" />
-        <span className="ml-auto text-xs text-muted-foreground tabular">{usd(total)} total</span>
+        <span className="ml-auto text-xs text-muted-foreground tabular">{usd(total, shown.some((r) => r.estimated))} total</span>
       </FilterBar>
       <QueryState query={q} isEmpty={() => !shown.length} empty={data?.length ? "Nothing matches" : "No spend yet"}>{() => (
         <Table>
@@ -68,7 +68,7 @@ export function SpendTab() {
                 <TableCell className="max-md:hidden">
                   <div className="h-1.5 rounded-full bg-chart-1" style={{ width: `${(r.usd / max) * 100}%` }} />
                 </TableCell>
-                <TableCell className="text-right font-medium tabular">{usd(r.usd)}</TableCell>
+                <TableCell className="text-right font-medium tabular">{usd(r.usd, r.estimated)}</TableCell>
               </TableRow>
             ))}
           </TableBody>

@@ -13,6 +13,7 @@ from daimon.core.memory_personal_scan import (
     redact_path,
     scan_shared_memory,
 )
+from daimon.core.memory_store import AnthropicMemoryStore
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     build_fake_anthropic,
@@ -79,7 +80,7 @@ async def test_scan_counts_and_redacts_and_only_reads() -> None:
     }
     methods.clear()
 
-    scan = await scan_shared_memory(client, store.id)
+    scan = await scan_shared_memory(AnthropicMemoryStore(client, store.id))
 
     assert (scan.memories, scan.flagged) == (3, 2)
     assert all(method == "GET" for method, _ in methods), f"read-only, got {methods!r}"

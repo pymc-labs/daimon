@@ -107,6 +107,7 @@ async def test_update_agent_tool_and_service_make_the_same_ma_write(
 
     via_service: list[dict[str, Any]] = []
     deps = AgentEditDeps(
+        door_names=frozenset(),
         client=_recording_client(tenant_id, via_service),
         session_factory=db_session_factory,
         public_url=None,
@@ -145,6 +146,7 @@ async def test_set_builtin_tool_and_service_make_the_same_ma_write(
 
     via_service: list[dict[str, Any]] = []
     deps = AgentEditDeps(
+        door_names=frozenset(),
         client=_recording_client(tenant_id, via_service),
         session_factory=db_session_factory,
         public_url=None,

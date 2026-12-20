@@ -3,7 +3,8 @@
 The first message of a burst opens it; each later message from the same person in the
 same conversation joins it, also while a turn runs. A turn starts once nothing new has
 arrived for the configured wait, or ten seconds after the first waiting message; what
-arrives during that turn is answered by the next one. A held message is marked until its
+arrives during that turn is steered into it where it can be (`daimon.core.turn.steering`),
+else answered by the next one. A held message is marked until its
 turn ends. While the person picks an agent, the burst holds every message for the pick.
 """
 
@@ -19,6 +20,7 @@ from time import monotonic
 from daimon.core.config import Settings
 from daimon.core.features.snapshot import FeaturePlace, Sessions, place_feature
 from daimon.core.stores.pending_skill_adds import is_affirmative
+from daimon.core.turn import steering
 
 MAX_WAIT_S = 10.0
 """The longest a message waits for the rest of its burst."""
@@ -65,10 +67,14 @@ def split_approvals[T](items: Sequence[T], text_of: Callable[[T], str]) -> list[
 class DmBurst[T]:
     """The unanswered messages of one conversation, in the order they arrived."""
 
-    def __init__(self, first: T, text_of: Callable[[T], str]) -> None:
+    def __init__(
+        self, first: T, text_of: Callable[[T], str], key_of: Callable[[T], str] | None = None
+    ) -> None:
         self.unanswered: list[T] = [first]
         self.closed = False
+        self.reply: steering.Reply | None = None
         self._text_of = text_of
+        self._key_of = key_of
         self._marks: list[tuple[T, React[T]]] = []
         self._first = self._last = monotonic()
         self._wake = asyncio.Event()
@@ -152,20 +158,38 @@ class DmBurst[T]:
         seconds: float,
         react: React[T],
         answer_group: Callable[[list[T]], Awaitable[None]],
+        finish: Callable[[list[T]], Awaitable[None]] | None = None,
     ) -> None:
         """Answer every message, one turn per group, until nothing is left waiting.
 
         The first message is marked only when it waits. A group's own failures are its
         handler's to report; anything it raises ends the burst with the rest unanswered.
+        `finish` is given the messages a running reply took (`offer`).
         """
         self.seconds = seconds
         if seconds > 0 and not (self._flush or self._stopped):
             await self.mark(self.unanswered[0], react)
         while batch := await self._take(seconds):
             for group in split_approvals(batch, self._text_of):
+                self.reply = steering.begin() if self._key_of is not None else None
                 await answer_group(group)
                 del self.unanswered[: len(group)]
+                if (key_of := self._key_of) is not None:
+                    # What the reply took is answered; the rest waits for the next.
+                    taken = {id(i) for i in self.unanswered if await steering.took(key_of(i))}
+                    if taken and finish is not None:
+                        await finish([i for i in self.unanswered if id(i) in taken])
+                    self.unanswered = [i for i in self.unanswered if id(i) not in taken]
                 await self._unmark()
+
+    async def offer(self, person: str, item: T, load: steering.Load | None = None) -> bool:
+        """Steer a joined message, and the files `load` reads, into the running reply; call
+        right after `join`, with no await between. True shows it was taken."""
+        if self._key_of is None:
+            return False
+        return await steering.offer(
+            self.reply, person, self._text_of(item), self._key_of(item), load
+        )
 
     async def close(self) -> list[T]:
         """Close the burst and unmark it; the messages it never answered."""
@@ -203,9 +227,12 @@ class DmBurst[T]:
 class DmBursts[K: Hashable, T]:
     """The open burst of each conversation."""
 
-    def __init__(self, text_of: Callable[[T], str]) -> None:
+    def __init__(
+        self, text_of: Callable[[T], str], key_of: Callable[[T], str] | None = None
+    ) -> None:
         self._open: dict[K, DmBurst[T]] = {}
         self._text_of = text_of
+        self._key_of = key_of
         self._stopping = False
 
     def join(self, key: K, item: T) -> DmBurst[T] | None:
@@ -217,7 +244,7 @@ class DmBursts[K: Hashable, T]:
         return burst
 
     def open(self, key: K, first: T) -> DmBurst[T]:
-        burst = DmBurst(first, self._text_of)
+        burst = DmBurst(first, self._text_of, self._key_of)
         if self._stopping:
             burst.stop()
         self._open[key] = burst

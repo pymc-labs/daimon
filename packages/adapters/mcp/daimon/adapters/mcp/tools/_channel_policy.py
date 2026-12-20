@@ -35,7 +35,6 @@ from daimon.core.access_policy import (
     OPEN_ACCESS_POLICY,
     TenantAccessPolicy,
 )
-from daimon.core.anthropic_guard import anthropic_disabled
 from daimon.core.audience_gate import GATED_PLATFORMS, audience_fact
 from daimon.core.authz import (
     Action,
@@ -55,7 +54,6 @@ from daimon.core.dm_access import DmGroups, sender_admits
 from daimon.core.executing_agent import executing_agent_ref
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import find_agent_by_derived_uuid_cached
-from daimon.core.mux_backend import resource_scope
 from daimon.core.permissions import (
     agent_permissions,
     any_agent_rules,
@@ -66,7 +64,6 @@ from daimon.core.permissions import (
 from daimon.core.security_audit import record_authz_denial
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.domain import TurnOriginRow
-from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.stores.turn_origins import (
     get_active_origin,
     get_live_origin,
@@ -362,7 +359,6 @@ async def _executing_agent(
         policy,
         tenant_id=auth.tenant_id,
         agent_id=auth.chat_agent_id or auth.agent_id,
-        self_hosted=auth.anthropic_disabled,
     )
 
 
@@ -381,20 +377,14 @@ async def require_dm_grant(
     executing = auth.chat_agent_id or auth.agent_id
     name: str | None = None
     if executing is not None:
-        if auth.anthropic_disabled or anthropic_disabled():
-            record = await SelfHostedAgents(runtime.session_factory).find_by_derived_uuid(
-                resource_scope(tenant_id=str(auth.tenant_id)), executing
-            )
-            name = None if record is None else record.spec.name
-        else:
-            agent = await find_agent_by_derived_uuid_cached(
-                runtime.client,
-                runtime.resolver_cache,
-                tenant_id=auth.tenant_id,
-                agent_id=executing,
-                records=runtime.session_factory,
-            )
-            name = None if agent is None else agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name
+        agent = await find_agent_by_derived_uuid_cached(
+            runtime.client,
+            runtime.resolver_cache,
+            tenant_id=auth.tenant_id,
+            agent_id=executing,
+            records=runtime.session_factory,
+        )
+        name = None if agent is None else agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name
         if name is None:
             raise ToolError(_RUNS_IN_SEND_MSG)
     admitted = await sender_admits(

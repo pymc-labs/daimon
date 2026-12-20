@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import gzip
 import io
 import shutil
 import tarfile
@@ -13,7 +15,7 @@ from typing import cast
 import httpx
 import pytest
 from daimon_harness.checkpoint_archive import restore_work
-from daimon_harness.checkpoints import Checkpoints
+from daimon_harness.checkpoints import Checkpoints, FileCheckpointStore, configured_checkpoints
 from daimon_harness.journal import BLOCK
 from daimon_harness.runtime import TurnContext
 from daimon_harness.service import create_app
@@ -614,7 +616,9 @@ async def test_real_driver_resumes_beyond_published_cursor_after_sandbox_loss(tm
                 assert remaining[0].authority == "gap"
                 assert remaining[0].payload["after"] == "2"
                 assert remaining[-1].type == "session.turn_ended"
-                assert remaining[-1].payload["outcome"] == "interrupted"
+                # A turn cut off by a lost volume failed; it was not stopped.
+                assert remaining[-1].payload["outcome"] == "errored"
+                assert remaining[-1].payload["native_reason"] == "sandbox_lost"
                 assert all(event.sequence > cursor for event in remaining)
                 assert not {event.id for event in seen} & {event.id for event in remaining}
                 snapshot = await driver.events.reconcile(SCOPE, session.ref)
@@ -2085,3 +2089,124 @@ async def test_output_delete_when_checkpoint_fails_then_not_answered_as_done(tmp
         deleted = await client.post(f"/v0/sessions/session-1/outputs/{output['id']}/delete")
         assert deleted.status_code == 503, deleted.text
         assert "secret" not in deleted.text, "storage detail must not leak"
+
+
+def test_file_store_round_trip_list_and_delete(tmp_path):
+    store = FileCheckpointStore(tmp_path / "ck")
+    store.upload("sessions/sh-a/1.tar.zst", io.BytesIO(b"one"))
+    store.upload("sessions/sh-a/wal/t.json", io.BytesIO(b"w"))
+    store.upload("sessions/sh-b/1.tar.zst", io.BytesIO(b"other"))
+    store.upload("sessions/sh-a/1.tar.zst", io.BytesIO(b"again"))
+    assert store.list("sessions/sh-a/") == ["sessions/sh-a/1.tar.zst", "sessions/sh-a/wal/t.json"]
+    assert store.list("sessions/sh-a/wal/t.json") == ["sessions/sh-a/wal/t.json"]
+    assert store.list("sessions/sh-c/") == []
+    assert store.list("") == [
+        "sessions/sh-a/1.tar.zst",
+        "sessions/sh-a/wal/t.json",
+        "sessions/sh-b/1.tar.zst",
+    ]
+    out = io.BytesIO()
+    store.download("sessions/sh-a/1.tar.zst", out)
+    assert out.getvalue() == b"again"
+    store.delete("sessions/sh-a/1.tar.zst")
+    assert store.list("sessions/sh-a/1") == []
+    # No temporary upload survives.
+    assert not [p for p in (tmp_path / "ck").rglob(".*") if p.is_file()]
+
+
+@pytest.mark.parametrize(
+    "name", ["../x", "a/../../x", "/etc/passwd", "a//b", "a/./b", ".hidden", "a/", "", "a\0b"]
+)
+def test_file_store_refuses_names_that_could_escape(tmp_path, name):
+    store = FileCheckpointStore(tmp_path / "ck")
+    (tmp_path / "secret").write_text("s")
+    for operation in (
+        lambda: store.upload(name, io.BytesIO(b"x")),
+        lambda: store.download(name, io.BytesIO()),
+        lambda: store.delete(name),
+        lambda: store.list((name or "..") + "/z"),
+    ):
+        with pytest.raises(ValueError):
+            operation()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["ck", "secret"]
+
+
+def test_file_store_never_follows_a_symlink_out_of_its_directory(tmp_path):
+    store = FileCheckpointStore(tmp_path / "ck")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "f").write_text("secret")
+    (tmp_path / "ck" / "link").symlink_to(outside)
+    (tmp_path / "ck" / "file-link").symlink_to(outside / "f")
+    assert store.list("") == []
+    for operation in (
+        lambda: store.upload("link/f", io.BytesIO(b"x")),
+        lambda: store.download("link/f", io.BytesIO()),
+        lambda: store.download("file-link", io.BytesIO()),
+        lambda: store.delete("link/f"),
+    ):
+        with pytest.raises(ValueError):
+            operation()
+    assert (outside / "f").read_text() == "secret"
+
+
+def test_a_session_id_cannot_escape_the_file_store(tmp_path):
+    checkpoints = Checkpoints(FileCheckpointStore(tmp_path / "ck"))
+    for session_id in ("../../evil", "a/b", "/abs"):
+        with pytest.raises(ValueError):
+            checkpoints.reserve_sequences(session_id, 5)
+    assert not [p for p in tmp_path.rglob("*") if p.is_file()]
+    checkpoints.reserve_sequences("session-1", 5)
+    (written,) = [p for p in tmp_path.rglob("*") if p.is_file()]
+    assert written.relative_to(tmp_path / "ck").parts[:2] == ("sessions", sandbox_id("session-1"))
+
+
+async def test_restore_from_a_file_store_after_the_sandbox_is_lost(tmp_path):
+    store = FileCheckpointStore(tmp_path / "ck")
+    home = tmp_path / "home"
+    async with harness(home, store) as (supervisor, client):
+        assert (await client.post("/v0/turns", json=turn("tool"))).status_code == 202
+        await supervisor.tasks["turn-1"]
+        await supervisor.flush_checkpoints()
+        workspace, _ = await supervisor.io(supervisor.journal.sandbox, "session-1")
+        (workspace / "work/result.txt").chmod(0o700)
+        await supervisor.checkpoint("session-1")
+        before = (await client.get("/v0/sessions/session-1/events")).json()
+    shutil.rmtree(home)
+    async with harness(home, store) as (supervisor, client):
+        restored = (await client.get("/v0/sessions/session-1/events")).json()
+        assert restored["events"][:-1] == before["events"]
+        assert restored["events"][-1]["type"] == "history_gap"
+        workspace, _ = await supervisor.io(supervisor.journal.sandbox, "session-1")
+        assert (workspace / "work/result.txt").read_text() == "durable"
+
+
+def test_checkpoint_directory_selects_the_file_store(tmp_path, monkeypatch):
+    for name in ("ACCOUNT_URL", "CONTAINER"):
+        monkeypatch.delenv(f"HARNESS_CHECKPOINT_{name}", raising=False)
+    monkeypatch.setenv("HARNESS_CHECKPOINT_DIR", str(tmp_path / "ck"))
+    monkeypatch.setenv("HARNESS_CHECKPOINT_KEEP", "1")
+    configured = configured_checkpoints()
+    assert configured is not None
+    assert isinstance(configured.store, FileCheckpointStore) and configured.keep == 1
+    monkeypatch.setenv("HARNESS_CHECKPOINT_CONTAINER", "c")
+    with pytest.raises(ValueError, match="not both"):
+        configured_checkpoints()
+
+
+async def test_working_files_are_read_from_the_newest_checkpoint_when_the_volume_is_gone(
+    tmp_path,
+):
+    blobs = MemoryBlobs()
+    home = tmp_path / "home"
+    async with harness(home, blobs) as (supervisor, client):
+        assert (await client.post("/v0/turns", json=turn("tool"))).status_code == 202
+        await supervisor.tasks["turn-1"]
+        await supervisor.flush_checkpoints()
+    shutil.rmtree(home)
+    async with harness(home, blobs) as (_, client):
+        reply = await client.get("/v0/sessions/session-1/workspace")
+        assert reply.status_code == 200, reply.text
+        data = gzip.decompress(base64.b64decode(reply.json()["content_b64"]))
+        with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+            assert archive.extractfile("result.txt").read() == b"durable"

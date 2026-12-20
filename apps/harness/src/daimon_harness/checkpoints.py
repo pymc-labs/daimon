@@ -28,7 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .checkpoint_archive import EXPORT_UID, MAX_BYTES, LimitedReader, restore_work
 from .identity import CapturedIdentity
 from .isolation import tool_identity, validate_credential_sources
-from .journal import MAX_CURSOR, Journal, identifier
+from .journal import MAX_CURSOR, Journal, identifier, request_body
 
 MAX_ARCHIVE_BYTES = MAX_BYTES + 64 * 1024 * 1024
 MAX_MANIFEST_BYTES = 128 * 1024
@@ -107,16 +107,84 @@ class AzureCheckpointStore:
         self.credential.close()
 
 
+class FileCheckpointStore:
+    """Checkpoints as files under one directory; a name never leaves it."""
+
+    def __init__(self, root: Path) -> None:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.root = root.resolve()
+
+    def _path(self, name: str) -> Path:
+        parts = name.split("/")
+        # Dot-leading parts also cover `.` and `..`; temporary uploads start with a dot.
+        if any(not part or part.startswith(".") or "\0" in part for part in parts):
+            raise ValueError("invalid checkpoint name")
+        path = self.root.joinpath(*parts)
+        if not path.resolve().is_relative_to(self.root):
+            raise ValueError("invalid checkpoint name")
+        return path
+
+    def list(self, prefix: str) -> list[str]:
+        # Like blob listing: every file whose name starts with the prefix, however deep.
+        directory = prefix.rpartition("/")[0]
+        base = self._path(directory) if directory else self.root
+        names: list[str] = []
+        for path in base.rglob("*") if base.is_dir() else ():
+            name = path.relative_to(self.root).as_posix()
+            if name.startswith(prefix) and path.is_file() and not path.is_symlink():
+                try:
+                    self._path(name)
+                except ValueError:
+                    continue
+                names.append(name)
+        return sorted(names)
+
+    def upload(self, name: str, source: BinaryIO) -> None:
+        path = self._path(name)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=".upload-")
+        try:
+            with os.fdopen(descriptor, "wb") as target:
+                shutil.copyfileobj(source, target)
+                target.flush()
+                os.fsync(target.fileno())
+            os.replace(temporary, path)
+        except BaseException:
+            Path(temporary).unlink(missing_ok=True)
+            raise
+        sync_directory(path.parent)
+
+    def download(self, name: str, target: BinaryIO) -> None:
+        size = 0
+        with self._path(name).open("rb") as source:
+            while chunk := source.read(1024 * 1024):
+                size += len(chunk)
+                if size > MAX_ARCHIVE_BYTES:
+                    raise ValueError("checkpoint exceeds compressed size limit")
+                target.write(chunk)
+
+    def delete(self, name: str) -> None:
+        self._path(name).unlink()
+
+    def close(self) -> None:
+        pass
+
+
 def configured_checkpoints(identity: CapturedIdentity | None = None) -> Checkpoints | None:
     account = os.environ.get("HARNESS_CHECKPOINT_ACCOUNT_URL")
     container = os.environ.get("HARNESS_CHECKPOINT_CONTAINER")
-    if not account and not container:
+    directory = os.environ.get("HARNESS_CHECKPOINT_DIR")
+    if directory and (account or container):
+        raise ValueError("configure either a checkpoint directory or blob storage, not both")
+    if not (account or container or directory):
         return None
-    if not account or not container:
-        raise ValueError("checkpoint account URL and container must both be configured")
     keep = int(os.environ.get("HARNESS_CHECKPOINT_KEEP", "3"))
     if not 1 <= keep <= 100:
         raise ValueError("checkpoint retention must be between 1 and 100")
+    if directory:
+        return Checkpoints(FileCheckpointStore(Path(directory)), keep=keep)
+    if not account or not container:
+        raise ValueError("checkpoint account URL and container must both be configured")
     return Checkpoints(AzureCheckpointStore(account, container, identity), keep=keep)
 
 
@@ -126,7 +194,7 @@ def _backup(source: sqlite3.Connection, target: Path) -> None:
 
 
 @contextmanager
-def _scratch(home: Path) -> Iterator[Path]:
+def scratch(home: Path) -> Iterator[Path]:
     # The parent is service-owned, so tool UIDs cannot discover or read snapshots.
     root = home / ".daimon" / "checkpoints"
     root.mkdir(mode=0o700, exist_ok=True)
@@ -206,6 +274,67 @@ def merge_write_ahead(remote: WriteAhead, local: WriteAhead) -> WriteAhead:
     )
 
 
+def export_archive(
+    sandbox: Path, user: int | None, group: int | None, groups: list[int] | None, stage: Path
+) -> dict[str, object]:
+    """Write `stage/work.tar` from the session's work directory with the isolated exporter,
+    and return its report of what was left out. The service never reads tool files itself."""
+    with (
+        (stage / "work.tar").open("wb") as output,
+        (stage / "file.stage").open("w+b") as staged,
+    ):
+        command = [
+            sys.executable,
+            "-I",
+            str(Path(__file__).with_name("checkpoint_archive.py")),
+            str(sandbox / "work"),
+            str(staged.fileno()),
+        ]
+        if user is not None:
+            command.extend((str(user), str(EXPORT_UID)))
+        for attempt in range(2):
+            try:
+                output.seek(0)
+                output.truncate()
+                exported = subprocess.run(
+                    command,
+                    stdout=output,
+                    pass_fds=(staged.fileno(),),
+                    stderr=subprocess.PIPE,
+                    check=True,
+                    timeout=60,
+                    user=0 if user is not None else None,
+                    group=0 if group is not None else None,
+                    extra_groups=groups,
+                    env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+                )
+                return json.loads(exported.stderr)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                if attempt:
+                    raise
+    raise AssertionError("unreachable")
+
+
+def place_work(incoming: Path, sandbox: Path, user: int | None) -> None:
+    """Replace the session's work directory with `incoming` (on the same filesystem), durably,
+    owned by the tool user. No tool runs meanwhile; links in the old one are never followed."""
+    work = sandbox / "work"
+    _remove_work(work)
+    paths = sorted(incoming.rglob("*"), key=lambda p: len(p.parts), reverse=True)
+    for path in [*paths, incoming]:
+        if path.is_file():
+            with path.open("rb") as source:
+                os.fsync(source.fileno())
+        else:
+            sync_directory(path)
+    incoming.replace(work)
+    if user is not None:
+        for path in [*sorted(work.rglob("*"), key=lambda p: len(p.parts), reverse=True), work]:
+            os.chown(path, user, user)
+    sync_directory(sandbox)
+    sync_directory(sandbox.parent)
+
+
 class Checkpoints:
     def __init__(self, store: CheckpointStore, *, keep: int = 3) -> None:
         if not 1 <= keep <= 100:
@@ -246,9 +375,10 @@ class Checkpoints:
 
     def write_ahead(self, journal: Journal, request: TurnRequest) -> bytes:
         journal.require_converged()
-        body = json.dumps(request.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+        body = request_body(request)
         minimal = request.model_copy(
             update={
+                "secrets": None,
                 "instructions": "",
                 "input": [],
                 "skills": [],
@@ -442,42 +572,7 @@ class Checkpoints:
             snapshot.groups,
         )
         try:
-            with (
-                (stage / "work.tar").open("wb") as output,
-                (stage / "file.stage").open("w+b") as staged,
-            ):
-                command = [
-                    sys.executable,
-                    "-I",
-                    str(Path(__file__).with_name("checkpoint_archive.py")),
-                    str(sandbox / "work"),
-                    str(staged.fileno()),
-                ]
-                if user is not None:
-                    command.extend((str(user), str(EXPORT_UID)))
-                exported = None
-                for attempt in range(2):
-                    try:
-                        output.seek(0)
-                        output.truncate()
-                        exported = subprocess.run(
-                            command,
-                            stdout=output,
-                            pass_fds=(staged.fileno(),),
-                            stderr=subprocess.PIPE,
-                            check=True,
-                            timeout=60,
-                            user=0 if user is not None else None,
-                            group=0 if group is not None else None,
-                            extra_groups=groups,
-                            env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
-                        )
-                        break
-                    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                        if attempt:
-                            raise
-            assert exported is not None
-            report = json.loads(exported.stderr)
+            report = export_archive(sandbox, user, group, groups, stage)
             files = ("turns.sqlite3", "journal.sqlite3", "work.tar")
             if (
                 sum((stage / filename).stat().st_size for filename in files)
@@ -489,7 +584,7 @@ class Checkpoints:
                     degraded=True,
                     included_bytes=0,
                     included_files=0,
-                    skipped_count=int(report["skipped_count"]) + 1,
+                    skipped_count=int(str(report["skipped_count"])) + 1,
                     skipped=[{"path": ".", "reason": "combined_archive_cap"}],
                 )
             digests: dict[str, str] = {}
@@ -507,8 +602,9 @@ class Checkpoints:
                 "workspace": report,
             }
             encoded = json.dumps(manifest).encode("utf-8")
-            while len(encoded) > MAX_MANIFEST_BYTES and report["skipped"]:
-                report["skipped"].pop()
+            skipped = cast(list[object], report["skipped"])
+            while len(encoded) > MAX_MANIFEST_BYTES and skipped:
+                skipped.pop()
                 encoded = json.dumps(manifest).encode("utf-8")
             if len(encoded) > MAX_MANIFEST_BYTES:
                 raise ValueError("checkpoint metadata exceeds manifest budget")
@@ -577,7 +673,7 @@ class Checkpoints:
             os.fsync(output.fileno())
         cursor_stage.replace(cursor_file)
         sync_directory(journal.root)
-        with _scratch(home) as stage:
+        with scratch(home) as stage:
             archive = stage / "checkpoint.tar.zst"
             with archive.open("wb") as target:
                 self.store.download(name, target)
@@ -664,29 +760,9 @@ class Checkpoints:
                 sync_directory(path.parent)
             restored = Journal(home)
             sandbox, uid = restored.sandbox(session_id)
-            tool_identity(sandbox, uid)
-            work = sandbox / "work"
             # No tool is running during restore. Reclaim any partial publication
             # before replacing it, without following workspace links.
-            _remove_work(work)
-            incoming = stage / "work"
-            user = tool_identity(sandbox, uid)[0]
-            paths = sorted(incoming.rglob("*"), key=lambda p: len(p.parts), reverse=True)
-            for path in [*paths, incoming]:
-                if path.is_file():
-                    with path.open("rb") as source:
-                        os.fsync(source.fileno())
-                else:
-                    sync_directory(path)
-            incoming.replace(work)
-            if user is not None:
-                for path in [
-                    *sorted(work.rglob("*"), key=lambda p: len(p.parts), reverse=True),
-                    work,
-                ]:
-                    os.chown(path, user, user)
-            sync_directory(sandbox)
-            sync_directory(sandbox.parent)
+            place_work(stage / "work", sandbox, tool_identity(sandbox, uid)[0])
             sync_directory(journal.root / "sessions")
             sync_directory(home)
             workspace_report = manifest.get("workspace", {})

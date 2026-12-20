@@ -4,8 +4,9 @@ The operator path (`daimon agents rename`). The agent keeps its provider id, so
 what is keyed by that id (stored per-agent MCP credentials, memory, sessions)
 keeps working. Names move in three places: the live name references in the
 database (`daimon.core.stores.agent_rename`), the access policy's per-agent
-rules, and the provider agent's `name` and `daimon_name` (with its report
-readers). It reuses the defaults rename's helpers.
+rules, and the agent's `name` and `daimon_name` (with its report readers),
+on the provider or, for an agent whose record Daimon keeps, in that record. It
+reuses the defaults rename's helpers.
 
 `replace_seeded` frees the name when the defaults pipeline holds it: the seeded,
 Daimon-managed agent (and its readers) take a retired name on the provider and
@@ -42,18 +43,17 @@ from dataclasses import dataclass, field, replace
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.defaults._reconcile import reconcile_lock_key
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_READER_OF
 from daimon.core.defaults.rename_agents import (
+    agent_scope,
     agents_named,
     is_managed,
     rename_on_provider,
     source_readers,
 )
 from daimon.core.errors import AgentNameReserved, DaimonError
-from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_agent
 from daimon.core.reader_agent import refuse_reader_name
 from daimon.core.stores.agent_avatars import normalize_agent_name
@@ -187,8 +187,13 @@ async def _refuse_collisions(session: AsyncSession, plan: AgentRenamePlan) -> No
         )
 
 
-async def _list(client: AsyncAnthropic, tenant_id: uuid.UUID) -> list[BetaManagedAgentsAgent]:
-    return await list_agents_by_tenant(client, tenant_id=tenant_id)
+async def _list(
+    client: AsyncAnthropic,
+    session_factory: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+) -> list[BetaManagedAgentsAgent]:
+    """Every live agent of the tenant: the ones at Anthropic and the ones Daimon keeps."""
+    return await list_agents_by_tenant(client, tenant_id=tenant_id, records=session_factory)
 
 
 async def plan_agent_rename(
@@ -203,7 +208,7 @@ async def plan_agent_rename(
 ) -> AgentRenamePlan:
     """The plan with its database counts; reads only."""
     plan = plan_from_listing(
-        await _list(client, tenant_id),
+        await _list(client, session_factory, tenant_id),
         tenant_id=tenant_id,
         old=old,
         new=new,
@@ -232,8 +237,6 @@ async def rename_user_agent(
 
     With `dry_run` it plans and returns, writing nothing.
     """
-    if not anthropic_configured(client):
-        raise AgentRenameRefused("Renaming an agent needs an Anthropic key.")
     day = today or dt.datetime.now(dt.UTC).date()
     plan = await plan_agent_rename(
         client,
@@ -251,7 +254,9 @@ async def rename_user_agent(
 
     async def _move(agent: BetaManagedAgentsAgent, *, src: str, dst: str) -> None:
         done.append((agent, src, dst))  # before the call: one that lands but times out is undone
-        await rename_on_provider(client, agent, tenant_id=tenant_id, old=src, new=dst)
+        await rename_on_provider(
+            client, agent, tenant_id=tenant_id, old=src, new=dst, records=session_factory
+        )
 
     async with session_factory() as session, session.begin():
         await session.execute(
@@ -260,7 +265,7 @@ async def rename_user_agent(
         )
         try:
             plan = plan_from_listing(
-                await _list(client, tenant_id),
+                await _list(client, session_factory, tenant_id),
                 tenant_id=tenant_id,
                 old=old,
                 new=new,
@@ -277,15 +282,16 @@ async def rename_user_agent(
                 await _move(agent, src=old, dst=new)
         except BaseException:
             # Still inside the transaction, so the lock is held until the undo is done.
-            await _move_back(client, done, tenant_id=tenant_id)
+            await _move_back(client, session_factory, done, tenant_id=tenant_id)
             raise
     _log.info("agents.renamed", tenant_id=str(tenant_id), old=old, new=new, agent_id=plan.agent.id)
-    unarchived = await _archive_retired(client, plan)
+    unarchived = await _archive_retired(client, session_factory, plan)
     return AgentRenameResult(plan, tuple(unarchived))
 
 
 async def _move_back(
     client: AsyncAnthropic,
+    session_factory: async_sessionmaker[AsyncSession],
     done: list[tuple[BetaManagedAgentsAgent, str, str]],
     *,
     tenant_id: uuid.UUID,
@@ -293,17 +299,26 @@ async def _move_back(
     """Undo the provider renames of a rename that did not commit, newest first."""
     for agent, src, dst in reversed(done):
         try:
-            await rename_on_provider(client, agent, tenant_id=tenant_id, old=dst, new=src)
+            await rename_on_provider(
+                client, agent, tenant_id=tenant_id, old=dst, new=src, records=session_factory
+            )
         except Exception:
             _log.exception("agents.rename_undo_failed", agent_id=agent.id, name=dst, restore=src)
 
 
-async def _archive_retired(client: AsyncAnthropic, plan: AgentRenamePlan) -> list[str]:
+async def _archive_retired(
+    client: AsyncAnthropic,
+    session_factory: async_sessionmaker[AsyncSession],
+    plan: AgentRenamePlan,
+) -> list[str]:
     failed: list[str] = []
     for agent in plan.seeded:
         try:
             await archive_agent(
-                client, agent.id, scope=resource_scope(tenant_id=str(plan.tenant_id))
+                client,
+                agent.id,
+                scope=agent_scope(agent.id, plan.tenant_id),
+                records=session_factory,
             )
         except Exception:
             _log.exception("agents.retired_archive_failed", agent_id=agent.id)

@@ -444,17 +444,18 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         scope, session_ref, PATH.removeprefix("/workspace/"), env.body if env else None
     )
 
-    async def record(*, observation: UsageObservation) -> bool:
+    def checked_price(observation: UsageObservation) -> ProviderPrice | None:
         if observation.session != session_ref or observation.model is None:
             raise ScopeViolation(observation.id, "Gemini billing received foreign usage")
-        _warn_on_grounding(observation, tenant_id=request.tenant_id, binding_id=binding_id)
         # A moving alias has no verified resolved-price identity in this slice.
         # Preserve its counts in the outbox; never settle it using a guessed tariff.
-        price = (
-            None
-            if observation.model.id == "gemini-flash-latest"
-            else usage.prices.get(observation.model.id)
-        )
+        if observation.model.id == "gemini-flash-latest":
+            return None
+        return usage.prices.get(observation.model.id)
+
+    async def record(*, observation: UsageObservation) -> bool:
+        price = checked_price(observation)
+        _warn_on_grounding(observation, tenant_id=request.tenant_id, binding_id=binding_id)
         settled = await record_provider_usage(
             sessionmaker=request.deps.sessionmaker,
             binding_id=binding_id,
@@ -473,6 +474,11 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         await _settle_hold(usage.accounting, observation, price)
         return settled
 
+    async def unbilled(*, observation: UsageObservation) -> bool:
+        """A reply no person pays for still ends its cap hold."""
+        await _settle_hold(usage.accounting, observation, checked_price(observation))
+        return True
+
     return PreparedTurn(
         admission=replace(current, backend_revision=config),
         ma_session_id=session_ref.id,
@@ -482,6 +488,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         session_account_id=request.session_account_id,
         _scope=scope if shared is not None else None,
         _record=record,
+        observe_unbilled=unbilled,
         backend=backend,
         session_ref=session_ref,
         runtime=runtime if admission.backend_revision_origin == "agent" else None,

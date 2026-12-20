@@ -74,8 +74,10 @@ async def test_actual_provider_usage_and_incomplete_tools(
     relay, events, response = await exercise(tmp_path, respond)
     assert (relay.failure.kind if relay.failure else None) == expected
     assert events[0][0] == "model_request_started"
-    assert sum(kind == "usage" for kind, _ in events) == measured
+    usages = [data for kind, data in events if kind == "usage"]
+    assert [data.get("estimated", False) for data in usages] == [not measured], "else an estimate"
     assert sum(kind == "error" for kind, _ in events) == (not measured)
+    assert events[0][1]["estimated_input_tokens"] > 0
     assert events[-1][1]["request_id"] == events[0][1]["request_id"]
     assert ("function_call" in response.text) == (expected is None)
 
@@ -88,12 +90,40 @@ async def test_unregistered_native_call_refused_but_measured(tmp_path):
     assert "exec_command" not in response.text
 
 
-async def test_http_failure_is_one_unknown_observation(tmp_path):
-    relay, events, response = await exercise(tmp_path, lambda _: httpx.Response(401))
-    assert response.status_code == 502
-    assert [kind for kind, _ in events] == ["model_request_started", "error"]
-    assert events[-1][1]["kind"] == "usage_unavailable"
-    assert relay.failure is not None
+@pytest.mark.parametrize(
+    ("failure", "estimated"),
+    [("refused", False), ("unsent", False), ("timeout", True), ("cut", True)],
+)
+async def test_request_refused_or_never_sent_bills_nothing_else_its_estimate(
+    tmp_path, failure, estimated
+):
+    def respond(request):
+        if failure == "refused":
+            return httpx.Response(429, json={"error": {"message": "slow down"}})
+        if failure == "cut":
+            delta = {"type": "response.output_text.delta", "output_index": 0, "delta": "par"}
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=b"data: " + json.dumps(delta).encode() + b"\n\n",
+            )
+        error = httpx.ConnectError if failure == "unsent" else httpx.ReadTimeout
+        raise error("upstream", request=request)
+
+    relay, events, response = await exercise(tmp_path, respond)
+    assert relay.failure is not None and response.status_code in {200, 502}
+    start = events[0][1]
+    usages = [data for kind, data in events if kind == "usage"]
+    errors = [data for kind, data in events if kind == "error"]
+    assert [data["request_id"] for data in usages] == [start["request_id"]], "billed once"
+    if estimated:
+        assert usages[0]["estimated"] is True, "a request sent and never reported is estimated"
+        assert usages[0]["input_tokens"] == start["estimated_input_tokens"]
+        assert [data["kind"] for data in errors] == ["usage_unavailable"]
+    else:
+        assert usages[0]["cost_usd"] == "0", "a refused or unsent request bills nothing"
+        assert usages[0]["input_tokens"] == 0 and "estimated" not in usages[0], usages[0]
+        assert not errors, "a refused request is no unreported request"
 
 
 async def test_durability_failure_prevents_model_io(tmp_path):
@@ -192,8 +222,8 @@ async def test_cancel_inflight_model_records_unknown_and_closes_handler(tmp_path
             await asyncio.wait_for(started.wait(), 5)
         await asyncio.gather(pending, return_exceptions=True)
         assert not relay.handlers
-    assert [kind for kind, _ in events] == ["model_request_started", "error"]
-    assert events[-1][1]["kind"] == "usage_unavailable"
+    assert [kind for kind, _ in events] == ["model_request_started", "error", "usage"]
+    assert events[1][1]["kind"] == "usage_unavailable" and events[-1][1]["estimated"] is True
     assert events[-1][1]["request_id"] == events[0][1]["request_id"]
 
 
@@ -265,7 +295,7 @@ async def test_mcp_policy_mapping_keeps_original_server_tool_identity(
     from contextlib import AsyncExitStack
     from types import SimpleNamespace
 
-    from daimon_harness import model_adapter
+    from daimon_harness import tools
 
     class Server:
         def __init__(self, name, **kwargs):
@@ -287,7 +317,7 @@ async def test_mcp_policy_mapping_keeps_original_server_tool_identity(
                 )
             ]
 
-    monkeypatch.setattr(model_adapter, "MCPServerStreamableHttp", Server)
+    monkeypatch.setattr(tools, "MCPServerStreamableHttp", Server)
     request = TurnRequest.model_validate(
         {
             **turn(),
@@ -299,19 +329,18 @@ async def test_mcp_policy_mapping_keeps_original_server_tool_identity(
         }
     )
     context = TurnContext(request, tmp_path, lambda *_: None)
-    policy_names = {}
     async with AsyncExitStack() as stack:
         if collision:
             with pytest.raises(HarnessError, match="aliases collide"):
-                await model_adapter.context_tools(
-                    context, stack, include_denied=True, policy_names=policy_names
-                )
+                await tools.harness_tools(context, stack, include_denied=True)
         else:
-            await model_adapter.context_tools(
-                context, stack, include_denied=True, policy_names=policy_names
-            )
-            assert policy_names["a__b__echo"] == "a/b__echo"
-            assert context.permission(policy_names["a__b__echo"]) == "deny"
+            exposed = {
+                t.name: t for t in await tools.harness_tools(context, stack, include_denied=True)
+            }
+            assert exposed["a__b__echo"].policy_name == "a/b__echo"
+            assert context.permission(exposed["a__b__echo"].policy_name) == "deny"
+            hidden = await tools.harness_tools(context, stack)
+            assert "a__b__echo" not in {t.name for t in hidden}
 
 
 async def test_responses_field_allowlist(tmp_path):
@@ -466,11 +495,8 @@ async def test_repeated_cancel_during_shutdown_joins_outcome_before_terminal(tmp
         with pytest.raises(httpx.ConnectError):
             await caller.post(endpoints[0] + "/responses", json={})
         await asyncio.sleep(0.01)
-    assert [kind for kind, _ in events] == [
-        "model_request_started",
-        "usage" if measured else "error",
-        "turn_ended",
-    ]
+    outcome = ["usage"] if measured else ["error", "usage"]  # unmeasured: then its estimate
+    assert [kind for kind, _ in events] == ["model_request_started", *outcome, "turn_ended"]
     assert events[0][1]["request_id"] == events[1][1]["request_id"]
 
 

@@ -14,7 +14,12 @@ from weakref import WeakValueDictionary
 import anthropic
 import structlog
 from cachetools import TTLCache
-from daimon.adapters.discord.attachments import prepare_attachments, video_attachments
+from daimon.adapters.discord.attachments import (
+    attached,
+    prepare_attachments,
+    video_attachments,
+    workspace_files,
+)
 from daimon.adapters.discord.bot import (
     GLOBAL_CAP_NOTICE,
     DaimonBot,
@@ -218,7 +223,9 @@ class DirectMessageCog(commands.Cog):
         self._unloaded = False
         self._locks: WeakValueDictionary[tuple[int, int], asyncio.Lock] = WeakValueDictionary()
         self._pending: dict[tuple[int, int], _PendingSelection] = {}
-        self._bursts = DmBursts[tuple[int, int], discord.Message](lambda m: m.content)
+        self._bursts = DmBursts[tuple[int, int], discord.Message](
+            lambda m: m.content, lambda m: str(m.id)
+        )
         self._switch_views: dict[tuple[int, int], ServerSwitch] = {}
         self._buckets: TTLCache[int, tuple[float, float]] = TTLCache[int, tuple[float, float]](
             10_000, 300
@@ -1212,7 +1219,13 @@ class DirectMessageCog(commands.Cog):
             return
         key = (message.author.id, message.channel.id)
         if (burst := self._bursts.join(key, message)) is not None:
-            # The turn waiting or running here answers this message too.
+            # The turn waiting or running here answers this message too; a running one
+            # may take it at once, files and all (`daimon.core.turn.steering`).
+            await burst.offer(
+                str(message.author.id),
+                message,
+                partial(attached, message) if message.attachments else None,
+            )
             await burst.mark(message, self._react)
             return
         # The whole accepted DM -- slot wait, preparation, the pick, the turn and its
@@ -1703,6 +1716,7 @@ class DirectMessageCog(commands.Cog):
                         reseed_prefix=reseed_prefix,
                         image_blocks=image_blocks,
                         video_attachments=video_attachments(files),
+                        workspace_files=workspace_files(files),
                         history_notes=[
                             *(f"[attachment: {a.filename}]" for a in files),
                             *(f"[attachment: {name}]" for name in forwards),

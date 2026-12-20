@@ -113,6 +113,7 @@ from daimon.core.turn.posture import (
     RequireApproval,
     ToolConfirmation,
     ToolConfirmationResult,
+    approved_on_card,
 )
 from daimon.core.turn.provider_actions import ProviderActionApproval
 from daimon.core.turn.reducers import apply, apply_usage_observation
@@ -125,6 +126,7 @@ from daimon.core.turn.termination import (
     stop_termination_reason,
     termination_reason,
 )
+from daimon.core.turn_origin import ExecutionFlags, current_execution_flags
 from daimon.core.usage_billing import ObservationBilled
 from daimon.core.usage_recording import web_search_call
 from mux.contracts.events import Event
@@ -141,6 +143,12 @@ log = structlog.get_logger(__name__)
 # user's message is handed to the provider, so the caller knows whether a failed
 # turn ever sent it (and may put back what it would have carried).
 SEND_ATTEMPTED: ContextVar[list[bool] | None] = ContextVar("turn_send_attempted", default=None)
+
+# Nested executions can inherit this value while sharing the same restrictions.
+# Only the execution with this exact flags object owns the binding.
+READ_BINDING_OWNER: ContextVar[ExecutionFlags | None] = ContextVar(
+    "turn_read_binding_owner", default=None
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -268,6 +276,7 @@ async def _decide_blocked(
 class _DecisionBatch:
     events: list[BetaManagedAgentsUserToolConfirmationEventParams]
     retire_unsent: tuple[Callable[[], Awaitable[None]], ...]
+    on_card: frozenset[str] = frozenset()
 
 
 async def _retire_unsent(
@@ -322,13 +331,17 @@ async def _refuse_blocked(
     message: str,
     interrupt_unattended: bool = False,
 ) -> None:
-    """Leave unattended calls paused on abort; attended cleanup sends denials.
+    """Leave calls paused on abort for unattended or read-bound executions.
 
     Attendance is independent of gate capability. The normal Stop handler
     interrupts, or cleanup interrupts here on outside cancellation or failure.
     A denial resumes execution too, even on runtimes without session reads.
+    A stamped execution keeps this posture after its read stamp is revoked.
+    Other attended executions send cleanup denials.
     """
-    if unattended_execution.get():
+    if unattended_execution.get() or (
+        (owner := READ_BINDING_OWNER.get()) is not None and owner is current_execution_flags.get()
+    ):
         # A denial resumes execution too. Once cancellation or a gate failure
         # ends the decision boundary, leave calls paused and only interrupt.
         if interrupt_unattended:
@@ -356,18 +369,17 @@ async def _decide_or_refuse_on_cancel(
 
     The one place blocked calls are decided, for the live stream and the
     replay/eventless path alike. A cancel — before the decision, or landing
-    in the same tick as it — leaves unattended calls paused (or refuses attended
-    calls) and raises `_InterruptInConsume` for the normal interrupt path:
-    a stop request never
-    lets an `allow` out.
+    in the same tick as it — leaves unattended or read-bound calls paused
+    and refuses other calls. It raises `_InterruptInConsume` for the normal
+    interrupt path without sending an `allow`.
 
     This function owns the decide task and its cancel waiter. Whatever ends
     the wait — a decision, a cancel, or this coroutine itself being cancelled
     by the turn ceiling or a caller — cleanup cancels and joins both, so
     a card hook never outlives the turn; the hooks retire their cards on that
-    cancellation. An outside cancellation also cleans up pending ids: unattended
-    calls stay paused and the session is interrupted; attended calls are refused.
-    Cleanup is shielded before cancellation propagates.
+    cancellation. On outside cancellation, cleanup interrupts unattended or
+    read-bound executions and leaves their calls paused. It refuses pending calls
+    for other executions. Cleanup is shielded before cancellation propagates.
     """
     answered: dict[str, ToolConfirmationResult] = {}
     decide_task = asyncio.create_task(
@@ -431,6 +443,7 @@ async def _decide_or_refuse_on_cancel(
                     for result in answered.values()
                     if result.allow and result.retire_unsent is not None
                 ),
+                frozenset(id_ for id_, r in answered.items() if r.allow and r.on_card),
             )
             await join_children()
             return batch
@@ -508,12 +521,14 @@ async def _send_decision_batch(
             except _InterruptedDuringRecovery:
                 raise _InterruptInConsume() from None
             finally:
-                cancel_task.cancel()
-                with _suppress_task_exc():
-                    await cancel_task
+                await cancel_and_drain(cancel_task)
             if cancel.is_set():
                 raise _InterruptInConsume()
-        await io.send(batch.events)
+        token = approved_on_card.set(batch.on_card)
+        try:
+            await io.send(batch.events)
+        finally:
+            approved_on_card.reset(token)
     except BaseException as err:
         await _bounded(
             asyncio.create_task(
@@ -761,8 +776,8 @@ async def _await_or_cancel[T](
     being silently ignored the way a plain `await` would ignore it — the
     same idiom the consume loop already uses for `stream.__anext__()`.
 
-    On a cancel win: if the work task had NOT yet finished, cancel + drain
-    it (`_suppress_task_exc()`). If it HAD already finished with a real
+    On a cancel win: if the work task has not finished, cancel and drain
+    it with `cancel_and_drain`. If it has already finished with a real
     result despite losing the race — a genuine tie, e.g. the stream opened
     right as cancel fired — `on_cancel_win_result` (when given) is awaited
     with that result so the caller can release it (close the stream) before
@@ -790,15 +805,13 @@ async def _await_or_cancel[T](
         # abandoned. Same two cases as the cancel-wins branch below, for the
         # same reasons.
         if not work_task.done():
-            work_task.cancel()
-            with _suppress_task_exc():
-                await work_task
+            await cancel_and_drain(work_task)
         elif (
             not work_task.cancelled()
             and work_task.exception() is None
             and on_cancel_win_result is not None
         ):
-            with _suppress_task_exc():
+            with contextlib.suppress(Exception):
                 await on_cancel_win_result(work_task.result())
         raise
     if cancel_task in done:
@@ -810,9 +823,7 @@ async def _await_or_cancel[T](
             ):
                 await on_cancel_win_result(work_task.result())
         else:
-            work_task.cancel()
-            with _suppress_task_exc():
-                await work_task
+            await cancel_and_drain(work_task)
         raise _InterruptedDuringRecovery(phase=phase)
     return work_task.result()
 
@@ -1205,11 +1216,7 @@ async def _interrupt_and_settle(
             {recovery, stop}, timeout=_UNWEDGE_SETTLE_S, return_when=asyncio.FIRST_COMPLETED
         )
     finally:
-        for task in (recovery, stop):
-            if not task.done():
-                task.cancel()
-                with contextlib.suppress(BaseException):
-                    await task
+        await cancel_and_drain(recovery, stop)
     if stop in done:
         log.info("turn.session_unwedge_cancelled", session_id=session_id)
         return "cancelled"
@@ -1292,8 +1299,7 @@ async def _pump(
         # open-ended (discord.HTTPException, Slack API errors, whatever a
         # future adapter raises). `Exception`, not `BaseException` --
         # CancelledError must still propagate so the render task stays
-        # cancellable; `_suppress_task_exc()` remains the sole
-        # BaseException drain site in this module.
+        # cancellable. `cancel_and_drain` handles the cancelled child.
         #
         # On failure: log and return WITHOUT advancing `prev_cell[0]`. The
         # next tick delivers the state again -- no retry counter, no
@@ -1329,12 +1335,7 @@ async def _pump(
 
     async def _cancel_render() -> None:
         stop_rendering(lifecycle)
-        render_task.cancel()
-        silence_task.cancel()
-        with _suppress_task_exc():
-            await render_task
-        with _suppress_task_exc():
-            await silence_task
+        await cancel_and_drain(render_task, silence_task)
 
     # Two-level reconnect structure:
     #
@@ -1839,8 +1840,11 @@ async def _bill_once(billing: BillingPosture, event: object, billed_event_ids: s
         if isinstance(billing, ObservationBilled):
             if await billing.record(observation=event) is False:
                 return  # durable pending; allow same-revision post-run retries
-        elif (outcome := current_outcome.get()) is not None:
-            outcome.note_usage(event, metered=False)
+        else:
+            if billing.observe is not None:
+                await billing.observe(observation=event)
+            if (outcome := current_outcome.get()) is not None:
+                outcome.note_usage(event, metered=False)
         billed_event_ids.add(key)
         return
     if not isinstance(event, BetaManagedAgentsSpanModelRequestEndEvent):
@@ -2128,9 +2132,6 @@ async def _consume_with_reconnect(
                 log.info("turn.idle_check_ended", session_id=session_id, idle_check_s=idle_check_s)
                 raise _EventlessCycle(reason="read_timeout")
             if cancel_task in done:
-                next_task.cancel()
-                with _suppress_task_exc():
-                    await next_task
                 raise _InterruptInConsume()
             fetched, next_task = next_task, None
             try:
@@ -2249,9 +2250,9 @@ async def _consume_with_reconnect(
                             # decider's own answer for PolicyApproval (built
                             # in approvals, decision 6 -- driver.py only
                             # sends). A decider may wait on a person, so the
-                            # wait races the cancel signal; a cancel refuses
-                            # every pending call before the interrupt, so the
-                            # session is not left paused on them.
+                            # wait races the cancel signal. Stop leaves calls
+                            # paused for unattended or read-bound executions
+                            # and refuses pending calls for other executions.
                             decisions = await _decide_or_refuse_on_cancel(
                                 tool_confirmation,
                                 state_cell[0],
@@ -2305,26 +2306,15 @@ async def _consume_with_reconnect(
             if stop is not None:
                 return
     finally:
-        if not cancel_task.done():
-            cancel_task.cancel()
-            with _suppress_task_exc():
-                await cancel_task
-        if next_task is not None and not next_task.done():
-            next_task.cancel()
-            with _suppress_task_exc():
-                await next_task
-        if opened_stream is not None:
-            # Unconditional close of any stream this attempt opened, on
-            # every exit path -- clean close, read timeout, mid-consume
-            # cancel, and (new) a ceiling `wait_for` cancellation landing
-            # here all leave an open SSE response otherwise.
-            # `httpx.Response.aclose()` is idempotent, so this is safe even
-            # when an explicit path above already closed it. Cleanup
-            # boundary (guideline:architecture): a transport that is
-            # already broken must not replace the real exception with a
-            # close failure.
-            with contextlib.suppress(Exception):
-                await opened_stream.close()
+        try:
+            if next_task is None:
+                await cancel_and_drain(cancel_task)
+            else:
+                await cancel_and_drain(cancel_task, next_task)
+        finally:
+            if opened_stream is not None:
+                with contextlib.suppress(Exception):
+                    await opened_stream.close()
 
 
 # --- Finalizers ----------------------------------------------------------
@@ -2675,16 +2665,33 @@ async def _handle_interrupt_in_consume(
 # --- Misc helpers --------------------------------------------------------
 
 
-@contextlib.contextmanager
-def _suppress_task_exc():
-    """Swallow any exception (including CancelledError) raised while
-    awaiting a cancelled task. Used only to drain the render task.
+async def cancel_and_drain(*tasks: asyncio.Task[object]) -> None:
+    """Cancel owned tasks, finish their cleanup and preserve caller cancellation."""
+    for task in tasks:
+        if not task.done():
+            task.cancel()
 
-    This is the sole permitted drain point for
-    `BaseException` in the driver.
-    """
-    with contextlib.suppress(BaseException):
-        yield
+    interrupted: asyncio.CancelledError | None = None
+    while any(not task.done() for task in tasks):
+        try:
+            await asyncio.wait(tasks)
+        except asyncio.CancelledError as exc:
+            interrupted = exc
+
+    fatal: list[BaseException] = []
+    for task in tasks:
+        if task.cancelled():
+            continue
+        error = task.exception()
+        if error is not None and not isinstance(error, Exception):
+            fatal.append(error)
+
+    if len(fatal) == 1:
+        raise fatal[0]
+    if fatal:
+        raise BaseExceptionGroup("turn cleanup", fatal)
+    if interrupted is not None:
+        raise interrupted
 
 
 def _compute_rate_limit(

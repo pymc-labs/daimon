@@ -39,6 +39,7 @@ from daimon.core.privacy import (
     account_other_providers,
     collect_purge_preview,
     delete_scope_lines,
+    held_lines,
     privacy_lines,
     summary_line,
 )
@@ -1085,6 +1086,7 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "monitored_events": "monitored_events",
         "workflows": "workflows",
         "ops_events": "ops_events",
+        "selfhosted_memories": "selfhosted_memories",
         "mux_slots": "mux_slots",
         "mux_binding_generations": "mux_binding_generations",
         "mux_journal_sessions": "mux_journal_sessions",
@@ -1093,6 +1095,7 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "mux_release_requests": "mux_release_requests",
         "mux_operations": "mux_operations",
         "host_call_cards": "host_call_cards",
+        "write_proofs": "write_proofs",
         "account_external_ids": "account_external_ids",
         "pending_identity_links": "pending_identity_links",
         "access_policy_notes": "access_policy_notes",
@@ -1144,6 +1147,7 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
         "watch_credentials": "owner_account_id FK cascade; watches.delete_for_account deletes keys",
         "selfhosted_resource_operations": "account UUID stored as account_id text",
         "long_job": "accounts.id FK cascade; cancellation audit cascades from the job",
+        "agent_chat_conversation": "accounts.id FK cascade; its charts are swept once no conversation holds them",
         "neutral_agent_revisions": "accounts.delete_account deletes rows (no FK)",
         "neutral_skill_versions": "accounts.delete_account deletes rows (no FK)",
         # Keyed to the asker: a shared thread's framing quoting another participant
@@ -1206,6 +1210,7 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
         "gemini_runtime_state": "account_id; gemini_runtime_state.delete_records_for_account",
         "security_audit_events": "account_id erased by security_audit.erase_account_for_privacy",
         "agent_personal_memory_store": "account_id; deleted with the person's memory stores",
+        "selfhosted_memory_stores": "account_id, no FK; selfhosted_memory.delete_for_account",
         "long_job_cancel_audit": "owner_account_id and requested_by (account_records)",
         "mcp_oauth_flows": "cascades from its credential request",
         # An agent-chat session's record of where it came from: erasure clears its grant,
@@ -1360,6 +1365,10 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
             # tombstone that refuses a stale writer naming an erased account.
             "privacy_session_deletes",
             "erased_account",
+            # A receiver relationship survives account and tenant deletion. Confirmation
+            # removes it. An unconfirmed closure clears account_id and keeps the restricted
+            # request ID, receiver, operator and time under security_audit_days.
+            "erasure_work",
             # An imported timer's note waits for an operator to confirm it and is emptied
             # when settled; account_id is ON DELETE CASCADE, so erasing the account removes it.
             "held_timers",
@@ -1533,6 +1542,50 @@ async def test_account_purge_removes_selfhosted_receipts_and_keeps_shared_resour
     ).db.selfhosted_operations == 0
 
 
+async def test_erasure_previews_and_deletes_self_hosted_personal_memory_even_archived(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """A person's self-hosted personal memory is shown before erasure and erased, archived
+    stores included; another person's stays."""
+    from daimon.core.memory_store import selfhosted_store
+    from daimon.core.stores import selfhosted_memory
+    from daimon.core.stores.selfhosted_memory import SHARED_SCOPE, personal_scope
+
+    tenant = await make_tenant(db_session)
+    first = await make_account(db_session, tenant=tenant)
+    other = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    agent_id = uuid.uuid4()
+    for scope, owner in (
+        (personal_scope(first.id), first.id),
+        (personal_scope(other.id), other.id),
+        (SHARED_SCOPE, None),
+    ):
+        store = await selfhosted_store(
+            db_session_factory,
+            tenant_id=tenant.id,
+            agent_id=agent_id,
+            scope=scope,
+            create=True,
+            account_id=owner,
+        )
+        assert store is not None and await store.create("/a.md", "x"), f"seeded {scope}"
+    async with db_session_factory() as session, session.begin():
+        await selfhosted_memory.archive_stores_for_agent(
+            session, tenant_id=tenant.id, agent_id=agent_id
+        )
+
+    preview = await collect_purge_preview(sm=db_session_factory, account_id=first.id)
+    assert preview.selfhosted_memories.count == 1, "the archived personal memory is counted"
+    assert "1 personal memory file" in held_lines(preview), "and named to the person"
+    report = await purge_account(sm=db_session_factory, account_id=first.id)
+    assert report.db.selfhosted_memories == 1, "erased"
+    async with db_session_factory() as session:
+        assert await selfhosted_memory.count_for_account(session, account_id=other.id) == 1, (
+            "another person's memory stays"
+        )
+
+
 async def test_collect_purge_preview_linked_principals_example_omits_platform_names(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -1577,3 +1630,95 @@ def test_legal_links_hide_terms_until_the_operator_sets_one() -> None:
         "https://example.com/privacy",
         "https://example.com/terms",
     ), "both links come from the operator's settings"
+
+
+async def test_account_erasure_counts_and_removes_live_revoked_and_expired_personal_keys(
+    db_session,
+    db_session_factory,
+):
+    from datetime import UTC, datetime, timedelta
+
+    from daimon.core.stores import mcp_tokens, security_audit, web_audit
+
+    tenant = await make_tenant(db_session, workspace_id="123")
+    account = await make_account(db_session, tenant=tenant)
+    other_tenant = await make_tenant(db_session, workspace_id="456")
+    other = await make_account(db_session, tenant=other_tenant)
+    await db_session.commit()
+    baseline = await collect_purge_preview(sm=db_session_factory, account_id=account.id)
+    now = datetime.now(UTC).replace(microsecond=0)
+    ids = [uuid.uuid4() for _ in range(4)]
+    for jti, actor, home, issued in (
+        (ids[0], account, tenant, now),
+        (ids[1], account, tenant, now),
+        (ids[2], account, tenant, now - timedelta(days=31)),
+        (ids[3], other, other_tenant, now),
+    ):
+        await mcp_tokens.create_mcp_token_row(
+            db_session,
+            jti=jti,
+            account_id=actor.id,
+            tenant_id=home.id,
+            agent_id=None,
+            kind="cli",
+            purpose="internal",
+            label="company-data-read",
+            created_at=issued,
+            expires_at=issued + timedelta(days=30),
+        )
+    await mcp_tokens.revoke_account_personal_key(
+        db_session,
+        tenant_id=tenant.id,
+        account_id=account.id,
+        jti=ids[1],
+    )
+    await security_audit.append_event(
+        db_session,
+        tenant_id=tenant.id,
+        account_id=account.id,
+        agent_id=None,
+        platform="discord",
+        platform_user_id="1001",
+        tool_name="auth/verify",
+        operation=None,
+        outcome="denied",
+        reason="personal_read_credential",
+        token_jti=ids[0],
+        token_kind="cli",
+        content_hmac="content-digest",
+    )
+    await web_audit.record(
+        db_session,
+        tenant_id=tenant.id,
+        actor_account_id=account.id,
+        at=now,
+        action="Created a company-data key",
+        target="Profile",
+    )
+    await db_session.commit()
+    inventory = await collect_purge_preview(sm=db_session_factory, account_id=account.id)
+    assert inventory.mcp_tokens.count == baseline.mcp_tokens.count + 3
+    deleted = await purge_account(sm=db_session_factory, account_id=account.id)
+    assert deleted.db.mcp_tokens == baseline.mcp_tokens.count + 3
+    async with db_session_factory() as db:
+        assert all([await mcp_tokens.get_mcp_token(db, jti=jti) is None for jti in ids[:3]])
+        assert await mcp_tokens.get_mcp_token(db, jti=ids[3]) is not None
+        [security] = [
+            row
+            for row in await security_audit.list_events(db, tenant_id=tenant.id)
+            if row.token_jti == ids[0]
+        ]
+        assert (
+            security.account_id,
+            security.platform_user_id,
+            security.content_hmac,
+            security.token_kind,
+            security.token_jti,
+        ) == (None, None, None, "cli", ids[0])
+        [entry] = await web_audit.list_recent(db, tenant_id=tenant.id)
+        assert (entry.actor_account_id, entry.action, entry.target, entry.detail) == (
+            None,
+            "Created a company-data key",
+            "Profile",
+            None,
+        )

@@ -46,6 +46,7 @@ from daimon.core.connections import sign_in as connection_sign_in
 from daimon.core.continuity.messages import ConfigurationChange
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.errors import DaimonError
+from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL, DoorConnectionRefused
 from daimon.core.mcp_oauth import (
     McpOAuthClientConfigError,
     McpOAuthTokenRefusedError,
@@ -77,8 +78,10 @@ _ErrorKind = Literal[
     "agent_gone",
     "client_misconfigured",
     "connection_gone",
+    "door",
 ]
 _ERROR_COPY: dict[_ErrorKind, tuple[str, str, int]] = {
+    "door": ("Connection unavailable", DOOR_CONNECTION_REFUSAL, 422),
     "expired": (
         "This sign-in link has expired",
         "Ask the agent to connect the server again and use the new link within ten minutes.",
@@ -139,6 +142,10 @@ _ERROR_COPY: dict[_ErrorKind, tuple[str, str, int]] = {
 # operator. Dynamically registered clients keep their old pages.
 _CLIENT_TOKEN_ERRORS = frozenset({"invalid_client", "unauthorized_client"})
 _PERSON_AUTHORIZE_ERRORS = frozenset({"access_denied"})
+
+
+class _DoorRefused(ValueError):
+    """Roll back an outstanding flow when its name becomes reserved."""
 
 
 def _error_page(kind: _ErrorKind) -> HTMLResponse:
@@ -205,6 +212,8 @@ def build_oauth_mcp_routes(
             flow = await flows_store.get_flow(session, state=state) if state else None
         if flow is None or flow.used_at is not None or flow.expires_at <= now():
             return _error_page("expired")
+        if flow.server_name in settings.mcp_identity.door_names:
+            return _error_page("door")
         try:
             async with (
                 http_client_factory() as http,
@@ -242,10 +251,17 @@ def build_oauth_mcp_routes(
         if public_url is None or jwt_secret is None:
             return _error_page("unconfigured")
         moment = now()
-        async with runtime.session_factory() as session, session.begin():
-            flow = (
-                await flows_store.consume_flow(session, state=state, now=moment) if state else None
-            )
+        try:
+            async with runtime.session_factory() as session, session.begin():
+                flow = (
+                    await flows_store.consume_flow(session, state=state, now=moment)
+                    if state
+                    else None
+                )
+                if flow is not None and flow.server_name in settings.mcp_identity.door_names:
+                    raise _DoorRefused
+        except _DoorRefused:
+            return _error_page("door")
         if flow is None:
             return _error_page("expired")
         # A connection's flow has no agent: no pin to check and no card to settle.
@@ -292,6 +308,7 @@ def build_oauth_mcp_routes(
                     http,
                     runtime.client,
                     flow=flow,
+                    door_names=runtime.settings.mcp_identity.door_names,
                     code=code,
                     fernet=fernet,
                     jwt_secret=jwt_secret.get_secret_value().encode(),
@@ -304,6 +321,8 @@ def build_oauth_mcp_routes(
                 )
         except connection_sign_in.ConnectionSignInRefusedError:
             return _error_page("connection_gone")
+        except DoorConnectionRefused:
+            return _error_page("door")
         except McpOAuthWriteRefusedError:
             # A pin landed during the code exchange: nothing was stored.
             log.info("mcp_oauth.refused_pinned_after_exchange", mcp_server_url=flow.mcp_server_url)

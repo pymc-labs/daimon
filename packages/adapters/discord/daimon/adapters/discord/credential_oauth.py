@@ -69,6 +69,7 @@ async def start_mcp_oauth_from_click(
             agent=agent,
             app_root_url=app_root_url,
             now=now,
+            door_names=runtime.settings.mcp_identity.door_names,
             location_verified=is_credential_interaction_valid(interaction, row),
         )
     except FormPinRefused as refused:

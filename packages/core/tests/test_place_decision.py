@@ -15,9 +15,10 @@ import asyncio
 import dataclasses
 import pickle
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Any, cast
 
 import asyncpg  # pyright: ignore[reportMissingTypeStubs]
@@ -32,7 +33,11 @@ from daimon.core._models import (
     TenantAccessPolicyRecord,
 )
 from daimon.core.access_policy import TenantAccessPolicy
-from daimon.core.call_place import CallPlace
+from daimon.core.call_place import CallPlace, of_personal
+from daimon.core.door_registration import eligible_door_registrations
+from daimon.core.ma_metadata_keys import MA_METADATA_KEY_NAME, MA_METADATA_KEY_TENANT
+from daimon.core.mux_backend import resource_scope
+from daimon.core.mux_compat import create_owned_agent
 from daimon.core.place_decision import (
     ROOM_READERS_UNKNOWN,
     Complete,
@@ -44,6 +49,7 @@ from daimon.core.place_decision import (
     Unknown,
     Unplaced,
     Unreadable,
+    calculate_place_in,
     decide_operation,
     rule_for,
 )
@@ -51,11 +57,16 @@ from daimon.core.space_access import NoRoom, Place, Spaces, Standing, resolve_pl
 from daimon.core.spaces import WORKSPACE, from_yaml_spaces
 from daimon.core.stores import audience_facts
 from daimon.core.stores import discord_raw_facts as raw_facts
-from daimon.core.stores.access_policy import policy_revision, set_access_policy
+from daimon.core.stores.access_policy import load_access_policy, policy_revision, set_access_policy
+from daimon.core.stores.accounts import get_account
 from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS
+from daimon.core.stores.tenants import get_tenant
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS, ToolSafetyPolicy
 from daimon.testing.db import DatabasePreflight, build_test_engine, statements
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.ma_models import ma_agent
+from mux.contracts.ids import ModelRef
+from mux.contracts.resources import AgentSpec
 from sqlalchemy import event, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import (
@@ -255,13 +266,66 @@ async def test_a_room_turn_is_placed_with_every_field_read_in_one_snapshot(
     async with committing_sessionmaker() as s:
         rev = await policy_revision(s, tenant_id=world.tenant_id)
 
-    found = await _decide(committing_sessionmaker, world.turn)
+    engine = cast("AsyncEngine", committing_sessionmaker.kw["bind"])
+    with statements(engine) as baseline_sql:
+        found = await _decide(committing_sessionmaker, world.turn)
 
-    assert snapshot_seen == [("repeatable read", "on")]
+    evidence_tables = (
+        "discord_signed_evidence",
+        "discord_gateway_lease",
+        "pg_locks",
+        "workspace_members",
+        "workspace_member_syncs",
+    )
+    assert not any(table in sql for sql in baseline_sql for table in evidence_tables)
+
+    async with committing_sessionmaker.begin() as writer:
+        await writer.execute(
+            text("""
+            INSERT INTO discord_signed_evidence
+                (tenant_id, certification, generation, holder_owner_key, bot_user_id,
+                 contents_sha256, scan_facts, scan_started_at, confirmed_at)
+            VALUES (:tenant, 1, 1, 2, '3', :digest, '{"10": 20}', :now, :now)
+            """),
+            {"tenant": world.tenant_id, "digest": bytes(32), "now": NOW},
+        )
+    with statements(engine) as malformed_sql:
+        assert await _decide(committing_sessionmaker, world.turn) == found
+    async with committing_sessionmaker.begin() as writer:
+        await writer.execute(
+            text("""
+            UPDATE discord_signed_evidence
+            SET scan_facts = '{}', scan_started_at = :prior, confirmed_at = :prior
+            WHERE tenant_id = :tenant
+            """),
+            {"tenant": world.tenant_id, "prior": NOW - timedelta(minutes=10)},
+        )
+    with statements(engine) as expired_sql:
+        assert await _decide(committing_sessionmaker, world.turn) == found
+    async with committing_sessionmaker.begin() as writer:
+        await writer.execute(
+            text("""
+            UPDATE discord_signed_evidence
+            SET scan_facts = CAST(:facts AS jsonb),
+                scan_started_at = :now, confirmed_at = :now
+            WHERE tenant_id = :tenant
+            """),
+            {
+                "tenant": world.tenant_id,
+                "now": NOW,
+                "facts": '{"v":2,"categories":{"10":"20"},"category_nsfw":{"20":false},'
+                '"room_nsfw":{"10":true},"unknown_threads":[],"nsfw_level":0,"preview_features":[]}',
+            },
+        )
+    with statements(engine) as restricted_sql:
+        assert await _decide(committing_sessionmaker, world.turn) == found
+    assert malformed_sql == expired_sql == restricted_sql == baseline_sql
+
+    assert snapshot_seen == [("repeatable read", "on")] * 4
     assert isinstance(found, Placed), found
     assert (found.classification, found.room_claim) == ("space", "team")
     assert [s.name for s in found.spaces] == [WORKSPACE]
-    assert found.spaces[0].settings is Unknown.NOT_COLLECTED
+    assert found.spaces[0].settings is None
     assert (found.destination.platform, found.destination.room) == ("discord", GENERAL)
     assert found.destination.thread is None
     assert found.person is not None and found.person.account == world.account
@@ -903,19 +967,31 @@ async def test_a_caller_cancelled_mid_read_is_cancelled_and_the_next_read_recove
 # ---- What a decision is ---------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("configured", [False, True], ids=["workspace", "selected-block"])
 async def test_a_decision_is_an_ordinary_frozen_value_holding_nothing_to_resolve_from(
-    world: World, committing_sessionmaker: Sessions
+    world: World, committing_sessionmaker: Sessions, configured: bool
 ) -> None:
     """Frozen and slotted, made of tuples, strings, numbers and enums: no mapping, list,
     set, `Place`, `Spaces` or `Standing`. Copies and pickles are equal values; that is all
     they are (what a made one can do is tested where the claim is signed)."""
-    await _on(
-        committing_sessionmaker, world,
-        _rule(world.tenant_id, world.workspace, "tools/delete", "deny"),
-    )  # fmt: skip
-    found = await _decide(committing_sessionmaker, world.turn)
+    if configured:
+        caller = await _receiver_place(
+            world, committing_sessionmaker, "member", attached={"tools": {"enabled": False}}
+        )
+        async with committing_sessionmaker.begin() as s:
+            north = named_space_id(world.tenant_id, "north")
+            s.add(_rule(world.tenant_id, north, "tools/delete", "deny"))
+    else:
+        await _on(
+            committing_sessionmaker, world,
+            _rule(world.tenant_id, world.workspace, "tools/delete", "deny"),
+        )  # fmt: skip
+        caller = world.turn
+    found = await _decide(committing_sessionmaker, caller)
     nowhere = await _decide(committing_sessionmaker, CallPlace.unknown(world.tenant_id))
     assert isinstance(found, Placed) and isinstance(nowhere, Unplaced), (found, nowhere)
+    if configured:
+        assert found.spaces[0].settings == '{"enabled":false}'
 
     def held(value: object) -> None:
         assert not isinstance(value, dict | list | set | Place | Spaces | Standing), value
@@ -936,3 +1012,567 @@ async def test_a_decision_is_an_ordinary_frozen_value_holding_nothing_to_resolve
         found.restrictions[0].rule = "allow"  # type: ignore[misc]
     with pytest.raises(ValueError, match="names no tool"):
         Operation(AGENT, "tools", TOOLS, "delete", listing=True)
+
+
+async def _receiver_place(
+    world: World,
+    committing_sessionmaker: Sessions,
+    case: str,
+    *,
+    attached: tuple[str, ...] | Mapping[str, object] = ("tools",),
+) -> CallPlace:
+    team, other = "710000000000000001", "710000000000000004"
+    thread_id = "720000000000000004"
+    roles = {**FACTS.roles, other: 0}
+    members, channels = FACTS.members, FACTS.channels[:-1]
+    if case != "missing_thread":
+        channels = (*channels, raw_facts.Channel(thread_id, 11, GENERAL))
+    if case == "outsider":
+        roles[FACTS.guild_id] = 1024
+        members = (*members, raw_facts.Member("730000000000000008", ()))
+    if case == "non_internal_viewer":
+        roles[other] = 1024
+        members = (*members, raw_facts.Member("730000000000000008", (other,)))
+    if case == "empty":
+        members = ()
+    facts = dataclasses.replace(FACTS, roles=roles, channels=channels, members=members)
+    north = {"member_roles": [team], "rooms": [GENERAL], "mcp_servers": attached}
+    if isinstance(attached, Mapping):
+        north["meetings"] = ["old-setting"]
+    if case == "guest":
+        north.update(member_roles=[other], guest_roles=[team])
+    if case == "non_internal_viewer":
+        north["guest_roles"] = [other]
+    if case in ("unpinned_space", "multiple"):
+        north["rooms"] = []
+    policy = {
+        **from_yaml_spaces(
+            {
+                "north": north,
+                "south": {"member_roles": [other if case == "unpinned_space" else team]},
+            }
+        ),
+        "internal_role_ids": [team],
+    }
+    async with committing_sessionmaker.begin() as s:
+        await _switch(s, world.tenant_id, "off" if case == "disabled" else "on")
+        if case == "unreadable":
+            s.add(TenantAccessPolicyRecord(tenant_id=world.tenant_id, policy={"spaces": "bad"}))
+        else:
+            await set_access_policy(
+                s, tenant_id=world.tenant_id, policy=TenantAccessPolicy.model_validate(policy)
+            )
+        await put_named_spaces(
+            s, tenant_id=world.tenant_id, rooms={"north": tuple(north["rooms"]), "south": ()}
+        )
+        generation = await audience_facts.publish_facts(
+            s, tenant_id=world.tenant_id, rooms={}, now=NOW, fresh_until=NOW + timedelta(minutes=3)
+        )
+        await raw_facts.replace_raw_facts(
+            s, tenant_id=world.tenant_id, facts=facts, generation=generation, now=NOW
+        )
+    in_thread = case != "ordinary_room"
+    return dataclasses.replace(
+        world.turn,
+        room_id=SMALL if case == "wrong_parent" else GENERAL,
+        thread_id=thread_id if in_thread else None,
+        public_thread=in_thread,
+        held=None if case == "wrong_parent" else GENERAL,
+    )
+
+
+async def test_placement_carries_only_the_selected_attachment_settings(
+    world: World, committing_sessionmaker: Sessions
+) -> None:
+    caller = await _receiver_place(
+        world,
+        committing_sessionmaker,
+        "member",
+        attached={
+            "tools": {"scope": ["north"], "enabled": False},
+            "archive": {"scope": ["other"]},
+            "empty": {},
+        },
+    )
+    for server, expected in (
+        ("tools", '{"enabled":false,"scope":["north"]}'),
+        ("archive", '{"scope":["other"]}'),
+        ("empty", "{}"),
+        ("missing", None),
+    ):
+        operation = dataclasses.replace(OPERATION, server=server)
+        found = await _decide(committing_sessionmaker, caller, operation)
+        assert isinstance(found, Placed), found
+        (opened,) = found.spaces
+        assert opened.name == "north"
+        assert set(opened.servers) == {"tools", "archive", "empty"}
+        assert opened.settings == expected
+
+
+@pytest.mark.parametrize(
+    ("case", "standing", "internal"),
+    [
+        ("member", "member", True),
+        ("guest", "guest", True),
+        ("outsider", None, False),
+        ("empty", None, False),
+        ("stale", None, False),
+        ("missing_thread", "member", False),
+        ("non_internal_viewer", "member", False),
+        ("ordinary_room", "member", False),
+        ("unpinned_space", "member", False),
+    ],
+)
+async def test_public_thread_receiver_requires_positive_space_evidence(
+    world: World, committing_sessionmaker: Sessions, case: str, standing: str | None, internal: bool
+) -> None:
+    caller = await _receiver_place(world, committing_sessionmaker, case)
+    found = await _decide(
+        committing_sessionmaker, caller, at=NOW + timedelta(minutes=4) if case == "stale" else NOW
+    )
+    if case == "stale":
+        assert type(found) is Unplaced, found
+        assert (found.reason, found.established) == (spaces.STALE, False)
+        return
+    assert type(found) is Placed, found
+    assert found.standing == standing and found.all_readers_internal is internal, found
+    if case in ("outsider", "empty"):
+        assert (found.classification, found.reason, found.spaces) == (
+            "outside",
+            spaces.OUTSIDE_SPACE if case == "outsider" else spaces.GUEST_ONLY,
+            (),
+        )
+    else:
+        assert (found.classification, found.reason) == ("space", spaces.IN_SPACE)
+        assert [(space.name, space.servers) for space in found.spaces] == [("north", ("tools",))]
+
+
+def _receiver_settings(*, second: bool = False, scoped: bool = False, personal: bool = False):
+    from daimon.core.config import Settings
+
+    def declaration(name: str) -> dict[str, object]:
+        return {
+            "name": name,
+            "url": f"https://service.example/{name}",
+            "issuer": "example",
+            "audience": name,
+            "agents": ["reader"],
+            "workspaces": [f"discord:{FACTS.guild_id}"],
+            "channel_scoped": scoped,
+            "door": {
+                "personal_claims": personal,
+                "tools": [
+                    ["summary", "read"],
+                    ["totals", "read"],
+                    ["submit", "write"],
+                    ["review", "needs_a_person"],
+                    ["item-a", "read"],
+                    ["item-b", "read"],
+                    ["item-c", "read"],
+                ],
+            },
+        }
+
+    return Settings.model_validate(
+        {
+            "database": {"url": "postgresql+asyncpg://example.invalid/example"},
+            "mcp": {"public_url": "https://host.example/mcp"},
+            "mcp_identity": {
+                "servers": [declaration("reports"), declaration("totals")]
+                if second
+                else [declaration("reports")]
+            },
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "member",
+        "missing_thread",
+        "wrong_parent",
+        "ordinary_room",
+        "stale",
+        "guest",
+        "outsider",
+        "empty",
+        "unpinned_space",
+        "unattached",
+        "multiple",
+        "disabled",
+        "unreadable",
+        "non_internal_viewer",
+        "wrong_agent",
+        "scoped",
+        "stale_registration",
+        "wrong_address",
+        "local_agent",
+        "signed_sibling",
+        "no_explicit_choice",
+    ],
+)
+async def test_receiver_selection_requires_attached_member_space(
+    world: World, committing_sessionmaker: Sessions, case: str
+) -> None:
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.door_selection import DoorRequest, placed_doors
+    from daimon.core.tool_safety import ToolSafetyPolicy
+    from daimon.testing.ma_models import ma_agent
+
+    attached = ("reports", "totals") if case != "unattached" else ()
+    caller = await _receiver_place(world, committing_sessionmaker, case, attached=attached)
+    settings = _receiver_settings(second=True, scoped=case == "scoped")
+    reports, totals = eligible_door_registrations(settings)
+    candidates = (totals, reports, totals)
+    if case == "stale_registration":
+        candidates = (dataclasses.replace(reports, digest="stale"),)
+    if case == "wrong_address":
+        candidates = (dataclasses.replace(reports, upstream_url="https://service.example/other"),)
+    if case == "no_explicit_choice":
+        candidates = ()
+    agent = ma_agent(
+        id="dm_agent_a" if case == "local_agent" else AGENT,
+        name="other" if case == "wrong_agent" else "reader",
+        mcp_servers=[
+            {
+                "name": "other",
+                "type": "url",
+                "url": "https://host.example/mcp-identity/other",
+            }
+        ]
+        if case == "signed_sibling"
+        else [],
+    )
+    found = await placed_doors(
+        committing_sessionmaker,
+        DoorRequest(settings, candidates, caller),
+        agent=agent,
+        policy=ToolSafetyPolicy(),
+        clock=_clock(NOW + timedelta(minutes=4) if case == "stale" else NOW),
+    )
+    assert tuple(choice.registration.name for choice in found) == (
+        ("reports", "totals") if case == "member" else ()
+    ), f"selection needs an attached Space and internal readers ({case})"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("wildcard", [None, "ask", "deny"])
+async def test_receiver_selection_keeps_only_permitted_declared_reads(
+    world: World, committing_sessionmaker: Sessions, enabled: bool, wildcard: str | None
+) -> None:
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.door_selection import DoorRequest, placed_doors
+    from daimon.core.tool_safety import ToolSafetyPolicy
+    from daimon.testing.ma_models import ma_agent
+
+    caller = await _receiver_place(world, committing_sessionmaker, "member", attached=("reports",))
+    settings = _receiver_settings()
+    (reports,) = eligible_door_registrations(settings)
+    space = named_space_id(world.tenant_id, "north")
+    async with committing_sessionmaker.begin() as s:
+        for tool, rule in [
+            ("summary", "allow"),
+            ("totals", "allow"),
+            ("item-a", "ask"),
+            ("item-b", "deny"),
+            ("submit", "allow"),
+            ("review", "allow"),
+            ("*", wildcard),
+        ]:
+            s.add(_rule(world.tenant_id, space, f"reports/{tool}", rule, url=reports.local_url))
+    policy = ToolSafetyPolicy(
+        enabled=enabled,
+        denied=("reports/item-c",),
+        effects={
+            "reports": "write",
+            "reports/summary": "read",
+            "reports/item-a": "read",
+            "reports/item-b": "read",
+            "reports/item-c": "read",
+            "reports/submit": "read",
+            "reports/review": "read",
+        },
+    )
+    found = await placed_doors(
+        committing_sessionmaker,
+        DoorRequest(settings, (reports,), caller),
+        agent=ma_agent(name="reader"),
+        policy=policy,
+        clock=_clock(),
+    )
+    assert tuple(choice.reads for choice in found) == (
+        (("summary",),) if wildcard is None else ()
+    ), "declared reads still obey explicit operator effects and Space restrictions"
+
+
+@pytest_asyncio.fixture
+async def personal_read(world: World, committing_sessionmaker: Sessions):
+    from daimon.core.personal_tools import personal_tools_in
+
+    await _receiver_place(world, committing_sessionmaker, "multiple", attached=("reports",))
+    settings = _receiver_settings(personal=True)
+    (registration,) = eligible_door_registrations(settings)
+    (declaration,) = settings.mcp_identity.doors
+    async with committing_sessionmaker.begin() as session:
+        tenant = await get_tenant(session, world.tenant_id)
+        account = await get_account(session, world.account)
+        assert tenant is not None and account is not None, "the fixture created a workspace member"
+        await make_platform_principal(
+            session, platform="discord", external_id=ASKER, tenant=tenant, account=account
+        )
+        policy = await load_access_policy(session, tenant_id=world.tenant_id)
+        policy = TenantAccessPolicy.model_validate(
+            {
+                **policy.model_dump(),
+                "channel_rules": {GENERAL: {"readers": "own", "writers": "own"}},
+                "agent_rules": {"home": {"runs_in": [GENERAL]}, "channel": {"runs_in": [SMALL]}},
+            }
+        )
+        await set_access_policy(session, tenant_id=world.tenant_id, policy=policy)
+    async with committing_sessionmaker() as session:
+        caller = of_personal(world.tenant_id, person=world.account)
+        calculation = await calculate_place_in(
+            session,
+            caller,
+            now=NOW,
+            raw=await raw_facts.raw_facts_in(session, world.tenant_id),
+            policy=await load_access_policy(session, tenant_id=world.tenant_id),
+            mode="off",
+            room_facts={},
+            public_threads={},
+        )
+        yield partial(
+            personal_tools_in,
+            session,
+            calculation=calculation,
+            declaration=declaration,
+            registration=registration,
+            responder="reader",
+            is_admin=False,
+            safety=ToolSafetyPolicy(),
+            tool=None,
+            arguments=None,
+        )
+
+
+async def test_personal_read_requires_a_visible_permitted_agent(
+    world: World, committing_sessionmaker: Sessions, personal_read
+) -> None:
+    owned = await create_owned_agent(
+        None,
+        AgentSpec(name="reader", model=ModelRef(provider="selfhosted", id="example")),
+        scope=resource_scope(tenant_id=str(world.tenant_id), account_id=str(world.account)),
+        records=committing_sessionmaker,
+    )
+    agents = (
+        ma_agent(
+            id="agent-a",
+            name="reader",
+            tenant_id=world.tenant_id,
+            metadata={MA_METADATA_KEY_NAME: "alternate"},
+        ),
+        ma_agent(
+            id="agent-b",
+            name="reader",
+            tenant_id=world.tenant_id,
+            metadata={MA_METADATA_KEY_NAME: "home"},
+        ),
+        ma_agent(
+            id="agent-c",
+            name="reader",
+            tenant_id=world.tenant_id,
+            metadata={MA_METADATA_KEY_NAME: "channel"},
+        ),
+        ma_agent(
+            id="agent-d",
+            name="other",
+            tenant_id=world.tenant_id,
+            metadata={MA_METADATA_KEY_NAME: "reader"},
+        ),
+        ma_agent(
+            id="agent-e", name="reader", metadata={MA_METADATA_KEY_TENANT: str(world.tenant_id)}
+        ),
+        owned,
+    )
+    visible = await personal_read(agents=agents)
+    assert visible is not None, "the workspace responder is permitted"
+    assert visible.agents == ("agent-a", "agent-e", owned.id), "home and channel pins apply"
+    admin = await personal_read(agents=agents, is_admin=True, responder=None)
+    assert admin is not None, "an administrator needs no default responder"
+    assert admin.agents == ("agent-a", "agent-c", "agent-e", owned.id), "home stays private"
+    alias = await personal_read(agents=agents, responder="alternate")
+    assert alias is not None and alias.agents == ("agent-a",), "an alias can match the responder"
+    assert await personal_read(agents=agents, responder=None) is None, "a member needs a responder"
+
+
+async def test_personal_policy_keeps_every_qualifying_agents_restrictions(
+    world: World, committing_sessionmaker: Sessions, personal_read
+) -> None:
+    from daimon.core.personal_tools import PersonalTools
+
+    registration = personal_read.keywords["registration"]
+    first = ma_agent(id="agent-a", name="reader", tenant_id=world.tenant_id)
+    second = ma_agent(id="agent-b", name="reader", tenant_id=world.tenant_id)
+    async with committing_sessionmaker.begin() as session:
+        session.add_all(
+            [
+                _rule(
+                    world.tenant_id,
+                    None,
+                    "reports/summary",
+                    "ask",
+                    url=registration.local_url,
+                    agent="agent-a",
+                ),
+                _rule(
+                    world.tenant_id,
+                    None,
+                    "reports/summary",
+                    "deny",
+                    url=registration.local_url,
+                    agent="agent-b",
+                ),
+            ]
+        )
+    expected = PersonalTools(
+        ("agent-a", "agent-b"), frozenset({"summary"}), frozenset({"summary"}), frozenset()
+    )
+    reversed_order = await personal_read(agents=(second, first))
+    assert reversed_order is not None and reversed_order.denied == {"summary"}, (
+        "reversed order keeps the second qualifying agent's denial"
+    )
+    assert reversed_order == expected, "an ask and a denial both survive"
+    assert await personal_read(agents=(first, second, first.model_copy())) == expected, (
+        "agreeing copies count once"
+    )
+
+
+async def test_personal_policy_uses_the_registered_local_server_address(
+    world: World, committing_sessionmaker: Sessions, personal_read
+) -> None:
+    registration = personal_read.keywords["registration"]
+    personal_url = f"https://host.example/personal/discord/mcp-identity/{FACTS.guild_id}/reports"
+    agent = ma_agent(id="agent-a", name="reader", tenant_id=world.tenant_id)
+    async with committing_sessionmaker.begin() as session:
+        for key, url in (
+            ("attached-as/summary", registration.local_url),
+            ("reports/totals", registration.upstream_url),
+            ("reports/item-a", personal_url),
+            ("attached-as/item-outside-catalogue", registration.local_url),
+        ):
+            session.add(_rule(world.tenant_id, None, key, "deny", url=url, agent="agent-a"))
+    listed = await personal_read(agents=(agent,))
+    assert listed is not None and listed.denied == {"summary"}, (
+        "only the registered local URL identifies the server"
+    )
+    direct = await personal_read(
+        agents=(agent,), tool="item-outside-catalogue", arguments={"limit": 1}
+    )
+    assert direct is not None and direct.denied == {"summary", "item-outside-catalogue"}, (
+        "direct calls also check the requested name"
+    )
+
+
+async def test_personal_policy_keeps_restrictions_outside_the_document_attachments(
+    world: World, committing_sessionmaker: Sessions, personal_read
+) -> None:
+    registration = personal_read.keywords["registration"]
+    calculation = personal_read.keywords["calculation"]
+    assert calculation.found.spaces == ("north", "south"), "both Spaces are reachable"
+    assert tuple(
+        name
+        for name, space in spaces.spaces_of(calculation.facts["policy"]).items()
+        if "reports" in space.mcp_servers
+    ) == ("north",), "only north attaches the receiver"
+    async with committing_sessionmaker.begin() as session:
+        south = named_space_id(world.tenant_id, "south")
+        session.add(
+            _rule(world.tenant_id, south, "reports/totals", "deny", url=registration.local_url)
+        )
+    found = await personal_read(
+        agents=(ma_agent(id="agent-a", name="reader", tenant_id=world.tenant_id),)
+    )
+    assert found is not None and found.denied == {"totals"}, (
+        "the other reachable Space still narrows access"
+    )
+
+
+async def test_personal_policy_honors_operator_rules_with_safety_off(
+    world: World, committing_sessionmaker: Sessions, personal_read
+) -> None:
+    from daimon.core.personal_tools import PersonalTools
+
+    agent = ma_agent(id="agent-a", name="reader", tenant_id=world.tenant_id)
+    kinds = {"reports": "write", "reports/summary": "read"}
+    writes = frozenset({"totals", "submit", "review", "item-a", "item-b", "item-c"})
+    exact = ToolSafetyPolicy(enabled=False, denied=("reports/item-c",), effects=kinds)
+    assert await personal_read(agents=(agent,), safety=exact) == PersonalTools(
+        ("agent-a",), frozenset({"item-c"}), frozenset(), writes
+    ), "a specific read override wins and an operator denial still holds"
+
+    registration = personal_read.keywords["registration"]
+    async with committing_sessionmaker.begin() as session:
+        north = named_space_id(world.tenant_id, "north")
+        session.add_all(
+            [
+                _rule(world.tenant_id, north, "reports/*", "deny", url=registration.local_url),
+                _rule(
+                    world.tenant_id, north, "reports/summary", "allow", url=registration.local_url
+                ),
+            ]
+        )
+    assert await personal_read(agents=(agent,), safety=exact) == PersonalTools(
+        ("agent-a",),
+        frozenset({"summary", "totals", "submit", "review", "item-a", "item-b", "item-c"}),
+        frozenset(),
+        writes,
+    ), "an exact allow cannot cancel a Space's wildcard denial"
+
+
+async def test_personal_policy_distinguishes_empty_from_unreadable(
+    world: World, personal_read
+) -> None:
+    from daimon.core.personal_tools import PersonalToolsUnreadable
+
+    agent = ma_agent(id="agent-a", name="reader", tenant_id=world.tenant_id)
+    hidden = ma_agent(id="agent-b", name="other", tenant_id=world.tenant_id)
+    assert await personal_read(agents=()) is None, "a successful empty list has no agent"
+    for update in (
+        {"id": " "},
+        {"name": " other"},
+        {"version": True},
+        {"metadata": None},
+        {"metadata": {MA_METADATA_KEY_TENANT: "different"}},
+        {"metadata": {**hidden.metadata, MA_METADATA_KEY_NAME: ""}},
+        {"metadata": {**hidden.metadata, "item": 5}},
+        {"archived_at": NOW},
+    ):
+        with pytest.raises(PersonalToolsUnreadable):
+            await personal_read(agents=(agent, hidden.model_copy(update=update)))
+    for field in ("id", "name", "version", "metadata"):
+        missing = hidden.model_copy()
+        missing.model_fields_set.remove(field)
+        with pytest.raises(PersonalToolsUnreadable):
+            await personal_read(agents=(agent, missing))
+    for update in (
+        {"id": "agent-a"},
+        {"version": 2},
+        {"metadata": {**agent.metadata, "item": "a"}},
+    ):
+        conflict = hidden if "id" in update else agent
+        with pytest.raises(PersonalToolsUnreadable):
+            await personal_read(agents=(agent, conflict.model_copy(update=update)))
+
+    def fail_rule_read(connection, cursor, statement, parameters, context, executemany):
+        if "FROM agent_tool_rules" in statement:
+            raise DBAPIError(None, None, RuntimeError("tool rules unavailable"), False)
+
+    (session,) = personal_read.args
+    connection = (await session.connection()).sync_connection
+    event.listen(connection, "before_cursor_execute", fail_rule_read)
+    try:
+        with pytest.raises(DBAPIError, match="tool rules unavailable"):
+            await personal_read(agents=(agent,))
+    finally:
+        event.remove(connection, "before_cursor_execute", fail_rule_read)

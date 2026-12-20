@@ -45,6 +45,8 @@ def test_usage_command_is_read_only_and_scoped(
         cost_usd=None,
         unpriced_calls=1,
         billing_posture="exempt",
+        estimated_calls=1,
+        capped_calls=0,
     )
     group = ChannelUsageRow(
         platform="slack",
@@ -60,6 +62,8 @@ def test_usage_command_is_read_only_and_scoped(
         cost_usd=None,
         known_cost_usd=Decimal(0),
         unpriced_calls=1,
+        estimated_calls=1,
+        capped_calls=0,
     )
     query = AsyncMock(return_value=[group] if summary else [row])
     session = object()
@@ -100,6 +104,7 @@ def test_usage_command_is_read_only_and_scoped(
     else:
         assert payload[0]["tenant_id"] == str(tenant_id)
     assert payload[0]["cost_usd"] is None
+    assert payload[0]["estimated_calls"] == 1
     assert query.await_args is not None
     assert query.await_args.args == (session,)
     assert query.await_args.kwargs["tenant_id"] == tenant_id

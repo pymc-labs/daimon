@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Literal, Protocol
 
 from mux.contracts._base import Contract
@@ -14,6 +15,11 @@ class CompletionUsage(Contract):
     input_tokens: int
     output_tokens: int
     cache_read_input_tokens: int = 0
+    cache_write_input_tokens: int = 0
+    cost_usd: Decimal | None = None
+    """What the provider reported the call cost, where it reports one."""
+    request_id: str | None = None
+    """The call's own id, where the driver sends one: one bill per id."""
 
 
 class CompletionResult(Contract):

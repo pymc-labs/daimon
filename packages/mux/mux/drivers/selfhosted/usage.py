@@ -16,11 +16,11 @@ class SelfHostedUsage:
     async def reconcile_turn(
         self, scope: Scope, session: ResourceRef, turn_id: str
     ) -> tuple[UsageObservation, ...]:
-        """Filter at the source before the host applies its per-turn bound."""
+        """Filter at the source before the host applies its per-turn bound.
+
+        A worker's requests carry the reply's turn id, so they count with the reply's own."""
         return tuple(
-            value
-            for value in await self.reconcile(scope, session)
-            if value.turn_id == turn_id and value.thread_id is None
+            value for value in await self.reconcile(scope, session) if value.turn_id == turn_id
         )
 
     async def list(

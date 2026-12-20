@@ -56,13 +56,13 @@ from daimon.core.billing_panel import (
     create_checkout,
     expiry_screen,
     lookup_line,
+    member_spend,
 )
 from daimon.core.errors import DaimonError
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.platform_names import remember_user_name
 from daimon.core.stores.usage_events import (
-    cost_for_user_in_tenant_since,
     turn_count_for_user_in_tenant_since,
 )
 from daimon.core.web_links import OPEN_IN_WEB, Assignment, links_at, panel_links
@@ -122,10 +122,12 @@ def build_expiry_container(state: BillingPanelState) -> Container:
     return panel_container(expiry_screen(state.timed_credit, marks=MARKS))
 
 
-def build_member_lookup_container(*, display_name: str, spend_usd: float, turns: int) -> Container:
+def build_member_lookup_container(
+    *, display_name: str, spend_usd: float, turns: int, estimated: bool = False
+) -> Container:
     """The member lookup's private reply: `## Maya Chen` + `$14.02 this month`."""
     hdr = layout.header(plain_name(display_name))
-    return discord.ui.Container(hdr, Text(lookup_line(spend_usd, turns)))
+    return discord.ui.Container(hdr, Text(lookup_line(spend_usd, turns, estimated=estimated)))
 
 
 # ---------------------------------------------------------------------------
@@ -202,7 +204,7 @@ class _MemberLookupSelect(discord.ui.UserSelect["BillingPanelView"]):
             now = datetime.now(UTC)
             since = datetime(now.year, now.month, 1, tzinfo=UTC)
             async with self.view.runtime.sessionmaker() as session:
-                spend = await cost_for_user_in_tenant_since(
+                spend, estimated = await member_spend(
                     session,
                     tenant_id=tenant_id,
                     platform_user_id=str(selected.id),
@@ -227,6 +229,7 @@ class _MemberLookupSelect(discord.ui.UserSelect["BillingPanelView"]):
                 display_name=selected.display_name,
                 spend_usd=spend,
                 turns=turns,
+                estimated=estimated,
             )
             await interaction.response.send_message(
                 view=layout.static_view(lookup_container),

@@ -4,7 +4,7 @@ import { flatten } from "@/components/tree-state"
 
 import {
   accessAsk, accessFlags, agentChoices, agentsOf, budgetStops, channelTree, choiceOf, cronWords, defaultSource, describeChange, fillDays,
-  type Filters, filterChannels, nameOf, overrideCount, spendLines, spentFor, threadValue, toolRuleChange, treeFilter, unavailableText,
+  type Filters, filterChannels, nameOf, overrideCount, spendLines, spentFor, spentIsEstimate, threadValue, toolRuleChange, treeFilter, unavailableText,
 } from "./lib"
 import type { Channel } from "./types"
 
@@ -147,6 +147,12 @@ describe("budget stops", () => {
     expect(spentFor(withBudget(7, "total"), "monthly")).toBe(4)
     expect(spentFor({ budget: null, spend: { month_usd: 4, last_30_days_usd: 9 } }, "total")).toBe(0)
   })
+  it("marks the compared spend only when it is this month's and holds an estimate", () => {
+    const marked = { ...withBudget(2, "monthly"), spend: { month_usd: 4, last_30_days_usd: 9, month_estimated: true } }
+    expect(spentIsEstimate(marked, "monthly")).toBe(true)
+    expect(spentIsEstimate({ ...marked, budget: withBudget(7, "monthly").budget }, "monthly")).toBe(false)
+    expect(spentIsEstimate(marked, "total")).toBe(false)
+  })
   it("stops at or below spend", () => {
     expect(budgetStops(5, 5)).toBe(true)
     expect(budgetStops(5.01, 5)).toBe(false)
@@ -240,10 +246,14 @@ describe("spend", () => {
   it("fills 30 days ending today with zeros for days without spend", () => {
     const days = fillDays([{ key: "2026-11-01", name: null, usd: 4 }, { key: "2026-10-05", name: null, usd: 1 }], 30, now)
     expect(days).toHaveLength(30)
-    expect(days[29]).toEqual({ day: "2026-11-03", usd: 0 })
-    expect(days[27]).toEqual({ day: "2026-11-01", usd: 4 })
+    expect(days[29]).toEqual({ day: "2026-11-03", usd: 0, estimated: false })
+    expect(days[27]).toEqual({ day: "2026-11-01", usd: 4, estimated: false })
     expect(days[0]!.day).toBe("2026-10-05")
     expect(days[0]!.usd).toBe(1)
+  })
+
+  it("carries a day's estimate mark", () => {
+    expect(fillDays([{ key: "2026-11-01", name: null, usd: 4, estimated: true }], 30, now)[27]!.estimated).toBe(true)
   })
 
   it("drops spend older than the window", () => {

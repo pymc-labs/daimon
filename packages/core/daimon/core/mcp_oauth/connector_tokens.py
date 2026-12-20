@@ -32,6 +32,7 @@ from daimon.core.mcp_oauth.flow import (
 )
 from daimon.core.mcp_oauth.models import ClientRegistration, TokenResponse
 from daimon.core.mcp_server_url import same_mcp_url
+from daimon.core.session_exit import preserving, release_failed
 from daimon.core.stores import agent_mcp_credentials as agent_tokens_store
 from daimon.core.stores import connector_tokens as store
 from daimon.core.stores.domain import ConnectorTokenRow, McpOAuthFlowRow
@@ -274,16 +275,22 @@ async def refresh_connector_token(
     try:
         tokens = await _request_refresh(claim, fernet=fernet, http_factory=http_factory)
     except McpOAuthTokenRefusedError as err:
-        if err.error_code != "invalid_grant":
-            await _release(session_factory, claim, clock=clock)
+        if release_failed(session_factory):
             raise
-        async with session_factory() as session, session.begin():
-            await store.delete_connector_token(
-                session, tenant_id=tenant_id, token_id=token_id, read_at=claim.updated_at
-            )
+        with preserving(session_factory):
+            if err.error_code != "invalid_grant":
+                await _release(session_factory, claim, clock=clock)
+                raise
+            async with session_factory() as session, session.begin():
+                await store.delete_connector_token(
+                    session, tenant_id=tenant_id, token_id=token_id, read_at=claim.updated_at
+                )
         raise ConnectorReconnectRequiredError("the server refused the grant") from err
     except BaseException:
-        await _release(session_factory, claim, clock=clock)
+        if release_failed(session_factory):
+            raise
+        with preserving(session_factory):
+            await _release(session_factory, claim, clock=clock)
         raise
     assert claim.refresh_token_encrypted is not None  # checked on the row it claimed
     now = clock()

@@ -396,9 +396,9 @@ def go_live_command(
     Each imported watch is confirmed on the owner, channel and thread the import
     printed, and resumes unless it was paused where it came from. Each unpaused held
     timer still more than a minute away is scheduled once; a due one is skipped. DM and
-    channel timers that would run off Managed Agents never fire (a channel's own backend
-    wins over the agent's): they are listed by name, counted as not_scheduled and left
-    held. A watch that cannot go live is listed with the reason and stays as it was.
+    channel timers on a backend that cannot run them (OpenAI; a channel's own backend
+    wins over the agent's) never fire: they are listed by name, counted as not_scheduled
+    and left held. A watch that cannot go live is listed with the reason and stays as it was.
     """
 
     async def run() -> tuple[Counter[str], Counter[str]]:
@@ -442,8 +442,8 @@ def go_live_command(
                 )
             for source_id in unrunnable:
                 typer.echo(
-                    f"timer {source_id} not scheduled: DM and channel timers need an agent "
-                    "on Managed Agents"
+                    f"timer {source_id} not scheduled: DM and channel timers cannot run on "
+                    "OpenAI, whose shell cannot be left out of an unattended turn"
                 )
             timers = await settle_held_timers(
                 runtime.sessionmaker,

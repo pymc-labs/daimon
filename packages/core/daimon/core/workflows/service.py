@@ -40,7 +40,6 @@ from daimon.core.workflows.access import Rights, Who, holders, may_run, rights_o
 from daimon.core.workflows.delivery import EACH_RUN, DestinationCheck, destination_problems
 from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.preflight import (
-    GOES_WITHOUT,
     Cleared,
     Place,
     Refusal,
@@ -294,12 +293,14 @@ _RUN_AS_REASONS: Final = frozenset(
     }
 )
 #: What publish only warns about: what it can't know (the scheduler's keys, a platform read
-#: that didn't answer), which the run refuses, and what a run goes without (`GOES_WITHOUT`).
-_UNKNOWABLE: Final = GOES_WITHOUT | {
-    "provider_not_configured",
-    "code_unavailable",
-    "member_read_unverified",
-}
+#: that didn't answer), which the run refuses.
+_UNKNOWABLE: Final = frozenset(
+    {
+        "provider_not_configured",
+        "code_unavailable",
+        "member_read_unverified",
+    }
+)
 
 
 def _caps(settings: Settings) -> Caps:
@@ -519,8 +520,6 @@ _ADMIT_WORDS: Final = {
     "routine_dms_closed": "it posts to a DM that is closed to Daimon.",
     "owner_not_allowed": "it posts to a DM its agent may not use. Ask an admin.",
     "routine_destination_parent_unknown": "Daimon can't tell which channel its thread is in.",
-    "routines_unsupported": "its place runs on a self-hosted harness, which can't run "
-    "workflow steps. Move it to a channel on Anthropic.",
     "access_policy_unreadable": "the team's access rules can't be read just now. Try again.",
     "invoker_not_allowed": "its agent can't run there as you. Ask an admin.",
     "restricted_source": "its place takes runs from its own people only. Ask an admin.",

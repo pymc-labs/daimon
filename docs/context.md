@@ -9,7 +9,7 @@ A context provider is an MCP server Daimon asks for short cards before a turn. D
 Only a deployment operator can bind a provider, using the host shell:
 
 ```bash
-daimon context-provider set provider.json --tenant TENANT_UUID --channel CHANNEL_ID --agent MA_AGENT_ID
+daimon context-provider set provider.json --tenant TENANT_UUID --channel CHANNEL_ID --agent AGENT_ID
 ```
 
 The provider file names an HTTPS endpoint and the environment variable holding its bearer credential. The bearer is read from the host environment and is not stored in the binding. Leave out `--channel` or `--agent` to use broader scope. The most specific matching binding applies, in this order: channel and agent, channel, agent, then tenant. Without a matching binding, the turn proceeds without context.
@@ -22,7 +22,7 @@ Daimon calls `context_cards_for_turn` over MCP. The provider returns a version 1
 
 The request does not grant access to data. The provider must verify the requester and apply its own access rules before returning context. Send only data that the configured provider may process.
 
-Providers run on Managed Agents sessions, including replacement sessions.
+Cards reach every provider's model: Claude, Gemini, OpenAI and self-hosted agents. The once-per-session system part goes in the system message on Claude models and in the person's message on any other model, including a Claude model served by a gateway.
 
 | Limit | Default |
 | --- | ---: |

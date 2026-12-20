@@ -23,6 +23,7 @@ async def serve_app(app: ASGIApp, *, port: int = 0) -> AsyncIterator[str]:
     import uvicorn
 
     listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # a restart takes the port again
     listener.bind(("127.0.0.1", port))
     port = listener.getsockname()[1]
     config: Any = uvicorn.Config(app, log_level="error", lifespan="on", timeout_graceful_shutdown=5)

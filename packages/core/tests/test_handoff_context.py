@@ -26,6 +26,7 @@ from daimon.core.handoff_context import (
     render_previous_session,
     select_recent_turns,
     supports_system_message,
+    takes_system_message,
 )
 
 PROCESSED_AT = datetime(2026, 9, 13, 10, 0, tzinfo=UTC)
@@ -37,6 +38,13 @@ def test_supports_system_message_accepts_every_listed_family() -> None:
     assert supports_system_message("claude-sonnet-5-20260101"), (
         "a dated build of a supported family is still supported"
     )
+
+
+def test_only_a_managed_agents_session_takes_a_system_message() -> None:
+    assert takes_system_message("anthropic.managed_agents", "claude-sonnet-5")
+    assert not takes_system_message("anthropic.managed_agents", "claude-haiku-4-5")
+    assert not takes_system_message("selfhosted.loop", "claude-sonnet-5"), "a gateway's Claude id"
+    assert not takes_system_message("gemini.inline_reuse", "gemini-2.5-pro")
 
 
 def test_fable_5_2_is_gated_open_as_observed_live() -> None:

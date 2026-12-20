@@ -1,7 +1,7 @@
-"""Operational rows that name an account by id without a foreign key.
+"""Operational rows that need explicit accounting during erasure.
 
-Account erasure counts and deletes them here, across every tenant, since the
-account id alone identifies them.
+Account erasure counts and deletes them here, across every tenant. Signed approvals
+also follow the original platform principal when that principal is erased alone.
 """
 
 from __future__ import annotations
@@ -17,8 +17,20 @@ from daimon.core._models import (
     TaskContinuation,
     ThreadSession,
     TurnOutcome,
+    WriteProof,
 )
-from sqlalchemy import ColumnElement, and_, delete, func, not_, or_, select, tuple_
+from sqlalchemy import (
+    ColumnElement,
+    Text,
+    and_,
+    delete,
+    func,
+    literal_column,
+    not_,
+    or_,
+    select,
+    tuple_,
+)
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -77,3 +89,45 @@ async def delete_for_account(
 ) -> int:
     model, condition = _condition(table, account_id, ())
     return cast(CursorResult[Any], await session.execute(delete(model).where(condition))).rowcount
+
+
+# Use the expression indexed by the stored principal UUID, including after relinking.
+_proof_principal_id: ColumnElement[str] = literal_column(
+    "(evidence #>> '{source,principal_id}')", type_=Text()
+)
+
+
+async def count_write_proofs(
+    session: AsyncSession,
+    *,
+    account_id: uuid.UUID,
+    principals: Collection[tuple[uuid.UUID, uuid.UUID]],
+) -> int:
+    """Count the union of the principal pass and the account pass."""
+    stmt = (
+        select(func.count())
+        .select_from(WriteProof)
+        .where(
+            or_(
+                WriteProof.account_id == account_id,
+                tuple_(WriteProof.tenant_id, _proof_principal_id).in_(
+                    [(tenant_id, str(principal_id)) for tenant_id, principal_id in principals]
+                ),
+            )
+        )
+    )
+    return (await session.execute(stmt)).scalar_one()
+
+
+async def delete_write_proofs_for_account(session: AsyncSession, *, account_id: uuid.UUID) -> int:
+    stmt = delete(WriteProof).where(WriteProof.account_id == account_id)
+    return cast(CursorResult[Any], await session.execute(stmt)).rowcount
+
+
+async def delete_write_proofs_for_principal(
+    session: AsyncSession, *, tenant_id: uuid.UUID, principal_id: uuid.UUID
+) -> int:
+    stmt = delete(WriteProof).where(
+        WriteProof.tenant_id == tenant_id, _proof_principal_id == str(principal_id)
+    )
+    return cast(CursorResult[Any], await session.execute(stmt)).rowcount

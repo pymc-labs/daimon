@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from typing import Any, cast
 
 from daimon.core._models import (
+    AgentChatConversation,
     ChannelChange,
     ComputeTaskRecord,
     CredentialRequest,
@@ -25,6 +26,7 @@ from daimon.core._models import (
     McpOAuthFlow,
     MessageFeedback,
     PlatformChannelName,
+    ProviderBindingSlot,
     RetentionRun,
     Routine,
     SecretShare,
@@ -44,6 +46,7 @@ from daimon.core._models import (
 )
 from sqlalchemy import (
     ColumnElement,
+    Text,
     and_,
     delete,
     exists,
@@ -495,6 +498,44 @@ async def delete_idle_dm_conversations(
         condition,
         limit,
         order=DirectMessageConversation.updated_at,
+        cursor=cursor,
+    )
+
+
+async def delete_idle_agent_chats(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    before: datetime,
+    limit: int,
+    cursor: Position | None = None,
+) -> int:
+    """A tenant's agent chat conversations with no turn running and no activity since the
+    cutoff, or whose session this pass erases or an earlier one erased (`slot_idle`), as a
+    refused turn moves `updated_at` alone. Their charts go with the unowned uploads
+    (`delete_stale_unowned_uploads`)."""
+    from daimon.core.stores.agent_chat_conversations import SCOPE_PREFIX
+    from daimon.core.stores.mux_erasure import slot_idle
+
+    _check(before)
+    chat = AgentChatConversation
+    slot = ProviderBindingSlot
+    session_kept = exists().where(
+        slot.tenant_id == chat.tenant_id,
+        slot.thread_id == func.concat(SCOPE_PREFIX, chat.id.cast(Text)),
+        ~slot_idle(before),
+    )
+    condition = and_(
+        chat.tenant_id == tenant_id,
+        chat.status != "running",
+        or_(chat.updated_at < before, and_(chat.session_id.is_not(None), ~session_kept)),
+    )
+    return await _delete_batch(
+        session,
+        AgentChatConversation,
+        condition,
+        limit,
+        order=AgentChatConversation.updated_at,
         cursor=cursor,
     )
 

@@ -12,6 +12,7 @@ import anthropic
 import typer
 from anthropic.types.beta import BetaManagedAgentsSession
 from daimon.adapters.cli.logging import configure_admin_logging
+from daimon.adapters.cli.run import chat
 from daimon.adapters.cli.run.events import (
     TerminalFailed,
     serialize_event,
@@ -20,6 +21,7 @@ from daimon.adapters.cli.run.events import (
 from daimon.adapters.cli.run.lifecycle import NdjsonLifecycle
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
 from daimon.adapters.cli.tenant import discover_tenant
+from daimon.core.agent_chat_turns import conversation_of
 from daimon.core.config import Settings, load_settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_TENANT
 from daimon.core.errors import UserFacingError
@@ -65,7 +67,9 @@ class SessionTenantMismatch(UserFacingError):
 
 def run_command(
     positional_message: Annotated[str | None, typer.Argument(metavar="[MESSAGE]")] = None,
-    session: Annotated[str, typer.Option("--session", help="MA session id")] = "",
+    session: Annotated[
+        str, typer.Option("--session", help="Session id (sesn_... or chat_...)")
+    ] = "",
     message_flag: Annotated[
         str | None,
         typer.Option("--message", "-m", help="User message. Use '-' to read from stdin."),
@@ -90,7 +94,7 @@ def run_command(
     settings = load_settings()
     try:
         exit_code = asyncio.run(_run_with_defaults(settings, session, user_message))
-    except SessionTenantMismatch as err:
+    except UserFacingError as err:
         print(f"✗ {err}", file=sys.stderr)
         raise typer.Exit(code=1) from err
     raise typer.Exit(code=exit_code)
@@ -105,6 +109,11 @@ async def _run_with_defaults(settings: Settings, session: str, user_message: str
     pause is decided by `unattended_posture`.
     """
     async with build_runtime(settings) as rt:
+        if (conversation_id := conversation_of(session)) is not None:
+            # An agent that is not on Claude: its conversation, not a Managed Agents session.
+            return await chat.run_conversation(
+                rt, conversation_id=conversation_id, user_message=user_message
+            )
         public_url = str(settings.mcp.public_url) if settings.mcp.public_url is not None else None
         scope = platform_scope("CLI operator run gate")
         snapshot = await retrieve_session_record(rt.anthropic, session, scope=scope)

@@ -5,10 +5,14 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
+from daimon.core._models import ConnectorToken
 from daimon.core.stores import connector_tokens as store
 from daimon.core.stores.domain import ConnectorRefreshOwner, ConnectorTokenRow
+from daimon.core.stores.spaces import named_space_id, put_named_spaces
+from daimon.testing.db import statements
 from daimon.testing.factories import make_account, make_tenant
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 _NOW = datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
 _URL = "https://mcp.example.com/mcp"
@@ -23,13 +27,15 @@ async def _put(
     access: bytes = b"at",
     now: datetime = _NOW,
     owner: ConnectorRefreshOwner = "daimon",
+    agent_id: uuid.UUID = _AGENT,
+    server_url: str = _URL,
 ) -> ConnectorTokenRow:
     return await store.upsert_connector_token(
         session,
         tenant_id=tenant_id,
         account_id=account_id,
-        agent_id=_AGENT,
-        server_url=_URL,
+        agent_id=agent_id,
+        server_url=server_url,
         access_token_encrypted=access,
         refresh_token_encrypted=b"rt",
         token_endpoint="https://auth.example.com/token",
@@ -37,7 +43,7 @@ async def _put(
         client_secret_encrypted=None,
         token_endpoint_auth_method="none",
         scope="read",
-        resource=_URL,
+        resource=server_url,
         expires_at=now + timedelta(hours=1),
         refresh_owner=owner,
         now=now,
@@ -72,6 +78,7 @@ async def test_token_urls_list_only_daimon_owned_personal_rows(db_session: Async
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     await _put(db_session, tenant.id, account.id)
+    await _put(db_session, tenant.id, None, server_url="https://shared.example/mcp")
     urls = await store.list_connector_token_urls(
         db_session,
         tenant_id=tenant.id,
@@ -84,6 +91,62 @@ async def test_token_urls_list_only_daimon_owned_personal_rows(db_session: Async
         db_session, tenant_id=tenant.id, agent_id=_AGENT, account_id=account.id
     )
     assert urls == frozenset(), "an MA-owned row is not a Daimon token"
+
+
+async def test_mount_token_urls_cover_both_owners_and_space_rows(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session, id=uuid.UUID(int=1), workspace_id="100")
+    other = await make_tenant(
+        db_session, id=uuid.UUID("00000002-0000-0000-0000-000000000000"), workspace_id="200"
+    )
+    account = await make_account(db_session, tenant=tenant, id=uuid.UUID(int=3))
+    sibling = await make_account(db_session, tenant=tenant, id=uuid.UUID(int=4))
+    await put_named_spaces(db_session, tenant_id=tenant.id, rooms={"room": ()})
+    room_id = named_space_id(tenant.id, "room")
+    for label, account_id, owner, space_id in (
+        ("personal", account.id, "ma", None),
+        ("personal-room", account.id, "daimon", room_id),
+        ("shared", None, "daimon", None),
+        ("shared-room", None, "ma", room_id),
+    ):
+        row = await _put(
+            db_session,
+            tenant.id,
+            account_id,
+            owner=owner,
+            now=_NOW - timedelta(days=1),
+            server_url=f"https://service.example/{label}",
+        )
+        if space_id is not None:
+            await db_session.execute(
+                update(ConnectorToken).where(ConnectorToken.id == row.id).values(space_id=space_id)
+            )
+    await _put(db_session, tenant.id, sibling.id, server_url="https://other.example/account")
+    await _put(db_session, other.id, None, server_url="https://other.example/tenant")
+    await _put(
+        db_session,
+        tenant.id,
+        None,
+        agent_id=uuid.UUID(int=5),
+        server_url="https://other.example/agent",
+    )
+
+    bind = db_session.bind
+    assert isinstance(bind, AsyncConnection), "the SQL log must observe the test connection"
+    with statements(bind.engine) as seen:
+        urls = await store.list_mount_token_urls(
+            db_session, tenant_id=tenant.id, agent_id=_AGENT, account_id=account.id
+        )
+    assert urls == frozenset(
+        {
+            "https://service.example/personal",
+            "https://service.example/personal-room",
+            "https://service.example/shared",
+            "https://service.example/shared-room",
+        }
+    ), "all four applicable reservations hold, even when expired"
+    assert [query.split("FROM", 1)[0].strip() for query in seen] == [
+        "SELECT connector_tokens.server_url"
+    ], "one query reads only the address"
 
 
 async def test_one_claim_wins_and_the_write_releases_it(db_session: AsyncSession) -> None:

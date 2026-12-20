@@ -402,6 +402,7 @@ writers.
 
 ## Meter self-hosted harness usage
 
-Self-hosted Azure metering needs deployment-to-model mappings and verified
-rates in `DAIMON_BILLING__SELFHOSTED__DEPLOYMENTS` and
-`DAIMON_BILLING__SELFHOSTED__MODELS`. See [billing](billing.md).
+Self-hosted turns are priced from the model list each tenant's harness serves,
+frozen at admission. Spend limits, allowances and summaries count each request
+at the cost it billed, infrastructure included. See
+[billing](billing.md#what-is-metered).

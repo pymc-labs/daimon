@@ -17,7 +17,7 @@ from daimon.core.stores.domain import WebPersonRow
 from daimon.core.turn_hold import TurnHold
 from daimon.core.web_access import may_chat
 from daimon.core.web_identity import WebPrincipal, place_of
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 #: How long a workspace's agent list is reused before asking again.
 AGENTS_TTL_S = 60.0
@@ -32,11 +32,18 @@ class AgentDirectory:
     )
 
     async def agents(
-        self, anthropic: AsyncAnthropic, tenant_id: uuid.UUID
+        self,
+        anthropic: AsyncAnthropic,
+        tenant_id: uuid.UUID,
+        *,
+        records: async_sessionmaker[AsyncSession],
     ) -> list[BetaManagedAgentsAgent]:
+        """Every agent of the workspace: at Anthropic, and those Daimon keeps (`records`),
+        such as a self-hosted agent."""
         cached = self._cache.get(tenant_id)
         if cached is None or time.monotonic() - cached[0] > AGENTS_TTL_S:
-            cached = (time.monotonic(), await list_agents_by_tenant(anthropic, tenant_id=tenant_id))
+            listed = await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=records)
+            cached = (time.monotonic(), listed)
             self._cache[tenant_id] = cached
         return cached[1]
 

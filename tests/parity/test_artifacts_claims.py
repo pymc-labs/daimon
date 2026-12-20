@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 
 from daimon.core.artifact_pages.content import ASSET_HOSTS
@@ -9,6 +10,7 @@ from daimon.core.artifact_pages.model import Limits
 from daimon.core.capability_tools import CAPABILITY_TOOLS
 from daimon.core.config import ArtifactPagesSettings
 from daimon.core.continuity.page_events import MAX_EVENT_BYTES
+from daimon.core.features.registry import FEATURES
 
 ROOT = Path(__file__).resolve().parents[2]
 SKILL = (ROOT / "defaults/skills/artifacts/SKILL.md").read_text()
@@ -51,3 +53,21 @@ def test_the_skill_and_docs_state_what_the_code_enforces() -> None:
         assert name in SKILL and name in DOCS, name
     for tool in CAPABILITY_TOOLS["artifacts"]:
         assert tool in SKILL, f"skill: {tool}"
+
+
+def test_a_self_hosted_agent_has_the_artifacts_tools_without_anthropic() -> None:
+    """The tools run on the Daimon server for any credential: no Claude-only narrowing,
+    and nothing in them reads Anthropic, so the self-hosted guard never blocks one."""
+    spec = FEATURES["artifacts"]
+    assert spec.tiers_on("selfhosted") == spec.tiers, "the feature is not Claude-only"
+    source = ast.parse(
+        (ROOT / "packages/adapters/mcp/daimon/adapters/mcp/tools/artifacts.py").read_text()
+    )
+    anthropic = [
+        node
+        for node in ast.walk(source)
+        if (isinstance(node, ast.Attribute) and node.attr == "anthropic")
+        or (isinstance(node, ast.alias) and "anthropic" in node.name.lower())
+        or (isinstance(node, ast.ImportFrom) and "anthropic" in (node.module or "").lower())
+    ]
+    assert not anthropic, "the artifacts tools reach Anthropic"

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -68,7 +69,9 @@ from daimon.testing.builders import new_thread_session
 from daimon.testing.ma_models import ma_agent
 from pydantic import SecretStr
 from sqlalchemy import select, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, AsyncSessionTransaction, async_sessionmaker
+
+from .github_app_setup import seed_app_permission_groups
 
 _upsert_github_app = partial(
     github_app_installations.upsert_github_app,
@@ -84,45 +87,6 @@ def _fake_jwt(*_args: Any, **_kwargs: Any) -> str:
 
 async def _done_call(*_args: Any, **_kwargs: Any) -> None:
     return None
-
-
-async def _two_groups(
-    factory: async_sessionmaker[AsyncSession],
-) -> tuple[uuid.UUID, uuid.UUID]:
-    tenant_id, agent_id = uuid.uuid4(), uuid.uuid4()
-    async with factory.begin() as session:
-        session.add(Tenant(id=tenant_id, platform="discord", external_id=str(tenant_id)))
-        await session.flush()
-        for repo_id, name in ((101, "example/read"), (102, "example/write")):
-            session.add(
-                TenantGitHubRepo(
-                    tenant_id=tenant_id,
-                    repo_id=repo_id,
-                    owner_id=1,
-                    installation_id=771,
-                    repo_full_name=name,
-                    max_access="write",
-                    authorized_by_github_user_id=2,
-                    status="active",
-                    version=1,
-                )
-            )
-        await session.flush()
-        await _upsert_github_app(
-            session, installation_id=771, account_id=1, account_login="example"
-        )
-        for repo_id, access in ((101, "read"), (102, "write")):
-            await github_access.stage_grant(
-                session,
-                tenant_id=tenant_id,
-                agent_id=agent_id,
-                repo_id=repo_id,
-                baseline_access=cast(Literal["read", "write"], access),
-                ceiling_access=cast(Literal["read", "write"], access),
-                granted_by_account_id=None,
-                is_working_repo=repo_id == 102,
-            )
-    return tenant_id, agent_id
 
 
 async def _seed_multi_installation_grants(
@@ -1352,7 +1316,7 @@ async def test_contraction_of_501_repo_installation_enters_legacy_mode_once(
 async def test_vault_budget_refuses_before_token_mint(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    tenant_id, agent_id = await _two_groups(db_session_factory)
+    tenant_id, agent_id = await seed_app_permission_groups(db_session_factory)
     calls: list[str] = []
 
     async def existing_credentials(*args: Any, **kwargs: Any):
@@ -1441,7 +1405,7 @@ async def test_coverage_mint_failure_keeps_other_group_and_dedupes_reconciliatio
     monkeypatch: pytest.MonkeyPatch,
     status: int,
 ) -> None:
-    tenant_id, agent_id = await _two_groups(db_session_factory)
+    tenant_id, agent_id = await seed_app_permission_groups(db_session_factory)
     monkeypatch.setattr("daimon.core.github_app_session.build_app_jwt", _fake_jwt)
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -1488,7 +1452,7 @@ async def test_coverage_mint_failure_keeps_other_group_and_dedupes_reconciliatio
 async def test_single_installation_failed_read_group_keeps_legacy_refresh_deadline(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    tenant_id, agent_id = await _two_groups(db_session_factory)
+    tenant_id, agent_id = await seed_app_permission_groups(db_session_factory)
     monkeypatch.setattr(github_app_session, "build_app_jwt", _fake_jwt)
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -1631,7 +1595,7 @@ async def test_transient_mint_failure_closes_rows_and_revokes_issued_token(
     monkeypatch: pytest.MonkeyPatch,
     failure: int | str,
 ) -> None:
-    tenant_id, agent_id = await _two_groups(db_session_factory)
+    tenant_id, agent_id = await seed_app_permission_groups(db_session_factory)
     monkeypatch.setattr("daimon.core.github_app_session.build_app_jwt", _fake_jwt)
     revoked: list[str] = []
 
@@ -1674,11 +1638,278 @@ async def test_transient_mint_failure_closes_rows_and_revokes_issued_token(
         assert await session.get(GitHubInstallationReconciliation, 771) is None
 
 
+@pytest.mark.parametrize(
+    "point",
+    [
+        "pending_insert",
+        "pending_commit",
+        "second_mint",
+        "storage",
+        "audit",
+        "storage_commit",
+        "stale_read",
+        "refusal_close",
+        "reconciliation",
+        "refusal_commit",
+        "refused_chunk",
+        "delete",
+        "bookkeeping",
+        "failed_storage_exit",
+        "failed_bookkeeping_exit",
+    ],
+)
+async def test_protected_app_mint_cancellation_finishes_known_tokens(
+    committing_sessionmaker, monkeypatch, point, record_property
+):
+    from daimon.core._models import GitHubInstallationDelivery
+    from daimon.core.session_exit import ReleaseFailed, creation_sessions
+    from daimon.testing.db import sibling_nullpool_engine
+
+    from .creation_exit_checks.evidence import HeldOperation, join, wait_for_event_or_caller
+
+    source = committing_sessionmaker
+    if point == "refused_chunk":
+        tenant_id, agent_id = await _seed_multi_installation_grants(
+            source, repos=((771, 101, True), (771, 102, False), (772, 201, False))
+        )
+        monkeypatch.setattr(
+            github_app_session,
+            "group_repository_access",
+            lambda *args, **kwargs: [
+                (771, "write", (101,)),
+                (771, "write", (102,)),
+                (772, "write", (201,)),
+            ],
+        )
+    else:
+        tenant_id, agent_id = await seed_app_permission_groups(source)
+    monkeypatch.setattr(github_app_session, "build_app_jwt", _fake_jwt)
+    fernet = build_multifernet((Fernet.generate_key().decode(),))
+    config = GithubAppSettings(app_id="123", private_key=SecretStr("fixture"))
+    observer = sibling_nullpool_engine(source.kw["bind"])
+    sibling = async_sessionmaker(observer)
+    async with source.begin() as db:
+        unrelated = await github_app_session.create_pending(
+            db,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            session_id="unrelated",
+            installation_id=771,
+            repo_ids=[101],
+            permissions={"contents": "read"},
+            grant_versions={"grant:101": 1, "authorization:101": 1},
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+
+    primary, cleanup = HeldOperation(), HeldOperation()
+    started, completed, delivered = [], [], []
+    pending = []
+    fault = RuntimeError("transaction exit")
+    first_reply_cases = {"second_mint", "delete", "bookkeeping", "failed_bookkeeping_exit"}
+    refusal_cases = {"refusal_close", "reconciliation", "refusal_commit", "refused_chunk"}
+    refused = False
+    caller = None
+    deferred = asyncio.Event()
+    shield = asyncio.shield
+    tx_exit = AsyncSessionTransaction.__aexit__
+    base_pending = github_app_session.create_pending
+    base_store = github_app_session.store_token
+    base_audit = github_app_session.append_github_token_event
+    base_stale = github_app_session.select_stale_tokens
+    base_revoke = github_app_session.mark_revoked
+    base_reconcile = github_app_session._enqueue_mint_failure_reconciliation
+
+    async def http(request):
+        if request.method == "POST":
+            repo_ids = json.loads(request.content)["repository_ids"]
+            started.append(("POST", repo_ids))
+            ordinal = sum(method == "POST" for method, _ in started)
+            if ordinal == 2 and point in first_reply_cases:
+                await primary.hold()
+            if ordinal == 2 and point in refusal_cases:
+                return httpx.Response(422)
+            return httpx.Response(201, json={"token": f"token-{ordinal}"})
+        assert (request.method, request.url.path) == ("DELETE", "/installation/token")
+        ordinal = int(request.headers["Authorization"].removeprefix("Bearer token-"))
+        started.append(("DELETE", ordinal))
+        if point == "refused_chunk" and not completed:
+            await primary.hold()
+        if point == "delete" and not completed:
+            await cleanup.hold()
+        completed.append(ordinal)
+        return httpx.Response(204)
+
+    async def create_pending(db, **kwargs):
+        row = await base_pending(db, **kwargs)
+        pending.append(row.token_id)
+        db.info["mint_test_exit"] = "pending"
+        if point == "pending_insert":
+            await primary.hold()
+        return row
+
+    async def store_token(db, **kwargs):
+        await base_store(db, **kwargs)
+        db.info["mint_test_exit"] = "storage"
+        if point == "storage":
+            await primary.hold()
+
+    async def audit(db, **kwargs):
+        await base_audit(db, **kwargs)
+        if point == "audit" and kwargs["kind"] == "github_token_mint":
+            await primary.hold()
+
+    async def read_stale(db, **kwargs):
+        rows = await base_stale(db, **kwargs)
+        if point == "stale_read":
+            await primary.hold()
+        return rows
+
+    async def mark_revoked(db, **kwargs):
+        row = await base_revoke(db, **kwargs)
+        is_refusal = asyncio.current_task() is caller and point in refusal_cases
+        db.info["mint_test_exit"] = "refusal" if is_refusal else "bookkeeping"
+        if point == "refusal_close" and is_refusal:
+            await primary.hold()
+        if point == "bookkeeping" and completed:
+            await cleanup.hold()
+        return row
+
+    async def reconcile(db, **kwargs):
+        nonlocal refused
+        await base_reconcile(db, **kwargs)
+        refused = True
+        if point == "reconciliation":
+            await primary.hold()
+
+    async def exit_transaction(transaction, *triple):
+        await tx_exit(transaction, *triple)
+        phase = transaction.session.info.get("mint_test_exit")
+        if point in {
+            "pending_commit",
+            "storage_commit",
+            "refusal_commit",
+        } and phase == point.removesuffix("_commit"):
+            await primary.hold()
+        if (
+            point == "failed_storage_exit"
+            and phase == "storage"
+            or point == "failed_bookkeeping_exit"
+            and phase == "bookkeeping"
+            and completed
+        ):
+            raise fault
+
+    async def intercept(awaitable):
+        try:
+            return await shield(awaitable)
+        except asyncio.CancelledError as error:
+            if asyncio.current_task() is caller:
+                delivered.append(error)
+                deferred.set()
+            raise
+
+    monkeypatch.setattr(github_app_session, "create_pending", create_pending)
+    monkeypatch.setattr(github_app_session, "store_token", store_token)
+    monkeypatch.setattr(github_app_session, "append_github_token_event", audit)
+    monkeypatch.setattr(github_app_session, "select_stale_tokens", read_stale)
+    monkeypatch.setattr(github_app_session, "mark_revoked", mark_revoked)
+    monkeypatch.setattr(github_app_session, "_enqueue_mint_failure_reconciliation", reconcile)
+    monkeypatch.setattr(AsyncSessionTransaction, "__aexit__", exit_transaction)
+    monkeypatch.setattr(asyncio, "shield", intercept)
+
+    async def invoke():
+        try:
+            with creation_sessions(source) as guarded:
+                async with httpx.AsyncClient(transport=httpx.MockTransport(http)) as client:
+                    await prepare_app_access(
+                        guarded,
+                        client,
+                        tenant_id=tenant_id,
+                        agent_id=agent_id,
+                        account_id=None,
+                        provisional_session_id="pending-example",
+                        config=config,
+                        fernet=fernet,
+                        cache=PermissionCache(),
+                    )
+        except (asyncio.CancelledError, RuntimeError) as error:
+            return error
+        pytest.fail("mint returned without the interruption")
+
+    try:
+        caller = asyncio.create_task(invoke())
+        try:
+            if point != "failed_storage_exit":
+                assert await wait_for_event_or_caller(primary.entered, caller), (
+                    "mint did not reach the interruption"
+                )
+                assert caller.cancel("first")
+                if point in {"pending_commit", "storage_commit", "refusal_commit", "refused_chunk"}:
+                    assert await wait_for_event_or_caller(deferred, caller)
+                    assert not primary.cancelled.is_set()
+                primary.release.set()
+            if point in {"delete", "bookkeeping"}:
+                assert await wait_for_event_or_caller(cleanup.entered, caller), (
+                    "a returned token was not cleaned up"
+                )
+                deferred.clear()
+                assert caller.cancel("second")
+                assert await wait_for_event_or_caller(deferred, caller), (
+                    "the caller interrupted token cleanup"
+                )
+                assert not cleanup.cancelled.is_set() and not caller.done()
+        finally:
+            primary.release.set()
+            cleanup.release.set()
+            error = await join(caller)
+        if point == "failed_storage_exit":
+            assert error is fault and isinstance(fault.__cause__, ReleaseFailed)
+        else:
+            assert error is (primary.interruption or delivered[0])
+        record_property("requests", repr(started))
+        record_property("completed_deletes", repr(completed))
+        expected_delete = (
+            [] if point in {"pending_insert", "pending_commit", "failed_storage_exit"} else [1]
+        )
+        assert [ordinal for method, ordinal in started if method == "DELETE"] == expected_delete
+        assert completed == expected_delete
+        expected_mints = (
+            0
+            if point.startswith("pending")
+            else 2
+            if point in (refusal_cases | first_reply_cases)
+            else 1
+        )
+        assert sum(method == "POST" for method, _ in started) == expected_mints
+        async with sibling() as db:
+            unaffected = await db.get(GitHubIssuedToken, unrelated.token_id)
+            assert unaffected is not None and unaffected.status == "pending"
+            expected_rows = (
+                []
+                if point == "pending_insert"
+                else ["stored"]
+                if point == "failed_storage_exit"
+                else ["revoked", "revoked"]
+                if expected_mints == 2
+                else ["revoked"]
+            )
+            rows = [
+                row for token_id in pending if (row := await db.get(GitHubIssuedToken, token_id))
+            ]
+            assert [row.status for row in rows] == expected_rows
+            receipts = list(await db.scalars(select(GitHubInstallationDelivery)))
+            jobs = list(await db.scalars(select(GitHubInstallationReconciliation)))
+            assert len(receipts) == len(jobs) == int(point in {"refusal_commit", "refused_chunk"})
+            assert refused is (point in {"reconciliation", "refusal_commit", "refused_chunk"})
+    finally:
+        await observer.dispose()
+
+
 @pytest.mark.asyncio
 async def test_rotation_keeps_successful_group_when_other_group_returns_404(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    tenant_id, agent_id = await _two_groups(db_session_factory)
+    tenant_id, agent_id = await seed_app_permission_groups(db_session_factory)
     read_url = "https://github.com/example/read"
     write_url = "https://github.com/example/write"
     async with db_session_factory.begin() as session:

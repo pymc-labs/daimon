@@ -77,6 +77,7 @@ def _web_edit_deps(runtime: McpRuntime) -> AgentEditDeps:
         client=runtime.client,
         session_factory=runtime.session_factory,
         public_url=str(public_url) if public_url is not None else None,
+        door_names=settings.mcp_identity.door_names,
         denied_tools=settings.tool_safety.denied,
         resolver_cache=runtime.resolver_cache,
         deployment_default=runtime.deployment_default,
@@ -98,7 +99,7 @@ def _change_deps(runtime: McpRuntime, auth: AuthIdentity | None = None) -> Agent
             url=base,
             secret=secret.get_secret_value().encode(),
             now=now,
-            relay_names=frozenset(s.name for s in settings.mcp_identity.servers),
+            relay_names=frozenset(s.name for s in settings.mcp_identity.ordinary_servers),
         )
         if base is not None and secret is not None
         else None
@@ -121,6 +122,7 @@ def _change_deps(runtime: McpRuntime, auth: AuthIdentity | None = None) -> Agent
             capture_source=NO_CAPTURE
             if auth is None
             else partial(_capture_backend_source, runtime, auth, None),
+            deployment=settings,
         ),
     )
 

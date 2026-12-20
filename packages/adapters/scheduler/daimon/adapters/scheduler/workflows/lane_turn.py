@@ -1,7 +1,7 @@
 """An agent step's turn in its lane: a headless turn as the run's run-as person, metered.
 
 `admit` decides the step's place as a routine fire's (`workflows.place.admit_step`); a place on
-OpenAI or Gemini runs its turns through `ProviderLaneTurn`. The spend
+OpenAI, Gemini or a self-hosted harness runs its turns through `ProviderLaneTurn`. The spend
 is that person's, as for any turn of theirs: usage rows carry their id, so their allowance
 counts it, and preflight gates each step on that same allowance.
 """
@@ -17,6 +17,7 @@ from typing import Final
 
 import structlog
 from anthropic import AsyncAnthropic
+from daimon.core.agent_record_ports import claude_cannot_run
 from daimon.core.authz import build_agent_ref
 from daimon.core.channel_changes import ChannelChangeRefused
 from daimon.core.config import Settings, get_repo_memory_settings
@@ -62,7 +63,6 @@ from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.admission import Admission, AdmissionDenied
 from daimon.core.turn.deps import TurnDeps
-from daimon.core.turn.notices import provider_name
 from daimon.core.turn.state import TurnState
 from daimon.core.usage_recording import record_turn_usage
 from daimon.core.workflows import engine
@@ -104,16 +104,11 @@ _NO_TURN: Final = "The step's agent can't start a turn on its model provider her
 NO_REATTACH: Final = (
     "This step can't pick up where it was after Daimon restarted, so it starts again."
 )
-#: A step's own `model:` would be a second revision of its place's at the same number.
-MODEL_HELD: Final = (
-    "This step's agent runs on {}, where a step can't pick its own model yet."
-    " Remove the step's model, or change the agent's."
-)
 
 
 @dataclass(frozen=True)
 class ProviderLaneTurn:
-    """An agent step's turn on OpenAI or Gemini: admitted as an unattended provider routine
+    """An agent step's turn on another provider: admitted as an unattended provider routine
     at the step's place, in its lane's own scope (`workflow_scope_thread`), which later steps
     of the lane continue. Step tools come through Daimon MCP, whose credential carries the
     run; the relay and the MCP server apply the step's decider (`running_step_decider`)."""
@@ -158,13 +153,10 @@ class ProviderLaneTurn:
                     if run.mode == "test" and node.builtins not in (None, "none")
                     else STEP_SHELL_NEEDS_GRANT,
                     step=functools.partial(_with_step, step=step),
+                    model=node.model,
                 )
             except AdmissionDenied as error:
                 return classify_step_error(error, site="workflow.lane_turn.admit")
-            revision = admission.backend_revision
-            if node.model and revision is not None and node.model != revision.model:
-                text = MODEL_HELD.format(provider_name(revision.backend))
-                return engine.Failed("gate", text, "step_model")
             ran = admission.agent
             if checks_ran_agent(admitted) and (
                 refused := ran_agent_refusal(
@@ -268,6 +260,8 @@ class HeadlessLaneTurn:
         if isinstance(verdict, Refused):
             reason = "run_as_lapsed" if verdict.lapsed else verdict.reason
             return engine.Failed("gate", verdict.error or verdict.reason, reason)
+        if verdict.native is None and (text := claude_cannot_run(agent_id, agent)) is not None:
+            return engine.Failed("gate", text, "backend_unsupported")
         may_post = run.mode == "live" and where is not None and verdict.direct_post == "allowed"
         admitted = replace(
             bare,
@@ -508,6 +502,7 @@ class HeadlessLaneTurn:
                     self.settings.defaults_root,
                     tenant_id=tenant_id,
                     public_url=public_url,
+                    door_names=self.settings.mcp_identity.door_names,
                 )
 
         return await resolve_agent(
@@ -517,6 +512,7 @@ class HeadlessLaneTurn:
             cached_id=None,
             apply_callable=apply,
             cache=self.resolver_cache,
+            records=self.sm,
         )
 
     async def targets(self, work: StepWork) -> tuple[str, str]:
@@ -532,6 +528,7 @@ class HeadlessLaneTurn:
                 settings.defaults_root,
                 tenant_id=run.tenant_id,
                 public_url=public_url,
+                door_names=settings.mcp_identity.door_names,
             )
 
         agent = agent_of(work.spec, node) if isinstance(node, AgentNode | ActionNode) else None
@@ -550,5 +547,7 @@ class HeadlessLaneTurn:
             cached_id=None,
             apply_callable=heal,
             cache=self.resolver_cache,
+            records=self.sm,
+            agent_id=agent_id,
         )
         return agent_id, environment_id

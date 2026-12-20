@@ -22,6 +22,7 @@ from daimon.adapters.slack.credential_requests import (
     CRED_CALLBACK_PREFIX,
     handle_credential_request_click,
 )
+from daimon.core.config import DoorServer, McpIdentitySettings
 from daimon.core.credential_requests import (
     ENV_FILE_TARGET,
 )
@@ -315,10 +316,12 @@ async def test_wrong_requester_click_never_edits_the_card(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reserved", [False, True])
 async def test_mcp_oauth_click_sends_a_private_sign_in_link_instead_of_a_modal(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
+    reserved: bool,
 ) -> None:
     """Same contract as Discord: the request is spent, a flow is minted, and the
     start link rides an ephemeral only the requester sees."""
@@ -340,6 +343,16 @@ async def test_mcp_oauth_click_sends_a_private_sign_in_link_instead_of_a_modal(
     runtime = replace(
         runtime, turn_deps=replace(runtime.turn_deps, fernet=build_multifernet((fernet_key,)))
     )
+    if reserved:
+        door = DoorServer(
+            name="notion",
+            url="https://mcp.notion.com/mcp",
+            issuer="daimon",
+            audience="notion",
+            workspaces=["discord:1"],
+            door={"tools": []},
+        )
+        runtime.settings.mcp_identity = McpIdentitySettings(servers=[door])
 
     await handle_credential_request_click(runtime, _click_payload(token))
 
@@ -347,6 +360,16 @@ async def test_mcp_oauth_click_sends_a_private_sign_in_link_instead_of_a_modal(
     assert opens == [], "an OAuth request never opens a modal"
     posts = fake_slack_web_client.mock.requests.get(("POST", _EPHEMERAL_URL), [])
     assert len(posts) == 1, "the requester gets exactly one ephemeral"
+    if reserved:
+        assert "This connection isn’t ready yet. Nothing was changed." in str(
+            posts[0].kwargs["json"]
+        )
+        async with db_session_factory() as session:
+            spent = await peek_credential_request(session, token=token)
+            flows = await session.scalar(text("SELECT count(*) FROM mcp_oauth_flows"))
+        assert spent is not None and spent.used_at is None
+        assert flows == 0
+        return
     payload = posts[0].kwargs["json"]
     button = payload["blocks"][1]["elements"][0]
     assert button["url"].startswith("https://d.example/oauth/mcp/start?state="), (

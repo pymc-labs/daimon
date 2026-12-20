@@ -442,6 +442,48 @@ async def test_coding_tools_mint_is_admin_only_and_only_the_minter_revokes(
     assert {e.token_jti for e in events[1:]} == {uuid.UUID(jti)}
 
 
+async def test_coding_dialog_refuses_the_same_owners_personal_key(
+    service_session_factory: async_sessionmaker[AsyncSession], teams_api_fake: TeamsApiFake
+) -> None:
+    from datetime import timedelta
+
+    from daimon.core.stores.identity import get_or_create_platform_principal
+    from daimon.core.stores.mcp_tokens import create_mcp_token_row
+
+    jti = uuid.uuid4()
+    now = datetime.now(UTC)
+    async with service_session_factory.begin() as db:
+        principal = await get_or_create_platform_principal(
+            db,
+            platform="teams",
+            external_id=AAD_OBJECT_ID,
+            tenant_id=TENANT,
+        )
+        await create_mcp_token_row(
+            db,
+            jti=jti,
+            account_id=principal.account_id,
+            tenant_id=TENANT,
+            agent_id=None,
+            kind="cli",
+            purpose="internal",
+            label="company-data-read",
+            created_at=now,
+            expires_at=now + timedelta(days=30),
+        )
+    revoke = {"action": "agent_coding_tools", "jti": str(jti)}
+    async with _running(service_session_factory, teams_api_fake, (AAD_OBJECT_ID,)) as (service, _):
+        refused = await post_activity(service, _dialog("submit", revoke))
+    assert refused["task"]["value"] == "Only the person who minted this token can revoke it."
+    async with service_session_factory() as db:
+        row = await get_mcp_token(db, jti=jti)
+        events = await list_events(db, tenant_id=TENANT)
+    assert row is not None and row.revoked_at is None
+    assert [(e.outcome, e.reason) for e in events if e.token_jti == jti] == [
+        ("denied", "not_minter")
+    ]
+
+
 PINNED, ELSEWHERE = "19:pinned@thread.tacv2", "19:elsewhere@thread.tacv2"
 
 

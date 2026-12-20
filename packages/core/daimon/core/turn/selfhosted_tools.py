@@ -33,6 +33,7 @@ from daimon.core.skills.ingest import (
 )
 from daimon.core.stores.domain import ChannelSkillRow
 from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
+from daimon.core.turn.session_skills import OPEN_SKILLS
 from mux.contracts.ids import ResourceRef, Scope, SkillRef
 from mux.contracts.ports import Agents
 from mux.contracts.resources import Agent, MCPConnection, SkillUpload, SkillUploadFile
@@ -46,6 +47,8 @@ from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
+    from daimon.core.features.session_identity import SessionIdentity
+    from daimon.core.lead_intake_execution import WorkflowExecution
     from daimon.core.turn_hold import TurnHold
 
 DAIMON_MCP_SERVER = "daimon-mcp"
@@ -147,10 +150,6 @@ def _inline_skill(
     digest_kind: Literal["content", "zip"],
 ) -> InlineSkill:
     cap = min(MAX_SKILL_BYTES, remaining_bytes)
-    if bundle.preview.total_bytes > cap:
-        raise SkillIngestError(
-            "Harness skills exceed decoded byte caps (8 MiB/skill, 24 MiB/turn)."
-        )
     digest = hashlib.sha256(bundle.zip_bytes).hexdigest()
     if digest != bundle.preview.content_hash:
         raise SkillIngestError("An admitted skill bundle has a different content digest.")
@@ -209,10 +208,12 @@ def build_turn_tools(
 ) -> TurnTools:
     """Pure preparation from authorized records; exact pins never fall back to latest.
 
-    Missing agent custom bundles fail closed. Provider built-ins and unavailable
-    pinned channel bundles are reported as skips. Platform/channel additions use
-    the shared ownership, mount and count rules. Archive corruption/digest/cap
-    failures refuse the turn rather than quietly changing requested content.
+    Missing agent custom bundles fail closed. Provider built-ins, unavailable
+    pinned channel bundles and skills over the decoded size caps (taken in the
+    order agent, platform, channel) are reported as skips. Platform/channel
+    additions use the shared ownership, mount and count rules. Archive
+    corruption and digest failures refuse the turn rather than quietly changing
+    requested content.
     With `daimon_tools` off the Daimon server is left out; its name stays reserved.
     A `relayed` server is mounted at its relay URL under the turn's own Daimon credential.
     """
@@ -285,6 +286,9 @@ def build_turn_tools(
         bundle = skill_bundles.get((ref.id, ref.version))
         if bundle is None:
             raise SkillIngestError("An admitted skill version has no local bundle.")
+        if bundle.preview.total_bytes > min(MAX_SKILL_BYTES, MAX_TURN_SKILL_BYTES - consumed):
+            skipped.append(SkippedSkill(bundle.preview.name, "too_large"))
+            return
         skill = _inline_skill(
             ref,
             bundle,
@@ -361,21 +365,24 @@ async def mint_turn_mcp_authorization(
     hold: TurnHold | None = None,
     seal_ids: Collection[str] = (),
     memory_read_only: bool | None = None,
-    bind_session: bool = False,
     requester_account_id: uuid.UUID | None = None,
     answering_agent_id: str | None = None,
+    host_builtins: bool = False,
+    workflow_execution: WorkflowExecution | None = None,
 ) -> MintedMcpAuthorization:
     """Register a live agent's token; the host revokes jti in its turn-finally path.
 
     A `hold` binds it to the held channel as MA's chat credential does; the server
     then lists only the held allowlist. `seal_ids` signs the turn's seals.
-    `memory_read_only` binds the token to the
-    executing turn's origin, so the server reads that turn's memory as read-only;
-    `bind_session` binds it alone, as the connector relay needs. `requester_account_id`
+    The token names the executing turn's origin, as every provider turn's does, so
+    origin-bound tools work; `memory_read_only` also makes the server read that
+    turn's memory as read-only. `requester_account_id`
     marks a shared thread's credential, so the relay hides personal sign-ins.
     `answering_agent_id` names the Daimon agent an agent-origin turn answers as: the
     origin records that agent, so the credential must too, or every origin-bound tool
-    refuses and the agent's own connectors and tool rules never apply."""
+    refuses and the agent's own connectors and tool rules never apply.
+    `host_builtins` and `workflow_execution` are signed as on a provider turn's
+    credential: unattended built-ins, and the agent step whose rules the server applies."""
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.mcp_auth import CHAT_TOKEN_TTL, bind_execution_session, mint_chat_mcp_token
     from daimon.core.stores.accounts import get_account_with_tenant
@@ -429,19 +436,46 @@ async def mint_turn_mcp_authorization(
             slack_turn_context_id=slack_turn_context_id,
             hold=hold,
             seal_ids=seal_ids,
+            host_builtins=host_builtins,
+            workflow_execution=workflow_execution,
         )
-    if memory_read_only or bind_session or requester_account_id is not None:
-        token = await bind_execution_session(
-            sessions,
-            token=token,
-            secret=secret,
-            scope=scope,
-            agent_id=agent_id,
-            now=now,
-            memory_read_only=True if memory_read_only else None,
-            requester_account_id=requester_account_id,
-        )
+    token = await bind_execution_session(
+        sessions,
+        token=token,
+        secret=secret,
+        scope=scope,
+        agent_id=agent_id,
+        now=now,
+        memory_read_only=memory_read_only,
+        requester_account_id=requester_account_id,
+    )
     return MintedMcpAuthorization(SecretStr(f"Bearer {token}"), jti, expires_at)
+
+
+def switched_skills(
+    identity: SessionIdentity,
+    *,
+    agent: Sequence[SkillRef],
+    platform: Sequence[SkillRef],
+    channel: Sequence[ChannelSkillRow],
+) -> tuple[tuple[SkillRef, ...], tuple[SkillRef, ...], list[ChannelSkillRow]]:
+    """The agent, platform and channel skills a reply keeps under the place's switches.
+
+    A built-in office skill is Daimon's open copy of it, which loads from the local seeds.
+    """
+
+    def copy(ref: SkillRef) -> SkillRef:
+        return (
+            SkillRef(id=OPEN_SKILLS[ref.id])
+            if is_builtin_skill(ref) and ref.id in OPEN_SKILLS
+            else ref
+        )
+
+    return (
+        tuple(map(copy, agent)) if identity.agent_skills else (),
+        tuple(map(copy, platform)) if identity.on("platform_skills") else (),
+        list(channel) if identity.on("channel_skills") else [],
+    )
 
 
 def load_seeded_turn_skill_bundles(

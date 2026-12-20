@@ -10,7 +10,16 @@ from urllib.parse import parse_qsl
 
 from pydantic import TypeAdapter
 
-from .render import BODY_RENDERERS, Api, Ids, encode_frame, error_body, stream_frames
+from .render import (
+    BODY_RENDERERS,
+    STREAM_FAILURE,
+    Api,
+    Ids,
+    dumps,
+    encode_frame,
+    error_body,
+    stream_frames,
+)
 from .script import (
     CONVERSATION_HEADER,
     DEFAULT_CONVERSATION,
@@ -48,11 +57,14 @@ class FakeModelServer:
     A request picks its script from the ``x-fake-conversation`` header, else from the body's
     ``model`` field when a script exists under that name, else from the default conversation.
     An exhausted script answers HTTP 500 and records ``answered_with="exhausted"``.
+    ``generations`` holds what a gateway records of each generation, by id: a ``GET`` of a
+    path ending in ``/generation`` answers ``?id=`` with it, as OpenRouter's does, else 404.
     """
 
     def __init__(self) -> None:
         self.book = ScriptBook()
         self._ids = Ids()
+        self.generations: dict[str, dict[str, Any]] = {}
 
     def script(self, steps: Sequence[Step], *, conversation: str = DEFAULT_CONVERSATION) -> None:
         self.book.script(steps, conversation=conversation)
@@ -95,6 +107,11 @@ class FakeModelServer:
         if path.startswith(CONTROL_PREFIX):
             await self._control(scope, body, send)
             return
+        if scope["method"] == "GET" and path.endswith("/generation"):
+            asked = dict(parse_qsl(scope["query_string"].decode())).get("id", "")
+            found = self.generations.get(asked)
+            await _json(send, 404 if found is None else 200, {"data": found})
+            return
         api = route_api(path)
         if api is None:
             await _json(send, 404, {"error": {"message": f"no fake route for {path}"}})
@@ -113,7 +130,7 @@ class FakeModelServer:
             return
         headers = {k.decode().lower(): v.decode() for k, v in scope["headers"]}
         conversation = self._conversation(headers, body)
-        step = self.book.next_step(conversation)
+        step = self.book.next_step(conversation, json.dumps(body, sort_keys=True))
         stream = bool(body.get("stream"))
         self.book.requests.append(
             RecordedRequest(
@@ -155,7 +172,16 @@ class FakeModelServer:
     ) -> None:
         model = str(body.get("model") or "fake-model")
         if not stream:
-            await _json(send, 200, BODY_RENDERERS[api](reply, model, self._ids))
+            rendered = BODY_RENDERERS[api](reply, model, self._ids)
+            if reply.shape == "error_midway":
+                await _json(send, 200, error_body(api, STREAM_FAILURE))
+            elif reply.shape == "cut_short":
+                data = dumps(rendered).encode()
+                headers = [(b"content-type", b"application/json")]
+                await send({"type": "http.response.start", "status": 200, "headers": headers})
+                await send({"type": "http.response.body", "body": data[: len(data) // 2]})
+            else:
+                await _json(send, 200, rendered)
             return
         headers = [(b"content-type", b"text/event-stream"), (b"cache-control", b"no-cache")]
         await send({"type": "http.response.start", "status": 200, "headers": headers})
@@ -215,7 +241,7 @@ async def _until_disconnect(receive: Receive) -> None:
 async def _json(
     send: Send, status: int, payload: object, extra_headers: list[tuple[bytes, bytes]] | None = None
 ) -> None:
-    data = json.dumps(payload).encode()
+    data = dumps(payload).encode()
     headers = [(b"content-type", b"application/json"), (b"content-length", str(len(data)).encode())]
     await send(
         {

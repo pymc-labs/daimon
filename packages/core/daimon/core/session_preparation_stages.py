@@ -42,7 +42,7 @@ from daimon.core.github_app_session import effective_repo_plan
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.memory_resource import memory_scope
 from daimon.core.session_compat import valid_unavailable_repo_urls
-from daimon.core.session_fence_retry import try_fence
+from daimon.core.session_fence_retry import try_fence_or_busy
 from daimon.core.session_ports_compat import retrieve_session_record, session_scope
 from daimon.core.session_snapshot import (
     MaSkill,
@@ -174,7 +174,7 @@ async def lock_preparation(
     Postgres (`hashtextextended`), never with Python's salted `hash()`.
     """
     key = f"{LOCK_NAMESPACE}:{tenant_id}:{platform}:{thread_id}:{account_id}"
-    await try_fence(session, key)
+    await try_fence_or_busy(session, key)
 
 
 async def turn_is_active(

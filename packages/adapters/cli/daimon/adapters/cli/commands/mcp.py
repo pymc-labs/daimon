@@ -8,6 +8,7 @@ Subcommands:
   * janitor            — find and optionally archive orphan daimon-mcp:* vaults.
   * sweep-credentials  — delete+recreate stale is_admin creds (defense-in-depth).
   * identity-keygen, identity-public-key — the key for signed MCP caller identities.
+  * identity-erasure-pending, identity-erasure-acknowledge — review outstanding erasure requests.
 
 No `serve` subcommand; deployment invokes uvicorn against
 `daimon.adapters.mcp.server:create_mcp_app` directly.
@@ -19,6 +20,7 @@ import datetime as dt
 import json
 
 import typer
+from daimon.adapters.cli.commands.mcp_erasure import register_erasure_commands
 from daimon.adapters.cli.commands.mcp_tokens import register_token_commands
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
@@ -44,6 +46,7 @@ from rich.table import Table
 
 mcp_app = typer.Typer(help="Operator commands for the daimon-mcp adapter.")
 register_token_commands(mcp_app)
+register_erasure_commands(mcp_app)
 
 
 @mcp_app.command("url")

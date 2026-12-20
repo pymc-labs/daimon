@@ -532,13 +532,13 @@ async def test_member_lookup_select_refuses_a_demoted_admin_without_reading_usag
     from daimon.adapters.discord.billing_panel import panel as panel_module
     from daimon.adapters.discord.billing_panel.panel import _MemberLookupSelect
 
-    async def _explode_cost(*_args: object, **_kwargs: object) -> float:
+    async def _explode_cost(*_args: object, **_kwargs: object) -> tuple[float, bool]:
         raise AssertionError("a non-admin click must never read another member's spend")
 
     async def _explode_turns(*_args: object, **_kwargs: object) -> int:
         raise AssertionError("a non-admin click must never read another member's turn count")
 
-    monkeypatch.setattr(panel_module, "cost_for_user_in_tenant_since", _explode_cost)
+    monkeypatch.setattr(panel_module, "member_spend", _explode_cost)
     monkeypatch.setattr(panel_module, "turn_count_for_user_in_tenant_since", _explode_turns)
 
     runtime = MagicMock(spec=DiscordRuntime)

@@ -9,7 +9,7 @@ counts only, never a value.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Protocol, TypedDict, Unpack
@@ -41,6 +41,7 @@ from daimon.core.mcp_token_check import check_token, rejected_token_message
 from daimon.core.mcp_token_connect import (
     McpAgentGoneError,
     McpAttachFailedError,
+    McpTokenConnector,
     McpTokenWriteFailedError,
 )
 from daimon.core.platform_words import words_for
@@ -276,7 +277,7 @@ class McpConnectConfig:
     jwt_secret: bytes
     public_url: str
     #: The connector; passed in so a platform module's name for it stays patchable.
-    connect: Callable[..., Awaitable[None]]
+    connect: McpTokenConnector
 
 
 async def submit_mcp(
@@ -287,6 +288,7 @@ async def submit_mcp(
     value: str,
     connect: McpConnectDecision,
     config: McpConnectConfig,
+    door_names: frozenset[str],
     now: datetime,
 ) -> None:
     """Consume, ask the server, attach, publish the token, then the vault copy.
@@ -346,6 +348,7 @@ async def submit_mcp(
                 public_url=config.public_url,
                 now=now,
                 connect=config.connect,
+                door_names=door_names,
             )
         except McpServerReplaceRefusedError:
             attempt.retry_allowed = False

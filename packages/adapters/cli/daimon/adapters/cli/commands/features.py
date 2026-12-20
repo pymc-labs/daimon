@@ -108,6 +108,7 @@ def _edit_deps(rt: CliRuntime) -> AgentEditDeps:
         client=rt.anthropic,
         session_factory=rt.sessionmaker,
         public_url=str(url) if url is not None else None,
+        door_names=rt.settings.mcp_identity.door_names,
         denied_tools=rt.settings.tool_safety.denied,
         resolver_cache=rt.resolver_cache,
         deployment_default=rt.deployment_default,

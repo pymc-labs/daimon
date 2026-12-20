@@ -15,7 +15,7 @@ import re
 import ssl
 import uuid
 from collections.abc import Mapping
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal, cast
@@ -30,18 +30,23 @@ from daimon.core.features.removed import (
     without_removed_fields,
     without_removed_server_fields,
 )
-from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url
+from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url, valid_door_url
 from daimon.core.outbound.reach import DEFAULT_MAX_PEOPLE
 from daimon.core.scope_cascade import CascadeMode
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy, is_daimon_server
+from daimon_door import ToolKind, validate_tools
 from pydantic import (
     AwareDatetime,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     HttpUrl,
     PostgresDsn,
+    PrivateAttr,
     SecretStr,
+    StrictBool,
+    ValidationError,
     ValidationInfo,
     field_validator,
     model_validator,
@@ -318,11 +323,12 @@ class McpSettings(BaseModel):
     bundle_ttl_days: int = Field(
         default=90,
         description=(
-            "How long an uploaded bundle object is retained on the Files API "
-            "before deletion. Deletion is performed by the scheduler's "
+            "How long an uploaded bundle is retained before deletion. A Claude "
+            "agent's object on the Files API is deleted by the scheduler's "
             "pending-file sweeper, not by this process directly — a "
             "deployment running no scheduler will never reclaim these "
-            "objects."
+            "objects. For an agent on another provider, Daimon keeps the "
+            "bundle itself and its retention sweep deletes it."
         ),
     )
     operator_calls_per_minute: int = Field(
@@ -1715,43 +1721,9 @@ class McpCredentialBinding(BaseModel):
         return value
 
 
-class HarnessAuthBinding(McpCredentialBinding):
-    """Operator authority for a harness bearer variable or Entra audience."""
-
-    name: str = Field(min_length=1)
-    auth_mode: Literal["bearer_env", "entra"] = "bearer_env"
-
-    @model_validator(mode="after")
-    def valid_reference(self) -> HarnessAuthBinding:
-        from mux.drivers.selfhosted import SESSION_POOL_AUDIENCE, HarnessConfig
-
-        # A binding authorizes an audience/origin, not an environment's routing.
-        # Validate the fixed pool audience in its required routing mode here;
-        # the actual environment must still explicitly opt into session_pool.
-        HarnessConfig(
-            harness_url=self.origin,
-            auth_mode=self.auth_mode,
-            auth_ref=self.name,
-            session_pool=self.auth_mode == "entra" and self.name == SESSION_POOL_AUDIENCE,
-        )
-        if self.auth_mode == "bearer_env" and not self.name.startswith(
-            "DAIMON_SELFHOSTED__HARNESS_TOKEN_"
-        ):
-            raise ValueError("Harness bearer binding requires an operator token variable")
-        return self
-
-
 class SelfHostedSettings(BaseModel):
-    """Operator opt-in for the self-hosted turn runtime."""
-
-    admission_enabled: bool = Field(
-        default=False,
-        description=(
-            "Allow explicitly configured selfhosted channels to pass backend admission. "
-            "Default false. Enabling this still requires the profile's usage observations "
-            "capability and a configured self-hosted core runtime."
-        ),
-    )
+    """Operator settings for self-hosted MCP connections; each tenant's harness is its
+    `daimon selfhosted init` setup."""
 
     single_tenant: bool = Field(
         default=False,
@@ -1768,25 +1740,6 @@ class SelfHostedSettings(BaseModel):
             "Loopback remains allowed; credential-bearing connections still require HTTPS."
         ),
     )
-
-    harness_auth_bindings: tuple[HarnessAuthBinding, ...] = Field(
-        default=(),
-        description=(
-            "JSON list of harness auth bindings: auth_mode (bearer_env or entra), name "
-            "(DAIMON_SELFHOSTED__HARNESS_TOKEN_* variable or exact Entra audience), "
-            "origin (exact HTTPS origin), tenants (UUID list). Unbound names and destinations "
-            "are refused before credential resolution. Wildcards require single_tenant."
-        ),
-    )
-
-    @field_validator("harness_auth_bindings")
-    @classmethod
-    def unique_harness_names(
-        cls, value: tuple[HarnessAuthBinding, ...]
-    ) -> tuple[HarnessAuthBinding, ...]:
-        if len({(binding.auth_mode, binding.name) for binding in value}) != len(value):
-            raise ValueError("Harness credential binding names must be unique")
-        return value
 
     mcp_credential_bindings: tuple[McpCredentialBinding, ...] = Field(
         default=(),
@@ -1811,8 +1764,7 @@ class SelfHostedSettings(BaseModel):
     @model_validator(mode="after")
     def wildcard_requires_single_tenant(self) -> SelfHostedSettings:
         if not self.single_tenant and any(
-            b.tenants == ("*",)
-            for b in (*self.mcp_credential_bindings, *self.harness_auth_bindings)
+            binding.tenants == ("*",) for binding in self.mcp_credential_bindings
         ):
             raise ValueError(
                 "Wildcard MCP credential bindings require a single-tenant installation"
@@ -1941,82 +1893,6 @@ class SentrySettings(BaseModel):
     )
 
 
-class SelfhostedModelPrice(BaseModel):
-    """One effective Azure tariff, in USD/M tokens."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    effective_from: date
-    input: Decimal = Field(gt=0, allow_inf_nan=False)
-    output: Decimal = Field(gt=0, allow_inf_nan=False)
-    cache_read: Decimal = Field(ge=0, allow_inf_nan=False)
-    valid_before: date | None = None
-
-    @model_validator(mode="after")
-    def validate_window(self) -> SelfhostedModelPrice:
-        if self.valid_before is not None and self.valid_before <= self.effective_from:
-            raise ValueError("pricing validity must extend beyond its effective date")
-        return self
-
-
-class SelfhostedBillingSettings(BaseModel):
-    """Explicit deployment identities and effective tariff history per model."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    admission_clock_skew_s: float = Field(
-        default=5,
-        ge=0,
-        le=60,
-        allow_inf_nan=False,
-        description=(
-            "Maximum harness clock lag in seconds when associating usage with an existing "
-            "tariff admission. Frozen at admission; default 5, maximum 60. "
-            "This tolerance never creates an admission or selects current prices."
-        ),
-    )
-
-    deployments: dict[str, str] = Field(
-        default_factory=dict,
-        description=(
-            "JSON object mapping selfhosted Azure deployment names to underlying model ids. "
-            "Targets must have configured tariffs and aliases cannot shadow another model. "
-            "The runtime must call the tariff admission gate before paid model work; "
-            "these settings alone do not enable refusal or execution."
-        ),
-    )
-    models: dict[str, list[SelfhostedModelPrice]] = Field(
-        default_factory=dict,
-        description=(
-            "JSON object keyed by underlying Azure OpenAI model id, each containing a list "
-            "of historical tariffs. Each requires effective_from (ISO date), input, output "
-            "and cache_read (USD per million tokens); optional valid_before expires a row. "
-            "A newer effective_from ends the previous open window. Retain historical rows. "
-            "Supply verified regional/contract rates; input/output must be positive. "
-            "Runtime admission must persist the selected tariff before paid work."
-        ),
-    )
-
-    @model_validator(mode="after")
-    def validate_tariffs(self) -> SelfhostedBillingSettings:
-        for model, history in self.models.items():
-            if not model.strip() or not history:
-                raise ValueError("models require a nonempty identity and tariff history")
-            ordered = sorted(history, key=lambda rate: rate.effective_from)
-            for previous, following in zip(ordered, ordered[1:], strict=False):
-                if previous.effective_from == following.effective_from or (
-                    previous.valid_before is not None
-                    and previous.valid_before > following.effective_from
-                ):
-                    raise ValueError("model tariff windows must not overlap")
-        for deployment, model in self.deployments.items():
-            if not deployment.strip() or model not in self.models:
-                raise ValueError("deployments must map to a priced underlying model")
-            if deployment in self.models and deployment != model:
-                raise ValueError("deployment alias cannot shadow another model")
-        return self
-
-
 class ProviderDailyCeilingSettings(BaseModel):
     """The most every tenant together may spend each UTC day on one model provider.
 
@@ -2045,6 +1921,15 @@ class ProviderDailyCeilingSettings(BaseModel):
             "UTC. 0 allows no Gemini turns."
         ),
     )
+    selfhosted: Decimal = Field(
+        default=Decimal("200"),
+        ge=0,
+        description=(
+            "Most all teams together may spend each UTC day on self-hosted models, in "
+            "provider USD as each request settled. Once reached, self-hosted turns are "
+            "refused until midnight UTC. 0 allows no self-hosted turns."
+        ),
+    )
 
 
 class BillingSettings(BaseModel):
@@ -2062,7 +1947,6 @@ class BillingSettings(BaseModel):
             "billing the tenant. 1.0 = pass-through."
         ),
     )
-    selfhosted: SelfhostedBillingSettings = Field(default_factory=SelfhostedBillingSettings)
     signup_credit: Decimal = Field(
         default=Decimal("10.00"),
         description=(
@@ -2095,6 +1979,16 @@ class BillingSettings(BaseModel):
             "the guard. Checked as each turn starts, never mid-turn; a model "
             "with no current tariff is refused. It resets at midnight UTC. 0 allows no "
             "OpenAI turns."
+        ),
+    )
+    selfhosted_daily_model_cap_usd: Decimal = Field(
+        default=Decimal("20"),
+        ge=0,
+        description=(
+            "Most a team may spend each UTC day on any one self-hosted model, in "
+            "provider USD at its listed price, counted across every agent turn. Checked as "
+            "each turn starts, never mid-turn. It resets at midnight UTC. 0 allows no "
+            "self-hosted turns."
         ),
     )
 
@@ -2604,6 +2498,9 @@ def env_admits(
     return env_dm_policy(policies, tenant_id).allows(user_id)
 
 
+SignedServerName = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
+
+
 class SignedIdentityServer(BaseModel):
     """One remote MCP server reached through the identity relay.
 
@@ -2616,7 +2513,7 @@ class SignedIdentityServer(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
-    name: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")
+    name: SignedServerName
     url: str
     auth: Literal["signed", "bearer"] = "signed"
     issuer: str = ""
@@ -2692,9 +2589,150 @@ class SignedIdentityServer(BaseModel):
         return value
 
 
+class DoorSettings(BaseModel):
+    """A receiver's reviewed declarations. They grant no execution authority."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    tools: tuple[tuple[str, ToolKind], ...]
+    cannot_undo: frozenset[str] = frozenset()
+    erasure: StrictBool = False
+    personal_claims: StrictBool = False
+    private_answers: StrictBool = False
+
+    @field_validator("tools", mode="before")
+    @classmethod
+    def _declared_tools(cls, raw: object) -> tuple[tuple[str, ToolKind], ...]:
+        if type(raw) not in (list, tuple):
+            raise ValueError("invalid door tools")
+        pairs: list[tuple[str, ToolKind]] = []
+        for pair in cast("list[object] | tuple[object, ...]", raw):
+            if type(pair) not in (list, tuple):
+                raise ValueError("invalid door tools")
+            checked_pair = cast("list[object] | tuple[object, ...]", pair)
+            if len(checked_pair) != 2:
+                raise ValueError("invalid door tools")
+            name, kind = checked_pair
+            if type(name) is not str or type(kind) is not str:
+                raise ValueError("invalid door tools")
+            pairs.append((name, cast("ToolKind", kind)))
+        try:
+            return tuple(validate_tools(tuple(pairs)).items())
+        except ValueError:
+            raise ValueError("invalid door tools") from None
+
+    @field_validator("cannot_undo", mode="before")
+    @classmethod
+    def _declared_warnings(cls, raw: object, info: ValidationInfo) -> frozenset[str]:
+        if type(raw) not in (list, tuple, frozenset):
+            raise ValueError("invalid door cannot_undo")
+        names = cast("list[object] | tuple[object, ...] | frozenset[object]", raw)
+        if any(type(name) is not str for name in names):
+            raise ValueError("invalid door cannot_undo")
+        warnings = cast("list[str] | tuple[str, ...] | frozenset[str]", names)
+        declared = dict(cast("tuple[tuple[str, ToolKind], ...]", info.data.get("tools", ())))
+        if len(set(warnings)) != len(warnings) or any(
+            declared.get(name) not in ("write", "needs_a_person") for name in warnings
+        ):
+            raise ValueError("invalid door cannot_undo")
+        return frozenset(warnings)
+
+
+class DoorServer(SignedIdentityServer):
+    """A signed receiver reserved by name and excluded from ordinary selection."""
+
+    door: DoorSettings
+
+    @model_validator(mode="before")
+    @classmethod
+    def _raw_fields(cls, raw: object) -> object:
+        if not isinstance(raw, Mapping):
+            raise ValueError("invalid door registration")
+        fields = cast("Mapping[str, object]", raw)
+        for name in ("name", "url", "issuer", "audience"):
+            if name in fields and type(fields[name]) is not str:
+                raise ValueError("invalid door registration")
+        for name in ("channel_scoped", "requester_meta", "agent_chat_requester"):
+            if name in fields and type(fields[name]) is not bool:
+                raise ValueError("invalid door registration")
+        if "agents" in fields and (
+            type(fields["agents"]) not in (list, tuple)
+            or any(type(name) is not str for name in cast("list[object]", fields["agents"]))
+        ):
+            raise ValueError("invalid door registration")
+        return fields
+
+    @field_validator("workspaces", mode="before")
+    @classmethod
+    def _one_workspace(cls, raw: object) -> frozenset[str]:
+        if type(raw) not in (list, tuple, frozenset):
+            raise ValueError("invalid door workspace")
+        values = cast("list[object] | tuple[object, ...] | frozenset[object]", raw)
+        if len(values) != 1:
+            raise ValueError("invalid door workspace")
+        (workspace,) = values
+        if type(workspace) is not str or not re.fullmatch(
+            r"(?:discord|slack|teams):[^\s\x00-\x1f\x7f-\x9f]+", workspace
+        ):
+            raise ValueError("invalid door workspace")
+        return frozenset((workspace,))
+
+    @model_validator(mode="after")
+    def _reserved(self) -> DoorServer:
+        if not valid_door_url(self.url):
+            raise ValueError("invalid door URL")
+        if is_daimon_server(self.name):
+            raise ValueError("invalid door name")
+        if self.auth != "signed" or not self.issuer.strip() or self.audience != self.name:
+            raise ValueError("invalid door audience")
+        if self.workspaces is None or len(self.workspaces) != 1:
+            raise ValueError("invalid door workspace")
+        if self.requester_meta or self.agent_chat_requester or self.wake_tools:
+            raise ValueError("invalid door registration")
+        return self
+
+
+def _identity_server_item(raw: object) -> object:
+    """Select door validation only when the decoded member is present."""
+    if not isinstance(raw, Mapping) or "door" not in raw:
+        return cast("object", raw)
+    try:
+        return DoorServer.model_validate(raw)
+    except ValidationError as exc:
+        issue = exc.errors(include_input=False)[0]
+        location = issue["loc"]
+        message = issue["msg"]
+        if location[:2] == ("door", "cannot_undo"):
+            category = "cannot_undo"
+        elif location[:2] == ("door", "erasure"):
+            category = "erasure"
+        elif location[:2] == ("door", "personal_claims"):
+            category = "personal_claims"
+        elif location[:2] == ("door", "private_answers"):
+            category = "private_answers"
+        elif location[:1] == ("door",):
+            category = "registration" if raw["door"] is None else "tools"
+        elif location[:1] == ("workspaces",):
+            category = "workspace"
+        elif message.startswith("Value error, invalid door "):
+            category = message.removeprefix("Value error, invalid door ")
+        else:
+            category = "registration"
+        raise ValueError(f"invalid door {category}") from None
+
+
 class McpIdentitySettings(BaseModel):
+    """A signed receiver can declare three choices inside its `door` object
+    in `DAIMON_MCP_IDENTITY__SERVERS`. `erasure` covers account deletion
+    requests, `personal_claims` covers reads from a person's own coding
+    tools, and `private_answers` covers comparison with what the asker
+    can read privately. Each takes true or false and defaults to false.
+    These declarations alone enable no requests.
+    """
+
     # The key is a secret: a validation error must not echo it.
     model_config = ConfigDict(hide_input_in_errors=True)
+    _door_entries: tuple[tuple[int, DoorServer], ...] = PrivateAttr(default=())
 
     signing_key: SecretStr | None = Field(
         default=None,
@@ -2706,7 +2744,9 @@ class McpIdentitySettings(BaseModel):
             "by any service that connects to those servers."
         ),
     )
-    servers: Annotated[list[SignedIdentityServer], NoDecode] = Field(
+    servers: Annotated[
+        list[Annotated[SignedIdentityServer, BeforeValidator(_identity_server_item)]], NoDecode
+    ] = Field(
         default_factory=list[SignedIdentityServer],
         description=(
             "Remote MCP servers that opt in to signed identity. A JSON array; each entry has "
@@ -2767,10 +2807,55 @@ class McpIdentitySettings(BaseModel):
         ),
     )
 
+    def model_post_init(self, _context: object) -> None:
+        """Keep the source positions while removing declarations from ordinary readers."""
+        all_servers = tuple(self.servers)
+        bearer_names = {server.name for server in all_servers if server.auth == "bearer"}
+        if not set(self.bearers) <= bearer_names:
+            raise ValueError(
+                "DAIMON_MCP_IDENTITY__BEARERS must name only servers whose auth is bearer"
+            )
+        self._door_entries = tuple(
+            (index, server)
+            for index, server in enumerate(all_servers)
+            if isinstance(server, DoorServer)
+        )
+        if self._door_entries:
+            self.servers = [server for server in all_servers if not isinstance(server, DoorServer)]
+
+    @property
+    def doors(self) -> tuple[DoorServer, ...]:
+        return tuple(server for _, server in self._door_entries)
+
+    @property
+    def door_names(self) -> frozenset[str]:
+        return frozenset(server.name for server in self.doors)
+
+    @property
+    def ordinary_servers(self) -> tuple[SignedIdentityServer, ...]:
+        """The validated ordinary entries, checked again after public list mutation."""
+        selected = tuple(self.servers)
+        if any(
+            not isinstance(cast("object", server), SignedIdentityServer)
+            or isinstance(server, DoorServer)
+            for server in selected
+        ):
+            raise ValueError("invalid identity server selection")
+        reserved = self.door_names
+        if reserved and (
+            any(
+                server.name in reserved or (server.auth == "signed" and server.audience in reserved)
+                for server in selected
+            )
+            or bool(set(self.bearers) & reserved)
+        ):
+            raise ValueError("invalid identity server selection")
+        return selected
+
     @property
     def unscoped_names(self) -> frozenset[str]:
         """Names of the servers that opted out of channel scoping."""
-        return frozenset(s.name for s in self.servers if not s.channel_scoped)
+        return frozenset(s.name for s in self.ordinary_servers if not s.channel_scoped)
 
     @field_validator("servers", "bearers", mode="before")
     @classmethod
@@ -2790,6 +2875,19 @@ class McpIdentitySettings(BaseModel):
     @field_validator("servers")
     @classmethod
     def _unique_names(cls, value: list[SignedIdentityServer]) -> list[SignedIdentityServer]:
+        doors = {server.name for server in value if isinstance(server, DoorServer)}
+        if doors:
+            seen: set[str] = set()
+            for index, server in enumerate(value):
+                if server.name in seen:
+                    raise ValueError(f"servers[{index}]: invalid door name")
+                seen.add(server.name)
+                if (
+                    not isinstance(server, DoorServer)
+                    and server.auth == "signed"
+                    and server.audience in doors
+                ):
+                    raise ValueError(f"servers[{index}]: invalid door audience")
         if len({server.name for server in value}) != len(value):
             raise ValueError("signed-identity server names must be unique")
         return value
@@ -2806,7 +2904,9 @@ class McpIdentitySettings(BaseModel):
     @model_validator(mode="after")
     def _bearers_match_servers(self) -> McpIdentitySettings:
         """A key is usable and names a bearer server; a signed server never has one."""
-        bearer_servers = {server.name for server in self.servers if server.auth == "bearer"}
+        bearer_servers = {
+            server.name for server in self.ordinary_servers if server.auth == "bearer"
+        }
         if not set(self.bearers) <= bearer_servers:
             raise ValueError(
                 "DAIMON_MCP_IDENTITY__BEARERS must name only servers whose auth is bearer"
@@ -2820,20 +2920,21 @@ class McpIdentitySettings(BaseModel):
     @property
     def names_requester(self) -> bool:
         """Whether any server is sent the requester's identity (`requester_meta`)."""
-        return any(server.requester_meta for server in self.servers)
+        return any(server.requester_meta for server in self.ordinary_servers)
 
     @property
     def names_agent_chat_requester(self) -> bool:
         """Whether any server is sent the person behind an agent-chat turn: stamped
         (`agent_chat_requester`) or signed (every signed server)."""
         return any(
-            server.agent_chat_requester or server.auth == "signed" for server in self.servers
+            server.agent_chat_requester or server.auth == "signed"
+            for server in self.ordinary_servers
         )
 
     @property
     def needs_signing_key(self) -> bool:
         """Whether any server is sent a signed identity, which needs `signing_key`."""
-        return any(server.auth == "signed" for server in self.servers)
+        return any(server.auth == "signed" for server in self.ordinary_servers)
 
 
 class AgentIdentitySettings(BaseModel):
@@ -3797,6 +3898,25 @@ class RetentionSettings(BaseModel):
 
 
 class Settings(BaseSettings):
+    def __setattr__(self, name: str, value: object) -> None:
+        if name == "mcp_identity" and self.__dict__:
+            previous = self.__dict__.get("mcp_identity")
+            previous_names = (
+                previous.door_names
+                if isinstance(previous, McpIdentitySettings)
+                else frozenset[str]()
+            )
+            if previous_names != (
+                value.door_names if isinstance(value, McpIdentitySettings) else frozenset()
+            ):
+                raise ValueError("door membership requires fresh settings")
+        super().__setattr__(name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if name == "mcp_identity" and self.mcp_identity.door_names:
+            raise ValueError("door membership requires fresh settings")
+        super().__delattr__(name)
+
     compute: ComputeSettings = Field(default_factory=ComputeSettings)
     evals: EvalsSettings = Field(default_factory=EvalsSettings)
     long_jobs: LongJobsSettings = Field(default_factory=LongJobsSettings)
@@ -4229,39 +4349,3 @@ class _WatchesSettingsSource(BaseSettings):
 def load_watches_settings() -> WatchesSettings:
     """Read the producer gate without loading unrelated credentials or local dotenv files."""
     return _WatchesSettingsSource().watches
-
-
-class _SelfHostedSettingsSource(BaseSettings):
-    """Admission settings without unrelated API or database configuration."""
-
-    selfhosted: SelfHostedSettings = Field(default_factory=SelfHostedSettings)
-    model_config = SettingsConfigDict(
-        env_prefix="DAIMON_",
-        env_nested_delimiter="__",
-        env_file=".env",
-        extra="ignore",
-        hide_input_in_errors=True,
-    )
-
-
-def load_selfhosted_settings(*, _env_file: str | None = ".env") -> SelfHostedSettings:
-    """Read the operator admission switch without constructing provider clients."""
-    return _SelfHostedSettingsSource(_env_file=_env_file).selfhosted  # pyright: ignore[reportCallIssue]
-
-
-class _BillingSettingsSource(BaseSettings):
-    """Tariff discovery without unrelated provider or database configuration."""
-
-    billing: BillingSettings = Field(default_factory=BillingSettings)
-    model_config = SettingsConfigDict(
-        env_prefix="DAIMON_",
-        env_nested_delimiter="__",
-        env_file=".env",
-        extra="ignore",
-        hide_input_in_errors=True,
-    )
-
-
-def load_billing_settings(*, _env_file: str | None = ".env") -> BillingSettings:
-    """Read billing policy without constructing a host or provider clients."""
-    return _BillingSettingsSource(_env_file=_env_file).billing  # pyright: ignore[reportCallIssue]

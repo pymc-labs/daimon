@@ -136,6 +136,26 @@ async def list_connector_token_urls(
     return frozenset(rows)
 
 
+async def list_mount_token_urls(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    account_id: uuid.UUID,
+) -> frozenset[str]:
+    rows = await session.scalars(
+        select(ConnectorToken.server_url).where(
+            ConnectorToken.tenant_id == tenant_id,
+            ConnectorToken.agent_id == agent_id,
+            or_(
+                ConnectorToken.account_id == account_id,
+                ConnectorToken.account_id.is_(None),
+            ),
+        )
+    )
+    return frozenset(rows)
+
+
 async def list_connector_tokens(
     session: AsyncSession,
     *,
