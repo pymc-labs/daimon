@@ -9,7 +9,7 @@ from typing import Any, Literal, cast
 
 from daimon.core._models import PlatformPrincipal, TurnOrigin
 from daimon.core.session_fence_retry import try_fence
-from daimon.core.stores import read_persisted_columns
+from daimon.core.stores import check_persisted_read, read_persisted_columns
 from daimon.core.stores.domain import ReadStamp, Role, TurnOriginRow
 from daimon.core.stores.mux_state import current_lease, require_lease
 from mux.errors import ScopeViolation
@@ -19,11 +19,13 @@ from sqlalchemy import (
     ColumnElement,
     CursorResult,
     DateTime,
+    Text,
     and_,
     case,
     delete,
     func,
     literal,
+    or_,
     select,
     text,
     update,
@@ -659,6 +661,131 @@ async def mark_reach_read(session: AsyncSession, *, origin_id: uuid.UUID) -> boo
         update(TurnOrigin).where(TurnOrigin.id == origin_id).values(reach_read=True)
     )
     return cast(CursorResult[Any], result).rowcount == 1
+
+
+def _original_release_identity(
+    *,
+    origin_id: uuid.UUID,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    parent_channel_id: str,
+    thread_id: str,
+    message_id: str,
+    author_id: str,
+) -> tuple[ColumnElement[bool], ...] | None:
+    if parent_channel_id == thread_id or not all(
+        value.strip() for value in (parent_channel_id, thread_id, message_id, author_id)
+    ):
+        return None
+    return (
+        TurnOrigin.id == origin_id,
+        TurnOrigin.tenant_id == tenant_id,
+        TurnOrigin.account_id == account_id,
+        TurnOrigin.platform == "discord",
+        TurnOrigin.parent_channel_id == parent_channel_id,
+        TurnOrigin.thread_id == thread_id,
+        TurnOrigin.platform_message_id == message_id,
+        TurnOrigin.direct_mention_user_id == author_id,
+        TurnOrigin.public_thread.is_(True),
+        TurnOrigin.shared_channel.is_(False),
+        TurnOrigin.sender_foreign.is_(False),
+        TurnOrigin.is_setup.is_(False),
+        TurnOrigin.helper_of.is_(None),
+        TurnOrigin.helper_key.is_(None),
+        TurnOrigin.expires_at > func.clock_timestamp(),
+    )
+
+
+async def read_origin_release_in(
+    session: AsyncSession,
+    *,
+    origin_id: uuid.UUID,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    parent_channel_id: str,
+    thread_id: str,
+    message_id: str,
+    author_id: str,
+) -> tuple[int | None, str | None] | None:
+    identity = _original_release_identity(
+        origin_id=origin_id,
+        tenant_id=tenant_id,
+        account_id=account_id,
+        parent_channel_id=parent_channel_id,
+        thread_id=thread_id,
+        message_id=message_id,
+        author_id=author_id,
+    )
+    if identity is None:
+        return None
+
+    # Stop withdraws the mention, while an existing record still restricts the answer.
+    # Casting to text distinguishes JSON null from SQL NULL.
+    statement = select(
+        TurnOrigin.door_release_revision, TurnOrigin.door_release_evidence.cast(Text)
+    ).where(
+        *identity,
+        or_(
+            TurnOrigin.direct_mention_message_id == message_id,
+            and_(
+                TurnOrigin.direct_mention_message_id.is_(None),
+                or_(
+                    TurnOrigin.door_release_revision.is_not(None),
+                    TurnOrigin.door_release_evidence.is_not(None),
+                ),
+            ),
+        ),
+    )
+    row = (await read_persisted_columns(session, statement, reject_new=True)).one_or_none()
+    if row is None:
+        return None
+    revision, source = row
+    return revision, source
+
+
+async def record_door_release_in(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    parent_channel_id: str,
+    thread_id: str,
+    stamp: ReadStamp,
+    release_revision: int,
+    release_evidence: dict[str, Any],
+) -> bool:
+    """The caller must hold the origin update lock and owns commit. This operation does not verify lock ownership."""  # noqa: E501
+    identity = _original_release_identity(
+        origin_id=stamp.origin_id,
+        tenant_id=tenant_id,
+        account_id=account_id,
+        parent_channel_id=parent_channel_id,
+        thread_id=thread_id,
+        message_id=stamp.message_id,
+        author_id=stamp.author_id,
+    )
+    if identity is None or not stamp.grant.strip() or not stamp.holder.strip() or stamp.fence <= 0:
+        return False
+
+    check_persisted_read(session, select(TurnOrigin.id), reject_new=True)
+    statement = (
+        update(TurnOrigin)
+        .where(
+            *identity,
+            TurnOrigin.direct_mention_message_id == stamp.message_id,
+            TurnOrigin.chat_session_id == stamp.grant,
+            TurnOrigin.lease_holder == stamp.holder,
+            TurnOrigin.lease_fence == stamp.fence,
+            TurnOrigin.door_release_revision.is_(None),
+            TurnOrigin.door_release_evidence.is_(None),
+        )
+        .values(door_release_revision=release_revision, door_release_evidence=release_evidence)
+        .returning(TurnOrigin.id)
+        .execution_options(synchronize_session=False)
+    )
+    with session.no_autoflush:
+        changed = (await session.execute(statement)).scalar_one_or_none()
+    return changed is not None
 
 
 async def mark_private_answer_withheld(

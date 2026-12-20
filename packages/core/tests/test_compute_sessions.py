@@ -187,7 +187,7 @@ async def test_owner_tenant_origin_and_machine_token_isolation(db_engine, db_cle
 async def test_compute_origin_equality_ignores_deferred_signed_evidence(db_engine, db_clean):
     from daimon.core._models import TurnOrigin
     from daimon.core.stores.turn_origins import revoke_origin_read_stamp
-    from sqlalchemy import update
+    from sqlalchemy import select, update
 
     sessions = async_sessionmaker(db_engine, expire_on_commit=False)
     owner, _, _ = await caller(sessions)
@@ -227,9 +227,59 @@ async def test_compute_origin_equality_ignores_deferred_signed_evidence(db_engin
                 direct_mention_message_id="501",
                 lease_holder="worker",
                 lease_fence=1,
+                door_release_evidence=None,
+            )
+        )
+        stored = (
+            await db.execute(
+                select(
+                    TurnOrigin.door_release_revision.is_(None),
+                    TurnOrigin.door_release_evidence.is_(None),
+                ).where(TurnOrigin.id == owner.origin.id)
+            )
+        ).one()
+        assert stored == (True, True), "capture the caller before a release exists"
+    before_release = await refreshed()
+    assert await launch(service, before_release) == session
+
+    async with sessions.begin() as db:
+        await db.execute(
+            update(TurnOrigin)
+            .where(TurnOrigin.id == owner.origin.id)
+            .values(
+                door_release_revision=0,
+                door_release_evidence={
+                    "v": 1,
+                    "thread_type": 11,
+                    "category_id": "601",
+                    "viewer_ids": ["101"],
+                    "policy_digest": "none",
+                    "receivers": [
+                        {
+                            "name": "tools",
+                            "registration_digest": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                            "space_name": "north",
+                            "operation_agent": "agent_daimon",
+                            "tool_key": "tools/read",
+                            "rooms": ["discord:100:210"],
+                            "open_threads": ["discord:100:310"],
+                        }
+                    ],
+                },
             )
         )
     before_stop = await refreshed()
+    assert before_release.origin.door_release_revision is None
+    assert before_stop.origin.door_release_revision == 0
+    assert before_stop.origin == before_release.origin.model_copy(
+        update={"door_release_revision": 0}
+    )
+    assert {"direct_mention_user_id", "door_release_evidence"}.isdisjoint(
+        before_stop.origin.model_dump()
+    )
+    with pytest.raises(StoreError) as refused:
+        await launch(service, before_release)
+    assert str(refused.value) == "Use an active attended conversation with the session owner."
     assert await launch(service, before_stop) == session
     async with sessions.begin() as db:
         await revoke_origin_read_stamp(
