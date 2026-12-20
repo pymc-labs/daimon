@@ -246,15 +246,33 @@ async def test_a_step_with_no_place_is_admitted_at_home(
     assert isinstance(got, engine.Failed) and got.reason == "run_as_unlinked", got
 
 
+@pytest.mark.parametrize("pool_timeout", [False, True])
 async def test_a_record_agent_step_that_would_answer_on_claude_is_refused_in_words(
-    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, pool_timeout: bool
 ) -> None:
-    """One of Daimon's own agents can't run on Claude: the step fails at its gate, before
-    the lane's client (which has nothing) is asked anything."""
-    world = await _world(db_session)
-    lane = _lane(world, monkeypatch, None)
+    from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+    from daimon.core.workflows.step_errors import classify_step_error
+    from daimon.testing.db import fail_agent_checkout
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+    world = await _world(db_session, policy=GATED if pool_timeout else None)
+    lane = _lane(world, monkeypatch, _member(("123",)) if pool_timeout else None)
     monkeypatch.setattr(lane_turn, "resolve_agent", AsyncMock(return_value="sh_agent_helper"))
-    got = await lane.admit(await _work(world))
+    work = await _work(world)
+    if pool_timeout:
+        monkeypatch.setattr(SelfHostedAgents, "owns", AsyncMock(return_value=True))
+        error = PoolTimeoutError()
+        checkouts = fail_agent_checkout(monkeypatch, "retrieve", error)
+        with pytest.raises(Exception) as raised:
+            await lane.admit(work)
+        assert checkouts == ["retrieve"]
+        failed = classify_step_error(raised.value, site="workflow.runs.execute.agent")
+        assert (failed.error_class, failed.reason) == ("retryable", "transient")
+        assert engine.retry_delay_s(work.node, 1, failed) == 20
+        assert raised.value is error
+        return
+
+    got = await lane.admit(work)
     assert isinstance(got, engine.Failed) and got.reason == "backend_unsupported", got
     assert got.message.startswith("helper is one of Daimon's own agents"), got
 

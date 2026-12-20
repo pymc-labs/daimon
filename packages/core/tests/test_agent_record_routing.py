@@ -158,6 +158,63 @@ async def _tenant_scope(db_session: AsyncSession) -> Scope:
     return _scope(str(tenant.id), str(account.id))
 
 
+@pytest.mark.parametrize(
+    ("operation", "failure", "retryable"),
+    [
+        ("list", "server", True),
+        ("owns", "refused", False),
+        ("retrieve", "driver-timeout", True),
+        ("retrieve", "pool-timeout", True),
+    ],
+)
+async def test_local_agent_reads_preserve_database_failures(
+    monkeypatch, operation, failure, retryable
+):
+    from unittest.mock import AsyncMock
+
+    from daimon.core.channel_backend import backend_refusal_causes, transient_failure
+    from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+    from daimon.testing.db import fail_agent_checkout
+    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+    driver = type("DriverError", (Exception,), {"sqlstate": "08006"})("private")
+    errors = {
+        "server": OperationalError("private", None, driver),
+        "refused": ConnectionRefusedError(),
+        "driver-timeout": TimeoutError(),
+        "pool-timeout": PoolTimeoutError(),
+    }
+    error = errors[failure]
+    scope = _scope(str(uuid4()), str(uuid4()))
+    agent_id = "dm_agent_local"
+    backend = managed_agents(
+        None,
+        scope=scope,
+        resources=frozenset({("agent", agent_id)}),
+        records=_unused_records(),
+    )
+    if operation == "retrieve":
+        monkeypatch.setattr(SelfHostedAgents, "owns", AsyncMock(return_value=True))
+    checkouts = fail_agent_checkout(monkeypatch, operation, error)
+
+    with pytest.raises(Exception) as raised:
+        if operation == "list":
+            await anext(backend.routed_agents.walk(scope, filters=AgentFilter()))
+        else:
+            ref = resource_ref(backend, "agent", agent_id, scope=scope)
+            await backend.agents.retrieve(scope, ref)
+
+    assert checkouts == [operation]
+    assert raised.value is error
+    assert transient_failure(raised.value) is retryable
+    if failure == "server":
+        cause = backend_refusal_causes(raised.value)[0]
+        assert cause["class"] == "sqlalchemy.exc.OperationalError"
+        assert cause["sqlstate"] == "08006"
+        assert "private" not in repr(cause)
+
+
 async def test_daimon_record_needs_no_anthropic(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:

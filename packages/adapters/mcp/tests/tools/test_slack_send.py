@@ -269,12 +269,31 @@ def _post_body(m: aioresponses) -> dict[str, object]:
     return posts[0].kwargs["json"]  # type: ignore[no-any-return]
 
 
+@pytest.fixture(params=["ordinary", "identity-timeout"])
+async def slack_delivery(request, committing_sessionmaker, monkeypatch):
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.testing.db import fail_agent_checkout
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+    runtime = await _make_runtime(committing_sessionmaker)
+    if request.param == "ordinary":
+        return runtime, _auth(), []
+
+    tenant_id = uuid.uuid4()
+    local_id = "dm_agent_sender"
+    derived = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=local_id)
+    auth = _auth(tenant_id=tenant_id, agent_id=derived)
+    runtime.resolver_cache.derived_agent_ids[(tenant_id, derived)] = local_id
+    monkeypatch.setattr(_send, "identity_enabled_for", lambda *_: True)
+    checkouts = fail_agent_checkout(monkeypatch, "owns", PoolTimeoutError())
+    return runtime, auth, checkouts
+
+
 @pytest.mark.asyncio
 async def test_send_message_channel_root_returns_row_and_posts_one_markdown_block(
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    slack_delivery,
 ) -> None:
-    runtime = await _make_runtime(committing_sessionmaker)
-    auth = _auth()
+    runtime, auth, checkouts = slack_delivery
     with aioresponses() as m:
         _mock_public_channel_access(m)
         m.post(  # pyright: ignore[reportUnknownMemberType]
@@ -289,6 +308,10 @@ async def test_send_message_channel_root_returns_row_and_posts_one_markdown_bloc
             file_handles=None,
         )
         body = _post_body(m)
+        assert len(m.requests[_POST_KEY]) == 1
+        if auth.agent_id is not None:
+            assert checkouts == ["owns"]
+            assert "username" not in body and "icon_url" not in body
 
     assert row.ts == "1700000001.000100", "returned row must carry the posted ts"
     assert row.thread_ts is None, "a channel-root post must not carry a thread_ts"
@@ -1264,10 +1287,9 @@ async def test_send_message_malformed_composite_target_raises_format_error_no_ap
 
 @pytest.mark.asyncio
 async def test_create_thread_happy_path_posts_root_message_no_thread_ts(
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    slack_delivery,
 ) -> None:
-    runtime = await _make_runtime(committing_sessionmaker)
-    auth = _auth()
+    runtime, auth, checkouts = slack_delivery
     with aioresponses() as m:
         _mock_public_channel_access(m)
         m.post(  # pyright: ignore[reportUnknownMemberType]
@@ -1277,6 +1299,10 @@ async def test_create_thread_happy_path_posts_root_message_no_thread_ts(
             runtime, auth, channel_id="C1", content="new thread root"
         )
         body = _post_body(m)
+        assert len(m.requests[_POST_KEY]) == 1
+        if auth.agent_id is not None:
+            assert checkouts == ["owns"]
+            assert "username" not in body and "icon_url" not in body
 
     assert row.ts == "1700000010.000100", "returned row must carry the posted ts"
     assert row.text == "new thread root", "returned row's text must be the content as passed"

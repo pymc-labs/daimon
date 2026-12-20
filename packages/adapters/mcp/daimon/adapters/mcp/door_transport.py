@@ -62,6 +62,31 @@ def request_envelope(content: bytes) -> dict[str, JsonValue]:
     return _request_body(strict_json(content.decode("utf-8")))
 
 
+def _validate_json(value: object) -> None:
+    if value is None or type(value) is bool:
+        return
+    if type(value) is int:
+        str(value)
+        return
+    if type(value) is float and math.isfinite(value):
+        return
+    if type(value) is str:
+        value.encode("utf-8")
+        return
+    if type(value) is list:
+        for item in cast("list[object]", value):
+            _validate_json(item)
+        return
+    if type(value) is dict:
+        for key, item in cast("dict[object, object]", value).items():
+            if type(key) is not str:
+                raise ValueError("invalid JSON key")
+            key.encode("utf-8")
+            _validate_json(item)
+        return
+    raise ValueError("invalid JSON value")
+
+
 def _request_body(body: JsonValue) -> dict[str, JsonValue]:
     if (
         not isinstance(body, dict)
@@ -539,11 +564,13 @@ async def buffer_door_reply(
     document: Document | None,
     *,
     transport: httpx.AsyncBaseTransport | None = None,
+    sign_by: float | None = None,
 ) -> BufferedDoorReply:
     """Buffer one exchange using an authorized audience. The caller must recheck before release."""
     try:
+        _validate_json(admitted.body)
         body = _request_body(admitted.body)
-    except ValueError:
+    except (ValueError, RecursionError):
         return BufferedDoorReply(400)
     method = body["method"]
     protocol = admitted.protocol
@@ -561,6 +588,8 @@ async def buffer_door_reply(
         return BufferedDoorReply(400)
 
     try:
+        if sign_by is not None and not (asyncio.get_running_loop().time() < sign_by):
+            return BufferedDoorReply(503)
         token, audience, call_digest = signer.door_token(server, workspace, now, document)
     except ReservedAudience:
         return BufferedDoorReply(503)
@@ -568,7 +597,9 @@ async def buffer_door_reply(
         params = body["params"]
         assert isinstance(params, dict)
         params["_meta"] = {"daimon/audience": audience}
-    outbound = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode()
+    outbound = json.dumps(body, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode(
+        "utf-8"
+    )
     if len(outbound) > MAX_RESPONSE_BYTES:
         return BufferedDoorReply(413)
     trust = ssl.create_default_context()

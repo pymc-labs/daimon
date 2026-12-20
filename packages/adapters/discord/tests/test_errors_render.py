@@ -181,6 +181,21 @@ def test_error_lines_carry_no_ref() -> None:
     assert error_lines(UserFacingError("Do this.")) == ("Do this.",)
 
 
+async def test_local_agent_listing_failure_uses_our_side_copy(monkeypatch):
+    from daimon.core.defaults.ma_index import list_agents_by_tenant
+    from daimon.testing.db import fail_agent_checkout
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    error = ConnectionRefusedError()
+    checkouts = fail_agent_checkout(monkeypatch, "list", error)
+    with pytest.raises(Exception) as raised:
+        await list_agents_by_tenant(None, tenant_id=uuid.uuid4(), records=async_sessionmaker())
+
+    assert checkouts == ["list"]
+    assert "\n\n".join(error_lines(raised.value)) == OUR_SIDE
+    assert raised.value is error
+
+
 def test_the_setup_notices_use_the_approved_words() -> None:
     assert NOT_SET_UP_NOTICE == (
         "Daimon isn't set up in this channel yet.\n\nAsk an admin to run `/agent-setup`."
