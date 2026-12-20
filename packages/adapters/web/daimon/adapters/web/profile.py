@@ -128,10 +128,12 @@ class DeletePreviewOut(BaseModel):
     scope: list[str]
     held: list[str]
     kept: list[str]
+    account_id: uuid.UUID
 
 
 class DeleteBody(BaseModel):
     confirm: str
+    account_id: uuid.UUID
 
 
 def _kept(preview: PurgePreview) -> list[str]:
@@ -511,12 +513,19 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
             scope=list(delete_scope_lines("Daimon", providers)),
             held=held_lines(preview),
             kept=_kept(preview),
+            account_id=account_id,
         )
 
     @router.post("/delete")
     async def delete(body: DeleteBody, caller: Caller, response: Response) -> dict[str, bool]:  # pyright: ignore[reportUnusedFunction]
         if not runtime.settings.privacy.delete_enabled:
             raise HTTPException(status_code=403, detail=DELETE_OFF)
+        if body.account_id != caller.person.account_id:
+            raise HTTPException(
+                status_code=403,
+                detail=GONE,
+                headers={"X-Daimon-Error": "stale_delete_preview"},
+            )
         if body.confirm.strip().casefold() != caller.person.display_name.strip().casefold():
             raise HTTPException(status_code=422, detail=NAME_MISMATCH)
         async with runtime.sessionmaker() as db:
@@ -525,7 +534,7 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
             raise HTTPException(status_code=403, detail=GONE)
         await purge_account(
             sm=runtime.sessionmaker,
-            account_id=caller.person.account_id,
+            account_id=body.account_id,
             anthropic=runtime.anthropic,
             legacy_anthropic=runtime.legacy_anthropic,
             openai_project=runtime.settings.channel_openai_project,

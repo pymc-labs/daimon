@@ -1,9 +1,10 @@
 // Profile: the signed-in person's own memory, accounts, keys and deletion.
 import { http, HttpResponse, type HttpHandler } from "msw"
 
+import type { Me } from "@/lib/types"
 import type { DeletePreview, Profile } from "@/pages/Profile"
-import { wait } from "./util"
-import { me } from "./world"
+import { unauthorized, wait } from "./util"
+import { me, PEOPLE, WORKSPACES } from "./world"
 
 const ago = (h: number) => new Date(Date.now() - h * 3_600_000).toISOString()
 const ahead = (d: number) => new Date(Date.now() + d * 86_400_000).toISOString()
@@ -31,7 +32,7 @@ const state: Profile = {
   ],
 }
 
-const preview: DeletePreview = {
+const preview: Omit<DeletePreview, "account_id"> = {
   enabled: true,
   scope: [
     "This deletes Daimon's records about you and tries to delete your conversations stored at Anthropic. It tries the same at OpenAI.",
@@ -40,6 +41,16 @@ const preview: DeletePreview = {
   held: ["1 linked account", "2 routines", "saved settings", "1 saved Microsoft account", "14 saved conversations"],
   kept: ["3 conversations shared with other people"],
 }
+
+function deleteAccountId(person: Me): string {
+  const personIndex = PEOPLE.findIndex(({ id }) => id === person.id)
+  const workspaceIndex = WORKSPACES.findIndex(({ id }) => id === person.workspace.id)
+  const pair = personIndex * WORKSPACES.length + workspaceIndex + 1
+  return `00000000-0000-0000-0000-${pair.toString(16).padStart(12, "0")}`
+}
+
+const uuid = "[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}"
+const accountIdFormat = new RegExp(`^(?:${uuid}|\\{${uuid}\\}|urn:uuid:${uuid}|[0-9A-Fa-f]{32})$`)
 
 export const profileHandlers: HttpHandler[] = [
   http.get("/api/profile", async () => {
@@ -77,11 +88,35 @@ export const profileHandlers: HttpHandler[] = [
     state.keys.splice(i, 1)
     return HttpResponse.json({ ok: true })
   }),
-  http.get("/api/profile/delete", async () => { await wait(); return HttpResponse.json(preview) }),
+  http.get("/api/profile/delete", async () => {
+    await wait()
+    const person = me()
+    if (!person) return unauthorized("Sign in to continue.")
+    return HttpResponse.json({ ...preview, account_id: deleteAccountId(person) })
+  }),
   http.post("/api/profile/delete", async ({ request }) => {
     await wait(500)
-    const b = (await request.json()) as { confirm: string }
-    if (b.confirm.trim().toLowerCase() !== (me()?.name ?? "").toLowerCase()) return HttpResponse.json({ detail: "Type your name exactly to confirm." }, { status: 422 })
+    const person = me()
+    if (!person) return unauthorized("Sign in to continue.")
+    const b = (await request.json()) as { confirm: string; account_id?: unknown }
+    if (typeof b.account_id !== "string" || !accountIdFormat.test(b.account_id)) {
+      return HttpResponse.json({
+        detail: "This page is out of date. Nothing was deleted. Reload the page and try again.",
+      }, { status: 422 })
+    }
+    if (!preview.enabled) {
+      return HttpResponse.json({ detail: "Deleting your data is paused. Ask an admin." }, { status: 403 })
+    }
+    const accountId = b.account_id.replace(/^urn:uuid:|[{}-]/g, "").toLowerCase()
+    if (accountId !== deleteAccountId(person).replaceAll("-", "")) {
+      return HttpResponse.json({ detail: "That isn't here any more." }, {
+        status: 403,
+        headers: { "X-Daimon-Error": "stale_delete_preview" },
+      })
+    }
+    if (b.confirm.trim().toLowerCase() !== person.name.trim().toLowerCase()) {
+      return HttpResponse.json({ detail: "Type your name exactly to confirm." }, { status: 422 })
+    }
     return HttpResponse.json({ ok: true })
   }),
 ]

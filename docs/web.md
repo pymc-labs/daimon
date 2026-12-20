@@ -133,6 +133,12 @@ It also lists your coding keys, which you can revoke.
 `/privacy`. Type your name to confirm. An admin can pause deletion with
 `DAIMON_PRIVACY__DELETE_ENABLED=false`.
 
+The deletion preview identifies the account you reviewed. If you switch to a
+different account in another tab, the old confirmation is refused and you stay
+signed in. Check your workspace and open **Delete my data** again. Upgrade the
+web app and server together. A page left open during the upgrade may ask you to
+reload before deleting.
+
 ## Pages
 
 Agents can publish HTML pages that people open from the web app, such as dashboards and forms. See [Artifacts](artifacts.md).

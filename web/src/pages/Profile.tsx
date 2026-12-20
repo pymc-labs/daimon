@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { useState } from "react"
+import { useId, useState } from "react"
 import { toast } from "sonner"
 
 import { Ago } from "@/components/common"
@@ -11,7 +11,7 @@ import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { api } from "@/lib/api"
+import { ApiError, api } from "@/lib/api"
 import { useConfirm } from "@/lib/confirm"
 import { plural, shortDate } from "@/lib/format"
 import { useMe } from "@/lib/hooks"
@@ -27,7 +27,13 @@ export type Profile = {
   chat_accounts: { platform: string; name: string | null }[]
   keys: { id: string; agent: AgentRef | null; client: string | null; created_at: string; expires_at: string | null; bound: boolean }[]
 }
-export type DeletePreview = { enabled: boolean; scope: string[]; held: string[]; kept: string[] }
+export type DeletePreview = {
+  enabled: boolean
+  scope: string[]
+  held: string[]
+  kept: string[]
+  account_id: string
+}
 
 const KEY = ["profile"]
 
@@ -167,18 +173,48 @@ function Body({ d }: { d: Profile }) {
   )
 }
 
-function DeleteDialog({ name, onClose }: { name: string; onClose: () => void }) {
+function DeleteDialog({ name: displayName, onClose }: { name: string; onClose: () => void }) {
   const qc = useQueryClient()
+  const [name] = useState(displayName)
   const [typed, setTyped] = useState("")
-  const preview = useQuery({ queryKey: [...KEY, "delete"], queryFn: () => api.get<DeletePreview>("/api/profile/delete") })
+  const opening = useId()
+  const preview = useQuery({
+    queryKey: ["delete-preview", opening],
+    queryFn: () => api.get<DeletePreview>("/api/profile/delete"),
+    staleTime: "static",
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  })
   const erase = useMutation({
-    mutationFn: () => api.post("/api/profile/delete", { confirm: typed }),
-    onSuccess: () => { qc.clear(); location.assign("/signed-out") },
+    mutationFn: (body: { confirm: string; account_id: string }) =>
+      api.post<{ ok: true }>("/api/profile/delete", body),
+    onSuccess: () => {
+      qc.clear()
+      location.assign("/signed-out")
+    },
+    onError: (error) => {
+      if (
+        error instanceof ApiError &&
+        error.status === 403 &&
+        error.code === "stale_delete_preview"
+      ) {
+        onClose()
+        void qc.resetQueries({ queryKey: KEY, exact: true })
+        void qc.invalidateQueries({ queryKey: ["me"], exact: true })
+        toast.error(
+          "Your workspace or account changed. Nothing was deleted. " +
+          "Check your workspace and open Delete my data again.",
+        )
+        return
+      }
+      toast.error(error.message)
+    },
   })
   const p = preview.data
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-md">
         <DialogHeader><DialogTitle>Delete my data</DialogTitle></DialogHeader>
         <QueryState query={preview}>{(d) => (
           <div className="space-y-4 text-sm">
@@ -203,7 +239,20 @@ function DeleteDialog({ name, onClose }: { name: string; onClose: () => void }) 
         )}</QueryState>
         <DialogFooter>
           <Button variant="outline" onClick={onClose}>Cancel</Button>
-          <Button variant="destructive" disabled={!p?.enabled || typed.trim().toLowerCase() !== name.trim().toLowerCase() || erase.isPending} onClick={() => erase.mutate()}>Delete</Button>
+          <Button
+            variant="destructive"
+            disabled={
+              !p?.enabled ||
+              !p.account_id ||
+              typed.trim().toLowerCase() !== name.trim().toLowerCase() ||
+              erase.isPending
+            }
+            onClick={() => {
+              if (p?.enabled && p.account_id && !erase.isPending) {
+                erase.mutate({ confirm: typed, account_id: p.account_id })
+              }
+            }}
+          >Delete</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
