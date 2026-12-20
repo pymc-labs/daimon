@@ -27,7 +27,6 @@ from daimon.testing.db import (
     _require_test_dsn,  # pyright: ignore[reportPrivateUsage]
     _schema_fingerprint,  # pyright: ignore[reportPrivateUsage]
     build_test_engine,
-    sibling_nullpool_engine,
     sweep_orphan_schemas,
     truncate_all,
     wipe_schema,
@@ -442,48 +441,109 @@ async def test_truncate_all_raises_when_another_connection_holds_a_row_lock(
 @pytest.mark.parametrize("attempts", [1, 3], ids=["no-retry", "retry"])
 async def test_wipe_schema_retries_when_it_loses_a_deadlock_to_a_late_writer(
     db_engine: AsyncEngine,
+    db_committing_engine: AsyncEngine,
     db_schema: str,
     db_session: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
     attempts: int,
 ) -> None:
-    """A write an earlier test left running deadlocks with the next test's wipe.
-
-    The late writer holds FOR KEY SHARE on the second tenant (as an FK check
-    does) while the wipe, having deleted the first tenant, waits on it; the
-    writer then waits on the first tenant. Postgres aborts the wipe, the first
-    waiter to check. One attempt fails the setup (the CI flake); a retry wipes.
-    """
+    """Make the wipe lose a real deadlock, then check whether it retries."""
     import daimon.testing.db as db_module
     from sqlalchemy.exc import DBAPIError
+    from sqlalchemy.ext.asyncio import AsyncConnection
 
-    monkeypatch.setattr(db_module, "_WIPE_ATTEMPTS", attempts)
     first = await make_tenant(db_session)
     second = await make_tenant(db_session)
     await db_session.commit()
     tenants = f'"{db_schema}".tenants'
-    late = sibling_nullpool_engine(db_engine)
-    try:
-        async with late.connect() as writer:
-            await writer.execute(
-                text(f"SELECT 1 FROM {tenants} WHERE id = :id FOR KEY SHARE"), {"id": second.id}
+    started: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+    committed = asyncio.Event()
+    outcomes: list[str] = []
+
+    async def observed(conn: AsyncConnection, schema: str, *, lock_timeout: str) -> None:
+        await conn.execute(text("SET LOCAL deadlock_timeout = '25ms'"))
+        if not started.done():
+            # Only the second row remains for the real DELETE on the first attempt.
+            pid = await conn.scalar(
+                text(f"DELETE FROM {tenants} WHERE id = :id RETURNING pg_backend_pid()"),
+                {"id": first.id},
             )
-            wipe = asyncio.create_task(wipe_schema(db_engine, db_schema, lock_timeout="10s"))
-            await asyncio.sleep(0.3)  # the wipe has deleted the first tenant, waits on the second
-            await writer.execute(
-                text(f"UPDATE {tenants} SET id = id WHERE id = :id"), {"id": first.id}
+            assert isinstance(pid, int), "the first tenant was missing"
+            started.set_result(pid)
+        else:
+            await committed.wait()
+
+        try:
+            await truncate_all(conn, schema, lock_timeout=lock_timeout)
+        except DBAPIError as exc:
+            assert getattr(exc.orig, "sqlstate", None) == "40P01"
+            outcomes.append("deadlock")
+            raise
+        outcomes.append("success")
+
+    monkeypatch.setattr(db_module, "_WIPE_ATTEMPTS", attempts)
+    monkeypatch.setattr(db_module, "truncate_all", observed)
+
+    async def run_wipe() -> None:
+        if attempts == 1:
+            with pytest.raises(DBAPIError, match="deadlock") as caught:
+                await wipe_schema(db_engine, db_schema, lock_timeout="10s")
+            assert getattr(caught.value.orig, "sqlstate", None) == "40P01"
+        else:
+            await wipe_schema(db_engine, db_schema, lock_timeout="10s")
+
+    async def blocker(pid: int, expected: set[int], row: uuid.UUID) -> int:
+        try:
+            async with asyncio.timeout(5):
+                while True:
+                    pids = await db_session.scalar(
+                        text("SELECT pg_blocking_pids(:pid)"), {"pid": pid}
+                    )
+                    if pids:
+                        assert len(pids) == 1 and pids[0] in expected, (pid, row, pids, expected)
+                        return pids[0]
+                    await asyncio.sleep(0)
+        except TimeoutError:
+            pytest.fail(f"PID {pid} never waited on {expected} for tenant {row}")
+
+    async with db_committing_engine.connect() as a, db_committing_engine.connect() as b:
+        holders: dict[int, AsyncConnection] = {}
+        for conn in (a, b):
+            pid = await conn.scalar(
+                text(f"SELECT pg_backend_pid() FROM {tenants} WHERE id = :id FOR KEY SHARE"),
+                {"id": second.id},
             )
+            assert isinstance(pid, int), "the second tenant was missing"
+            holders[pid] = conn
+        assert len(holders) == 2
+
+        async with asyncio.timeout(8), asyncio.TaskGroup() as group:
+            group.create_task(run_wipe())
+            wipe_pid = await started
+
+            # PostgreSQL waits on one holder at a time. Let the other one write.
+            gate_pid = await blocker(wipe_pid, set(holders), second.id)
+            gate = holders.pop(gate_pid)
+            writer_pid, writer = holders.popitem()
+            await writer.execute(text("SET LOCAL deadlock_timeout = '10s'"))
+            update = group.create_task(
+                writer.execute(
+                    text(f"UPDATE {tenants} SET id = id WHERE id = :id RETURNING id"),
+                    {"id": first.id},
+                )
+            )
+            await blocker(writer_pid, {wipe_pid}, first.id)
+
+            # The wipe now starts a new wait on the writer with the cycle complete.
+            await gate.rollback()
+            assert (await update).scalar_one() == first.id
             await writer.commit()
-            if attempts == 1:
-                with pytest.raises(DBAPIError, match="deadlock"):
-                    await wipe
-                return
-            await wipe
-    finally:
-        await late.dispose()
+            committed.set()
+
+    assert outcomes == (["deadlock"] if attempts == 1 else ["deadlock", "success"])
     async with db_engine.connect() as fresh:
-        count = (await fresh.execute(text(f"SELECT count(*) FROM {tenants}"))).scalar_one()
-    assert count == 0
+        count = await fresh.scalar(text(f"SELECT count(*) FROM {tenants}"))
+    assert count == (2 if attempts == 1 else 0)
 
 
 async def test_sweep_orphan_schemas_drops_dead_pid_and_keeps_live_pid(
