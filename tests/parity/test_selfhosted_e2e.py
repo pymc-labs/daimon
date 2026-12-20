@@ -228,13 +228,9 @@ async def test_a_message_sent_while_a_reply_runs_reaches_the_loop_once(
     async with asyncio.timeout(60), asyncio.TaskGroup() as tasks:
         running = tasks.create_task(e2e.reply("Start", lifecycle=ObserveStart()))
         waiting = tasks.create_task(ready.wait())
-        await asyncio.wait(
-            (running, waiting), return_when=asyncio.FIRST_COMPLETED
-        )
+        await asyncio.wait((running, waiting), return_when=asyncio.FIRST_COMPLETED)
         if running.done():
-            pytest.fail(
-                f"Reply ended before steering: {running.result().outcome.state.error!r}"
-            )
+            pytest.fail(f"Reply ended before steering: {running.result().outcome.state.error!r}")
 
         files = load if with_file else None
         assert await steering.offer(e2e.steering, PERSON, "Also this", "m2", files)
