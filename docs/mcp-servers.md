@@ -100,9 +100,10 @@ sandbox.
    server's own URL, with no token. Daimon forwards each request with an
    `Authorization: Bearer <EdDSA JWT>` valid for two minutes.
 
-A `door` entry reserves the receiver's exact name. Its `tools` list declares
-tool names and kinds. The permissions take `true` or `false` and default to
-`false`. Declaring them alone enables no requests.
+A `door` entry reserves the receiver's exact name. `tools` lists tool names
+and kinds. Permissions accept `true` or `false` (the default).
+Enabling `erasure` records applicable deletion requests.
+Neither `personal_claims` nor `private_answers` alone authorizes a read.
 
 | Permission | What it covers | Effect on receiver credentials when changed |
 | --- | --- | --- |
