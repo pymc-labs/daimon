@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -43,29 +45,46 @@ SAMPLED = datetime(2026, 1, 1, tzinfo=UTC)
 ROLES = (("10",), (), ())
 
 
-async def test_frozen_then_dead_worker_leaves_gateway_work_and_release_unchanged():
+# Each batch runs in its own child interpreter, first its discard baseline, so every
+# child stays within its exit guard and the permanent stall still tests normal exit.
+BATCHES = {
+    "classification": ("discard", "recoverable", "fatal", "permanent"),
+    "renewal": ("discard", "checkout", "submission", "cleanup"),
+    "replacement": ("replacement_discard", "validation", "comparison"),
+}
+
+
+@pytest.mark.parametrize("batch", list(BATCHES))
+async def test_frozen_then_dead_worker_leaves_gateway_work_and_release_unchanged(batch):
     root = Path(__file__).resolve().parents[4]
-    child = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-m",
-        "pytest",
-        "-q",
-        "-s",
-        "-n0",
-        "-p",
-        "no:cacheprovider",
-        "tests/simulated/signed_worker_case.py::test_signed_worker_case",
-        cwd=root,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
-    )
-    try:
-        async with asyncio.timeout(55):
-            output, _ = await child.communicate()
-    except TimeoutError:
-        child.kill()
-        await child.communicate()
-        pytest.fail("the simulator did not exit normally with its blocked daemon")
+    modes = BATCHES[batch]
+    # The children take the database-wide gateway key, so batches never overlap.
+    with (Path(tempfile.gettempdir()) / "daimon-signed-worker-case.lock").open("a") as lock:
+        await asyncio.to_thread(fcntl.flock, lock, fcntl.LOCK_EX)
+        child = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-s",
+            "-n0",
+            "-p",
+            "no:cacheprovider",
+            *(
+                f"tests/simulated/signed_worker_case.py::test_signed_worker_case[{mode}]"
+                for mode in modes
+            ),
+            cwd=root,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        try:
+            async with asyncio.timeout(55):
+                output, _ = await child.communicate()
+        except TimeoutError:
+            child.kill()
+            await child.communicate()
+            pytest.fail("the simulator did not exit normally with its blocked daemon")
 
     lines = output.decode().splitlines()
     assert child.returncode == 0, (
@@ -77,7 +96,7 @@ async def test_frozen_then_dead_worker_leaves_gateway_work_and_release_unchanged
         for line in lines
         if "SIGNED_WORKER_CASE " in line
     ]
-    assert [item["mode"] for item in results] == ["discard", "recoverable", "fatal", "permanent"], (
+    assert [item["mode"] for item in results] == list(modes), (
         "each child case actually reached its final assertion and clean shutdown"
     )
     baseline, *active = results

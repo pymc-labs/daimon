@@ -60,6 +60,14 @@ CATEGORY = 4102
 ROLE = "4110"
 VIEW_HISTORY = (1 << 10) | (1 << 16)
 HELLO = '{"op":10,"d":{"heartbeat_interval":45000}}'
+# Each active mode freezes the worker at one phase; the two discard modes are the
+# ordinary baselines for the plain script and the one with a replacement scan.
+DISCARD = {"discard", "replacement_discard"}
+PHASE = {"recoverable": "classification", "fatal": "classification", "permanent": "classification"}
+RENEWAL = {"checkout", "submission", "cleanup"}
+REPLACEMENT = {"replacement_discard", "validation", "comparison"}
+RECOVERABLE = {"recoverable", "validation", "comparison", *RENEWAL}
+HOLDS_CHECKOUT = {"checkout", "submission", "cleanup", "comparison"}
 
 
 def _role(role_id: str, permissions: int, position: int = 0):
@@ -330,7 +338,21 @@ def _observe_publication(monkeypatch, bot, observer):
     return results
 
 
-@pytest.mark.parametrize("mode", ["discard", "recoverable", "fatal", "permanent"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "discard",
+        "recoverable",
+        "fatal",
+        "permanent",
+        "checkout",
+        "submission",
+        "cleanup",
+        "replacement_discard",
+        "validation",
+        "comparison",
+    ],
+)
 async def test_signed_worker_case(
     mode, db_preflight, db_schema, db_clean, db_committing_engine, db_nullpool_engine, monkeypatch
 ):
@@ -339,14 +361,15 @@ async def test_signed_worker_case(
     owner_key = randbits(62)
     observer = (
         SignedObservationHandle()
-        if mode == "discard"
+        if mode in DISCARD
         else ActiveHandle(owner_key, clock=Clock(), guilds=(GUILD,))
     )
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     primary = PrimaryClock(db_schema, db_nullpool_engine)
     lost, heartbeat = asyncio.Event(), asyncio.Event()
     entered, ready, changed, idle = (asyncio.Event() for _ in range(4))
-    freeze, resume = threading.Event(), threading.Event()
+    freeze, resume, renewing = threading.Event(), threading.Event(), threading.Event()
+    phase = PHASE.get(mode, mode)
     loop = asyncio.get_running_loop()
     daemon = None
     leave_stalled = False
@@ -357,6 +380,7 @@ async def test_signed_worker_case(
     signed_sql = []
     signed_checkouts = 0
     peak = 0
+    renewed_at = []
 
     async def probe_sleep(delay):
         assert delay == 0, "only the controlled ownership heartbeat may wait"
@@ -371,8 +395,9 @@ async def test_signed_worker_case(
     monkeypatch.setattr(KeepAliveHandler, "start", lambda self: None)
     classify = signed_proof.classify_frame
 
-    def classify_then_freeze(frame, projections):
-        if freeze.is_set():
+    def hold(name):
+        # Runs on the daemon: blocking here stops its whole loop at this phase.
+        if phase == name and freeze.is_set():
             freeze.clear()
             loop.call_soon_threadsafe(entered.set)
             if mode == "permanent":
@@ -380,9 +405,54 @@ async def test_signed_worker_case(
             assert resume.wait(10), "the gateway releases this recoverable test barrier"
             if mode == "fatal":
                 raise ProbeDeath
+
+    def classify_then_freeze(frame, projections):
+        hold("classification")
         return classify(frame, projections)
 
+    validate = signed_proof.validate_rest_payloads
+
+    def validate_then_freeze(guild_id, **payloads):
+        hold("validation")
+        return validate(guild_id, **payloads)
+
+    raw_facts_in = signed_proof.raw_facts_in
+
+    async def compare_then_freeze(session, tenant_id):
+        stored = await raw_facts_in(session, tenant_id)
+        hold("comparison")
+        return stored
+
+    renew = signed_proof.renew
+
+    async def submit_then_freeze(session, **kwargs):
+        renewed_at.append(kwargs["confirmed_at"])
+        result = await renew(session, **kwargs)
+        hold("submission")
+        return result
+
+    renewal = signed_proof.SignedProof._renew
+
+    async def observe_renewal(driver, *args):
+        renewing.set()
+        try:
+            return await renewal(driver, *args)
+        finally:
+            renewing.clear()
+
+    cleanup = signed_proof.SignedProof._exit
+
+    async def clean_up_then_freeze(stack, error):
+        if renewing.is_set():
+            hold("cleanup")
+        return await cleanup(stack, error)
+
     monkeypatch.setattr(signed_proof, "classify_frame", classify_then_freeze)
+    monkeypatch.setattr(signed_proof, "validate_rest_payloads", validate_then_freeze)
+    monkeypatch.setattr(signed_proof, "raw_facts_in", compare_then_freeze)
+    monkeypatch.setattr(signed_proof, "renew", submit_then_freeze)
+    monkeypatch.setattr(signed_proof.SignedProof, "_renew", observe_renewal)
+    monkeypatch.setattr(signed_proof.SignedProof, "_exit", staticmethod(clean_up_then_freeze))
     maintain = signed_proof.SignedProof._maintain
 
     async def observe_idle(driver):
@@ -443,6 +513,8 @@ async def test_signed_worker_case(
             nonlocal signed_checkouts, peak
             signed_checkouts += 1
             peak = max(peak, signed_checkouts)
+            if renewing.is_set():
+                hold("checkout")
 
         @event.listens_for(engine.sync_engine, "checkin")
         def checkin(*args):
@@ -613,6 +685,25 @@ async def test_signed_worker_case(
                     elif mode == "fatal":
                         monkeypatch.setattr(worker, "SIGNED_FRAME_BYTES", 512)
                     freeze.set()
+                    if mode in RENEWAL:
+                        # The next renewal of the acknowledged proof freezes.
+                        observer.clock.now = 8.0
+                        observer._emit_report()
+                        # Each tick stays within the worker's service gap.
+                        async with asyncio.timeout(3):
+                            while observer.inbox.worker_at != 8.0:
+                                await asyncio.sleep(worker.SIGNED_IDLE_S)
+                        await primary.set(started + timedelta(seconds=10))
+                        observer.clock.now = 10.0
+                        observer._emit_report()
+
+                if mode in REPLACEMENT:
+                    operation = "replacement scan"
+                    assert await sync.reconcile(guild), "a replacement scan publishes"
+                    await sync.settle()
+                if mode in RENEWAL | REPLACEMENT - DISCARD:
+                    async with asyncio.timeout(3):
+                        await entered.wait()
 
                 operation = "revocation"
                 await d.dispatch_frame(
@@ -621,7 +712,7 @@ async def test_signed_worker_case(
                     "GUILD_ROLE_UPDATE",
                     {"guild_id": str(GUILD), "role": _role(ROLE, VIEW_HISTORY | 32, 1)},
                 )
-                if daemon is not None:
+                if phase == "classification":
                     async with asyncio.timeout(3):
                         await entered.wait()
                 operation = "message while stalled"
@@ -653,27 +744,35 @@ async def test_signed_worker_case(
                     observer.clock.now = 30.0
                     observer._emit_report()
                     held = await evidence()
-                    assert (
-                        held is not None
-                        and initial is not None
-                        and held.confirmed_at == initial.confirmed_at
-                    )
-                    assert held.confirmed_at + timedelta(seconds=20) < started + timedelta(
-                        seconds=30
-                    )
-                    assert signed_checkouts == 0, (
-                        "the classification stall holds no worker checkout"
+                    assert held is not None and initial is not None
+                    if mode in REPLACEMENT and held.confirmed_at is None:
+                        assert held.certification == initial.certification, (
+                            "the replacement retires only the preceding proof"
+                        )
+                    else:
+                        assert held.confirmed_at == initial.confirmed_at, (
+                            "no confirmation from the frozen interval"
+                        )
+                        assert held.confirmed_at + timedelta(seconds=20) < started + timedelta(
+                            seconds=30
+                        )
+                    assert signed_checkouts == (mode in HOLDS_CHECKOUT), (
+                        "the frozen phase holds at most its own worker checkout"
                     )
                     if mode == "fatal":
                         resume.set()
                         await wait_thread(daemon)
                         assert daemon.failed, "the real runner reached terminal failure"
-                    if mode == "recoverable":
+                    if mode in RECOVERABLE:
                         ready.clear()
                         resume.set()
                         tombstone = await withdrawn()
                         assert tombstone.certification == initial.certification, (
                             "the released worker withdraws the crossed certification"
+                        )
+                        frozen_at = started + timedelta(seconds=10 if mode in RENEWAL else 5)
+                        assert max(renewed_at) <= frozen_at, (
+                            "no renewal is submitted beyond the frozen timestamp"
                         )
                         async with asyncio.timeout(3):
                             await ready.wait()
@@ -685,7 +784,7 @@ async def test_signed_worker_case(
                 operation = "repair after failure"
                 assert await sync.reconcile(guild), "ordinary repair still commits after failure"
                 await sync.settle()
-                if mode == "recoverable":
+                if mode in RECOVERABLE:
                     assert initial is not None
                     recovered = await confirmation()
                     assert recovered.certification > initial.certification, (
