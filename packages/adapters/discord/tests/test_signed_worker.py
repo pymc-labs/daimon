@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import socket
-import subprocess
 import sys
 import threading
+from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,13 +21,16 @@ from daimon.adapters.discord.signed_events import (
     ScanTicket,
     SignedObservationHandle,
 )
+from daimon.testing import db as testing_db
 from daimon.testing.db import build_test_engine, require_owned_sessionmaker
+from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from sqlalchemy import event, make_url, text
 
 from .signed_support import (
     BOT,
     FRAME,
     GUILD,
+    HANG_S,
     OWNER,
     ActiveHandle,
     Clock,
@@ -40,6 +44,173 @@ from .signed_support import (
 TENANT = tenant_of(GUILD)
 SAMPLED = datetime(2026, 1, 1, tzinfo=UTC)
 ROLES = (("10",), (), ())
+MODES = (
+    "recoverable",
+    "fatal",
+    "permanent",
+    "checkout",
+    "submission",
+    "cleanup",
+    "validation",
+    "comparison",
+)
+
+
+@pytest.fixture(scope="module")
+def discard_runs():
+    return {}
+
+
+EXIT_READY = "SIGNED_WORKER_EXIT_READY"
+SUMMARY = "SIGNED_WORKER_CASE "
+
+
+async def child_result(arguments, marker, *, startup_guard):
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader(limit=1024 * 1024)
+    exited = asyncio.Event()
+    lines = []
+
+    class Capture(asyncio.SubprocessProtocol):
+        def pipe_data_received(self, fd, data):
+            reader.feed_data(data)
+
+        def pipe_connection_lost(self, fd, exc):
+            if fd == 1:
+                if exc is None:
+                    reader.feed_eof()
+                else:
+                    reader.set_exception(exc)
+
+        def process_exited(self):
+            exited.set()
+
+    child, _ = await loop.subprocess_exec(
+        Capture,
+        sys.executable,
+        "-u",
+        *arguments,
+        cwd=Path(__file__).resolve().parents[4],
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+    stage = "script completion"
+    try:
+        async with asyncio.timeout(startup_guard):
+            while raw := await reader.readline():
+                line = raw.decode(errors="replace").rstrip("\r\n")
+                lines.append(line)
+                if marker == EXIT_READY and line.startswith(SUMMARY):
+                    stage = "pytest teardown"
+                if line == marker:
+                    break
+            else:
+                pytest.fail(f"missing {marker!r}\n" + "\n".join(lines[-30:]))
+
+        stage = "normal interpreter exit"
+        async with asyncio.timeout(15):
+            await exited.wait()
+
+        stage = "output drain"
+        async with asyncio.timeout(HANG_S):
+            lines.extend((await reader.read()).decode(errors="replace").splitlines())
+
+        assert child.get_returncode() == 0, "\n".join(lines[-30:])
+        assert lines.count(marker) == 1
+        return lines
+    except TimeoutError:
+        evidence = [line for line in lines[:-15] if line.startswith(SUMMARY)]
+        pytest.fail(f"child hung during {stage}\n" + "\n".join(evidence + lines[-15:]))
+    finally:
+        try:
+            if child.get_returncode() is None:
+                with suppress(ProcessLookupError):
+                    child.kill()
+                async with asyncio.timeout(HANG_S):
+                    await exited.wait()
+        finally:
+            child.close()
+
+
+async def permanent_case():
+    node = "tests/simulated/signed_worker_case.py::test_signed_worker_case[permanent]"
+    launcher = (
+        "import sys, pytest\n"
+        "status = pytest.main(sys.argv[1:])\n"
+        "if status == pytest.ExitCode.OK:\n"
+        "    print('\\nSIGNED_WORKER_EXIT_READY', flush=True)\n"
+        "raise SystemExit(status)\n"
+    )
+    lines = await child_result(
+        (
+            "-c",
+            launcher,
+            "-q",
+            "-s",
+            "-n0",
+            "-p",
+            "no:cacheprovider",
+            node,
+        ),
+        EXIT_READY,
+        startup_guard=150,
+    )
+    results = [json.loads(line.removeprefix(SUMMARY)) for line in lines if line.startswith(SUMMARY)]
+    assert len(results) == 1
+    assert results[0]["mode"] == "permanent"
+    assert next(i for i, line in enumerate(lines) if line.startswith(SUMMARY)) < lines.index(
+        EXIT_READY
+    )
+    return results[0]
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_frozen_then_dead_worker_leaves_gateway_work_and_release_unchanged(
+    mode,
+    db_preflight,
+    db_schema,
+    db_clean,
+    db_engine,
+    db_committing_engine,
+    db_nullpool_engine,
+    discard_runs,
+):
+    # Match pytest's package name for tests/simulated, even with core's tests installed.
+    with pytest.MonkeyPatch.context() as path:
+        path.syspath_prepend(str(Path(__file__).resolve().parents[4] / "tests"))
+        from simulated.signed_worker_case import run_case
+
+    async def run(selected):
+        with pytest.MonkeyPatch.context() as patch:
+            return await run_case(
+                selected,
+                db_preflight,
+                db_schema,
+                db_committing_engine,
+                db_nullpool_engine,
+                patch,
+            )
+
+    baseline_mode = "replacement_discard" if mode in {"validation", "comparison"} else "discard"
+    key = db_schema, baseline_mode
+    if key not in discard_runs:
+        discard_runs[key] = await run(baseline_mode)
+        await testing_db._drain_background_tasks()
+        await testing_db.wipe_schema(db_engine, db_schema)
+        testing_db.FEATURE_CACHE.clear()
+
+    baseline = discard_runs[key]
+    result = await permanent_case() if mode == "permanent" else await run(mode)
+
+    assert baseline["mode"] == baseline_mode
+    assert result["mode"] == mode
+    for field in ("http", "ordinary", "owner_sql", "answers", "publications"):
+        assert result[field] == baseline[field], (
+            f"ordinary {field} matches the discard run during {mode}"
+        )
+    assert result["peak"] == 1, "the active proof runner uses one signed checkout at a time"
+    assert result["signed_statements"] > 0, "the acceptance case runs the real proof store"
 
 
 def offered(*, guild=GUILD, certification=1, sampled_at=0.0, socket_epoch=1, **binding):
@@ -87,7 +258,7 @@ async def active():
     bot, ws, parsed = await connect(handle)
     callbacks = GatewayCallbacks()
     handle.ownership_restored()
-    inbox = handle.bind(callbacks)
+    inbox = handle.bind(callbacks, periodic=True)
     try:
         yield handle, inbox, clock, callbacks, bot, ws, parsed
     finally:
@@ -104,7 +275,7 @@ def config(db_preflight):
 def factory(db_schema):
     def build(config, timeout_s):
         engine = build_test_engine(
-            config.url, db_schema, pool_size=1, max_overflow=3, pool_timeout=timeout_s
+            config.url, db_schema, pool_size=1, max_overflow=3, pool_timeout=HANG_S
         )
         require_owned_sessionmaker(engine)
         return engine
@@ -229,7 +400,7 @@ async def test_hostname_and_blocked_resolution_do_not_hold_process_exit(
         # Shared CI requires a schema registered by the fixture builder.
         if make_url(config.url).database == "daimon_test":
             return factory(config, timeout)
-        engine = worker.worker_engine(config, timeout)
+        engine = worker.worker_engine(config, HANG_S)
         require_owned_sessionmaker(engine)
         return engine
 
@@ -243,21 +414,16 @@ async def test_hostname_and_blocked_resolution_do_not_hold_process_exit(
     assert probe.executor_rejected, "the loop rejects executor submission"
     handle.stop()
 
-    result = await asyncio.to_thread(
-        subprocess.run,
-        [
-            sys.executable,
+    lines = await child_result(
+        (
             "-m",
             "packages.adapters.discord.tests.test_signed_worker",
             "blocked-resolution",
-        ],
-        capture_output=True,
-        cwd=Path(__file__).resolve().parents[4],
-        text=True,
-        timeout=8,
-        check=False,
+        ),
+        "gateway exited",
+        startup_guard=90,
     )
-    assert (result.returncode, result.stdout.splitlines()[-1:]) == (0, ["gateway exited"]), (
+    assert lines[-1:] == ["gateway exited"], (
         "the resolver barrier was reached and normal process exit did not join the daemon"
     )
 
@@ -289,13 +455,12 @@ async def _blocked_resolution_child():
         runner=resolve,
     )
     daemon.start()
-    assert await asyncio.to_thread(entered.wait, 1), "worker entered resolver"
+    assert await asyncio.to_thread(entered.wait, HANG_S), "worker entered resolver"
     await ws.received_message(FRAME)
     handle.stop()
     daemon.stop()
     await bot.close()
     assert parsed == [2] and not daemon.exited, "gateway closed with the resolver still blocked"
-    print("gateway exited", flush=True)
 
 
 @pytest.mark.parametrize("phase", ["classify", "death", "checkin"])
@@ -313,7 +478,9 @@ async def test_probe_freeze_death_and_cleanup_leave_gateway_running(phase, activ
     daemon = ObservedWorker(config, inbox, runner=probe, engine_factory=build)
     daemon.start()
     try:
-        assert await asyncio.to_thread(probe.entered.wait, 2), "worker reached the selected barrier"
+        assert await asyncio.to_thread(probe.entered.wait, HANG_S), (
+            "worker reached the selected barrier"
+        )
         await ws.received_message(FRAME)
         assert parsed == [2, 2], "the SDK keeps processing while the worker is blocked"
         assert not daemon.exited, "worker is still at the barrier"
@@ -493,7 +660,7 @@ async def test_head_ahead_of_enqueue_cannot_confirm(active, monkeypatch):
 
 @pytest.mark.parametrize(
     ("failure", "failed_request", "retry", "coalesced", "applied"),
-    [("wake", 1, 2, 3, 3), ("rearm", 0, 1, 2, 4)],
+    [("wake", 1, 2, 3, 3), ("rearm", 0, 1, 2, 5)],
 )
 async def test_post_clock_report_is_numbered_and_fresh(
     active, failure, failed_request, retry, coalesced, applied
@@ -517,6 +684,10 @@ async def test_post_clock_report_is_numbered_and_fresh(
         assert not probe.report_received(inbox, 1), (
             "empty FIFO does not acknowledge the failed wake"
         )
+        handle._emit_report()
+        probe.drain(inbox)
+        assert probe.report_received(inbox, failed_request), "the failed request echo was applied"
+        assert_transfers_refused()
     else:
         callbacks.fail_rearm = True
         callbacks.periodic.pop().cancel()
@@ -533,9 +704,9 @@ async def test_post_clock_report_is_numbered_and_fresh(
     callbacks.service()
     assert_transfers_refused()
     probe.drain(inbox)
-    assert probe.processed == applied and probe.report_received(inbox, coalesced), (
-        "current echo applied"
-    )
+    assert probe.processed == applied + (failure == "wake") and probe.report_received(
+        inbox, coalesced
+    ), "current echo applied"
     assert handle.take_ready_allocation(GUILD, TENANT) is not None, "applied service reopens takes"
     assert inbox.reserve_scan(scan), "applied service reopens reservations"
     assert len(callbacks.periodic) == (1 if failure == "wake" else 0), (
@@ -651,7 +822,9 @@ async def test_stop_wins_with_full_inbox_and_stalled_cleanup(
     daemon = ObservedWorker(config, inbox, runner=probe, engine_factory=build)
     daemon.start()
     try:
-        assert await asyncio.to_thread(probe.entered.wait, 2), "worker reached the selected barrier"
+        assert await asyncio.to_thread(probe.entered.wait, HANG_S), (
+            "worker reached the selected barrier"
+        )
         if phase == "disposal":
             assert not handle.stopped and not daemon.exited, (
                 "cleanup has begun before explicit stop"
@@ -802,3 +975,4 @@ async def test_take_refuses_mismatched_owner_bot_or_socket(active, binding):
 
 if __name__ == "__main__" and sys.argv[1:] == ["blocked-resolution"]:
     asyncio.run(_blocked_resolution_child())
+    print("gateway exited", flush=True)

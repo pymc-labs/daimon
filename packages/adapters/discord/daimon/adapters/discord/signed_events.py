@@ -1678,7 +1678,7 @@ def _is_webhook_author(node: _Node) -> bool:
     )
 
 
-def _user(node: _Node, projection: CertifiedProjection | None) -> Decision:
+def _user(node: _Node, guild: int | None, projection: CertifiedProjection | None) -> Decision:
     parent = node.parent
     user_id, bot = _profile(node.data, presence=node.context == "presence")
     _require(node.index is None or user_id == node.index)
@@ -1708,13 +1708,15 @@ def _user(node: _Node, projection: CertifiedProjection | None) -> Decision:
             return "no"
     if node.field == "mentions" and "member" in node.data:
         return "no"
-    return _compare_profile(user_id, bot, projection)
+    return "no" if guild is None else _compare_profile(user_id, bot, projection)
 
 
 def _compare_profile(
     user_id: str, bot: bool | None, projection: CertifiedProjection | None
 ) -> Decision:
-    if projection is not None and bot is not None:
+    if bot is not None:
+        if projection is None:
+            return "unknown"
         old = projection.members.get(user_id)
         if (old is not None and old[0] != bot) or (user_id == projection.bot_user_id and not bot):
             return "unknown"
@@ -2656,7 +2658,7 @@ def _judge(
         case "channel":
             return _channel(node, guild, projection)
         case "user" | "embed_author_user":
-            return _user(node, projection)
+            return _user(node, guild, projection)
         case "chunk":
             return _chunk(data, projection)
         case "thread_sync":

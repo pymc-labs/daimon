@@ -8192,6 +8192,10 @@ _MEMBER_CASES = [
     ("no-projection-role", "GUILD_ROLE_UPDATE", {"role": R4}, U),
     ("no-projection-room", CHANNEL, C6, U),
     ("no-projection-thread", THREAD, T10, U),
+    ("no-projection-explicit-bot", PRESENCE, {"user": {"id": "99", "bot": True}}, U),
+    ("no-projection-explicit-human", PRESENCE, {"user": {"id": "99", "bot": False}}, U),
+    ("no-projection-partial-profile", PRESENCE, {"user": {"id": "99"}}, N),
+    ("no-projection-unban-profile", "GUILD_BAN_REMOVE", {"user": {"id": "99", "bot": True}}, U),
     ("full-flags-GUILD_MEMBER_ADD", "GUILD_MEMBER_ADD", _MEMBER, Y),
     ("full-flags-GUILD_MEMBER_UPDATE", MEMBER, _MEMBER, N),
     ("full-flags-GUILD_MEMBERS_CHUNK", "GUILD_MEMBERS_CHUNK", {**CHUNK, "members": [_MEMBER]}, N),
@@ -8281,6 +8285,12 @@ for _owner, (_name, _payload, _path) in _PARTIAL_MEMBER_OWNERS.items():
 )
 def test_member_profile_and_inventory_comparisons(name, payload, expected, projections):
     _assert_effect(name, payload, expected, projections=projections)
+
+
+def test_unprojected_guild_profile_requires_evidence():
+    user = {"id": "99", "username": "example", "discriminator": "0", "avatar": None}
+    _assert_effect(MESSAGE, {**D, "author": user}, U, projections={})
+    _assert_effect(MESSAGE, {**D, "author": user}, GN, guild=None, projections={})
 
 
 _CHANNEL_CASES = [

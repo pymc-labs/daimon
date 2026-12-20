@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from secrets import randbits
 from uuid import UUID
@@ -21,11 +21,12 @@ from daimon.core.stores.discord_signed_evidence import (
 )
 from daimon.core.stores.workspace_members import replace_members, upsert_member
 from daimon.testing.factories import make_tenant
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 _DIGEST = bytes.fromhex("01" * 32)
+type _Checkpoint = Callable[[str, datetime | None], Awaitable[None]]
 
 
 def _at(seconds: int) -> datetime:
@@ -108,7 +109,11 @@ async def _sample(
 
 
 async def _grant(
-    session: AsyncSession, authority: tuple[UUID, int], basis: CertificationSample, seconds: int = 2
+    session: AsyncSession,
+    authority: tuple[UUID, int],
+    basis: CertificationSample,
+    seconds: int = 2,
+    **options: _Checkpoint,
 ) -> EvidenceRefusal | None:
     tenant_id, owner = authority
     return await grant(
@@ -121,11 +126,16 @@ async def _grant(
         contents_sha256=_DIGEST,
         scan_facts=ScanFacts({"20": "100"}, ()),
         confirmed_at=_at(seconds),
+        **options,
     )
 
 
 async def _renew(
-    session: AsyncSession, authority: tuple[UUID, int], certification: int, seconds: int
+    session: AsyncSession,
+    authority: tuple[UUID, int],
+    certification: int,
+    seconds: int,
+    **options: _Checkpoint,
 ) -> EvidenceRefusal | None:
     tenant_id, owner = authority
     return await renew(
@@ -135,6 +145,7 @@ async def _renew(
         generation=1,
         owner_key=owner,
         confirmed_at=_at(seconds),
+        **options,
     )
 
 
@@ -454,3 +465,224 @@ async def test_mirror_matches_the_complete_human_roster(
         assert await mirror_matches(session, tenant.id, members) is (defect is None), (
             "the entire synchronized mirror must agree, including users outside any subset"
         )
+
+
+async def _checkpoint_operation(session, authority, basis, operation, **options):
+    if operation == "sample":
+        return await sample(session, owner_key=authority[1], **options)
+    if operation == "grant":
+        return await _grant(session, authority, basis, 5, **options)
+    return await _renew(session, authority, basis.certification, 5, **options)
+
+
+@pytest.mark.parametrize(
+    ("operation", "expected", "statement_count"),
+    [
+        ("sample", [("sample_clock", _at(5), 1), ("owner", None, 2)], 3),
+        ("grant", [("write", None, 1)], 2),
+        ("renew", [("owner", None, 1), ("write", None, 2)], 3),
+    ],
+)
+async def test_checkpoint_order_and_unchanged_default_sql(
+    sessions, authority, operation, expected, statement_count
+):
+    basis = await _sample(sessions, authority[1])
+    statements = []
+    checkpoints = []
+
+    def record(conn, cursor, statement, params, context, executemany):
+        statements.append((statement, params))
+
+    async def checkpoint(stage, value):
+        checkpoints.append((stage, value, len(statements)))
+
+    async def attempt(**options):
+        async with sessions() as session:
+            await _clock(session, 5)
+            if operation == "renew":
+                assert await _grant(session, authority, basis, 2) is None, "seed the proof"
+            conn = await session.connection()
+            event.listen(conn.sync_connection, "before_cursor_execute", record)
+            try:
+                return await _checkpoint_operation(session, authority, basis, operation, **options)
+            finally:
+                event.remove(conn.sync_connection, "before_cursor_execute", record)
+
+    default_result = await attempt()
+    default_statements = statements.copy()
+    statements.clear()
+    result = await attempt(checkpoint=checkpoint)
+
+    assert checkpoints == expected, "callbacks follow the corresponding completed statements"
+    assert statements == default_statements, "the optional callbacks preserve SQL and binds"
+    assert len(statements) == statement_count, "the store keeps its successful SQL budget"
+    if operation == "sample":
+        assert isinstance(result, CertificationSample) and isinstance(
+            default_result, CertificationSample
+        )
+        assert result.scan_started_at == default_result.scan_started_at == _at(5)
+    else:
+        assert default_result is result is None, "both callers achieve the same positive outcome"
+
+
+class ObservationCrossed(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("operation", "stop_stage", "statement_count"),
+    [
+        ("sample", "sample_clock", 1),
+        ("sample", "owner", 2),
+        ("grant", "write", 1),
+        ("renew", "owner", 1),
+        ("renew", "write", 2),
+    ],
+)
+async def test_checkpoint_failure_prevents_positive_statement(
+    sessions, authority, operation, stop_stage, statement_count
+):
+    basis = await _sample(sessions, authority[1])
+    statements = []
+
+    def record(conn, cursor, statement, params, context, executemany):
+        statements.append(statement)
+
+    async def checkpoint(stage, value):
+        if stage == stop_stage:
+            raise ObservationCrossed
+
+    error = None
+    try:
+        async with sessions.begin() as session:
+            await _clock(session, 5)
+            if operation == "renew":
+                assert await _grant(session, authority, basis, 2) is None, "seed the proof"
+            conn = await session.connection()
+            event.listen(conn.sync_connection, "before_cursor_execute", record)
+            try:
+                await _checkpoint_operation(
+                    session, authority, basis, operation, checkpoint=checkpoint
+                )
+            finally:
+                event.remove(conn.sync_connection, "before_cursor_execute", record)
+    except ObservationCrossed as caught:
+        error = caught
+
+    assert len(statements) == statement_count, "no SQL follows the crossed checkpoint"
+    assert isinstance(error, ObservationCrossed), "the caller receives the observation failure"
+
+
+async def test_renew_checks_observation_after_waiting_for_row(sessions, authority):
+    tenant_id, owner = authority
+    basis = await _sample(sessions, owner)
+    async with sessions.begin() as session:
+        await _clock(session, 2)
+        assert await _grant(session, authority, basis) is None, "seed the renewable row"
+
+    entered_row_lock = asyncio.Event()
+    crossed = asyncio.Event()
+    checkpoints = []
+
+    def record(conn, cursor, statement, params, context, executemany):
+        if "FOR UPDATE" in statement:
+            entered_row_lock.set()
+
+    async def checkpoint(stage, value):
+        checkpoints.append(stage)
+        if crossed.is_set():
+            raise ObservationCrossed
+
+    async def attempt():
+        try:
+            async with sessions.begin() as session:
+                await _clock(session, 5)
+                conn = await session.connection()
+                event.listen(conn.sync_connection, "before_cursor_execute", record)
+                try:
+                    await _renew(session, authority, basis.certification, 5, checkpoint=checkpoint)
+                finally:
+                    event.remove(conn.sync_connection, "before_cursor_execute", record)
+        except ObservationCrossed:
+            return
+
+    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks, sessions.begin() as holding:
+        await holding.execute(
+            text("SELECT 1 FROM discord_signed_evidence WHERE tenant_id = :tenant FOR UPDATE"),
+            {"tenant": tenant_id},
+        )
+        tasks.create_task(attempt())
+        await entered_row_lock.wait()
+        crossed.set()
+
+    assert (await _row(sessions, tenant_id))[-2] == _at(2), "the crossed renewal cannot write"
+    assert checkpoints == ["owner", "write"], "the write checkpoint follows the row lock"
+
+
+async def test_checkpoint_cancellation_rolls_back_without_changing_refusals(sessions, authority):
+    tenant_id, owner = authority
+    basis = await _sample(sessions, owner)
+    async with sessions.begin() as session:
+        await _clock(session, 2)
+        assert await _grant(session, authority, basis) is None, "seed the renewable row"
+
+    reached = asyncio.Event()
+
+    async def checkpoint(stage, value):
+        if stage == "write":
+            reached.set()
+            await asyncio.Future()
+
+    async def attempt():
+        async with sessions.begin() as session:
+            await _clock(session, 5)
+            await _renew(session, authority, basis.certification, 5, checkpoint=checkpoint)
+
+    async with asyncio.timeout(3):
+        task = asyncio.create_task(attempt())
+        try:
+            await reached.wait()
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    assert (await _row(sessions, tenant_id))[-2] == _at(2), (
+        "cancellation leaves the old confirmation"
+    )
+    async with sessions.begin() as session:
+        await _clock(session, 5)
+        assert await _renew(session, authority, basis.certification, 5) is None, (
+            "the caller released the row lock during rollback"
+        )
+
+
+@pytest.mark.parametrize(
+    ("operation", "missing", "expected", "stages"),
+    [
+        ("sample", "owner", EvidenceRefusal.OWNER, ["sample_clock"]),
+        ("grant", "owner", EvidenceRefusal.OWNER, []),
+        ("renew", "owner", EvidenceRefusal.OWNER, []),
+        ("renew", "row", EvidenceRefusal.NOT_CURRENT, ["owner"]),
+    ],
+)
+async def test_failed_prerequisite_skips_later_checkpoint(
+    sessions, authority, operation, missing, expected, stages
+):
+    tenant_id, owner = authority
+    basis = await _sample(sessions, owner)
+    checkpoints = []
+
+    async def checkpoint(stage, value):
+        checkpoints.append(stage)
+
+    async with sessions.begin() as session:
+        await _clock(session, 5)
+        result = await _checkpoint_operation(
+            session,
+            (tenant_id, owner + 1) if missing == "owner" else authority,
+            basis,
+            operation,
+            checkpoint=checkpoint,
+        )
+    assert result is expected, "the store preserves the corresponding refusal"
+    assert checkpoints == stages, "refusal skips checkpoints that require successful prerequisites"
