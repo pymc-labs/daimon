@@ -24,6 +24,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+import click
 import pytest
 import yaml
 from click.testing import Result
@@ -1602,7 +1603,9 @@ async def test_convert_usage_errors_precede_loading_configuration(
     result = await _invoke_spaces(*before, "convert", str(source), *after, "-o", str(output))
     assert result.exit_code == 2, (result.output, result.exception)
     assert result.stdout_bytes == b"", result.stdout_bytes
-    diagnostic = " ".join(line.strip(" │") for line in result.stderr.splitlines())
+    # Typer forces rich styling under CI, which splits the option name.
+    plain = click.unstyle(result.stderr)
+    diagnostic = " ".join(line.strip(" │") for line in plain.splitlines())
     assert message in diagnostic, result.stderr
     assert not list(tmp_path.iterdir()), "usage errors must not create files"
 
