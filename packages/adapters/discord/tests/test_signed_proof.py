@@ -1528,15 +1528,18 @@ async def test_refresh_keeps_valid_offer_while_sampling_replacement(
         return ("allocate", "database", "sampling", "ConnectionError") in refusals
 
     await case.wait_for(refresh_failed)
+    await case.several_passes()
     if outcome == "failure":
-        assert (await case.take()).allocation is replacement.allocation, (
+        taken = case.handle.take_ready_allocation(fake.GUILD, TENANT)
+        assert taken is not None and taken.allocation is replacement.allocation, (
             "a failed refresh keeps the still-valid offer"
         )
         return
     # Longer steps, still below the service gap, keep the six simulated minutes short.
     monkeypatch.setattr(worker, "SIGNED_DB_STEP_S", 4.9)
     await case.step_to(5.0 + 360, 4.5)
-    assert case.handle.inbox._ready[TENANT].offered is replacement, "only age retires the offer"
+    ready = case.handle.inbox._ready.get(TENANT)
+    assert ready is not None and ready.offered is replacement, "only age retires the offer"
     assert case.handle.take_ready_allocation(fake.GUILD, TENANT) is None, (
         "the kept offer expires at its exact age limit"
     )
@@ -1573,12 +1576,13 @@ async def test_sample_failure_after_eligibility_preserves_valid_offer(installati
         return ("allocate", "database", "sampling", "ConnectionError") in refusals
 
     await case.wait_for(refresh_failed)
+    await case.several_passes()
     assert "allocate" in eligible, "the refresh failed after eligibility succeeded"
-    row = await case.evidence()
-    assert row.certification == first.certification and row.confirmed_at is not None, (
+    assert case.driver._projections.get(fake.GUILD) is projection, (
         "a replacement failure alone leaves the proof in place"
     )
-    assert case.driver._projections[fake.GUILD] is projection
+    row = await case.evidence()
+    assert row.certification == first.certification and row.confirmed_at is not None
     assert (await case.take()).allocation is offer.allocation, "the still-valid offer remains"
 
 
