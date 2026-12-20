@@ -2003,3 +2003,321 @@ def test_receiver_eligibility_checks_all_registered_endpoints(
     )
     assert settings.mcp_identity.door_names == {"receiver-a", "receiver-b"}
     assert tuple(server.name for server in settings.mcp_identity.ordinary_servers) == ("ordinary",)
+
+
+def _personal_receiver(
+    name: str, url: str, *, workspace: str = "discord:19", **overrides: object
+) -> dict[str, object]:
+    return {
+        **_door_input(),
+        "name": name,
+        "audience": name,
+        "url": url,
+        "workspaces": [workspace],
+        "agents": ["example-agent"],
+        "channel_scoped": False,
+        "door": {"personal_claims": True, "tools": [["summary", "read"]]},
+        **overrides,
+    }
+
+
+def _personal_registration_settings(
+    servers: list[dict[str, object]],
+    *,
+    public_url: str | None = "https://app.example/mcp",
+    hub_url: str | None = None,
+    hub_configured: bool = True,
+    **overrides: object,
+) -> Settings:
+    hub: dict[str, object] = {"public_url": hub_url}
+    if hub_configured:
+        hub.update(discord_client_id="example", discord_client_secret="synthetic")
+    return Settings.model_validate(
+        {
+            "database": {"url": "postgresql+asyncpg://example.invalid/example"},
+            "mcp": {"public_url": public_url},
+            "hub": hub,
+            "mcp_identity": {"servers": servers},
+            **overrides,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "ordinary_names"),
+    [
+        pytest.param(
+            {"door": {"tools": [["summary", "read"]], "private_answers": True}},
+            ("receiver-a", "receiver-b"),
+            id="omitted-with-private-comparison",
+        ),
+        pytest.param(
+            {"door": {"tools": [["summary", "read"]], "personal_claims": False}},
+            ("receiver-a", "receiver-b"),
+            id="false",
+        ),
+        pytest.param({"channel_scoped": True}, ("receiver-a", "receiver-b"), id="scoped"),
+        pytest.param({"agents": []}, ("receiver-b",), id="no-agents"),
+        pytest.param(
+            {"door": {"tools": [["replace", "write"]], "personal_claims": True}},
+            ("receiver-a", "receiver-b"),
+            id="write-only",
+        ),
+        pytest.param(
+            {"workspaces": ["discord:019"]}, ("receiver-a", "receiver-b"), id="leading-zero"
+        ),
+        pytest.param(
+            {"workspaces": ["discord:19%2F"]}, ("receiver-a", "receiver-b"), id="encoded-id"
+        ),
+        pytest.param(
+            {"workspaces": ["slack:T19"]}, ("receiver-a", "receiver-b"), id="other-workspace-1"
+        ),
+        pytest.param(
+            {"workspaces": ["teams:T19"]}, ("receiver-a", "receiver-b"), id="other-workspace-2"
+        ),
+    ],
+)
+def test_personal_registration_requires_an_explicit_unscoped_read(
+    overrides: dict[str, object], ordinary_names: tuple[str, ...]
+) -> None:
+    from daimon.core.door_registration import eligible_door_registrations, personal_registrations
+
+    settings = _personal_registration_settings(
+        [
+            _personal_receiver("receiver-a", "https://first.example/mcp") | overrides,
+            _personal_receiver("receiver-b", "https://second.example/mcp"),
+        ]
+    )
+
+    assert tuple(item.name for item in eligible_door_registrations(settings)) == ordinary_names
+    assert tuple(item.key_url for item in personal_registrations(settings)) == (
+        "https://app.example/personal/discord/mcp-identity/19/receiver-b",
+    ), "only the receiver with an explicit unscoped read qualifies for personal access"
+
+
+def test_personal_registration_selects_one_exact_workspace_and_server() -> None:
+    from daimon.core.door_registration import personal_registration, personal_registrations
+
+    settings = _personal_registration_settings(
+        [
+            _personal_receiver("records-c", "https://third.example/mcp"),
+            _personal_receiver("records-b", "https://second.example/mcp", workspace="discord:21"),
+            _personal_receiver("records-a", "https://first.example/mcp"),
+        ]
+    )
+
+    assert tuple(item.key_url for item in personal_registrations(settings)) == (
+        "https://app.example/personal/discord/mcp-identity/19/records-a",
+        "https://app.example/personal/discord/mcp-identity/19/records-c",
+        "https://app.example/personal/discord/mcp-identity/21/records-b",
+    ), "enumeration follows workspace and server order"
+    selected = personal_registration(
+        settings, platform="discord", workspace_id="19", server="records-a"
+    )
+    assert selected is not None, "the exact workspace and server select a registration"
+    assert selected.platform == "discord"
+    assert selected.workspace_id == "19"
+    assert selected.registration.name == "records-a"
+    assert selected.registration.local_url == "https://app.example/mcp-identity/records-a"
+    assert selected.key_url == "https://app.example/personal/discord/mcp-identity/19/records-a"
+    assert selected.hub_url == "https://app.example/discord/mcp-identity/19/records-a"
+    for platform, workspace, server in (
+        ("discord", "21", "records-a"),
+        ("discord", "19", "records-b"),
+        ("discord", "019", "records-a"),
+        ("discord", "19", "Records-a"),
+        ("discord", "19", "records"),
+        ("Discord", "19", "records-a"),
+        ("slack", "19", "records-a"),
+    ):
+        assert (
+            personal_registration(
+                settings, platform=platform, workspace_id=workspace, server=server
+            )
+            is None
+        ), (platform, workspace, server)
+
+
+@pytest.mark.parametrize(
+    "destination",
+    ["management", "ordinary", "watch", "oauth", "receiver", "empty-agent", "own", "relay", "hub"],
+)
+def test_personal_addresses_cannot_collide_with_ordinary_connections(
+    destination: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from daimon.core import door_registration
+    from daimon.core.mcp_server_url import same_receiver_endpoint
+
+    key_url = "https://app.example/personal/discord/mcp-identity/19/receiver-a"
+    first = _personal_receiver("receiver-a", "https://first.example/mcp")
+    safe = _personal_receiver("receiver-b", "https://second.example/mcp")
+    ordinary = {
+        "name": "ordinary",
+        "audience": "ordinary",
+        "issuer": "example",
+        "url": "https://ordinary.example/mcp",
+    }
+    servers = [first, safe, ordinary]
+    ordinary_names = ("receiver-a", "receiver-b")
+    overrides: dict[str, object] = {}
+    match destination:
+        case "management":
+            overrides.update(
+                public_url="https://app.example/discord/mcp-identity/19/receiver-a",
+                hub_url="https://app.example",
+            )
+        case "ordinary":
+            ordinary["url"] = "https://app.example:443/personal/discord/mcp-identity/19/receiver-a"
+        case "watch":
+            overrides["watches"] = {
+                "pollable_tools": [
+                    {
+                        "server": "https://app.example/personal/discord/mcp-identity/19/%72eceiver-a",
+                        "tool": "example_read",
+                        "credential": "none",
+                        "returns_chat": False,
+                        "max_interval_floor_s": 60,
+                        "label": "Example",
+                    }
+                ]
+            }
+        case "oauth":
+            overrides["mcp_oauth"] = {
+                "clients": [
+                    {
+                        "authorization_server_host": "app.example",
+                        "mcp_servers": [key_url],
+                        "client_id": "example",
+                        "client_secret": "synthetic",
+                    }
+                ]
+            }
+        case "receiver":
+            servers.append(
+                _personal_receiver("receiver-c", key_url, door={"tools": [["summary", "read"]]})
+            )
+            ordinary_names = ("receiver-a", "receiver-b", "receiver-c")
+        case "empty-agent":
+            servers.append(_personal_receiver("receiver-c", key_url, agents=[]))
+        case "own":
+            first["url"] = key_url
+        case "relay" | "hub":
+            compared_address = {
+                "relay": "https://app.example/mcp-identity/ordinary",
+                "hub": "https://app.example/discord/mcp",
+            }[destination]
+
+            def unproved_for_one_address(left: str, right: str) -> bool | None:
+                if {left, right} == {key_url, compared_address}:
+                    return None
+                return same_receiver_endpoint(left, right)
+
+            monkeypatch.setattr(
+                door_registration, "same_receiver_endpoint", unproved_for_one_address
+            )
+
+    settings = _personal_registration_settings(servers, **overrides)
+    assert (
+        tuple(item.name for item in door_registration.eligible_door_registrations(settings))
+        == ordinary_names
+    ), "ordinary receiver eligibility survives a personal address conflict"
+    assert tuple(
+        item.registration.name for item in door_registration.personal_registrations(settings)
+    ) == ("receiver-b",), "the conflicting or unproved address excludes its personal registration"
+
+
+def test_personal_addresses_cannot_claim_each_other() -> None:
+    from daimon.core.door_registration import eligible_door_registrations, personal_registrations
+
+    servers = [
+        _personal_receiver("receiver-a", "https://first.example/mcp"),
+        _personal_receiver("receiver-b", "https://second.example/mcp"),
+    ]
+    separate = _personal_registration_settings(
+        servers,
+        public_url="https://app.example/base/mcp",
+        hub_url="https://login.example/base/personal",
+    )
+    assert tuple((item.key_url, item.hub_url) for item in personal_registrations(separate)) == (
+        (
+            "https://app.example/base/personal/discord/mcp-identity/19/receiver-a",
+            "https://login.example/base/personal/discord/mcp-identity/19/receiver-a",
+        ),
+        (
+            "https://app.example/base/personal/discord/mcp-identity/19/receiver-b",
+            "https://login.example/base/personal/discord/mcp-identity/19/receiver-b",
+        ),
+    ), "the same prefix on different hosts keeps the entrances separate"
+
+    colliding = _personal_registration_settings(
+        servers,
+        public_url="https://app.example/base/mcp",
+        hub_url="https://app.example/base/personal",
+    )
+    assert tuple(item.name for item in eligible_door_registrations(colliding)) == (
+        "receiver-a",
+        "receiver-b",
+    ), "the ordinary receiver routes still qualify"
+    assert personal_registrations(colliding) == (), (
+        "both entrances claim the same exact destinations"
+    )
+
+
+@pytest.mark.parametrize(
+    ("public_url", "hub_url", "hub_configured", "expected_hub_url"),
+    [
+        (
+            "https://app.example/base/mcp",
+            "https://login.example/other",
+            True,
+            "https://login.example/other/discord/mcp-identity/19/receiver-a",
+        ),
+        ("https://app.example/base/mcp", "https://login.example/other", False, None),
+        (None, "https://login.example/other", True, None),
+        ("http://app.example/mcp", "https://login.example/other", True, None),
+        ("https://app.example/base/mcp", "http://login.example/other", True, None),
+    ],
+    ids=[
+        "distinct-prefixes",
+        "hub-disabled",
+        "application-missing",
+        "application-invalid",
+        "hub-invalid",
+    ],
+)
+def test_personal_registration_preserves_independent_roots(
+    public_url: str | None,
+    hub_url: str,
+    hub_configured: bool,
+    expected_hub_url: str | None,
+) -> None:
+    from daimon.core.door_registration import (
+        personal_registration,
+        personal_registrations,
+        personal_root,
+    )
+
+    settings = _personal_registration_settings(
+        [_personal_receiver("receiver-a", "https://first.example/mcp")],
+        public_url=public_url,
+        hub_url=hub_url,
+        hub_configured=hub_configured,
+    )
+    registrations = personal_registrations(settings)
+    selected = personal_registration(
+        settings, platform="discord", workspace_id="19", server="receiver-a"
+    )
+    if public_url in (None, "http://app.example/mcp"):
+        assert registrations == (), "an HTTPS application root is required"
+        assert selected is None, "an invalid application root cannot supply an exact registration"
+        if public_url is not None:
+            with pytest.raises(ValueError, match="^invalid personal resource$"):
+                personal_root("http://app.example")
+    else:
+        assert selected is not None, "the account address is independent of the hub"
+        assert registrations == (selected,)
+        assert (
+            selected.key_url
+            == "https://app.example/base/personal/discord/mcp-identity/19/receiver-a"
+        )
+        assert selected.hub_url == expected_hub_url

@@ -5,14 +5,16 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
+from urllib.parse import urlsplit
 
 import httpx
-from daimon.core.config import DoorServer, Settings, SignedIdentityServer
+from daimon.core.config import DoorServer, Settings, SignedIdentityServer, SignedServerName
 from daimon.core.mcp_identity import relay_url
 from daimon.core.mcp_server_url import same_receiver_endpoint, valid_door_url
+from daimon.core.signed_contents import is_canonical_id
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon_door import digest
-from pydantic import HttpUrl
+from pydantic import AnyHttpUrl, HttpUrl, TypeAdapter, ValidationError
 
 if TYPE_CHECKING:
     from daimon.core.stores.erasure_work import ErasureWorkRow
@@ -195,3 +197,158 @@ def erasure_destination(
         # A registry failure leaves no evidence authorizing this destination.
         return "registration_conflict"
     return door, target
+
+
+@dataclass(frozen=True, slots=True)
+class PersonalRegistration:
+    registration: DoorRegistration
+    platform: Literal["discord"]
+    workspace_id: str
+    key_url: str
+    hub_url: str | None
+
+
+_HTTP_URL = TypeAdapter(AnyHttpUrl)
+_SIGNED_SERVER_NAME: TypeAdapter[str] = TypeAdapter(SignedServerName)
+
+
+def personal_root(value: object) -> str:
+    if not isinstance(value, str) or any(
+        character.isspace()
+        or ord(character) < 32
+        or 127 <= ord(character) <= 159
+        or character in "\\%?#"
+        for character in value
+    ):
+        raise ValueError("invalid personal resource")
+    try:
+        root = value.rstrip("/")
+        parsed = urlsplit(root)
+        _HTTP_URL.validate_python(root)
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.netloc.endswith(":")
+            or parsed.port == 0
+            or any(segment in ("", ".", "..") for segment in parsed.path.split("/")[1:])
+        ):
+            raise ValueError
+    except ValueError:
+        raise ValueError("invalid personal resource") from None
+    return root
+
+
+def _personal_workspace(door: DoorServer) -> str | None:
+    if (
+        door.door.personal_claims is not True
+        or door.channel_scoped is not False
+        or not door.agents
+        or not any(kind == "read" for _, kind in door.door.tools)
+        or door.workspaces is None
+        or len(door.workspaces) != 1
+    ):
+        return None
+    (workspace,) = door.workspaces
+    platform, _, workspace_id = workspace.partition(":")
+    if platform != "discord" or not is_canonical_id(workspace_id):
+        return None
+    try:
+        _SIGNED_SERVER_NAME.validate_python(door.name, strict=True)
+    except ValidationError:
+        return None
+    return workspace_id
+
+
+def _personal_addresses(candidate: PersonalRegistration) -> tuple[str, ...]:
+    if candidate.hub_url is None:
+        return (candidate.key_url,)
+    return candidate.key_url, candidate.hub_url
+
+
+def personal_registrations(
+    settings: Settings,
+) -> tuple[PersonalRegistration, ...]:
+    eligible = set(eligible_door_registrations(settings))
+    public_url = settings.mcp.public_url
+    if not eligible or public_url is None:
+        return ()
+    try:
+        application_root = personal_root(settings.mcp.app_root_url)
+    except ValueError:
+        return ()
+
+    hub = settings.hub
+    configured_hub_root = (
+        str(hub.public_url).rstrip("/") if hub.public_url is not None else application_root
+    )
+    hub_root = None
+    if hub.discord_configured:
+        try:
+            hub_root = personal_root(configured_hub_root)
+        except ValueError:
+            hub_root = None
+
+    declarations = [
+        (door, registration)
+        for door in settings.mcp_identity.doors
+        if (registration := DoorRegistration.from_declaration(door, public_url)) is not None
+    ]
+    candidates: list[PersonalRegistration] = []
+    for door, registration in declarations:
+        if registration not in eligible or (workspace_id := _personal_workspace(door)) is None:
+            continue
+        path = f"/discord/mcp-identity/{workspace_id}/{registration.name}"
+        candidates.append(
+            PersonalRegistration(
+                registration=registration,
+                platform="discord",
+                workspace_id=workspace_id,
+                key_url=f"{application_root}/personal{path}",
+                hub_url=None if hub_root is None else hub_root + path,
+            )
+        )
+
+    ordinary = settings.mcp_identity.ordinary_servers
+    fixed_addresses = (
+        *_ordinary_addresses(settings, ordinary),
+        *(relay_url(str(public_url), server.name) for server in ordinary),
+        *(address for _, item in declarations for address in (item.local_url, item.upstream_url)),
+        *((f"{configured_hub_root}/discord/mcp",) if hub.discord_configured else ()),
+        *((f"{configured_hub_root}/slack/mcp",) if hub.slack_configured else ()),
+    )
+    addresses = [
+        (candidate, address)
+        for candidate in candidates
+        for address in _personal_addresses(candidate)
+    ]
+    unavailable: set[PersonalRegistration] = set()
+    for index, (candidate, address) in enumerate(addresses):
+        if any(same_receiver_endpoint(address, fixed) is not False for fixed in fixed_addresses):
+            unavailable.add(candidate)
+        for other, other_address in addresses[index + 1 :]:
+            if same_receiver_endpoint(address, other_address) is not False:
+                unavailable.update((candidate, other))
+
+    return tuple(
+        sorted(
+            (item for item in candidates if item not in unavailable),
+            key=lambda item: (item.platform, item.workspace_id, item.registration.name),
+        )
+    )
+
+
+def personal_registration(
+    settings: Settings,
+    *,
+    platform: str,
+    workspace_id: str,
+    server: str,
+) -> PersonalRegistration | None:
+    matches = [
+        item
+        for item in personal_registrations(settings)
+        if (item.platform, item.workspace_id, item.registration.name)
+        == (platform, workspace_id, server)
+    ]
+    return matches[0] if len(matches) == 1 else None
