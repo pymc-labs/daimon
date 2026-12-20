@@ -405,7 +405,7 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         binds="session_identity",
         doc=(
             "Daimon's skills for the chat app, such as formatting; Dynamic loads them when "
-            f"needed. On Claude they need the read tool. {_KEPT}"
+            f"needed. Claude and self-hosted agents need the read tool. {_KEPT}"
         ),
         platforms=EVERY_PLATFORM,
         depends_on=("tool.read",),
