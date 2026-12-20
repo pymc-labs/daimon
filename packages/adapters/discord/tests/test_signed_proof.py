@@ -2121,12 +2121,13 @@ async def test_reader_confirms_until_manage_server_withdrawal_commits(installati
                 text("SELECT 1 FROM discord_signed_evidence WHERE tenant_id=:tenant FOR UPDATE"),
                 {"tenant": TENANT},
             )
+            start = len(case.sql)
             case.dispatch("GUILD_ROLE_UPDATE", _role_update(fake.VIEW_BIT | fake.READ_BIT | 32))
 
             async def withdrawal_waiting():
                 return not case.driver._projections and any(
-                    "INSERT INTO discord_signed_evidence AS proof" in statement
-                    for statement in case.sql
+                    "generation = NULL, holder_owner_key = NULL" in statement
+                    for statement in case.sql[start:]
                 )
 
             await case.wait_for(withdrawal_waiting)
