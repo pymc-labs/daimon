@@ -638,6 +638,7 @@ async def test_read_decision_cannot_be_changed_through_its_inputs(api, read_setu
         history=other.history,
         document_bytes=other.document_bytes,
     )
+
     class Impostor(api.ReadDecision):
         def __hash__(self):
             return hash(dispatch)
@@ -988,9 +989,7 @@ async def test_read_refreshes_provider_records_outside_transactions(
     assert await setup.stored() == (None, None)
 
 
-@pytest.mark.parametrize(
-    "change", ["diagnostic", "receiver-installation", "role", "memory"]
-)
+@pytest.mark.parametrize("change", ["diagnostic", "receiver-installation", "role", "memory"])
 async def test_read_compares_the_original_mapping_after_provider_retrieval(
     api,
     read_setup,
@@ -1831,15 +1830,11 @@ async def test_read_checkout_failure(
             with statements(engine) as sql:
                 if propagate:
                     with pytest.raises(type(failure)) as caught:
-                        await api.decide_read(
-                            sessions, **setup.request, previous=previous
-                        )
+                        await api.decide_read(sessions, **setup.request, previous=previous)
                     assert caught.value is failure
                 else:
                     with pytest.raises(api.ReadRefused) as refused:
-                        await api.decide_read(
-                            sessions, **setup.request, previous=previous
-                        )
+                        await api.decide_read(sessions, **setup.request, previous=previous)
                     assert refused.value.reason == "unavailable"
                     assert str(refused.value) == "unavailable"
             assert not sql
@@ -1863,9 +1858,7 @@ async def test_read_checkout_failure(
         "record_door_release_in",
     ],
 )
-async def test_read_refuses_database_failure_under_lock(
-    api, read_setup, monkeypatch, boundary
-):
+async def test_read_refuses_database_failure_under_lock(api, read_setup, monkeypatch, boundary):
     setup = read_setup
     dispatch = await _dispatch(setup, api)
     requests = len(setup.script.requests)

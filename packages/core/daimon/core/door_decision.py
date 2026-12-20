@@ -531,20 +531,23 @@ async def decide_read(
             )
 
             decision = None
-            async with _database_io(), locked_read(
-                sessions,
-                pin=pin,
-                phase=phase,
-                deadline=ready_by,
-                verified_hold=original_facts.authority.hold,
-                read_snapshot=partial(
-                    _read_snapshot,
+            async with (
+                _database_io(),
+                locked_read(
+                    sessions,
                     pin=pin,
-                    original=original,
-                    operation=operation,
-                    expected_viewers=expected_viewers,
-                ),
-            ) as (locked, (candidate, connections)):
+                    phase=phase,
+                    deadline=ready_by,
+                    verified_hold=original_facts.authority.hold,
+                    read_snapshot=partial(
+                        _read_snapshot,
+                        pin=pin,
+                        original=original,
+                        operation=operation,
+                        expected_viewers=expected_viewers,
+                    ),
+                ) as (locked, (candidate, connections)),
+            ):
                 credential_deadline = await confirm_door_token_in(
                     locked.outer, settings=settings, facts=original_facts
                 )
@@ -569,9 +572,7 @@ async def decide_read(
                 snapshot = current.mapping.effective_config
                 if snapshot is None:
                     raise ReadRefused("invalid")
-                if not ordinary_connections_clear(
-                    session, saved, choice, tool_name, connections
-                ):
+                if not ordinary_connections_clear(session, saved, choice, tool_name, connections):
                     raise ReadRefused("access")
                 if isinstance(evidence, SignedEvidence):
                     require_current_permission(current.origin, evidence, saved)
@@ -596,9 +597,7 @@ async def decide_read(
                         snapshot,
                         session,
                         evidence,
-                        build_agent_ref(
-                            saved.name, saved.metadata, current.origin.responder_name
-                        ),
+                        build_agent_ref(saved.name, saved.metadata, current.origin.responder_name),
                         original_facts.authority.seal_ids,
                     ):
                         raise ReadRefused("access")
