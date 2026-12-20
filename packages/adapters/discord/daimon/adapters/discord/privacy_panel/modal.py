@@ -9,6 +9,7 @@ controls-less static_view) via edit_original_response.
 from __future__ import annotations
 
 import uuid
+from typing import TypeGuard
 
 import anthropic
 import structlog
@@ -34,8 +35,14 @@ from daimon.core.purge import (
 from daimon.core.turn.notices import short_ref
 
 import discord
+from discord.ext import commands
 
 log = structlog.get_logger()
+BotInteraction = discord.Interaction[commands.Bot]
+
+
+def _is_bot_interaction(interaction: discord.Interaction) -> TypeGuard[BotInteraction]:
+    return isinstance(interaction.client, commands.Bot)
 
 
 _STALE = (
@@ -69,7 +76,7 @@ class DeleteConfirmModal(discord.ui.Modal, title="Confirm delete"):
         )
         self.add_item(self.name_in)
 
-    async def on_submit(self, interaction: discord.Interaction) -> None:  # type: ignore[override]  # base uses broader Interaction[Client] type
+    async def on_submit(self, interaction: discord.Interaction) -> None:
         if not self.runtime.settings.privacy.delete_enabled:
             await interaction.response.send_message(view=notice_card(DELETE_PAUSED), ephemeral=True)
             return
@@ -90,6 +97,7 @@ class DeleteConfirmModal(discord.ui.Modal, title="Confirm delete"):
             or interaction.guild_id is None
             or derive_tenant_uuid(platform="discord", workspace_id=str(interaction.guild_id))
             != self.tenant_id
+            or not _is_bot_interaction(interaction)
         ):
             await interaction.response.send_message(view=notice_card(_STALE), ephemeral=True)
             return

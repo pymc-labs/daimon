@@ -30,6 +30,7 @@ from daimon.core.purge import (
 )
 from daimon.core.stores import accounts, erasure_work
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from discord.ext import commands
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from .conftest import GUILD_ID, TENANT_ID, USER_ID, _make_runtime
@@ -74,6 +75,7 @@ async def test_paused_modal_does_not_purge(monkeypatch: pytest.MonkeyPatch) -> N
 
 def _make_interaction_with_response() -> MagicMock:
     interaction = MagicMock()
+    interaction.client = MagicMock(spec=commands.Bot)
     interaction.user.id = USER_ID
     interaction.guild_id = GUILD_ID
     interaction.response.send_message = AsyncMock()
@@ -283,7 +285,9 @@ async def test_confirmed_delete_records_work_and_edits_private_receipt(
     interaction.followup.send.assert_not_awaited()
 
 
-@pytest.mark.parametrize("stale", ["user", "dm", "guild", "tenant", "missing", "account", "relink"])
+@pytest.mark.parametrize(
+    "stale", ["user", "dm", "guild", "client", "tenant", "missing", "account", "relink"]
+)
 async def test_stale_modal_never_purges_another_account(
     monkeypatch: pytest.MonkeyPatch,
     stale: str,
@@ -313,13 +317,15 @@ async def test_stale_modal_never_purges_another_account(
         interaction.guild_id = None
     elif stale == "guild":
         interaction.guild_id = GUILD_ID + 1
+    elif stale == "client":
+        interaction.client = MagicMock(spec=discord.Client)
 
     await modal.on_submit(interaction)
     expected = (
         "I couldn't verify that this is still your account. "
         "Nothing was deleted by this request. Open Privacy again."
     )
-    if stale in ("user", "dm", "guild"):
+    if stale in ("user", "dm", "guild", "client"):
         tenant.assert_not_awaited()
         account.assert_not_awaited()
         _assert_notice_sent(interaction.response.send_message, expected)

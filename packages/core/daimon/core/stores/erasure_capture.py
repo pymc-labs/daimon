@@ -14,7 +14,9 @@ from daimon.core.stores import erasure_work
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-_INVALID_TENANT = "Invalid tenant identity for connected-server deletion."
+
+def _invalid_tenant() -> StoreError:
+    return StoreError("Invalid tenant identity for connected-server deletion.")
 
 
 async def routes_for_tenants(
@@ -35,7 +37,7 @@ async def routes_for_tenants(
         )
     ).all()
     if len(rows) != len(requested):
-        raise StoreError(_INVALID_TENANT)
+        raise _invalid_tenant()
 
     workspaces: dict[UUID, str] = {}
     routes: dict[UUID, tuple[ErasureRoute, ...]] = {}
@@ -44,10 +46,10 @@ async def routes_for_tenants(
             routes[tenant_id] = ()
             continue
         if not isinstance(external_id, str):
-            raise StoreError(_INVALID_TENANT)
+            raise _invalid_tenant()
         workspace = workspace_of(platform, external_id)
         if not valid_door_workspace(workspace):
-            raise StoreError(_INVALID_TENANT)
+            raise _invalid_tenant()
         workspaces[tenant_id] = cast("str", workspace)
 
     by_workspace: dict[str, list[ErasureRoute]] = defaultdict(list)
