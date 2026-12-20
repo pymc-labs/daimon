@@ -11,20 +11,16 @@ from typing import TYPE_CHECKING, Literal, Protocol, cast
 from uuid import UUID
 
 from daimon.core.audience_facts import PUBLIC_THREAD_TYPES, is_client_name
-from daimon.core.signed_contents import (
-    AGE_ROOM_TYPES,
-    ScanFacts,
-    guild_nsfw_level,
-    is_canonical_id,
-    preview_features,
-    signed_room_allowed,
-    thread_age_contradiction,
-)
 from daimon.core.signed_contents import COSMETIC_CHANNEL_FLAGS as _COSMETIC_FLAGS
 from daimon.core.signed_contents import PERMISSION_MASK as _PERMISSION_MASK
 from daimon.core.signed_contents import ROLE_PERMISSION_MASK as _ROLE_PERMISSION_MASK
 from daimon.core.signed_contents import ROOM_TYPES as _ROOM_TYPES
 from daimon.core.signed_contents import THREAD_PARENT_TYPES as _THREAD_PARENTS
+from daimon.core.signed_contents import (
+    ScanFacts,
+    is_canonical_id,
+    preview_features,
+)
 
 from discord import ActivityType, EntitlementType, MessageType, utils
 
@@ -360,8 +356,6 @@ _RECOGNIZED_KEYS = frozenset(
         "guild_id",
         "guild",
         "features",
-        "nsfw_level",
-        "nsfw",
         "owner_id",
         "member",
         "members",
@@ -561,7 +555,7 @@ _DISPATCH_RULES = _registry(
     (("GUILD_DELETE",), _DispatchRule("guild", ("id",), "guild", "yes", "delete")),
     (
         ("GUILD_UPDATE",),
-        _DispatchRule("guild", ("id", "owner_id", "features", "nsfw_level"), "guild"),
+        _DispatchRule("guild", ("id", "owner_id", "features"), "guild"),
     ),
     (
         ("GUILD_MEMBER_ADD",),
@@ -1416,7 +1410,6 @@ _FIELDS: dict[str, dict[str, _Validator]] = {
         "id": _id,
         "owner_id": _id,
         "features": preview_features,
-        "nsfw_level": guild_nsfw_level,
         "permissions": _bits,
         "member_count": _integer,
         "name": _string,
@@ -1855,56 +1848,13 @@ def _thread_channel(
     archived = _archive(data["thread_metadata"]) if "thread_metadata" in data else None
     if "archived" in data:
         _require(archived is not None and _boolean(data["archived"]) == archived)
-    structural: Decision = "no"
     if context == "delete_thread":
-        structural = "yes"
-    elif archived:
+        return "yes"
+    if archived:
         _require(context not in {"add_thread", "sync_thread", "active_thread"} and old is not None)
-        structural = "yes" if kind in PUBLIC_THREAD_TYPES else "no"
-    else:
-        _require(old is not None or archived is False)
-    age: Decision = "no"
-    facts = projection.scan_facts
-    if (
-        kind in PUBLIC_THREAD_TYPES
-        and signed_room_allowed(
-            parent,
-            categories=facts.categories,
-            room_nsfw=facts.room_nsfw,
-            category_nsfw=facts.category_nsfw,
-        )
-        and channel_id not in facts.unknown_threads
-        and thread_age_contradiction(data)
-    ):
-        age = "unknown"
-    return _combine(structural, age)
-
-
-def _channel_age_effect(
-    kind: int,
-    channel_id: str,
-    data: _Object,
-    *,
-    full_room: bool,
-    projection: CertifiedProjection,
-) -> Decision:
-    if kind == _CATEGORY:
-        restrictions = projection.scan_facts.category_nsfw
-    elif kind in AGE_ROOM_TYPES:
-        restrictions = projection.scan_facts.room_nsfw
-    else:
-        return "no"
-    if channel_id not in restrictions:
-        return "unknown"
-    certified = restrictions[channel_id]
-    if certified is None:
-        return "no"
-    if "nsfw" not in data:
-        return "unknown" if full_room else "no"
-    supplied = data["nsfw"]
-    if type(supplied) is not bool:
-        return "unknown"
-    return "no" if supplied is certified else "yes"
+        return "yes" if kind in PUBLIC_THREAD_TYPES else "no"
+    _require(old is not None or archived is False)
+    return "no"
 
 
 def _channel(
@@ -1973,16 +1923,6 @@ def _channel(
         return "yes"
     if old is None:
         return "unknown"
-    assert projection is not None
-    compared.append(
-        _channel_age_effect(
-            old[0],
-            channel_id,
-            data,
-            full_room=node.context == "full_room",
-            projection=projection,
-        )
-    )
     if kind != old[0]:
         compared.append("yes")
     if "name" in data and kind in _ROOM_TYPES and is_client_name(_string(data["name"])) != old[2]:
@@ -2013,15 +1953,6 @@ def _guild(node: _Node, projection: CertifiedProjection | None) -> Decision:
             if projection is None
             else "yes"
             if reported_preview != projection.scan_facts.preview_features
-            else "no"
-        )
-    if "nsfw_level" in data:
-        reported_level = guild_nsfw_level(data["nsfw_level"])
-        effects.append(
-            "unknown"
-            if projection is None
-            else "yes"
-            if reported_level != projection.scan_facts.nsfw_level
             else "no"
         )
     if "member_count" in data:
@@ -2195,7 +2126,7 @@ _AUDIT_COSMETIC: dict[str, dict[str, _Validator]] = {
 
 _AUDIT_AUTHORITY: dict[str, frozenset[str]] = {
     "guild": frozenset({"id", "guild_id", "owner_id", "roles", "members", "channels", "threads"}),
-    "channel": frozenset({"type", "name", "parent_id", "permission_overwrites", "flags", "nsfw"}),
+    "channel": frozenset({"type", "name", "parent_id", "permission_overwrites", "flags"}),
     "member": frozenset({"roles", "user", "bot", "$add", "$remove"}),
     "role": frozenset({"permissions", "flags"}),
     "thread": frozenset({"type", "parent_id", "archived", "thread_metadata", "flags", "owner_id"}),
@@ -2241,11 +2172,17 @@ class _Change:
         return self.sides[side]
 
 
-def _audit_changes(value: object) -> dict[str, _Change]:
+def _audit_changes(value: object, rule: _AuditRule) -> dict[str, _Change]:
     changes: dict[str, _Change] = {}
-    for raw in _array(value):
+    rows = _array(value)
+    _require(rule.mode != "update" or bool(rows))
+    for raw in rows:
         row = _object(raw)
         key = _nonempty(row["key"])
+        if (rule.kind == "guild" and key == "nsfw_level") or (
+            rule.kind in {"channel", "thread"} and key == "nsfw"
+        ):
+            continue
         sides = {side: row[side] for side in ("old_value", "new_value") if side in row}
         _require(key not in changes and bool(sides))
         changes[key] = _Change(sides)
@@ -2390,7 +2327,6 @@ def _audit_structural(
                     "type": _one_of(*sorted(_ORDINARY_CHANNELS)),
                     "name": _string,
                     "flags": _channel_flags,
-                    "nsfw": _boolean,
                 },
             )
             if values.get("parent_id") is not None:
@@ -2499,7 +2435,6 @@ def _audit_update(
 ) -> Decision:
     if projection is None:
         return "unknown"
-    _require(bool(changes))
     cosmetics = _AUDIT_COSMETIC[kind]
     authority: dict[str, _Change] = {}
     for key, change in changes.items():
@@ -2532,18 +2467,6 @@ def _audit_update(
         old = projection.channels[target]
         _require(old[0] in _ORDINARY_CHANNELS)
         for key, change in authority.items():
-            if key == "nsfw":
-                for value in change.pair():
-                    effects.append(
-                        _channel_age_effect(
-                            old[0],
-                            target,
-                            {"nsfw": value},
-                            full_room=False,
-                            projection=projection,
-                        )
-                    )
-                continue
             for value in change.pair(nullable=key == "parent_id"):
                 if key == "permission_overwrites":
                     effects.append(
@@ -2601,7 +2524,7 @@ def _audit(data: _Object, projection: CertifiedProjection | None) -> Decision:
         return "unknown"
     target = data["target_id"]
     options = _object(data.get("options", {}))
-    changes = _audit_changes(data.get("changes", []))
+    changes = _audit_changes(data.get("changes", []), rule)
     if rule.kind == "overwrite":
         return _audit_overwrite(changes, _id(target), rule, options, projection)
     if rule.mode == "update":
@@ -2680,8 +2603,6 @@ def _judge(
     data, kind = node.data, node.kind
     checks = _FIELDS.get(kind, {})
     owned = set(checks) | {"guild_id"}
-    if kind == "channel":
-        owned.add("nsfw")
     if kind in {"member", "channel"} and node.context == "summary":
         owned.add("permissions")
         if "permissions" in data:

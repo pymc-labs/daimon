@@ -37,13 +37,12 @@ from daimon.core.place_decision import (
     room_maps,
 )
 from daimon.core.signed_contents import (
-    AGE_ROOM_TYPES,
+    SIGNED_ROOM_TYPES,
     THREAD_PARENT_TYPES,
     ScanFacts,
     decode_scan_facts,
     is_canonical_id,
     signed_contents,
-    signed_room_allowed,
 )
 from daimon.core.spaces import WORKSPACE, signed_room_of, spaces_of
 from daimon.core.stores.access_policy import (
@@ -180,7 +179,7 @@ def _normalized_members(raw: RawFacts) -> tuple[Member, ...]:
 
 
 def _confirmed_history(
-    history: History, *, raw: RawFacts, rows: Sequence[StoredChannelFact], scan_facts: ScanFacts
+    history: History, *, raw: RawFacts, rows: Sequence[StoredChannelFact]
 ) -> History:
     channels = {channel.id: channel for channel in raw.channels}
     ordinary = {row.channel_id: row for row in rows}
@@ -190,19 +189,11 @@ def _confirmed_history(
         for key in history.rooms
         if key.startswith(prefix)
         and (channel := channels.get(key[len(prefix) :])) is not None
-        and channel.type in AGE_ROOM_TYPES
+        and channel.type in SIGNED_ROOM_TYPES
         and (row := ordinary.get(channel.id)) is not None
         and not row.public_thread
-        and signed_room_allowed(
-            channel.id,
-            categories=scan_facts.categories,
-            room_nsfw=scan_facts.room_nsfw,
-            category_nsfw=scan_facts.category_nsfw,
-        )
     }
-    closed_threads = set(history.closed_threads) | {
-        prefix + thread_id for thread_id in scan_facts.unknown_threads
-    }
+    closed_threads = set(history.closed_threads)
     kept_threads: set[str] = set()
     for key in history.open_threads:
         if not key.startswith(prefix) or key in closed_threads:
@@ -372,7 +363,7 @@ async def signed_evidence_in(
     parent, parent_row = channels.get(parent_id), ordinary.get(parent_id)
     if parent is None or parent_row is None or parent_row.public_thread:
         return EvidenceRefused("not_public")
-    if parent.type not in AGE_ROOM_TYPES:
+    if parent.type not in SIGNED_ROOM_TYPES:
         return EvidenceRefused("not_public")
     thread, thread_row = channels.get(thread_id), ordinary.get(thread_id)
     thread_type = None
@@ -402,17 +393,7 @@ async def signed_evidence_in(
         category_id = facts.categories.get(parent_id)
         if category_id is None:
             return EvidenceRefused("uncategorized")
-        if (
-            facts.preview_features
-            or facts.nsfw_level not in {0, 2}
-            or not signed_room_allowed(
-                parent_id,
-                categories=facts.categories,
-                room_nsfw=facts.room_nsfw,
-                category_nsfw=facts.category_nsfw,
-            )
-            or thread_id in facts.unknown_threads
-        ):
+        if facts.preview_features:
             return EvidenceRefused("policy_denied")
     if thread is None:
         pending = True
@@ -503,9 +484,7 @@ async def signed_evidence_in(
 
     history = None
     if proof is not None and facts is not None:
-        history = _confirmed_history(
-            calculation.history(), raw=raw.facts, rows=rows, scan_facts=facts
-        )
+        history = _confirmed_history(calculation.history(), raw=raw.facts, rows=rows)
         member = members_by_id[proof.bot_user_id]  # the encoder verified the certified bot
         bot = DiscordMember(
             user_id=member.id,

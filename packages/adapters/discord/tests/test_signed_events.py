@@ -320,33 +320,7 @@ def _projection():
             "10": (11, "6", False, ()),
             "12": (12, "7", False, ()),
         },
-        ScanFacts(
-            {"6": "8"},
-            {"8": False},
-            {"6": False, "7": False, "9": False},
-            frozenset(),
-            0,
-            (),
-        ),
-    )
-
-
-def _age_wire_projection():
-    base = _projection()
-    return replace(
-        base,
-        channels={
-            **base.channels,
-            "40": (2, None, False, ()),
-            "41": (13, None, False, ()),
-            "42": (0, None, False, ()),
-            "43": (4, None, False, ()),
-        },
-        scan_facts=replace(
-            base.scan_facts,
-            room_nsfw={**base.scan_facts.room_nsfw, "42": None},
-            category_nsfw={**base.scan_facts.category_nsfw, "43": None},
-        ),
+        ScanFacts({"6": "8"}, ()),
     )
 
 
@@ -355,7 +329,6 @@ _CHANNEL = {
     "id": "6",
     "type": 0,
     "name": "item-a",
-    "nsfw": False,
     "parent_id": "8",
     "permission_overwrites": [{"type": 0, "id": "4", "allow": "1024", "deny": "0"}],
 }
@@ -370,7 +343,7 @@ _DISPATCH_CASES = {
     "RESUMED": (None, "unknown"),
     "GUILD_CREATE": ({"id": "1", "unavailable": False}, "unknown"),
     "GUILD_DELETE": ({"id": "1", "unavailable": False}, "yes"),
-    "GUILD_UPDATE": ({"id": "1", "owner_id": "2", "features": [], "nsfw_level": 0}, "no"),
+    "GUILD_UPDATE": ({"id": "1", "owner_id": "2", "features": []}, "no"),
     "GUILD_MEMBER_ADD": (_MEMBER, "yes"),
     "GUILD_MEMBER_REMOVE": ({"user": {"id": "2"}}, "yes"),
     "GUILD_BAN_ADD": ({"user": {"id": "2"}}, "yes"),
@@ -848,7 +821,7 @@ _SDK_PROTECTED_VALIDATORS = {
     "emoji": "id name roles",
     "entitlement": "application_id guild_id id sku_id type user_id",
     "forum_tag": "id name",
-    "guild": "features id member_count name nsfw_level owner_id permissions",
+    "guild": "features id member_count name owner_id permissions",
     "guild_product_purchase": "listing_id",
     "install_request": "permissions",
     "integration": "application_id id name role_id type",
@@ -4313,26 +4286,6 @@ _WIRE_DIFFERENCES = (
         ),
     ),
     _SdkWireRule(
-        "guild.Guild",
-        ("guild.Guild",),
-        "guild",
-        "nsfw_level",
-        None,
-        False,
-        ("literal", 0, 1, 2, 3),
-        "exact integer on full or partial reports",
-        "An embedded guild may omit the server age level",
-        (
-            "wire-guild-level-0",
-            "wire-guild-level-1",
-            "wire-guild-level-2",
-            "wire-guild-level-3",
-            "wire-guild-level-bool",
-            "wire-guild-level-full-omitted",
-            "wire-guild-partial-omitted",
-        ),
-    ),
-    _SdkWireRule(
         "interactions.PartialInteractionGuild",
         ("interactions.PartialInteractionGuild",),
         "guild",
@@ -4347,68 +4300,6 @@ _WIRE_DIFFERENCES = (
             "wire-interaction-feature-change",
             "wire-interaction-feature-duplicate",
             "wire-interaction-feature-omitted",
-        ),
-    ),
-    _SdkWireRule(
-        "channel._BaseGuildChannel",
-        (
-            "channel.TextChannel",
-            "channel.NewsChannel",
-            "channel.VoiceChannel",
-            "channel.CategoryChannel",
-            "channel.StageChannel",
-            "channel.ForumChannel",
-            "channel.MediaChannel",
-        ),
-        "channel",
-        "nsfw",
-        None,
-        False,
-        ("bool",),
-        "required for known full room updates",
-        "Excluded channels and certified null restrictions ignore their age assertion",
-        (
-            "wire-known-full-omitted",
-            "wire-known-partial-omitted",
-            "wire-voice-malformed",
-            "wire-stage-malformed",
-            "wire-null-room-true",
-            "wire-null-category-malformed",
-        ),
-    ),
-    _SdkWireRule(
-        "channel.ThreadChannel",
-        ("channel.ThreadChannel",),
-        "channel",
-        "nsfw",
-        None,
-        False,
-        ("bool",),
-        "optional inherited restriction",
-        "A public thread inherits its certified parent's restriction",
-        (
-            "wire-thread-omitted",
-            "wire-thread-false",
-            "wire-thread-true",
-            "wire-private-thread-true",
-        ),
-    ),
-    _SdkWireRule(
-        "interactions.PartialChannel",
-        ("interactions.PartialChannel",),
-        "channel",
-        "nsfw",
-        None,
-        False,
-        ("bool",),
-        "optional contextual restriction",
-        "Partial reports compare supplied age only when the restriction is known",
-        (
-            "wire-known-partial-omitted",
-            "wire-known-partial-true",
-            "wire-known-partial-null",
-            "wire-known-partial-malformed",
-            "wire-partial-certified-null",
         ),
     ),
     _SdkWireRule(
@@ -4676,8 +4567,6 @@ def _sdk_wire_identity(occurrence, duplicates):
             ("emoji", "id"),
             ("poll_answer", "answer_id"),
             ("guild", "features"),
-            ("guild", "nsfw_level"),
-            ("channel", "nsfw"),
         }
         or (
             kind in {"interaction", "interaction_metadata", "triggering_metadata"}
@@ -4988,14 +4877,6 @@ def _assert_sdk_protected_occurrences(sdk, dispatches):
         ):
             adjacent.add(identity)
             continue
-        if key == "nsfw" and kind == "channel":
-            assert field.owner in {
-                "channel._BaseGuildChannel",
-                "channel.ThreadChannel",
-                "interactions.PartialChannel",
-            }, (location, field.owner)
-            assert "nsfw" not in signed_events._CHANNEL_FIELDS, location
-            continue
         if key in _SDK_PROTECTED_VALIDATORS.get(kind, "").split():
             assert key in signed_events._FIELDS.get(kind, {}), (
                 f"{location}: missing {kind} validator"
@@ -5068,7 +4949,8 @@ _SDK_AUDIT_KEYS_BY_ACTION = {
             (10, 11, 12),
             "channel",
             (
-                ("A", "type name permission_overwrites nsfw"),
+                ("A", "type name permission_overwrites"),
+                ("ignored", "nsfw"),
                 ("F", "flags"),
                 (
                     "C",
@@ -5186,7 +5068,6 @@ for _action in (10, 12, 20, 22, 28, 30, 32, 110, 112):
         "permission_overwrites",
         "permissions",
         "archived",
-        "nsfw",
     }:
         if _key != "name" or _action in {10, 12, 110}:
             _properties[_key] = "S"
@@ -5275,6 +5156,10 @@ def _audit_rows_for_tag(action, target, key, tag, reviewed):
                 yield report({"key": key, side: valid}, expected)
                 yield report({"key": key, side: invalid}, U)
 
+    if tag == "ignored":
+        yield report(_change(key, False, True), base)
+        yield report(_change(key, new=None), base)
+        return
     if tag == "G":
         if allowed:
             yield report({"key": key, allowed: "1"}, base)
@@ -5300,7 +5185,6 @@ def _audit_rows_for_tag(action, target, key, tag, reviewed):
             "permission_overwrites": ([W], [{"id": "04", "type": 0, "allow": "0", "deny": "0"}]),
             "flags": (0, 2 if target == "role" else 131072),
             "archived": (False, 1),
-            "nsfw": (False, 1),
         }[key]
         yield report({"key": key, allowed: value}, base)
         yield report({"key": key, allowed: invalid}, U)
@@ -5370,7 +5254,6 @@ def _audit_rows_for_tag(action, target, key, tag, reviewed):
                 [{"id": "04", "type": 0, "allow": "0", "deny": "0"}],
             ),
             (11, "flags"): (0, 131072),
-            (11, "nsfw"): (False, 1),
             (31, "permissions"): ("1024", True),
             (31, "flags"): (0, 2),
             (111, "type"): (11, 12),
@@ -5752,10 +5635,6 @@ def test_sdk_audit_change_keys_have_target_meanings():
 
     for action, key, value, expected in (
         (1, "features", [], U),
-        (1, "nsfw_level", 0, U),
-        (110, "nsfw", False, U),
-        (111, "nsfw", False, U),
-        (112, "nsfw", False, U),
         (11, "permissions", "8", U),
         (31, "permission_overwrites", [W], U),
         (141, "$add", [{"id": "5"}], U),
@@ -5913,7 +5792,7 @@ def _envelope(name, payload, guild="1"):
         (_frame("EXAMPLE_EVENT", {"guild_id": "01"}), None, "unknown"),
         (_frame("GUILD_UPDATE", {"id": "1", "guild_id": "21", "owner_id": "2"}), None, "unknown"),
         (
-            _frame("GUILD_UPDATE", {"id": "1", "owner_id": "3", "features": [], "nsfw_level": 0}),
+            _frame("GUILD_UPDATE", {"id": "1", "owner_id": "3", "features": []}),
             1,
             "yes",
         ),
@@ -6116,7 +5995,7 @@ P21 = CertifiedProjection(
     {"21": 0, "24": 1024},
     {"22": (False, ("24",)), "23": (True, ("24",))},
     {},
-    ScanFacts({}, {}, {}, frozenset(), 0, ()),
+    ScanFacts({}, ()),
 )
 D = {"id": "20", "channel_id": "6"}
 INTERACTION_PAYLOAD = {"id": "20", "application_id": "21", "type": 2}
@@ -6126,7 +6005,7 @@ BOT = {**U3, "bot": True}
 B0 = {"user": {"id": "2"}, "roles": ["4"], "flags": 0}
 B = {**B0, "roles": ["5"]}
 V = {"user_id": "2", "channel_id": "6"}
-Q = {"id": "1", "owner_id": "2", "features": [], "nsfw_level": 0}
+Q = {"id": "1", "owner_id": "2", "features": []}
 R4 = {"id": "4", "permissions": "1024"}
 X = {"id": "4", "permissions": "0"}
 BAD = {"id": "4", "permissions": "bad"}
@@ -6138,7 +6017,6 @@ C6 = {
     "type": 0,
     "parent_id": "8",
     "permission_overwrites": [W],
-    "nsfw": False,
 }
 T10 = {"id": "10", "type": 11, "parent_id": "6", "thread_metadata": {"archived": False}}
 H = {**T10, "thread_metadata": {"archived": True}}
@@ -6313,8 +6191,6 @@ _RECOGNITION_KEYS = {
     "guild_id",
     "guild",
     "features",
-    "nsfw_level",
-    "nsfw",
     "owner_id",
     "member",
     "members",
@@ -6398,16 +6274,9 @@ _RECOGNITION_CASES = [
     ("bare-join", {"joined_at": None}, N),
     ("bare-timeout", {"communication_disabled_until": None}, N),
     ("bare-archive", {"archived": False}, U),
-    ("bare-nsfw", {"nsfw": True}, U),
     ("bare-features", {"features": ["DISCOVERABLE"]}, U),
-    ("bare-level", {"nsfw_level": 2}, U),
-    ("user-nsfw", {"user": {**U2, "nsfw": None}}, U),
-    ("channel-guild-age", {"channel": {"id": "6", "type": 0, "nsfw_level": 0}}, U),
     ("channel-guild-features", {"channel": {"id": "6", "type": 0, "features": []}}, U),
-    ("guild-channel-nsfw", {"guild": {"id": "1", "nsfw": False}}, U),
-    ("embedded-channel-age", {"channel": {"id": "6", "type": 0, "nsfw": False}}, N),
     ("embedded-guild-features", {"guild": {"id": "1", "features": ["EXAMPLE"]}}, N),
-    ("embedded-guild-age", {"guild": {"id": "1", "nsfw_level": 0}}, N),
     ("descriptive-only", {"label": "ordinary", "count": 1}, N),
     ("guild-local", {"guild_id": "1"}, N),
     ("guild-conflict", {"guild_id": "21"}, GU),
@@ -7288,7 +7157,7 @@ _EXEMPTIONS = [
     (
         "category-name",
         CHANNEL,
-        {"id": "8", "type": 4, "name": "client-a", "permission_overwrites": [], "nsfw": False},
+        {"id": "8", "type": 4, "name": "client-a", "permission_overwrites": []},
         N,
     ),
     ("thread-name", THREAD, {**T10, "name": "client-a"}, N),
@@ -7513,7 +7382,7 @@ def _extend_exemption_cases():
         "embed-field": (("embeds", 0, "fields", 0), {"value"}, ("name",)),
         "component-media": (("components", 0, "media"), {"url"}, ("flags",)),
         "component-file-name": (("components", 0), {"type", "file"}, ("name",)),
-        "guild-summary": ((), {"id", "owner_id", "features", "nsfw_level"}, ("permissions",)),
+        "guild-summary": ((), {"id", "owner_id", "features"}, ("permissions",)),
         "interaction-channel-summary": (("channel",), {"id", "type"}, ("permissions",)),
         "interaction-member-summary": (("member",), {"user", "roles"}, ("permissions",)),
         "resolved-channel-interaction": (
@@ -7541,7 +7410,7 @@ def _extend_exemption_cases():
         "thread-owner": ((), {"id", "type", "parent_id", "thread_metadata"}, ("owner_id",)),
         "group-dm-owner": ((), {"id", "type"}, ("owner_id",)),
         "thread-name": ((), {"id", "type", "parent_id", "thread_metadata"}, ("name",)),
-        "category-name": ((), {"id", "type", "permission_overwrites", "nsfw"}, ("name",)),
+        "category-name": ((), {"id", "type", "permission_overwrites"}, ("name",)),
     }
     for case, (path, required, fields) in single_fields.items():
         name, payload, expected = cases[case]
@@ -8465,13 +8334,13 @@ _CHANNEL_CASES = [
     (
         "category-no-parent",
         CHANNEL,
-        {"id": "8", "type": 4, "name": "group", "permission_overwrites": [], "nsfw": False},
+        {"id": "8", "type": 4, "name": "group", "permission_overwrites": []},
         N,
     ),
     (
         "category-overwrites",
         CHANNEL,
-        {"id": "8", "type": 4, "name": "group", "permission_overwrites": [W], "nsfw": False},
+        {"id": "8", "type": 4, "name": "group", "permission_overwrites": [W]},
         Y,
     ),
     ("partial-known", INTERACTION, {**INTERACTION_PAYLOAD, "channel": {"id": "6", "type": 0}}, N),
@@ -8768,11 +8637,6 @@ for _case, _action, _target, _key, _old, _new, _expected in [
     ("channel-type", 11, "6", "type", 0, 5, Y),
     ("channel-type-equal", 11, "6", "type", 0, 0, N),
     ("channel-type-bad", 11, "6", "type", 0, 99, U),
-    ("room-age-equal", 11, "6", "nsfw", False, False, N),
-    ("room-age-changed", 11, "6", "nsfw", False, True, Y),
-    ("room-age-both-different", 11, "6", "nsfw", True, True, Y),
-    ("room-age-malformed", 11, "6", "nsfw", False, 1, U),
-    ("room-age-missing", 11, "6", "nsfw", False, MISSING, U),
     ("topic", 11, "6", "topic", "a", "b", N),
     ("client", 11, "6", "name", "item", "client-a", Y),
     ("client-both-different", 11, "6", "name", "client-a", "client-b", Y),
@@ -9578,23 +9442,7 @@ _EVENT_FIELDS.extend(
         ("wire-guild-feature-unfamiliar", GUILD, {**Q, "features": ["EXAMPLE"]}, N),
         ("wire-guild-feature-change", GUILD, {**Q, "features": ["PREVIEW_ENABLED"]}, Y),
         ("wire-guild-feature-duplicate", GUILD, {**Q, "features": ["EXAMPLE", "EXAMPLE"]}, U),
-        ("wire-guild-level-bool", GUILD, {**Q, "nsfw_level": True}, U),
-        ("wire-guild-level-full-omitted", GUILD, _without(Q, "nsfw_level"), U),
         ("wire-guild-partial-omitted", MESSAGE, {**D, "guild": {"id": "1"}}, N),
-        ("wire-known-full-omitted", CHANNEL, _without(C6, "nsfw"), U),
-        ("wire-thread-omitted", THREAD, T10, N),
-        ("wire-thread-false", THREAD, {**T10, "nsfw": False}, N),
-        ("wire-thread-true", THREAD, {**T10, "nsfw": True}, U),
-        (
-            "wire-private-thread-true",
-            THREAD,
-            {**T10, "id": "12", "type": 12, "parent_id": "7", "nsfw": True},
-            N,
-        ),
-        *(
-            (f"wire-guild-level-{level}", GUILD, {**Q, "nsfw_level": level}, N if level == 0 else Y)
-            for level in (0, 1, 2, 3)
-        ),
         *(
             (
                 f"wire-interaction-feature-{case}",
@@ -9609,84 +9457,27 @@ _EVENT_FIELDS.extend(
                 ("omitted", {}, N),
             )
         ),
-        *(
-            (
-                f"wire-known-partial-{case}",
-                INTERACTION,
-                {
-                    **INTERACTION_PAYLOAD,
-                    "data": _resolved(channels={"6": {"id": "6", "type": 0, **fields}}),
-                },
-                expected,
-            )
-            for case, fields, expected in (
-                ("omitted", {}, N),
-                ("true", {"nsfw": True}, Y),
-                ("null", {"nsfw": None}, U),
-                ("malformed", {"nsfw": 1}, U),
-            )
-        ),
     ]
 )
-_AGE_WIRE_FIELDS = [
-    (
-        label,
-        CHANNEL,
-        {
-            "id": channel_id,
-            "type": kind,
-            "name": "item-a",
-            "parent_id": None,
-            "permission_overwrites": [],
-            "nsfw": nsfw,
-        },
-        N,
-    )
-    for label, channel_id, kind, nsfw in (
-        ("wire-voice-malformed", "40", 2, 1),
-        ("wire-stage-malformed", "41", 13, 1),
-        ("wire-null-room-true", "42", 0, True),
-        ("wire-null-category-malformed", "43", 4, 1),
-    )
-]
-_AGE_WIRE_FIELDS.append(
-    (
-        "wire-partial-certified-null",
-        INTERACTION,
-        {
-            **INTERACTION_PAYLOAD,
-            "data": _resolved(channels={"42": {"id": "42", "type": 0, "nsfw": 1}}),
-        },
-        N,
-    )
-)
-_EVENT_FIELDS.extend(_AGE_WIRE_FIELDS)
-_AGE_WIRE_IDS = {row[0] for row in _AGE_WIRE_FIELDS}
 
 
 @pytest.mark.parametrize(
-    ("name", "payload", "expected", "sequence", "projections"),
+    ("name", "payload", "expected", "sequence"),
     _cases(
-        [
-            (*row, 2, {1: _age_wire_projection()} if row[0] in _AGE_WIRE_IDS else None)
-            for row in _EVENT_FIELDS
-        ]
+        [(*row, 2) for row in _EVENT_FIELDS]
         + [
-            ("sequence-bool", "MESSAGE_DELETE", D, U, False, None),
-            ("sequence-valid", "MESSAGE_DELETE", D, N, 2, None),
+            ("sequence-bool", "MESSAGE_DELETE", D, U, False),
+            ("sequence-valid", "MESSAGE_DELETE", D, N, 2),
         ]
     ),
 )
-def test_event_field_presence_nullability_and_ranges(
-    name, payload, expected, sequence, projections
-):
+def test_event_field_presence_nullability_and_ranges(name, payload, expected, sequence):
     _assert_effect(
         name,
         payload,
         expected,
         guild=None if expected in (GU, GN) else "1",
         sequence=sequence,
-        projections=projections,
     )
 
 
@@ -9919,7 +9710,7 @@ _AGREEING_BOT = CertifiedProjection(
     P21.roles,
     {"22": (False, ("24",)), "3": (True, ("24",))},
     {},
-    ScanFacts({}, {}, {}, frozenset(), 0, ()),
+    ScanFacts({}, ()),
 )
 
 
@@ -9971,7 +9762,7 @@ def test_classifier_matches_signed_normalization_rules():
     assert signed_events._PERMISSION_MASK == signed_contents.PERMISSION_MASK == 66568
     assert signed_events._ROLE_PERMISSION_MASK == signed_contents.ROLE_PERMISSION_MASK == 66600
     assert signed_events._ROOM_TYPES == signed_contents.ROOM_TYPES == {0, 2, 5, 13, 15, 16}
-    assert signed_events.AGE_ROOM_TYPES == audience_rest.AGE_ROOM_TYPES == {0, 5, 15, 16}
+    assert {0, 5, 15, 16} == signed_contents.SIGNED_ROOM_TYPES
     assert (
         signed_events._THREAD_PARENTS
         == audience_rest.THREAD_PARENT_TYPES
@@ -10021,7 +9812,7 @@ def test_role_comparison_rejects_invalid_permission_bits(bits):
 _REQUIRED_FIELDS = {
     "GUILD_CREATE": (("id",),),
     "GUILD_DELETE": (("id",),),
-    GUILD: (("id",), ("owner_id",), ("features",), ("nsfw_level",)),
+    GUILD: (("id",), ("owner_id",), ("features",)),
     "GUILD_MEMBER_ADD": (("user",), ("user", "id"), ("roles",)),
     "GUILD_MEMBER_REMOVE": (("user",), ("user", "id")),
     MEMBER: (("user",), ("user", "id"), ("roles",)),
@@ -10033,7 +9824,7 @@ _REQUIRED_FIELDS = {
     "GUILD_ROLE_DELETE": (("role_id",),),
     "CHANNEL_CREATE": (("id",), ("type",)),
     "CHANNEL_DELETE": (("id",), ("type",)),
-    CHANNEL: (("id",), ("type",), ("name",), ("parent_id",), ("permission_overwrites",), ("nsfw",)),
+    CHANNEL: (("id",), ("type",), ("name",), ("parent_id",), ("permission_overwrites",)),
     "CHANNEL_PINS_UPDATE": (("channel_id",),),
     "THREAD_CREATE": (
         ("id",),
@@ -10309,29 +10100,11 @@ def _wire_effect_witnesses(labels):
     return cases
 
 
-def test_application_command_has_no_channel_age_authority():
-    payload, _ = _DISPATCH_CASES[COMMAND]
-    _assert_effect(COMMAND, {**payload, "nsfw": False}, U)
-    _assert_effect(
-        INTERACTION,
-        {
-            **INTERACTION_PAYLOAD,
-            "future": {"application_command": {"name": "item-a", "nsfw": None}},
-        },
-        GU,
-        guild=None,
-    )
-
-
-_AGE_CATEGORY = {"id": "8", "type": 4, "name": "item-a", "permission_overwrites": [], "nsfw": False}
-
-
 @pytest.mark.parametrize(
     ("name", "payload", "expected", "mode"),
     _cases(
         [
             ("full-no-features", GUILD, _without(Q, "features"), U, "default"),
-            ("full-no-level", GUILD, _without(Q, "nsfw_level"), U, "default"),
             ("full-same", GUILD, Q, N, "default"),
             (
                 "unfamiliar-features",
@@ -10382,9 +10155,6 @@ _AGE_CATEGORY = {"id": "8", "type": 4, "name": "item-a", "permission_overwrites"
             ("invalid-null-features", GUILD, {**Q, "features": None}, U, "default"),
             ("invalid-string-features", GUILD, {**Q, "features": "EXAMPLE"}, U, "default"),
             ("nonstring-feature", GUILD, {**Q, "features": [True]}, U, "default"),
-            ("bool-level", GUILD, {**Q, "nsfw_level": False}, U, "default"),
-            ("float-level", GUILD, {**Q, "nsfw_level": 0.0}, U, "default"),
-            ("unsupported-level", GUILD, {**Q, "nsfw_level": 4}, U, "default"),
             ("no-projection", GUILD, Q, U, "absent"),
             (
                 "competing-owner-change",
@@ -10450,20 +10220,10 @@ _AGE_CATEGORY = {"id": "8", "type": 4, "name": "item-a", "permission_overwrites"
                 (EventEffect(1, "no"), EventEffect(21, "yes")),
                 "both-guilds",
             ),
-            *[
-                (
-                    f"level-{level}",
-                    GUILD,
-                    {**Q, "nsfw_level": level},
-                    N if level == 0 else Y,
-                    "default",
-                )
-                for level in (0, 1, 2, 3)
-            ],
         ]
     ),
 )
-def test_guild_preview_and_age_reports(name, payload, expected, mode):
+def test_guild_preview_reports(name, payload, expected, mode):
     projections = None
     if mode == "both":
         row = _projection()
@@ -10484,192 +10244,6 @@ def test_guild_preview_and_age_reports(name, payload, expected, mode):
 
 
 @pytest.mark.parametrize(
-    ("name", "payload", "expected", "mode"),
-    _cases(
-        [
-            ("known-room-false", CHANNEL, C6, N, "default"),
-            ("known-room-true", CHANNEL, {**C6, "nsfw": True}, Y, "default"),
-            ("known-room-missing", CHANNEL, _without(C6, "nsfw"), U, "default"),
-            ("known-room-malformed", CHANNEL, {**C6, "nsfw": 0}, U, "default"),
-            ("known-category-false", CHANNEL, _AGE_CATEGORY, N, "default"),
-            ("known-category-true", CHANNEL, {**_AGE_CATEGORY, "nsfw": True}, Y, "default"),
-            ("known-category-missing", CHANNEL, _without(_AGE_CATEGORY, "nsfw"), U, "default"),
-            ("known-category-malformed", CHANNEL, {**_AGE_CATEGORY, "nsfw": None}, U, "default"),
-            (
-                "known-room-partial",
-                INTERACTION,
-                {**INTERACTION_PAYLOAD, "channel": {"id": "6", "type": 0}},
-                N,
-                "default",
-            ),
-            (
-                "known-category-partial",
-                INTERACTION,
-                {**INTERACTION_PAYLOAD, "channel": {"id": "8", "type": 4}},
-                N,
-                "default",
-            ),
-            (
-                "unknown-room-false",
-                CHANNEL,
-                {**C6, "id": "42", "parent_id": None, "permission_overwrites": []},
-                N,
-                "extended",
-            ),
-            (
-                "unknown-room-malformed",
-                CHANNEL,
-                {
-                    **C6,
-                    "id": "42",
-                    "parent_id": None,
-                    "permission_overwrites": [],
-                    "nsfw": 1,
-                },
-                N,
-                "extended",
-            ),
-            (
-                "unknown-category-true",
-                CHANNEL,
-                {**_AGE_CATEGORY, "id": "43", "nsfw": True},
-                N,
-                "extended",
-            ),
-            (
-                "unknown-category-missing",
-                CHANNEL,
-                _without({**_AGE_CATEGORY, "id": "43"}, "nsfw"),
-                N,
-                "extended",
-            ),
-            ("missing-entry", CHANNEL, C6, U, "missing-room"),
-            ("room-to-voice", CHANNEL, {**C6, "type": 2}, Y, "default"),
-            (
-                "direct-message",
-                INTERACTION,
-                {
-                    **INTERACTION_PAYLOAD,
-                    "channel": {"id": "40", "type": 1, "nsfw": {"example": True}},
-                },
-                GN,
-                "direct",
-            ),
-            (
-                "direct-message-structure",
-                INTERACTION,
-                {
-                    **INTERACTION_PAYLOAD,
-                    "channel": {"id": "40", "type": 1, "nsfw": 1, "parent_id": "8"},
-                },
-                GU,
-                "direct",
-            ),
-            (
-                "direct-message-guild",
-                INTERACTION,
-                {**INTERACTION_PAYLOAD, "channel": {"id": "40", "type": 1, "nsfw": False}},
-                U,
-                "default",
-            ),
-            *[
-                (f"{case}{suffix}", name, {**payload, "nsfw": value}, Y, "default")
-                for case, name, payload in (
-                    ("create-malformed", "CHANNEL_CREATE", {"id": "40", "type": 0}),
-                    ("create-known-malformed", "CHANNEL_CREATE", C6),
-                    ("delete-malformed", "CHANNEL_DELETE", C6),
-                    ("delete-absent-malformed", "CHANNEL_DELETE", {"id": "40", "type": 0}),
-                )
-                for suffix, value in (("", 1), ("-null", None))
-            ],
-        ]
-    ),
-)
-def test_channel_age_reports_use_certified_kind(name, payload, expected, mode):
-    projections = None
-    if mode == "extended":
-        projections = {1: _age_wire_projection()}
-    elif mode == "missing-room":
-        row = _projection()
-        projections = {
-            1: replace(row, scan_facts=replace(row.scan_facts, room_nsfw={"7": False, "9": False}))
-        }
-    _assert_effect(
-        name, payload, expected, guild=None if mode == "direct" else "1", projections=projections
-    )
-
-
-@pytest.mark.parametrize(
-    ("name", "payload", "expected", "mode"),
-    _cases(
-        [
-            ("public-omitted", THREAD, T10, N, "default"),
-            ("public-false", THREAD, {**T10, "nsfw": False}, N, "default"),
-            ("public-true", THREAD, {**T10, "nsfw": True}, U, "default"),
-            ("public-null", THREAD, {**T10, "nsfw": None}, U, "default"),
-            ("public-numeric", THREAD, {**T10, "nsfw": 0}, U, "default"),
-            ("public-object", THREAD, {**T10, "nsfw": {"example": True}}, U, "default"),
-            ("new-active-true", "THREAD_CREATE", {**T10, "id": "13", "nsfw": True}, U, "default"),
-            ("new-active-false", "THREAD_CREATE", {**T10, "id": "13", "nsfw": False}, N, "default"),
-            (
-                "announcement-compatible",
-                "THREAD_CREATE",
-                {**T10, "id": "13", "type": 10, "parent_id": "9", "nsfw": True},
-                U,
-                "default",
-            ),
-            ("known-exception", THREAD, {**T10, "nsfw": True}, N, "exception"),
-            ("excluded-parent-false", THREAD, {**T10, "nsfw": False}, N, "restricted-parent"),
-            ("excluded-parent-malformed", THREAD, {**T10, "nsfw": 1}, N, "restricted-parent"),
-            ("excluded-category-null", THREAD, {**T10, "nsfw": None}, N, "restricted-category"),
-            (
-                "private-nsfw",
-                THREAD,
-                {**T10, "id": "12", "type": 12, "parent_id": "7", "nsfw": True},
-                N,
-                "default",
-            ),
-            ("incompatible-parent", THREAD, {**T10, "parent_id": "9", "nsfw": False}, U, "default"),
-            (
-                "missing-parent",
-                "THREAD_CREATE",
-                {**T10, "id": "13", "parent_id": "99", "nsfw": False},
-                U,
-                "default",
-            ),
-            ("missing-parent-evidence", THREAD, T10, U, "missing-parent-age"),
-            ("missing-projection", THREAD, T10, U, "absent"),
-            ("archive", THREAD, H, Y, "default"),
-            ("archive-age-uncertainty", THREAD, {**H, "nsfw": True}, U, "default"),
-            ("absent-archive", THREAD, {**H, "id": "13", "nsfw": False}, U, "default"),
-            (
-                "private-archive",
-                THREAD,
-                {**H, "id": "12", "type": 12, "parent_id": "7", "nsfw": True},
-                N,
-                "default",
-            ),
-        ]
-    ),
-)
-def test_thread_age_reports_follow_inheritance(name, payload, expected, mode):
-    row = _projection()
-    if mode == "absent":
-        projections = {}
-    elif mode == "default":
-        projections = None
-    else:
-        changes = {
-            "exception": {"unknown_threads": frozenset({"10"})},
-            "restricted-parent": {"room_nsfw": {"6": True, "7": False, "9": False}},
-            "restricted-category": {"category_nsfw": {"8": True}},
-            "missing-parent-age": {"room_nsfw": {"7": False, "9": False}},
-        }[mode]
-        projections = {1: replace(row, scan_facts=replace(row.scan_facts, **changes))}
-    _assert_effect(name, payload, expected, projections=projections)
-
-
-@pytest.mark.parametrize(
     ("assertion", "expected"),
     [
         pytest.param({"role": X}, Y, id="changed-role"),
@@ -10677,83 +10251,55 @@ def test_thread_age_reports_follow_inheritance(name, payload, expected, mode):
         pytest.param({"guild_id": "21"}, GU, id="conflicting-guild"),
     ],
 )
-def test_age_assertions_preserve_nested_authority_and_scope(assertion, expected):
-    _assert_effect(
-        CHANNEL,
-        {
-            **C6,
-            "id": "42",
-            "parent_id": None,
-            "permission_overwrites": [],
-            "nsfw": assertion,
-        },
-        expected,
-        projections={1: _age_wire_projection()},
-    )
+def test_ignored_fields_preserve_nested_authority_and_scope(assertion, expected):
+    _assert_effect(CHANNEL, {**C6, "nsfw": assertion}, expected)
+
+
+@pytest.mark.parametrize("value", [True, None, 1, {"example": True}])
+def test_age_fields_do_not_change_event_decisions(value):
+    category = {"id": "8", "type": 4, "name": "group", "permission_overwrites": []}
+    for name, payload, expected in (
+        (GUILD, {**Q, "nsfw_level": value}, N),
+        (CHANNEL, {**C6, "nsfw": value}, N),
+        (CHANNEL, {**category, "nsfw": value}, N),
+        (THREAD, {**T10, "nsfw": value}, N),
+        (
+            INTERACTION,
+            {**INTERACTION_PAYLOAD, "channel": {"id": "8", "type": 4, "nsfw": value}},
+            N,
+        ),
+        (CHANNEL, {**C6, "type": 2, "nsfw": value}, Y),
+        (THREAD, {**H, "nsfw": value}, Y),
+        (GUILD, {**Q, "features": ["DISCOVERABLE"], "nsfw_level": value}, Y),
+    ):
+        _assert_effect(name, payload, expected)
 
 
 @pytest.mark.parametrize(
-    ("payload", "expected", "mode"),
-    _cases(
-        [
-            (
-                "old-different-new-equal",
-                _audit(11, "6", _change("nsfw", True, False)),
-                Y,
-                "default",
-            ),
-            (
-                "new-different-old-equal",
-                _audit(11, "6", _change("nsfw", False, True)),
-                Y,
-                "default",
-            ),
-            ("paired-different", _audit(11, "6", _change("nsfw", True, True)), Y, "default"),
-            ("paired-equal", _audit(11, "6", _change("nsfw", False, False)), N, "default"),
-            ("malformed-old", _audit(11, "6", _change("nsfw", 0, False)), U, "default"),
-            ("malformed-new", _audit(11, "6", _change("nsfw", False, None)), U, "default"),
-            ("known-room-missing-old", _audit(11, "6", _change("nsfw", new=False)), U, "default"),
-            ("known-room-missing-new", _audit(11, "6", _change("nsfw", old=False)), U, "default"),
-            ("known-category", _audit(11, "8", _change("nsfw", False, True)), Y, "default"),
-            ("unknown-room-paired", _audit(11, "42", _change("nsfw", None, 1)), N, "extended"),
-            (
-                "unknown-room-missing-old",
-                _audit(11, "42", _change("nsfw", new=None)),
-                U,
-                "extended",
-            ),
-            (
-                "unknown-room-missing-new",
-                _audit(11, "42", _change("nsfw", old=None)),
-                U,
-                "extended",
-            ),
-            ("unknown-category-paired", _audit(11, "43", _change("nsfw", {}, None)), N, "extended"),
-            ("voice-paired", _audit(11, "40", _change("nsfw", 1, None)), N, "extended"),
-            ("stage-paired", _audit(11, "41", _change("nsfw", None, 1)), N, "extended"),
-            ("stage-missing-side", _audit(11, "41", _change("nsfw", old=False)), U, "extended"),
-            ("unresolved-target", _audit(11, "99", _change("nsfw", False, False)), U, "default"),
-            ("incompatible-target", _audit(11, "10", _change("nsfw", False, False)), U, "default"),
-            ("10-new-only", _audit(10, "40", _change("nsfw", new=False)), Y, "default"),
-            ("10-old-only", _audit(10, "40", _change("nsfw", old=False)), U, "default"),
-            ("10-pair", _audit(10, "40", _change("nsfw", True, False)), U, "default"),
-            ("10-malformed", _audit(10, "40", _change("nsfw", new=1)), U, "default"),
-            ("12-old-only", _audit(12, "6", _change("nsfw", old=True)), Y, "default"),
-            ("12-new-only", _audit(12, "6", _change("nsfw", new=True)), U, "default"),
-            ("12-pair", _audit(12, "6", _change("nsfw", True, False)), U, "default"),
-            ("12-malformed", _audit(12, "6", _change("nsfw", old=None)), U, "default"),
-            ("1-features", _audit(1, "1", _change("features", [], ["DISCOVERABLE"])), U, "default"),
-            ("1-nsfw-level", _audit(1, "1", _change("nsfw_level", 0, 1)), U, "default"),
-            ("110-new-only", _audit(110, "13", _change("nsfw", new=False)), U, "default"),
-            ("111-paired", _audit(111, "10", _change("nsfw", False, False)), U, "default"),
-            ("112-old-only", _audit(112, "10", _change("nsfw", old=False)), U, "default"),
-        ]
-    ),
+    ("action", "target", "key", "expected"),
+    [
+        (1, "1", "nsfw_level", N),
+        (11, "8", "nsfw", N),
+        (110, "13", "nsfw", N),
+        (111, "10", "nsfw", N),
+        (112, "10", "nsfw", Y),
+        (11, "99", "nsfw", U),
+        (11, "10", "nsfw", U),
+    ],
 )
-def test_audit_age_sides_and_excluded_targets(payload, expected, mode):
-    _assert_effect(
-        AUDIT,
-        payload,
-        expected,
-        projections={1: _age_wire_projection()} if mode == "extended" else None,
-    )
+def test_ignored_audit_properties_preserve_target_checks(action, target, key, expected):
+    _assert_effect(AUDIT, _audit(action, target, _change(key, new=None)), expected)
+
+
+@pytest.mark.parametrize(
+    ("action", "target", "key", "change", "expected"),
+    [
+        (1, "1", "nsfw_level", _change("features", [], ["DISCOVERABLE"]), U),
+        (11, "6", "nsfw", _change("parent_id", "8", None), Y),
+        (111, "10", "nsfw", _change("archived", False, True), Y),
+        (11, "6", "nsfw", _change("future", 1, 2), U),
+        (11, "6", "nsfw", _change("permission_overwrites", [W], []), Y),
+    ],
+)
+def test_ignored_audit_properties_preserve_other_changes(action, target, key, change, expected):
+    _assert_effect(AUDIT, _audit(action, target, _change(key, new=True), change), expected)

@@ -61,16 +61,17 @@ def snapshot() -> GuildSnapshot:
     )
 
 
-_PREVIEW_STORED_JSON = '{"v":2,"categories":{"20":"100"},"category_nsfw":{"100":false},"room_nsfw":{"20":false},"unknown_threads":["200"],"nsfw_level":0,"preview_features":["DISCOVERABLE","PREVIEW_ENABLED"]}'
+_PREVIEW_STORED_JSON = (
+    '{"v":3,"categories":{"20":"100"},"preview_features":["DISCOVERABLE","PREVIEW_ENABLED"]}'
+)
 _PREVIEW_BYTES = (
-    b'{"bot":"11","categories":[["20","100"]],"category_nsfw":[["100",false]],'
+    b'{"bot":"11","categories":[["20","100"]],'
     b'"channels":[["100",4,null,false,[]],["20",0,null,true,[[0,"3",1024,8],[1,'
     b'"2",0,65536]]],["200",11,"20",false,[]],["9",2,null,false,[]]],"guild":"10",'
-    b'"members":[["11",true,["21"]],["2",false,["21","3"]]],"nsfw_level":0,'
+    b'"members":[["11",true,["21"]],["2",false,["21","3"]]],'
     b'"ordinary":[["20",null,false,true,false,false],["200","20",true,false,true,'
     b'false]],"owner":"2","preview_features":["DISCOVERABLE","PREVIEW_ENABLED"],'
-    b'"roles":[["10",1024],["21",8],["3",65536]],"room_nsfw":[["20",false]],'
-    b'"unknown_threads":["200"],"v":2}'
+    b'"roles":[["10",1024],["21",8],["3",65536]],"v":3}'
 )
 
 
@@ -78,49 +79,48 @@ _VECTORS = (
     pytest.param(
         _PREVIEW_STORED_JSON,
         _PREVIEW_BYTES,
-        541,
-        "39a7ac2fe943dad76c3c421eca1098bdb6c09de5415ea463175d7b61df7b60a4",
+        441,
+        "e787a220f2baa872ac7b2e15168617238ae3210fd1906b185ab7683b2a82b409",
         False,
-        id="preview-and-public-exception",
+        id="preview-and-public-thread",
     ),
     pytest.param(
         _PREVIEW_STORED_JSON,
         _PREVIEW_BYTES.replace(b'["21",8]', b'["21",40]'),
-        542,
-        "2645fa3ba7fb6e2a4a2c596773723d64dcbf50b5810a5911434f8f2066c3a57c",
+        442,
+        "3b766c596a953fbf7eb0438d4e47d6007447e49d99edc2b757abb096d803849a",
         True,
         id="manage-server",
     ),
     pytest.param(
-        '{"v":2,"categories":{},"category_nsfw":{"100":null},"room_nsfw":{"20":null},"unknown_threads":[],"nsfw_level":1,"preview_features":[]}',
+        '{"v":3,"categories":{},"preview_features":[]}',
         (
-            b'{"bot":"11","categories":[],"category_nsfw":[["100",null]],'
+            b'{"bot":"11","categories":[],'
             b'"channels":[["100",4,null,false,[]],["20",0,null,true,[[0,"3",1024,8],[1,'
             b'"2",0,65536]]],["200",12,"20",false,[]],["9",2,null,false,[]]],"guild":"10",'
-            b'"members":[["11",true,["21"]],["2",false,["21","3"]]],"nsfw_level":1,'
+            b'"members":[["11",true,["21"]],["2",false,["21","3"]]],'
             b'"ordinary":[["20",null,false,true,false,false],["200","20",false,false,true,'
             b'false]],"owner":"2","preview_features":[],"roles":[["10",1024],["21",8],'
-            b'["3",65536]],"room_nsfw":[["20",null]],"unknown_threads":[],"v":2}'
+            b'["3",65536]],"v":3}'
         ),
-        491,
-        "da22bcc6daea287275d53b8d68e13b89c4a9c58544dcaa6326f54d5f31100d4a",
+        398,
+        "861a04074e910230df49e1725fc6ca57034278c80ae863903705160bd0b78965",
         False,
-        id="unknown-restrictions-and-private-thread",
+        id="private-thread",
     ),
     pytest.param(
-        '{"v":2,"categories":{"9":"100","20":"100"},"category_nsfw":{"100":false},"room_nsfw":{"20":false,"30":true},"unknown_threads":[],"nsfw_level":2,"preview_features":[]}',
+        '{"v":3,"categories":{"9":"100","20":"100"},"preview_features":[]}',
         (
-            b'{"bot":"11","categories":[["20","100"],["9","100"]],"category_nsfw":[["100",'
-            b'false]],"channels":[["100",4,null,false,[]],["20",5,null,true,[[0,"3",1024,'
+            b'{"bot":"11","categories":[["20","100"],["9","100"]],'
+            b'"channels":[["100",4,null,false,[]],["20",5,null,true,[[0,"3",1024,'
             b'8],[1,"2",0,65536]]],["200",10,"20",false,[]],["30",15,null,false,[]],["40",'
             b'13,null,false,[]],["9",2,null,false,[]]],"guild":"10","members":[["11",true,'
-            b'["21"]],["2",false,["21","3"]]],"nsfw_level":2,"ordinary":[["20",null,false,'
+            b'["21"]],["2",false,["21","3"]]],"ordinary":[["20",null,false,'
             b'true,false,false],["200","20",true,false,true,false]],"owner":"2",'
-            b'"preview_features":[],"roles":[["10",1024],["21",8],["3",65536]],'
-            b'"room_nsfw":[["20",false],["30",true]],"unknown_threads":[],"v":2}'
+            b'"preview_features":[],"roles":[["10",1024],["21",8],["3",65536]],"v":3}'
         ),
-        576,
-        "d1eeaf4849eb6245d9420e6bc64a6d28e819e759aaf73fc54601018015ad7144",
+        469,
+        "55e024d27afe78e202b5a5f2c08739784e014a8cf1f18d813b0822f3ceb9d5e0",
         False,
         id="announcement-forum-voice-and-stage",
     ),
@@ -128,14 +128,7 @@ _VECTORS = (
 
 
 def _scan_facts():
-    return contents.ScanFacts(
-        {"20": "100"},
-        {"100": False},
-        {"20": False},
-        frozenset({"200"}),
-        0,
-        ("DISCOVERABLE", "PREVIEW_ENABLED"),
-    )
+    return contents.ScanFacts({"20": "100"}, ("DISCOVERABLE", "PREVIEW_ENABLED"))
 
 
 def _ordinary(snapshot):
@@ -161,15 +154,15 @@ async def test_fixed_vector_matches_scan_and_readback(
 ) -> None:
     stored_object = json.loads(stored_json)
     facts = _scan_facts()
-    if stored_object["nsfw_level"] == 1:
+    if not stored_object["categories"]:
         snapshot = replace(
             snapshot,
             channels=tuple(
                 replace(row, type=12) if row.id == "200" else row for row in snapshot.channels
             ),
         )
-        facts = contents.ScanFacts({}, {"100": None}, {"20": None}, frozenset(), 1, ())
-    elif stored_object["nsfw_level"] == 2:
+        facts = contents.ScanFacts({}, ())
+    elif "9" in stored_object["categories"]:
         voice, thread, parent, category = snapshot.channels
         snapshot = replace(
             snapshot,
@@ -182,14 +175,7 @@ async def test_fixed_vector_matches_scan_and_readback(
                 AudienceChannel("40", 13, "example"),
             ),
         )
-        facts = contents.ScanFacts(
-            {"9": "100", "20": "100"},
-            {"100": False},
-            {"20": False, "30": True},
-            frozenset(),
-            2,
-            (),
-        )
+        facts = contents.ScanFacts({"9": "100", "20": "100"}, ())
     if manage_server:
         snapshot = replace(snapshot, role_permissions={**snapshot.role_permissions, "21": 40})
     ordinary = _ordinary(snapshot)
@@ -226,7 +212,6 @@ async def test_fixed_vector_matches_scan_and_readback(
     reordered_facts = replace(
         facts,
         categories=dict(reversed(tuple(facts.categories.items()))),
-        room_nsfw=dict(reversed(tuple(facts.room_nsfw.items()))),
     )
     assert (
         contents.signed_contents(
@@ -290,7 +275,6 @@ def test_projection_rejects_malformed_facts_before_masking(
             raw = replace(
                 raw, channels=(voice, replace(thread, type=12, parent_id="9"), room, category)
             )
-            facts = replace(facts, unknown_threads=frozenset())
         case "absent-parent":
             raw = replace(raw, channels=(voice, replace(thread, parent_id=None), room, category))
         case "category-child":
@@ -310,40 +294,29 @@ def test_projection_rejects_malformed_facts_before_masking(
 def test_scan_facts_are_owned_and_immutable(snapshot):
     raw = raw_facts_of(snapshot)
     categories = {"20": "100"}
-    category_nsfw = {"100": False}
-    room_nsfw = {"20": False}
-    facts = contents.ScanFacts(categories, category_nsfw, room_nsfw, frozenset({"200"}), 0, ())
+    features = ["DISCOVERABLE"]
+    facts = contents.ScanFacts(categories, tuple(features))
     original = contents.signed_contents(raw, {}, bot_user_id="11", scan_facts=facts)
     categories.clear()
-    category_nsfw["100"] = True
-    room_nsfw["20"] = None
+    features.clear()
     detached = contents.encode_scan_facts(facts)
     detached["categories"].clear()
-    detached["category_nsfw"]["100"] = None
-    detached["room_nsfw"]["20"] = True
-    detached["unknown_threads"].clear()
-    for mapping, key in [
-        (facts.categories, "20"),
-        (facts.category_nsfw, "100"),
-        (facts.room_nsfw, "20"),
-    ]:
-        with pytest.raises(TypeError):
-            mapping[key] = None
-    assert facts == contents.ScanFacts(
-        {"20": "100"}, {"100": False}, {"20": False}, frozenset({"200"}), 0, ()
-    ), "the evidence owns its values"
-    assert contents.signed_contents(raw, {}, bot_user_id="11", scan_facts=facts) == original, (
-        "mutating source and encoded values cannot change the digest input"
-    )
+    detached["preview_features"].clear()
+    with pytest.raises(TypeError):
+        facts.categories["20"] = "101"
+    assert facts == contents.ScanFacts({"20": "100"}, ("DISCOVERABLE",))
+    assert contents.signed_contents(raw, {}, bot_user_id="11", scan_facts=facts) == original
 
 
 @pytest.mark.parametrize(
     ("key", "invalid"),
     [
         ("v", 1),
+        ("v", 2),
         ("v", True),
-        ("v", 2.0),
-        ("v", 3),
+        ("v", 3.0),
+        ("v", "3"),
+        ("v", 4),
         ("categories", []),
         ("categories", {"020": "100"}),
         ("categories", {"20": "0100"}),
@@ -352,29 +325,6 @@ def test_scan_facts_are_owned_and_immutable(snapshot):
         ("categories", {"200": "100"}),
         ("categories", {"30": "100"}),
         ("categories", {"20": "101"}),
-        ("category_nsfw", []),
-        ("category_nsfw", {"100": 0}),
-        ("category_nsfw", {}),
-        ("category_nsfw", {"100": False, "101": None}),
-        ("category_nsfw", {"0100": False}),
-        ("room_nsfw", []),
-        ("room_nsfw", {"20": 1}),
-        ("room_nsfw", {}),
-        ("room_nsfw", {"20": False, "9": False}),
-        ("room_nsfw", {"020": False}),
-        ("unknown_threads", "200"),
-        ("unknown_threads", [200]),
-        ("unknown_threads", ["0200"]),
-        ("unknown_threads", ["200", "200"]),
-        ("unknown_threads", ["200", "10"]),
-        ("unknown_threads", ["20"]),
-        ("unknown_threads", ["201"]),
-        ("nsfw_level", True),
-        ("nsfw_level", False),
-        ("nsfw_level", "0"),
-        ("nsfw_level", 0.0),
-        ("nsfw_level", -1),
-        ("nsfw_level", 4),
         ("preview_features", None),
         ("preview_features", [False]),
         ("preview_features", ["DISCOVERABLE", "DISCOVERABLE"]),
@@ -389,7 +339,7 @@ def test_scan_facts_codec_rejects_noncanonical_objects(snapshot, key, invalid):
         contents.decode_scan_facts({**stored_object, key: invalid}, raw=raw)
 
 
-def test_scan_facts_codec_requires_the_complete_v2_object(snapshot):
+def test_scan_facts_codec_requires_the_complete_v3_object(snapshot):
     raw = raw_facts_of(snapshot)
     stored_object = json.loads(_VECTORS[0].values[0])
     legacy = json.loads(_LEGACY_BYTES)
@@ -405,27 +355,30 @@ def test_scan_facts_codec_requires_the_complete_v2_object(snapshot):
             contents.decode_scan_facts(
                 {**stored_object, f"extra_{key}": stored_object[key]}, raw=raw
             )
-    for invalid in ({}, {"20": "100"}, legacy, None, []):
+    for invalid in (
+        {},
+        {"20": "100"},
+        legacy,
+        None,
+        [],
+        {"v": 3, "categories": {}, "preview_features": [], "unknown_threads": []},
+        {
+            **stored_object,
+            "category_nsfw": {"100": False},
+            "room_nsfw": {"20": False},
+            "unknown_threads": [],
+            "nsfw_level": 0,
+        },
+    ):
         with pytest.raises(ValueError):
             contents.decode_scan_facts(invalid, raw=raw)
 
 
-@pytest.mark.parametrize(
-    "change", ["private-exception", "incompatible-private-parent", "excluded-parent"]
-)
-def test_scan_facts_codec_rejects_invalid_thread_relationships(snapshot, change):
+def test_scan_facts_codec_rejects_incompatible_private_parent(snapshot):
     raw = raw_facts_of(snapshot)
     stored_object = json.loads(_VECTORS[0].values[0])
     voice, thread, room, category = raw.channels
-    if change == "private-exception":
-        raw = replace(raw, channels=(voice, replace(thread, type=12), room, category))
-    elif change == "incompatible-private-parent":
-        raw = replace(
-            raw, channels=(voice, replace(thread, type=12, parent_id="9"), room, category)
-        )
-        stored_object["unknown_threads"] = []
-    else:
-        stored_object["room_nsfw"] = {"20": True}
+    raw = replace(raw, channels=(voice, replace(thread, type=12, parent_id="9"), room, category))
     with pytest.raises(ValueError):
         contents.decode_scan_facts(stored_object, raw=raw)
 
@@ -449,16 +402,12 @@ def test_scan_facts_codec_rejects_unsorted_application_features(snapshot):
     ("key", "changed"),
     [
         ("categories", {"20": "100", "9": "100"}),
-        ("category_nsfw", {"100": True}),
-        ("room_nsfw", {"20": True}),
-        ("unknown_threads", frozenset({"200"})),
-        ("nsfw_level", 2),
         ("preview_features", ("PREVIEW_ENABLED",)),
     ],
 )
 def test_each_scan_fact_changes_the_digest(snapshot, key, changed):
     raw = raw_facts_of(snapshot)
-    facts = replace(_scan_facts(), unknown_threads=frozenset(), preview_features=())
+    facts = replace(_scan_facts(), preview_features=())
     canonical = contents.signed_contents(raw, {}, bot_user_id="11", scan_facts=facts)
     other = contents.signed_contents(
         raw, {}, bot_user_id="11", scan_facts=replace(facts, **{key: changed})

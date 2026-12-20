@@ -313,8 +313,7 @@ async def test_a_room_turn_is_placed_with_every_field_read_in_one_snapshot(
             {
                 "tenant": world.tenant_id,
                 "now": NOW,
-                "facts": '{"v":2,"categories":{"10":"20"},"category_nsfw":{"20":false},'
-                '"room_nsfw":{"10":true},"unknown_threads":[],"nsfw_level":0,"preview_features":[]}',
+                "facts": '{"v":3,"categories":{"10":"20"},"preview_features":["DISCOVERABLE"]}',
             },
         )
     with statements(engine) as restricted_sql:

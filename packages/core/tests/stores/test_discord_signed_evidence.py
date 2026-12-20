@@ -119,7 +119,7 @@ async def _grant(
         owner_key=owner,
         bot_user_id="11",
         contents_sha256=_DIGEST,
-        scan_facts=ScanFacts({"20": "100"}, {"100": False}, {"20": False}, frozenset(), 0, ()),
+        scan_facts=ScanFacts({"20": "100"}, ()),
         confirmed_at=_at(seconds),
     )
 
@@ -274,12 +274,8 @@ async def test_delayed_writer_cannot_replace_the_committed_cutoff(
                 "11",
                 _DIGEST,
                 {
-                    "v": 2,
+                    "v": 3,
                     "categories": {"20": "100"},
-                    "category_nsfw": {"100": False},
-                    "room_nsfw": {"20": False},
-                    "unknown_threads": [],
-                    "nsfw_level": 0,
                     "preview_features": [],
                 },
                 _at(1),
