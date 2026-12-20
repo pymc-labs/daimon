@@ -424,8 +424,8 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         binds="session_identity",
         doc=(
             "The agent's own skills. Off leaves them out, except on pinned Gemini or OpenAI "
-            "agents; Dynamic loads them when needed. On Claude they need the read tool. "
-            f"{_KEPT}"
+            "agents; Dynamic loads them when needed. Claude and self-hosted agents need the "
+            f"read tool. {_KEPT}"
         ),
         platforms=EVERY_PLATFORM,
         depends_on=("tool.read",),
@@ -442,8 +442,8 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         tiers=TIERS,
         binds="session_identity",
         doc=(
-            "A channel's own skills; Dynamic loads them when needed. On Claude they need the "
-            f"read tool. {_KEPT}"
+            "A channel's own skills; Dynamic loads them when needed. Claude and self-hosted "
+            f"agents need the read tool. {_KEPT}"
         ),
         platforms=EVERY_PLATFORM,
         depends_on=("tool.read",),
