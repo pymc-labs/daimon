@@ -605,30 +605,52 @@ async def test_sources_are_checked_before_the_write_and_fail_when_the_readers_ch
     await _lock(world, also=(guest,))
     chat = _chat(world)
     slow = False
+    cancelled = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    tick = loop.time()
 
     def member_reads(*_: object) -> object:
-        async def may_read(_account: uuid.UUID, _channel: str) -> bool | None:
-            if slow:
-                await asyncio.sleep(3600)  # stands in for a stuck platform; the timeout cancels it
-            await _lock(world, also=(guest, late))  # the page's readers change meanwhile
-            return True
+        async def may_read(account: uuid.UUID, _channel: str) -> bool:
+            nonlocal tick
+            if account != guest:
+                return True
+            if not slow:
+                await _lock(world, also=(guest, late))
+                return True
+
+            late_answer = asyncio.Event()
+            tick += 0.051
+            loop.call_at(tick, late_answer.set)
+            try:
+                await late_answer.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            pytest.fail("the source check accepted a late answer")
 
         return may_read
 
     monkeypatch.setattr(artifact_tools, "member_reads", member_reads)
-    monkeypatch.setattr(artifact_tools, "SOURCE_CHECK_TIMEOUT", 0.05)
+    monkeypatch.setattr(artifact_tools, "SOURCE_CHECK_TIMEOUT", None)
 
     async def write() -> Written:
         return await write_impl(
             world.runtime, chat, slug="votes", collection="v", doc_id="a", data={}, sources=["4241"]
         )
 
-    async with turn(world, dm=True) as _:
+    async with turn(world, dm=True):
         with pytest.raises(ToolError, match="readers changed"):
             await write()
+
         slow = True
-        with pytest.raises(ToolError, match="cannot read every source"):
-            await write()
+        tick = loop.time()
+        with monkeypatch.context() as clock:
+            clock.setattr(loop, "time", lambda: tick)
+            clock.setattr(artifact_tools, "SOURCE_CHECK_TIMEOUT", 0.05)
+            with pytest.raises(ToolError, match="cannot read every source") as refused:
+                await write()
+        assert isinstance(refused.value.__cause__, TimeoutError)
+        assert cancelled.is_set()
     async with world.factory() as db:
         page = await store.get_by_slug(db, tenant_id=world.tenant.id, slug="votes")
     assert page is not None and page.data_revision == 0, "nothing was written"
