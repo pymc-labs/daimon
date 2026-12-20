@@ -606,15 +606,14 @@ async def test_renew_checks_observation_after_waiting_for_row(sessions, authorit
         except ObservationCrossed:
             return
 
-    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
-        async with sessions.begin() as holding:
-            await holding.execute(
-                text("SELECT 1 FROM discord_signed_evidence WHERE tenant_id = :tenant FOR UPDATE"),
-                {"tenant": tenant_id},
-            )
-            tasks.create_task(attempt())
-            await entered_row_lock.wait()
-            crossed.set()
+    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks, sessions.begin() as holding:
+        await holding.execute(
+            text("SELECT 1 FROM discord_signed_evidence WHERE tenant_id = :tenant FOR UPDATE"),
+            {"tenant": tenant_id},
+        )
+        tasks.create_task(attempt())
+        await entered_row_lock.wait()
+        crossed.set()
 
     assert (await _row(sessions, tenant_id))[-2] == _at(2), "the crossed renewal cannot write"
     assert checkpoints == ["owner", "write"], "the write checkpoint follows the row lock"
