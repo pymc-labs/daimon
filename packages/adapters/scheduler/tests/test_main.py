@@ -5653,7 +5653,8 @@ def receiver_startup(db_clean, db_nullpool_engine, monkeypatch):
         monkeypatch.setattr(scheduler_main, "mark_shutting_down", lambda: None)
 
         async def run(*argv, engine=db_nullpool_engine, client=None):
-            async with asyncio.timeout(4):
+            # Normal --once also runs the other database sweeps on fresh connections.
+            async with asyncio.timeout(12):
                 return await scheduler_main.run(
                     list(argv),
                     _anthropic_factory=client or _receiver_test_provider,
