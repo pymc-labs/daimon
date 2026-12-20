@@ -394,8 +394,11 @@ async def test_signed_worker_case(
     monkeypatch.setattr(signed_proof.SignedProof, "_maintain", observe_idle)
 
     def statement(conn, cursor, statement, params, context, executemany):
-        if operation is not None:
-            ordinary[operation][0] += 1
+        # A statement belongs to the step that checked out its connection, even
+        # when it runs just after the next step's label is set.
+        checked_out_for = conn.info.get("observed_operation", operation)
+        if checked_out_for is not None:
+            ordinary[checked_out_for][0] += 1
         assert "discord_signed_evidence" not in statement, (
             "signed statements stay off the ordinary pool"
         )
