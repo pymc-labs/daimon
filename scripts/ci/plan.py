@@ -50,6 +50,8 @@ FILES: dict[str, str] = {
     ".github/workflows/promote.yml": "deploy-workflow",
     # The web adapter's links parity test reads it.
     "web/src/lib/deep-links.json": "web-links",
+    # The browser mock and web adapter tests share these deletion previews.
+    "web/src/mock/fixtures/delete-place-names.json": "delete-place-names",
     # The core workflow tests check the doc's claims and run the validation fixture the SPA
     # tests also replay.
     "docs/workflows.md": "workflow-docs",
@@ -149,6 +151,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "spa": ("spa", "parity", "image-daimon"),
     "web": ("web", "parity", "lint", "shard-check", "image-daimon"),
     "web-links": ("spa", "web", "parity", "image-daimon"),
+    "delete-place-names": ("spa", "web"),
     "workflow-docs": ("core",),
     "workflow-validation": ("spa", "core", "parity", "image-daimon"),
     "parity": ("parity", "staging-config", "lint", "shard-check"),

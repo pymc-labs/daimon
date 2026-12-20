@@ -44,6 +44,7 @@ def _ci() -> dict[str, Any]:
         ("packages/adapters/web/daimon/adapters/web/app.py", "web"),
         ("packages/adapters/web/README.md", "web"),
         ("web/src/App.tsx", "spa"),
+        ("web/src/mock/fixtures/delete-place-names.json", "delete-place-names"),
         ("tests/parity/test_x.py", "parity"),
         ("tests/simulated/test_x.py", "simulated"),
         ("tests/golden/turn.json", "golden"),
@@ -102,6 +103,15 @@ def test_a_docs_page_runs_the_tests_that_read_the_docs() -> None:
     suites, jobs = _tests(["docs/self-hosting.md"])
     assert suites == {"core", "parity", "door"}, "the docs knowledge and parity tests"
     assert jobs == {"pytest-db", "pytest-light"}
+
+
+def test_delete_place_names_runs_both_readers() -> None:
+    paths = ["web/src/mock/fixtures/delete-place-names.json"]
+    suites, jobs = _tests(paths)
+    assert suites == {"spa", "web", "door"}
+    assert jobs == {"web", "pytest-db", "pytest-light"}
+    legs = json.loads(plan.plan_tests(paths)["pytest-db"])["include"]
+    assert [leg["suite"] for leg in legs] == ["web"]
 
 
 def test_web_adapter_change_runs_only_its_suites() -> None:
@@ -520,6 +530,7 @@ _NO_DEPLOY = {
         (["docs/examples/fastmcp_server.py"], _NO_DEPLOY),
         (["packages/testing/daimon/testing/door_fixtures/CONTRACT.md"], _NO_DEPLOY),
         (["packages/door/tests/test_document.py"], _NO_DEPLOY),
+        (["web/src/mock/fixtures/delete-place-names.json"], _NO_DEPLOY),
         (["docs/x.md", "packages/core/tests/test_x.py", "tests/parity/test_y.py"], {
             "daimon_image": "false", "workers": "", "smoke": "false", "notebook_vm": "false",
         }),

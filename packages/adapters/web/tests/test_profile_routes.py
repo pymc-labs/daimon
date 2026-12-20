@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -12,19 +13,59 @@ from pathlib import Path
 
 import httpx
 import pytest
-from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import Settings
-from daimon.core.privacy import delete_scope_lines
-from daimon.core.stores import mcp_tokens, web_identities, web_people
-from daimon.core.stores.access_policy import set_access_policy
-from daimon.core.stores.domain import WebPersonRow
+from daimon.core.features.registry import BACKEND_NAMES
+from daimon.core.platform_words import WORDS
+from daimon.core.stores import (
+    accounts,
+    erasure_work,
+    mcp_tokens,
+    privacy_session_deletes,
+    tenants,
+    web_chat,
+    web_identities,
+    web_people,
+    web_sessions,
+    workspace_members,
+)
+from daimon.core.stores.domain import CHAT_PLATFORMS, Platform, WebPersonRow
+from daimon.core.web_admin import token_sha256
+from daimon.core.web_identity import PLATFORM_OF, VerifiedIdentity, link_web_identity
+from daimon.testing.factories import (
+    enable_all_providers,
+    make_account,
+    make_platform_principal,
+    make_tenant,
+    make_web_person,
+)
 from daimon.testing.turn_router import build_turn_router
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from mux.profiles import (
+    INLINE_REUSE,
+    MANAGED_AGENTS,
+    PERSISTENT_WORKSPACE,
+    PROVIDER_LABELS,
+)
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from .chat_support import Workspace, build_turns, funded_workspace, signed_in
-from .conftest import PUBLIC_URL, WebClientFactory, web_settings
+from .chat_support import (
+    Workspace,
+    build_turns,
+    funded_workspace,
+    new_thread,
+    signed_in,
+    visitor_of,
+)
+from .conftest import (
+    PUBLIC_URL,
+    WebClientFactory,
+    discord_settings,
+    fake_discord,
+    sign_in,
+    web_settings,
+)
 
 _OWN = {"X-Daimon-Web": "1", "Origin": PUBLIC_URL}
+_SESSION = "__Host-daimon_web"
 
 
 class Rig:
@@ -38,9 +79,11 @@ class Rig:
 
     @asynccontextmanager
     async def open(
-        self, *, delete_enabled: bool = True
+        self, *, delete_enabled: bool = True, visitor: bool = False
     ) -> AsyncIterator[tuple[httpx.AsyncClient, Workspace]]:
         ws = await funded_workspace(self.factory)
+        if visitor:
+            ws = Workspace(ws.tenant_id, await visitor_of(self.factory, ws))
         turns = build_turns(self.factory, build_turn_router(str(ws.tenant_id)), self.tmp_path)
         token = await signed_in(self.factory, ws.person)
         settings = Settings(
@@ -51,7 +94,7 @@ class Rig:
         async with self.web_client(
             web_settings(), sessionmaker=self.factory, turns=turns, settings=settings
         ) as client:
-            client.cookies.set("__Host-daimon_web", token, domain="web.example.com")
+            client.cookies.set(_SESSION, token, domain="web.example.com")
             client.headers.update(_OWN)
             yield client, ws
 
@@ -84,9 +127,16 @@ async def _key(
 
 
 async def test_signed_out_callers_are_refused(rig: Rig) -> None:
-    async with rig.open() as (client, _):
+    async with rig.open() as (client, ws):
         client.cookies.clear()
         assert (await client.get("/api/profile")).status_code == 401
+        refused = await client.post(
+            "/api/profile/delete",
+            json={"confirm": ws.person.display_name, "account_id": str(ws.person.account_id)},
+        )
+        assert refused.status_code == 401, refused.text
+        assert refused.json() == {"detail": "Sign in to continue."}
+        assert "X-Daimon-Error" not in refused.headers
 
 
 async def test_the_profile_lists_the_persons_own_sign_ins_and_keys(rig: Rig) -> None:
@@ -143,36 +193,436 @@ async def test_the_last_sign_in_stays_and_a_spare_can_go(rig: Rig) -> None:
         assert len((await client.get("/api/profile")).json()["sign_ins"]) == 1
 
 
+def _assert_preview_identity(
+    preview: dict[str, object],
+    person: WebPersonRow,
+    place_label: str,
+    *,
+    workspace_name: str | None = None,
+) -> None:
+    assert set(preview) == {
+        "enabled",
+        "scope",
+        "held",
+        "kept",
+        "account_id",
+        "workspace_name",
+        "place_label",
+        "display_name",
+    }
+    assert preview["account_id"] == str(person.account_id)
+    assert preview["workspace_name"] == (
+        person.workspace_name if workspace_name is None else workspace_name
+    )
+    assert preview["place_label"] == place_label
+    assert preview["display_name"] == person.display_name
+
+
 async def test_deleting_needs_the_name_and_the_setting(rig: Rig) -> None:
     async with rig.open() as (client, ws):
-        async with rig.factory() as db:
-            await set_access_policy(
-                db,
-                tenant_id=ws.tenant_id,
-                policy=TenantAccessPolicy(enabled_backends=("anthropic", "openai")),
-            )
-            await db.commit()
+        async with rig.factory.begin() as db:
+            tenant = await tenants.get_tenant(db, ws.tenant_id)
+            assert tenant is not None
+            await enable_all_providers(db, tenant=tenant)
+
         preview = (await client.get("/api/profile/delete")).json()
-        assert preview["enabled"] is True and preview["held"], f"the preview lists data: {preview}"
-        assert preview["scope"] == list(delete_scope_lines("Daimon", ("openai",))), (
-            "the dialog names the providers the chat panels name"
+        _assert_preview_identity(preview, ws.person, f"{tenant.platform.title()} server")
+        assert preview["enabled"] is True
+        assert preview["held"] == ["1 linked account", "1 web app profile"]
+        assert preview["kept"] == []
+
+        primary = PROVIDER_LABELS[MANAGED_AGENTS.provider]
+        other = PROVIDER_LABELS[PERSISTENT_WORKSPACE.provider]
+        model = BACKEND_NAMES[INLINE_REUSE.provider]
+        company = PROVIDER_LABELS[INLINE_REUSE.provider]
+        assert preview["scope"] == [
+            "This deletes Daimon's records about you and tries to delete your conversations stored "
+            f"at {primary}. It tries the same at {other}. {model} conversations stay with "
+            f"{company} for its own retention period.",
+            "Shared agents and their memory stay, and other people may keep using them.",
+        ]
+        wrong = await client.post(
+            "/api/profile/delete", json={"confirm": "wrong", "account_id": preview["account_id"]}
         )
-        wrong = await client.post("/api/profile/delete", json={"confirm": "Bob"})
-        assert wrong.status_code == 422, f"a wrong name deletes nothing: {wrong.text}"
-    async with rig.open(delete_enabled=False) as (client, _):
-        paused = await client.post("/api/profile/delete", json={"confirm": "Ada"})
-        assert paused.status_code == 403, f"deletion can be paused: {paused.text}"
+        assert wrong.status_code == 422, wrong.text
+        assert wrong.json() == {"detail": "Type your name exactly to confirm."}
+        assert "X-Daimon-Error" not in wrong.headers
+        stale = await client.post(
+            "/api/profile/delete", json={"confirm": "wrong", "account_id": str(uuid.uuid4())}
+        )
+        assert stale.status_code == 403, stale.text
+        assert stale.json() == {"detail": "That isn't here any more."}
+        assert stale.headers["X-Daimon-Error"] == "stale_delete_preview"
+    async with rig.open(delete_enabled=False) as (client, ws):
+        preview = (await client.get("/api/profile/delete")).json()
+        async with rig.factory() as db:
+            tenant = await tenants.get_tenant(db, ws.tenant_id)
+        assert tenant is not None
+        _assert_preview_identity(preview, ws.person, f"{tenant.platform.title()} server")
+        assert preview["enabled"] is False
+        for account_id in (preview["account_id"], str(uuid.uuid4())):
+            paused = await client.post(
+                "/api/profile/delete",
+                json={"confirm": ws.person.display_name, "account_id": account_id},
+            )
+            assert paused.status_code == 403, paused.text
+            assert paused.json() == {"detail": "Deleting your data is paused. Ask an admin."}
+            assert "X-Daimon-Error" not in paused.headers
+            assert "set-cookie" not in paused.headers
 
 
-async def test_deleting_removes_the_person_and_ends_the_session(rig: Rig) -> None:
-    async with rig.open() as (client, ws):
-        done = await client.post("/api/profile/delete", json={"confirm": " ada "})
+@pytest.mark.parametrize("visitor", [False, True], ids=["member", "visitor"])
+async def test_deleting_removes_the_person_and_ends_the_session(rig: Rig, visitor: bool) -> None:
+    async with rig.open(visitor=visitor) as (client, ws):
+        token = client.cookies[_SESSION]
+        preview = (await client.get("/api/profile/delete")).json()
+        async with rig.factory() as db:
+            tenant = await tenants.get_tenant(db, ws.tenant_id)
+        assert tenant is not None
+        _assert_preview_identity(preview, ws.person, f"{tenant.platform.title()} server")
+        confirm = f" {ws.person.display_name.lower()} "
+        done = await client.post(
+            "/api/profile/delete", json={"confirm": confirm, "account_id": preview["account_id"]}
+        )
         assert done.status_code == 200, done.text
+        assert done.json() == {"ok": True}
+        assert done.headers["set-cookie"].startswith(f"{_SESSION}=")
+        assert "max-age=0" in done.headers["set-cookie"].lower()
+        assert _SESSION not in client.cookies
         async with rig.factory() as db:
             gone = await web_people.get_people(db, person_ids=[ws.person.id])
         assert gone == [], "the person's web row is erased"
-        client.cookies.clear()
+        client.cookies.set(_SESSION, token, domain="web.example.com")
         assert (await client.get("/api/profile")).status_code == 401
+
+
+async def test_web_delete_rejects_another_tabs_workspace_switch(
+    db_clean: None, db_committing_engine: AsyncEngine, web_client: WebClientFactory
+) -> None:
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with factory.begin() as db:
+        one = await make_tenant(db, workspace_id="g1")
+        two = await make_tenant(db, workspace_id="g2")
+
+    async with web_client(
+        sessionmaker=factory,
+        provider=fake_discord({"id": "u1", "username": "user-1"}, [("g1", "One"), ("g2", "Two")]),
+        settings=discord_settings(privacy={"delete_enabled": True}),
+    ) as client:
+        assert (await sign_in(client)).status_code == 303
+        token = client.cookies[_SESSION]
+        current = (await client.get("/api/me")).json()["workspace"]["id"]
+        first, second = (one, two) if current == str(one.id) else (two, one)
+        async with factory.begin() as db:
+            (reviewed,) = await web_people.list_people(db, tenant_id=first.id)
+            (selected,) = await web_people.list_people(db, tenant_id=second.id)
+            assert reviewed.account_id != selected.account_id
+            assert reviewed.display_name == selected.display_name == "user-1"
+            people = (reviewed, selected)
+            links = [await web_identities.list_for_person(db, person_id=p.id) for p in people]
+            assert all(links), "both people have a sign-in"
+            before = await web_sessions.get_live_session_with_person(
+                db, token_sha256=token_sha256(token), now=datetime.now(UTC)
+            )
+            assert before is not None and before[1].id == reviewed.id
+            work = await erasure_work.ensure_work(
+                db,
+                account_id=reviewed.account_id,
+                workspace=f"{first.platform}:{first.external_id}",
+                server="records",
+                issuer="daimon",
+                origin="https://records.example:443",
+            )
+        threads = [
+            (await new_thread(factory, Workspace(p.tenant_id, p), "saved message"))[0]
+            for p in people
+        ]
+
+        preview = (await client.get("/api/profile/delete")).json()
+        _assert_preview_identity(preview, reviewed, f"{first.platform.title()} server")
+        assert reviewed.workspace_name != selected.workspace_name
+        assert preview["held"] == ["1 linked account", "1 web app profile"]
+        assert preview["kept"] == []
+        switched = await client.post(
+            "/api/workspaces/switch", json={"id": str(second.id)}, headers=_OWN
+        )
+        assert switched.status_code == 200, switched.text
+        assert (await client.get("/api/me")).json()["workspace"]["id"] == str(second.id)
+        stale = await client.post(
+            "/api/profile/delete",
+            json={"confirm": "user-1", "account_id": preview["account_id"]},
+            headers=_OWN,
+        )
+        assert stale.status_code == 403
+        assert stale.json() == {"detail": "That isn't here any more."}
+        assert stale.headers["X-Daimon-Error"] == "stale_delete_preview"
+        assert "set-cookie" not in stale.headers
+        assert client.cookies[_SESSION] == token
+        me = await client.get("/api/me")
+        assert me.status_code == 200, me.text
+        assert me.json()["workspace"]["id"] == str(second.id)
+        assert (await client.get("/api/profile")).status_code == 200
+
+        async with factory() as db:
+            after = await web_sessions.get_live_session_with_person(
+                db, token_sha256=token_sha256(token), now=datetime.now(UTC)
+            )
+            assert after is not None and after[0].id == before[0].id and after[1].id == selected.id
+            for person, sign_ins, thread in zip(people, links, threads, strict=True):
+                assert await accounts.account_exists(db, account_id=person.account_id)
+                assert await web_people.get_people(db, person_ids=[person.id])
+                assert await web_identities.list_for_person(db, person_id=person.id) == sign_ins
+                assert [
+                    m.content for m in await web_chat.list_messages(db, thread_id=thread.id)
+                ] == ["saved message"]
+                assert (
+                    await privacy_session_deletes.get_work(db, account_id=person.account_id) is None
+                )
+            assert await erasure_work.for_account(db, account_id=reviewed.account_id) == (work,)
+            assert await erasure_work.for_account(db, account_id=selected.account_id) == ()
+
+        fresh = (await client.get("/api/profile/delete")).json()
+        _assert_preview_identity(fresh, selected, f"{second.platform.title()} server")
+        assert fresh["workspace_name"] != preview["workspace_name"]
+        assert fresh["display_name"] == preview["display_name"] == "user-1"
+        assert fresh["held"] == preview["held"] == ["1 linked account", "1 web app profile"]
+        assert fresh["kept"] == preview["kept"] == []
+        done = await client.post(
+            "/api/profile/delete",
+            json={"confirm": " user-1 ", "account_id": fresh["account_id"]},
+            headers=_OWN,
+        )
+        assert done.status_code == 200, done.text
+        assert done.json() == {"ok": True}
+        assert done.headers["set-cookie"].startswith(f"{_SESSION}=")
+        assert "max-age=0" in done.headers["set-cookie"].lower()
+        assert _SESSION not in client.cookies
+        async with factory() as db:
+            assert await accounts.account_exists(db, account_id=reviewed.account_id)
+            assert not await accounts.account_exists(db, account_id=selected.account_id)
+            survivors = await web_people.get_people(db, person_ids=[reviewed.id, selected.id])
+            assert [person.id for person in survivors] == [reviewed.id]
+            assert await web_identities.list_for_person(db, person_id=reviewed.id) == links[0]
+            assert await web_chat.list_messages(db, thread_id=threads[0].id)
+            assert not await web_chat.list_messages(db, thread_id=threads[1].id)
+        client.cookies.set(_SESSION, token, domain="web.example.com")
+        assert (await client.get("/api/me")).status_code == 401
+
+
+async def test_web_delete_rejects_missing_malformed_and_unowned_preview_ids(rig: Rig) -> None:
+    async with rig.open() as (client, ws):
+        other = await funded_workspace(rig.factory)
+        name = ws.person.display_name
+        token = client.cookies[_SESSION]
+        for body in (
+            {"confirm": name},
+            {"confirm": name, "account_id": None},
+            {"confirm": name, "account_id": ""},
+            {"confirm": name, "account_id": "invalid"},
+        ):
+            refused = await client.post("/api/profile/delete", json=body)
+            assert refused.status_code == 422, refused.text
+            assert refused.json() == {
+                "detail": (
+                    "This page is out of date. Nothing was deleted. Reload the page and try again."
+                )
+            }
+            assert "X-Daimon-Error" not in refused.headers
+            assert "set-cookie" not in refused.headers
+        for account_id in (other.person.account_id, uuid.uuid4()):
+            refused = await client.post(
+                "/api/profile/delete", json={"confirm": name, "account_id": str(account_id)}
+            )
+            assert refused.status_code == 403, refused.text
+            assert refused.json() == {"detail": "That isn't here any more."}
+            assert refused.headers["X-Daimon-Error"] == "stale_delete_preview"
+            assert "set-cookie" not in refused.headers
+        assert client.cookies[_SESSION] == token
+        async with rig.factory() as db:
+            assert await accounts.account_exists(db, account_id=ws.person.account_id)
+            assert await accounts.account_exists(db, account_id=other.person.account_id)
+
+
+async def test_web_delete_rejects_same_person_relinked_after_preview(rig: Rig) -> None:
+    async with rig.open() as (client, ws):
+        token = client.cookies[_SESSION]
+        preview = (await client.get("/api/profile/delete")).json()
+        assert preview["account_id"] == str(ws.person.account_id)
+        async with rig.factory.begin() as db:
+            tenant = await tenants.get_tenant(db, ws.tenant_id)
+            assert tenant is not None
+            _assert_preview_identity(preview, ws.person, f"{tenant.platform.title()} server")
+            account = await make_account(db, tenant=tenant)
+            await make_platform_principal(
+                db, tenant=tenant, platform=tenant.platform, account=account, external_id="user-2"
+            )
+        linked = await link_web_identity(
+            rig.factory,
+            person=ws.person,
+            identity=VerifiedIdentity(
+                provider=next(
+                    key for key, platform in PLATFORM_OF.items() if platform == tenant.platform
+                ),
+                subject="user-2",
+                display_name=ws.person.display_name,
+                workspaces=((tenant.external_id, ws.person.workspace_name),),
+            ),
+            now=datetime.now(UTC),
+        )
+        assert (linked.id, linked.tenant_id, linked.display_name) == (
+            ws.person.id,
+            ws.tenant_id,
+            ws.person.display_name,
+        )
+        assert linked.account_id == account.id
+        refused = await client.post(
+            "/api/profile/delete",
+            json={"confirm": linked.display_name, "account_id": preview["account_id"]},
+        )
+        assert refused.status_code == 403, refused.text
+        assert refused.json() == {"detail": "That isn't here any more."}
+        assert refused.headers["X-Daimon-Error"] == "stale_delete_preview"
+        assert "set-cookie" not in refused.headers
+        assert client.cookies[_SESSION] == token
+        fresh = (await client.get("/api/profile/delete")).json()
+        _assert_preview_identity(fresh, linked, f"{tenant.platform.title()} server")
+        assert fresh["account_id"] == str(account.id)
+        assert fresh["account_id"] != preview["account_id"]
+        async with rig.factory() as db:
+            assert await accounts.account_exists(db, account_id=ws.person.account_id)
+            assert await accounts.account_exists(db, account_id=account.id)
+
+
+@pytest.mark.parametrize(
+    ("platform", "expected"),
+    [
+        (p, f"{WORDS[p].label} {noun}")
+        for p, noun in zip(CHAT_PLATFORMS, ("server", "workspace", "organisation"), strict=True)
+    ]
+    + [("web", "web app"), ("cli", "web app")],
+)
+async def test_delete_preview_names_the_place(rig: Rig, platform: Platform, expected: str) -> None:
+    async with rig.factory.begin() as db:
+        tenant = await make_tenant(db, platform=platform)
+        person = await make_web_person(db, tenant=tenant, display_name="user-1")
+    token = await signed_in(rig.factory, person)
+    async with rig.web_client(web_settings(), sessionmaker=rig.factory) as client:
+        client.cookies.set(_SESSION, token, domain="web.example.com")
+        response = await client.get("/api/profile/delete")
+        assert response.status_code == 200, response.text
+        _assert_preview_identity(response.json(), person, expected)
+
+
+_PLACE_CASES = json.loads(
+    (
+        Path(__file__).resolve().parents[4] / "web/src/mock/fixtures/delete-place-names.json"
+    ).read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize(
+    ("arrangement", "name_a", "name_b", "expected_a", "expected_b"),
+    _PLACE_CASES,
+)
+async def test_delete_preview_distinguishes_repeated_and_empty_names(
+    rig: Rig,
+    arrangement: str,
+    name_a: str,
+    name_b: str,
+    expected_a: str,
+    expected_b: str,
+) -> None:
+    p, q = CHAT_PLATFORMS[:2]
+    choices: dict[str, tuple[Platform, Platform]] = {
+        "same": (p, p),
+        "different": (p, q),
+        "web": ("web", "cli"),
+    }
+    platform_a, platform_b = choices[arrangement]
+    labels = {
+        p: f"{WORDS[p].label} server",
+        q: f"{WORDS[q].label} workspace",
+        "web": "web app",
+        "cli": "web app",
+    }
+
+    async with rig.factory.begin() as db:
+        first = await make_tenant(
+            db,
+            platform=platform_a,
+            id=uuid.UUID("11111111-0000-4000-8000-000000000001"),
+        )
+        second = await make_tenant(
+            db,
+            platform=platform_b,
+            id=uuid.UUID("22222222-0000-4000-8000-000000000002"),
+        )
+        people: list[WebPersonRow] = []
+        for tenant, name in ((first, name_a), (second, name_b)):
+            account = await make_account(db, tenant=tenant)
+            people.append(
+                await web_people.upsert_member(
+                    db,
+                    tenant_id=tenant.id,
+                    account_id=account.id,
+                    display_name="user-1",
+                    workspace_name=name,
+                    email=None,
+                    new_person_id=uuid.uuid4(),
+                )
+            )
+        account_b = account
+        a, b = people
+        assert a.account_id != b.account_id
+
+    token = await signed_in(rig.factory, a)
+    async with rig.factory.begin() as db:
+        live = await web_sessions.get_live_session_with_person(
+            db, token_sha256=token_sha256(token), now=datetime.now(UTC)
+        )
+        assert live is not None
+        await web_sessions.add_people(db, session_id=live[0].id, people=[b])
+
+    async with rig.web_client(web_settings(), sessionmaker=rig.factory) as client:
+        client.cookies.set(_SESSION, token, domain="web.example.com")
+        client.headers.update(_OWN)
+        for person, platform, expected in (
+            (a, platform_a, expected_a),
+            (b, platform_b, expected_b),
+            (a, platform_a, expected_a),
+        ):
+            switched = await client.post(
+                "/api/workspaces/switch", json={"id": str(person.tenant_id)}
+            )
+            assert switched.status_code == 200, switched.text
+            response = await client.get("/api/profile/delete")
+            assert response.status_code == 200, response.text
+            _assert_preview_identity(
+                response.json(),
+                person,
+                labels[platform],
+                workspace_name=expected,
+            )
+
+        if arrangement == "same" and name_a == name_b == "North":
+            async with rig.factory.begin() as db:
+                await make_platform_principal(
+                    db,
+                    tenant=second,
+                    platform=p,
+                    account=account_b,
+                    external_id="user-1",
+                )
+                await workspace_members.replace_members(
+                    db,
+                    tenant_id=second.id,
+                    members={"user-2": False},
+                    workspace_name=name_b,
+                    now=datetime.now(UTC),
+                )
+            response = await client.get("/api/profile/delete")
+            assert response.status_code == 200, response.text
+            _assert_preview_identity(response.json(), a, labels[p], workspace_name="North")
 
 
 _PERSONAL_KEYS = "/api/profile/personal-keys"
