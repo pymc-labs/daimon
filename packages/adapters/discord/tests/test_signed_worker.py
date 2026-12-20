@@ -1,0 +1,712 @@
+"""Isolation and transfer checks for the signed evidence worker."""
+
+from __future__ import annotations
+
+import asyncio
+import socket
+import subprocess
+import sys
+import threading
+from dataclasses import replace
+from datetime import UTC, datetime
+
+import pytest
+from daimon.adapters.discord import signed_worker as worker
+from daimon.adapters.discord.audience_rest import GuildSnapshot, ParsedScan
+from daimon.adapters.discord.member_sync import tenant_of
+from daimon.adapters.discord.signed_events import (
+    ReadyAllocation,
+    ScanTicket,
+    SignedObservationHandle,
+)
+from daimon.testing.db import build_test_engine, require_owned_sessionmaker
+from sqlalchemy import event, make_url, text
+
+from .signed_support import (
+    BOT,
+    FRAME,
+    GUILD,
+    OWNER,
+    ActiveHandle,
+    Clock,
+    ObservedWorker,
+    Probe,
+    connect,
+    drain,
+    wait_thread,
+)
+
+TENANT = tenant_of(GUILD)
+SAMPLED = datetime(2026, 1, 1, tzinfo=UTC)
+ROLES = (("10",), (), ())
+
+
+def offered(*, guild=GUILD, certification=1, sampled_at=0.0, socket_epoch=1, **binding):
+    allocation = ReadyAllocation(
+        tenant_of(guild),
+        certification,
+        SAMPLED,
+        1,
+        socket_epoch,
+        binding.get("owner_key", OWNER),
+        binding.get("bot_user_id", BOT),
+    )
+    return worker.Offered(allocation, sampled_at)
+
+
+class GatewayCallbacks:
+    def __init__(self):
+        self.immediate = []
+        self.periodic = []
+        self.fail_wake = False
+
+    def call_soon_threadsafe(self, callback):
+        if self.fail_wake:
+            raise RuntimeError("wake rejected")
+        handle = asyncio.Handle(callback, (), asyncio.get_running_loop())
+        self.immediate.append(handle)
+        return handle
+
+    def call_later(self, delay, callback):
+        handle = asyncio.TimerHandle(delay, callback, (), asyncio.get_running_loop())
+        self.periodic.append(handle)
+        return handle
+
+    def service(self):
+        self.immediate.pop(0)._run()
+
+
+@pytest.fixture
+async def active():
+    clock = Clock()
+    handle = ActiveHandle(OWNER, clock=clock, guilds=(GUILD,))
+    bot, ws, parsed = await connect(handle)
+    callbacks = GatewayCallbacks()
+    handle.ownership_restored()
+    inbox = handle.bind(callbacks)
+    try:
+        yield handle, inbox, clock, callbacks, bot, ws, parsed
+    finally:
+        handle.stop()
+        await bot.close()
+
+
+@pytest.fixture
+def config(db_preflight):
+    return worker.WorkerConfig(db_preflight.url, ("fixture-key",), False, OWNER)
+
+
+@pytest.fixture
+def factory(db_schema):
+    def build(config, timeout_s):
+        engine = build_test_engine(
+            config.url, db_schema, pool_size=1, max_overflow=3, pool_timeout=timeout_s
+        )
+        require_owned_sessionmaker(engine)
+        return engine
+
+    return build
+
+
+async def test_failed_launch_and_engine_start_never_delay_gateway(active, config, monkeypatch):
+    handle, inbox, _, _, _, ws, parsed = active
+    launch = worker._thread.start_new_thread
+
+    def fail_launch(*args):
+        raise RuntimeError("launch rejected")
+
+    def fail_engine(*args):
+        raise RuntimeError("engine rejected")
+
+    monkeypatch.setattr(worker._thread, "start_new_thread", fail_launch)
+    daemon = ObservedWorker(config, inbox, runner=Probe())
+    daemon.start()
+    assert (daemon.started, daemon.failed, daemon.exited) == (False, True, True), "launch failed"
+    await ws.received_message(FRAME)
+    daemon.stop()
+
+    monkeypatch.setattr(worker._thread, "start_new_thread", launch)
+    other = ActiveHandle(OWNER, clock=Clock(), guilds=())
+    second = other.bind(asyncio.get_running_loop())
+    daemon = ObservedWorker(config, second, runner=Probe(), engine_factory=fail_engine)
+    try:
+        daemon.start()
+        await ws.received_message(FRAME)
+        await wait_thread(daemon)
+        assert (daemon.started, daemon.failed) == (True, True), "engine failure is terminal"
+        assert parsed == [2, 2], "gateway parsing continues independently of launch and engine"
+    finally:
+        other.stop()
+        daemon.stop()
+        await wait_thread(daemon)
+
+
+async def test_worker_requires_a_runner_and_runs_it_once(active, config, factory):
+    _, inbox, _, _, _, ws, _ = active
+    with pytest.raises(TypeError, match="runner"):
+        ObservedWorker(config, inbox)
+    await ws.received_message(FRAME)
+    probe = Probe()
+    daemon = ObservedWorker(config, inbox, runner=probe, engine_factory=factory)
+    daemon.start()
+    daemon.start()
+    ObservedWorker(config, inbox, runner=probe, engine_factory=factory).start()
+    await wait_thread(daemon)
+    daemon.start()
+    assert len(probe.calls) == 1, "start is one-shot including after exit"
+    seen_config, seen_inbox, sessions = probe.calls[0]
+    assert seen_config is config and seen_inbox is inbox, "runner gets the exact handoff"
+    assert sessions.kw["bind"] is probe.engine, "runner gets the worker-created session factory"
+    assert not daemon.failed, "probe should run successfully"
+
+
+async def test_worker_owns_loop_engine_and_only_one_checkout(
+    active, config, factory, db_committing_engine
+):
+    _, inbox, _, _, _, ws, _ = active
+    await ws.received_message(FRAME)
+    gateway_thread = threading.get_ident()
+    gateway_loop = asyncio.get_running_loop()
+    activity = []
+
+    def build(config, timeout):
+        engine = factory(config, timeout)
+        activity.append(("engine", threading.get_ident(), asyncio.get_running_loop()))
+        event.listen(engine.sync_engine, "checkout", lambda *_: activity.append("checkout"))
+        event.listen(engine.sync_engine, "checkin", lambda *_: activity.append("checkin"))
+        event.listen(engine.sync_engine, "engine_disposed", lambda *_: activity.append("dispose"))
+        return engine
+
+    probe = Probe()
+    async with db_committing_engine.connect() as conn:
+        gateway_pid = await conn.scalar(text("select pg_backend_pid()"))
+        daemon = ObservedWorker(config, inbox, runner=probe, engine_factory=build)
+        daemon.start()
+        await wait_thread(daemon)
+        assert not daemon.failed, "worker database probe succeeded"
+        assert probe.backend_pid != gateway_pid, "separate live database connections"
+    assert probe.engine is not db_committing_engine, "engine has its own lifecycle"
+    origin, *database = activity
+    assert origin == ("engine", probe.thread, probe.loop), "engine and runner share the worker"
+    assert probe.thread != gateway_thread and probe.loop is not gateway_loop, (
+        "distinct thread and loop"
+    )
+    assert database == ["checkout", "checkin", "dispose"], "dispose follows the only checkout"
+    assert probe.loop.is_closed(), "worker closes its loop"
+
+
+async def test_hostname_and_blocked_resolution_do_not_hold_process_exit(
+    active, config, factory, monkeypatch
+):
+    handle, inbox, _, _, _, ws, _ = active
+    await ws.received_message(FRAME)
+    config = replace(
+        config, url=make_url(config.url).set(host="localhost").render_as_string(hide_password=False)
+    )
+    calls = []
+    resolve = socket.getaddrinfo
+
+    def observe_resolution(host, *args, **kwargs):
+        calls.append((host, threading.get_ident()))
+        return resolve(host, *args, **kwargs)
+
+    def build(config, timeout):
+        # Shared CI requires a schema registered by the fixture builder.
+        if make_url(config.url).database == "daimon_test":
+            return factory(config, timeout)
+        engine = worker.worker_engine(config, timeout)
+        require_owned_sessionmaker(engine)
+        return engine
+
+    monkeypatch.setattr(socket, "getaddrinfo", observe_resolution)
+    probe = Probe(check_executor=True)
+    daemon = ObservedWorker(config, inbox, runner=probe, engine_factory=build)
+    daemon.start()
+    await wait_thread(daemon)
+    assert not daemon.failed and probe.backend_pid is not None, "hostname opens a real checkout"
+    assert calls == [("localhost", probe.thread)], "hostname resolution runs on the worker"
+    assert probe.executor_rejected, "the loop rejects executor submission"
+    handle.stop()
+
+    result = await asyncio.to_thread(
+        subprocess.run,
+        [
+            sys.executable,
+            "-m",
+            "packages.adapters.discord.tests.test_signed_worker",
+            "blocked-resolution",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=8,
+        check=False,
+    )
+    assert (result.returncode, result.stdout.splitlines()[-1:]) == (0, ["gateway exited"]), (
+        "the resolver barrier was reached and normal process exit did not join the daemon"
+    )
+
+
+async def _blocked_resolution_child():
+    loop = asyncio.get_running_loop()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked_resolver(*args, **kwargs):
+        entered.set()
+        release.wait()
+        raise AssertionError("resolver unexpectedly released")
+
+    socket.getaddrinfo = blocked_resolver
+    handle = ActiveHandle(OWNER, clock=Clock(), guilds=(GUILD,))
+    bot, ws, parsed = await connect(handle)
+    inbox = handle.bind(loop)
+
+    async def resolve(config, inbox, sessions):
+        await asyncio.get_running_loop().getaddrinfo("localhost", 5432)
+
+    # The resolver test needs an engine object but never attempts a checkout.
+    daemon = ObservedWorker(
+        worker.WorkerConfig(
+            "postgresql+asyncpg://localhost/unused", ("fixture-key",), False, OWNER
+        ),
+        inbox,
+        runner=resolve,
+    )
+    daemon.start()
+    assert await asyncio.to_thread(entered.wait, 1), "worker entered resolver"
+    await ws.received_message(FRAME)
+    handle.stop()
+    daemon.stop()
+    await bot.close()
+    assert parsed == [2] and not daemon.exited, "gateway closed with the resolver still blocked"
+    print("gateway exited", flush=True)
+
+
+@pytest.mark.parametrize("phase", ["classify", "death", "checkin"])
+async def test_probe_freeze_death_and_cleanup_leave_gateway_running(phase, active, config, factory):
+    handle, inbox, _, _, _, ws, parsed = active
+    await ws.received_message(FRAME)
+    probe = Probe(pause=phase if phase != "checkin" else None)
+
+    def build(config, timeout):
+        engine = factory(config, timeout)
+        if phase == "checkin":
+            event.listen(engine.sync_engine, "checkin", lambda *_: probe.pause_here())
+        return engine
+
+    daemon = ObservedWorker(config, inbox, runner=probe, engine_factory=build)
+    daemon.start()
+    try:
+        assert await asyncio.to_thread(probe.entered.wait, 2), "worker reached the selected barrier"
+        await ws.received_message(FRAME)
+        assert parsed == [2, 2], "the SDK keeps processing while the worker is blocked"
+        assert not daemon.exited, "worker is still at the barrier"
+    finally:
+        probe.release.set()
+        await wait_thread(daemon)
+        handle.stop()
+        daemon.stop()
+    await ws.received_message(FRAME)
+    assert parsed == [2, 2, 2], "the SDK still processes after worker exit"
+    assert daemon.failed == (phase == "death"), "fatal worker failure is terminal"
+
+
+@pytest.mark.parametrize("limit", ["entries", "bytes", "oversize"])
+async def test_fifo_bounds_include_popped_and_oversize_frames(active, limit):
+    handle, inbox, *_ = active
+    drain(inbox)
+    if limit == "oversize":
+        handle.frame("x" * (16 * 1024 * 1024 - sys.getsizeof("") + 1))
+        assert handle.lost_through == 3 and inbox.pop() is None, "refuse the whole oversized frame"
+        return
+    if limit == "entries":
+        handle.frame(FRAME)
+        first = inbox.pop()
+        assert first is not None, "hold one popped entry"
+        for _ in range(16383):
+            handle.frame(FRAME)
+        overflow = FRAME
+    else:
+        frame = "x" * (16 * 1024 * 1024 - sys.getsizeof(""))
+        handle.frame(frame)
+        first = inbox.pop()
+        assert first is not None and first.payload is frame, (
+            "exact bytes fit with original identity"
+        )
+        overflow = ""
+    assert handle.lost_through == 0, "exact capacity is admitted"
+    handle.frame(overflow)
+    assert handle.lost_through == handle.issued and inbox.lost, "popped input still counts"
+    inbox.released(first)
+
+
+async def test_scan_reservations_bound_all_retained_bundles(active):
+    _, inbox, *_ = active
+    tickets = [ScanTicket(n, n, tenant_of(n), offered(guild=n).allocation) for n in range(1, 6)]
+    for ticket in tickets[:4]:
+        assert inbox.reserve_scan(ticket), "four different tenants fit"
+    first, *_, fifth = tickets
+    assert not inbox.reserve_scan(fifth), "fifth simultaneous scan is refused"
+    assert not inbox.reserve_scan(replace(first, n=6)), "one bundle per tenant"
+    inbox.release_scan(replace(first))
+    assert not inbox.reserve_scan(fifth), "an equal copy does not release the bundle"
+    with inbox._mailbox_lock:
+        inbox.release_scan(first)
+        assert not inbox.reserve_scan(fifth), "contention leaves release pending"
+    assert inbox.reserve_scan(fifth), "identity-checked retry frees exactly one slot"
+    successor = replace(first, n=7)
+    inbox.release_scan(fifth)
+    assert inbox.reserve_scan(successor), "a new ticket can reserve the released tenant"
+    inbox.release_scan(first)
+    assert not inbox.reserve_scan(first), "an old ticket cannot release its successor"
+
+
+async def test_take_never_waits_for_mailbox_or_reuses_a_ticket(active):
+    handle, inbox, _, _, _, _, _ = active
+    drain(inbox)
+    inbox.worker_at = 0.0
+    assert inbox.put_ready(GUILD, offered()), "offer is ready"
+    with inbox._mailbox_lock:
+        assert handle.take_ready_allocation(GUILD, TENANT) is None, "lock miss is ordinary-only"
+    ticket = handle.take_ready_allocation(GUILD, TENANT)
+    assert ticket is not None and ticket.n == 3, "take consumes one receipt and one exact offer"
+    take = inbox.pop()
+    assert take is not None and take.payload.ticket is ticket, "claim carried by numbered handoff"
+    claim = take.payload
+    with inbox._mailbox_lock:
+        assert inbox.accept_claim(claim) is None, "a contended claim must be retried"
+    assert not inbox.accept_claim(replace(claim)), "an identical copy is not the claim"
+    assert inbox.put_ready(GUILD, offered(certification=2)), (
+        "replacement is separate from pending claim"
+    )
+    assert handle.take_ready_allocation(GUILD, TENANT) is None, (
+        "pending claim prevents a second take"
+    )
+    assert inbox.accept_claim(claim) is True, "exact claim accepted once"
+    assert inbox.accept_claim(claim) is False, "claim cannot be reused"
+    with inbox._mailbox_lock:
+        inbox.clear_ready(TENANT)
+    assert inbox.put_ready(GUILD, offered(certification=3)), "install after delayed clear"
+    ticket = handle.take_ready_allocation(GUILD, TENANT)
+    assert ticket is not None and ticket.allocation.k == 3, (
+        "delayed clear preserves succeeding offer"
+    )
+
+
+async def test_claim_keeps_original_sample_time_after_ready_replacement(active):
+    handle, inbox, clock, _, _, _, _ = active
+    clock.now = 359.0
+    handle.ownership_restored()
+    handle._emit_report()
+    inbox.worker_at = 359.0
+    drain(inbox)
+    assert inbox.put_ready(GUILD, offered()), "older offer installed"
+    ticket = handle.take_ready_allocation(GUILD, TENANT)
+    assert ticket is not None, "older offer can still be taken at age 359"
+    notice = inbox.pop()
+    assert notice is not None, "numbered take was admitted"
+    assert inbox.put_ready(GUILD, offered(certification=2, sampled_at=359.0)), (
+        "replace unused offer"
+    )
+    claim = notice.payload
+    assert inbox.accept_claim(claim), "accept the original handoff"
+    assert claim.sampled_at == 0.0, "a replacement cannot re-age the consumed claim"
+    assert ticket.allocation.k == 1, "the claim cannot acquire the succeeding certification"
+    clock.now = 360.0
+    for invalid_time in (0.0, 361.0):
+        assert inbox.put_ready(GUILD, offered(sampled_at=invalid_time)), "exercise an invalid age"
+        assert handle.take_ready_allocation(GUILD, TENANT) is None, (
+            "exact expiry and negative age refuse"
+        )
+
+
+@pytest.mark.parametrize("failure", ["refusal", "exception", "cancel", "gap", "hook"])
+async def test_failed_handoff_and_missing_number_latch_loss(active, monkeypatch, failure):
+    handle, inbox, _, _, _, ws, _ = active
+    probe = Probe()
+    probe.drain(inbox)
+
+    def fail(notice):
+        if failure == "cancel":
+            raise asyncio.CancelledError
+        if failure == "exception":
+            raise RuntimeError("handoff rejected")
+        return failure == "gap"
+
+    if failure == "hook":
+        monkeypatch.setattr(ws, "log_receive", lambda *_: None)
+        handle._emit_report()
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(inbox, "offer", fail)
+            await ws.received_message(FRAME)
+        if failure == "gap":
+            handle._emit_report()
+    probe.drain(inbox)
+    assert inbox.lost, "the worker permanently refuses observation after continuity loss"
+    assert probe.processed == 2, "loss cannot advance the acknowledged prefix"
+    handle._emit_report()
+    assert not inbox.put_ready(GUILD, offered()), "later service cannot repair loss"
+
+
+async def test_head_ahead_of_enqueue_cannot_confirm(active, monkeypatch):
+    handle, inbox, _, _, _, _, _ = active
+    probe = Probe()
+    probe.drain(inbox)
+    offer = inbox.offer
+
+    def observe_before_append(notice):
+        probe.drain(inbox)
+        assert inbox.head().issued == 3 and not probe.prefix_complete(inbox), "issued ahead of FIFO"
+        return offer(notice)
+
+    monkeypatch.setattr(inbox, "offer", observe_before_append)
+    handle.frame(FRAME)
+    probe.drain(inbox)
+    assert probe.prefix_complete(inbox) and probe.processed == 3, "application closes the prefix"
+
+
+async def test_post_clock_report_is_numbered_and_fresh(active):
+    handle, inbox, _, callbacks, *_ = active
+    probe = Probe()
+    probe.drain(inbox)
+    callbacks.fail_wake = True
+    with pytest.raises(RuntimeError, match="wake rejected"):
+        inbox.request_report()
+    assert inbox.requested_report == 1, "failed scheduling preserves the requested number"
+    assert not probe.report_received(inbox, 1), "empty FIFO does not acknowledge the failed wake"
+    callbacks.fail_wake = False
+    assert (inbox.request_report(), inbox.request_report()) == (2, 3), "requests increase"
+    assert len(callbacks.immediate) == 1, "multiple requests coalesce"
+    assert not probe.report_received(inbox, 3), "scheduling does not acknowledge a report"
+    callbacks.service()
+    assert not probe.report_received(inbox, 3), "the report still needs numbered application"
+    probe.drain(inbox)
+    assert probe.processed == 3 and probe.report_received(inbox, 3), "current echo applied"
+    assert len(callbacks.periodic) == 1, "immediate service never rearms periodic service"
+    handle.stop()
+    assert callbacks.periodic[0].cancelled(), "stop cancels the periodic timer"
+
+
+async def test_service_request_racing_callback_entry_gets_a_later_report(active):
+    handle, inbox, clock, callbacks, *_ = active
+    drain(inbox)
+    assert inbox.request_report() == 1, "request one starts the immediate callback"
+
+    def request_during_clock():
+        clock.on_read = None
+        assert inbox.request_report() == 2, "new request arrives while first callback runs"
+
+    clock.on_read = request_during_clock
+    callbacks.service()
+    earlier = drain(inbox)
+    assert [notice.payload.request for notice in earlier] == [1], "capture once at service entry"
+    assert len(callbacks.immediate) == 1, "the later request has a separate callback"
+    callbacks.service()
+    assert [notice.payload.request for notice in drain(inbox)] == [2], (
+        "the new request gets its echo"
+    )
+
+    timer = callbacks.periodic.pop()
+    timer._run()
+    assert len(callbacks.periodic) == 1 and not callbacks.immediate, (
+        "periodic tick rearms one timer"
+    )
+    assert [notice.payload.request for notice in drain(inbox)] == [2], "periodic service also emits"
+
+
+@pytest.mark.parametrize("history", ["restored", "failed", "untracked"])
+async def test_counting_handle_binding_preserves_verified_owner_and_prefix(history):
+    handle = ActiveHandle(OWNER, clock=Clock(), guilds=(GUILD,))
+    if history == "untracked":
+        plain = SignedObservationHandle()
+        plain.ownership_restored()
+        handle.issued = plain.issued
+    else:
+        handle.ownership_restored()
+        if history == "failed":
+            handle.ownership_probe_failed()
+    prefix = handle.issued
+    inbox = handle.bind(asyncio.get_running_loop())
+    try:
+        (report,) = drain(inbox)
+        assert (inbox.base_issued, report.n) == (prefix, prefix + 1), "binding continues numbering"
+        assert report.payload.verified_owner_key == (OWNER if history == "restored" else None), (
+            "only actual verified history carries"
+        )
+        assert report.payload.writers[TENANT].mirror_active == 0, "known quiet tenant is reported"
+        with pytest.raises(TypeError):
+            report.payload.writers[TENANT] = None
+    finally:
+        handle.stop()
+
+
+async def test_zero_is_a_valid_initialized_service_clock(active):
+    handle, inbox, clock, _, _, _, _ = active
+    unserviced = ActiveHandle(OWNER, clock=Clock(), guilds=())
+    assert unserviced.head().gateway_at is None, "uninitialized gateway service has no timestamp"
+    assert inbox.head().gateway_at == 0.0, "zero is a valid gateway baseline"
+    assert inbox.put_ready(GUILD, offered()), "offer installed"
+    assert handle.take_ready_allocation(GUILD, TENANT) is None, "worker has not serviced yet"
+    inbox.worker_at = 0.0
+    assert handle.take_ready_allocation(GUILD, TENANT) is not None, "both zero baselines count"
+    drain(inbox)
+    for now in (float("nan"), -1.0, 5.0):
+        clock.now = now
+        handle._emit_report()
+        messages = drain(inbox)
+        assert messages[0].kind == "invalidate", "invalid reading or expired gap ends the interval"
+        assert [message.kind for message in messages] == (
+            ["invalidate", "report"] if now == 5.0 else ["invalidate"]
+        ), "only a valid new reading can be reported"
+
+
+async def test_stop_wins_with_full_inbox_and_stalled_cleanup(active, config, factory, monkeypatch):
+    handle, inbox, _, _, bot, ws, parsed = active
+    monkeypatch.setattr(worker, "SIGNED_PENDING", 2)
+    probe = Probe()
+
+    def build(config, timeout):
+        engine = factory(config, timeout)
+        event.listen(engine.sync_engine, "engine_disposed", lambda *_: probe.pause_here())
+        return engine
+
+    await ws.received_message(FRAME)
+    daemon = ObservedWorker(config, inbox, runner=probe, engine_factory=build)
+    daemon.start()
+    assert await asyncio.to_thread(probe.entered.wait, 2), "worker reached disposal"
+    try:
+        await ws.received_message(FRAME)
+        await ws.received_message(FRAME)
+        handle.stop()
+        assert handle.lost_through == handle.issued, "full queue cannot admit the numbered stop"
+        daemon.stop()
+        assert inbox.stopped and not daemon.exited, "independent stop does not join cleanup"
+        assert not inbox.put_ready(GUILD, offered()), "stop forbids new positive transfers"
+        await ws.received_message(FRAME)
+        await bot.close()
+        assert parsed == [2, 2, 2, 2], "gateway parsed and closed with cleanup still blocked"
+    finally:
+        probe.release.set()
+        await wait_thread(daemon)
+
+
+async def test_worker_logs_contain_only_closed_fields(active, config, factory, monkeypatch):
+    _, inbox, _, _, _, ws, _ = active
+    await ws.received_message(FRAME)
+    records = []
+
+    class Logger:
+        def error(self, event, **fields):
+            records.append((event, fields))
+
+        def info(self, event, **fields):
+            records.append((event, fields))
+
+    monkeypatch.setattr(worker, "_log", Logger())
+    probe = Probe(pause="death")
+    probe.release.set()
+    daemon = ObservedWorker(
+        replace(config, crypto_keys=("secret-fixture-key",)),
+        inbox,
+        runner=probe,
+        engine_factory=factory,
+    )
+    daemon.start()
+    await wait_thread(daemon)
+    assert daemon.failed, "failure was captured"
+    relevant = [row for row in records if row[0] == "discord.signed.worker_failed"]
+    assert relevant == [
+        ("discord.signed.worker_failed", {"phase": "service", "err_type": "ProbeDeath"})
+    ], "only closed fields survive a failure with a secret message"
+    assert "secret-fixture-key" not in repr(daemon.config), "config suppresses credentials"
+
+
+@pytest.mark.parametrize(
+    "handoff", ["success", "false", "raise", "cancel", "duplicate", "mismatch"]
+)
+async def test_publication_transfers_only_the_exact_reserved_scan(active, monkeypatch, handoff):
+    handle, inbox, _, _, _, _, _ = active
+    drain(inbox)
+    inbox.worker_at = 0.0
+    assert inbox.put_ready(GUILD, offered()), "transfer starts with a ready offer"
+    ticket = handle.take_ready_allocation(GUILD, TENANT)
+    assert ticket is not None, "reader receives an exact ticket"
+    callback = handle.on_parsed(ticket)
+    snapshot = GuildSnapshot(str(GUILD), "2", {}, (), (), 0)
+    parsed = ParsedScan(str(GUILD), {}, [], [], [], snapshot, SAMPLED)
+    callback(parsed)
+    if handoff == "duplicate":
+        callback(parsed)
+    if handoff == "mismatch":
+        snapshot = replace(snapshot)
+    offer = inbox.offer
+
+    def publish(notice):
+        if notice.kind == "published":
+            if handoff == "raise":
+                raise RuntimeError("publication rejected")
+            if handoff == "cancel":
+                raise asyncio.CancelledError
+            if handoff == "false":
+                return False
+        return offer(notice)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(inbox, "offer", publish)
+        rooms = {}
+        handle.published(TENANT, ticket, 8, True, ROLES, rooms, snapshot)
+    notices = drain(inbox)
+    assert notices[1].payload is ticket, "parsed notice carries ticket metadata only"
+    successor = replace(ticket, n=99)
+    if handoff == "success":
+        publication = notices[-1].payload
+        assert (
+            publication.ticket is ticket
+            and publication.parsed is parsed
+            and publication.rooms is rooms
+        ), "publication transfers the original reserved bundle"
+        assert not inbox.reserve_scan(successor), "worker owns reservation after admission"
+        inbox.release_scan(ticket)
+    elif handoff in {"duplicate", "mismatch"}:
+        assert [notice.kind for notice in notices] == ["take", "parsed", "abandon", "published"], (
+            "ordinary success supersedes after abandoning unusable signed inputs"
+        )
+        publication = notices[-1].payload
+        assert (
+            publication.generation,
+            publication.ticket,
+            publication.parsed,
+            publication.rooms,
+        ) == (8, None, None, None), "ordinary-only publication preserves its generation"
+    else:
+        assert handle.lost_through == handle.issued, "failed publication handoff records loss"
+        assert [notice.kind for notice in notices] == ["take", "parsed"], (
+            "no publication transferred"
+        )
+        assert inbox._reservations.get(TENANT) is None, (
+            "failed handoff releases the reserved bundle"
+        )
+
+
+@pytest.mark.parametrize(
+    "binding", [{"owner_key": 33}, {"bot_user_id": "33"}, {"socket_epoch": 33}]
+)
+async def test_take_refuses_mismatched_owner_bot_or_socket(active, binding):
+    handle, inbox, _, _, _, _, _ = active
+    drain(inbox)
+    inbox.worker_at = 0.0
+    assert inbox.put_ready(GUILD, offered(**binding)), "worker offered another binding"
+    assert handle.take_ready_allocation(GUILD, TENANT) is None, "old binding cannot yield a ticket"
+    notices = drain(inbox)
+    if "socket_epoch" in binding:
+        assert notices == [], "mismatched socket is refused before a numbered claim"
+    else:
+        (claim,) = [notice.payload for notice in notices]
+        assert inbox.accept_claim(claim), "mismatched owner or bot still transfers a numbered claim"
+        assert not inbox.accept_claim(claim), "the refused claim is consumed once"
+    assert handle.take_ready_allocation(GUILD, TENANT) is None, "mismatched offer cannot be reused"
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["blocked-resolution"]:
+    asyncio.run(_blocked_resolution_child())
