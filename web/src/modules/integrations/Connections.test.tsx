@@ -15,7 +15,7 @@ const row = (id: string, name: string): ConnectionRow => ({
   id, name, host: `${id}.example.com`, sign_in: "none", changes: "reads", paused: false, status: "ready",
   shares: [], added_by: { id: "p1", name: "Ada" }, mine: true,
 })
-const list: Connections = { connections: [row("docs", "Docs search"), { ...row("wiki", "Team wiki"), mine: false }], pending: 1, signed_servers: [], door: false, hub_address: "https://daimon.example.com/discord/mcp" }
+const list: Connections = { connections: [row("docs", "Docs search"), { ...row("wiki", "Team wiki"), mine: false }], pending: 1, signed_servers: [], hub_address: "https://daimon.example.com/discord/mcp" }
 const request = { id: "r1", kind: "share", connection: { id: "docs", name: "Docs search", host: "docs.example.com" }, agent: null, requested_by: null, created_at: new Date().toISOString(), detail: "Everyone", first_share: false }
 
 const open: Connection = {

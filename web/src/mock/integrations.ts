@@ -265,16 +265,16 @@ export const connectionsHandlers: HttpHandler[] = [
     if (off()) return forbidden()
     if (connectionsMode() === "error") return HttpResponse.json({ detail: "Connections can't be reached right now." }, { status: 500 })
     const list = connectionsMode() === "empty" ? [] : recs.filter(visible)
-    const body: Connections = { connections: list.map(row), pending: writer() ? reqs.length : 0, signed_servers: writer() ? SIGNED : [], door: true, hub_address: "https://daimon.example.com/discord/mcp" }
+    const body: Connections = { connections: list.map(row), pending: writer() ? reqs.length : 0, signed_servers: writer() ? SIGNED : [], hub_address: "https://daimon.example.com/discord/mcp" }
     return HttpResponse.json(body)
   }),
   http.post(BASE, async ({ request }) => {
     await wait(350)
     if (off()) return forbidden()
     const b = (await request.json()) as NewConnection
-    if ((b.sign_in === "signed" || b.sign_in === "door") && !writer()) return forbidden("Only an admin can add this kind of connection. Ask an admin.")
+    if (b.sign_in === "signed" && !writer()) return forbidden("Only an admin can add this kind of connection. Ask an admin.")
     if (!b.name.trim()) return invalid("Give the connection a name.")
-    const signed = b.sign_in === "signed" || b.sign_in === "door"
+    const signed = b.sign_in === "signed"
     if (signed && !b.signed_server) return invalid("This server is not set up for connections. Ask whoever runs Daimon.")
     const url = signed ? `https://${b.signed_server}.example.com/mcp` : (b.url ?? "")
     if (!signed && !/^https:\/\/[^\s/]+/.test(url)) return invalid("Use the public https address of the server, such as https://example.com/mcp.")

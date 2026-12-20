@@ -8,7 +8,7 @@ export const BASE = "/api/integrations/connections"
 export const KEY = ["integrations", "connections"]
 
 export const SIGN_IN: Record<SignIn, string> = {
-  none: "None", key: "Shared key", person: "Each person signs in", signed: "Signed by Daimon", door: "Signed by Daimon, with Spaces",
+  none: "None", key: "Shared key", person: "Each person signs in", signed: "Signed by Daimon",
 }
 export const CHANGES: Record<Changes, string> = { reads: "Reads only", ask: "Changes ask first", allowed: "Changes allowed" }
 export const SKILLS: Record<SkillsMode, string> = { review: "Wait for review", free: "Flow freely" }

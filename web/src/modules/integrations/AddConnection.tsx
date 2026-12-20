@@ -13,7 +13,7 @@ import { BASE, SIGN_IN, useWrite } from "./connection-words"
 import type { Connection, NewConnection, SignIn } from "./types"
 
 /** Add a connection; the adder is the only one who can use it until a share is approved. */
-export function AddConnection({ signedServers, door }: { signedServers: string[]; door: boolean }) {
+export function AddConnection({ signedServers }: { signedServers: string[] }) {
   const admin = useCan()("integrations.manage")
   const [, open] = useParam("connection")
   const [name, setName] = useState("")
@@ -21,7 +21,7 @@ export function AddConnection({ signedServers, door }: { signedServers: string[]
   const [signIn, setSignIn] = useState<SignIn>("none")
   const [server, setServer] = useState("")
   const [key, setKey] = useState("")
-  const signed = signIn === "signed" || signIn === "door"
+  const signed = signIn === "signed"
   const ready = !!name.trim() && (signed || !!url.trim()) && (!signed || !!server) && (signIn !== "key" || !!key.trim())
   const add = useWrite(async () => {
     const body: NewConnection = { name: name.trim(), sign_in: signIn, ...(signed ? { signed_server: server } : { url: url.trim() }) }
@@ -29,7 +29,7 @@ export function AddConnection({ signedServers, door }: { signedServers: string[]
     if (signIn === "key") await api.put(`${BASE}/${c.id}/key`, { key: key.trim() }).catch(() => toast.error("Added, but the key wasn't saved. Add it again."))
     return c
   }, (c) => { open(c.id); toast("Connection added") }, true)
-  const kinds = (Object.keys(SIGN_IN) as SignIn[]).filter((k) => (admin || (k !== "signed" && k !== "door")) && (door || k !== "door"))
+  const kinds = (Object.keys(SIGN_IN) as SignIn[]).filter((k) => admin || k !== "signed")
   return (
     <div className="flex flex-1 flex-col">
       <PanelHead icon={<Plug className="size-5" />} title="New connection" />

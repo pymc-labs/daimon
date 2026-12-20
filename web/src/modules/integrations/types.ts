@@ -34,7 +34,7 @@ export type Tokens = { configured: boolean; scopes: Scope[]; days: number; token
 export type Minted = { token: string; id: string; scopes: string[]; expires_at: string }
 
 // Connections: outside servers of tools, skills and knowledge linked to the workspace. Paths live under `/api/integrations/connections`.
-export type SignIn = "none" | "key" | "person" | "signed" | "door"
+export type SignIn = "none" | "key" | "person" | "signed"
 export type Changes = "reads" | "ask" | "allowed"
 export type SkillsMode = "review" | "free"
 export type Audience = "person" | "everyone" | "space"
@@ -67,10 +67,8 @@ export type Connections = {
   connections: ConnectionRow[]
   /** Open requests; 0 unless the reader reviews them. */
   pending: number
-  /** The operator's signed servers, offered to admins adding a Signed or Door connection. */
+  /** The operator's signed servers, offered to admins adding a Signed connection. */
   signed_servers: string[]
-  /** Whether "Signed by Daimon, with Spaces" can be chosen: only where personal sign-in is set up. */
-  door: boolean
   /** What to add to a coding tool to use these connections there; null where that is not set up. */
   hub_address: string | null
 }

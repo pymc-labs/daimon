@@ -80,7 +80,7 @@ function List({ d }: { d: Data }) {
         <Empty className="flex flex-col items-center gap-3">No connections yet<Button variant="outline" size="sm" onClick={() => open("new")}>Add connection</Button></Empty>
       ) : !shown.length ? <Empty>Nothing matches</Empty> : <Rows rows={shown} onOpen={open} />}
       <Drawer param="connection" title="Connection" ids={d.connections.map((c) => c.id)} unlinked="new">
-        {(id) => (id === "new" ? <AddConnection signedServers={d.signed_servers} door={d.door} /> : <ConnectionPanel key={id} id={id} />)}
+        {(id) => (id === "new" ? <AddConnection signedServers={d.signed_servers} /> : <ConnectionPanel key={id} id={id} />)}
       </Drawer>
     </>
   )
