@@ -52,8 +52,8 @@ async def test_catalog_migration_upgrade_downgrade_upgrade_preserves_legacy(
     module = migration()
     # 0204 drops the account keys (a shared thread's owner has no account row).
     keyless = migration("0204_shared_agent_copies")
-    # 0283 adds the version's creation time.
-    stamped = migration("0283_skill_version_created_at")
+    # 0285 adds the version's creation time.
+    stamped = migration("0285_skill_version_created_at")
 
     def cycle(sync: Connection) -> None:
         here = sync.scalar(text("SELECT current_schema()"))
@@ -73,7 +73,7 @@ async def test_catalog_migration_upgrade_downgrade_upgrade_preserves_legacy(
             )
             sync.execute(text(older), values)
             stamped.upgrade()
-            # A version stored before 0279 has no known time, not the upgrade's.
+            # A version stored before 0285 has no known time, not the upgrade's.
             assert sync.scalar(text("SELECT created_at FROM neutral_skill_versions")) is None
             sync.execute(text("DELETE FROM neutral_skill_versions"))
             # Compare real migration DDL with all mapped columns, keys, checks and FKs.
