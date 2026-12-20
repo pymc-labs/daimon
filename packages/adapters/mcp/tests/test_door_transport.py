@@ -1009,7 +1009,7 @@ LISTED_TOOL = PUBLIC_TOOL | {
 }
 
 
-async def test_public_catalogue_filters_reads_and_preserves_full_schemas():
+async def test_complete_catalogue_survives_the_public_read_filter_privately():
     result = {
         "tools": [
             LISTED_TOOL,
@@ -1024,6 +1024,15 @@ async def test_public_catalogue_filters_reads_and_preserves_full_schemas():
         response = await client.post(PATH, content=LIST)
     assert (response.status_code, response.json()) == (200, _result({"tools": [PUBLIC_TOOL]}))
     assert private[0].answer == _result({"tools": [LISTED_TOOL], "_meta": {"private": True}})
+    reply = private[0]
+    assert tuple(tool.name for tool in reply.catalogue) == ("summary", "rewrite", "other")
+    assert tuple((tool.read_only, tool.destructive) for tool in reply.catalogue) == (
+        (True, None),
+        (None, None),
+        (None, None),
+    )
+    assert "catalogue=" not in repr(reply)
+    assert reply == BufferedDoorReply(reply.status, reply.answer, reply.call_id_digest)
 
 
 def test_direct_catalogue_preserves_order_and_copies_schemas():
