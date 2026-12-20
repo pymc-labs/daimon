@@ -874,6 +874,9 @@ def test_every_harness_step_skips_without_a_harness_and_gates_before_promotion()
     assert "for i in $(seq 1 60); do" in remote.split("config()")[0]
     assert run.index("before=$(config)") < run.index("daimon-refresh-env") < skip
     assert skip < run.index("compose pull") < run.index("/readiness") < run.index("image prune")
+    # The gate wants a container that never restarted, so a changed config always recreates it.
+    assert 'if [ "$after" = "$before" ]; then\n' in run
+    assert run.index("compose up -d --remove-orphans --force-recreate") < run.index("/readiness")
     assert "--env-file /etc/daimon/daimon.env -f /etc/daimon/compose.harness.yml" in run
     # The record and the promotable tag carry the harness only when it was refreshed.
     assert by_name[_RECORD_STEP]["env"]["HARNESS_IMAGE"] == "${{ steps.images.outputs.harness }}"

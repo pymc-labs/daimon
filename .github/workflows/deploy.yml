@@ -869,12 +869,18 @@ jobs:
             compose() { sudo -E docker compose --env-file /etc/daimon/daimon.env -f /etc/daimon/compose.harness.yml "$@"; }
             # The first boot starts no harness, so compare with what runs, not with the plan.
             running=$(for id in $(compose ps -q); do sudo docker inspect --format "{{.Config.Image}}" "$id"; done)
-            if [ "$running" = "$HARNESS_IMAGE" ] && [ "$(config)" = "$before" ]; then
+            after=$(config)
+            if [ "$running" = "$HARNESS_IMAGE" ] && [ "$after" = "$before" ]; then
               echo "harness config unchanged: nothing to recreate"
               exit 0
             fi
             compose pull
-            compose up -d --remove-orphans
+            # A changed env or compose file recreates even where compose sees no change.
+            if [ "$after" = "$before" ]; then
+              compose up -d --remove-orphans
+            else
+              compose up -d --remove-orphans --force-recreate
+            fi
             # Gate: up, never restarted, and ready to start conversations.
             for i in $(seq 1 20); do
               sleep 6
