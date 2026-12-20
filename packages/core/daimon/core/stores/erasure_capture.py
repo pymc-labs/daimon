@@ -84,6 +84,10 @@ async def preserve_receivers(
             )
 
 
+async def capture_account_home(session: AsyncSession, *, account_id: UUID) -> UUID | None:
+    return await session.scalar(select(Account.tenant_id).where(Account.id == account_id))
+
+
 async def lock_capture_tenants(
     session: AsyncSession, *, tenant_ids: Collection[UUID]
 ) -> frozenset[UUID]:
