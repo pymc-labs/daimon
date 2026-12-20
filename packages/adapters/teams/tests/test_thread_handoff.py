@@ -16,6 +16,8 @@ from daimon.adapters.teams.identity import TeamsInbound
 from daimon.adapters.teams.thread_handoff import VERB
 from daimon.adapters.teams.thread_reader import ThreadReader
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.anthropic_guard import AnthropicUnconfigured
+from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, ScopeContext
 from daimon.core.stores.access_policy import set_access_policy
@@ -27,6 +29,7 @@ from daimon.core.turn.agent_notices import HANDED_OVER_NOTICE
 from daimon.core.turn.errors import SessionAgentMismatch
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.ma_models import ma_agent
+from mux.errors import ProviderError
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -254,7 +257,7 @@ async def test_a_channel_click_without_its_notice_writes_nothing(
     assert responder is None, "no binding was written"
 
 
-async def test_selfhosted_mismatch_uses_generic_owner_without_anthropic(
+async def test_selfhosted_mismatch_names_the_previous_agent_without_anthropic(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     from dataclasses import replace
@@ -276,11 +279,41 @@ async def test_selfhosted_mismatch_uses_generic_owner_without_anthropic(
         source_agent_id="sh_old",
         destination_agent_id="sh_new",
     )
-    text, actions = await teams._refusal(  # pyright: ignore[reportPrivateUsage]
-        mismatch, ma_agent(name="New agent"), direct_chat=False, tenant_id=TENANT, selfhosted=True
+    with patch.object(
+        app_module, "retrieve_agent", AsyncMock(return_value=ma_agent(name="Old agent"))
+    ):
+        text, actions = await teams._refusal(  # pyright: ignore[reportPrivateUsage]
+            mismatch, ma_agent(name="New agent"), direct_chat=False, tenant_id=TENANT
+        )
+    assert "Old agent" in text
+    assert len(actions) == 1, "a self-hosted conversation is handed over as any other"
+
+
+@pytest.mark.parametrize(
+    "gone",
+    [ProviderError("not_found", retryable=False), AnthropicUnconfigured("no key"), DaimonError()],
+)
+async def test_a_previous_agent_whose_record_is_gone_still_gets_the_notice(
+    db_session_factory: async_sessionmaker[AsyncSession], gone: Exception
+) -> None:
+    teams = TeamsApp(
+        runtime=build_teams_runtime(db_session_factory),
+        sender=FakeSender(),
+        commands={},
+        bot_token=bot_token,
     )
+    mismatch = SessionAgentMismatch(
+        mapping_id=uuid.uuid4(),
+        session_id="sh_session",
+        source_agent_id="sh_old",
+        destination_agent_id="sh_new",
+    )
+    with patch.object(app_module, "retrieve_agent", AsyncMock(side_effect=gone)):
+        text, actions = await teams._refusal(  # pyright: ignore[reportPrivateUsage]
+            mismatch, ma_agent(name="New agent"), direct_chat=False, tenant_id=TENANT
+        )
     assert "the previous agent" in text
-    assert not actions
+    assert len(actions) == 1
 
 
 async def test_selfhosted_tool_turn_when_outputs_then_sweeps_and_holds_controls(

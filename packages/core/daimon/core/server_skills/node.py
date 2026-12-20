@@ -15,6 +15,7 @@ from typing import Final
 
 import httpx
 from daimon.core.agent_editing import AgentActor, AgentEditDeps
+from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.config import Settings, SignedIdentityServer
 from daimon.core.mcp_rpc import McpStatusError
 from daimon.core.mcp_skills.install import ServerSkill, fetch_server_skill
@@ -31,6 +32,7 @@ from daimon.core.node_exchange import (
     node_token,
 )
 from daimon.core.server_skills.anthropic import ManagedAgentsTarget
+from daimon.core.server_skills.selfhosted import SelfHostedTarget
 from daimon.core.server_skills.sync import SyncDeps, UpstreamGone, UpstreamUnreachable
 from daimon.core.skill_library_files import custom_skill_names, skill_lock
 from daimon.core.skills.ingest import SkillIngestError
@@ -107,7 +109,7 @@ def skills_node_of(settings: Settings) -> SkillsNode | None:
     server = next(
         (
             s
-            for s in settings.mcp_identity.servers
+            for s in settings.mcp_identity.ordinary_servers
             if s.name == config.identity_server and s.auth == "signed"
         ),
         None,
@@ -230,17 +232,19 @@ def skill_sync_deps(
     edit: AgentEditDeps,
     now: Callable[[], datetime],
 ) -> SyncDeps:
-    """The sync's dependencies: the node's server upstream, Managed Agents downstream."""
+    """The sync's dependencies: the node's server upstream, Claude and self-hosted downstream."""
     upstream = NodeUpstream(exchange, node, shared)
 
     def lock(mirror: ServerSkillRow) -> AbstractAsyncContextManager[None]:
         return skill_lock(edit, tenant_id=mirror.tenant_id, skill_id=mirror.skill_id)
 
+    claude = (ManagedAgentsTarget(edit.client),) if anthropic_configured(edit.client) else ()
+    targets = (*claude, SelfHostedTarget(edit.session_factory, edit.client))
     return SyncDeps(
         server=node.server.name,
         sessionmaker=exchange.sessionmaker,
         upstream=lambda _mirror: upstream,
-        targets=(ManagedAgentsTarget(edit.client),),
+        targets=targets,
         lock=lock,
         now=now,
     )

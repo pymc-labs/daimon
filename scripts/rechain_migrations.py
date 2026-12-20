@@ -105,39 +105,47 @@ def _git(root: Path, *args: str) -> str:
 
 def _branch_chain(root: Path, base: str) -> tuple[str, list[Path]]:
     """The base's newest migration id, and this branch's new files in link order."""
-    base_stems = [
-        Path(p).stem
-        for p in _git(root, "ls-tree", "--name-only", base, f"{VERSIONS}/").split()
-        if p.endswith(".py")
-    ]
-    if not base_stems:
+    base_revisions = {
+        Path(name).stem: _links(_git(root, "show", f"{base}:{name}"), name)[0]
+        for name in _git(root, "ls-tree", "--name-only", base, f"{VERSIONS}/").splitlines()
+        if name.endswith(".py")
+    }
+    if not base_revisions:
         raise SystemExit(f"{base} has no migrations under {VERSIONS}")
+    base_ids = set(base_revisions.values())
     # head.txt names the head exactly; a base from before it existed falls back to numbers.
     done = subprocess.run(
         ["git", "show", f"{base}:{HEAD_FILE}"], cwd=root, capture_output=True, text=True
     )
     base_head = done.stdout.strip() if done.returncode == 0 else ""
-    if base_head not in base_stems:
-        base_head = max(base_stems, key=lambda s: (_number(s), s))
-    new = [p for p in sorted((root / VERSIONS).glob("*.py")) if p.stem not in base_stems]
+    if base_head not in base_ids:
+        stem = max(base_revisions, key=lambda s: (_number(s), s))
+        base_head = base_revisions[stem]
+    new = [p for p in sorted((root / VERSIONS).glob("*.py")) if p.stem not in base_revisions]
     by_revision: dict[str, Path] = {}
-    parent_of: dict[str, str] = {}
+    child_of: dict[str, str] = {}
     for path in new:
         revision, parents = _links(path.read_text(encoding="utf-8"), path.name)
         if len(parents) != 1:
             raise SystemExit(f"{path.name}: merge and root revisions are not supported")
-        by_revision[revision], parent_of[revision] = path, parents[0]
-    roots = [r for r, parent in parent_of.items() if parent not in by_revision]
+        if revision in by_revision or revision in base_ids:
+            raise SystemExit(f"{path.name}: duplicate revision {revision!r}; use a unique id")
+        parent = parents[0]
+        if parent in child_of:
+            raise SystemExit(f"new migrations branch after {parent}; link them in one chain")
+        by_revision[revision], child_of[parent] = path, revision
+    roots = [parent for parent in child_of if parent not in by_revision]
     if len(roots) > 1:
-        raise SystemExit(f"new migrations branch: {', '.join(sorted(roots))}")
+        raise SystemExit("new migrations have multiple roots; link them in one chain")
+    if roots and roots[0] not in base_ids:
+        raise SystemExit(f"new migrations have missing parent {roots[0]!r}; fix down_revision")
     ordered: list[Path] = []
-    revision = roots[0] if roots else None
-    while revision is not None:
-        ordered.append(by_revision[revision])
-        children = [r for r, parent in parent_of.items() if parent == revision]
-        if len(children) > 1:
-            raise SystemExit(f"new migrations branch after {revision}")
-        revision = children[0] if children else None
+    child = child_of[roots[0]] if roots else None
+    while child is not None:
+        ordered.append(by_revision[child])
+        child = child_of.get(child)
+    if len(ordered) != len(new):
+        raise SystemExit("new migrations contain a cycle; fix the down_revision links")
     return base_head, ordered
 
 

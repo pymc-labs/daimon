@@ -30,7 +30,8 @@ import hashlib
 import json
 from collections.abc import Collection, Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, cast
+from uuid import UUID
 
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSession
 from anthropic.types.beta.beta_managed_agents_agent_toolset20260401 import (
@@ -71,13 +72,17 @@ from daimon.core.tool_safety import (
     with_current_tool_names,
 )
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
     SerializationInfo,
     SerializerFunctionWrapHandler,
+    StrictBool,
+    StrictStr,
     TypeAdapter,
     model_serializer,
+    model_validator,
 )
 
 if TYPE_CHECKING:
@@ -125,6 +130,65 @@ _IDENTITY_FIELDS = (
 _MUTABLE_FIELDS = ("schema_version", "tools_sha256", "mcp_servers_sha256", "env_sha256")
 
 
+def _door_text(value: str) -> str:
+    if not value or value != value.strip():
+        raise ValueError("invalid receiver identifier")
+    return value
+
+
+type _DoorText = Annotated[StrictStr, AfterValidator(_door_text)]
+
+
+class DoorSlot(BaseModel):
+    model_config = ConfigDict(
+        frozen=True,
+        extra="forbid",
+        revalidate_instances="always",
+        hide_input_in_errors=True,
+    )
+
+    name: _DoorText
+    digest: _DoorText
+    local_url: _DoorText
+    channel_scoped: StrictBool
+    credential_id: _DoorText
+    first_jti: _DoorText
+
+    @model_validator(mode="after")
+    def _valid_slot(self) -> Self:
+        if str(UUID(self.first_jti)) != self.first_jti:
+            raise ValueError("invalid receiver token id")
+        return self
+
+
+class DoorMount(BaseModel):
+    model_config = ConfigDict(
+        frozen=True,
+        extra="forbid",
+        revalidate_instances="always",
+        hide_input_in_errors=True,
+    )
+
+    relay_vault_id: _DoorText
+    execution_vault_id: _DoorText | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    slots: tuple[DoorSlot, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _valid_mount(self) -> Self:
+        if self.execution_vault_id == self.relay_vault_id:
+            raise ValueError("receiver vault collision")
+        for key in ("name", "local_url", "credential_id", "first_jti"):
+            if len({getattr(slot, key) for slot in self.slots}) != len(self.slots):
+                raise ValueError("duplicate receiver slot")
+        return self
+
+    @property
+    def receiver_urls(self) -> tuple[str, ...]:
+        return tuple(slot.local_url for slot in self.slots)
+
+
 class SessionSnapshot(BaseModel):
     """What one MA session is running. Persisted as JSONB on `thread_sessions`."""
 
@@ -139,6 +203,7 @@ class SessionSnapshot(BaseModel):
         data: dict[str, Any] = handler(self)
         for name in (
             "chat_session_id",
+            "door_mount",
             "unavailable_repos",
             "unavailable_notice_pending",
             "unavailable_notice_sent",
@@ -206,6 +271,7 @@ class SessionSnapshot(BaseModel):
     personal_memory_store_id: str | None = None
     vault_id: str | None
     chat_session_id: str | None = None
+    door_mount: DoorMount | None = None
     # The hold (`daimon.core.mcp_hold.hold_key`) of the Daimon credential the
     # session mounts. None for the ordinary credential, a shared thread's
     # credential-free session and every session from before holds existed. Held
@@ -255,6 +321,22 @@ class SessionSnapshot(BaseModel):
     # is not a configuration change to the session that already froze it.
     agent_version: int
     agent_name: str
+
+    @model_validator(mode="after")
+    def _valid_door_mount(self) -> Self:
+        mount = self.door_mount
+        if mount is None:
+            return self
+        if self.vault_id is None or self.vault_id in (
+            mount.relay_vault_id,
+            mount.execution_vault_id,
+        ):
+            raise ValueError("invalid ordinary vault for receiver")
+        _door_text(self.vault_id)
+        grant = self.chat_session_id
+        if grant is None or str(UUID(grant)) != grant:
+            raise ValueError("invalid receiver grant")
+        return self
 
 
 def refreshed_unavailable_state(

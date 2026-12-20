@@ -33,6 +33,8 @@ from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
     DiscordSettings,
+    DoorServer,
+    McpIdentitySettings,
     Settings,
 )
 from daimon.core.continuity.continuation import MAX_REQUESTED_WORK
@@ -50,6 +52,7 @@ from daimon.core.defaults.metadata import (
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.posted_controls import REPLACED_HEADLINE
 from daimon.core.scope import DeploymentDefault
+from daimon.core.stores import agent_owners
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_files import put_agent_file
 from daimon.core.stores.credential_requests import peek_credential_request
@@ -645,6 +648,54 @@ async def test_request_mcp_token_refuses_the_reserved_daimon_mcp_entry(
             url="https://mcp.linear.app/sse",
             channel_id="222",
         )
+    assert await _row_count(db_session) == 0
+
+
+@pytest.mark.parametrize("kind", ["token", "oauth"])
+async def test_reserved_connection_request_refuses_after_access_and_before_a_form(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    db_session: AsyncSession,
+    kind: str,
+) -> None:
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    client = _ma_client_with_agents(
+        [_ma_agent(agent_id="ag_mcp", name="daimon", tenant_id=tenant.id)]
+    )
+    door = DoorServer(
+        name="orchard-ledger",
+        url="https://orchard.example/mcp",
+        issuer="daimon",
+        audience="orchard-ledger",
+        workspaces=["discord:1"],
+        door={"tools": []},
+    )
+    settings = Settings(
+        database=DatabaseSettings(url="postgresql+asyncpg://x/y"),  # pyright: ignore[reportArgumentType]
+        anthropic=AnthropicSettings(api_key=SecretStr("k")),
+        discord=DiscordSettings(bot_token=SecretStr("test-bot-token")),
+        mcp_identity=McpIdentitySettings(servers=[door]),
+    )
+    runtime = dataclasses.replace(
+        _runtime(committing_sessionmaker, client=client), settings=settings
+    )
+    auth = _auth_identity(tenant_id=tenant.id, is_admin=True)
+    await make_account(db_session, tenant=tenant, id=auth.account_id)
+    await db_session.commit()
+    origin_id = await _seed_origin(committing_sessionmaker, tenant_id=tenant.id, auth=auth)
+    request = _request_mcp_token_impl if kind == "token" else _request_mcp_oauth_impl
+    with pytest.raises(ToolError) as raised:
+        await request(
+            runtime,
+            auth,
+            origin_context_id=str(origin_id),
+            expected_ma_agent_id="ag_mcp",
+            agent_name="daimon",
+            server_name="orchard-ledger",
+            url="https://orchard.example/mcp",
+            channel_id="222",
+        )
+    assert str(raised.value) == "This connection isn’t ready yet. Nothing was changed."
     assert await _row_count(db_session) == 0
 
 
@@ -2366,6 +2417,7 @@ async def test_requests_for_a_pinned_agent_need_its_channel_or_an_admin(
     )
     await db_session.commit()
     # Account-stamped: an agent with no account counts as a system agent.
+    auth = _auth_identity(tenant_id=tenant.id, is_admin=is_admin)
     owner = uuid.uuid4()
     client = _ma_client_with_agents(
         [
@@ -2378,7 +2430,6 @@ async def test_requests_for_a_pinned_agent_need_its_channel_or_an_admin(
         ]
     )
     runtime = _runtime(committing_sessionmaker, client=client)
-    auth = _auth_identity(tenant_id=tenant.id, is_admin=is_admin)
     if is_admin:
         # A chat turn's admin, executing as the channel's own (unpinned) agent:
         # that turn's admission recorded the live role.
@@ -2406,7 +2457,8 @@ async def test_requests_for_a_pinned_agent_need_its_channel_or_an_admin(
             now=datetime.now(UTC),
             chat_session_id="test-session",
         )
-    _patch_successful_post(monkeypatch, message_id="9301")
+    posted: dict[str, Any] = {}
+    _patch_successful_post(monkeypatch, message_id="9301", posted=posted)
     common: dict[str, Any] = {
         "origin_context_id": str(origin.id),
         "expected_ma_agent_id": "ag_acme",
@@ -2414,18 +2466,18 @@ async def test_requests_for_a_pinned_agent_need_its_channel_or_an_admin(
         "channel_id": "222",
     }
 
-    async def request() -> object:
+    async def request(server_name: str = "linear") -> object:
         if tool == "agent_key":
             return await _request_agent_key_impl(
                 runtime, auth, key="NOTES_TOKEN", purpose="notes", **common
             )
         if tool == "mcp_token":
             return await _request_mcp_token_impl(
-                runtime, auth, server_name="linear", url="https://mcp.linear.app/sse", **common
+                runtime, auth, server_name=server_name, url="https://mcp.linear.app/sse", **common
             )
         if tool == "mcp_oauth":
             return await _request_mcp_oauth_impl(
-                runtime, auth, server_name="linear", url="https://mcp.linear.app/sse", **common
+                runtime, auth, server_name=server_name, url="https://mcp.linear.app/sse", **common
             )
 
     if not is_admin and tool in ("mcp_token", "mcp_oauth"):
@@ -2434,8 +2486,50 @@ async def test_requests_for_a_pinned_agent_need_its_channel_or_an_admin(
         await request()
         assert await _row_count(db_session) == 1
     else:
-        with pytest.raises(ToolError, match="rule runs it only in certain channels|admin"):
+        with pytest.raises(ToolError, match="rule runs it only in certain channels|admin") as error:
             await request()
+        if tool in ("mcp_token", "mcp_oauth") and origin_channel == _CLIENTB_CHANNEL:
+            assert str(error.value) == (
+                "Only an admin can add or change connections on 'acme-project'. Nothing changed "
+                "and no card was posted. Tell the person in one line that an admin can say: "
+                "connect linear to acme-project. Do not retry under another name."
+            )
+            async with committing_sessionmaker.begin() as session:
+                await agent_owners.set_owner(
+                    session,
+                    tenant_id=tenant.id,
+                    agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_acme"),
+                    owner_account_id=auth.account_id,
+                    source="admin_assigned",
+                )
+            with pytest.raises(ToolError) as owned_error:
+                await request()
+            assert str(owned_error.value) == (
+                "'acme-project': This agent's rule runs it only in certain channels, so its "
+                "keys, connections and configuration can only be changed from a conversation "
+                "inside them, or by an admin. Nothing was changed. No card was posted. Tell "
+                "the caller to ask in one of that agent's channels, or ask an admin. Do not retry."
+            )
+            door = DoorServer(
+                name="orchard-ledger",
+                url="https://orchard.example/mcp",
+                issuer="daimon",
+                audience="orchard-ledger",
+                workspaces=["discord:1"],
+                door={"tools": []},
+            )
+            runtime = dataclasses.replace(
+                runtime,
+                settings=Settings(
+                    database=DatabaseSettings(url="postgresql+asyncpg://x/y"),
+                    mcp_identity=McpIdentitySettings(servers=[door]),
+                ),
+            )
+            for name in ("linear", "orchard-ledger"):
+                with pytest.raises(ToolError) as door_error:
+                    await request(name)
+                assert str(door_error.value) == str(owned_error.value)
+        assert posted == {}, "a refused request posts no card"
         assert await _row_count(db_session) == 0, "a refused request posts no card"
 
 

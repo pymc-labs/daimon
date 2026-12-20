@@ -9,9 +9,11 @@ Each test inlines its `create_thread_session(...)` call per guideline:testing.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime
 
+import pytest
 import pytest_asyncio
 from daimon.core._models import ThreadSession
 from daimon.core.github_app_session import AppSessionAccess, AppToken, token_scopes_for_tokens
@@ -23,6 +25,7 @@ from daimon.core.session_compat import (
     decide_session_compatibility,
 )
 from daimon.core.session_snapshot import SessionSnapshot, fingerprint_identity
+from daimon.core.stores import thread_sessions
 from daimon.core.stores.domain import SessionPlace, ThreadSessionRow
 from daimon.core.stores.thread_session_lineage import (
     clear_fresh_start,
@@ -38,6 +41,7 @@ from daimon.core.stores.thread_sessions import (
     get_latest_thread_session,
     get_live_thread_session,
     get_thread_session_by_id,
+    invalidate_session_tools,
     list_orphaned_turns,
     mark_dead,
     mark_turn_active,
@@ -50,8 +54,10 @@ from daimon.core.stores.thread_sessions import (
 )
 from daimon.testing.builders import new_thread_session
 from daimon.testing.factories import make_tenant
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from ..conftest import wait_for_origin_lock
 
 
 @pytest_asyncio.fixture
@@ -86,39 +92,81 @@ async def test_create_then_get_live_returns_row(
     assert fetched.status == "live", "created row must default to status='live'"
 
 
+@pytest.mark.parametrize("during_lock", [False, True])
 async def test_get_live_newest_row_wins(
-    db_session: AsyncSession,
-    tenant_id: uuid.UUID,
+    committing_sessionmaker, db_nullpool_engine, during_lock
 ) -> None:
-    account_id = uuid.uuid4()
-    await new_thread_session(
-        db_session,
-        tenant_id=tenant_id,
-        thread_id="111",
-        account_id=account_id,
-        ma_session_id="sess_old",
-        created_at=datetime(2026, 1, 1, tzinfo=UTC),
-    )
-    await new_thread_session(
-        db_session,
-        tenant_id=tenant_id,
-        thread_id="111",
-        account_id=account_id,
-        ma_session_id="sess_new",
-        created_at=datetime(2026, 1, 2, tzinfo=UTC),
-    )
+    sessions = committing_sessionmaker
+    async with sessions.begin() as db:
+        tenant = await make_tenant(db)
+        scope = {"tenant_id": tenant.id, "thread_id": "111", "account_id": uuid.uuid4()}
+        for day in (1, 2):
+            await new_thread_session(
+                db,
+                **scope,
+                ma_session_id=f"session-{day}",
+                created_at=datetime(2026, 1, day, tzinfo=UTC),
+            )
+        fetched = await get_live_thread_session(db, **scope, platform="discord")
+        assert fetched is not None and fetched.ma_session_id == "session-2"
+        for day, state in ((2, {"account_id": None}), (3, {"status": "dead"})):
+            excluded = await new_thread_session(
+                db,
+                **scope,
+                ma_session_id=f"excluded-{day}",
+                created_at=datetime(2026, 1, day, tzinfo=UTC),
+            )
+            await db.execute(
+                update(ThreadSession).where(ThreadSession.id == excluded.id).values(**state)
+            )
 
-    fetched = await get_live_thread_session(
-        db_session,
-        tenant_id=tenant_id,
-        platform="discord",
-        thread_id="111",
-        account_id=account_id,
-    )
-    assert fetched is not None, "get_live_thread_session must return a row when two exist"
-    assert fetched.ma_session_id == "sess_new", (
-        "newest-row-wins: get_live must return the row with the latest created_at"
-    )
+    async with sessions() as reader, asyncio.TaskGroup() as group:
+        cached = await reader.get(ThreadSession, fetched.id)
+        assert cached is not None and cached.ma_session_id == "session-2"
+        await thread_sessions.lock_execution_tenant(reader, tenant_id=tenant.id)
+        if during_lock:
+            async with sessions.begin() as writer:
+                blocker = await writer.scalar(select(func.pg_backend_pid()))
+                waiter = await reader.scalar(select(func.pg_backend_pid()))
+                await writer.execute(
+                    update(ThreadSession)
+                    .where(ThreadSession.id == fetched.id)
+                    .values(status="dead")
+                )
+                read = group.create_task(
+                    thread_sessions.read_execution_mapping(reader, **scope, lock=True)
+                )
+                await wait_for_origin_lock(
+                    async_sessionmaker(db_nullpool_engine), blocker=blocker, waiter=waiter
+                )
+            assert await read == "changed", "a lost row cannot fall back to an older mapping"
+        else:
+            async with sessions.begin() as writer:
+                await writer.execute(
+                    update(ThreadSession)
+                    .where(ThreadSession.id == fetched.id)
+                    .values(ma_session_id="session-3")
+                )
+            for lock in (False, True):
+                found = await thread_sessions.read_execution_mapping(reader, **scope, lock=lock)
+                assert isinstance(found, ThreadSessionRow) and found.ma_session_id == "session-3"
+            await reader.rollback()
+            async with sessions.begin() as writer:
+                await new_thread_session(
+                    writer,
+                    **scope,
+                    ma_session_id="tied-session",
+                    created_at=fetched.created_at,
+                )
+            assert (
+                await thread_sessions.read_execution_mapping(reader, **scope, lock=False)
+                == "invalid"
+            )
+            await thread_sessions.lock_execution_tenant(reader, tenant_id=tenant.id)
+            assert (
+                await thread_sessions.read_execution_mapping(reader, **scope, lock=True)
+                == "invalid"
+            )
 
 
 async def test_mark_dead_excludes_from_live_but_keeps_row(
@@ -816,6 +864,96 @@ async def test_created_row_returns_the_snapshot_it_was_given(
     )
     assert row.identity_fingerprint == "ident-1", "the identity fingerprint must persist"
     assert row.mutable_fingerprint == "mut-1", "the mutable fingerprint must persist"
+
+
+async def test_every_snapshot_writer_preserves_the_original_door_mount(
+    db_session: AsyncSession, tenant_id: uuid.UUID
+) -> None:
+    grant = str(uuid.UUID(int=1))
+    mount = {
+        "relay_vault_id": "vault-2",
+        "execution_vault_id": "vault-3",
+        "slots": [
+            {
+                "name": "item-a",
+                "digest": "digest-1",
+                "local_url": "https://example.org/item-a",
+                "channel_scoped": False,
+                "credential_id": "cred-1",
+                "first_jti": str(uuid.UUID(int=2)),
+            },
+        ],
+    }
+    snapshot = SessionSnapshot.model_validate(
+        {
+            **_snapshot(model_id="model-1").model_dump(mode="json"),
+            "vault_id": "vault-1",
+            "chat_session_id": grant,
+            "door_mount": mount,
+            "github_mode": "app",
+            "token_repo_urls": ["https://example.org/repo-1"],
+        }
+    )
+    identity = fingerprint_identity(snapshot)
+    row = await new_thread_session(
+        db_session,
+        tenant_id=tenant_id,
+        thread_id="thread-1",
+        ma_session_id="session-1",
+        effective_config=snapshot,
+        identity_fingerprint=identity,
+        mutable_fingerprint="mutable-1",
+    )
+    assert row.effective_config == snapshot, "insertion returns the recorded snapshot"
+
+    async def assert_stored(**ordinary_changes: object) -> None:
+        raw = await db_session.scalar(
+            select(ThreadSession.effective_config).where(ThreadSession.id == row.id)
+        )
+        assert raw is not None, "the snapshot remains stored"
+        assert raw.get("door_mount") == mount, "the writer retains the complete mount"
+        assert (raw["vault_id"], raw["chat_session_id"]) == ("vault-1", grant), "retain both IDs"
+        assert {field: raw[field] for field in ordinary_changes} == ordinary_changes, (
+            "the writer also records its ordinary changes"
+        )
+
+    await assert_stored(env_sha256="env")
+    snapshot = snapshot.model_copy(update={"env_sha256": "env-2"})
+    await record_snapshot(
+        db_session,
+        id=row.id,
+        snapshot=snapshot,
+        identity_fingerprint=identity,
+        mutable_fingerprint="mutable-2",
+    )
+    await assert_stored(env_sha256="env-2")
+    snapshot = snapshot.model_copy(update={"tools_sha256": "tools-2"})
+    await update_mutable_fingerprint(
+        db_session, id=row.id, snapshot=snapshot, mutable_fingerprint="mutable-3"
+    )
+    await assert_stored(tools_sha256="tools-2")
+    await record_app_token_refresh(db_session, ma_session_id="session-1", issued_at=100)
+    await assert_stored(repo_token_issued_at=100)
+    await record_app_token_refresh(
+        db_session,
+        ma_session_id="session-1",
+        issued_at=200,
+        access=AppSessionAccess((), (), None),
+        now=datetime(2026, 12, 19, tzinfo=UTC),
+    )
+    await assert_stored(repo_token_issued_at=200, token_repo_urls=[])
+    await invalidate_session_tools(db_session, ma_session_id="session-1")
+    await assert_stored(tools_sha256="", mcp_servers_sha256="")
+    reread = await get_thread_session_by_id(db_session, id=row.id)
+    assert reread is not None and reread.effective_config is not None, (
+        "the same row remains readable"
+    )
+    assert reread.effective_config.model_dump(mode="json")["door_mount"] == mount, (
+        "retain typed facts"
+    )
+    assert (reread.identity_fingerprint, reread.mutable_fingerprint) == (identity, None), (
+        "invalidation clears only the mutable fingerprint"
+    )
 
 
 async def test_record_snapshot_backfills_a_row_that_had_none(

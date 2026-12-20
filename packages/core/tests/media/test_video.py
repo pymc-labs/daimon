@@ -37,12 +37,15 @@ def clip(data: bytes | None, name: str = "clip.mp4", size: int | None = None) ->
     return VideoAttachment(name=name, size=size, read=read)
 
 
-def test_only_gemini_declares_video_input() -> None:
+WATCHING = {"gemini.inline_reuse", "selfhosted.loop"}
+
+
+def test_only_gemini_and_self_hosted_declare_video_input() -> None:
     """Every other profile keeps refusing video blocks, so none is ever built for it."""
     watching = {
         profile.profile_id for profile in PROFILES.values() if takes_video(profile.profile_id)
     }
-    assert watching == {"gemini.inline_reuse"}
+    assert watching == WATCHING
 
 
 def test_the_core_cap_never_exceeds_what_the_gemini_driver_accepts() -> None:
@@ -73,16 +76,30 @@ async def test_gemini_gets_the_clip_as_a_video_block_and_a_note() -> None:
             "media_type": "video/mp4",
             "data": base64.standard_b64encode(MP4).decode(),
         },
+        "filename": "clip.mp4",
     }
     assert result.note() == "[attachment] `clip.mp4` also attached as video you can watch directly."
 
 
-@pytest.mark.parametrize("profile", sorted(set(PROFILES) - {"gemini.inline_reuse"}))
+@pytest.mark.parametrize("profile", sorted(set(PROFILES) - WATCHING))
 async def test_a_backend_without_video_reads_no_bytes(profile: str) -> None:
     READS.clear()
     result = await native_video_blocks(profile, [clip(MP4)])
     assert result.blocks == () and result.note() == ""
     assert READS == [], "the clip stays a link: it is never downloaded"
+
+
+async def test_a_self_hosted_model_watches_only_if_it_lists_video() -> None:
+    """The admitted model's inputs decide on a self-hosted turn: a text model reads no bytes."""
+    READS.clear()
+    result = await native_video_blocks("selfhosted.loop", [clip(MP4)], frozenset({"text"}))
+    assert result.blocks == () and READS == [], "a model without video gets the link only"
+    result = await native_video_blocks("selfhosted.loop", [clip(MP4)], frozenset({"video"}))
+    assert result.names == ("clip.mp4",)
+    text, media = await with_native_videos(
+        "selfhosted.loop", "look", None, [clip(MP4)], frozenset({"text", "image"})
+    )
+    assert (text, media) == ("look", []), "no note claims a video the model cannot watch"
 
 
 async def test_too_big_unreadable_or_not_video_stays_a_link_only() -> None:
@@ -120,6 +137,7 @@ def test_a_host_video_block_becomes_a_neutral_video_part() -> None:
                     {
                         "type": "video",
                         "source": {"type": "base64", "media_type": "video/mp4", "data": data},
+                        "filename": "my_clip.mp4",
                     },  # type: ignore[list-item]
                     {"type": "text", "text": "watch"},
                 ],
@@ -127,7 +145,9 @@ def test_a_host_video_block_becomes_a_neutral_video_part() -> None:
         ]
     )
     assert isinstance(message, UserMessage)
-    assert message.content[0] == VideoPart(media_type="video/mp4", data_base64=data)
+    assert message.content[0] == VideoPart(
+        media_type="video/mp4", data_base64=data, filename="my_clip.mp4"
+    ), "the clip keeps the person's file name"
 
 
 async def test_a_turn_keeps_its_images_and_adds_clips_only_where_they_are_watched() -> None:

@@ -5,11 +5,10 @@ import ReactMarkdown from "react-markdown"
 import { Link } from "react-router"
 import remarkGfm from "remark-gfm"
 
-import { AgentAvatar, CopyButton } from "@/components/common"
+import { AgentAvatar, CopyButton, Money } from "@/components/common"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { api } from "@/lib/api"
 import type { AgentRef, Me } from "@/lib/types"
-import { usd } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { ArtifactCard } from "../artifacts/ChatCard"
 import { CardView } from "./Cards"
@@ -166,7 +165,7 @@ export function AssistantMessage({ m, agent, first, last, busy, onAnswer, onSwit
             <Tooltip>
               <TooltipTrigger asChild>
                 <span className={cn("ml-auto flex gap-2 text-xs text-faint tabular", !last && "opacity-0 transition-opacity group-hover/msg:opacity-100")}>
-                  <span>{usd(m.cost_usd)}</span>{!!m.ms && <span>{secs(m.ms)}</span>}
+                  <Money usd={m.cost_usd} estimated={m.cost_estimated} />{!!m.ms && <span>{secs(m.ms)}</span>}
                 </span>
               </TooltipTrigger>
               <TooltipContent>Cost of this reply</TooltipContent>

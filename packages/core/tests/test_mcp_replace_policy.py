@@ -141,6 +141,7 @@ async def test_attach_backstop_refuses_a_shared_token_for_a_url_attached_meanwhi
             client,
             agent.id,
             server_name="linear",
+            door_names=frozenset(),
             url=_URL,
             replace_allowed=False,
             shares_token=True,
@@ -148,7 +149,12 @@ async def test_attach_backstop_refuses_a_shared_token_for_a_url_attached_meanwhi
     assert updates == []
     # An OAuth grant (personal) re-attaching the same server is a no-op, not a refusal.
     await attach_mcp_server_to_agent(
-        client, agent.id, server_name="linear", url=_URL, replace_allowed=False
+        client,
+        agent.id,
+        server_name="linear",
+        door_names=frozenset(),
+        url=_URL,
+        replace_allowed=False,
     )
 
 
@@ -327,6 +333,7 @@ async def test_no_reader_ever_sees_a_refused_members_token(
             agent_id=agent_uuid,
             account_id=uuid.uuid4(),
             server_name="linear",
+            door_names=frozenset(),
             mcp_server_url=_URL,
             token="member-token",
             replace_allowed=False,

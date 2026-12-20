@@ -1,14 +1,19 @@
 """Handover and queued follow-ups honor the provider retained by a thread."""
 
 from datetime import UTC, datetime, timedelta
-from typing import Literal, cast
+from typing import Literal
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
 import pytest
 from anthropic import AsyncAnthropic
-from daimon.core.anthropic_guard import AnthropicDisabled, anthropic_disabled, without_anthropic
+from daimon.core.anthropic_guard import (
+    ANTHROPIC_UNCONFIGURED_PLACEHOLDER,
+    AnthropicDisabled,
+    anthropic_disabled,
+    without_anthropic,
+)
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.continuity.continuation import ContinuationRequest, decide_continuation
 from daimon.core.continuity.dispatch import dispatch_pending_continuations
@@ -29,11 +34,6 @@ from mux.contracts.resources import ProviderBinding
 from mux.state.lease import Slot
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-
-
-class NoAnthropic:
-    def __getattribute__(self, name: str) -> object:
-        raise AssertionError(f"retained selfhosted thread accessed Anthropic.{name}")
 
 
 @pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
@@ -102,11 +102,7 @@ async def test_handover_and_timer_use_retained_backend_after_channel_switch(
         requests.append(request)
         return router.dispatch(request)
 
-    client = (
-        cast(AsyncAnthropic, NoAnthropic())
-        if retained == "selfhosted"
-        else build_fake_anthropic(handle)
-    )
+    client = build_fake_anthropic(handle)
     try:
         outcome = await switch_thread_on_request(
             client,
@@ -121,7 +117,8 @@ async def test_handover_and_timer_use_retained_backend_after_channel_switch(
             channel="this channel",
             now=datetime.now(UTC),
         )
-        assert outcome.switched == (retained == "anthropic")
+        # A Claude agent is read where it lives, whichever provider the thread ran on.
+        assert outcome.switched, outcome.text
         async with db_session_factory() as session:
             responder = await get_binding(
                 session,
@@ -131,9 +128,7 @@ async def test_handover_and_timer_use_retained_backend_after_channel_switch(
                 thread_id="thread",
             )
             assert responder is not None
-            assert responder.responder_ma_agent_id == (
-                "agt_research" if retained == "anthropic" else "sh_agent_original"
-            )
+            assert responder.responder_ma_agent_id == "agt_research"
             # A stale button must never leave a responder inconsistent with its provider binding.
             assert (
                 await mux_state.get_binding(
@@ -159,7 +154,7 @@ async def test_handover_and_timer_use_retained_backend_after_channel_switch(
         seeds: list[str] = []
 
         async def run(_row: TaskContinuationRow, seed: str) -> None:
-            assert not anthropic_disabled()
+            assert anthropic_disabled() == (retained == "selfhosted")
             seeds.append(seed)
 
         await dispatch_pending_continuations(
@@ -176,29 +171,25 @@ async def test_handover_and_timer_use_retained_backend_after_channel_switch(
         async with db_session_factory() as session:
             after = await get_continuation(session, idempotency_key=request.idempotency_key)
         assert after is not None
-        if retained == "anthropic":
-            assert after.status == "delivered"
-            assert after.skip_reason is None
-            assert len(seeds) == 1 and "Check build" in seeds[0]
-            assert len(requests) == 2, "handover and timer both resolve the retained provider"
-        else:
-            assert after.status == "pending"
-            assert after.skip_reason is None
-            assert after.attempts == 0 and after.started_at is None
-            assert after.lease_owner is None
-            assert not seeds and not requests
-        # A guard refusal is never evidence that a destination was deleted.
+        assert after.status == "delivered"
+        assert after.skip_reason is None
+        assert len(seeds) == 1 and "Check build" in seeds[0]
+        # Handover and timer read the agent's record; a self-hosted thread opens no session.
+        assert [(r.method, r.url.path) for r in requests] == [
+            ("GET", "/v1/agents/agt_research")
+        ] * 2
+        # A refusal (here: no Anthropic key) is never evidence that a destination was deleted.
         if retained == "selfhosted":
+            keyless = AsyncAnthropic(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER, max_retries=0)
             with without_anthropic(), pytest.raises(AnthropicDisabled):
                 await decide_continuation(
                     db_session_factory,
-                    client,
+                    keyless,
                     request=request,
                     now=now,
                     latest_user_message_at=None,
                     active_turn=False,
                 )
     finally:
-        if retained == "anthropic":
-            await client.close()
+        await client.close()
     assert not anthropic_disabled()

@@ -100,6 +100,28 @@ sandbox.
    server's own URL, with no token. Daimon forwards each request with an
    `Authorization: Bearer <EdDSA JWT>` valid for two minutes.
 
+A `door` entry reserves a receiver's exact connection name without enabling its
+tools. Its `tools` list declares names and intended kinds.
+
+Inside `door`, `erasure` declares whether the receiver accepts account deletion
+requests. `personal_claims` declares whether people may use their own coding
+tools to read from it. `private_answers` declares whether the receiver may
+compare a shared answer with what the asker can read privately.
+
+Each field accepts only `true` or `false`. All three default to `false`.
+Declaring them alone enables no requests. Changing either read permission
+changes the registration used to check receiver credentials. Changing only
+`erasure` leaves those credentials unchanged.
+
+Registered doors are excluded from ordinary server listings and their relay
+route returns an empty 503 response. The public settings dump omits doors, so
+do not use that dump as a backup of a mixed deployment configuration.
+
+Ordinary JSON decoding keeps the last duplicate member and validation sees only the effective input.
+
+<p>Registering a door does not yet prevent another connection, including one under a different name, from sending its address an operator bearer, a signed identity, a personal, session, agent or watch token, a pasted token, OAuth codes, verifiers, refresh tokens or client secrets, requester and conversation details, wake links, message text, prompts, tool arguments or workflow and poll data.</p>
+<p>Do not register a door on a real deployment until outbound information protection and the private registration comparison have both passed.</p>
+
 The token carries these claims:
 
 | Claim | Value |
@@ -168,6 +190,33 @@ back to a release without it, which refuses to start on the unknown key.
 
 Only agents on Anthropic Managed Agents can use the relay. Self-hosted harness,
 GPT and Gemini agents cannot.
+
+### Review outstanding account erasure
+
+The scheduler retries recorded erasure requests with its existing identity signing key.
+If routine dispatch is unavailable, receiver cleanup can still run when a receiver
+is enrolled or a request is outstanding. This limited startup skips regular retention.
+
+List outstanding requests using valid deployment configuration and PostgreSQL read
+access to `accounts` and `erasure_work`.
+
+```bash
+daimon mcp identity-erasure-pending
+```
+
+Look up a failed request in scheduler logs by its request ID. Restore the exact
+registration or the approved signing key, then restart the scheduler.
+
+If you accept that deletion remains unconfirmed, close one reviewed request.
+You need an interactive terminal and update access to `erasure_work`.
+
+```bash
+daimon mcp identity-erasure-acknowledge <request-id>
+```
+
+The acknowledgement records the database login, local operator label and database
+time under the existing security audit retention. A shared login cannot identify
+who gave the confirmation. An empty list cannot establish deletion at the receiver.
 
 ### Servers that attribute writes to the requester
 
@@ -245,44 +294,7 @@ a tool call without object `params` is refused with a 400. GET and DELETE
 requests are forwarded without a body. Rotating
 the key means changing the secret and restarting the MCP service.
 
-## Add a skill a server serves
-
-A server that implements the MCP Skills extension (`io.modelcontextprotocol/skills`,
-protocol revision 2026-07-28) can serve skills. Ask the agent to add one by
-server and skill name, or by its `skill://` URI. It goes through the same
-preview and approval as any added skill, and becomes the agent's own.
-
-Daimon checks every file against the size and SHA-256 the server lists, and
-refuses a skill that fails or whose files are built per request. Adding it
-again publishes a new version only when its content changed.
-
-A server with a shared token is asked with it. A relay server is asked with a
-signed token naming the person asking and the channel. A server that signs
-each person in separately cannot serve skills to Daimon.
-
-<!-- knowledge: web -->
-### Follow a server's skills in the web app
-
-The agent editor's **Add skill** list offers the skills of the web app's
-[data server](web.md#connect-agents-to-a-data-server). An added skill joins the
-library read-only and follows the server.
-
-Daimon checks the server every 15 minutes, or on **Check now** in the library.
-A new version moves every agent that follows the skill. An agent that pins it
-shows **Update available** instead; following again moves it at once. A skill
-the server stops offering keeps its last version. **Fork** makes an editable
-copy, under a name you choose, that does not follow. Agents fixed by the
-server's settings show **Managed by settings** and never move.
-
-An update that adds or changes a script, or changes `allowed-tools`, waits
-until an admin approves it. Other changes, such as `.md` and `.txt` files,
-apply without approval.
-
-An agent switched to OpenAI or Gemini follows updates too. OpenAI uploads each
-version of a custom or channel skill, and a skill over its size limit is off
-there. Gemini carries the default skills only.
-Self-hosted channels use their deployment's own skills.
-<!-- /knowledge -->
+For server-provided skills, see [Skills served by MCP servers](mcp-skills.md).
 
 ## Give an agent Google Workspace access
 

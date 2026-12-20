@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Literal, Protocol, cast
 from uuid import UUID
 
 from daimon.core._models import Account, GeminiRecord, GeminiRuntimeState
-from daimon.core.session_fence_retry import FenceUnavailable, retry_fences, try_fence
+from daimon.core.session_fence_retry import FenceUnavailable, retry_fences, try_fence_or_busy
 from daimon.core.shared_threads import shared_owner, shared_slot
 from mux.contracts.ids import Scope
 from mux.state.lease import Slot
@@ -128,7 +128,7 @@ class PostgresPayloadDatabase:
                     session = await stack.enter_async_context(self._sessions())
                     transaction = await session.begin()
                     await session.execute(text("SET LOCAL lock_timeout = '100ms'"))
-                    await try_fence(
+                    await try_fence_or_busy(
                         session,
                         key,
                         timeout_s=max(0, deadline - asyncio.get_running_loop().time()),

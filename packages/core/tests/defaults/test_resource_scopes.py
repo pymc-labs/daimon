@@ -165,6 +165,7 @@ async def test_tenant_reconcile_scopes_create_update_retry_and_duplicate_archive
             tenant_id=TENANT,
             dry_run=False,
             references=None,
+            door_names=frozenset(),
         )
     transport.assert_consumed()
     assert result.action == (Action.UPDATED if existing else Action.CREATED)

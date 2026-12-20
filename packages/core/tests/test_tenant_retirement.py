@@ -79,9 +79,12 @@ PURGED_DESPITE_MONEY = {
     "web_invites": "an invite's credit is granted as a ledger row",
     "web_messages": "a message's cost is shown to people; usage_events bill it",
     "long_job": "a job's cost is shown to people; usage_events bill it",
+    "agent_chat_conversation": "a conversation's cost is shown to people; usage_events bill it",
     "turn_outcomes": "turn diagnostics; usage_events bill the turn",
     "eval_runs": "a run's cap is configuration; usage_events bill its spend",
     "eval_suite_version_cases": "a case's scoring weight, not an amount of money",
+    "selfhosted_setups": "the setup's infrastructure cost and deadline are configuration; usage_events bill the spend",
+    "selfhosted_models": "a model's prices are the harness's listing; usage_events bill the spend",
 }
 _MONEY = ("_usd", "_tokens")
 _PERSON = ("account_id", "platform_user_id", "session_id", "thread_id", "user_id")
@@ -891,3 +894,65 @@ def _vault(vault_id: str, name: str) -> dict[str, Any]:
         "created_at": "2026-01-01T00:00:00Z",
         "updated_at": "2026-01-01T00:00:00Z",
     }
+
+
+async def test_tenant_retirement_removes_personal_keys_and_their_security_audit(
+    db_session,
+    db_session_factory,
+):
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    from daimon.core.stores import mcp_tokens, security_audit
+    from daimon.testing.factories import make_account
+
+    tenant = await make_tenant(db_session, workspace_id="123")
+    account = await make_account(db_session, tenant=tenant)
+    now = datetime.now(UTC).replace(microsecond=0)
+    live, revoked, expired = uuid4(), uuid4(), uuid4()
+    for jti, created_at in ((live, now), (revoked, now), (expired, now - timedelta(days=31))):
+        await mcp_tokens.create_mcp_token_row(
+            db_session,
+            jti=jti,
+            account_id=account.id,
+            tenant_id=tenant.id,
+            agent_id=None,
+            kind="cli",
+            purpose="internal",
+            label="company-data-read",
+            created_at=created_at,
+            expires_at=created_at + timedelta(days=30),
+        )
+    assert await mcp_tokens.revoke_account_personal_key(
+        db_session,
+        tenant_id=tenant.id,
+        account_id=account.id,
+        jti=revoked,
+    )
+    await security_audit.append_event(
+        db_session,
+        tenant_id=tenant.id,
+        account_id=account.id,
+        agent_id=None,
+        platform=None,
+        platform_user_id=None,
+        tool_name="auth/verify",
+        operation=None,
+        outcome="denied",
+        reason="personal_read_credential",
+        token_jti=revoked,
+        token_kind="cli",
+    )
+    await db_session.commit()
+    assert await tenant_retirement.retire(db_session_factory, tenant_id=tenant.id)
+    async with db_session_factory() as db:
+        assert (
+            await mcp_tokens.list_mcp_tokens(
+                db,
+                tenant_id=tenant.id,
+                now=now,
+                include_inactive=True,
+            )
+            == []
+        )
+        assert await security_audit.list_events(db, tenant_id=tenant.id) == []

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Final, Literal, cast
@@ -392,6 +392,20 @@ async def space_rows(
     )
 
 
+def rule_rows_for_agent(
+    rows: Iterable[tuple[str, RuleRow]],
+    *,
+    agent: str | None,
+    spaces: Collection[uuid.UUID] | None = None,
+) -> tuple[RuleRow, ...]:
+    """Keep placed rules in the requested Spaces and unclaimed rules of the calling agent."""
+    return tuple(
+        row
+        for owner, row in rows
+        if (owner == agent if row.space_id is None else spaces is None or row.space_id in spaces)
+    )
+
+
 async def rule_rows(
     session: AsyncSession,
     *,
@@ -401,35 +415,34 @@ async def rule_rows(
 ) -> tuple[RuleRow, ...]:
     """Every tool rule of `spaces`, cleared ones included, and with `agent` (the provider's
     agent id) that agent's own rules that no Space holds yet."""
-    held = AgentToolRuleRecord.space_id.in_(list(spaces))
+    record = AgentToolRuleRecord
+    held = record.space_id.in_(list(spaces))
     rows = await session.execute(
         select(
-            AgentToolRuleRecord.space_id,
-            AgentToolRuleRecord.tool_key,
-            AgentToolRuleRecord.server_url,
-            AgentToolRuleRecord.channel_id,
-            AgentToolRuleRecord.rule,
-            AgentToolRuleRecord.scope,
+            record.agent_id,
+            record.space_id,
+            record.tool_key,
+            record.server_url,
+            record.channel_id,
+            record.rule,
+            record.scope,
         ).where(
-            AgentToolRuleRecord.tenant_id == tenant_id,
-            held
-            if agent is None
-            else or_(
-                held,
-                and_(AgentToolRuleRecord.space_id.is_(None), AgentToolRuleRecord.agent_id == agent),
-            ),
+            record.tenant_id == tenant_id,
+            held if agent is None else or_(held, record.agent_id == agent),
         )
     )
-    return tuple(
-        RuleRow(
-            r.space_id,
-            r.tool_key,
-            r.server_url,
-            r.channel_id,
-            cast("RuleValue | None", r.rule),
-            cast("RuleScope", r.scope),
-        )
-        for r in rows
+    return rule_rows_for_agent(
+        (
+            (
+                owner,
+                RuleRow(
+                    space, key, url, room, cast("RuleValue | None", rule), cast("RuleScope", scope)
+                ),
+            )
+            for owner, space, key, url, room, rule, scope in rows.tuples()
+        ),
+        agent=agent,
+        spaces=spaces,
     )
 
 

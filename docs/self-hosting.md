@@ -52,7 +52,8 @@ See [operations](operations.md) for Postgres backups and upgrades.
 
 Every tagged release is published as `ghcr.io/pymc-labs/daimon`. The application
 services (`init`, `mcp`, `discord`, `slack`, `teams`, `scheduler`) run that one
-image. Set the `image:` line for each in `docker-compose.override.yml`, which
+image. The `harness` profile has its own image, described in
+[self-hosted harness](self-hosted-harness.md#run-the-published-image). Set the `image:` line for each in `docker-compose.override.yml`, which
 Compose reads automatically:
 
 ```yaml
@@ -150,6 +151,7 @@ Each of these is off until you set it up:
 | Context providers | a binding per tenant and an HTTPS provider | [Context providers](context.md#bind-a-provider) |
 | Lead intake | `daimon leads configure` and the encryption keys above | [Lead intake](lead-intake.md) |
 | Cold Discord DMs | a DM agent named per server | [Direct messages](direct-messages.md) |
+| Self-hosted harness | two lines in `.env` and the `harness` profile | [Self-hosted harness](self-hosted-harness.md#start-the-harness-with-compose) |
 
 Discord role and membership checks run in the scheduler, MCP service and web
 app as well as the Discord service. Set `DAIMON_DISCORD__BOT_TOKEN` on all four

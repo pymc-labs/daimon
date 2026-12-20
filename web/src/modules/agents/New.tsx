@@ -1,21 +1,21 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query"
-import { Briefcase, ChartLine, GitPullRequest, Inbox, SquareDashed } from "lucide-react"
+import { Briefcase, ChartLine, ChevronDown, GitPullRequest, Inbox, SquareDashed } from "lucide-react"
 import { useState } from "react"
 import { useNavigate } from "react-router"
 import { toast } from "sonner"
 
+import { ModelPicker } from "@/components/ModelPicker"
 import { Page } from "@/components/shell/Page"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
 import { api } from "@/lib/api"
 import { useCan } from "@/lib/hooks"
-import { byProvider } from "@/lib/providers"
 import { cn } from "@/lib/utils"
 import { NotFound } from "@/pages/Status"
 import { modelValue, useCatalog, useTemplates } from "./api"
+import { priceLine } from "./lib"
 import type { Agent } from "./types"
 
 const ICON: Record<string, React.ReactNode> = {
@@ -82,24 +82,12 @@ export function NewAgent() {
           </div>
           <div className="space-y-1.5">
             <Label>Model</Label>
-            <Select value={picked ? modelValue(picked) : ""} onValueChange={setModel}>
-              <SelectTrigger className="h-8 w-full"><SelectValue>{picked?.label}</SelectValue></SelectTrigger>
-              <SelectContent>
-                {byProvider(catalog?.models ?? [], (m) => m.backend).map((g) => (
-                  <SelectGroup key={g.provider}>
-                    <SelectLabel>{g.name}</SelectLabel>
-                    {g.models.map((m) => (
-                      <SelectItem key={modelValue(m)} value={modelValue(m)}>
-                        <span className="flex w-full items-center gap-2">
-                          {m.label}
-                          <span className="ml-auto pl-4 text-xs text-muted-foreground tabular">${m.in_usd} / ${m.out_usd} per M</span>
-                        </span>
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                ))}
-              </SelectContent>
-            </Select>
+            <ModelPicker
+              options={(catalog?.models ?? []).map((m) => ({ value: modelValue(m), label: m.label, group: m.group, hint: priceLine(m) }))}
+              current={picked ? modelValue(picked) : null}
+              onPick={setModel}
+              trigger={<Button type="button" variant="outline" className="h-8 w-full justify-between font-normal">{picked?.label}<ChevronDown /></Button>}
+            />
           </div>
           <div className="flex gap-2 pt-2">
             <Button type="submit" disabled={!name.trim() || create.isPending}>Create</Button>

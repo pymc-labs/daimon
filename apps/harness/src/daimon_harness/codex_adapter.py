@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
 import shutil
 import signal
 import tempfile
@@ -17,17 +18,16 @@ from pathlib import Path
 from typing import cast
 
 import httpx
-from agents.tool import FunctionTool
-from agents.tool_context import ToolContext
 from azure.identity.aio import get_bearer_token_provider
 from pydantic import JsonValue
 
 from .codex_relay import ResponsesRelay
 from .credentials import credential_log_redaction, remember_log_secret
 from .errors import HarnessError
-from .model_adapter import AzureModelAdapter, context_tools
+from .model_adapter import AzureModelAdapter
 from .outputs import outputs_note
 from .runtime import TurnContext
+from .tools import HarnessTool, harness_tools
 
 CODEX_VERSION = "0.162.1"
 
@@ -120,7 +120,7 @@ class CodexConnection:
         self,
         process: asyncio.subprocess.Process,
         context: TurnContext,
-        tools: dict[str, FunctionTool],
+        tools: dict[str, HarnessTool],
     ) -> None:
         self.process = process
         self.context = context
@@ -162,24 +162,19 @@ class CodexConnection:
             tool = self.tools.get(str(params.get("tool")))
             if tool is None or params.get("namespace") not in (None, "functions"):
                 raise HarnessError("codex_native_tool", "Unregistered Codex dynamic tool")
-            arguments = json.dumps(params["arguments"])
-            result = await tool.on_invoke_tool(
-                ToolContext(
-                    context=self.context,
-                    tool_name=tool.name,
-                    tool_call_id=str(params["callId"]),
-                    tool_arguments=arguments,
-                ),
-                arguments,
+            # The harness's own id, never codex's, which a model can repeat.
+            result = await tool.invoke(
+                secrets.token_hex(16), cast(dict[str, JsonValue], params["arguments"])
             )
+            items: list[JsonValue] = [
+                {"type": "inputText", "text": result.text},
+                *(
+                    {"type": "inputImage", "imageUrl": f"data:{media_type};base64,{data}"}
+                    for media_type, data in result.images
+                ),
+            ]
             await self.send(
-                {
-                    "id": message["id"],
-                    "result": {
-                        "contentItems": [{"type": "inputText", "text": str(result)}],
-                        "success": True,
-                    },
-                }
+                {"id": message["id"], "result": {"contentItems": items, "success": True}}
             )
         elif method in {
             "item/commandExecution/requestApproval",
@@ -329,19 +324,15 @@ class CodexModelAdapter(AzureModelAdapter):
     ) -> list[JsonValue]:
         # An explicit transport seam lets tests run the real binary without Azure.
         async with AsyncExitStack() as stack:
-            policy_names: dict[str, str] = {}
             tools = {
                 "harness_" + tool.name: tool
-                for tool in await context_tools(
-                    context, stack, include_denied=True, policy_names=policy_names
-                )
-                if isinstance(tool, FunctionTool)
+                for tool in await harness_tools(context, stack, include_denied=True)
             }
             dynamic: list[JsonValue] = [
                 {
                     "name": name,
                     "description": tool.description,
-                    "inputSchema": tool.params_json_schema,
+                    "inputSchema": dict(tool.input_schema),
                 }
                 for name, tool in tools.items()
             ]
@@ -350,11 +341,11 @@ class CodexModelAdapter(AzureModelAdapter):
                     "type": "function",
                     "name": name,
                     "description": tool.description,
-                    "parameters": tool.params_json_schema,
+                    "parameters": dict(tool.input_schema),
                     "strict": False,
                 }
                 for name, tool in tools.items()
-                if context.permission(policy_names[tool.name]) != "deny"
+                if context.permission(tool.policy_name) != "deny"
             ]
             relay = ResponsesRelay(
                 context,

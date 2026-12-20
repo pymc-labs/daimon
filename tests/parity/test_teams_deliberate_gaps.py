@@ -217,6 +217,7 @@ async def test_the_teams_here_card_sees_only_the_place_it_was_typed_in() -> None
         asked_in=asked,
     )
     with (
+        patch("daimon.core.channel_backend.answering_agent", AsyncMock(return_value=None)),
         patch(
             "daimon.core.channel_backend.effective_thread_backend",
             AsyncMock(return_value="anthropic"),

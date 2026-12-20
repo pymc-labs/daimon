@@ -4,14 +4,12 @@
 from __future__ import annotations
 
 import statistics
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from typing import Final
 
-from daimon.core.config import load_billing_settings
 from daimon.core.evals.format import Arm, Case, Estimate, EstimateLine, JudgeConfig, LiveArm
-from daimon.core.pricing import side_call_rates
-from daimon.core.selfhosted_usage import selfhosted_prices
+from daimon.core.pricing import ProviderPrice, side_call_rates
 
 AGENT_TOKENS: Final = (60_000, 3_000)
 """Input and output tokens of one item's turns when nothing better is known."""
@@ -41,12 +39,18 @@ def call_usd(model: str | None, tokens: tuple[int, int]) -> float:
     return (tokens[0] * rates.input + tokens[1] * rates.output) / 1_000_000
 
 
-def priced(live: LiveArm) -> bool:
-    """Whether Daimon knows the arm's model's price, so a cap can hold its spend."""
+def harness_call_usd(price: ProviderPrice, tokens: tuple[int, int]) -> float:
+    """One harness call at its catalog price."""
+    return float((tokens[0] * price.input + tokens[1] * price.output) / 1_000_000 + price.request)
+
+
+def priced(live: LiveArm, harness: Collection[str] = ()) -> bool:
+    """Whether Daimon knows the arm's model's price, so a cap can hold its spend. A harness
+    arm's model is priced when it is in `harness` (see `runner.harness.harness_price`)."""
     if live.backend == PROBE:
         return True
     if live.backend == "harness":
-        return ("selfhosted", live.model) in selfhosted_prices(load_billing_settings().selfhosted)
+        return live.model in harness
     try:
         side_call_rates(live.model)
     except KeyError:
@@ -75,10 +79,12 @@ def estimate_run(
     sandbox_rate_usd_per_hour: float,
     at: datetime,
     markup: float = 1.0,
+    harness: Mapping[str, ProviderPrice] | None = None,
 ) -> Estimate:
     """The estimate of running `cases` on every live arm `repeats` times. `prior` holds, by
     arm id, what earlier items of the same arm config cost on these cases, before markup.
-    Sandbox time is billed at `sandbox_rate_usd_per_hour`, without markup."""
+    Sandbox time is billed at `sandbox_rate_usd_per_hour`, without markup. `harness` holds
+    the catalog price of each harness arm's model."""
     live = [a for a in arms if a.kind == "live" and a.live is not None]
     costly = [a for a in live if a.live and a.live.backend != PROBE]
     per_arm = len(cases) * repeats
@@ -93,7 +99,14 @@ def estimate_run(
         assert arm.live is not None
         known = prior.get(arm.id) or []
         basis = "prior_runs" if known else "default"
-        guess = 0.0 if arm.live.backend == PROBE else call_usd(arm.live.model, AGENT_TOKENS)
+        found = (harness or {}).get(arm.live.model) if arm.live.backend == "harness" else None
+        guess = (
+            0.0
+            if arm.live.backend == PROBE
+            else call_usd(arm.live.model, AGENT_TOKENS)
+            if found is None
+            else harness_call_usd(found, AGENT_TOKENS)
+        )
         low, mid, high = _bounds(known or [guess], per_arm)
         add(EstimateLine(category="agent", arm_id=arm.id, model=arm.live.model, items=per_arm,
                          expected_usd=mid, basis=basis), low, high)  # fmt: skip

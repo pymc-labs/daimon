@@ -216,7 +216,7 @@ async def test_a_busy_session_refunds_the_attempt_and_defers(
     assert again.attempts == row.attempts
 
 
-async def test_a_disabled_provider_releases_the_timer(
+async def test_a_disabled_provider_settles_the_timer(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     row = await _seed(db_session_factory)
@@ -227,7 +227,7 @@ async def test_a_disabled_provider_releases_the_timer(
     await dispatch_scope_timer(db_session_factory, row, run_timer=run)
 
     again = await _read(db_session_factory, row.idempotency_key)
-    assert again.status == "pending"
+    assert again.status == "skipped", "a timer Anthropic refuses is never offered again"
     assert await _wake_issues(db_session_factory, row) == [
         ("wake.failed", "provider_guard_denied", "warning")
     ]

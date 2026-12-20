@@ -99,7 +99,7 @@ export function AgentList() {
                   <TableCell className="max-lg:hidden">
                     <span className="flex items-center gap-2"><Avatar name={a.owner.name} className="size-5 text-[9px]" /><span className="truncate">{a.owner.name}</span></span>
                   </TableCell>
-                  <TableCell className="text-right text-muted-foreground max-sm:hidden"><Money usd={a.spend_usd} /></TableCell>
+                  <TableCell className="text-right text-muted-foreground max-sm:hidden"><Money usd={a.spend_usd} estimated={a.spend_estimated} /></TableCell>
                   <TableCell className="pr-4 text-right text-muted-foreground lg:pr-6">
                     <span className="inline-flex items-center gap-1.5">
                       <span className="max-xl:hidden">{a.updated_by.name.split(" ")[0]}</span><Ago iso={a.updated_at} />

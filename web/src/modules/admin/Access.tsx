@@ -52,6 +52,32 @@ export function Providers({ providers, save }: { providers: ProvidersState; save
           ? <Lock className="size-4 text-faint" aria-label="Always on" />
           : sw(p.label, providers.allowed.includes(p.id), (v) => toggle(p.id, v), { disabled: providers.followed }),
       })),
+      ...(providers.selfhosted ? [{ key: "selfhosted-models", label: "Self-hosted models", control: <SelfHostedModels models={providers.selfhosted} save={save} /> }] : []),
     ]} />
+  )
+}
+
+/** Which of the harness's models the workspace offers: all of them, or a searchable pick.
+ * The list is the admin's own: a `*` pattern set elsewhere stays one entry. */
+function SelfHostedModels({ models, save }: { models: NonNullable<ProvidersState["selfhosted"]>; save: Save }) {
+  const { allowed } = models
+  const ids = allowed ?? []
+  const listed = new Set(models.models.map((m) => m.id))
+  const patterns = ids.filter((id) => !listed.has(id)).map((id) => ({ id, label: id }))
+  return (
+    <>
+      <label className="flex items-center gap-2 text-sm">
+        {sw("All models", allowed === null, (v) => save({ selfhosted_models: v ? "all" : models.models.map((m) => m.id) }))}
+        All models
+      </label>
+      {allowed && (
+        <MultiPicker
+          items={[...models.models.map((m) => ({ id: m.id, label: m.label, icon: <span className="text-xs text-faint">{m.group}</span> })), ...patterns]}
+          value={ids} locked={ids.length === 1 ? ids : []} placeholder="Search models" unknown="Unknown model" addLabel="Add model"
+          onAdd={(id) => save({ selfhosted_models: [...ids, id] })}
+          onRemove={(id) => save({ selfhosted_models: ids.filter((i) => i !== id) })}
+        />
+      )}
+    </>
   )
 }

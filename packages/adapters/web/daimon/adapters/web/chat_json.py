@@ -104,6 +104,8 @@ def message_json(row: WebMessageRow) -> dict[str, Any]:
             msg["ms"] = row.duration_ms
         if row.cost_usd is not None:
             msg["cost_usd"] = float(row.cost_usd)
+            if row.cost_estimated:
+                msg["cost_estimated"] = True
     if blocks.files:
         msg["files"] = [f.model_dump(mode="json") for f in blocks.files]
     if blocks.attachments:

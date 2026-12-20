@@ -2,8 +2,11 @@
 
 import asyncio
 import os
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
+from daimon.core import session_fence_retry as fences
 from daimon.core import session_mutation, session_preparation_gate
 from daimon.core.db import build_engine
 from daimon.core.turn.errors import SessionBusyError
@@ -115,3 +118,86 @@ async def test_a_fence_that_runs_out_names_which_acquisition_failed():
         for e in logs
         if e["event"] == "session_fence.unavailable"
     ] == [("gemini_state:records", ["row_nowait"], "row_nowait")]
+
+
+@pytest.mark.parametrize("busy", [False, True])
+async def test_driver_timeout_policy(monkeypatch, busy):
+    error = TimeoutError("driver")
+    db = SimpleNamespace(execute=AsyncMock(side_effect=error))
+    sleeps = []
+
+    async def resume(delay):
+        assert busy and not sleeps and db.execute.await_count == 1
+        sleeps.append(delay)
+        db.execute.side_effect = None
+        db.execute.return_value = SimpleNamespace(scalar_one=lambda: True)
+
+    monkeypatch.setattr(
+        fences,
+        "asyncio",
+        SimpleNamespace(
+            get_running_loop=asyncio.get_running_loop,
+            timeout_at=asyncio.timeout_at,
+            sleep=resume,
+        ),
+    )
+    reasons = []
+
+    async def attempt():
+        acquire = fences.try_fence_or_busy if busy else fences.try_fence
+        try:
+            await acquire(db, "k", timeout_s=10)
+        except fences.FenceUnavailable as miss:
+            assert miss.__cause__ is error
+            reasons.append(miss.reason)
+            raise
+
+    if busy:
+        await fences.retry_fences(attempt)
+        assert reasons == ["query_timeout"]
+        assert len(sleeps) == 1 and db.execute.await_count == 2
+    else:
+        with pytest.raises(TimeoutError) as caught:
+            await fences.retry_fences(attempt)
+        assert caught.value is error
+        assert not reasons and not sleeps and db.execute.await_count == 1
+
+
+@pytest.mark.parametrize("acquire", [fences.try_fence, fences.try_fence_or_busy])
+async def test_own_timer_expires(acquire):
+    async def pending(*args):
+        await asyncio.Future()
+
+    db = SimpleNamespace(execute=AsyncMock(side_effect=pending))
+    with pytest.raises(fences.FenceUnavailable) as caught:
+        await acquire(db, "k", timeout_s=0)
+    assert caught.value.reason == "deadline"
+    db.execute.assert_awaited_once()
+
+
+@pytest.mark.parametrize("acquire", [fences.try_fence, fences.try_fence_or_busy])
+async def test_false_means_contention(acquire):
+    result = SimpleNamespace(scalar_one=lambda: False)
+    db = SimpleNamespace(execute=AsyncMock(return_value=result))
+    with pytest.raises(fences.FenceUnavailable) as caught:
+        await acquire(db, "k", timeout_s=10)
+    assert caught.value.reason == "advisory"
+    db.execute.assert_awaited_once()
+
+
+@pytest.mark.parametrize("acquire", [fences.try_fence, fences.try_fence_or_busy])
+async def test_external_cancellation(acquire):
+    entered = asyncio.Event()
+
+    async def pending(*args):
+        entered.set()
+        await asyncio.Future()
+
+    db = SimpleNamespace(execute=AsyncMock(side_effect=pending))
+    task = asyncio.create_task(acquire(db, "k", timeout_s=10))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert task.cancelled()
+    db.execute.assert_awaited_once()

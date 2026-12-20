@@ -1,0 +1,1701 @@
+{
+  "statements": [
+    "SELECT accounts.id, accounts.role, accounts.tenant_id, tenants.platform, tenants.external_id, platform_principals.external_id AS external_id_1, accounts.platform_role_ids, platform_principals.foreign_home_id \nFROM accounts JOIN tenants ON tenants.id = accounts.tenant_id LEFT OUTER JOIN platform_principals ON platform_principals.account_id = accounts.id AND platform_principals.platform = tenants.platform AND platform_principals.tenant_id = tenants.id \nWHERE accounts.id = $1::UUID",
+    "SELECT mcp_tokens.jti AS mcp_tokens_jti, mcp_tokens.account_id AS mcp_tokens_account_id, mcp_tokens.tenant_id AS mcp_tokens_tenant_id, mcp_tokens.agent_id AS mcp_tokens_agent_id, mcp_tokens.kind AS mcp_tokens_kind, mcp_tokens.scopes AS mcp_tokens_scopes, mcp_tokens.label AS mcp_tokens_label, mcp_tokens.created_at AS mcp_tokens_created_at, mcp_tokens.expires_at AS mcp_tokens_expires_at, mcp_tokens.revoked_at AS mcp_tokens_revoked_at, mcp_tokens.max_issued_usd AS mcp_tokens_max_issued_usd, mcp_tokens.issued_usd AS mcp_tokens_issued_usd, mcp_tokens.skill_bytes_read AS mcp_tokens_skill_bytes_read, mcp_tokens.skill_calls AS mcp_tokens_skill_calls, mcp_tokens.platform AS mcp_tokens_platform, mcp_tokens.channel_id AS mcp_tokens_channel_id, mcp_tokens.surface AS mcp_tokens_surface, mcp_tokens.purpose AS mcp_tokens_purpose, mcp_tokens.client AS mcp_tokens_client, mcp_tokens.renewal_root AS mcp_tokens_renewal_root, mcp_tokens.eval_item_id AS mcp_tokens_eval_item_id \nFROM mcp_tokens \nWHERE mcp_tokens.jti = $1::UUID",
+    "SELECT thread_sessions.id, thread_sessions.tenant_id, thread_sessions.platform, thread_sessions.thread_id, thread_sessions.account_id, thread_sessions.ma_session_id, thread_sessions.ma_agent_id, thread_sessions.channel_id, thread_sessions.origin_platform, thread_sessions.origin_channel_id, thread_sessions.origin_thread_id, thread_sessions.public_thread, thread_sessions.budget_channel_id, thread_sessions.seal_ids, thread_sessions.watermark_message_id, thread_sessions.delivered_answer_chunk_ids, thread_sessions.status, thread_sessions.effective_config, thread_sessions.identity_fingerprint, thread_sessions.mutable_fingerprint, thread_sessions.eval_key, thread_sessions.binding_id, thread_sessions.binding_generation, thread_sessions.predecessor_id, thread_sessions.replaced_by_id, thread_sessions.transfer_file_id, thread_sessions.transfer_kind, thread_sessions.fresh_start_requested_at, thread_sessions.github_key_restart_notice, thread_sessions.pending_unsaved_work, thread_sessions.active_turn_owner_key, thread_sessions.active_turn_message_id, thread_sessions.active_turn_started_at, thread_sessions.active_turn_channel_id, thread_sessions.active_turn_deadline, thread_sessions.model_marks, thread_sessions.created_at, thread_sessions.updated_at, thread_sessions.last_turn_at \nFROM thread_sessions \nWHERE thread_sessions.id = $1::UUID",
+    "SELECT turn_origins.id, turn_origins.tenant_id, turn_origins.account_id, turn_origins.chat_session_id, turn_origins.lease_holder, turn_origins.lease_fence, turn_origins.door_release_revision, turn_origins.human_invocation, turn_origins.memory_read_only, turn_origins.attended, turn_origins.platform, turn_origins.parent_channel_id, turn_origins.thread_id, turn_origins.responder_ma_agent_id, turn_origins.responder_name, turn_origins.configuration_target_ma_agent_id, turn_origins.configuration_target_name, turn_origins.is_setup, turn_origins.role, turn_origins.created_at, turn_origins.expires_at, turn_origins.sender_foreign, turn_origins.archive_requested_at, turn_origins.shared_channel, turn_origins.platform_channel_id, turn_origins.platform_message_id, turn_origins.direct_mention_message_id, turn_origins.helper_of, turn_origins.serves_helpers, turn_origins.self_helpers, turn_origins.helper_key, turn_origins.own_dm_reach, turn_origins.reach_read, turn_origins.public_thread \nFROM turn_origins \nWHERE turn_origins.tenant_id = $1::UUID AND turn_origins.account_id = $2::UUID AND turn_origins.platform = $3::VARCHAR AND turn_origins.chat_session_id = $4::VARCHAR AND turn_origins.expires_at > $5::TIMESTAMP WITH TIME ZONE \n LIMIT $6::INTEGER",
+    "SET LOCAL statement_timeout = 250",
+    "SELECT tenants.id, tenants.platform, tenants.external_id, tenants.provision_status, tenants.funding_mode, tenants.turn_cap, tenants.plain_text_mentions, tenants.feature_revision, tenants.last_reconcile_error, tenants.archived_at, tenants.retired_at, tenants.registered_at, tenants.created_at \nFROM tenants \nWHERE tenants.id = $1::UUID",
+    "SELECT feature_values.id, feature_values.tenant_id, feature_values.tier, feature_values.agent_id, feature_values.channel_id, feature_values.thread_key, feature_values.routine_id, feature_values.key, feature_values.value, feature_values.locked, feature_values.pin, feature_values.set_by, feature_values.surface, feature_values.set_at, feature_values.revision \nFROM feature_values \nWHERE feature_values.tenant_id = $1::UUID AND feature_values.tier = $2::VARCHAR AND feature_values.agent_id = $3::VARCHAR AND feature_values.channel_id = $4::VARCHAR AND feature_values.key IN ($5::VARCHAR)",
+    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+    "SELECT discord_channel_audience.channel_id, discord_channel_audience.contained, discord_channel_audience.narrow, discord_channel_audience.team_by_mark \nFROM discord_channel_audience JOIN discord_audience_state ON discord_audience_state.tenant_id = discord_channel_audience.tenant_id AND discord_audience_state.generation = discord_channel_audience.generation \nWHERE discord_channel_audience.tenant_id = $1::UUID AND discord_channel_audience.channel_id IN ($3::VARCHAR) AND discord_audience_state.complete IS true AND discord_audience_state.fresh_until > $2::TIMESTAMP WITH TIME ZONE",
+    "SELECT feature_values.id, feature_values.tenant_id, feature_values.tier, feature_values.agent_id, feature_values.channel_id, feature_values.thread_key, feature_values.routine_id, feature_values.key, feature_values.value, feature_values.locked, feature_values.pin, feature_values.set_by, feature_values.surface, feature_values.set_at, feature_values.revision \nFROM feature_values \nWHERE feature_values.tenant_id = $1::UUID AND (feature_values.tier = $2::VARCHAR AND feature_values.agent_id = $3::VARCHAR AND feature_values.channel_id = $4::VARCHAR OR feature_values.tier = $5::VARCHAR AND feature_values.agent_id = $6::VARCHAR AND feature_values.channel_id = $7::VARCHAR OR feature_values.tier = $8::VARCHAR AND feature_values.agent_id = $9::VARCHAR AND feature_values.channel_id = $10::VARCHAR) AND feature_values.key IN ($11::VARCHAR)",
+    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+    "SELECT watches.id, watches.tenant_id, watches.owner_account_id, watches.owner_external_id, watches.platform, watches.principal_platform, watches.parent_channel_id, watches.thread_id, watches.agent_id, watches.agent_name, watches.session_id, watches.delivery, watches.instructions, watches.producer, watches.page_id, watches.revision, watches.source, watches.status, watches.baseline, watches.rule, watches.source_state, watches.expires_at, watches.permanent_approved_by, watches.paused_at, watches.lease_owner, watches.lease_expires_at, watches.next_check_at, watches.backoff_until, watches.consecutive_errors, watches.max_turns_per_day, watches.max_fires, watches.fire_count, watches.rate_window_at, watches.rate_count, watches.last_fired_at, watches.created_at \nFROM watches \nWHERE watches.tenant_id = $1::UUID AND watches.owner_account_id = $2::UUID AND watches.platform = $3::VARCHAR AND watches.thread_id = $4::VARCHAR AND watches.parent_channel_id = $5::VARCHAR AND watches.agent_id = $6::VARCHAR AND watches.source = $7::VARCHAR AND watches.delivery = $8::VARCHAR AND watches.status = $9::VARCHAR AND (watches.source_state ->> $10::TEXT) = $11::VARCHAR AND (watches.expires_at IS NULL OR watches.expires_at > $12::TIMESTAMP WITH TIME ZONE) \n LIMIT $13::INTEGER FOR UPDATE",
+    "SELECT platform_principals.id, platform_principals.tenant_id, platform_principals.platform, platform_principals.external_id, platform_principals.account_id, platform_principals.created_at, platform_principals.active_agent_name, platform_principals.foreign_home_id \nFROM platform_principals \nWHERE platform_principals.tenant_id = $1::UUID AND platform_principals.platform = $2::VARCHAR AND platform_principals.external_id = $3::VARCHAR",
+    "SELECT accounts.id AS accounts_id, accounts.tenant_id AS accounts_tenant_id, accounts.role AS accounts_role, accounts.platform_role_ids AS accounts_platform_role_ids, accounts.created_at AS accounts_created_at \nFROM accounts \nWHERE accounts.id = $1::UUID",
+    "SELECT thread_sessions.id, thread_sessions.tenant_id, thread_sessions.platform, thread_sessions.thread_id, thread_sessions.account_id, thread_sessions.ma_session_id, thread_sessions.ma_agent_id, thread_sessions.channel_id, thread_sessions.origin_platform, thread_sessions.origin_channel_id, thread_sessions.origin_thread_id, thread_sessions.public_thread, thread_sessions.budget_channel_id, thread_sessions.seal_ids, thread_sessions.watermark_message_id, thread_sessions.delivered_answer_chunk_ids, thread_sessions.status, thread_sessions.effective_config, thread_sessions.identity_fingerprint, thread_sessions.mutable_fingerprint, thread_sessions.eval_key, thread_sessions.binding_id, thread_sessions.binding_generation, thread_sessions.predecessor_id, thread_sessions.replaced_by_id, thread_sessions.transfer_file_id, thread_sessions.transfer_kind, thread_sessions.fresh_start_requested_at, thread_sessions.github_key_restart_notice, thread_sessions.pending_unsaved_work, thread_sessions.active_turn_owner_key, thread_sessions.active_turn_message_id, thread_sessions.active_turn_started_at, thread_sessions.active_turn_channel_id, thread_sessions.active_turn_deadline, thread_sessions.model_marks, thread_sessions.created_at, thread_sessions.updated_at, thread_sessions.last_turn_at \nFROM thread_sessions \nWHERE thread_sessions.tenant_id = $1::UUID AND thread_sessions.platform = $2::VARCHAR AND thread_sessions.thread_id = $3::VARCHAR AND thread_sessions.account_id = $4::UUID AND thread_sessions.status = $5::VARCHAR ORDER BY thread_sessions.created_at DESC \n LIMIT $6::INTEGER",
+    "SELECT count(*) AS count_1 \nFROM watches \nWHERE watches.owner_account_id = $1::UUID AND watches.status IN ($3::VARCHAR, $4::VARCHAR) AND (watches.expires_at IS NULL OR watches.expires_at > $2::TIMESTAMP WITH TIME ZONE)",
+    "INSERT INTO watches (id, tenant_id, owner_account_id, owner_external_id, platform, principal_platform, parent_channel_id, thread_id, agent_id, agent_name, session_id, delivery, instructions, producer, page_id, source, rule, source_state, expires_at, permanent_approved_by, paused_at, lease_owner, lease_expires_at, next_check_at, backoff_until, max_turns_per_day, max_fires, rate_window_at, last_fired_at) VALUES ($1::UUID, $2::UUID, $3::UUID, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR, $7::VARCHAR, $8::VARCHAR, $9::VARCHAR, $10::VARCHAR, $11::VARCHAR, $12::VARCHAR, $13::VARCHAR, $14::VARCHAR, $15::UUID, $16::VARCHAR, $17::JSONB, $18::JSONB, $19::TIMESTAMP WITH TIME ZONE, $20::UUID, $21::TIMESTAMP WITH TIME ZONE, $22::VARCHAR, $23::TIMESTAMP WITH TIME ZONE, $24::TIMESTAMP WITH TIME ZONE, $25::TIMESTAMP WITH TIME ZONE, $26::INTEGER, $27::INTEGER, $28::TIMESTAMP WITH TIME ZONE, $29::TIMESTAMP WITH TIME ZONE) RETURNING watches.revision, watches.status, watches.baseline, watches.consecutive_errors, watches.fire_count, watches.rate_count, watches.created_at",
+    "SELECT watches.id, watches.tenant_id, watches.owner_account_id, watches.owner_external_id, watches.platform, watches.principal_platform, watches.parent_channel_id, watches.thread_id, watches.agent_id, watches.agent_name, watches.session_id, watches.delivery, watches.instructions, watches.producer, watches.page_id, watches.revision, watches.source, watches.status, watches.baseline, watches.rule, watches.source_state, watches.expires_at, watches.permanent_approved_by, watches.paused_at, watches.lease_owner, watches.lease_expires_at, watches.next_check_at, watches.backoff_until, watches.consecutive_errors, watches.max_turns_per_day, watches.max_fires, watches.fire_count, watches.rate_window_at, watches.rate_count, watches.last_fired_at, watches.created_at \nFROM watches \nWHERE watches.id = $1::UUID",
+    "INSERT INTO watch_capabilities (id, watch_id, digest, key_id, generation, operation, expires_at, revoked_at) VALUES ($1::UUID, $2::UUID, $3::VARCHAR, $4::VARCHAR, $5::INTEGER, $6::VARCHAR, $7::TIMESTAMP WITH TIME ZONE, $8::TIMESTAMP WITH TIME ZONE)",
+    "SELECT watches.id AS watches_id, watches.tenant_id AS watches_tenant_id, watches.owner_account_id AS watches_owner_account_id, watches.owner_external_id AS watches_owner_external_id, watches.platform AS watches_platform, watches.principal_platform AS watches_principal_platform, watches.parent_channel_id AS watches_parent_channel_id, watches.thread_id AS watches_thread_id, watches.agent_id AS watches_agent_id, watches.agent_name AS watches_agent_name, watches.session_id AS watches_session_id, watches.delivery AS watches_delivery, watches.instructions AS watches_instructions, watches.producer AS watches_producer, watches.page_id AS watches_page_id, watches.revision AS watches_revision, watches.source AS watches_source, watches.status AS watches_status, watches.baseline AS watches_baseline, watches.rule AS watches_rule, watches.source_state AS watches_source_state, watches.expires_at AS watches_expires_at, watches.permanent_approved_by AS watches_permanent_approved_by, watches.paused_at AS watches_paused_at, watches.lease_owner AS watches_lease_owner, watches.lease_expires_at AS watches_lease_expires_at, watches.next_check_at AS watches_next_check_at, watches.backoff_until AS watches_backoff_until, watches.consecutive_errors AS watches_consecutive_errors, watches.max_turns_per_day AS watches_max_turns_per_day, watches.max_fires AS watches_max_fires, watches.fire_count AS watches_fire_count, watches.rate_window_at AS watches_rate_window_at, watches.rate_count AS watches_rate_count, watches.last_fired_at AS watches_last_fired_at, watches.created_at AS watches_created_at \nFROM watches \nWHERE watches.id = $1::UUID",
+    "UPDATE watches SET source_state=$1::JSONB WHERE watches.id = $2::UUID",
+    "SELECT turn_origins.id, turn_origins.tenant_id, turn_origins.account_id, turn_origins.chat_session_id, turn_origins.lease_holder, turn_origins.lease_fence, turn_origins.door_release_revision, turn_origins.human_invocation, turn_origins.memory_read_only, turn_origins.attended, turn_origins.platform, turn_origins.parent_channel_id, turn_origins.thread_id, turn_origins.responder_ma_agent_id, turn_origins.responder_name, turn_origins.configuration_target_ma_agent_id, turn_origins.configuration_target_name, turn_origins.is_setup, turn_origins.role, turn_origins.created_at, turn_origins.expires_at, turn_origins.sender_foreign, turn_origins.archive_requested_at, turn_origins.shared_channel, turn_origins.platform_channel_id, turn_origins.platform_message_id, turn_origins.direct_mention_message_id, turn_origins.helper_of, turn_origins.serves_helpers, turn_origins.self_helpers, turn_origins.helper_key, turn_origins.own_dm_reach, turn_origins.reach_read, turn_origins.public_thread \nFROM turn_origins \nWHERE turn_origins.tenant_id = $1::UUID AND turn_origins.account_id = $2::UUID AND turn_origins.platform = $3::VARCHAR AND turn_origins.expires_at > $4::TIMESTAMP WITH TIME ZONE ORDER BY turn_origins.created_at, turn_origins.id",
+    "SELECT discord_channel_audience.channel_id, discord_channel_audience.contained, discord_channel_audience.narrow, discord_channel_audience.team_by_mark \nFROM discord_channel_audience JOIN discord_audience_state ON discord_audience_state.tenant_id = discord_channel_audience.tenant_id AND discord_audience_state.generation = discord_channel_audience.generation \nWHERE discord_channel_audience.tenant_id = $1::UUID AND discord_channel_audience.channel_id IN ($3::VARCHAR, $4::VARCHAR) AND discord_audience_state.complete IS true AND discord_audience_state.fresh_until > $2::TIMESTAMP WITH TIME ZONE",
+    "SELECT task_continuations.id, task_continuations.tenant_id, task_continuations.attended, task_continuations.platform, task_continuations.parent_channel_id, task_continuations.thread_id, task_continuations.requester_account_id, task_continuations.requester_external_user_id, task_continuations.target_ma_agent_id, task_continuations.target_name, task_continuations.requested_work, task_continuations.reason, task_continuations.status, task_continuations.skip_reason, task_continuations.idempotency_key, task_continuations.created_at, task_continuations.claimed_at, task_continuations.delivered_at, task_continuations.available_at, task_continuations.lease_owner, task_continuations.lease_expires_at, task_continuations.started_at, task_continuations.attempts \nFROM task_continuations \nWHERE task_continuations.reason IN ($7::VARCHAR, $8::VARCHAR, $9::VARCHAR, $10::VARCHAR, $11::VARCHAR, $12::VARCHAR, $13::VARCHAR, $14::VARCHAR) AND task_continuations.tenant_id = $1::UUID AND task_continuations.platform = $2::VARCHAR AND task_continuations.status = $3::VARCHAR AND task_continuations.lease_owner = $4::VARCHAR AND task_continuations.started_at IS NOT NULL AND task_continuations.lease_expires_at > $5::TIMESTAMP WITH TIME ZONE \n LIMIT $6::INTEGER",
+    "SELECT watch_firings.wake_key AS watch_firings_wake_key, watch_firings.watch_id AS watch_firings_watch_id, watch_firings.revision AS watch_firings_revision, watch_firings.generation AS watch_firings_generation, watch_firings.events AS watch_firings_events, watch_firings.omitted AS watch_firings_omitted, watch_firings.created_at AS watch_firings_created_at, watch_firings.delivery_thread_id AS watch_firings_delivery_thread_id, watch_firings.delivery_session_id AS watch_firings_delivery_session_id \nFROM watch_firings \nWHERE watch_firings.wake_key = $1::UUID",
+    "SAVEPOINT sa_savepoint_1",
+    "SELECT feature_values.id, feature_values.tenant_id, feature_values.tier, feature_values.agent_id, feature_values.channel_id, feature_values.thread_key, feature_values.routine_id, feature_values.key, feature_values.value, feature_values.locked, feature_values.pin, feature_values.set_by, feature_values.surface, feature_values.set_at, feature_values.revision \nFROM feature_values \nWHERE feature_values.tenant_id = $1::UUID AND (feature_values.tier = $2::VARCHAR AND feature_values.agent_id = $3::VARCHAR AND feature_values.channel_id = $4::VARCHAR OR feature_values.tier = $5::VARCHAR AND feature_values.agent_id = $6::VARCHAR AND feature_values.channel_id = $7::VARCHAR OR feature_values.tier = $8::VARCHAR AND feature_values.agent_id = $9::VARCHAR AND feature_values.channel_id = $10::VARCHAR OR feature_values.tier = $11::VARCHAR AND feature_values.agent_id = $12::VARCHAR AND feature_values.thread_key = $13::VARCHAR) AND feature_values.key IN ($14::VARCHAR)",
+    "RELEASE SAVEPOINT sa_savepoint_1",
+    "SELECT watch_controls.scope, watch_controls.enabled \nFROM watch_controls \nWHERE watch_controls.scope IN ($1::VARCHAR, $2::VARCHAR, $3::VARCHAR)",
+    "SELECT watch_capabilities.id \nFROM watch_capabilities \nWHERE watch_capabilities.watch_id = $1::UUID AND watch_capabilities.generation = $2::INTEGER AND watch_capabilities.operation = $3::VARCHAR AND watch_capabilities.revoked_at IS NULL AND (watch_capabilities.expires_at IS NULL OR watch_capabilities.expires_at > $4::TIMESTAMP WITH TIME ZONE)",
+    "SELECT routines.id, routines.tenant_id, routines.created_by_user_id, routines.agent_id, routines.agent_name, routines.name, routines.cron_expr, routines.timezone, routines.trigger_message, routines.enabled, routines.catch_up_policy, routines.last_skipped_from, routines.last_skipped_until, routines.last_skip_reason, routines.next_fire_at, routines.source_routine_id, routines.seeded_after, routines.last_fired_at, routines.last_fired_slot, routines.last_finished_at, routines.handback_paused_at, routines.handback_enabled, routines.handback_next_fire_at, routines.last_finished_claim_at, routines.last_error, routines.last_result_tail, routines.destination_kind, routines.destination_id, routines.delivery_status, routines.delivery_lease_owner, routines.delivery_lease_expires_at, routines.delivery_note, routines.delivery_payload, routines.delivered_at, routines.channel_id, routines.made_in_channel_id, routines.source_provenance_known, routines.source_channel_id, routines.source_thread_id, routines.created_at, routines.updated_at, routines.owner_notice, routines.last_problem, routines.last_problem_claim_at, routines.delivery_hold \nFROM routines \nWHERE routines.id = $1::UUID AND routines.tenant_id = $2::UUID",
+    "SELECT lead_intake_executions.tenant_id AS lead_intake_executions_tenant_id, lead_intake_executions.id AS lead_intake_executions_id, lead_intake_executions.routine_id AS lead_intake_executions_routine_id, lead_intake_executions.expires_at AS lead_intake_executions_expires_at, lead_intake_executions.workflow_run_id AS lead_intake_executions_workflow_run_id, lead_intake_executions.routine_revision AS lead_intake_executions_routine_revision \nFROM lead_intake_executions \nWHERE lead_intake_executions.tenant_id = $1::UUID AND lead_intake_executions.id = $2::UUID",
+    "SELECT usage_reconcile_progress.agent_chat_signed_in \nFROM usage_reconcile_progress \nWHERE usage_reconcile_progress.managed_session_id = $1::VARCHAR AND usage_reconcile_progress.agent_chat_channel IS NULL",
+    "SELECT workflow_runs.id, workflow_runs.tenant_id, workflow_runs.workflow_id, workflow_runs.version, workflow_runs.number, workflow_runs.mode, workflow_runs.status, workflow_runs.waiting_reason, workflow_runs.outcome, workflow_runs.failure_reason, workflow_runs.failure_message, workflow_runs.failure_step, workflow_runs.run_as_account_id, workflow_runs.triggered_by, workflow_runs.trigger_kind, workflow_runs.trigger_key, workflow_runs.inputs, workflow_runs.untrusted_inputs, workflow_runs.label, workflow_runs.concurrency_key, workflow_runs.parent_run_id, workflow_runs.parent_step_id, workflow_runs.forked_from_run_id, workflow_runs.forked_from_step, workflow_runs.redrive_count, workflow_runs.test_options, workflow_runs.origin, workflow_runs.card, workflow_runs.budget_usd, workflow_runs.cost_usd, workflow_runs.deadline_at, workflow_runs.last_seq, workflow_runs.head_hash, workflow_runs.started_at, workflow_runs.ended_at, workflow_runs.created_at, workflow_runs.updated_at, workflow_runs.estimates \nFROM workflow_runs \nWHERE workflow_runs.id = $1::UUID AND workflow_runs.tenant_id = $2::UUID",
+    "SELECT workflows.id, workflows.tenant_id, workflows.name, workflows.home_channel_id, workflows.visibility, workflows.status, workflows.owner_account_id, workflows.live_version, workflows.draft_spec, workflows.draft_revision, workflows.draft_base_version, workflows.draft_updated_by_account_id, workflows.draft_updated_at, workflows.run_counter, workflows.monthly_cap_usd, workflows.state, workflows.state_updated_at, workflows.made_in, workflows.converted_from, workflows.created_at, workflows.updated_at \nFROM workflows \nWHERE workflows.tenant_id = $1::UUID AND workflows.id = $2::UUID",
+    "SELECT workflow_versions.workflow_id AS workflow_versions_workflow_id, workflow_versions.number AS workflow_versions_number, workflow_versions.tenant_id AS workflow_versions_tenant_id, workflow_versions.spec AS workflow_versions_spec, workflow_versions.spec_hash AS workflow_versions_spec_hash, workflow_versions.note AS workflow_versions_note, workflow_versions.source AS workflow_versions_source, workflow_versions.published_by_account_id AS workflow_versions_published_by_account_id, workflow_versions.approved_by_account_id AS workflow_versions_approved_by_account_id, workflow_versions.agent_tools AS workflow_versions_agent_tools, workflow_versions.skills AS workflow_versions_skills, workflow_versions.published_at AS workflow_versions_published_at \nFROM workflow_versions \nWHERE workflow_versions.workflow_id = $1::UUID AND workflow_versions.number = $2::INTEGER",
+    "SELECT workflow_steps.id, workflow_steps.tenant_id, workflow_steps.run_id, workflow_steps.node_id, workflow_steps.visit, workflow_steps.item_index, workflow_steps.parent_step_id, workflow_steps.status, workflow_steps.waiting_reason, workflow_steps.inputs, workflow_steps.output, workflow_steps.files, workflow_steps.posted, workflow_steps.summary, workflow_steps.route, workflow_steps.route_reason, workflow_steps.error_class, workflow_steps.error_message, workflow_steps.taint, workflow_steps.via, workflow_steps.lane, workflow_steps.reused, workflow_steps.lease_owner, workflow_steps.lease_expires_at, workflow_steps.generation, workflow_steps.cost_usd, workflow_steps.ready_at, workflow_steps.started_at, workflow_steps.ended_at, workflow_steps.created_at, workflow_steps.files_before \nFROM workflow_steps \nWHERE workflow_steps.run_id = $1::UUID AND workflow_steps.item_index IS NULL ORDER BY workflow_steps.created_at, workflow_steps.node_id, workflow_steps.visit",
+    "SELECT workflow_steps.id, workflow_steps.tenant_id, workflow_steps.run_id, workflow_steps.node_id, workflow_steps.visit, workflow_steps.item_index, workflow_steps.parent_step_id, workflow_steps.status, workflow_steps.waiting_reason, workflow_steps.inputs, workflow_steps.output, workflow_steps.files, workflow_steps.posted, workflow_steps.summary, workflow_steps.route, workflow_steps.route_reason, workflow_steps.error_class, workflow_steps.error_message, workflow_steps.taint, workflow_steps.via, workflow_steps.lane, workflow_steps.reused, workflow_steps.lease_owner, workflow_steps.lease_expires_at, workflow_steps.generation, workflow_steps.cost_usd, workflow_steps.ready_at, workflow_steps.started_at, workflow_steps.ended_at, workflow_steps.created_at, workflow_steps.files_before \nFROM workflow_steps \nWHERE workflow_steps.run_id = $1::UUID AND workflow_steps.item_index IS NOT NULL ORDER BY workflow_steps.created_at, workflow_steps.item_index",
+    "SELECT platform_principals.account_id, platform_principals.external_id \nFROM platform_principals \nWHERE platform_principals.tenant_id = $1::UUID AND platform_principals.platform = $2::VARCHAR AND platform_principals.account_id IN ($3::UUID)",
+    "UPDATE routines SET destination_id = 'chan-2'",
+    "SAVEPOINT sa_savepoint_2",
+    "RELEASE SAVEPOINT sa_savepoint_2",
+    "SAVEPOINT sa_savepoint_3",
+    "RELEASE SAVEPOINT sa_savepoint_3",
+    "SAVEPOINT sa_savepoint_4",
+    "RELEASE SAVEPOINT sa_savepoint_4",
+    "SELECT provider_binding_slot.binding_id, provider_binding_slot.generation \nFROM provider_binding_slot \nWHERE provider_binding_slot.tenant_id = $1::UUID AND provider_binding_slot.platform = $2::VARCHAR AND provider_binding_slot.channel_id = $3::VARCHAR AND provider_binding_slot.thread_id = $4::VARCHAR AND provider_binding_slot.account_id IS NOT DISTINCT FROM NULL",
+    "SELECT provider_binding_slot.binding_id, provider_binding_slot.generation \nFROM provider_binding_slot \nWHERE provider_binding_slot.tenant_id = $1::UUID AND provider_binding_slot.platform = $2::VARCHAR AND provider_binding_slot.channel_id = $3::VARCHAR AND provider_binding_slot.thread_id = $4::VARCHAR AND provider_binding_slot.account_id IS NOT DISTINCT FROM $5::VARCHAR"
+  ],
+  "cases": {
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[person's turn-signed, stamping the requester]": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[person's turn-signed, from a deploy file with the old settings off]": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[person's turn-signed, not stamping]": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[person's turn-bearer, stamping the requester]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[person's turn-bearer, stamping with a wake link]": [
+      0,
+      1,
+      2,
+      3,
+      9,
+      6,
+      10,
+      11,
+      12,
+      13,
+      46,
+      47,
+      14,
+      10,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[person's turn-bearer, not stamping]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[turn with no grant-signed, stamping the requester]": [
+      0,
+      1,
+      2,
+      21,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[turn with no grant-signed, from a deploy file with the old settings off]": [
+      0,
+      1,
+      2,
+      21,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[turn with no grant-signed, not stamping]": [
+      0,
+      1,
+      2,
+      21,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[turn with no grant-bearer, stamping the requester]": [
+      0,
+      1,
+      2,
+      21
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[turn with no grant-bearer, stamping with a wake link]": [
+      0,
+      1,
+      2,
+      21,
+      9,
+      6,
+      10,
+      11,
+      12,
+      13,
+      46,
+      47,
+      14,
+      10,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[turn with no grant-bearer, not stamping]": [
+      0,
+      1,
+      2,
+      21
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[helper's turn-signed, stamping the requester]": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      8
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[helper's turn-signed, from a deploy file with the old settings off]": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      8
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[helper's turn-signed, not stamping]": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      8
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[helper's turn-bearer, stamping the requester]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[helper's turn-bearer, stamping with a wake link]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[helper's turn-bearer, not stamping]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[helper's turn in a DM-signed, stamping the requester]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[helper's turn in a DM-signed, from a deploy file with the old settings off]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[helper's turn in a DM-signed, not stamping]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[helper's turn in a DM-bearer, stamping the requester]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[helper's turn in a DM-bearer, stamping with a wake link]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[helper's turn in a DM-bearer, not stamping]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[timer-signed, stamping the requester]": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      7,
+      22
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[timer-signed, from a deploy file with the old settings off]": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      7,
+      22
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[timer-signed, not stamping]": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      7,
+      22
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[timer-bearer, stamping the requester]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[timer-bearer, stamping with a wake link]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[timer-bearer, not stamping]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch firing in its own thread-signed, stamping the requester]": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      7,
+      22
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch firing in its own thread-signed, from a deploy file with the old settings off]": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      7,
+      22
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch firing in its own thread-signed, not stamping]": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      7,
+      22
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch firing in its own thread-bearer, stamping the requester]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch firing in its own thread-bearer, stamping with a wake link]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch firing in its own thread-bearer, not stamping]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch report in its new thread-signed, stamping the requester]": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      24,
+      24,
+      19,
+      25,
+      26,
+      27,
+      28,
+      5,
+      12,
+      29,
+      13,
+      7,
+      22
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch report in its new thread-signed, from a deploy file with the old settings off]": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      24,
+      24,
+      19,
+      25,
+      26,
+      27,
+      28,
+      5,
+      12,
+      29,
+      13,
+      7,
+      22
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch report in its new thread-signed, not stamping]": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      24,
+      24,
+      19,
+      25,
+      26,
+      27,
+      28,
+      5,
+      12,
+      29,
+      13,
+      7,
+      22
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch report in its new thread-bearer, stamping the requester]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch report in its new thread-bearer, stamping with a wake link]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch report in its new thread-bearer, not stamping]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch report in its owner's DM-signed, stamping the requester]": [
+      0,
+      1,
+      2,
+      3,
+      23,
+      24,
+      19,
+      2,
+      24,
+      19,
+      25,
+      26,
+      27,
+      28,
+      5,
+      12,
+      29,
+      13
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch report in its owner's DM-signed, from a deploy file with the old settings off]": [
+      0,
+      1,
+      2,
+      3,
+      23,
+      24,
+      19,
+      2,
+      24,
+      19,
+      25,
+      26,
+      27,
+      28,
+      5,
+      12,
+      29,
+      13
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch report in its owner's DM-signed, not stamping]": [
+      0,
+      1,
+      2,
+      3,
+      23,
+      24,
+      19,
+      2,
+      24,
+      19,
+      25,
+      26,
+      27,
+      28,
+      5,
+      12,
+      29,
+      13
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch report in its owner's DM-bearer, stamping the requester]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch report in its owner's DM-bearer, stamping with a wake link]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[watch report in its owner's DM-bearer, not stamping]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[channel routine-signed, stamping the requester]": [
+      0,
+      1,
+      30,
+      31,
+      7,
+      8,
+      30
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[channel routine-signed, from a deploy file with the old settings off]": [
+      0,
+      1,
+      30,
+      31,
+      7,
+      8,
+      30
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[channel routine-signed, not stamping]": [
+      0,
+      1,
+      30,
+      31,
+      7,
+      8
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[channel routine-bearer, stamping the requester]": [
+      0,
+      1,
+      30
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[channel routine-bearer, stamping with a wake link]": [
+      0,
+      1,
+      30
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[channel routine-bearer, not stamping]": [
+      0,
+      1
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[DM routine-signed, stamping the requester]": [
+      0,
+      1,
+      2,
+      3,
+      30,
+      31
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[DM routine-signed, from a deploy file with the old settings off]": [
+      0,
+      1,
+      2,
+      3,
+      30,
+      31
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[DM routine-signed, not stamping]": [
+      0,
+      1,
+      2,
+      3,
+      30,
+      31
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[DM routine-bearer, stamping the requester]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[DM routine-bearer, stamping with a wake link]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[DM routine-bearer, not stamping]": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[agent chat-signed, stamping the requester]": [
+      0,
+      1,
+      32
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[agent chat-signed, from a deploy file with the old settings off]": [
+      0,
+      1,
+      32
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[agent chat-signed, not stamping]": [
+      0,
+      1,
+      32
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[agent chat-bearer, stamping the requester]": [
+      0,
+      1
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[agent chat-bearer, stamping with a wake link]": [
+      0,
+      1
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[agent chat-bearer, not stamping]": [
+      0,
+      1
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[agent chat in a channel-signed, stamping the requester]": [
+      0,
+      1,
+      32
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[agent chat in a channel-signed, from a deploy file with the old settings off]": [
+      0,
+      1,
+      32
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[agent chat in a channel-signed, not stamping]": [
+      0,
+      1,
+      32
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[agent chat in a channel-bearer, stamping the requester]": [
+      0,
+      1
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[agent chat in a channel-bearer, stamping with a wake link]": [
+      0,
+      1
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[agent chat in a channel-bearer, not stamping]": [
+      0,
+      1
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_workflow_steps_keep_their_request_bytes[room-signed, stamping the requester]": [
+      0,
+      1,
+      33,
+      34,
+      5,
+      35,
+      36,
+      37,
+      38,
+      7,
+      8,
+      33,
+      34,
+      5,
+      35,
+      36,
+      37,
+      38
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_workflow_steps_keep_their_request_bytes[room-signed, from a deploy file with the old settings off]": [
+      0,
+      1,
+      33,
+      34,
+      5,
+      35,
+      36,
+      37,
+      38,
+      7,
+      8,
+      33,
+      34,
+      5,
+      35,
+      36,
+      37,
+      38
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_workflow_steps_keep_their_request_bytes[room-signed, not stamping]": [
+      0,
+      1,
+      33,
+      34,
+      5,
+      35,
+      36,
+      37,
+      38,
+      7,
+      8
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_workflow_steps_keep_their_request_bytes[room-bearer, stamping the requester]": [
+      0,
+      1,
+      33,
+      34,
+      5,
+      35,
+      36,
+      37,
+      38
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_workflow_steps_keep_their_request_bytes[room-bearer, stamping with a wake link]": [
+      0,
+      1,
+      33,
+      34,
+      5,
+      35,
+      36,
+      37,
+      38
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_workflow_steps_keep_their_request_bytes[room-bearer, not stamping]": [
+      0,
+      1
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_workflow_steps_keep_their_request_bytes[personal-signed, stamping the requester]": [
+      0,
+      1,
+      33,
+      34,
+      5,
+      35,
+      36,
+      37,
+      38,
+      33,
+      34,
+      5,
+      35,
+      36,
+      37,
+      38
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_workflow_steps_keep_their_request_bytes[personal-signed, from a deploy file with the old settings off]": [
+      0,
+      1,
+      33,
+      34,
+      5,
+      35,
+      36,
+      37,
+      38,
+      33,
+      34,
+      5,
+      35,
+      36,
+      37,
+      38
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_workflow_steps_keep_their_request_bytes[personal-signed, not stamping]": [
+      0,
+      1,
+      33,
+      34,
+      5,
+      35,
+      36,
+      37,
+      38
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_workflow_steps_keep_their_request_bytes[personal-bearer, stamping the requester]": [
+      0,
+      1,
+      33,
+      34,
+      5,
+      35,
+      36,
+      37,
+      38
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_workflow_steps_keep_their_request_bytes[personal-bearer, stamping with a wake link]": [
+      0,
+      1,
+      33,
+      34,
+      5,
+      35,
+      36,
+      37,
+      38
+    ],
+    "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_workflow_steps_keep_their_request_bytes[personal-bearer, not stamping]": [
+      0,
+      1
+    ],
+    "routine:channel routine:live": [
+      0,
+      1,
+      30,
+      31,
+      7,
+      8,
+      30
+    ],
+    "routine:channel routine:tools:signed:True:frozenset():ended": [
+      0,
+      1,
+      30,
+      31,
+      30
+    ],
+    "routine:channel routine:tools:signed:False:frozenset():ended": [
+      0,
+      1,
+      30,
+      31
+    ],
+    "routine:channel routine:tools:bearer:True:frozenset():ended": [
+      0,
+      1,
+      30
+    ],
+    "routine:channel routine:tools:bearer:True:frozenset({'send'}):ended": [
+      0,
+      1,
+      30
+    ],
+    "routine:channel routine:tools:bearer:False:frozenset():ended": [
+      0,
+      1
+    ],
+    "routine:DM routine:live": [
+      0,
+      1,
+      2,
+      3,
+      30,
+      31
+    ],
+    "routine:DM routine:tools:signed:True:frozenset():ended": [
+      0,
+      1,
+      2,
+      3,
+      30,
+      31
+    ],
+    "routine:DM routine:tools:signed:False:frozenset():ended": [
+      0,
+      1,
+      2,
+      3,
+      30,
+      31
+    ],
+    "routine:DM routine:tools:bearer:True:frozenset():ended": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "routine:DM routine:tools:bearer:True:frozenset({'send'}):ended": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "routine:DM routine:tools:bearer:False:frozenset():ended": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "wake:person's turn:live": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "wake:person's turn:tools:signed:True:frozenset():ended": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      8
+    ],
+    "wake:person's turn:tools:signed:False:frozenset():ended": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      8
+    ],
+    "wake:person's turn:tools:bearer:True:frozenset():ended": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "wake:person's turn:tools:bearer:True:frozenset({'send'}):ended": [
+      0,
+      1,
+      2,
+      3,
+      9,
+      6,
+      10,
+      11,
+      12,
+      13,
+      46,
+      47,
+      14,
+      10,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20
+    ],
+    "wake:person's turn:tools:bearer:False:frozenset():ended": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "wake:timer:live": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      7,
+      22
+    ],
+    "wake:timer:tools:signed:True:frozenset():ended": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23
+    ],
+    "wake:timer:tools:signed:False:frozenset():ended": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23
+    ],
+    "wake:timer:tools:bearer:True:frozenset():ended": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "wake:timer:tools:bearer:True:frozenset({'send'}):ended": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "wake:timer:tools:bearer:False:frozenset():ended": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "wake:watch report in its owner's DM:live": [
+      0,
+      1,
+      2,
+      3,
+      23,
+      24,
+      19,
+      2,
+      24,
+      19,
+      25,
+      26,
+      27,
+      28,
+      5,
+      12,
+      29,
+      13
+    ],
+    "wake:watch report in its owner's DM:tools:signed:True:frozenset():ended": [
+      0,
+      1,
+      2,
+      3,
+      23
+    ],
+    "wake:watch report in its owner's DM:tools:signed:False:frozenset():ended": [
+      0,
+      1,
+      2,
+      3,
+      23
+    ],
+    "wake:watch report in its owner's DM:tools:bearer:True:frozenset():ended": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "wake:watch report in its owner's DM:tools:bearer:True:frozenset({'send'}):ended": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "wake:watch report in its owner's DM:tools:bearer:False:frozenset():ended": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "routine:late requester stamp": [
+      0,
+      1,
+      30,
+      31,
+      7,
+      8,
+      39,
+      30
+    ],
+    "adjacent:person's turn:alone": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "adjacent:person's turn:beside an entry with the old settings on": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "adjacent:person's turn:beside a bearer server": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "adjacent:person's turn:beside both": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "adjacent:turn with no grant:alone": [
+      0,
+      1,
+      2,
+      21,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "adjacent:turn with no grant:beside an entry with the old settings on": [
+      0,
+      1,
+      2,
+      21,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "adjacent:turn with no grant:beside a bearer server": [
+      0,
+      1,
+      2,
+      21,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "adjacent:turn with no grant:beside both": [
+      0,
+      1,
+      2,
+      21,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "adjacent:helper's turn:alone": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      8
+    ],
+    "adjacent:helper's turn:beside an entry with the old settings on": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      8
+    ],
+    "adjacent:helper's turn:beside a bearer server": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      8
+    ],
+    "adjacent:helper's turn:beside both": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      8
+    ],
+    "adjacent:helper's turn in a DM:alone": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "adjacent:helper's turn in a DM:beside an entry with the old settings on": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "adjacent:helper's turn in a DM:beside a bearer server": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "adjacent:helper's turn in a DM:beside both": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "adjacent:timer:alone": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      7,
+      22
+    ],
+    "adjacent:timer:beside an entry with the old settings on": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      7,
+      22
+    ],
+    "adjacent:timer:beside a bearer server": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      7,
+      22
+    ],
+    "adjacent:timer:beside both": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      7,
+      22
+    ],
+    "adjacent:watch firing in its own thread:alone": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      7,
+      22
+    ],
+    "adjacent:watch firing in its own thread:beside an entry with the old settings on": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      7,
+      22
+    ],
+    "adjacent:watch firing in its own thread:beside a bearer server": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      7,
+      22
+    ],
+    "adjacent:watch firing in its own thread:beside both": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      7,
+      22
+    ],
+    "adjacent:watch report in its new thread:alone": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      24,
+      24,
+      19,
+      25,
+      26,
+      27,
+      28,
+      5,
+      12,
+      29,
+      13,
+      7,
+      22
+    ],
+    "adjacent:watch report in its new thread:beside an entry with the old settings on": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      24,
+      24,
+      19,
+      40,
+      26,
+      41,
+      28,
+      5,
+      12,
+      29,
+      13,
+      7,
+      22
+    ],
+    "adjacent:watch report in its new thread:beside a bearer server": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      24,
+      24,
+      19,
+      42,
+      26,
+      43,
+      28,
+      5,
+      12,
+      29,
+      13,
+      7,
+      22
+    ],
+    "adjacent:watch report in its new thread:beside both": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      24,
+      24,
+      19,
+      44,
+      26,
+      45,
+      28,
+      5,
+      12,
+      29,
+      13,
+      7,
+      22
+    ],
+    "adjacent:watch report in its owner's DM:alone": [
+      0,
+      1,
+      2,
+      3,
+      23,
+      24,
+      19,
+      2,
+      24,
+      19,
+      25,
+      26,
+      27,
+      28,
+      5,
+      12,
+      29,
+      13
+    ],
+    "adjacent:watch report in its owner's DM:beside an entry with the old settings on": [
+      0,
+      1,
+      2,
+      3,
+      23,
+      24,
+      19,
+      2,
+      24,
+      19,
+      40,
+      26,
+      41,
+      28,
+      5,
+      12,
+      29,
+      13
+    ],
+    "adjacent:watch report in its owner's DM:beside a bearer server": [
+      0,
+      1,
+      2,
+      3,
+      23,
+      24,
+      19,
+      2,
+      24,
+      19,
+      42,
+      26,
+      43,
+      28,
+      5,
+      12,
+      29,
+      13
+    ],
+    "adjacent:watch report in its owner's DM:beside both": [
+      0,
+      1,
+      2,
+      3,
+      23,
+      24,
+      19,
+      2,
+      24,
+      19,
+      44,
+      26,
+      45,
+      28,
+      5,
+      12,
+      29,
+      13
+    ],
+    "adjacent:channel routine:alone": [
+      0,
+      1,
+      30,
+      31,
+      7,
+      8,
+      30
+    ],
+    "adjacent:channel routine:beside an entry with the old settings on": [
+      0,
+      1,
+      30,
+      31,
+      7,
+      8,
+      30
+    ],
+    "adjacent:channel routine:beside a bearer server": [
+      0,
+      1,
+      30,
+      31,
+      7,
+      8,
+      30
+    ],
+    "adjacent:channel routine:beside both": [
+      0,
+      1,
+      30,
+      31,
+      7,
+      8,
+      30
+    ],
+    "adjacent:DM routine:alone": [
+      0,
+      1,
+      2,
+      3,
+      30,
+      31
+    ],
+    "adjacent:DM routine:beside an entry with the old settings on": [
+      0,
+      1,
+      2,
+      3,
+      30,
+      31
+    ],
+    "adjacent:DM routine:beside a bearer server": [
+      0,
+      1,
+      2,
+      3,
+      30,
+      31
+    ],
+    "adjacent:DM routine:beside both": [
+      0,
+      1,
+      2,
+      3,
+      30,
+      31
+    ],
+    "adjacent:agent chat:alone": [
+      0,
+      1,
+      32
+    ],
+    "adjacent:agent chat:beside an entry with the old settings on": [
+      0,
+      1,
+      32
+    ],
+    "adjacent:agent chat:beside a bearer server": [
+      0,
+      1,
+      32
+    ],
+    "adjacent:agent chat:beside both": [
+      0,
+      1,
+      32
+    ],
+    "adjacent:agent chat in a channel:alone": [
+      0,
+      1,
+      32
+    ],
+    "adjacent:agent chat in a channel:beside an entry with the old settings on": [
+      0,
+      1,
+      32
+    ],
+    "adjacent:agent chat in a channel:beside a bearer server": [
+      0,
+      1,
+      32
+    ],
+    "adjacent:agent chat in a channel:beside both": [
+      0,
+      1,
+      32
+    ],
+    "write:person's turn": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "write:turn with no grant": [
+      0,
+      1,
+      2,
+      21,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "write:helper's turn": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      8
+    ],
+    "write:helper's turn in a DM": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "write:timer": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      7,
+      22
+    ],
+    "write:watch firing in its own thread": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      7,
+      22
+    ],
+    "write:watch report in its new thread": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      22,
+      23,
+      24,
+      24,
+      19,
+      25,
+      26,
+      27,
+      28,
+      5,
+      12,
+      29,
+      13,
+      7,
+      22
+    ],
+    "write:watch report in its owner's DM": [
+      0,
+      1,
+      2,
+      3,
+      23,
+      24,
+      19,
+      2,
+      24,
+      19,
+      25,
+      26,
+      27,
+      28,
+      5,
+      12,
+      29,
+      13
+    ],
+    "write:channel routine": [
+      0,
+      1,
+      30,
+      31,
+      7,
+      8,
+      30
+    ],
+    "write:DM routine": [
+      0,
+      1,
+      2,
+      3,
+      30,
+      31
+    ],
+    "write:agent chat": [
+      0,
+      1,
+      32
+    ],
+    "write:agent chat in a channel": [
+      0,
+      1,
+      32
+    ]
+  }
+}

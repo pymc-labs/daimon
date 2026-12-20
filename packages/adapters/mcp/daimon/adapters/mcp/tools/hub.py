@@ -41,6 +41,7 @@ from daimon.adapters.mcp.hub.identity import (
 )
 from daimon.adapters.mcp.resource_ports import mcp_scope, walk_sessions
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools import _provider_chat
 from daimon.adapters.mcp.tools._ctx import (
     _admission_recheck,  # pyright: ignore[reportPrivateUsage]
     _admit,  # pyright: ignore[reportPrivateUsage]
@@ -71,7 +72,7 @@ from daimon.adapters.mcp.tools.agent_chat import (
 )
 from daimon.adapters.mcp.tools.artifacts import register_hub_artifact_tools
 from daimon.adapters.mcp.tools.sessions import SessionEventOut, SessionInfo
-from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.agent_chat_turns import conversation_of
 from daimon.core.authz import Subject
 from daimon.core.billing import BillingConfig
 from daimon.core.defaults.ma_index import list_agents_by_tenants
@@ -79,7 +80,7 @@ from daimon.core.hub_identity import HubTenant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.membership_subject import resolve_subject
 from daimon.core.native_admins import read_stored_admin
-from daimon.core.permissions import agent_permissions
+from daimon.core.permissions import hub_sees
 from daimon.core.scope import ScopeContext
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.accounts import get_account_with_tenant
@@ -143,7 +144,11 @@ async def _agents_by_tenant(
         for t in hub.tenants
         if (standing := standings.get((t.tenant_id, t.account_id))) is None or standing.admitted
     ]
-    by_id = await list_agents_by_tenants(runtime.client, tenant_ids=[t.tenant_id for t in tenants])
+    by_id = await list_agents_by_tenants(
+        runtime.client,
+        tenant_ids=[t.tenant_id for t in tenants],
+        records=runtime.session_factory,
+    )
     out: list[tuple[HubTenant, list[BetaManagedAgentsAgent]]] = []
     for tenant in tenants:
         try:
@@ -177,27 +182,21 @@ async def _agents_by_tenant(
         )
         agents = by_id[tenant.tenant_id]
         out.append(
-            (tenant, [a for a in agents if _hub_sees(policy, subject, a, config.agent_name)])
+            (
+                tenant,
+                [
+                    a
+                    for a in agents
+                    if hub_sees(
+                        policy,
+                        is_admin=subject.is_admin,
+                        names=agent_pin_names(a),
+                        responder=config.agent_name,
+                    )
+                ],
+            )
         )
     return out
-
-
-def _hub_sees(
-    policy: TenantAccessPolicy,
-    subject: Subject,
-    agent: BetaManagedAgentsAgent,
-    responder: str | None,
-) -> bool:
-    names = agent_pin_names(agent)
-    permissions = agent_permissions(policy, names)
-    # a channel's own agent answers only in its home, so no hub lists it.
-    if permissions.home is not None:
-        return False
-    if subject.is_admin:
-        return True
-    # A member's hub is outside every channel: only its effective workspace
-    # responder answers here, and channel-only agents cannot answer here.
-    return not permissions.runs_in and responder is not None and responder in names
 
 
 async def _list_daimons_impl(runtime: McpRuntime, hub: HubIdentity) -> list[DaimonSummary]:
@@ -279,6 +278,12 @@ async def _verify_account_owns_session(
     Same message as an unknown handle, so a session's existence is not leaked
     to other members of the workspace.
     """
+    if conversation_of(handle) is not None:
+        await _provider_chat.conversation(runtime, auth, handle)
+        return
+    if handle.startswith(_provider_chat.THREAD_PREFIX):
+        await _provider_chat.thread(runtime, auth, handle)
+        return
     session = await _verify_agent_owns_session(runtime, auth, handle)
     if not _owned_by(session, auth) and session.id not in await admin_readable_legacy_sessions(
         runtime, auth, [session]
@@ -300,12 +305,16 @@ async def _list_my_sessions_impl(
     # The hub runs outside every channel: sealed conversations stay hidden,
     # which also opens other members' channel conversations, an admin's legacy
     # ones included.
-    return [SessionInfo.from_ma(s) for s in await sessions_outside_seals(runtime, auth, owned)]
+    return [
+        SessionInfo.from_ma(s) for s in await sessions_outside_seals(runtime, auth, owned)
+    ] + await _provider_chat.listed(runtime, auth, agent_id=str(agent.id), agent_name=agent.name)
 
 
 def register_hub_tools(
     mcp: FastMCP, runtime: McpRuntime, *, billing_config: BillingConfig | None
 ) -> None:
+    _provider_chat.install(runtime, billing_config)
+
     async def _admitted(
         ctx: Context, daimon_id: str, tool_name: str
     ) -> tuple[AuthIdentity, Subject, Callable[[], Awaitable[None]]]:
@@ -413,9 +422,13 @@ def register_hub_tools(
         returns when the Daimon says something or the turn ends, so there is
         nothing to poll.
         """
-        auth, _, recheck = await _admitted(ctx, daimon_id, "start_turn")
-        # A hub caller is a person, verified by their platform login.
-        return await _start_turn_impl(runtime, auth, message, recheck=recheck, personal_memory=True)
+        auth, subject, recheck = await _admitted(ctx, daimon_id, "start_turn")
+        # On the hub surface, as an admin's admission was (`_admitted`).
+        with hub_session_access(subject, "continue"):
+            # A hub caller is a person, verified by their platform login.
+            return await _start_turn_impl(
+                runtime, auth, message, recheck=recheck, personal_memory=True
+            )
 
     @mcp.tool
     async def continue_turn(  # pyright: ignore[reportUnusedFunction]

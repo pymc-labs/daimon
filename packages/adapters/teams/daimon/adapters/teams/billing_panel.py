@@ -86,6 +86,7 @@ from daimon.core.billing_panel import (
     create_checkout,
     load_billing_snapshot,
     lookup_line,
+    member_spend,
     month_start,
     redeemed_text,
     stored_name_labels,
@@ -110,7 +111,6 @@ from daimon.core.promo_credit import (
 from daimon.core.stores.platform_names import get_channel_names
 from daimon.core.stores.teams_installations import list_teams_installations
 from daimon.core.stores.usage_events import (
-    cost_for_user_in_tenant_since,
     turn_count_for_user_in_tenant_since,
 )
 from daimon.core.teams_bot_framework import SERVICE_URL
@@ -648,7 +648,7 @@ class BillingPanel:
         since = month_start(datetime.now(UTC))
         tenant_id = actor.tenant_id
         async with self._runtime.sessionmaker() as session:
-            spend = await cost_for_user_in_tenant_since(
+            spend, estimated = await member_spend(
                 session, tenant_id=tenant_id, platform_user_id=user_id, since=since
             )
             turns = await turn_count_for_user_in_tenant_since(
@@ -669,7 +669,7 @@ class BillingPanel:
                 self._runtime.sessionmaker, tenant_id=tenant_id, platform="teams", names=found
             )
         name = plain_name(labels.get(user_id) or "") or NAME_UNAVAILABLE
-        lookup = Lookup(name=name, line=lookup_line(spend, turns))
+        lookup = Lookup(name=name, line=lookup_line(spend, turns, estimated=estimated))
         card = await self._panel(
             tenant_id, actor.user_id, True, place=place, lookup=lookup, foreign=actor.foreign
         )

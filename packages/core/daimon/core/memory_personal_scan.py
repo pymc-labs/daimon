@@ -20,9 +20,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from anthropic import AsyncAnthropic
-from daimon.core.mux_compat import list_memory_entries, read_memory
-from mux.contracts.ids import Scope
+from daimon.core.memory_store import MemoryStore
 
 _MENTION = re.compile(r"<@[!&]?[A-Za-z0-9]+>|(?<![\w.])@[A-Za-z0-9_.-]{2,}")
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
@@ -118,29 +116,18 @@ class StoreScan:
     examples: list[str] = field(default_factory=list[str])
 
 
-async def scan_shared_memory(
-    anthropic: AsyncAnthropic,
-    store_id: str,
-    *,
-    max_examples: int = 3,
-    scope: Scope | None = None,
-) -> StoreScan:
-    """Count a store's memories that look personal. Reads only (list + retrieve)."""
-    backend_scope = scope or Scope.legacy_host_authorized(
-        call_site="daimon.core.memory_personal_scan:scan_shared_memory"
-    )
-    scan = StoreScan(memory_store_id=store_id)
-    entries = list_memory_entries(anthropic, store_id, path_prefix="/", scope=backend_scope)
-    items = [item async for item in entries if item.type == "memory"]
-    for item in items:
+async def scan_shared_memory(store: MemoryStore, *, max_examples: int = 3) -> StoreScan:
+    """Count a store's memories that look personal. Reads only (list + read)."""
+    scan = StoreScan(memory_store_id=store.id)
+    for record in await store.records():
         scan.memories += 1
-        memory = await read_memory(anthropic, store_id, item.id, scope=backend_scope)
-        lines = [line for line in (memory.content or "").splitlines() if line.strip()]
+        content = await store.read(record) or ""
+        lines = [line for line in content.splitlines() if line.strip()]
         hit = next((line for line in lines if line_looks_personal(line)), None)
-        if hit is None and not path_looks_personal(item.path):
+        if hit is None and not path_looks_personal(record.path):
             continue
         scan.flagged += 1
         if len(scan.examples) < max_examples:
             shape = redact_line(hit) if hit is not None else "(per-person path)"
-            scan.examples.append(f"{redact_path(item.path)}: {shape}")
+            scan.examples.append(f"{redact_path(record.path)}: {shape}")
     return scan

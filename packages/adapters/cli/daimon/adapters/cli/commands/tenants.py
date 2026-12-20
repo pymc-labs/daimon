@@ -6,6 +6,7 @@ import uuid
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from types import EllipsisType
 from typing import Annotated, Literal
 
 import httpx
@@ -42,6 +43,7 @@ from daimon.core.stores.access_policy import (
     lock_access_policy,
     lock_policy_writes_exclusive,
     policy_write_transaction,
+    selfhosted_allowlist,
     set_access_policy,
 )
 from daimon.core.stores.domain import Platform, TenantBackendPolicy
@@ -95,6 +97,13 @@ def tenants_backend_policy_command(
             ),
         ),
     ] = None,
+    selfhosted_models: Annotated[
+        str | None,
+        typer.Option(
+            "--selfhosted-models",
+            help="Comma-separated self-hosted model ids ('*' matches any part), or 'all'.",
+        ),
+    ] = None,
     expected_revision: Annotated[str | None, typer.Option("--expected-revision")] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
     yes: Annotated[bool, YES_OPTION] = False,
@@ -114,6 +123,7 @@ def tenants_backend_policy_command(
                 snapshot=snapshot,
                 output=output,
                 backends=backends,
+                selfhosted_models=selfhosted_models,
                 expected_revision=expected_revision,
                 dry_run=dry_run,
                 yes=yes,
@@ -133,6 +143,7 @@ async def tenants_backend_policy(
     snapshot: Path | None = None,
     output: Path | None = None,
     backends: str | None = None,
+    selfhosted_models: str | None = None,
     expected_revision: str | None = None,
     dry_run: bool = False,
     yes: bool = False,
@@ -146,15 +157,22 @@ async def tenants_backend_policy(
             output is None
             or snapshot is not None
             or backends is not None
+            or selfhosted_models is not None
             or expected_revision is not None
         ):
             raise typer.BadParameter("snapshot requires only --output and --actor-user")
     elif snapshot is None or output is not None:
         raise typer.BadParameter("apply/revert require --snapshot; --output is snapshot-only")
-    elif (operation == "apply" and (backends is None or expected_revision is not None)) or (
-        operation == "revert" and (backends is not None or not expected_revision)
+    elif (
+        operation == "apply"
+        and (backends is None and selfhosted_models is None or expected_revision is not None)
+    ) or (
+        operation == "revert"
+        and (backends is not None or selfhosted_models is not None or not expected_revision)
     ):
-        raise typer.BadParameter("apply requires --backends; revert requires --expected-revision")
+        raise typer.BadParameter(
+            "apply requires --backends or --selfhosted-models; revert requires --expected-revision"
+        )
     tenant_id = await _existing_tenant_id(rt, platform=platform, external_id=external_id)
     saved = None
     if snapshot is not None:
@@ -173,7 +191,10 @@ async def tenants_backend_policy(
         ):
             raise typer.BadParameter("policy snapshot belongs to another tenant or workspace")
     service = channel_backend.make_backend_service(
-        rt.sessionmaker, rt.settings.turn, capture_source=channel_backend.NO_CAPTURE
+        rt.sessionmaker,
+        rt.settings.turn,
+        capture_source=channel_backend.NO_CAPTURE,
+        deployment=rt.settings,
     )
 
     async def actor() -> channel_backend.BackendActor:
@@ -206,24 +227,40 @@ async def tenants_backend_policy(
     try:
         # `--backends default` and a snapshot taken while defaulted both go back to
         # following the deployment default.
-        if operation == "apply":
-            proposed: tuple[Provider, ...] | None = (
+        proposed: tuple[Provider, ...] | None = None
+        change_backends = operation == "revert" or backends is not None
+        if operation == "apply" and change_backends:
+            proposed = (
                 None
                 if (backends or "").strip() == "default"
                 else TypeAdapter(tuple[Provider, ...]).validate_python(
                     tuple((backends or "").split(","))
                 )
             )
-        else:
+        elif operation == "revert":
             proposed = saved.enabled_backends if saved.explicit else None
+        # `--selfhosted-models all` offers every model; a revert restores the snapshot's list.
+        # Both lists are saved in one write, so a refusal keeps both as they were.
+        listed: tuple[str, ...] | None | EllipsisType = ...
+        if operation == "revert" and saved.selfhosted_models != before.selfhosted_models:
+            listed = saved.selfhosted_models
+        elif operation == "apply" and selfhosted_models is not None:
+            text = selfhosted_models.strip()
+            listed = None if text == "all" else tuple(text.split(","))
         if not dry_run:
             confirm_or_abort(
                 console, f"{operation} backend policy for {platform}:{external_id}?", yes=yes
             )
             verified = await actor()
-        result = await service.set_tenant_allowlist(
-            tenant_id, proposed, revision, verified, dry_run=dry_run
-        )
+        result = before
+        if change_backends:
+            result = await service.set_tenant_allowlist(
+                tenant_id, proposed, revision, verified, selfhosted_models=listed, dry_run=dry_run
+            )
+        elif listed is not ...:
+            result = await service.set_selfhosted_models(
+                tenant_id, listed, revision, verified, dry_run=dry_run
+            )
     except ValidationError as exc:
         raise typer.BadParameter("invalid backend allowlist") from exc
     readback = None
@@ -998,6 +1035,13 @@ def tenants_access_policy_set_command(
             help="Let --clear drop agent rules too, leaving those agents running anywhere.",
         ),
     ] = False,
+    drop_selfhosted_models: Annotated[
+        bool,
+        typer.Option(
+            "--drop-selfhosted-models",
+            help="Let --clear drop the self-hosted model allowlist too, allowing every model.",
+        ),
+    ] = False,
     clear: Annotated[
         bool,
         typer.Option(
@@ -1016,7 +1060,9 @@ def tenants_access_policy_set_command(
     --invoker replaces the stored list.
     Rules are set with `daimon channels rule set` and `daimon agents rule set`.
     --clear drops the whole policy, rules included; with agent rules stored it
-    needs --drop-agent-rules, since those agents would then run anywhere.
+    needs --drop-agent-rules, since those agents would then run anywhere, and with
+    a self-hosted model allowlist --drop-selfhosted-models, since every model is
+    then allowed.
     """
     settings = load_settings()
     console = Console(highlight=False)
@@ -1037,6 +1083,7 @@ def tenants_access_policy_set_command(
                 clear_invoker_roles=clear_invoker_roles,
                 invoker_admin_bypass=invoker_admin_bypass,
                 drop_agent_rules=drop_agent_rules,
+                drop_selfhosted_models=drop_selfhosted_models,
                 clear=clear,
                 as_json=as_json,
             )
@@ -1068,6 +1115,7 @@ async def tenants_access_policy_set(
     clear_team_roles: bool = False,
     invoker_admin_bypass: bool | None = None,
     drop_agent_rules: bool = False,
+    drop_selfhosted_models: bool = False,
     clear: bool = False,
     as_json: bool = False,
 ) -> None:
@@ -1114,6 +1162,8 @@ async def tenants_access_policy_set(
         changes["invoker_admin_bypass"] = invoker_admin_bypass
     if drop_agent_rules and not clear:
         raise typer.BadParameter("--drop-agent-rules only applies to --clear")
+    if drop_selfhosted_models and not clear:
+        raise typer.BadParameter("--drop-selfhosted-models only applies to --clear")
     if clear and changes:
         raise typer.BadParameter("--clear can't be combined with other policy flags")
     if not clear and not changes:
@@ -1160,6 +1210,13 @@ async def tenants_access_policy_set(
                     f"--clear would drop every agent rule and leave {', '.join(dropped)} "
                     "running anywhere. Pass --drop-agent-rules to clear them too. Nothing "
                     "was changed."
+                )
+            allowlist = await selfhosted_allowlist(session, tenant_id=tenant_id)
+            if allowlist is not None and not drop_selfhosted_models:
+                raise typer.BadParameter(
+                    "--clear would drop the self-hosted model allowlist "
+                    f"({', '.join(allowlist) or 'no models'}) and allow every model. Pass "
+                    "--drop-selfhosted-models to clear it too. Nothing was changed."
                 )
             try:
                 lifted = (await load_access_policy(session, tenant_id=tenant_id)).backends_explicit

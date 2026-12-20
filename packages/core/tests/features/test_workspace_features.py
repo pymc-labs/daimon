@@ -138,3 +138,15 @@ def test_no_seeded_agent_carries_a_capability_skill() -> None:
     root = Path(__file__).resolve().parents[4] / "defaults" / "agents"
     held = {ref.skill_id for spec in load_agent_specs(root) for ref in spec.skills}
     assert not held & set(WORKSPACE_SKILLS)
+
+
+@pytest.mark.parametrize("harness", ["on", "off"])
+def test_memory_named_for_no_agent_on_a_keyless_install_needs_self_hosted_agents(
+    harness: str,
+) -> None:
+    """Without the Anthropic key only self-hosted agents keep memory: harness off, none does."""
+    settings = SETTINGS.model_copy(
+        update={"anthropic": AnthropicSettings(), "features": {"selfhosted_harness": harness}}
+    )
+    reason = unavailable_reason(FEATURES["memory_personal"], settings, FeaturePlace(LISTED, "web"))
+    assert reason == (None if harness == "on" else "requires")

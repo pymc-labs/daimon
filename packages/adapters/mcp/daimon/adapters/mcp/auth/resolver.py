@@ -172,6 +172,12 @@ class AuthIdentity:
         """A provider turn's or a self-hosted harness's credential: no Managed Agents session
         decides its workflow step's calls, so Daimon's server does
         (`capability_gate.step_refusal`)."""
+        return self.daimon_builtins
+
+    @property
+    def daimon_builtins(self) -> bool:
+        """A provider turn's or a self-hosted harness's credential, both signed by the server:
+        no Managed Agents session holds its memory or page fetch, so Daimon's tools do."""
         return self.no_confirmation_surface or self.anthropic_disabled
 
     @property

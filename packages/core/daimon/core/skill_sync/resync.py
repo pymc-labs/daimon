@@ -80,7 +80,9 @@ async def resync_bound_repo(
                 continue
             agent_id: uuid.UUID | None = None
             try:
-                agents = await list_agents_by_tenant(anthropic_client, tenant_id=tenant_id)
+                agents = await list_agents_by_tenant(
+                    anthropic_client, tenant_id=tenant_id, records=sessionmaker
+                )
                 agent = next(
                     (
                         item
@@ -106,6 +108,7 @@ async def resync_bound_repo(
                     tenant_id=tenant_id,
                     agent_name=agent_name,
                     target_ma_agent_id=str(agent.id),
+                    account_id=grant.authorized_by_account_id,
                     repos=[SkillRepo(url=source_url, branch=branch, path=path)],
                     sessionmaker=sessionmaker,
                     fernet=fernet,

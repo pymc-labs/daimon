@@ -23,6 +23,7 @@ from daimon.core.channel_settings import (
 from daimon.core.errors import StaleChannelValue
 from daimon.core.permissions import with_agent_rule, with_channel_rule
 from daimon.core.scope import DeploymentDefault
+from daimon.core.selfhosted_models import ModelOffer
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.channel_changes import WORKSPACE_ID, list_changes
 from daimon.core.stores.domain import FeatureTarget, TenantBackendPolicy
@@ -262,12 +263,13 @@ async def test_a_provider_pin_that_is_gone_is_stale(
         )
 
 
-def _policy(tenant_id: uuid.UUID, *enabled: str) -> TenantBackendPolicy:
-    return TenantBackendPolicy(
+def _offer(tenant_id: uuid.UUID, *enabled: str) -> ModelOffer:
+    policy = TenantBackendPolicy(
         tenant_id=tenant_id,
         revision="1",
         enabled_backends=("anthropic", *enabled),  # type: ignore[arg-type]
     )
+    return ModelOffer(policy, None)
 
 
 async def test_a_channel_is_pinned_to_a_catalog_model_and_it_is_recorded(
@@ -275,14 +277,14 @@ async def test_a_channel_is_pinned_to_a_catalog_model_and_it_is_recorded(
 ) -> None:
     """A set pin is read back, recorded for the channel, and a stale read is refused."""
     actor = await _actor(db_session)
-    policy = _policy(actor.tenant_id, "openai")
+    offer = _offer(actor.tenant_id, "openai")
     pin = await set_provider_pin(
         db_session_factory,
         actor,
         platform="web",
         channel_id="c1",
         value="openai:gpt-6-astra",
-        policy=policy,
+        offer=offer,
         expected_local=None,
     )
     assert (pin.backend, pin.model) == ("openai", "gpt-6-astra"), (
@@ -302,7 +304,7 @@ async def test_a_channel_is_pinned_to_a_catalog_model_and_it_is_recorded(
             platform="web",
             channel_id="c1",
             value="openai:gpt-6-astra",
-            policy=policy,
+            offer=offer,
             expected_local=None,
         )
 
@@ -321,7 +323,7 @@ async def test_a_pin_needs_an_admin_an_allowed_provider_and_a_non_default_model(
             platform="web",
             channel_id="c1",
             value=value,
-            policy=_policy(actor.tenant_id, *enabled),
+            offer=_offer(actor.tenant_id, *enabled),
             expected_local=None,
         )
 

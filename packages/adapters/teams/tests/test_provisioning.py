@@ -51,6 +51,7 @@ async def _provision(
             defaults_root=Path("defaults"),
             deployment_default=DeploymentDefault(agent_name="daimon"),
             public_url=None,
+            door_names=frozenset(),
             entra_tenant_id=ENTRA_TENANT_ID,
             signup_credit=Decimal("0"),
             admin_ids=admins,

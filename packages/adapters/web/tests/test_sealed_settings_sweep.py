@@ -69,7 +69,6 @@ SWEPT: dict[str, object] = {
     "PATCH /api/agents/{agent_id}/draft": {"base_version": 1, "config": "AGENT_DOC"},
     "DELETE /api/agents/{agent_id}/draft": None,
     "POST /api/agents/{agent_id}/apply": {},
-    "PUT /api/agents/{agent_id}/helpers": {"helpers": []},
     "POST /api/agents/{agent_id}/skills": {"files": {"SKILL.md": "x"}},
     "PUT /api/agents/{agent_id}/mcp/{key}/token": {"token": "secret"},
     "DELETE /api/agents/{agent_id}/mcp/{key}/token": None,
@@ -116,10 +115,6 @@ _MANAGED = (
     "a seeded agent's managed refusal comes before the seal; the same handler reaches the seal "
     "for the custom agent in the same sweep"
 )
-_CANVAS = (
-    "a custom agent's helpers change on its canvas (PATCH draft, swept), so this route is 422 "
-    "for it before any seal check; the seeded agent in the same sweep reaches the seal"
-)
 
 #: Routes that refuse an outside admin in their own words, with the reason. The key is the
 #: route and whether the agent is a seeded one (None: either). Each is still a 403 or a 422 that
@@ -145,11 +140,6 @@ OTHER_REFUSAL: dict[tuple[str, bool | None], tuple[int, str, str]] = {
         403,
         "is managed by defaults",
         _MANAGED,
-    ),
-    ("PUT /api/agents/{agent_id}/helpers", False): (
-        422,
-        "Change this agent's helpers on its canvas, then apply.",
-        _CANVAS,
     ),
 }
 

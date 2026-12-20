@@ -38,6 +38,11 @@ from daimon.core.agent_reach import load_target_facts
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
 from daimon.core.errors import DaimonError
 from daimon.core.ma import update_agent_with_version_retry
+from daimon.core.mcp_connection_names import (
+    DOOR_CONNECTION_REFUSAL,
+    DoorConnectionRefused,
+    adds_or_repoints_door,
+)
 from daimon.core.mcp_server_url import same_mcp_url
 from daimon.core.mux_compat import update_agent
 from daimon.core.native_admins import AdminCaller, load_live_subject
@@ -261,6 +266,7 @@ async def attach_mcp_server_to_agent(
     agent_id: str,
     *,
     server_name: str,
+    door_names: frozenset[str],
     url: str,
     replace_allowed: bool,
     shares_token: bool = False,
@@ -279,8 +285,7 @@ async def attach_mcp_server_to_agent(
     ``update_agent_with_version_retry`` performs — callers at an adapter
     boundary decide how to surface it.
 
-    Callers are responsible for any policy gate (reserved-server rejection,
-    admin checks); a ``server_name`` holding ``/`` raises ``ValueError``
+    Callers are responsible for authorization; a ``server_name`` holding ``/`` raises ``ValueError``
     before any read. ``replace_allowed`` is the caller's `mcp_replace` decision:
     when it is False and the fresh agent already has ``server_name`` at another
     URL, raise `McpServerReplaceRefusedError` and write nothing. With
@@ -309,6 +314,12 @@ async def attach_mcp_server_to_agent(
         servers, tools = build_attached_spec(fresh, server_name=server_name, url=url)
         if before_update is not None:
             await before_update()
+        if door_names and adds_or_repoints_door(
+            ((s.name, s.url) for s in fresh.mcp_servers or ()),
+            ((s["name"], s["url"]) for s in servers),
+            door_names,
+        ):
+            raise DoorConnectionRefused(DOOR_CONNECTION_REFUSAL)
         return await update_agent(
             client,
             fresh.id,

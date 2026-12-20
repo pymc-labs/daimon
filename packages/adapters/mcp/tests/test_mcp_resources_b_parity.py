@@ -99,6 +99,13 @@ class SessionFactory:
     def begin(self) -> "SessionFactory":
         return self
 
+    async def scalar(self, *args: object, **kwargs: object) -> None:
+        """No stored row: an agent here has no backend revision of its own."""
+
+    async def scalars(self, *args: object, **kwargs: object) -> list[object]:
+        """No stored rows: the account has no agent chat conversations."""
+        return []
+
 
 def runtime(client: AsyncAnthropic) -> McpRuntime:
     return cast(
@@ -320,7 +327,7 @@ async def test_public_skill_version_count_keeps_partial_rows_and_sdk_stop_rules(
         created_at="2026-01-01T00:00:00Z",
         updated_at="2026-01-01T00:00:00Z",
     )
-    monkeypatch.setattr(skills, "find_skill_by_display_title", AsyncMock(return_value=skill))
+    monkeypatch.setattr(skills, "find_library_row", AsyncMock(return_value=skill))
     monkeypatch.setattr(skills, "_hidden", AsyncMock(return_value=False))
     replies: list[tuple[str, str, int, dict[str, Any]]] = [
         (

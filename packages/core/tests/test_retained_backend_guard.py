@@ -10,9 +10,11 @@ from daimon.core.anthropic_guard import anthropic_disabled, guard_selfhosted_cha
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.config import ThreadParticipationSettings
 from daimon.core.features.resolver import ResolvedFeature
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.participation_gates import ParticipationGates
+from daimon.core.scope import DeploymentDefault
 from daimon.core.scope_cascade import CascadeMode
-from daimon.core.stores import mux_state
+from daimon.core.stores import agent_backends, mux_state
 from daimon.core.thread_participation import (
     ClassifierMessage,
 )
@@ -135,3 +137,70 @@ async def test_participation_uses_retained_backend_before_history_and_classifier
     finally:
         await client.close()
     assert not anthropic_disabled()
+
+
+async def test_an_agent_on_a_self_hosted_model_is_guarded_before_its_first_reply(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """In a channel nobody pinned, a new thread of an agent whose own model is
+    self-hosted is judged without Anthropic: the guard reads the answering agent."""
+    tenant = await make_tenant(db_session, platform="slack")
+    account = await make_account(db_session, tenant=tenant)
+    await make_platform_principal(
+        db_session, platform="slack", external_id="caller", tenant=tenant, account=account
+    )
+    await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal(100))
+    await agent_backends.put_revision(
+        db_session,
+        tenant_id=tenant.id,
+        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_x"),
+        local=1,
+        backend="selfhosted",
+        digest="d",
+        previous_local=None,
+        agent_name="analyst",
+        preview_digest="d",
+    )
+    await db_session.commit()
+    default = DeploymentDefault(agent_name="analyst", environment_name="env")
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(500)
+
+    client = build_async_anthropic(
+        transport=httpx.MockTransport(handle), api_key="test", base_url="https://api.anthropic.com"
+    )
+    gates = ParticipationGates(
+        platform="slack",
+        settings=ThreadParticipationSettings(mode=CascadeMode.ON),
+        sessionmaker=db_session_factory,
+        anthropic=client,
+        bot_display_name="Daimon",
+        markup=Decimal(1),
+        deployment_default=default,
+    )
+    try:
+        async with guard_selfhosted_channel(
+            db_session_factory,
+            tenant_id=tenant.id,
+            platform="slack",
+            channel_id="channel",
+            thread_id="thread",
+            caller_id="caller",
+            default=default,
+        ) as disabled:
+            assert disabled, "the agent's own self-hosted model decides, not the empty thread"
+        await gates.should_respond(
+            tenant_id=tenant.id,
+            channel_id="channel",
+            thread_id="thread",
+            caller_id="caller",
+            candidates=[ClassifierMessage("person", "organic message", False)],
+            recent=AsyncMock(return_value=[]),
+            resolved=ResolvedFeature("participation", "on", "thread"),
+        )
+        assert requests == [], "the classifier never reaches Anthropic"
+    finally:
+        await client.close()

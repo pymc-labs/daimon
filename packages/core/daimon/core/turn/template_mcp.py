@@ -55,6 +55,12 @@ def host_builtins_allowed() -> bool:
     return flags is not None and flags.host_builtins
 
 
+def current_workflow_step() -> WorkflowExecution | None:
+    """The agent step this turn runs, so its credential names the run and lane grant."""
+    step = current_intake_execution.get()
+    return step if isinstance(step, WorkflowExecution) else None
+
+
 def unattended_turn() -> bool:
     """An unattended turn: its own minted credential says whether built-ins may run."""
     from daimon.core.turn.mutation_gate import unattended_execution
@@ -62,9 +68,10 @@ def unattended_turn() -> bool:
     return unattended_execution.get()
 
 
-def origin_read_only(admission: Admission) -> bool | None:
-    """The origin stamp a sealed or read-only turn's credential binds; None keeps it."""
-    return True if admission.memory_read_only or admission.source_sealed else None
+def origin_read_only(admission: Admission) -> bool:
+    """The memory posture a turn's credential stamps on its origin, as a Claude turn's grant
+    does (`turn.run`): read-only when sealed or read-only, else writable."""
+    return admission.memory_read_only or admission.source_sealed
 
 
 def template_mcp_kept(target: AgentSpec | None) -> bool:
@@ -168,8 +175,7 @@ class TemplateMCPCredential:
             except (OSError, ValueError):
                 await self.finalize()
                 raise ScopeViolation("mcp-credential", "invalid scoped MCP credential") from None
-        step = current_intake_execution.get()
-        step = step if isinstance(step, WorkflowExecution) else None
+        step = current_workflow_step()
         # A held credential lists only the held allowlist (`daimon.core.mcp_hold`).
         expected = self.catalogue if admission.hold is None else held_catalogue(self.catalogue)
         # A step's credential also lists its step tools by name (`search_transform`).
@@ -258,33 +264,30 @@ class TemplateMCPCredential:
         return token
 
     async def finalize(self) -> None:
-        """Revoke this turn's MCP credential, then read the revocation back."""
+        """Revoke this turn's MCP credential and close what the relay opened under it."""
         if self._minted is None:
             return
-        from daimon.core.stores.mcp_tokens import get_mcp_token, revoke_mcp_token
-
-        request = self._request
-        _, jti = self._minted
-        async with request.deps.sessionmaker.begin() as db:
-            await revoke_mcp_token(db, jti=jti, now=request.now())
-        async with request.deps.sessionmaker() as db:
-            row = await get_mcp_token(db, jti=jti)
-        if row is not None and row.revoked_at is None:
-            raise ScopeViolation("mcp-credential", "MCP credential revocation readback failed")
+        await end_turn_credential(self._request, self._minted[1])
         self._minted = None
-        await _close_github_router(request, jti)
 
 
-async def _close_github_router(request: ProviderPreparationRequest, jti: UUID) -> None:
-    """Close the GitHub router the relay opened for this credential, if any.
+async def end_turn_credential(request: ProviderPreparationRequest, jti: UUID) -> None:
+    """End a relayed turn's credential: revoke it, read that back, close its GitHub router.
 
-    The record closes first, so a failed GitHub revoke leaves only tokens that
-    nobody outside Daimon holds and that lapse within the hour.
+    The router record closes first, so a failed GitHub revoke leaves only tokens
+    that nobody outside Daimon holds and that lapse within the hour.
     """
     import httpx
     import structlog
     from daimon.core.github_turn_router import close_turn_router
+    from daimon.core.stores.mcp_tokens import get_mcp_token, revoke_mcp_token
 
+    async with request.deps.sessionmaker.begin() as db:
+        await revoke_mcp_token(db, jti=jti, now=request.now())
+    async with request.deps.sessionmaker() as db:
+        row = await get_mcp_token(db, jti=jti)
+    if row is not None and row.revoked_at is None:
+        raise ScopeViolation("mcp-credential", "MCP credential revocation readback failed")
     if request.deps.fernet is None:
         return
     try:
@@ -306,9 +309,9 @@ def lost_tools(agent: BetaManagedAgentsAgent, provider: Provider) -> tuple[str, 
     from anthropic.types.beta import BetaManagedAgentsMCPToolset
     from daimon.core.channel_backend import compatibility_missing, spec_compatibility_items
     from mux.contracts.config import DEFAULT_BACKEND
-    from mux.profiles import backend_selection, get_profile
+    from mux.profiles import backend_profile, get_profile
 
-    profile = get_profile(backend_selection(provider).profile)
+    profile = get_profile(backend_profile(provider))
     skills, mcps = spec_compatibility_items(agent)
     lost = [i.name for i in mcps if compatibility_missing(i, provider, profile)]
     if provider != DEFAULT_BACKEND:

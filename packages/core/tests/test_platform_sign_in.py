@@ -35,13 +35,13 @@ MICROSOFT = MicrosoftAccountsSettings(
 )
 
 
-def _discord_http(*, user: dict[str, str], guilds: list[tuple[str, str]]) -> httpx.AsyncClient:
+def _discord_http(*, user: dict[str, str], guilds: list[dict[str, object]]) -> httpx.AsyncClient:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.headers["Authorization"] == "Bearer upstream-tok", request.headers
         if request.url.path == "/api/v10/users/@me":
             return httpx.Response(200, json=user)
         if request.url.path == "/api/v10/users/@me/guilds":
-            return httpx.Response(200, json=[{"id": g, "name": n} for g, n in guilds])
+            return httpx.Response(200, json=guilds)
         return httpx.Response(404)
 
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
@@ -62,11 +62,18 @@ def _microsoft_tokens(**claims: object) -> MicrosoftTokens:
     )
 
 
-async def test_fetch_discord_workspaces_returns_user_and_guilds() -> None:
-    http = _discord_http(user={"id": "u1", "username": "j"}, guilds=[("g1", "PyMC"), ("g2", "B")])
+@pytest.mark.parametrize(
+    "guild",
+    [{"id": "19"}, {"id": "19", "name": None}, {"id": "19", "name": 42}],
+    ids=["omitted", "null", "number"],
+)
+async def test_fetch_discord_workspaces_returns_user_and_guilds(guild: dict[str, object]) -> None:
+    http = _discord_http(
+        user={"id": "u1", "username": "user-1"}, guilds=[guild, {"id": "20", "name": "Acme"}]
+    )
     user, guilds = await fetch_discord_workspaces(http, access_token="upstream-tok")
     assert user == "u1", f"got {user!r}"
-    assert guilds == [("g1", "PyMC"), ("g2", "B")], f"got {guilds!r}"
+    assert guilds == [("19", ""), ("20", "Acme")], f"got {guilds!r}"
 
 
 async def test_fetch_discord_user_reads_every_page_of_guilds() -> None:
@@ -92,18 +99,30 @@ async def test_fetch_discord_user_prefers_the_display_name() -> None:
     assert user.name == "Jo", f"the display name beats the username, got {user.name!r}"
 
 
-async def test_slack_exchange_lifts_the_user_grant() -> None:
+@pytest.mark.parametrize(
+    ("team", "expected_name"),
+    [
+        ({"id": "T19", "name": "Acme"}, "Acme"),
+        ({"id": "T19"}, None),
+        ({"id": "T19", "name": None}, None),
+        ({"id": "T19", "name": 42}, None),
+    ],
+    ids=["named", "omitted", "null", "number"],
+)
+async def test_slack_exchange_lifts_the_user_grant(
+    team: dict[str, object], expected_name: str | None
+) -> None:
     http = _slack_http(
         {
             "ok": True,
-            "team": {"id": "T1", "name": "Acme"},
+            "team": team,
             "authed_user": {"id": "U1", "access_token": "xoxp-user", "scope": "users:read"},
         }
     )
     grant = await exchange_slack_user_code(
         http, client_id="c", client_secret="s", code="code", redirect_uri="https://r.example"
     )
-    assert (grant.team_id, grant.team_name, grant.user_id) == ("T1", "Acme", "U1"), grant
+    assert (grant.team_id, grant.team_name, grant.user_id) == ("T19", expected_name, "U1"), grant
     assert grant.access_token == "xoxp-user" and grant.expires_in is None, grant
 
 

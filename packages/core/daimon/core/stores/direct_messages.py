@@ -16,7 +16,7 @@ from daimon.core._models import (
     ThreadAgentBinding,
 )
 from daimon.core.errors import DaimonError, UserFacingError
-from daimon.core.session_fence_retry import FenceUnavailable, try_fence
+from daimon.core.session_fence_retry import FenceUnavailable, try_fence_or_busy
 from daimon.core.stores.thread_sessions import retire_dm_scope
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import delete, func, select, text, union
@@ -197,7 +197,7 @@ async def start_conversation(session: AsyncSession, *, conversation: DirectMessa
     )
     if row is not None and row.claimed_at is not None:
         try:
-            await try_fence(
+            await try_fence_or_busy(
                 session, owner_dm_fence(row.platform, row.external_user_id), schema_scoped=True
             )
         except FenceUnavailable:

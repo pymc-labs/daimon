@@ -37,6 +37,8 @@ REMOVED_FIELDS: Final[Mapping[str, frozenset[str]]] = {
         {"writers_none_notice", "unmentioned_reply_hint", "tenant_cap_waiting_card"}
     ),
     "artifacts": frozenset({"embed_images"}),
+    "selfhosted": frozenset({"admission_enabled", "harness_auth_bindings"}),
+    "billing": frozenset({"selfhosted"}),
 }
 """Fields dropped from a settings block, by block name.
 
@@ -44,6 +46,15 @@ Listed even for a block that would ignore extras, so each one is logged at boot 
 vanishing without a trace.
 """
 
+
+_REMOVED_HINTS: Final[Mapping[str, str]] = dict.fromkeys(
+    (
+        "DAIMON_SELFHOSTED__ADMISSION_ENABLED",
+        "DAIMON_SELFHOSTED__HARNESS_AUTH_BINDINGS",
+        "DAIMON_BILLING__SELFHOSTED",
+    ),
+    "Run `daimon selfhosted init` for each team; prices come from the harness now.",
+)
 
 REMOVED_SERVER_FIELDS: Final[frozenset[str]] = frozenset(
     {"routine_claims", "wake_claims", "dm_routine_claims", "agent_chat_claims"}
@@ -94,9 +105,9 @@ def without_removed_fields(values: Mapping[str, object]) -> dict[str, object]:
             continue
         fields = cast("dict[str, object]", found)
         for name in sorted(names.intersection(key.lower() for key in fields)):
-            log.warning(
-                "settings.removed_variable_ignored", variable=f"DAIMON_{block}__{name}".upper()
-            )
+            variable = f"DAIMON_{block}__{name}".upper()
+            hint = {"hint": _REMOVED_HINTS[variable]} if variable in _REMOVED_HINTS else {}
+            log.warning("settings.removed_variable_ignored", variable=variable, **hint)
         cleaned[block] = {key: v for key, v in fields.items() if key.lower() not in names}
     return cleaned
 
@@ -113,6 +124,9 @@ def without_removed_server_fields(servers: object) -> object:
         entry: object = raw
         if isinstance(raw, dict):
             fields = cast("dict[str, object]", raw)
+            if "door" in fields:
+                kept.append(entry)
+                continue
             if names := sorted(REMOVED_SERVER_FIELDS.intersection(fields)):
                 found[str(fields.get("name"))] = names
                 entry = {key: v for key, v in fields.items() if key not in REMOVED_SERVER_FIELDS}

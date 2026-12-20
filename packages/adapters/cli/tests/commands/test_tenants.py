@@ -652,6 +652,28 @@ async def test_access_policy_set_clear_returns_the_tenant_to_open(
 
 
 @pytest.mark.asyncio
+async def test_clear_drops_the_selfhosted_model_allowlist_only_when_asked(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    stub_anthropic: AsyncAnthropic,
+) -> None:
+    from daimon.core.stores.access_policy import selfhosted_allowlist, set_selfhosted_models
+
+    rt = build_cli_runtime(db_session_factory, anthropic=stub_anthropic, settings=_FakeSettings())
+    tenant = await provision_tenant(db_session_factory, platform="discord", workspace_id="guild-sh")
+    async with db_session_factory() as session, session.begin():
+        await set_selfhosted_models(session, tenant_id=tenant.tenant_id, patterns=("qwen-*",))
+    args = {"rt": rt, "platform": "discord", "external_id": "guild-sh", "clear": True}
+
+    with pytest.raises(typer.BadParameter, match=r"allowlist \(qwen-\*\) and allow every model"):
+        await tenants_access_policy_set(**args, console=_make_console())  # type: ignore[arg-type]
+    async with db_session_factory() as session:
+        assert await selfhosted_allowlist(session, tenant_id=tenant.tenant_id) == ("qwen-*",)
+    await tenants_access_policy_set(**args, console=_make_console(), drop_selfhosted_models=True)  # type: ignore[arg-type]
+    async with db_session_factory() as session:
+        assert await selfhosted_allowlist(session, tenant_id=tenant.tenant_id) is None
+
+
+@pytest.mark.asyncio
 async def test_clear_drops_agent_rules_only_when_asked_and_says_so(
     db_session_factory: async_sessionmaker[AsyncSession],
     stub_anthropic: AsyncAnthropic,
@@ -792,6 +814,7 @@ def test_access_policy_set_is_registered_with_its_flags() -> None:
         "--no-invoker-admin-bypass",
         "--invoker",
         "--drop-agent-rules",
+        "--drop-selfhosted-models",
         "--clear",
     }, flags
 

@@ -43,7 +43,7 @@ from daimon.core.handoff_context import (
     render_lost_workspace_framing,
     render_previous_session,
     select_recent_turns,
-    supports_system_message,
+    takes_system_message,
 )
 from daimon.core.legacy_workspace import with_legacy_fallback
 from daimon.core.ma_identity import derive_agent_uuid
@@ -53,7 +53,8 @@ from daimon.core.mcp_tool_annotations import (
     session_relay_token,
     tenant_relay_catalogues,
 )
-from daimon.core.media.video import MediaBlockParam, VideoAttachment, with_native_videos
+from daimon.core.media.files import WorkspaceFile
+from daimon.core.media.video import MediaBlockParam, VideoAttachment, turn_media
 from daimon.core.model_presets import model_choice_id
 from daimon.core.monitoring import (
     KeptQuestion,
@@ -95,12 +96,14 @@ from daimon.core.stores.thread_sessions import (
     mark_dead,
     transfer_active_turn,
 )
-from daimon.core.stores.turn_origins import bind_origin_session
+from daimon.core.stores.turn_origins import bind_origin_session, revoke_origin_read_stamp
 from daimon.core.thread_models import MODEL_FALLBACK_NOTICE
 from daimon.core.tool_safety import daimon_endpoint, trusted_servers_for
+from daimon.core.turn import steering
 from daimon.core.turn.admission import (
     Admission,
     decide_before_send,
+    is_direct_mention_admission,
     reauthorize,
     refresh_approval_gate,
     require_current_spend,
@@ -128,9 +131,12 @@ from daimon.core.turn.ceiling import (
 )
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.driver import (
+    CLEANUP_BUDGET_S,
+    READ_BINDING_OWNER,
     SEND_ATTEMPTED,
     SEND_CLAIM,
     SendClaim,
+    cancel_and_drain,
     run_turn,
     unattended_sends,
 )
@@ -154,6 +160,7 @@ from daimon.core.turn.output import (
 from daimon.core.turn.persistence import BindingSuperseded, LeaseWait, TurnPersistence
 from daimon.core.turn.posture import (
     Billed,
+    BillingExempt,
     BillingPosture,
     PolicyApproval,
     ToolConfirmation,
@@ -176,6 +183,7 @@ from daimon.core.turn.provider_actions import (
     ProviderActionRequester,
 )
 from daimon.core.turn.state import TurnState, extract_final_response
+from daimon.core.turn.template_mcp import origin_read_only
 from daimon.core.turn.termination import TerminationReason, termination_reason
 from daimon.core.turn.unattended import (
     dm_routine_sandbox,
@@ -183,10 +191,10 @@ from daimon.core.turn.unattended import (
     grant_owner_check,
     is_provider_turn,
     native_owner_gate,
+    provider_origin,
     refuse_ungated_confirmation,
     require_native_unattended_capabilities,
     session_gate,
-    unattended_provider_origin,
 )
 from daimon.core.turn.unattended_capabilities import (
     ServerTool,
@@ -200,10 +208,18 @@ from daimon.core.turn.unattended_capabilities import (
     send_capabilities,
     unattended_entry_point,
 )
-from daimon.core.turn.web_search_sources import claude_searches, native_searches, sources_prefix
+from daimon.core.turn.web_search_sources import (
+    claude_searches,
+    native_searches,
+    search_off_block,
+    selfhosted_searches,
+    sources_block,
+    sources_prefix,
+)
 from daimon.core.turn_origin import ExecutionFlags, current_origin_id, execution_origin
 from daimon.core.usage_billing import ObservationBilled, ObservationRecorder
 from daimon.core.usage_sweep import SETTLE_BUDGET_S, settle_session
+from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.events import Event
 from mux.contracts.ids import ResourceRef, Scope
 from mux.contracts.ports import ManagedAgents
@@ -214,6 +230,7 @@ from mux.profiles import MANAGED_AGENTS, get_profile
 from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
 from mux.state.lease import Lease
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 _JOB_ALLOWLIST = frozenset({ServerTool("daimon-mcp", "get_long_job")})
 
@@ -231,7 +248,16 @@ class _ProviderActionKwargs(TypedDict, total=False):
 
 
 def prepared_billing(prepared: PreparedTurn, *, tenant_id: uuid.UUID) -> BillingPosture:
-    """Choose the native recorder only for a proved foreign prepared session."""
+    """Choose the native recorder only for a proved foreign prepared session; a turn
+    admitted as no person's (`Admission.billing_exempt`) is proved the same, then exempt."""
+    posture = _proved_billing(prepared, tenant_id=tenant_id)
+    exempt = prepared.admission.billing_exempt
+    if exempt is None:
+        return posture
+    return BillingExempt(reason=exempt, observe=prepared.observe_unbilled)
+
+
+def _proved_billing(prepared: PreparedTurn, *, tenant_id: uuid.UUID) -> BillingPosture:
     revision = prepared.admission.backend_revision
     profile = revision.profile if revision is not None else "anthropic.managed_agents"
     ref = prepared.session_ref
@@ -647,18 +673,57 @@ async def _replay_previous_session(
     return render_previous_session(turns, from_agent_name=from_agent_name)
 
 
-def _web_search_sources(prepared: PreparedTurn) -> str:
-    """The sources rule when this turn's provider tools include web search."""
+def _unattended_entry(
+    origin: TurnContext,
+    *,
+    watch_row: TaskContinuationRow | None,
+    job_row: TaskContinuationRow | None,
+) -> UnattendedEntryPoint:
+    """The entry point an unattended provider turn runs under, whose policy sets its built-ins."""
+    if job_row is not None:
+        return "wake"
+    return "watch" if watch_row is not None else unattended_entry_point(origin)
+
+
+def _mounted_connectors(prepared: PreparedTurn) -> frozenset[str] | None:
+    """The agent's connectors this reply mounts under Daimon's sign-in, by name; None on
+    Claude, which mounts them all. Read off the mount itself (`relayed_connectors`, the
+    harness's `TurnTools.relayed`), so the connector switch decides both alike."""
+    from daimon.core.turn.selfhosted_host import SelfHostedHostRuntime
+
+    if isinstance(prepared.runtime, SelfHostedHostRuntime):
+        return prepared.runtime.relayed
+    revision = prepared.admission.backend_revision
+    if revision is None or revision.backend == DEFAULT_BACKEND:
+        return None
     native = prepared._native_spec  # pyright: ignore[reportPrivateUsage]
-    on = (
-        native_searches(native)
-        if native is not None
-        else claude_searches(
-            [tool.model_dump(mode="json") for tool in prepared.admission.agent.tools],
-            prepared.admission.toolset,
-        )
+    servers = native.mcp_servers if native is not None else None
+    return frozenset(server.name for server in servers or ())
+
+
+def _web_search_sources(prepared: PreparedTurn, *, unattended: bool, builtins: bool) -> str:
+    """The sources rule when this turn's provider tools include web search.
+
+    `builtins`: an unattended turn's entry point keeps built-ins on (`_unattended_entry`).
+    """
+    from daimon.core.turn.selfhosted_host import SelfHostedHostRuntime
+
+    native = prepared._native_spec  # pyright: ignore[reportPrivateUsage]
+    wanted = claude_searches(
+        [tool.model_dump(mode="json") for tool in prepared.admission.agent.tools],
+        prepared.admission.toolset,
     )
-    return sources_prefix(on=on)
+    if isinstance(prepared.runtime, SelfHostedHostRuntime):
+        # What the reply's request carries, not what the agent's tools alone say; an agent
+        # that wants search and gets none is told why.
+        if not wanted:
+            return ""
+        if not prepared.runtime.web_search:
+            return search_off_block("model")
+        if not selfhosted_searches(asked=True, unattended=unattended, builtins=builtins):
+            return search_off_block("unattended")
+        return sources_block()
+    return sources_prefix(on=native_searches(native) if native is not None else wanted)
 
 
 def _install_audience_gate(
@@ -1372,6 +1437,7 @@ async def run_prepared_turn(
     context_message_text: str | None = None,
     image_blocks: Sequence[BetaManagedAgentsImageBlockParam] | None = None,
     video_attachments: Sequence[VideoAttachment] = (),
+    workspace_files: Sequence[WorkspaceFile] = (),
     render_interval_s: float = 2.0,
     deadline: datetime | None = None,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
@@ -1387,6 +1453,9 @@ async def run_prepared_turn(
     request_text: str | None = None,
     request_ref: str | None = None,
     continues: TaskContinuationRow | None = None,
+    steerable: bool = False,
+    direct_mention_message_id: str | None = None,
+    mention_check: Callable[[], bool] | None = None,
 ) -> RunOutcome:
     """Drive an admitted turn, including unattended wakes.
 
@@ -1396,6 +1465,8 @@ async def run_prepared_turn(
     `request_ref` is the platform's id for the person's message, kept with it
     when the agent is monitored. `continues` is the queued work this turn carries
     on: its answer is kept with the question that was open when it was queued.
+    `steerable` lets an unattended turn whose caller offers messages to it (an agent
+    chat's) take them, as a person's chat reply does.
     """
     # Imported here: `daimon.core.helpers` runs helper turns through this module.
     from daimon.core.helpers import serve_helpers
@@ -1498,12 +1569,39 @@ async def run_prepared_turn(
         if revision is not None
         else observation.model_by_session.get(prepared.ma_session_id),
     )
+    # A person waits on a chat reply: what they send meanwhile may be steered into it.
+    reply = (
+        steering.bind(
+            external_user_id,
+            prepared.ma_session_id,
+            profile=profile,
+            model_input=prepared.model_input,
+        )
+        if steerable
+        or (
+            origin in _CHAT_RENDERED_ORIGINS
+            and attended is not False
+            and watch_row is None
+            and job_row is None
+        )
+        else None
+    )
+    # Only this turn may open its reply; a turn it starts sees none.
+    steering_token = steering.current.set(reply)
     try:
-        # Videos ride as native blocks only where the profile watches them; elsewhere the
-        # link already in the message is all the agent gets (`daimon.core.media.video`).
-        # Read inside the `try`, so a cancelled or stalled read still runs the cleanup.
-        user_message, media = await with_native_videos(
-            profile, user_message, image_blocks, video_attachments
+        # Videos ride as native blocks only where the profile and the admitted model watch
+        # them; elsewhere the link already in the message is all the agent gets
+        # (`daimon.core.media.video`). Read inside the `try`, so a cancelled or stalled read
+        # still runs the cleanup.
+        # A self-hosted agent gets files as bytes for its workspace: those that came with the
+        # message, and a moved conversation's own (`daimon.core.media.files`).
+        user_message, media = await turn_media(
+            profile,
+            user_message,
+            image_blocks,
+            video_attachments,
+            [*prepared.continuity.files, *workspace_files],
+            prepared.model_input,
         )
         with observation.activate(), deps.running_turns.track():
             async with serve_helpers(
@@ -1543,6 +1641,8 @@ async def run_prepared_turn(
                     watch_row=watch_row,
                     job_row=job_row,
                     request_text=request_text,
+                    direct_mention_message_id=direct_mention_message_id,
+                    mention_check=mention_check,
                 )
     except BaseException as exc:
         observation.finish(error=exc)
@@ -1576,21 +1676,26 @@ async def run_prepared_turn(
         try:
             SEND_ATTEMPTED.reset(marking)
             SEND_CLAIM.reset(claiming)
-            finalize = prepared._finalize  # pyright: ignore[reportPrivateUsage]
-            if finalize is not None:
-                # Credential revocation must survive a second cancel of this task:
-                # the shielded call keeps running even if this wait is cancelled.
-                pending = asyncio.ensure_future(finalize())
-                _PENDING_FINALIZERS.add(pending)
-                pending.add_done_callback(_finalizer_done)
-                try:
-                    await asyncio.wait_for(asyncio.shield(pending), timeout=_FINALIZE_TIMEOUT_S)
-                except TimeoutError:
-                    log.warning("turn.finalize_timeout", timeout_s=_FINALIZE_TIMEOUT_S)
+            try:
+                # Before cleanup, while the backend still answers for what it was offered.
+                await steering.settle(reply)
+            finally:
+                finalize = prepared._finalize  # pyright: ignore[reportPrivateUsage]
+                if finalize is not None:
+                    # Credential revocation must survive a second cancel of this task:
+                    # the shielded call keeps running even if this wait is cancelled.
+                    pending = asyncio.ensure_future(finalize())
+                    _PENDING_FINALIZERS.add(pending)
+                    pending.add_done_callback(_finalizer_done)
+                    try:
+                        await asyncio.wait_for(asyncio.shield(pending), timeout=_FINALIZE_TIMEOUT_S)
+                    except TimeoutError:
+                        log.warning("turn.finalize_timeout", timeout_s=_FINALIZE_TIMEOUT_S)
         finally:
             # Even when a second cancel or the finalizer itself raises: a caller
             # that carries on in this task must not inherit this turn's fields.
             structlog.contextvars.reset_contextvars(**bound)
+            steering.current.reset(steering_token)
     observation.session_id = result.ma_session_id
     observation.finish(state=result.state, recovered=result.recovered)
     if kept_question is not None:
@@ -1761,6 +1866,8 @@ async def run_prepared_turn_impl(
     watch_row: TaskContinuationRow | None = None,
     job_row: TaskContinuationRow | None = None,
     request_text: str | None = None,
+    direct_mention_message_id: str | None = None,
+    mention_check: Callable[[], bool] | None = None,
 ) -> RunOutcome:
     """Run one turn against `prepared`'s session; on a dead-session (404)
     signature, recover exactly once: mark the stale mapping dead, create a
@@ -1834,6 +1941,16 @@ async def run_prepared_turn_impl(
         watch_row.reason not in ("watch_fired", "watch_report") or attended is not False
     ):
         raise ValueError("Watch turns must be explicitly unattended")
+    from daimon.core.turn.selfhosted_host import SelfHostedHostRuntime
+
+    if (
+        (watch_row is not None or job_row is not None)
+        and isinstance(prepared.runtime, SelfHostedHostRuntime)
+        and not prepared.runtime.read_only
+    ):
+        # A report's or job wake's harness runs no built-in and pauses every server tool for
+        # the posture below (`_prepare_selfhosted`); one prepared otherwise never runs.
+        raise AdmissionDenied(reason="backend_unsupported")
     effective_deadline = deadline if deadline is not None else turn_deadline(now=now())
     unattended = unattended_invocation(origin, attended)
     # Tracks the session/mapping id (and whether recovery has taken over) the
@@ -1869,7 +1986,13 @@ async def run_prepared_turn_impl(
     )
     if (observation := current_outcome.get()) is not None:
         observation.tool_server_names = prepared.admission.shown("tool_server_names", platform)
-    sources = _web_search_sources(prepared)
+    entry = _unattended_entry(origin, watch_row=watch_row, job_row=job_row)
+    entry_policy = capability_policy(
+        entry, routine_sandbox_tools=prepared.admission.routine_sandbox_tools
+    )
+    sources = _web_search_sources(
+        prepared, unattended=unattended, builtins=entry_policy.allow_builtins
+    )
     memory_state = await _repo_memory_state(
         deps,
         prepared,
@@ -1904,8 +2027,6 @@ async def run_prepared_turn_impl(
         if not admission.feature_on("context_provider"):
             return None
         revision = admission.backend_revision
-        if revision is not None and revision.profile != MANAGED_AGENTS.profile_id:
-            return None
         grant = admission.grant
         # No fabricated placement from message text or budget attribution.
         if grant is None or grant.tenant_id != tenant_id:
@@ -1932,7 +2053,10 @@ async def run_prepared_turn_impl(
                 message_text=(context_message_text or "") if platform == "discord" else "",
             ),
             load_context_config,
-            system_message_supported=supports_system_message(model_id or admission.agent.model.id),
+            system_message_supported=takes_system_message(
+                revision.profile if revision is not None else MANAGED_AGENTS.profile_id,
+                model_id or admission.agent.model.id,
+            ),
         )
 
     async def authorize_watch(admission: Admission, session_id: str) -> None:
@@ -2004,6 +2128,7 @@ async def run_prepared_turn_impl(
                 recheck=lambda: decide_before_send(deps, admission, attended=not unattended)(),
             ),
             cancel=attempt_cancel,
+            mounted=_mounted_connectors(prepared),
         )
         briefing_cell[:] = [(admission, text)]
         return text
@@ -2016,6 +2141,7 @@ async def run_prepared_turn_impl(
         session_ref: ResourceRef | None = None,
         *,
         attempt_cancel: asyncio.Event = cancel,
+        allow_read_stamp: bool = True,
         confirmation: ToolConfirmation,
         backend: ManagedAgents | None = None,
         scope: Scope | None = None,
@@ -2036,8 +2162,67 @@ async def run_prepared_turn_impl(
                 if origin_id is None:
                     yield
                     return
-                try:
+                stamped_binding: tuple[str, str, int] | None = None
+                cleanup_started = False
+                watcher: asyncio.Task[None] | None = None
+
+                async def clear_binding(db: AsyncSession) -> None:
+                    assert origin_id is not None
+                    await bind_origin_session(
+                        db,
+                        origin_id=origin_id,
+                        chat_session_id=None,
+                        expected_binding=stamped_binding,
+                    )
+
+                async def unbind() -> None:
                     async with deps.sessionmaker.begin() as db:
+                        await clear_binding(db)
+
+                async def revoke_reads() -> None:
+                    assert origin_id is not None
+                    assert stamped_binding is not None
+                    async with deps.sessionmaker.begin() as db:
+                        await revoke_origin_read_stamp(
+                            db,
+                            origin_id=origin_id,
+                            expected_binding=stamped_binding,
+                        )
+
+                async def finalize_stamped_binding(
+                    operation: Coroutine[object, object, None],
+                ) -> None:
+                    pending = asyncio.create_task(operation, name="turn.read_binding_clear")
+                    _PENDING_FINALIZERS.add(pending)
+                    pending.add_done_callback(_finalizer_done)
+                    done, _ = await asyncio.wait({pending}, timeout=CLEANUP_BUDGET_S / 3)
+                    if not done:
+                        pending.cancel()
+                        log.error("turn.read_binding_cleanup_timed_out")
+
+                def start_early_revoke() -> None:
+                    # The watcher can retire while this supervisor waits on the database.
+                    pending = asyncio.create_task(
+                        finalize_stamped_binding(revoke_reads()),
+                        name="turn.read_binding_stop",
+                    )
+                    _PENDING_FINALIZERS.add(pending)
+                    pending.add_done_callback(_finalizer_done)
+
+                async def watch_stop() -> None:
+                    await attempt_cancel.wait()
+                    start_early_revoke()
+
+                async def finish_stamped_binding() -> None:
+                    if watcher is not None:
+                        await asyncio.gather(watcher, return_exceptions=True)
+                    # The early revoke keeps the execution grant. Always clear
+                    # our binding in a separate transaction, even if it failed.
+                    await finalize_stamped_binding(unbind())
+
+                try:
+                    async with contextlib.AsyncExitStack() as transaction:
+                        db = await transaction.enter_async_context(deps.sessionmaker.begin())
                         mapping = (
                             await get_thread_session_by_id(db, id=mapping_id)
                             if mapping_id is not None
@@ -2061,7 +2246,28 @@ async def run_prepared_turn_impl(
                             and prepared.session_ref.account_id == str(admission.account_id)
                         ):
                             grant = prepared.native_chat_session_id
-                        await bind_origin_session(
+                        human = admission.grant is not None and admission.grant.human_invocation
+                        expected_message_id = (
+                            direct_mention_message_id
+                            if direct_mention_message_id is not None
+                            and allow_read_stamp
+                            and not unattended
+                            and mapping is not None
+                            and mapping.status == "live"
+                            and mapping.platform == "discord"
+                            and mapping.thread_id == thread_id
+                            and lease is not None
+                            and lease.slot.thread.channel.channel_id == (mapping.channel_id or "")
+                            and not attempt_cancel.is_set()
+                            and not cancel.is_set()
+                            and admission.grant is not None
+                            and external_user_id
+                            and external_user_id.strip()
+                            and admission.grant.subject.platform_user_id == external_user_id
+                            and is_direct_mention_admission(admission, thread_id=thread_id)
+                            else None
+                        )
+                        stamped_binding = await bind_origin_session(
                             db,
                             origin_id=origin_id,
                             chat_session_id=grant,
@@ -2069,42 +2275,79 @@ async def run_prepared_turn_impl(
                                 admission.memory_read_only or admission.source_sealed
                             ),
                             attended=not unattended,
-                            human_invocation=admission.grant is not None
-                            and admission.grant.human_invocation,
-                            lease=lease,
+                            human_invocation=human,
+                            lease=lease if grant is not None else None,
+                            direct_mention_message_id=expected_message_id,
+                            direct_mention_user_id=(
+                                external_user_id if expected_message_id is not None else None
+                            ),
+                            mention_check=mention_check,
                         )
-                    yield
-                finally:
-                    # Clear only this origin. If its lease was lost and a successor
-                    # already bound the grant, never revoke the successor's authority.
-                    async def unbind() -> None:
-                        assert origin_id is not None
-                        async with deps.sessionmaker.begin() as db:
-                            await bind_origin_session(db, origin_id=origin_id, chat_session_id=None)
+                        if stamped_binding is not None and (
+                            attempt_cancel.is_set() or cancel.is_set()
+                        ):
+                            # The bounded task owns the transaction through commit or rollback.
+                            stopping_transaction = transaction.pop_all()
 
-                    await complete(unbind())
+                            async def clear_before_commit() -> None:
+                                async with stopping_transaction:
+                                    await clear_binding(db)
+
+                            cleanup_started = True
+                            await complete(finalize_stamped_binding(clear_before_commit()))
+                    if stamped_binding is None or cleanup_started:
+                        yield
+                    else:
+                        token = READ_BINDING_OWNER.set(flags)
+                        try:
+                            if attempt_cancel.is_set() or cancel.is_set():
+                                start_early_revoke()
+                            else:
+                                watcher = asyncio.create_task(
+                                    watch_stop(), name="turn.read_binding_stop_watch"
+                                )
+                            yield
+                        finally:
+                            READ_BINDING_OWNER.reset(token)
+                            if watcher is not None:
+                                watcher.cancel()
+                finally:
+                    if not cleanup_started:
+                        await complete(
+                            unbind() if stamped_binding is None else finish_stamped_binding()
+                        )
 
         # Preparation/queueing cannot borrow an ambient parent execution.
         with execution_origin(None):
             posture = confirmation
             async with contextlib.AsyncExitStack() as stack:
-                if origin_id is None and unattended and is_provider_turn(admission):
-                    # MCP reads `origin.attended` for every gated call: give this
-                    # provider turn an unattended origin of its own.
+                if (
+                    origin_id is None
+                    and (unattended or origin_read_only(admission))
+                    and is_provider_turn(admission)
+                ):
+                    # MCP reads `origin.attended` for every gated call, and a sealed or
+                    # read-only turn's credential binds to its origin: give such a provider
+                    # turn its caller registered none for (a wizard's submit) one of its own:
+                    # OpenAI and Gemini replies too, whose credential binds the same way.
                     origin_id = (
                         await stack.enter_async_context(
-                            unattended_provider_origin(
+                            provider_origin(
                                 deps.sessionmaker,
                                 admission,
                                 tenant_id=tenant_id,
                                 platform=platform,
                                 thread_id=thread_id,
+                                attended=not unattended,
                             )
                         )
                     ).id
                 if unattended:
                     revision = admission.backend_revision
                     managed = revision is None or revision.profile == MANAGED_AGENTS.profile_id
+                    selfhosted = (
+                        revision is not None and revision.profile == SELFHOSTED_LOOP.profile_id
+                    )
                     gateable = managed
                     read_session: Callable[[], Awaitable[BetaManagedAgentsSession]] | None = None
                     injected = backend or deps.backend
@@ -2135,7 +2378,10 @@ async def run_prepared_turn_impl(
 
                                 read_session = read_injected_session
 
-                    if (managed or watch_row is not None or job_row is not None) and not gateable:
+                    if (
+                        managed
+                        or ((job_row is not None or watch_row is not None) and not selfhosted)
+                    ) and not gateable:
                         # An unreadable unattended session cannot be constrained.
                         raise AdmissionDenied(reason="backend_unsupported")
                     if (
@@ -2240,23 +2486,15 @@ async def run_prepared_turn_impl(
                             gate = _fenced_wake_gate
                         stack.enter_context(unattended_sends(gate))
                     else:
-                        # Selfhosted pauses every declared tool at the host boundary,
-                        # including automatic tools when unattended. Keep the composed
+                        native_entry, native_policy = entry, entry_policy
+                        host_builtins[0] = native_policy.allow_builtins
+                        owner_gate = native_owner_gate(deps, admission, tenant_id)
+                        # Selfhosted pauses every server tool at the host boundary when
+                        # unattended (`ConfiguredTransport`) and denies built-ins
+                        # `host_builtins` leaves off (`_builtins_allowed`). Keep the composed
                         # read/write and sandbox decider for those inspected actions.
-                        if revision is None or revision.profile != SELFHOSTED_LOOP.profile_id:
+                        if not selfhosted:
                             posture = PolicyApproval(decide=refuse_ungated_confirmation)
-                            native_entry: UnattendedEntryPoint = (
-                                "long_job"
-                                if job_row is not None
-                                else "watch"
-                                if watch_row is not None
-                                else unattended_entry_point(origin)
-                            )
-                            native_policy = capability_policy(
-                                native_entry,
-                                routine_sandbox_tools=prepared.admission.routine_sandbox_tools,
-                            )
-                            host_builtins[0] = native_policy.allow_builtins
                             native_profile = revision.profile if revision is not None else "unknown"
                             native_gated = deps.settings is not None and deployment_on(
                                 deps.settings, "host_call_gate", platform
@@ -2272,16 +2510,19 @@ async def run_prepared_turn_impl(
 
                             native_check()
 
-                            owner_gate = native_owner_gate(deps, admission, tenant_id)
-
                             async def native_gate() -> None:
                                 native_check()
                                 if native_entry != "mcp_chat":
                                     await owner_gate()
 
                             stack.enter_context(unattended_sends(native_gate))
+                        elif watch_row is None:
+                            stack.enter_context(unattended_sends(owner_gate))
                         else:
-                            stack.enter_context(unattended_sends(None))
+                            # A report rechecks its watch before every send, as on Managed Agents.
+                            stack.enter_context(
+                                unattended_sends(lambda: authorize_watch(admission, session_id))
+                            )
                 persistence = await prepared_persistence(
                     deps,
                     admission,
@@ -2781,11 +3022,19 @@ async def run_prepared_turn_impl(
             )
             notice_claiming = SEND_CLAIM.set(notice_claim) if notice_claim is not None else None
             try:
+                sent = SEND_ATTEMPTED.get()
                 async with persisted(
                     recovery.admission or prepared.admission,
                     new_session_id,
                     new_mapping_id,
                     attempt_cancel=fresh_cancel,
+                    allow_read_stamp=(
+                        superseded is not None
+                        and recovery.adopted
+                        and recovery.admission is not None
+                        and sent is not None
+                        and not sent
+                    ),
                     confirmation=tool_confirmation,
                 ) as recovery_confirmation:
                     reseeded_message = _frame_user_message(
@@ -2859,10 +3108,7 @@ async def run_prepared_turn_impl(
             finally:
                 if notice_claiming is not None:
                     SEND_CLAIM.reset(notice_claiming)
-                if not mirror_task.done():
-                    mirror_task.cancel()
-                    with contextlib.suppress(BaseException):
-                        await mirror_task
+                await cancel_and_drain(mirror_task)
         except Exception as exc:
             if (observation := current_outcome.get()) is not None:
                 observation.finish(error=exc, reason=TerminationReason.RECOVERY_FAILED)

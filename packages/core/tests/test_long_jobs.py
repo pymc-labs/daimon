@@ -18,7 +18,7 @@ from daimon.core.config import DatabaseSettings, LongJobsSettings, Settings
 from daimon.core.errors import StoreError
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.long_job_models import LongJob, LongJobManifest, LongJobPolicy
-from daimon.core.long_jobs import LongJobExecutor, WorkerVanished, require_admission
+from daimon.core.long_jobs import LongJobExecutor, WorkerEnded, WorkerVanished, require_admission
 from daimon.core.long_jobs_ma import worker_prompt
 from daimon.core.stores import long_jobs as store
 from daimon.core.stores.domain import FeatureTarget
@@ -393,7 +393,6 @@ async def test_finish_cas_publishes_one_unattended_wake(db_engine, db_clean):
                     state="succeeded",
                     now=NOW,
                     manifest=LongJobManifest(exit_code=0, summary="done"),
-                    cost=Decimal("0.11"),
                 )
                 is expected
             )
@@ -406,7 +405,6 @@ async def test_finish_cas_publishes_one_unattended_wake(db_engine, db_clean):
     assert len(wakes) == 1
     assert wakes[0].reason == "job_finished" and not wakes[0].attended
     assert str(job.id) in wakes[0].requested_work
-    assert (await read(sm, job)).cost_usd == Decimal("0.11")
 
 
 async def test_owner_tenant_isolation_for_all_id_operations(db_engine, db_clean):
@@ -510,6 +508,24 @@ async def test_vanished_or_missing_manifest_is_lost(db_engine, db_clean, kwargs)
     job = await claimed(sm, await seed(sm), owner=executor.owner)
     await executor.execute(job)
     assert (await read(sm, job)).state == "lost"
+
+
+@pytest.mark.parametrize("state", ["failed", "timed_out", "cancelled", "lost"])
+async def test_a_worker_turn_that_ends_early_is_the_jobs_final_state(db_engine, db_clean, state):
+    class Ended(FakeWorker):
+        async def drive(self, job, *, resume, send_guard):
+            await super().drive(job, resume=resume, send_guard=send_guard)
+            raise WorkerEnded(state, "the turn stopped")
+
+    sm = async_sessionmaker(db_engine, expire_on_commit=False)
+    port = Ended()
+    executor = LongJobExecutor(sm, port, LIMITS, clock=lambda: NOW, heartbeat_s=0.001)
+    job = await claimed(sm, await seed(sm), owner=executor.owner)
+    await executor.execute(job)
+    final = await read(sm, job)
+    assert final.state == state and final.summary == "the turn stopped"
+    # A stopped turn is still interrupted and checked before the job finishes.
+    assert ("archive" in port.calls) == (state != "failed")
 
 
 @pytest.mark.parametrize("reason", ["cancelled", "timed_out", "over_budget"])

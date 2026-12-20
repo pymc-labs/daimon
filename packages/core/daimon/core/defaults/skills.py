@@ -24,6 +24,7 @@ from anthropic.types.beta import (
     BetaManagedAgentsSkillParams,
     SkillListResponse,
 )
+from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.defaults.ma_index import (
     find_skill_by_display_title,
     list_skills_lenient,
@@ -32,6 +33,7 @@ from daimon.core.defaults.ma_index import (
 from daimon.core.defaults.metadata import strip_tenant_prefix, tenant_scoped_display_title
 from daimon.core.errors import DefaultsError
 from daimon.core.specs import SkillRef
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _TENANT_PREFIX = re.compile(r"[0-9a-f]{8}-")
 
@@ -172,13 +174,16 @@ async def resolve_custom_skill_titles(
     *,
     agents: Sequence[BetaManagedAgentsAgent],
     tenant_id: uuid.UUID,
+    sessions: async_sessionmaker[AsyncSession] | None = None,
 ) -> tuple[dict[str, str], bool]:
     """Map MA skill id -> bare display name for ``agents``' own-namespace custom skills.
 
     Agent responses carry opaque custom skill ids (``skill_...``); the
     human-readable display titles only live on the skills list. One LIST call,
     skipped entirely -- and the truncation flag reported as False -- when no
-    agent references a custom skill.
+    agent references a custom skill held at Anthropic or the install has no
+    Anthropic key. A skill in Daimon's own catalog (a record agent's) is named
+    from the catalog through ``sessions``, the same way.
 
     A skill whose display_title carries ``tenant_id``'s prefix maps to the bare
     name. A skill attached to ``agents`` whose title carries no tenant prefix at
@@ -189,11 +194,17 @@ async def resolve_custom_skill_titles(
     "these are the skills" must say out loud rather than present a partial list
     as complete.
     """
-    attached = {sk.skill_id for agent in agents for sk in agent.skills if sk.type == "custom"}
-    if not attached:
-        return {}, False
-    rows, truncated = await list_skills_lenient(client)
+    # Late: `skills.selfhosted` reaches back into this module.
+    from daimon.core.skills.selfhosted import catalog_skill_titles, is_selfhosted_skill
+
+    custom = {sk.skill_id for agent in agents for sk in agent.skills if sk.type == "custom"}
+    attached = {skill_id for skill_id in custom if not is_selfhosted_skill(skill_id)}
     titles: dict[str, str] = {}
+    if sessions is not None and attached != custom:
+        titles = await catalog_skill_titles(sessions, tenant_id, custom - attached)
+    if not attached or not anthropic_configured(client):
+        return titles, False
+    rows, truncated = await list_skills_lenient(client)
     for sk in rows:
         if sk.display_title is None:
             continue

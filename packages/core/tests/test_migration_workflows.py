@@ -3,6 +3,8 @@
 from types import ModuleType
 
 import pytest
+import sqlalchemy as sa
+from alembic import op
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
@@ -48,6 +50,12 @@ async def test_workflows_migration_down_up_matches_the_models(db_session: AsyncS
             load_migration("trigger_event_message").upgrade()
             load_migration("step_files_before").upgrade()
             load_migration("publish_request_cards").upgrade()
+            # `usage_settled_cost` adds estimates to the recreated tables; its other columns
+            # sit in tables this test keeps.
+            for table in ("workflow_runs", "workflow_attempts"):
+                op.add_column(
+                    table, sa.Column("estimates", sa.Integer(), nullable=False, server_default="0")
+                )
             module.create_usage_indexes(concurrently=False)
             inspector = inspect(sync)
             for table in (*tables, "usage_events", "web_threads"):

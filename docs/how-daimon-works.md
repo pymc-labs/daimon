@@ -38,12 +38,11 @@ one workspace, and one workspace never reads another's. People in it are members
 or **admins**. See [Isolation](isolation.md) for what each scope owns and
 [Admins](admins.md) for who counts as an admin.
 
-## Agents and the roster
+## Agents
 
 An **agent** is a model with a prompt, tools, skills and connected servers. A
 workspace is seeded with a `default` agent, and admins add or fork more. Each agent has
-**owners** who may change its setup, and a **roster** of other agents it may ask
-for help.
+**owners** who may change its setup.
 
 An agent runs on one model provider: Claude, OpenAI, Gemini or a self-hosted
 harness. The provider decides some limits. See [Defaults](defaults.md) for the seeded
@@ -91,7 +90,7 @@ the first 50, and a Claude, Gemini or OpenAI agent is told which it left out. An
 own skills stay at 50.
 
 See [Defaults](defaults.md#skills), [GitHub](github.md) and
-[MCP servers](mcp-servers.md#add-a-skill-a-server-serves).
+[MCP skills](mcp-skills.md#add-a-skill-a-server-serves).
 
 ## Memory
 
@@ -125,7 +124,7 @@ Both run as an [unattended turn](unattended.md). See [Routines](routines.md) and
 
 ## Helper agents and handoffs
 
-An agent may ask the agents on its roster for help inside one turn, and a person can
+An agent may ask any other agent the person may use for help inside one turn, and a person can
 ask an agent to hand a thread to another agent. Agents can also be asked from outside
 chat, with an agent key. See [Helpers and handoffs](helpers.md).
 

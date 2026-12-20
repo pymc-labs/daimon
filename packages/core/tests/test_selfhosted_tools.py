@@ -15,19 +15,20 @@ from typing import cast
 import jwt
 import pytest
 from daimon.core.config import McpCredentialBinding, SelfHostedSettings, Settings
+from daimon.core.features.session_identity import DEFAULT_IDENTITY, SessionIdentity
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.neutral_resources import skill_upload
 from daimon.core.skills.ingest import SkillBundle, SkillIngestError, bundle_from_files
 from daimon.core.stores.domain import ChannelSkillRow
 from daimon.core.turn.selfhosted_tools import (
     DAIMON_MCP_AUTH_ENV,
-    MAX_SKILL_BYTES,
     SkippedSkill,
     TurnTools,
     build_turn_tools,
     load_seeded_turn_skill_bundles,
     load_turn_skill_bundles,
     mint_turn_mcp_authorization,
+    switched_skills,
 )
 from mux.contracts.ids import ModelRef, ResourceRef, Revision, Scope, SkillRef
 from mux.contracts.ports import Agents
@@ -271,22 +272,39 @@ def test_binary_files_round_trip_and_digest_covers_every_byte() -> None:
     assert mounted.sha256 == skill_sha256("skill", decoded)
 
 
-def test_decoded_per_skill_and_turn_caps() -> None:
-    with pytest.raises(SkillIngestError, match="decoded byte caps"):
-        build(
-            refs=(SkillRef(id="huge"),),
-            bundles={("huge", None): bundle("huge", **{"data.bin": b"x" * MAX_SKILL_BYTES})},
-        )
-    refs = tuple(SkillRef(id=f"large-{i}") for i in range(4))
-    bundles: dict[tuple[str, str | None], SkillBundle] = {}
-    for ref in refs:
-        manifest_size = bundle(ref.id).preview.total_bytes
-        bundles[(ref.id, None)] = bundle(
-            ref.id, **{"data.bin": b"x" * (MAX_SKILL_BYTES - manifest_size)}
-        )
-    assert len(build(refs=refs[:3], bundles=bundles).skills) == 3
-    with pytest.raises(SkillIngestError, match="decoded byte caps"):
-        build(refs=refs, bundles=bundles)
+def test_skills_over_the_decoded_caps_are_left_out_in_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from daimon.core.turn import selfhosted_tools
+
+    def sized(name: str, size: int) -> SkillBundle:
+        return bundle(name, **{"data.bin": b"x" * (size - bundle(name).preview.total_bytes)})
+
+    each = 2_000
+    monkeypatch.setattr(selfhosted_tools, "MAX_SKILL_BYTES", each)
+    monkeypatch.setattr(selfhosted_tools, "MAX_TURN_SKILL_BYTES", each * 3)
+    bundles: dict[tuple[str, str | None], SkillBundle] = {
+        ("huge", None): sized("huge", each + 1),
+        ("agent", None): sized("agent", each),
+        ("platform", None): sized("platform", each),
+        ("channel", "v1"): sized("channel", each),
+        ("late", "v1"): sized("late", 500),
+    }
+    tools = build(
+        refs=(SkillRef(id="huge"), SkillRef(id="agent")),
+        platform_refs=(SkillRef(id="platform"),),
+        rows=(row("channel", "channel"), row("late", "late", added_at=NOW + dt.timedelta(1))),
+        bundles=bundles,
+    )
+    assert [skill.name for skill in tools.skills] == [
+        "agent",
+        "channel",
+        "platform",
+    ]  # sorted by name
+    assert tools.skipped == (
+        SkippedSkill("huge", "too_large"),
+        SkippedSkill("late", "too_large"),
+    )
 
 
 def test_archive_decompression_is_bounded_before_full_read(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -373,6 +391,21 @@ async def test_minted_token_is_registered_expiring_redacted_and_tenant_bound(
         options={"verify_exp": False},
     )
     assert claims["anthropic_disabled"] is True
+    assert "host_builtins" not in claims, "built-ins only with the turn's own leave"
+    unattended = await _mint_turn_mcp_authorization(
+        db_session_factory,
+        scope=scope,
+        agent=agent,
+        agents=agents,
+        secret=b"t" * 32,
+        host_builtins=True,
+    )
+    assert jwt.decode(
+        unattended.header.get_secret_value().removeprefix("Bearer "),
+        b"t" * 32,
+        algorithms=["HS256"],
+        options={"verify_exp": False},
+    )["host_builtins"], "an unattended turn's leave is signed, as on a provider turn's"
     for deadline in (3540.001, 3600, 10**100, float("nan"), float("inf"), 0, -1):
         with pytest.raises(ValueError, match="deadline"):
             await _mint_turn_mcp_authorization(
@@ -514,23 +547,22 @@ async def test_minted_token_is_registered_expiring_redacted_and_tenant_bound(
     assert stamped is not None and stamped.memory_read_only is True, "the server reads it read-only"
     reset = current_execution_origin_id.set(origin.id)
     try:
-        relayed = await _mint_turn_mcp_authorization(
+        plain = await _mint_turn_mcp_authorization(
             db_session_factory,
             scope=scope,
             agent=agent,
             agents=agents,
             secret=b"t" * 32,
-            bind_session=True,
         )
     finally:
         current_execution_origin_id.reset(reset)
     claims = jwt.decode(
-        relayed.header.get_secret_value().removeprefix("Bearer "),
+        plain.header.get_secret_value().removeprefix("Bearer "),
         b"t" * 32,
         algorithms=["HS256"],
         options={"verify_exp": False},
     )
-    assert claims["chat_session_id"] == str(origin.id), "the relay credential names its origin"
+    assert claims["chat_session_id"] == str(origin.id), "every turn credential names its origin"
     assert "requester_account_id" not in claims, "a per-caller credential names no asker"
     reset = current_execution_origin_id.set(origin.id)
     try:
@@ -638,7 +670,7 @@ def test_unavailable_channel_pin_is_skipped_without_using_latest() -> None:
     assert tools.skipped == (SkippedSkill("pin", "pinned_bundle_unavailable"),)
 
 
-async def test_real_shipped_daimon_agent_builds_with_expected_builtin_skips() -> None:
+async def test_real_shipped_daimon_agent_builds_with_the_open_office_skills() -> None:
     from daimon.core.defaults.loader import load_agent_specs
 
     defaults = Path(__file__).resolve().parents[3] / "defaults"
@@ -655,21 +687,38 @@ async def test_real_shipped_daimon_agent_builds_with_expected_builtin_skips() ->
         principal_id="caller",
         authorization_id="admitted",
     )
+    own, teams, _ = switched_skills(DEFAULT_IDENTITY, agent=own, platform=teams, channel=[])
     bundles = await load_turn_skill_bundles(defaults / "skills", (*own, *teams), scope=scope)
     # The production async host must keep packaging/decompression off its loop.
     import asyncio
 
     tools = await asyncio.to_thread(build, refs=own, platform_refs=teams, bundles=bundles)
-    assert {skip.name for skip in tools.skipped} == {"docx", "pptx", "xlsx"}
-    assert all(skip.reason == "provider_builtin" for skip in tools.skipped)
-    assert {skill.name for skill in tools.skills} == {
-        ref.id for ref in (*own, *teams) if ref.id not in {"docx", "pptx", "xlsx"}
-    }
+    assert tools.skipped == ()
+    assert {skill.name for skill in tools.skills} == {ref.id for ref in (*own, *teams)}
+    assert {"open-docx", "open-pptx", "open-xlsx"} <= {skill.name for skill in tools.skills}
     assert "marimo_notebooks" in {skill.name for skill in tools.skills}
     art = next(skill for skill in tools.skills if skill.name == "pymc-artifact-style")
     assert art.binary_files, "the real artwork/font assets must reach the harness"
     for skill in tools.skills:
         assert skill.sha256 and "SKILL.md" in skill.files
+
+
+@pytest.mark.parametrize("off", ["agent_skills", "platform_skills", "channel_skills", None])
+def test_session_switches_leave_their_skills_out(off: str | None) -> None:
+    identity = SessionIdentity({off: "off"} if off else {})
+    agent, platform, channel = switched_skills(
+        identity,
+        agent=(SkillRef(id="own"), SkillRef(id="pdf")),
+        platform=(SkillRef(id="docx", source="anthropic"), SkillRef(id="fmt")),
+        channel=[row("chan", "chan")],
+    )
+    assert bool(agent) is (off != "agent_skills")
+    assert bool(platform) is (off != "platform_skills")
+    assert bool(channel) is (off != "channel_skills")
+    if agent:
+        assert [ref.id for ref in agent] == ["own", "open-pdf"]
+    if platform:
+        assert [ref.id for ref in platform] == ["open-docx", "fmt"]
 
 
 async def test_retained_channel_pin_loads_exact_authorized_catalog_bytes(

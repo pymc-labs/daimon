@@ -128,7 +128,7 @@ def _exchange(runtime: McpRuntime) -> NodeExchange:
     return NodeExchange(
         sessionmaker=runtime.session_factory,
         fernet=runtime.fernet,
-        identity_key=runtime.identity_key,
+        identity_signer=runtime.identity_signer,
         held=runtime.node_held,
         now=_now,
     )

@@ -74,9 +74,9 @@ from daimon.core.turn.runtimes import hosted_profiles
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.settings_mock import bare_settings
-from mux.contracts.config import BackendConfig, ConfigRevision
+from mux.contracts.config import BackendConfig, ConfigRevision, ResolvedBackend
 from mux.contracts.ids import PROVIDERS, Provider
-from mux.profiles import backend_selection, get_profile
+from mux.profiles import backend_selection, get_profile, open_models
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from pydantic import HttpUrl, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -802,7 +802,7 @@ async def test_a_channel_with_dynamic_skills_takes_more_than_fifty_when_the_agen
         if backend == "anthropic":
             continue
         place = channel_ref(tenant.id, "slack", "C1")
-        selected = backend_selection(backend)
+        selected = _selection(backend)
         await set_channel_backend(
             db_session,
             place,
@@ -811,6 +811,11 @@ async def test_a_channel_with_dynamic_skills_takes_more_than_fifty_when_the_agen
         assert await choose(loads, 60) == "too_many", f"{backend}: a pinned deployment, as On"
         await clear_channel_backend(db_session, place)
         assert not isinstance(await choose(loads, 60), str), "a cleared pin runs on Claude again"
+
+
+def _selection(backend: Provider) -> ResolvedBackend:
+    """`backend`'s default selection; an open backend (self-hosted) names a model."""
+    return backend_selection(backend, "gateway/m" if open_models(backend) else None)
 
 
 _LOADS_ON_ITS_OWN_TEMPLATE = {"gemini": True, "openai": True, "selfhosted": False}
@@ -822,7 +827,7 @@ async def _switch(
     session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tenant_id: uuid.UUID, backend: str
 ) -> None:
     """The agent `shared` switched to `backend`'s default, served by the deployment's key."""
-    selected = backend_selection(cast("Provider", backend))
+    selected = _selection(cast("Provider", backend))
     await agent_backends.put_revision(
         session,
         tenant_id=tenant_id,
@@ -835,8 +840,6 @@ async def _switch(
         previous_local=None,
         agent_name="shared",
         preview_digest=backend,
-        # A self-hosted agent runs on a registered harness environment.
-        environment="sh_env_test" if backend == "selfhosted" else None,
     )
     if backend in DEFAULT_KEY_ENV:
         monkeypatch.setenv(DEFAULT_KEY_ENV[backend], "key")
@@ -909,7 +912,7 @@ async def test_an_agent_switched_off_claude_takes_up_to_200_on_its_own_template(
     assert await choose(60) == "too_many", "a template without Daimon's tools: On"
     monkeypatch.delenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE")
     place = channel_ref(tenant.id, "slack", "C1")
-    selected = backend_selection(cast("Provider", backend))
+    selected = _selection(cast("Provider", backend))
     pin = BackendConfig(backend=selected.backend, profile=selected.profile, model=selected.model)
     await set_channel_backend(db_session, place, pin)
     assert await choose(60) == "too_many", "the channel's own deployment: On"
@@ -931,7 +934,7 @@ async def test_a_backend_set_under_the_agents_name_alone_runs_and_adds_as_claude
         name="shared",
         mcp_servers=[{"type": "url", "name": "daimon-mcp", "url": "https://mcp.example/mcp"}],
     )
-    selected = backend_selection(cast("Provider", backend))
+    selected = _selection(cast("Provider", backend))
     await agent_backends.put_revision(
         db_session,
         tenant_id=tenant.id,
@@ -1031,7 +1034,7 @@ async def test_the_add_and_the_turns_split_agree_on_every_hosted_backend(
             keys=IDENTITY_RESOLVE_KEYS,
         )
         place = channel_ref(tenant.id, "slack", "C1")
-        selected = backend_selection(backend)
+        selected = _selection(backend)
 
         async def agree(
             case: str,

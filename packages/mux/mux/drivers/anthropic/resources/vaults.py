@@ -60,7 +60,7 @@ class Vaults(CoreVaults, Protocol):
     async def create(self, scope: Scope, display_name: str, *, key: str) -> VaultRecord: ...
     async def delete(self, scope: Scope, vault: ResourceRef, *, key: str) -> DeletionReceipt: ...
     def credential_walk(
-        self, scope: Scope, vault: ResourceRef
+        self, scope: Scope, vault: ResourceRef, *, require_complete: bool = False
     ) -> AsyncIterator[CredentialRecord]: ...
     async def create_credential(
         self, scope: Scope, vault: ResourceRef, config: CredentialCreate, *, key: str
@@ -249,14 +249,63 @@ class AnthropicVaults:
         )
 
     async def credential_walk(
-        self, scope: Scope, vault: ResourceRef
+        self, scope: Scope, vault: ResourceRef, *, require_complete: bool = False
     ) -> AsyncIterator[CredentialRecord]:
         authorize(self._authorization, scope, "vault", vault.id)
         check_ref(scope, vault, self._account_scope_id, "vault")
-        async for item in provider_iter(
-            self._client.beta.vaults.credentials.list(vault_id=vault.id)
-        ):
-            yield self._credential(item)
+        paginator = self._client.beta.vaults.credentials.list(vault_id=vault.id)
+        if not require_complete:
+            async for item in provider_iter(paginator):
+                yield self._credential(item)
+            return
+
+        seen_cursors: set[str] = set()
+        page = await provider_call(paginator)
+        while True:
+            if "data" not in page.model_fields_set or type(page.data) is not list:
+                raise ValueError("invalid credential listing evidence")
+            cursor = page.next_page
+            if cursor is None:
+                if (page.model_extra or {}).get("has_more") is True:
+                    raise ValueError("invalid credential listing evidence")
+            elif (
+                type(cursor) is not str
+                or not cursor
+                or cursor != cursor.strip()
+                or cursor in seen_cursors
+            ):
+                raise ValueError("invalid credential listing evidence")
+
+            for item in page.data:
+                auth = item.auth
+                top_level_url = "mcp_server_url" in item.model_fields_set or "mcp_server_url" in (
+                    item.model_extra or {}
+                )
+                if auth.type == "environment_variable":
+                    if (
+                        top_level_url
+                        or "mcp_server_url" in auth.model_fields_set
+                        or "mcp_server_url" in (auth.model_extra or {})
+                    ):
+                        raise ValueError("invalid credential listing evidence")
+                elif auth.type in ("static_bearer", "mcp_oauth"):
+                    if "secret_name" in auth.model_fields_set or "secret_name" in (
+                        auth.model_extra or {}
+                    ):
+                        raise ValueError("invalid credential listing evidence")
+                    if top_level_url:
+                        legacy_url: object = getattr(item, "mcp_server_url", None)
+                        if type(legacy_url) is not str or legacy_url != getattr(
+                            auth, "mcp_server_url", None
+                        ):
+                            raise ValueError("invalid credential listing evidence")
+                yield self._credential(item)
+
+            if cursor is None:
+                return
+            seen_cursors.add(cursor)
+            # The SDK iterator also stops on empty pages, even with a continuation.
+            page = await provider_call(page.get_next_page())
 
     async def credentials(self, scope: Scope, vault: ResourceRef) -> tuple[CredentialInfo, ...]:
         return tuple([item async for item in self.credential_walk(scope, vault)])

@@ -751,6 +751,12 @@ async def test_selfhosted_factory_injects_persisted_session_cursor(monkeypatch, 
             max_tool_calls=100,
             deadline_s=300,
             tools_resolver=None,
+            web_search=False,
+            read_only=False,
+            keys_file=None,
+            workers=None,
+            repositories=(),
+            abilities=None,
         )
         backend = driver(runtime, REVISION, SCOPE, binding, store=store.restart())
         assert await backend.events.cursor(ref) == 13

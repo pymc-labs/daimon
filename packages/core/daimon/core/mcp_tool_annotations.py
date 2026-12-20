@@ -226,13 +226,15 @@ def relay_catalogues(
     workspace: str | None,
     agent_name: str,
     own_reads: bool = True,
+    _ordinary: tuple[SignedIdentityServer, ...] | None = None,
 ) -> RelayCatalogues:
     """This deployment's relay and where each of its servers' catalogues is read. A bearer
     server: its upstream URL with its bearer key (none when no key is set). A signed
     server: the relay URL itself, as only the relay signs callers (`RelayRead.SESSION`).
     A server the relay would refuse this workspace (`<platform>:<id>`) or agent is left
     out, as the relay route applies the same allowlists; its name is still recorded."""
-    names = frozenset(server.name for server in identity.servers)
+    ordinary = _ordinary if _ordinary is not None else identity.ordinary_servers
+    names = frozenset(server.name for server in ordinary) | identity.door_names
     if public_url is None:
         return RelayCatalogues(names=names, own_reads=own_reads)
     base = relay_base(public_url)
@@ -249,7 +251,7 @@ def relay_catalogues(
         own_reads=own_reads,
         entries={
             canonical_mcp_url(base + server.name): entry(server)
-            for server in identity.servers
+            for server in ordinary
             if (server.workspaces is None or workspace in server.workspaces)
             and (not server.agents or agent_name in server.agents)
         },
@@ -265,13 +267,20 @@ async def tenant_relay_catalogues(
     agent_name: str,
 ) -> RelayCatalogues:
     """`relay_catalogues` for a tenant's workspace, read only when a relay server exists."""
-    if not identity.servers:
-        return relay_catalogues(identity, public_url=public_url, workspace=None, agent_name="")
+    ordinary = identity.ordinary_servers
+    if not ordinary:
+        return relay_catalogues(
+            identity, public_url=public_url, workspace=None, agent_name="", _ordinary=ordinary
+        )
     async with sessionmaker() as db:
         tenant = await get_tenant(db, tenant_id)
     workspace = f"{tenant.platform}:{tenant.external_id}" if tenant is not None else None
     return relay_catalogues(
-        identity, public_url=public_url, workspace=workspace, agent_name=agent_name
+        identity,
+        public_url=public_url,
+        workspace=workspace,
+        agent_name=agent_name,
+        _ordinary=ordinary,
     )
 
 
@@ -290,6 +299,8 @@ def session_relay_token(
     jwt_secret: SecretStr | None,
     sessionmaker: async_sessionmaker[AsyncSession],
     scope: Scope,
+    receiver_vault_id: str | None = None,
+    receiver_urls: Sequence[str] = (),
 ) -> RelayToken | None:
     """The `relay_token` of one session: a twin of the relay credential among the vaults
     it mounts (`vault_ids`), for its account and executing agent, revoked when the read
@@ -310,6 +321,8 @@ def session_relay_token(
             clock=lambda: dt.datetime.now(dt.UTC),
             session_factory=sessionmaker,
             scope=scope,
+            receiver_vault_id=receiver_vault_id,
+            receiver_urls=receiver_urls,
         )
 
     return _token

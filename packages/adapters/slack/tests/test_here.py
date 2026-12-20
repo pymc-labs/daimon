@@ -18,6 +18,7 @@ from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.errors import DaimonError
 from daimon.core.here_card import CredentialStatus, HereCard, render_here_card_text
 from daimon.core.outsiders import OUTSIDER_CHECK_SKIPPED
+from daimon.core.scope import DeploymentDefault
 from slack_sdk.errors import SlackApiError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -191,6 +192,7 @@ async def test_here_posts_ephemeral_card(
     runtime.settings.github.app_private_key = None
     runtime.settings.mcp.public_url = None
     runtime.sessionmaker = db_session_factory
+    runtime.deployment_default = DeploymentDefault()
     with (
         patch("daimon.adapters.slack.here.resolve_web_client", new=AsyncMock(return_value=client)),
         patch("daimon.adapters.slack.here.resolve_is_admin", new=AsyncMock(return_value=False)),
@@ -252,6 +254,7 @@ async def test_private_channel_without_bot_membership_returns_card_by_response_u
     runtime.settings.github.app_private_key = None
     runtime.settings.mcp.public_url = None
     runtime.sessionmaker = db_session_factory
+    runtime.deployment_default = DeploymentDefault()
     webhook = MagicMock()
     webhook.send_dict = AsyncMock()
     with (
@@ -323,6 +326,7 @@ async def test_daemon_error_uses_error_card(
     runtime.settings.github.app_private_key = None
     runtime.settings.mcp.public_url = None
     runtime.sessionmaker = db_session_factory
+    runtime.deployment_default = DeploymentDefault()
     with (
         patch("daimon.adapters.slack.here.resolve_web_client", new=AsyncMock(return_value=client)),
         patch("daimon.adapters.slack.here.resolve_is_admin", new=AsyncMock(return_value=False)),
@@ -401,6 +405,7 @@ def _review_runtime(db_session_factory: async_sessionmaker[AsyncSession]) -> Mag
     runtime.settings.github_app.app_id = None
     runtime.settings.mcp.public_url = None
     runtime.sessionmaker = db_session_factory
+    runtime.deployment_default = DeploymentDefault()
     return runtime
 
 

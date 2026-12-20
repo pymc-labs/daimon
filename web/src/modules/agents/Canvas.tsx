@@ -14,12 +14,11 @@ import { modelLabel } from "@/lib/format"
 import { useTheme } from "@/lib/theme-context"
 import { cn } from "@/lib/utils"
 import { pressProps } from "@/lib/filters"
-import { useAgents } from "./api"
 import { useAgentKeys, useCodingKeys, useKnowledge } from "./setup/api"
 import { GithubFacts } from "./setup/GithubPanel"
 import { Dot, Locked, Pill, PlaceIcon, RuleChip } from "./bits"
 import { bounds, depLine, layoutNarrow, layoutRing, spine, spoke, type Box, type Group, type Pt, type Size } from "./layout"
-import { EFFORT_LABEL, placeName } from "./lib"
+import { EFFORT_LABEL, placeName, priceLine } from "./lib"
 import { nodeId, nodeUi } from "./nodes/registry"
 import type { Agent, AgentConfig, AgentNode as ConnectionNode, Catalog } from "./types"
 import { useWheelZoom } from "./zoom"
@@ -162,7 +161,7 @@ function AgentNode() {
           {agent.co_owners.length > 0 && <span className="text-faint">+{agent.co_owners.length}</span>}
         </span>
         <span className="text-muted-foreground">Last 30 days</span>
-        <Money usd={agent.spend_usd} />
+        <Money usd={agent.spend_usd} estimated={agent.spend_estimated} />
         <span className="text-muted-foreground">Last used</span>
         <Ago iso={agent.last_used_at} />
       </div>
@@ -202,7 +201,7 @@ function ModelNode() {
           {config.model.backend === "anthropic" && config.model.effort && <Pill>{EFFORT_LABEL[config.model.effort]}</Pill>}
         </div>
         <div className="text-xs text-muted-foreground">
-          {PROVIDER[config.model.backend]}{c && <span className="text-faint">, ${c.in_usd} in / ${c.out_usd} out per million</span>}
+          {PROVIDER[config.model.backend]}{c && <span className="text-faint">, {priceLine(c)}</span>}
         </div>
       </div>
     </Card>
@@ -242,27 +241,6 @@ function SkillsNode() {
               {s.type === "anthropic" && <span className="text-[11px] text-faint">Anthropic</span>}
               {s.platforms && <span className="text-[11px] text-faint">{s.platforms.map((p) => p[0]!.toUpperCase() + p.slice(1)).join(", ")} only</span>}
               {s.requires?.length ? <Plug className="ml-auto size-3.5 shrink-0 text-faint" /> : null}
-            </Row>
-          ))}
-        </div>
-      )}
-    </Card>
-  )
-}
-
-function HelpersNode() {
-  const { config, agent } = useCanvas()
-  const roster = useAgents().data
-  return (
-    <Card id="helpers" icon={<Users />} title="Helpers" count={config.helpers?.length}>
-      {config.helpers == null ? <Locked who={agent.owner.name} className="p-3" /> : !config.helpers.length ? (
-        <div className="p-3 text-xs text-faint">None</div>
-      ) : (
-        <div className="py-1">
-          {config.helpers.map((h) => (
-            <Row key={h.id} k={`helper:${h.id}`}>
-              <AgentAvatar src={roster?.find((a) => a.id === h.id)?.avatar} name={h.name} className="size-4 text-[8px]" />
-              <span className="truncate">{h.name}</span>
             </Row>
           ))}
         </div>
@@ -384,7 +362,7 @@ function PlatformNode({ id }: { id: string }) {
 
 const NODE_TYPES = {
   agent: AgentNode, instructions: InstructionsNode, model: ModelNode, places: PlacesNode,
-  skills: SkillsNode, tools: ToolsNode, helpers: HelpersNode, people: PeopleNode, keys: KeysNode, coding: CodingNode, knowledge: KnowledgeNode, github: GithubNode, mcp: ({ id }: { id: string }) => <McpNode id={id} />,
+  skills: SkillsNode, tools: ToolsNode, people: PeopleNode, keys: KeysNode, coding: CodingNode, knowledge: KnowledgeNode, github: GithubNode, mcp: ({ id }: { id: string }) => <McpNode id={id} />,
   platform: ({ id }: { id: string }) => <PlatformNode id={id} />,
 }
 
@@ -435,7 +413,7 @@ const EDGE_TYPES = { line: LineEdge }
 /** The agent's brief and its abilities; keys, coding keys and GitHub are setup, for those who see it. */
 const lanes = (agent: Agent) => ({
   left: ["instructions", "model", "places", "people"],
-  right: ["skills", "tools", "helpers", ...(agent.can_view_details ? ["knowledge", "keys", "coding", "github"] : [])],
+  right: ["skills", "tools", ...(agent.can_view_details ? ["knowledge", "keys", "coding", "github"] : [])],
 })
 /** The ring, clockwise from the top: abilities top right with skills nearest the connections they call, connections below, the brief top left. */
 const groups = (agent: Agent, conns: string[]): Group[] => {
@@ -573,7 +551,7 @@ export function Canvas({ agent, config, catalog, changed, changedNodes, selected
       home.current = null
       return
     }
-    const id = selected.startsWith("skill:") ? "skills" : selected.startsWith("place:") ? "places" : selected.startsWith("helper:") ? "helpers" : selected.split("/")[0]!
+    const id = selected.startsWith("skill:") ? "skills" : selected.startsWith("place:") ? "places" : selected.split("/")[0]!
     const n = rf.getNode(id)
     const el = document.querySelector(".react-flow")
     if (!n?.measured?.width || !el) return

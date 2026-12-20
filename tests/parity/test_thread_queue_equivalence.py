@@ -92,6 +92,7 @@ class Replay:
                 "dispatch_after_input",
                 "_answer_burst",
                 "_burst_mark",
+                "_load",
             ],
         }[platform]
         if platform == "discord":

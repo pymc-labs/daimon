@@ -111,6 +111,7 @@ async def _setup(w: World, *, dynamic: bool) -> Setup:
         w.sessions,
         public_url=str(w.settings.mcp.public_url),
         resolver_cache=w.deps.resolver_cache,
+        door_names=frozenset(),
     )
     held = await w.anthropic.beta.agents.retrieve(str(agent["id"]))
     await write_agent_patch(

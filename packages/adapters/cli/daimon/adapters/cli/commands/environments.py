@@ -94,7 +94,7 @@ async def environments_get(*, rt: CliRuntime, console: Console, name: str, as_js
         )
     # Session closed. MA calls below.
     env = await find_environment_by_daimon_tag(
-        rt.anthropic, tenant_id=tenant_id, name=name, records=rt.sessionmaker
+        rt.anthropic, tenant_id=tenant_id, name=name, agent_id=None, records=rt.sessionmaker
     )
     if env is None:
         raise StoreError(f"no environment named {name!r} in your account or system defaults.")
@@ -174,7 +174,7 @@ async def environments_update(*, rt: CliRuntime, console: Console, name: str, pa
         )
     # Session closed. MA calls below.
     env = await find_environment_by_daimon_tag(
-        rt.anthropic, tenant_id=tenant_id, name=name, records=rt.sessionmaker
+        rt.anthropic, tenant_id=tenant_id, name=name, agent_id=None, records=rt.sessionmaker
     )
     if env is None:
         raise StoreError(f"no environment named {name!r} in your account.")
@@ -217,7 +217,7 @@ async def environments_archive(*, rt: CliRuntime, console: Console, name: str, y
         )
     # Session closed. MA calls below.
     env = await find_environment_by_daimon_tag(
-        rt.anthropic, tenant_id=tenant_id, name=name, records=rt.sessionmaker
+        rt.anthropic, tenant_id=tenant_id, name=name, agent_id=None, records=rt.sessionmaker
     )
     if env is None:
         raise StoreError(f"no environment named {name!r} in your account or system defaults.")
@@ -268,7 +268,7 @@ async def environments_delete(*, rt: CliRuntime, console: Console, name: str, ye
         )
     # Session closed. MA calls below.
     env = await find_environment_by_daimon_tag(
-        rt.anthropic, tenant_id=tenant_id, name=name, records=rt.sessionmaker
+        rt.anthropic, tenant_id=tenant_id, name=name, agent_id=None, records=rt.sessionmaker
     )
     if env is None:
         raise StoreError(f"no environment named {name!r} in your account or system defaults.")
@@ -352,7 +352,7 @@ async def environments_fork(
             "or use 'daimon environments update' to modify it."
         )
     source = await find_environment_by_daimon_tag(
-        rt.anthropic, tenant_id=tenant_id, name=src, records=rt.sessionmaker
+        rt.anthropic, tenant_id=tenant_id, name=src, agent_id=None, records=rt.sessionmaker
     )
     if source is None:
         raise StoreError(f"no environment named {src!r} in your account or system defaults.")

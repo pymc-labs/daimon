@@ -126,6 +126,7 @@ async def world(
 
     router.add("GET", rf"/v1/agents/{MA_AGENT}", serve_agent)
     deps = AgentEditDeps(
+        door_names=frozenset(),
         client=build_fake_anthropic(router.dispatch),
         session_factory=sessions,
         public_url="https://daimon.example.com/mcp",

@@ -424,18 +424,20 @@ async def test_j5_an_admin_may_change_an_owners_built_in_but_not_a_system_agents
 
 
 @MEMBER
-async def test_j5_a_self_hosted_server_cannot_turn_a_built_in_on(owner):
+async def test_j5_a_self_hosted_chat_turns_a_claude_agents_built_in_on(owner):
+    """Gap 6: a self-hosted reply edits the agent's record at Anthropic, as any model does."""
     from dataclasses import replace
 
-    from fastmcp.exceptions import ToolError
+    from daimon.core.anthropic_guard import without_anthropic
 
     info = await _created(owner)
     await _builtin(owner, info, "web_search", False)
-    with pytest.raises(ToolError, match="runs its own model"):
-        await _builtin(
+    with without_anthropic():
+        on = await _builtin(
             owner, info, "web_search", True, auth=replace(owner.auth, anthropic_disabled=True)
         )
-    assert _web_search_on(owner, info) is False
+    assert "now on" in (on.applies or "")
+    assert _web_search_on(owner, info) is True
 
 
 @MEMBER

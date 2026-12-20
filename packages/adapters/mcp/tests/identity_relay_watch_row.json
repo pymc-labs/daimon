@@ -1,0 +1,55 @@
+{
+  "watch": [
+    {
+      "id": "00000000-0000-0000-0000-000000000009",
+      "rule": {},
+      "source": "callback",
+      "status": "active",
+      "page_id": "00000000-0000-0000-0000-000000000007",
+      "agent_id": "agent_a",
+      "baseline": {},
+      "delivery": "thread",
+      "platform": "discord",
+      "producer": "watch:00000000-0000-0000-0000-000000000008",
+      "revision": 1,
+      "max_fires": null,
+      "paused_at": null,
+      "tenant_id": "f5a89663-22bd-508a-ac65-5fa867307e64",
+      "thread_id": "chan-1",
+      "agent_name": "Helper",
+      "expires_at": "2026-01-02T00:00:00+00:00",
+      "fire_count": 0,
+      "rate_count": 0,
+      "session_id": "sess_g-1",
+      "lease_owner": null,
+      "instructions": "Work started through tools in this conversation has ended. Tell the person how it went, from the post below.",
+      "source_state": {
+        "wake": "tools"
+      },
+      "backoff_until": null,
+      "last_fired_at": null,
+      "next_check_at": null,
+      "rate_window_at": null,
+      "lease_expires_at": null,
+      "owner_account_id": "00000000-0000-0000-0000-000000000001",
+      "max_turns_per_day": 24,
+      "owner_external_id": "user-1",
+      "parent_channel_id": "chan-1",
+      "consecutive_errors": 0,
+      "principal_platform": null,
+      "permanent_approved_by": null
+    }
+  ],
+  "capabilities": [
+    {
+      "id": "00000000-0000-0000-0000-00000000000a",
+      "digest": "6cfcab90a2513f96e217c5f2d2538dbbf16db0573dc15a995f63688493b22a76",
+      "key_id": "link",
+      "watch_id": "00000000-0000-0000-0000-000000000009",
+      "operation": "callback",
+      "expires_at": "2026-01-02T00:00:00+00:00",
+      "generation": 1,
+      "revoked_at": null
+    }
+  ]
+}

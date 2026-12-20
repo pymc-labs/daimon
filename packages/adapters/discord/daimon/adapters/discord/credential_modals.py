@@ -158,6 +158,7 @@ from daimon.core.mcp_attach import (
     McpConnectDecision,
     decide_mcp_connect,
 )
+from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
 from daimon.core.mcp_token_connect import (
     connect_mcp_server_with_token,
 )
@@ -643,6 +644,11 @@ class McpCredentialModal(discord.ui.Modal):
         agent = await resolve_credential_target(interaction, runtime=self._runtime, row=self._row)
         if agent is None:
             return
+        if self._row.target in self._runtime.settings.mcp_identity.door_names:
+            await interaction.followup.send(
+                view=notice_card(DOOR_CONNECTION_REFUSAL), ephemeral=True
+            )
+            return
         connect, now = await prepare_mcp_submit(
             decide=lambda: _decide_mcp_connect_at_submit(
                 interaction, runtime=self._runtime, row=self._row
@@ -663,6 +669,7 @@ class McpCredentialModal(discord.ui.Modal):
                 public_url=str(public_url_setting),
                 connect=connect_mcp_server_with_token,
             ),
+            door_names=self._runtime.settings.mcp_identity.door_names,
             now=now,
         )
 
@@ -920,6 +927,7 @@ class SkillRepoModal(discord.ui.Modal):
                         seeded_skill_names=seeded_skill_names,
                         is_admin=await is_guild_admin(interaction, action=None),  # pyright: ignore[reportArgumentType]  # see refuse_if_shared_and_not_admin_for_request
                         token=pat,
+                        sessions=self._runtime.sessionmaker,
                     )
             except DaimonError:
                 # Validation can fail before storage; preserve only confirmed saves.

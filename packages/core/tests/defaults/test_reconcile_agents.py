@@ -24,7 +24,7 @@ from daimon.core.defaults.metadata import (
 from daimon.core.defaults.owned import AgentNameTaken
 from daimon.core.defaults.reconcile_agents import reconcile_agent
 from daimon.core.defaults.report import Action
-from daimon.core.specs import AgentSpec, SkillRef
+from daimon.core.specs import AgentSpec, SkillRef, SpecError
 from daimon.testing.builders import skill_listed
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
@@ -32,7 +32,9 @@ from mux.testing.drivers.anthropic.ma import build_fake_anthropic as build_fake_
 
 TENANT_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
 
-_reconcile_agent = partial(reconcile_agent, tenant_id=TENANT_ID, dry_run=False)
+_reconcile_agent = partial(
+    reconcile_agent, tenant_id=TENANT_ID, dry_run=False, door_names=frozenset()
+)
 
 _DEFAULT_MCP_URL = "https://daimon.example/mcp"
 _OTHER_MCP_URL = "https://other.example/mcp"
@@ -128,7 +130,7 @@ async def test_reconcile_agent_creates_when_not_on_ma() -> None:
     router.add("POST", r"/v1/agents", on_create)
     client = build_fake_anthropic_http(router.dispatch)
 
-    outcome = await reconcile_agent(client, spec, tenant_id=TENANT_ID, dry_run=False)
+    outcome = await _reconcile_agent(client, spec)
     assert outcome.action is Action.CREATED
     assert outcome.anthropic_id == "ag_new"
     md = created_payload["metadata"]
@@ -159,7 +161,7 @@ async def test_reconcile_agent_updates_when_on_ma() -> None:
     router.add("POST", r"/v1/agents/ag_1", on_update)
     client = build_fake_anthropic_http(router.dispatch)
 
-    outcome = await reconcile_agent(client, spec, tenant_id=TENANT_ID, dry_run=False)
+    outcome = await _reconcile_agent(client, spec)
     assert outcome.action is Action.UPDATED
     assert outcome.anthropic_id == "ag_1"
     assert updated_payload["version"] == 3, "version from MA match, not from DB"
@@ -172,7 +174,7 @@ async def test_reconcile_agent_dry_run_create() -> None:
     router = _router_with_agents([])
     client = build_fake_anthropic_http(router.dispatch)
 
-    outcome = await reconcile_agent(client, spec, tenant_id=TENANT_ID, dry_run=True)
+    outcome = await _reconcile_agent(client, spec, dry_run=True)
     assert outcome.action is Action.CREATED
     assert outcome.anthropic_id is None
 
@@ -184,7 +186,7 @@ async def test_reconcile_agent_dry_run_update() -> None:
     router = _router_with_agents([_tagged_agent(id_="ag_1", name=spec.name, tenant_id=TENANT_ID)])
     client = build_fake_anthropic_http(router.dispatch)
 
-    outcome = await reconcile_agent(client, spec, tenant_id=TENANT_ID, dry_run=True)
+    outcome = await _reconcile_agent(client, spec, dry_run=True)
     assert outcome.action is Action.UPDATED
     assert outcome.anthropic_id is None
 
@@ -221,6 +223,7 @@ async def test_reconcile_agent_creates_with_custom_skills() -> None:
         tenant_id=TENANT_ID,
         dry_run=False,
         skills_view=[],  # Apply must ignore a stale dry-run snapshot.
+        door_names=frozenset(),
     )
     assert outcome.action is Action.CREATED
     assert created_payload["skills"] == [{"type": "custom", "skill_id": "sk_resolved"}], (
@@ -416,7 +419,7 @@ async def test_reconcile_agent_omits_daimon_account_when_not_provided() -> None:
     router.add("POST", r"/v1/agents", on_create)
     client = build_fake_anthropic_http(router.dispatch)
 
-    await reconcile_agent(client, spec, tenant_id=TENANT_ID, dry_run=False)
+    await _reconcile_agent(client, spec)
     metadata = created_payload.get("metadata", {})
     assert MA_METADATA_KEY_ACCOUNT not in metadata, (
         "no account_id → no daimon_account stamp (seeded-default 'everyone's agent' semantics)"
@@ -508,7 +511,7 @@ async def test_reconcile_agent_archives_duplicates_keeps_canonical() -> None:
     router.add("POST", r"/v1/agents/ag_dup/archive", on_dup_archive)
     client = build_fake_anthropic_http(router.dispatch)
 
-    outcome = await reconcile_agent(client, spec, tenant_id=TENANT_ID, dry_run=False)
+    outcome = await _reconcile_agent(client, spec)
     assert outcome.action is Action.UPDATED, (
         "canonical (max created_at) is updated, not the duplicate"
     )
@@ -544,7 +547,7 @@ async def test_reconcile_agent_dry_run_does_not_archive_duplicates() -> None:
     router.add("POST", r"/v1/agents/ag_dup/archive", fail_if_called)
     client = build_fake_anthropic_http(router.dispatch)
 
-    outcome = await reconcile_agent(client, spec, tenant_id=TENANT_ID, dry_run=True)
+    outcome = await _reconcile_agent(client, spec, dry_run=True)
     assert outcome.action is Action.UPDATED
     assert archived == [], "dry_run must not archive duplicates"
 
@@ -590,7 +593,7 @@ async def test_reconcile_agent_returns_skipped_when_spec_hash_matches() -> None:
     router.add("POST", r"/v1/agents/ag_existing$", fail_if_update_called)
     client = build_fake_anthropic_http(router.dispatch)
 
-    outcome = await reconcile_agent(client, spec, tenant_id=TENANT_ID, dry_run=False)
+    outcome = await _reconcile_agent(client, spec)
     assert outcome.action is Action.SKIPPED, (
         "matching spec_hash must short-circuit reconcile to SKIPPED"
     )
@@ -753,7 +756,7 @@ async def test_reconcile_agent_updates_when_spec_hash_mismatch() -> None:
     router.add("POST", r"/v1/agents/ag_existing$", on_update)
     client = build_fake_anthropic_http(router.dispatch)
 
-    outcome = await reconcile_agent(client, spec, tenant_id=TENANT_ID, dry_run=False)
+    outcome = await _reconcile_agent(client, spec)
     assert outcome.action is Action.UPDATED, "stale hash must fall through to UPDATE"
 
 
@@ -777,7 +780,7 @@ async def test_reconcile_agent_injects_credential_guidance_into_system_on_create
     router.add("POST", r"/v1/agents", on_create)
     client = build_fake_anthropic_http(router.dispatch)
 
-    outcome = await reconcile_agent(client, spec, tenant_id=TENANT_ID, dry_run=False)
+    outcome = await _reconcile_agent(client, spec)
     assert outcome.action is Action.CREATED
     system = created_payload.get("system")
     assert system is not None, "POST body must contain system"
@@ -836,7 +839,7 @@ async def test_reconcile_agent_dedup_skips_archive_when_duplicate_account_differ
     router.add("POST", r"/v1/agents/ag_dup_b/archive", on_dup_archive)
     client = build_fake_anthropic_http(router.dispatch)
 
-    outcome = await reconcile_agent(client, spec, tenant_id=TENANT_ID, dry_run=False)
+    outcome = await _reconcile_agent(client, spec)
     assert outcome.action is Action.UPDATED, (
         "reconcile must complete normally (canonical is updated)"
     )
@@ -891,7 +894,7 @@ async def test_reconcile_agent_dedup_archives_duplicate_when_account_matches() -
     router.add("POST", r"/v1/agents/ag_dup_same/archive", on_dup_archive)
     client = build_fake_anthropic_http(router.dispatch)
 
-    outcome = await reconcile_agent(client, spec, tenant_id=TENANT_ID, dry_run=False)
+    outcome = await _reconcile_agent(client, spec)
     assert outcome.action is Action.UPDATED, (
         "canonical (max created_at) is updated, not the duplicate"
     )
@@ -1026,21 +1029,27 @@ async def test_reconcile_agent_stays_skipped_when_hash_matches_and_mcp_healthy()
     assert not update_called, "agents.update must NOT have been called for healthy agent"
 
 
-async def test_reconcile_agent_retries_once_on_version_conflict() -> None:
+@pytest.mark.parametrize("reserved_pair_disappears", [False, True])
+async def test_reconcile_agent_retries_once_on_version_conflict(
+    reserved_pair_disappears: bool,
+) -> None:
     """SYNC-03: reconcile_agent retries once via update_agent_with_version_retry
     on an MA 409 version conflict instead of failing the sync (Pitfall 2): the
     retried update's mcp_servers/skills must reflect the SECOND retrieve, not
     the first, so a concurrent writer's changes aren't dropped or duplicated.
     """
-    spec = _agent_spec()
+    door_pair = {"name": "orchard-ledger", "type": "url", "url": "https://orchard.example/mcp"}
+    spec = _agent_spec(mcp_servers=[door_pair]) if reserved_pair_disappears else _agent_spec()
     first_agent = _tagged_agent(id_="ag_conflict", name=spec.name, tenant_id=TENANT_ID, version=2)
+    if reserved_pair_disappears:
+        first_agent["mcp_servers"] = [door_pair]
     # The second retrieve (post-conflict) reflects a concurrent writer's
     # attached MCP server that the first ma_match read never saw.
     second_agent = {
         **_tagged_agent(id_="ag_conflict", name=spec.name, tenant_id=TENANT_ID, version=3),
-        "mcp_servers": [
-            {"name": "concurrent-mcp", "type": "url", "url": "https://concurrent.example/mcp"}
-        ],
+        "mcp_servers": []
+        if reserved_pair_disappears
+        else [{"name": "concurrent-mcp", "type": "url", "url": "https://concurrent.example/mcp"}],
     }
 
     retrieve_count = 0
@@ -1089,7 +1098,18 @@ async def test_reconcile_agent_retries_once_on_version_conflict() -> None:
         max_retries=0,
     )
 
-    outcome = await reconcile_agent(no_retry_client, spec, tenant_id=TENANT_ID, dry_run=False)
+    if reserved_pair_disappears:
+        with pytest.raises(SpecError, match="isn’t ready yet"):
+            await reconcile_agent(
+                no_retry_client,
+                spec,
+                tenant_id=TENANT_ID,
+                dry_run=False,
+                door_names=frozenset({"orchard-ledger"}),
+            )
+        assert retrieve_count == 2 and update_count == 1
+        return
+    outcome = await _reconcile_agent(no_retry_client, spec)
 
     assert outcome.action is Action.UPDATED, "reconcile must succeed after the retry, not raise"
     assert outcome.anthropic_id == "ag_conflict"
@@ -1163,7 +1183,7 @@ async def test_reconcile_agent_isolated_spec_stamps_daimon_isolated_metadata() -
     router.add("POST", r"/v1/agents", on_create)
     client = build_fake_anthropic_http(router.dispatch)
 
-    await reconcile_agent(client, spec, tenant_id=TENANT_ID, dry_run=False)
+    await _reconcile_agent(client, spec)
 
     assert created_payload["metadata"]["daimon_isolated"] == "true", (
         "reconcile must pass spec.isolated through to build_metadata"
@@ -1290,7 +1310,7 @@ async def test_reconcile_agent_leaves_seeded_agent_renamed_to_default_alone(
     """
     client = build_fake_anthropic_http(_router_with_agents(agents).dispatch)
 
-    outcome = await reconcile_agent(client, _agent_spec(), tenant_id=TENANT_ID, dry_run=False)
+    outcome = await _reconcile_agent(client, _agent_spec())
 
     assert outcome.action is Action.SKIPPED, "the renamed seeded agent is reported unchanged"
     assert outcome.anthropic_id == "ag_renamed", "the outcome names the renamed agent"
@@ -1320,7 +1340,7 @@ async def test_reconcile_agent_still_creates_daimon_beside_a_default_that_is_not
     )
     client = build_fake_anthropic_http(router.dispatch)
 
-    outcome = await reconcile_agent(client, _agent_spec(), tenant_id=TENANT_ID, dry_run=False)
+    outcome = await _reconcile_agent(client, _agent_spec())
 
     assert outcome.action is Action.CREATED, "the seeded agent is created as before"
     assert outcome.anthropic_id == "ag_new", "the new agent is the created one"
@@ -1344,7 +1364,7 @@ async def test_reconcile_agent_updates_seeded_daimon_when_a_renamed_default_also
     )
     client = build_fake_anthropic_http(router.dispatch)
 
-    outcome = await reconcile_agent(client, spec, tenant_id=TENANT_ID, dry_run=False)
+    outcome = await _reconcile_agent(client, spec)
 
     assert outcome.action is Action.UPDATED, "the live seeded agent is still updated"
     assert outcome.anthropic_id == "ag_seeded", "the update targets the seeded daimon"
@@ -1363,6 +1383,7 @@ async def test_reconcile_agent_when_creating_daimon_beside_the_renamed_seed_then
             dry_run=False,
             managed=False,
             create_only=True,
+            door_names=frozenset(),
         )
 
 
@@ -1381,4 +1402,5 @@ async def test_reconcile_agent_when_creating_default_beside_the_seeded_daimon_th
             dry_run=False,
             managed=False,
             create_only=True,
+            door_names=frozenset(),
         )

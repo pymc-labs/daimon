@@ -14,6 +14,7 @@ from anthropic import APIStatusError, AsyncAnthropic
 from daimon.core import agent_rename
 from daimon.core._models import TenantAccessPolicyRecord
 from daimon.core.agent_rename import AgentRenameRefused, AgentRenameResult, rename_user_agent
+from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.defaults import _reconcile, apply_defaults
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_MANAGED,
@@ -32,6 +33,7 @@ from daimon.core.stores.agent_avatars import get_or_create_avatar
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.testing.factories import make_account, make_routine, make_tenant
 from daimon.testing.ma_models import ma_agent
+from mux.contracts.ids import ModelRef
 from mux.testing.drivers.anthropic.ma import (
     FakeMAState,
     build_fake_anthropic,
@@ -130,7 +132,9 @@ async def _apply(
         return agents(request)
 
     client = build_fake_anthropic(handler)
-    return await apply_defaults(factory, client, root, dry_run=dry_run, run_preflight=False)
+    return await apply_defaults(
+        factory, client, root, dry_run=dry_run, run_preflight=False, door_names=frozenset()
+    )
 
 
 async def test_apply_when_fresh_tenant_then_creates_default_without_rename(
@@ -321,7 +325,7 @@ async def test_apply_when_selfhosted_rename_unsafe_then_defers_and_moves_nothing
         db_session,
         "SELECT name FROM selfhosted_agents WHERE tenant_id = :t AND archived_at IS NULL ORDER BY 1",
     )
-    assert records == sorted(names), "both self-hosted records keep their names"
+    assert sorted(records) == sorted(names), "both self-hosted records keep their names"
 
 
 async def test_rename_when_nothing_pending_then_returns_without_taking_the_lock(
@@ -865,3 +869,93 @@ async def test_rename_user_agent_when_both_names_have_entries_then_refuses_namin
     assert not [r for r in requests if r.startswith("POST")], "nothing was written"
     names = await _names(db_session, "SELECT agent_name FROM routines WHERE tenant_id = :t")
     assert names == [_OWN], "the database is unchanged"
+
+
+async def _record_tenant(
+    db_session: AsyncSession, factory: async_sessionmaker[AsyncSession], *names: str, provider: str
+) -> dict[str, str]:
+    """The cli tenant with a routine and a policy rule on `daimon-internal`, and one
+    record per name that Daimon keeps (its ids by name)."""
+    tenant = await make_tenant(db_session, platform="cli", workspace_id="local")
+    account = await make_account(db_session, tenant=tenant)
+    await make_routine(db_session, tenant=tenant, agent_name=_OWN)
+    db_session.add(
+        TenantAccessPolicyRecord(tenant_id=tenant.id, policy={"agent_rules": {_OWN: {"x": 1}}})
+    )
+    await db_session.commit()
+    agents = SelfHostedAgents(factory)
+    ids: dict[str, str] = {}
+    for name in names:
+        spec = agent_spec(name).model_copy(update={"model": ModelRef(provider=provider, id="m")})
+        created = await agents.create(scope(str(_TENANT), str(account.id)), spec, key=name)
+        ids[name] = created.ref.id
+    return ids
+
+
+def _client_for_records(keyed: bool) -> AsyncAnthropic:
+    """No Claude agent: a keyed install lists none, a keyless one never reaches Anthropic."""
+    if keyed:
+        return build_fake_anthropic(make_fake_ma_handler(FakeMAState()))
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"a keyless install reached Anthropic: {request.url.path}")
+
+    client = build_fake_anthropic(refuse)
+    client.api_key = ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+    return client
+
+
+@pytest.mark.parametrize("keyed", [False, True], ids=["keyless", "keyed"])
+@pytest.mark.parametrize(
+    ("provider", "prefix"), [("selfhosted", "sh_agent_"), ("openai", "dm_agent_")]
+)
+async def test_rename_user_agent_when_daimon_keeps_the_record_then_renames_it_and_its_names(
+    keyed: bool,
+    provider: str,
+    prefix: str,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    ids = await _record_tenant(db_session, db_session_factory, _OWN, provider=provider)
+    assert ids[_OWN].startswith(prefix)
+
+    result = await rename_user_agent(
+        _client_for_records(keyed),
+        db_session_factory,
+        tenant_id=_TENANT,
+        old=_OWN,
+        new="helper",
+    )
+
+    assert result.plan.agent.id == ids[_OWN]
+    row = (
+        await db_session.execute(
+            text("SELECT id, name, spec->'metadata'->>'daimon_name' FROM selfhosted_agents")
+        )
+    ).one()
+    assert tuple(row) == (ids[_OWN], "helper", "helper"), "the record keeps its id under the name"
+    names = await _names(db_session, "SELECT agent_name FROM routines WHERE tenant_id = :t")
+    assert names == ["helper"], "what is keyed by the name follows"
+    policy = await db_session.scalar(
+        text("SELECT policy->'agent_rules' FROM tenant_access_policies WHERE tenant_id = :t"),
+        {"t": _TENANT},
+    )
+    assert policy == {"helper": {"x": 1}}
+
+
+async def test_rename_user_agent_when_a_record_holds_the_new_name_then_refuses(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    await _record_tenant(db_session, db_session_factory, _OWN, "helper", provider="selfhosted")
+
+    with pytest.raises(AgentRenameRefused, match="its own agent named 'helper'"):
+        await rename_user_agent(
+            _client_for_records(False),
+            db_session_factory,
+            tenant_id=_TENANT,
+            old=_OWN,
+            new="helper",
+        )
+
+    names = await _names(db_session, "SELECT agent_name FROM routines WHERE tenant_id = :t")
+    assert names == [_OWN], "nothing moved"

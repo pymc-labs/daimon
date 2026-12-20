@@ -115,20 +115,9 @@ CASES: dict[str, dict[str, Any]] = {
         "settings": _off("workflow_scoped_writes"),
     },
     "code_unavailable": {"nodes": CODE, "no_anthropic": True},
-    "routines_unsupported": {"backend": SELFHOSTED},
     "model_unavailable": {"nodes": {**FLOW, "a": {**STEP, "model": "claude-nope-9"}}},
-    "memory_unavailable": {
-        "nodes": {**FLOW, "a": {**STEP, "memory": "personal"}},
-        "backend": GEMINI,
-        "keys": True,
-    },
     "backend_unsupported": {"backend": OPENAI, "keys": True},
     "provider_not_configured": {"backend": GEMINI},
-    "step_model": {
-        "nodes": {**FLOW, "a": {**STEP, "model": selectable_models("gemini")[1]}},
-        "backend": GEMINI,
-        "keys": True,
-    },
     "destination_unavailable": {
         "nodes": {**FLOW, "f": {"kind": "finish", "deliver": {"to": "999"}}},
         "gone": True,
@@ -249,6 +238,19 @@ async def test_publish_shows_each_rule_a_run_applies(
 ) -> None:
     errors, warnings = await _codes(db_session, monkeypatch, CASES[reason])
     assert reason in errors + warnings, f"{reason}: {errors} {warnings}"
+
+
+async def test_a_step_on_a_selfhosted_place_publishes_as_on_other_providers(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A self-hosted harness runs agent steps; its shell needs no grant (the host denies
+    built-ins a step was not granted), and its open models leave the lane's to decide."""
+    nodes = {**FLOW, "a": {**STEP, "model": "gpt-6-luna"}}
+    errors, warnings = await _codes(
+        db_session, monkeypatch, {"nodes": nodes, "backend": SELFHOSTED}
+    )
+    assert errors == [], errors
+    assert "provider_not_configured" in warnings, "no harness setup: the run would refuse"
 
 
 def test_every_preflight_refusal_has_a_publish_case() -> None:
@@ -464,16 +466,22 @@ async def test_who_a_check_judges_binds_only_runs_that_run_as_the_publisher(
     assert "private_channel" in errors, errors
 
 
-@pytest.mark.parametrize(
-    "reason", ["provider_not_configured", "code_unavailable", "memory_unavailable"]
-)
-async def test_the_scheduler_keys_and_what_a_step_goes_without_are_warnings(
+@pytest.mark.parametrize("reason", ["provider_not_configured", "code_unavailable"])
+async def test_the_scheduler_keys_are_warnings(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, reason: str
 ) -> None:
-    """X09: keys are the scheduler's, not this process's: the run refuses, publish warns.
-    CI3: personal memory off Anthropic, a step goes without, as a routine fire there does."""
+    """X09: keys are the scheduler's, not this process's: the run refuses, publish warns."""
     errors, warnings = await _codes(db_session, monkeypatch, CASES[reason])
     assert reason in warnings and reason not in errors, (errors, warnings)
+
+
+async def test_a_step_on_another_provider_reads_personal_memory_as_on_anthropic(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its memory tools read it as a Claude step's mount does (`open_host_memory`)."""
+    case = {"nodes": {**FLOW, "a": {**STEP, "memory": "personal"}}, "backend": GEMINI}
+    errors, warnings = await _codes(db_session, monkeypatch, case | {"keys": True})
+    assert not [c for c in errors + warnings if "memory" in c], (errors, warnings)
 
 
 async def test_a_dated_model_snapshot_is_a_model_anthropic_runs(
@@ -986,16 +994,17 @@ async def test_a_request_filed_under_another_waiver_pin_is_refused_as_stale(
         await service.decide_publish_request(env, request.id, approve=True, comment=None)
 
 
-async def test_a_step_model_is_compared_with_its_agents_own_lane(
+async def test_a_step_picks_any_model_its_agents_own_lane_offers(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C3: with no channel revision the lane runs the agent's own preference, so publish
-    compares a step's model with that, as the lane does."""
+    """With no channel revision the lane runs the agent's own preference; a step on it may
+    pick another model that provider offers, as the run takes it, and none it doesn't."""
     for key in KEYS:
         monkeypatch.setenv(key, "set")
     gemini = selectable_models("gemini")
-    nodes = {**FLOW, "a": {**STEP, "model": gemini[1]}}
-    world = await make_world(db_session, nodes, "a", home="111")
+    world = await make_world(
+        db_session, {**FLOW, "a": {**STEP, "model": gemini[1]}}, "a", home="111"
+    )
     await agent_backends.put_revision(
         db_session, tenant_id=world.tenant_id, agent_id=uuid.uuid4(), local=1, backend="gemini",
         digest="d", previous_local=None, agent_name="helper", preview_digest="p", model=gemini[0],
@@ -1003,4 +1012,8 @@ async def test_a_step_model_is_compared_with_its_agents_own_lane(
     await db_session.commit()
     draft = await service.get_draft(_env(world), world.workflow_id)
     errors = (await service.validate(_env(world), world.workflow_id, draft.spec)).errors
-    assert ("a", "step_model") in {(p.node, p.code) for p in errors}, errors
+    assert errors == [], errors
+    nodes = {**draft.spec["nodes"], "a": {**draft.spec["nodes"]["a"], "model": "gemini-0-none"}}
+    unoffered = {**draft.spec, "nodes": nodes}
+    errors = (await service.validate(_env(world), world.workflow_id, unoffered)).errors
+    assert {(p.node, p.code) for p in errors} == {("a", "model_unavailable")}, errors

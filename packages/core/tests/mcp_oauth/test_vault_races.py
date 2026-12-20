@@ -497,6 +497,7 @@ async def test_three_turns_mirroring_a_new_sign_in_leave_the_grant_in_the_vault(
             httpx.AsyncClient(transport=httpx.MockTransport(token_handler)),
             client,
             flow=flow,
+            door_names=frozenset(),
             code="code123",
             fernet=fernet,
             jwt_secret=b"x" * 32,

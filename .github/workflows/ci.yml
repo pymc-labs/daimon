@@ -433,6 +433,20 @@ jobs:
           chmod 755 "$codex_dir/codex-x86_64-unknown-linux-musl"
           echo "HARNESS_CODEX_BINARY=$codex_dir/codex-x86_64-unknown-linux-musl" >> "$GITHUB_ENV"
           "$codex_dir/codex-x86_64-unknown-linux-musl" --version | grep -Fx 'codex-cli 0.162.1'
+      - name: Install ripgrep (harness)
+        if: matrix.suite == 'harness' || matrix.suite == 'harness-conformance'
+        run: sudo apt-get install -y --no-install-recommends ripgrep
+      - name: Install pinned pi (harness)
+        if: matrix.suite == 'harness' || matrix.suite == 'harness-conformance'
+        run: |
+          pi_dir=$(mktemp -d)
+          curl --fail --location --retry 3 \
+            https://github.com/earendil-works/pi/releases/download/v1.10.0/pi-linux-x64.tar.gz \
+            --output "$pi_dir/pi.tar.gz"
+          echo "9d3ab63c88f9974b74526b206592f50b2ef6e5858a5016d174a0234b28a6bd82  $pi_dir/pi.tar.gz" | sha256sum --check
+          tar -xzf "$pi_dir/pi.tar.gz" -C "$pi_dir"
+          echo "HARNESS_PI_BINARY=$pi_dir/pi/pi" >> "$GITHUB_ENV"
+          "$pi_dir/pi/pi" --version | grep -Fx '1.10.0'
       - name: pytest (${{ matrix.suite }})
         run: >-
           uv run pytest ${{ matrix.paths }} -n 4 --dist worksteal --timeout=300
@@ -486,6 +500,46 @@ jobs:
         with:
           name: mux-standalone-junit
           path: mux-standalone.xml
+          if-no-files-found: ignore
+
+  door-standalone:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'door-standalone')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          enable-cache: false
+      - name: build the door-only environment
+        run: |
+          uv venv "$RUNNER_TEMP/door-venv" --python 3.12
+          uv export --quiet --frozen --no-hashes --no-emit-workspace --package daimon-door \
+            --no-header -o "$RUNNER_TEMP/door-requirements.txt"
+          uv export --quiet --frozen --no-hashes --no-emit-workspace --all-packages --all-extras --all-groups \
+            --no-header -o "$RUNNER_TEMP/lock-pins.txt"
+          uv build --package daimon-door --wheel --out-dir "$RUNNER_TEMP/door-wheel"
+          uv pip install --python "$RUNNER_TEMP/door-venv/bin/python" \
+            -r "$RUNNER_TEMP/door-requirements.txt" -c "$RUNNER_TEMP/lock-pins.txt" \
+            hypothesis pytest-xdist pytest-timeout
+          uv pip install --python "$RUNNER_TEMP/door-venv/bin/python" --no-deps \
+            "$RUNNER_TEMP"/door-wheel/daimon_door-*.whl
+      - name: daimon is not importable and daimon_door is the installed wheel
+        run: |
+          py="$RUNNER_TEMP/door-venv/bin/python"
+          if "$py" -c "import daimon"; then echo "daimon is importable"; exit 1; fi
+          "$py" -c "import daimon_door; assert 'site-packages' in daimon_door.__file__, daimon_door.__file__"
+      - name: pytest (door only, its public names included)
+        run: >-
+          "$RUNNER_TEMP/door-venv/bin/python" -m pytest
+          -c packages/door/pytest-standalone.ini --rootdir . packages/door/tests
+          -n 2 --timeout=120 --durations=50 --junitxml=door-standalone.xml
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: always()
+        with:
+          name: door-standalone-junit
+          path: door-standalone.xml
           if-no-files-found: ignore
 
   pytest-notebook-host:
@@ -698,8 +752,19 @@ jobs:
         run: docker run --rm daimon-harness:test python -c 'import numpy, pandas, pymc, pymc_marketing, daimon_harness.service'
       - name: pinned Codex version
         run: docker run --rm daimon-harness:test codex --version | grep -Fx 'codex-cli 0.162.1'
+      - name: pinned pi version
+        run: docker run --rm daimon-harness:test pi --version | grep -Fx '1.10.0'
+      - name: pi arm64 archive checksum
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/harness/Dockerfile
+          target: pi
+          build-args: TARGETARCH=arm64
       - name: tool UID cannot access the Codex relay
         run: docker run --rm -i daimon-harness:test python - < apps/harness/tests/codex_relay_probe.py
+      - name: pi runs as its own identity and cannot read the journal or a tool home
+        run: docker run --rm -i daimon-harness:test python - < apps/harness/tests/pi_probe.py
       - name: isolated tool identities
         run: docker run --rm -i -e HARNESS_PROBE_PID_BURN=1 daimon-harness:test python - < apps/harness/tests/image_probe.py
       - name: managed identity startup without an API key
@@ -784,6 +849,37 @@ jobs:
         run: >-
           uv run pytest packages/core/tests/evals/test_sandbox_pod.py -n 4 --dist worksteal
           --timeout=600 -rA --durations=50 --junitxml=eval-sandbox-image.xml
+
+  # The pool manager on a real Docker Engine: the Compose service, a throwaway project, and a
+  # scripted fake model server on the runner as the only upstream. Nothing is published.
+  harness-pool:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'harness-pool')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=docker.io/moby/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+      - name: harness image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/harness/Dockerfile
+          cache-from: type=gha,scope=harness
+          load: true
+          tags: daimon-harness:pool-test
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          enable-cache: false
+      - name: probe environment
+        run: uv sync --locked --package daimon-harness
+      - name: pool manager
+        env:
+          POOL_IMAGE: daimon-harness:pool-test
+          PYTHONUNBUFFERED: "1"
+        run: uv run --no-sync python apps/harness/tests/pool_probe.py
 
   # Unique candidate tags are deliberately not the full-SHA tags consumed
   # by promote.yml. Passing digests pins staging to these exact tested images;

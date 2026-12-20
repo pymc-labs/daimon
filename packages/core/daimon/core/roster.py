@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Sequence
 
 from anthropic import AsyncAnthropic
-from daimon.core.anthropic_guard import anthropic_disabled
+from daimon.core.anthropic_guard import anthropic_configured, anthropic_disabled
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_ACCOUNT,
@@ -143,7 +143,7 @@ async def load_roster(
     """
     available = (
         await list_live_agent_facts(session, tenant_id=tenant_id)
-        if anthropic_disabled()
+        if anthropic_disabled() and not anthropic_configured(anthropic)
         else await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=records)
     )
     agents = [agent for agent in available if viewer is None or viewer.sees_agent(agent)]

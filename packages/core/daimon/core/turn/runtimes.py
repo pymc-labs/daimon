@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from importlib import import_module
@@ -19,7 +18,6 @@ from mux.profiles import get_profile
 if TYPE_CHECKING:
     from daimon.core.auxiliary_calls import CompletionsFactory
     from daimon.core.mux_backend import BackendFactory
-    from daimon.core.pricing import ProviderPrice
     from daimon.core.turn.carry_over import SessionReader
     from daimon.core.turn.io import TurnCodecFactory
     from daimon.core.turn.prepare import ProviderPreparation, ProviderPreparationRequest
@@ -55,19 +53,6 @@ class RuntimeDeployment(Protocol):
 DeploymentLoader = Callable[[str], tuple[RuntimeDeployment, ...]]
 
 
-class AgentGrant(Protocol):
-    """An operator's opt-in for one agent's own configuration on a profile."""
-
-    @property
-    def source_agent_id(self) -> uuid.UUID | None: ...
-
-    @property
-    def config_digest(self) -> str | None: ...
-
-    @property
-    def environment_id(self) -> str: ...
-
-
 @dataclass(frozen=True)
 class HostedBackend:
     """Everything the host needs from one non-Anthropic profile; a missing hook fails closed."""
@@ -78,10 +63,7 @@ class HostedBackend:
     prepare: ProviderPreparation | None = None
     reader: SessionReader | None = None
     authorizations: DeploymentLoader | None = None
-    tariffs: Callable[[], Mapping[tuple[str, str], ProviderPrice]] | None = None
     prepare_runtime: RuntimePreparation | None = None
-    # Set by a profile an agent may select only where the operator granted it.
-    agent_grants: Callable[[str], tuple[AgentGrant, ...]] | None = None
     # Its host runs an agent's own copy in a shared thread as the thread's owner.
     shares_agent_threads: bool = False
     # Side calls for installs without an Anthropic key, offered while its key is set.
@@ -167,57 +149,6 @@ def authorized_channel_deployments(profile: str, tenant_id: str) -> tuple[Runtim
     if backend is None or backend.authorizations is None:
         raise UnsupportedCapability(("host_deployment_authorization",), profile)
     return backend.authorizations(tenant_id)
-
-
-def granted_agent_environments(
-    profile: str, tenant_id: str, agent_id: uuid.UUID, config_digest: str
-) -> tuple[str, ...] | None:
-    """The environments an operator granted this agent's configuration on `profile`.
-
-    None: the profile takes no per-agent grant. Empty: it needs one and none exists.
-    """
-    backend = hosted_backend(profile)
-    if backend is None or backend.agent_grants is None:
-        return None
-    return tuple(
-        dict.fromkeys(
-            grant.environment_id
-            for grant in backend.agent_grants(tenant_id)
-            if grant.source_agent_id == agent_id and grant.config_digest == config_digest
-        )
-    )
-
-
-def has_agent_grants(profile: str, tenant_id: str) -> bool:
-    """Whether any agent of this tenant has an operator grant on `profile`."""
-    backend = hosted_backend(profile)
-    return (
-        backend is not None
-        and backend.agent_grants is not None
-        and bool(backend.agent_grants(tenant_id))
-    )
-
-
-def agent_granted_prices(
-    tenant_id: str, agent_id: uuid.UUID | None = None
-) -> Mapping[tuple[str, str], ProviderPrice]:
-    """Tariffs of the grant-gated profiles where this tenant has an agent grant.
-
-    With `agent_id`, only profiles where that agent holds a grant.
-    """
-    prices: dict[tuple[str, str], ProviderPrice] = {}
-    for profile in hosted_profiles():
-        backend = hosted_backend(profile)
-        if backend is None:
-            continue
-        read, tariffs = backend.agent_grants, backend.tariffs
-        if (
-            read is not None
-            and tariffs is not None
-            and any(agent_id in (None, grant.source_agent_id) for grant in read(tenant_id))
-        ):
-            prices.update(tariffs())
-    return MappingProxyType(prices)
 
 
 async def prepare_channel_runtime(

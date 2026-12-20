@@ -61,6 +61,7 @@ from daimon.core.ma import update_agent_with_version_retry
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import ResolverCache
 from daimon.core.mcp_attach import replaced_server_url
+from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL, adds_or_repoints_door
 from daimon.core.model_presets import ModelSelection, model_choice_id
 from daimon.core.models_catalog import is_priced_claude_model, priced_claude_ids
 from daimon.core.mux_backend import resource_scope
@@ -140,6 +141,7 @@ class AgentEditDeps:
     session_factory: async_sessionmaker[AsyncSession]
     # The deployment's own MCP URL: the reserved server must keep pointing at it.
     public_url: str | None
+    door_names: frozenset[str]
     # `tool_safety.denied`: `builtin/<name>` entries forbid a built-in on every agent.
     denied_tools: Collection[str] = ()
     # This process's resolver cache. Other processes see an edit when their
@@ -147,6 +149,17 @@ class AgentEditDeps:
     resolver_cache: ResolverCache | None = None
     # The deployment's own default agent: an agent rule is judged against it.
     deployment_default: DeploymentDefault = DeploymentDefault()
+
+
+def check_connection_limit(merged_mcp_count: int, label: str) -> None:
+    if merged_mcp_count > AGENT_MCP_CAP:
+        raise AgentEditError(
+            f"Cannot attach connections: the merged set ({merged_mcp_count}) "
+            f"exceeds this organization's per-agent connection limit ({AGENT_MCP_CAP}). "
+            f"Nothing was changed on '{label}'. Attach fewer, or use "
+            "detach_mcp_server before adding more.",
+            kind="invalid",
+        )
 
 
 @dataclass(frozen=True)
@@ -272,17 +285,6 @@ def forbidden_builtins_off(denied: frozenset[str], tools: list[Tool]) -> list[To
     for name in sorted(denied):
         tools = with_builtin(tools, name, False)
     return tools
-
-
-def check_helper(agent_id: str, helper_id: str, *, live: bool) -> None:
-    """Refuse ``helper_id`` as a helper of ``agent_id``: itself, or not a live agent here.
-
-    The one rule for a helper added from the web draft and for a list set by an admin.
-    """
-    if helper_id == agent_id:
-        raise AgentEditError("An agent can't be its own helper.", kind="invalid")
-    if not live:
-        raise AgentEditError("That helper isn't available here.", kind="invalid")
 
 
 def system_agent_rejection(agent: BetaManagedAgentsAgent) -> str | None:
@@ -521,15 +523,14 @@ async def write_agent_patch(
                 if replace
                 else merge_mcp_servers_with_ma(patch.mcp_servers, fresh)
             )
+            if adds_or_repoints_door(
+                ((server.name, server.url) for server in fresh.mcp_servers or []),
+                ((str(server["name"]), str(server["url"])) for server in body["mcp_servers"] or ()),
+                deps.door_names,
+            ):
+                raise AgentEditError(DOOR_CONNECTION_REFUSAL, kind="invalid")
             merged_mcp_count = len(body["mcp_servers"] or [])
-            if merged_mcp_count > AGENT_MCP_CAP:
-                raise AgentEditError(
-                    f"Cannot attach connections: the merged set ({merged_mcp_count}) "
-                    f"exceeds this organization's per-agent connection limit ({AGENT_MCP_CAP}). "
-                    f"Nothing was changed on '{label}'. Attach fewer, or use "
-                    "detach_mcp_server before adding more.",
-                    kind="invalid",
-                )
+            check_connection_limit(merged_mcp_count, label)
         if patch.tools is not None:
             body["tools"] = list(patch.tools) if replace else union_tools(patch.tools, fresh)
         # Skills on an agent without the base toolset cannot start a session
@@ -980,6 +981,12 @@ async def create_agent(
             )
         except AgentNameReserved as exc:
             raise AgentEditError(str(exc), kind="invalid") from exc
+        if adds_or_repoints_door(
+            (),
+            ((str(server["name"]), str(server["url"])) for server in spec.mcp_servers or []),
+            deps.door_names,
+        ):
+            raise AgentEditError(DOOR_CONNECTION_REFUSAL, kind="invalid")
         try:
             outcome = await reconcile_agent(
                 deps.client,
@@ -993,6 +1000,7 @@ async def create_agent(
                 managed=False,
                 references=deps.session_factory,
                 sessions=deps.session_factory,
+                door_names=deps.door_names,
                 # Never update an agent that took the name since the check above.
                 create_only=True,
             )

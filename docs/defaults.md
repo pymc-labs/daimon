@@ -193,7 +193,8 @@ grant no permissions.
 ## Rename an agent
 
 Agent names are identity, so `daimon agents update` refuses a rename. Rename an
-agent you own, keeping its id, keys, memory and sessions:
+agent you own, whichever model it runs on and wherever its record is kept,
+keeping its id, keys, memory and sessions:
 
 ```bash
 daimon agents rename OLD NEW --guild GUILD_ID --dry-run

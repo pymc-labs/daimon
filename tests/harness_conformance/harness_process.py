@@ -3,7 +3,7 @@
 Launched by ``test_harness_conformance.py`` so the restart case can SIGKILL a real process
 and start another on the same home. Prints ``PORT=<n>`` once it is listening.
 
-Coupling to apps/harness is confined to ``real_loop_adapter`` below.
+Coupling to apps/harness is confined to ``real_loop_adapter`` and ``pi_loop_adapter`` below.
 """
 
 from __future__ import annotations
@@ -17,8 +17,11 @@ from pathlib import Path
 import uvicorn
 from daimon_harness.codex_adapter import CodexModelAdapter
 from daimon_harness.model_adapter import AzureModelAdapter, ModelAdapter
+from daimon_harness.pi_adapter import PiModelAdapter
+from daimon_harness.providers import load_registry
+from daimon_harness.relay import provider_auth
 from daimon_harness.runtime import TurnContext
-from daimon_harness.service import create_app
+from daimon_harness.service import create_app, served_registry
 from pydantic import JsonValue
 
 
@@ -57,8 +60,24 @@ def real_loop_adapter(
     return RealLoop()
 
 
+def pi_loop_adapter(home: Path) -> ModelAdapter:
+    """The pi loop as the service builds it, from the providers file and keys in the environment,
+    but with no UID switch (test mode never has one) and the pinned binary.
+
+    The instance itself is passed on, not a wrapper: the service gives the pi adapter its model
+    catalog and picks its placeholder by type.
+    """
+    served = served_registry("pi", load_registry(os.environ))
+    binary = os.environ["HARNESS_PI_BINARY"]
+    return PiModelAdapter(served, provider_auth(served, os.environ), binary, home / "pi", None)
+
+
 async def serve(home: Path, fake_model_url: str, token: str, loop: str, codex_binary: str) -> None:
-    adapter = real_loop_adapter(fake_model_url, loop, codex_binary)
+    adapter = (
+        pi_loop_adapter(home)
+        if loop == "pi"
+        else real_loop_adapter(fake_model_url, loop, codex_binary)
+    )
     app = create_app(home=home, token=token, adapter=adapter)
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
@@ -77,7 +96,7 @@ def main() -> None:
     parser.add_argument("--home", type=Path, required=True)
     parser.add_argument("--fake-model-url", required=True)
     parser.add_argument("--token", required=True)
-    parser.add_argument("--loop", choices=["agents_sdk", "codex"], default="agents_sdk")
+    parser.add_argument("--loop", choices=["agents_sdk", "codex", "pi"], default="agents_sdk")
     parser.add_argument("--codex-binary", default="")
     args = parser.parse_args()
     asyncio.run(serve(args.home, args.fake_model_url, args.token, args.loop, args.codex_binary))

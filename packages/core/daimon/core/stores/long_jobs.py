@@ -400,16 +400,40 @@ async def heartbeat(session: AsyncSession, job: LongJob, *, now: datetime) -> Lo
     return await transition(session, job, lease_expires_at=now + timedelta(seconds=90))
 
 
+async def _priced(
+    session: AsyncSession, tenant_id: uuid.UUID, worker_session_id: str
+) -> tuple[Decimal, bool]:
+    """A worker session's cost from its usage, and whether it holds an estimate."""
+    marked: set[str | None] = set()
+    cost = await cost_for_session(
+        session, tenant_id=tenant_id, session_id=worker_session_id, estimated=marked
+    )
+    return Decimal(str(cost)), bool(marked)
+
+
 async def session_cost(session: AsyncSession, job: LongJob) -> Decimal:
     await scope(session, job.tenant_id)
     if job.worker_session_id is None:
         return Decimal("0")
-    return Decimal(
-        str(
-            await cost_for_session(
-                session, tenant_id=job.tenant_id, session_id=job.worker_session_id
-            )
-        )
+    return (await _priced(session, job.tenant_id, job.worker_session_id))[0]
+
+
+async def settle_cost(session: AsyncSession, *, tenant_id: uuid.UUID, job_id: uuid.UUID) -> None:
+    """Re-price job `job_id` from its worker's usage, under the job's row lock: a request read
+    late, by whichever process, corrects its stored cost and estimate mark."""
+    await scope(session, tenant_id)
+    worker = await session.scalar(
+        select(LongJobRecord.worker_session_id)
+        .where(LongJobRecord.tenant_id == tenant_id, LongJobRecord.id == job_id)
+        .with_for_update()
+    )
+    if worker is None:
+        return
+    cost, estimated = await _priced(session, tenant_id, worker)
+    await session.execute(
+        update(LongJobRecord)
+        .where(LongJobRecord.id == job_id)
+        .values(cost_usd=cost, cost_estimated=estimated)
     )
 
 
@@ -420,7 +444,6 @@ async def finish(
     state: LongJobState,
     now: datetime,
     manifest: LongJobManifest,
-    cost: Decimal,
 ) -> bool:
     if state in ACTIVE_STATES:
         raise ValueError("Finish requires a terminal state")
@@ -432,12 +455,12 @@ async def finish(
         summary=manifest.summary[:4000],
         exit_code=manifest.exit_code,
         output_files=manifest.output_files[:100],
-        cost_usd=cost,
         lease_expires_at=None,
         lease_owner=None,
     )
     if row is None:
         return False
+    await settle_cost(session, tenant_id=job.tenant_id, job_id=job.id)
     await record_continuation(
         session,
         tenant_id=job.tenant_id,

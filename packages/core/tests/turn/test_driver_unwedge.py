@@ -9,16 +9,27 @@ driver now interrupts the session once and starts the turn over.
 from __future__ import annotations
 
 import asyncio
+import sys
 from datetime import UTC, datetime
 from typing import Any
 
 import anthropic
 import httpx
+import pytest
+from daimon.core.turn import driver
+from daimon.core.turn.io import MuxTurnIO
 from daimon.core.turn.notices import render_termination_notice
 from daimon.core.turn.state import TextBlock
 from daimon.testing.turn_fakes import FakeAnthropic, RecordingLifecycle, YieldEvent, run_turn_on_leg
 
-from .conftest import make_agent_message, make_end_turn, make_requires_action, make_status_idle
+from .conftest import (
+    TurnCancelProbe,
+    future_deadline,
+    make_agent_message,
+    make_end_turn,
+    make_requires_action,
+    make_status_idle,
+)
 
 _STUCK = (
     "Error code: 400 - {'type': 'error', 'error': {'type': 'invalid_request_error', "
@@ -72,6 +83,83 @@ def _refuse_messages(fa: FakeAnthropic, *, times: int, interrupt_lag_s: float = 
         return sent
 
     resource.send = send  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize("winner", ["recovery", "stop"])
+async def test_ceiling_during_unwedge_child_cleanup(
+    monkeypatch: pytest.MonkeyPatch, turn_cancel_probe: TurnCancelProbe, winner: str
+) -> None:
+    probe = turn_cancel_probe
+    fake = FakeAnthropic()
+    events = fake.beta.sessions.events
+    events.stream_scripts = [
+        [],
+        [YieldEvent(make_status_idle(event_id="idle", stop_reason=make_end_turn()))],
+    ]
+    lifecycle = RecordingLifecycle()
+    cancel = asyncio.Event()
+    attempts: list[str] = []
+    pumps: list[str] = []
+    children: dict[str, asyncio.Task[object]] = {}
+    status_cancelled = asyncio.Event()
+    send, pump, wait = events.send, driver._pump, asyncio.wait
+
+    async def record_send(session_id, *, events):
+        attempts.append(events[0]["type"])
+        if attempts == ["user.message"]:
+            raise _refusal()
+        return await send(session_id, events=events)
+
+    async def record_pump(*args, **kwargs):
+        pumps.append(kwargs["session_id"])
+        return await pump(*args, **kwargs)
+
+    async def select_children(fs, **kwargs):
+        if sys._getframe(1).f_code is driver._interrupt_and_settle.__code__:
+            (recovery,) = [task for task in fs if task.get_coro().cr_code.co_name == "_recover"]
+            (stop,) = set(fs) - {recovery}
+            children.update(recovery=recovery, stop=stop)
+            probe.arm(stop if winner == "recovery" else recovery, mode="driver")
+        return await wait(fs, **kwargs)
+
+    async def status(_io):
+        if winner == "recovery":
+            return "idle"
+        cancel.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            status_cancelled.set()
+
+    async def settled(_io):
+        return True
+
+    monkeypatch.setattr(events, "send", record_send)
+    monkeypatch.setattr(driver, "_pump", record_pump)
+    monkeypatch.setattr(asyncio, "wait", select_children)
+    monkeypatch.setattr(MuxTurnIO, "status", status)
+    monkeypatch.setattr(MuxTurnIO, "latest_idle_is_settled", settled)
+    probe.install_timers()
+    probe.install_tasks()
+    async with asyncio.timeout(5):
+        state = await run_turn_on_leg(
+            fake, lifecycle=lifecycle, cancel=cancel, deadline=future_deadline()
+        )
+
+    assert pumps == ["sess_1"]
+    assert attempts == ["user.message", "user.interrupt"]
+    probe.assert_ceiling(state, lifecycle)
+    assert [event["type"] for _, batch in events.sent_events for event in batch] == [
+        "user.interrupt"
+    ]
+    assert events.stream_calls == 1
+    assert all(child.done() for child in children.values())
+    assert children[winner].result() is True
+    loser = children["stop" if winner == "recovery" else "recovery"]
+    assert loser.cancelled() and loser.cancelling() == 1
+    assert status_cancelled.is_set() is (winner == "stop")
+    probe.assert_join()
+    await probe.assert_clean()
 
 
 async def test_a_stuck_session_is_interrupted_and_the_turn_runs() -> None:

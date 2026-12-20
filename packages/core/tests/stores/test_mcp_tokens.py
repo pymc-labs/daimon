@@ -450,6 +450,7 @@ async def test_ephemeral_token_retention_preserves_grace_and_external_history(
         ("external", "agent", old),
         ("operator", "operator", old),
         ("cli", "cli", old),
+        ("personal", "cli", old),
     ):
         jti = ids[name] = uuid.uuid4()
         label = (
@@ -457,6 +458,8 @@ async def test_ephemeral_token_retention_preserves_grace_and_external_history(
             if name == "panel"
             else "vault-chat:operator-label"
             if name == "external"
+            else "company-data-read"
+            if name == "personal"
             else None
             if name in {"cli", "operator"}
             else chat_token_label(jti, held=name == "held_chat")
@@ -469,7 +472,8 @@ async def test_ephemeral_token_retention_preserves_grace_and_external_history(
             agent_id=str(uuid.uuid4()) if kind == "agent" else None,
             kind=kind,
             label=label,
-            created_at=old - timedelta(hours=1),
+            purpose="internal" if name == "personal" else None,
+            created_at=old - (timedelta(days=30) if name == "personal" else timedelta(hours=1)),
             expires_at=expiry,
         )
         if name == "revoked_chat":
@@ -623,3 +627,93 @@ async def test_a_renewal_and_a_revoke_at_once_leave_no_live_token(
 
     async with sessions() as session:
         assert await _live(session, root, renewed) == set(), "the revoke reached the new token"
+
+
+@pytest.mark.parametrize(
+    ("offset_us", "expected"),
+    [(-1, False), (0, True), (2591999999999, True), (2592000000000, False), (2592000000001, False)],
+)
+async def test_personal_registry_validity_is_half_open(
+    db_session, monkeypatch, offset_us, expected
+):
+    from datetime import UTC, datetime, timedelta
+
+    from daimon.testing.factories import make_account, make_tenant
+    from sqlalchemy import literal
+
+    tenant = await make_tenant(db_session, workspace_id="123")
+    account = await make_account(db_session, tenant=tenant)
+    jti = uuid.uuid4()
+    await store.create_mcp_token_row(
+        db_session,
+        jti=jti,
+        account_id=account.id,
+        tenant_id=tenant.id,
+        kind="cli",
+        purpose="internal",
+        label="company-data-read",
+        agent_id=None,
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        expires_at=datetime(2026, 1, 31, tzinfo=UTC),
+    )
+    now = datetime(2026, 1, 1, tzinfo=UTC) + timedelta(microseconds=offset_us)
+    monkeypatch.setattr(store.func, "clock_timestamp", lambda: literal(now))
+    assert ((await store.read_personal_key(db_session, jti=jti)) is not None) is expected
+    locked = await store.lock_personal_key(db_session, jti=jti)
+    assert (locked is not None) is expected
+    if locked is not None:
+        assert locked[0].jti == jti and locked[1] == now
+
+
+async def test_personal_registry_ignores_cached_rows_and_rejects_pending_writes(
+    db_clean,
+    db_committing_engine,
+):
+    from datetime import timedelta
+
+    from daimon.core._models import McpToken
+    from daimon.core.stores import UnflushedReadState
+
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    jti = uuid.uuid4()
+    async with sessions.begin() as db:
+        tenant_id, account_id = await _seed_tenant_and_account(db)
+        now = await store.personal_key_time(db)
+        await store.create_mcp_token_row(
+            db,
+            jti=jti,
+            tenant_id=tenant_id,
+            account_id=account_id,
+            agent_id=None,
+            kind="cli",
+            purpose="internal",
+            label="company-data-read",
+            created_at=now,
+            expires_at=now + timedelta(days=30),
+        )
+    assert now.tzinfo == UTC and now.microsecond == 0
+    async with sessions() as reader:
+        cached = await reader.get(McpToken, jti)
+        assert cached is not None and cached.revoked_at is None
+        assert await store.read_personal_key(reader, jti=jti) is not None
+        async with sessions.begin() as writer:
+            assert await store.revoke_account_personal_key(
+                writer,
+                tenant_id=tenant_id,
+                account_id=account_id,
+                jti=jti,
+            )
+        assert cached.revoked_at is None
+        assert await store.read_personal_key(reader, jti=jti) is None
+        cached.label = "changed"
+        with pytest.raises(UnflushedReadState, match="unflushed update on mcp_tokens"):
+            await store.read_personal_key(reader, jti=jti)
+        await reader.rollback()
+        reader.add(McpToken(jti=uuid.uuid4(), tenant_id=tenant_id, account_id=account_id))
+        with pytest.raises(UnflushedReadState, match="unflushed insert on mcp_tokens"):
+            await store.lock_personal_key(reader, jti=jti)
+    async with sessions() as db:
+        kept = await store.get_mcp_token(db, jti=jti)
+        assert (
+            kept is not None and kept.label == "company-data-read" and kept.revoked_at is not None
+        )

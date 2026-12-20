@@ -27,6 +27,18 @@ describe("project", () => {
     expect(s.cost_usd).toBeGreaterThan(0)
   })
 
+  it("marks the run, step and attempt whose cost holds an estimate", () => {
+    const ev = (seq: number, type: RunEvent["type"], data: RunEvent["data"]): RunEvent =>
+      ({ seq, at: "2026-11-13T09:00:00Z", type, step: "a", actor: "Engine", detail: "", data, hash: "" })
+    const s = project([
+      ev(1, "step.ready", { node: "a", visit: 1 }),
+      ev(2, "step.started", { attempt: 1, session: null }),
+      ev(3, "step.succeeded", { cost: 0.2, cost_estimated: true }),
+    ])
+    expect([s.cost_estimated, s.steps[0]!.cost_estimated, s.steps[0]!.attempts[0]!.cost_estimated]).toEqual([true, true, true])
+    expect(project([ev(1, "step.ready", { node: "a", visit: 1 }), ev(2, "step.succeeded", { cost: 0.2 })]).cost_estimated).toBeFalsy()
+  })
+
   it("lists the lanes steps start in, and a new lane's session from its first brief", () => {
     const s = project(run(SPECS.lead).events)
     expect(s.lanes.map((l) => l.id)).toEqual(["main:sales"])

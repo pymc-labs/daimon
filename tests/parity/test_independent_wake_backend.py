@@ -151,6 +151,7 @@ async def test_turn_tail_drains_other_callers_timer_with_its_own_provider_contex
     discord_thread.id = 4242
     web_client = MagicMock()
     web_client.conversations_replies = AsyncMock(return_value={"messages": []})
+    web_client.chat_postMessage = AsyncMock()
 
     async def drain() -> None:
         # This is the turn-tail entry point; the originating caller still owns its
@@ -192,10 +193,12 @@ async def test_turn_tail_drains_other_callers_timer_with_its_own_provider_contex
         if deny_first_run:
             async with db_session_factory() as session:
                 pending = await get_continuation(session, idempotency_key=request.idempotency_key)
-            assert pending is not None and pending.status == "pending"
-            assert pending.skip_reason is None and pending.delivered_at is None
-            assert pending.attempts == 0 and pending.started_at is None
-            assert pending.lease_owner is None and not deliveries
+            # Refused for good: it ends once, never retried unseen.
+            assert pending is not None and pending.status == "skipped"
+            assert pending.skip_reason == "provider_guard_denied"
+            assert pending.delivered_at is None and not deliveries
+            if platform == "slack":
+                web_client.chat_postMessage.assert_awaited_once()
         async with db_session_factory() as session:
             after = await get_continuation(session, idempotency_key=request.idempotency_key)
         assert after is not None

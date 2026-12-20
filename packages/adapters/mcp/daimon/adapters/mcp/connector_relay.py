@@ -576,16 +576,8 @@ def is_github_connector(url: str, public_url: str) -> bool:
     )
 
 
-def route_github(
-    connectors: Mapping[str, Connector], public_url: str, *, carded: bool
-) -> dict[str, Connector]:
-    """Point the `github` connector at Daimon's router, which picks each call's App token.
-
-    Only on a carded provider turn: a self-hosted harness's uncarded credential has no
-    router bearer (`TurnRouters.bearer`), so its `github` keeps its own server.
-    """
-    if not carded:
-        return dict(connectors)
+def route_github(connectors: Mapping[str, Connector], public_url: str) -> dict[str, Connector]:
+    """Point the `github` connector at Daimon's router, which picks each call's App token."""
     router = github_router_url(public_url)
     return {
         key: replace(c, url=router) if is_github_connector(c.url, public_url) else c
@@ -594,10 +586,10 @@ def route_github(
 
 
 class TurnRouters:
-    """Each provider turn's GitHub router bearer, opened once per turn credential.
+    """Each relayed turn's GitHub router bearer, opened once per turn credential.
 
-    Only Daimon holds a bearer: the provider sees the relay's tool results. The
-    turn's end closes its router (`TemplateMCPCredential.finalize`).
+    Only Daimon holds a bearer: the provider or harness sees the relay's tool
+    results. The turn's end closes its router (`template_mcp.end_turn_credential`).
     """
 
     def __init__(self, sessionmaker: async_sessionmaker[AsyncSession], settings: Settings) -> None:
@@ -614,8 +606,7 @@ class TurnRouters:
         from daimon.core.github_turn_router import TURN_ROUTER_TTL, open_turn_router
 
         jti, expires_at = turn.token_jti, turn.expires_at
-        # Only a provider turn's credential has an end that closes its router.
-        if not turn.carded or jti is None or expires_at is None:
+        if jti is None or expires_at is None:
             return None
         now = datetime.now(UTC)
         until = min(expires_at, now + TURN_ROUTER_TTL)
@@ -692,7 +683,7 @@ def build_connector_relay(
     async def load_connectors(turn: RelayTurn, origin: TurnOriginRow) -> Mapping[str, Connector]:
         found = await _load_connectors(turn, origin)
         # With the GitHub App, `github` reaches the agent's repos as on Claude.
-        return route_github(found, public_url, carded=turn.carded) if routers.configured else found
+        return route_github(found, public_url) if routers.configured else found
 
     async def _load_connectors(turn: RelayTurn, origin: TurnOriginRow) -> Mapping[str, Connector]:
         if origin.responder_ma_agent_id.startswith(DAIMON_ID_PREFIXES):

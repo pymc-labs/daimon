@@ -121,6 +121,7 @@ class PurgePreview(BaseModel):
     monitored_events: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     workflows: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     ops_events: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    selfhosted_memories: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     # Provider-neutral conversation state erased with the account (stores.mux_erasure),
     # one row per PurgeReport mux field.
     mux_slots: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
@@ -131,6 +132,7 @@ class PurgePreview(BaseModel):
     mux_release_requests: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     mux_operations: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     host_call_cards: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    write_proofs: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     # What stays, so the confirmation can say so: conversations other people share with
     # the person (and the person's requests in them), and settlement records.
     retained_shared_conversations: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
@@ -181,9 +183,11 @@ def held_lines(preview: PurgePreview) -> list[str]:
         (preview.mux_slots, "saved conversation"),
         (preview.mux_journal_events, "saved conversation message"),
         (preview.host_call_cards, "approval request"),
+        (preview.write_proofs, "signed approval record"),
         (preview.monitored_events, "record admins can read"),
         (preview.workflows, "workflow record"),
         (preview.ops_events, "failure record"),
+        (preview.selfhosted_memories, "personal memory file"),
     )
     parts = [
         "saved settings"

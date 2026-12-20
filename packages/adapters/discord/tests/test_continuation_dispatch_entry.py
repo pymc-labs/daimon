@@ -54,6 +54,7 @@ from daimon.core.turn.state import TurnState
 from daimon.testing.discord_builders import discord_runtime
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .harness import make_bot
@@ -466,6 +467,20 @@ async def _run_continuation(
                 )
             assert origin is not None
             assert origin.attended is kwargs["attended"]
+            async with db_session_factory() as evidence_db:
+                assert (
+                    await evidence_db.scalar(
+                        text(
+                            "SELECT direct_mention_user_id IS NULL AND door_release_evidence IS NULL "
+                            "FROM turn_origins WHERE id = :id"
+                        ),
+                        {"id": origin.id},
+                    )
+                    is True
+                )
+            assert (origin.direct_mention_message_id, origin.lease_holder) == (None, None), (
+                "a continuation has no gateway evidence or lease holder for a read"
+            )
             return run_turn.return_value
 
         run_turn.side_effect = check_origin

@@ -24,11 +24,7 @@ from daimon.core.agent_pins import pin_refusal
 from daimon.core.authz import Place, Subject
 from daimon.core.channel_skills import NativeSkillDeleteGuard, refuse_native_skill_delete
 from daimon.core.config import load_settings
-from daimon.core.defaults.ma_index import (
-    find_agent_by_daimon_tag,
-    find_skill_by_display_title,
-    list_skills_lenient,
-)
+from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_ACCOUNT,
     MA_METADATA_KEY_MANAGED,
@@ -40,6 +36,7 @@ from daimon.core.errors import StoreError
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import list_skill_versions
 from daimon.core.operation_policy import TargetFacts, decide_operation
+from daimon.core.skill_listing import find_library_row, library_rows, reads_catalog
 from daimon.core.skill_sync import SyncReport, sync_agent_skills
 from daimon.core.skills.add import (
     add_agent_skill,
@@ -56,6 +53,7 @@ from daimon.core.skills.attachments import (
 )
 from daimon.core.skills.ingest import SkillBundle
 from daimon.core.skills.pipeline import run_skill_sync
+from daimon.core.skills.selfhosted import catalog_of, stored_versions
 from daimon.core.specs import SkillRepo
 from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.seeded_skills import list_seeded_skill_names
@@ -128,6 +126,7 @@ async def sync_skills(
             seeded_skill_names=seeded_skill_names,
             # The operator owns the library.
             is_admin=True,
+            sessions=rt.sessionmaker,
         )
 
     if http_client is not None:
@@ -237,6 +236,7 @@ async def sync_agent(
             principal_id=principal.account_id,
             tenant_id=tenant_id,
             agent_name=agent_name,
+            account_id=principal.account_id,
             repos=repos,
             sessionmaker=rt.sessionmaker,
             fernet=fernet,
@@ -309,7 +309,7 @@ async def list_skills(
             session, tenant_id=tenant_id, os_user=rt.settings.cli.local_user
         )
     # Session closed. MA calls below.
-    all_rows, truncated = await list_skills_lenient(rt.anthropic)
+    all_rows, truncated = await library_rows(rt.anthropic, rt.sessionmaker, tenant_id=tenant_id)
     if truncated:
         console.print(
             "[yellow]Warning: skill list is truncated at the MA page limit — "
@@ -367,14 +367,20 @@ async def get_skill(
         )
     # Session closed. MA calls below.
     canonical = tenant_scoped_display_title(tenant_id=tenant_id, name=name)
-    skill = await find_skill_by_display_title(rt.anthropic, canonical, on_truncation="degrade")
+    skill = await find_library_row(
+        rt.anthropic, rt.sessionmaker, tenant_id=tenant_id, display_title=canonical
+    )
     if skill is None:
         raise StoreError(f"no skill named {name!r} in your account.")
-    version_count = 0
-    async for _ in list_skill_versions(
-        rt.anthropic, skill.id, scope=resource_scope(tenant_id=str(tenant_id))
-    ):
-        version_count += 1
+    scope = resource_scope(tenant_id=str(tenant_id))
+    if reads_catalog(rt.anthropic, skill.id):
+        version_count = len(
+            await stored_versions(catalog_of(rt.sessionmaker, tenant_id), scope, skill.id)
+        )
+    else:
+        version_count = 0
+        async for _ in list_skill_versions(rt.anthropic, skill.id, scope=scope):
+            version_count += 1
     cols = ("display_title", "id", "source", "created_at")
     emit_rows(console, [skill], columns=cols, as_json=as_json)
     if not as_json:
@@ -441,7 +447,9 @@ async def delete_skill(
             session, tenant_id=tenant_id, os_user=rt.settings.cli.local_user
         )
     canonical = tenant_scoped_display_title(tenant_id=tenant_id, name=name)
-    skill = await find_skill_by_display_title(rt.anthropic, canonical, on_truncation="degrade")
+    skill = await find_library_row(
+        rt.anthropic, rt.sessionmaker, tenant_id=tenant_id, display_title=canonical
+    )
     if skill is None:
         raise StoreError(f"no skill named {name!r} in your account.")
 
@@ -466,7 +474,13 @@ async def delete_skill(
     # creation there; deleting it would fail each of those turns. This first
     # look only shapes the prompt; the decision is made again under the lock.
     async with rt.sessionmaker() as session:
-        preview = await find_skill_attachments(rt.anthropic, session, skill_id=skill.id)
+        preview = await find_skill_attachments(
+            rt.anthropic,
+            session,
+            skill_id=skill.id,
+            records=rt.sessionmaker,
+            tenant_id=tenant_id,
+        )
     if preview and not force:
         raise _refusal(preview)
     question = f"delete skill {name!r} in {tenant_label}?"
@@ -487,6 +501,7 @@ async def delete_skill(
             skill_id=skill.id,
             detach=force,
             scope=resource_scope(tenant_id=str(tenant_id)),
+            records=rt.sessionmaker,
         )
         if not outcome.deleted:
             raise _refusal(outcome.attachments)

@@ -14,6 +14,10 @@ export const EFFECT: Record<Effect, { label: string; count: string; fact: string
 
 export { PROVIDER } from "@/lib/providers"
 
+/** A model's price line; a model that costs nothing is Free. */
+export const priceLine = (m: { in_usd: number; out_usd: number; web_search?: boolean }) =>
+  (m.in_usd === 0 && m.out_usd === 0 ? "Free" : `$${m.in_usd} / $${m.out_usd} per M`) + (m.web_search ? ", with web search" : "")
+
 export const EFFORT_LABEL = { low: "Low", medium: "Medium", high: "High", xhigh: "X-high", max: "Max" } as const
 
 export const RULE: Record<ToolRule, { label: string; cls: string }> = {

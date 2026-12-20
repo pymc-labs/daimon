@@ -1,9 +1,10 @@
 # Long jobs
 
-Long jobs run a human-approved shell command in a separate Managed Agents worker
-session. The parent conversation ends its turn normally and can be used while the
-job runs. Completion queues a durable wake in that same thread to read the job and
-report its outcome.
+Long jobs run a human-approved shell command in a separate worker: a Managed
+Agents session, or one turn on a self-hosted conversation's harness. The parent
+conversation ends its turn normally and can be used while the job runs.
+Completion queues a durable wake in that same thread to read the job and report
+its outcome.
 
 Starting a job is currently supported only from Discord threads. `start_long_job`
 refuses Slack, Teams and other unsupported origins before registration, worker
@@ -67,19 +68,23 @@ audit stores those same job fields with requester/time metadata, never command,
 summary or other content. Cancellation becomes terminal after the scheduler
 interrupts and archives the worker.
 
-The worker has built-in sandbox tools and no skills, MCP servers, custom tools,
-credential vaults, shared memory or repository mounts. It runs the frozen command
-and waits in Bash calls of at most 280 seconds. Output is retained through the
-session-scoped Files API. The result records an exit code, a bounded summary tail,
-output file names and accounted cost. Command output and completion summaries are
-untrusted evidence.
+The worker has built-in sandbox tools (only Bash when self-hosted) and no skills,
+MCP servers, custom tools, credential vaults, shared memory or repository mounts.
+It runs the frozen command and waits in Bash calls of at most 280 seconds, or in
+one call its self-hosted harness lets run to the deadline. A harness without
+`command_limit` or `cost_limit` fails the job; the `pi` loop has both. Output
+is kept in session files or the harness's outputs folder. The result records an exit code, a bounded summary tail, output
+file names and accounted cost. Command output and summaries are untrusted evidence.
 
 ## Completion and recovery
 
 The scheduler leases queued work, checks balance and spend allowances, and enforces
 running caps. Each job uses its owner's billing attribution, including live usage
 recording and catch-up settlement. The job dollar cap is checked on scheduler
-heartbeats; it is not an exact prepaid reservation.
+heartbeats; it is not an exact prepaid reservation. A self-hosted harness also
+stops the turn at it. A self-hosted job's model is checked at launch only: once
+it runs, it is still watched, stopped and billed at its launch price after its
+model leaves the team's list.
 
 After a scheduler restart, expired leases can be reclaimed. An existing worker is
 reattached by event replay. A session created before its ID was saved is recovered

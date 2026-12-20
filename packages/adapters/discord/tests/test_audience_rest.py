@@ -13,11 +13,17 @@ import httpx
 import pytest
 from daimon.adapters.discord.audience_rest import (
     MEMBER_PAGE,
+    DiscordRestReader,
     ReadFailed,
+    ValidatedScan,
+    ValidationError,
     rooms_from_snapshot,
     snapshot_from_payloads,
+    validate_rest_payloads,
 )
 from daimon.core.audience_facts import AudienceMember, RoomFacts
+from daimon.core.signed_contents import ScanFacts
+from pydantic import SecretStr
 
 from . import audience_fakes as fake
 
@@ -290,3 +296,496 @@ async def test_an_exhausted_bucket_cools_its_route_before_the_next_request() -> 
     server.hooks["members"] = last_in_bucket
     await discord_api.reader().read(fake.GUILD, now=NOW)
     assert len(sent) == 2 and sent[1] - sent[0] >= 0.03
+
+
+def _signed_payloads() -> dict[str, Any]:
+    return _payloads(fake.RestServer())
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (lambda p: p["channels"][0].update(flags=1 << 17), "channel_masked"),
+        (lambda p: p["channels"].append(p["channels"][0]), "channel_duplicate"),
+        (lambda p: p["channels"][0].update(flags=True), "channel_flags"),
+        (lambda p: p["channels"][0].update(parent_id="2"), "category_invalid"),
+        pytest.param(_break("guild.features"), "guild_features_missing", id="missing-features"),
+        pytest.param(
+            lambda p: p["guild"].update(features=None), "guild_features_invalid", id="null-features"
+        ),
+        pytest.param(_break("guild.nsfw_level"), "guild_nsfw_level_missing", id="missing-level"),
+        pytest.param(
+            lambda p: p["guild"].update(nsfw_level=True),
+            "guild_nsfw_level_invalid",
+            id="boolean-level",
+        ),
+    ],
+)
+def test_signed_validation_refuses_unsafe_ordinary_success(change, reason) -> None:
+    payloads = _signed_payloads()
+    change(payloads)
+    snapshot = snapshot_from_payloads(str(fake.GUILD), now=NOW, **payloads)
+    assert snapshot.guild_id == str(fake.GUILD), "ordinary parsing still accepts this response"
+
+    assert validate_rest_payloads(
+        str(fake.GUILD), bot_user_id=str(fake.BOT), now=NOW, **payloads
+    ) == ValidationError(reason), "signed validation refuses the ambiguous result"
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (_break("guild"), "guild_missing"),
+        (_break("guild.id"), "guild_id_missing"),
+        (_break("guild.owner_id"), "owner_id_missing"),
+        (_break("guild.roles"), "roles_missing"),
+        (lambda p: p["guild"]["roles"].__setitem__(0, None), "role_missing"),
+        (_break("guild.roles.0.id"), "role_id_missing"),
+        (_break("guild.roles.0.permissions"), "role_permissions_missing"),
+        (_break("channels"), "channels_missing"),
+        (lambda p: p["channels"].__setitem__(0, None), "channel_missing"),
+        (_break("channels.0.id"), "channel_id_missing"),
+        (_break("channels.0.type"), "channel_type_missing"),
+        (_break("channels.0.name"), "channel_name_missing"),
+        (_break("channels.0.permission_overwrites"), "overwrites_missing"),
+        (
+            lambda p: p["channels"][0]["permission_overwrites"].__setitem__(0, None),
+            "overwrite_missing",
+        ),
+        (_break("channels.0.permission_overwrites.0.id"), "overwrite_id_missing"),
+        (_break("channels.0.permission_overwrites.0.type"), "overwrite_type_missing"),
+        (_break("channels.0.permission_overwrites.0.allow"), "overwrite_allow_missing"),
+        (_break("channels.0.permission_overwrites.0.deny"), "overwrite_deny_missing"),
+        (_break("threads.threads"), "threads_missing"),
+        (lambda p: p["threads"]["threads"].__setitem__(0, None), "thread_missing"),
+        (_break("threads.threads.0.id"), "thread_id_missing"),
+        (_break("threads.threads.0.type"), "thread_type_missing"),
+        (_break("threads.threads.0.name"), "thread_name_missing"),
+        (_break("threads.threads.0.parent_id"), "thread_parent_missing"),
+        (lambda p: p["member_pages"].__setitem__(0, None), "members_missing"),
+        (lambda p: p["member_pages"][0].__setitem__(0, None), "member_missing"),
+        (_break("member_pages.0.0.user"), "member_user_missing"),
+        (_break("member_pages.0.0.user.id"), "member_id_missing"),
+        (lambda p: p["member_pages"][0][0]["roles"].append(1), "member_role_missing"),
+        (
+            lambda p: p["member_pages"][0][0].update(communication_disabled_until=1),
+            "timeout_missing",
+        ),
+        (lambda p: p["guild"].update(id="9"), "guild_id_mismatch"),
+        (lambda p: p["guild"]["roles"].append(p["guild"]["roles"][0]), "role_duplicate"),
+        (_break("guild.roles.0"), "everyone_role_missing"),
+        (lambda p: p["member_pages"][0].extend([None] * 1000), "member_page_too_long"),
+        (lambda p: p["member_pages"].append([]), "member_page_short"),
+        (lambda p: p["member_pages"][0].reverse(), "member_order"),
+        (lambda p: p["member_pages"].clear(), "member_pages_incomplete"),
+        (_break("member_pages.0.0"), "owner_not_a_member"),
+        (lambda p: p["member_pages"][0][0]["roles"].append("9"), "member_role_unresolved"),
+        (lambda p: p["member_pages"][0][7]["user"].update(bot=1), "member_bot"),
+        (lambda p: p["threads"]["threads"][0].update(type=4), "thread_type"),
+        (lambda p: p["channels"][0]["permission_overwrites"][0].update(type=3), "overwrite_type"),
+        (lambda p: p["member_pages"][0][0].update(communication_disabled_until="bad"), "timeout"),
+        (lambda p: p["channels"][0].update(id="01"), "invalid_id"),
+        (lambda p: p["guild"].update(id="0" + str(fake.GUILD)), "invalid_id"),
+        (lambda p: p["guild"].update(owner_id="010"), "invalid_id"),
+        (lambda p: p["member_pages"][0][0]["user"].update(id="²"), "invalid_id"),
+        (lambda p: p["channels"][0].update(guild_id="9"), "guild_id_mismatch"),
+        (lambda p: p["guild"]["roles"][0].update(permissions="١"), "permission_bits"),
+        (lambda p: p["guild"]["roles"][0].update(permissions=str(1 << 63)), "permission_bits"),
+        (
+            lambda p: p["member_pages"][0][0]["roles"].append(str(fake.CORE)),
+            "member_role_duplicate",
+        ),
+        (lambda p: p.update(now=NOW.replace(tzinfo=None)), "now_timezone"),
+        (
+            lambda p: p["member_pages"][0][0].update(
+                communication_disabled_until="2026-05-01T00:00:00"
+            ),
+            "timeout_timezone",
+        ),
+        (lambda p: p.update(bot_user_id="9"), "bot_missing"),
+        (lambda p: p.update(bot_user_id="10"), "bot_not_bot"),
+        pytest.param(
+            _break("guild.features"), "guild_features_missing", id="guild-features-missing"
+        ),
+        pytest.param(
+            lambda p: p["guild"].update(features=[0]),
+            "guild_features_invalid",
+            id="guild-features-invalid",
+        ),
+        pytest.param(
+            _break("guild.nsfw_level"), "guild_nsfw_level_missing", id="guild-level-missing"
+        ),
+        pytest.param(
+            lambda p: p["guild"].update(nsfw_level=4),
+            "guild_nsfw_level_invalid",
+            id="guild-level-invalid",
+        ),
+        pytest.param(
+            lambda p: (p["guild"].pop("features"), p.update(bot_user_id="10")),
+            "bot_not_bot",
+            id="bot-before-features",
+        ),
+        pytest.param(
+            lambda p: p["guild"].update(features=None, nsfw_level=None),
+            "guild_features_invalid",
+            id="features-before-level",
+        ),
+        pytest.param(
+            lambda p: (p["guild"].pop("nsfw_level"), p["channels"][0].update(flags=True)),
+            "guild_nsfw_level_missing",
+            id="level-before-channel",
+        ),
+        (lambda p: p["threads"]["threads"][0].update(id="2"), "channel_duplicate"),
+        (lambda p: p["channels"][0].update(type=3), "channel_type"),
+        (lambda p: p["channels"][0].update(flags=-1), "channel_flags"),
+        (lambda p: p["channels"][0].update(flags=(1 << 17) | 1), "channel_masked"),
+        (
+            lambda p: p["channels"][0]["permission_overwrites"].append(
+                p["channels"][0]["permission_overwrites"][0]
+            ),
+            "overwrite_duplicate",
+        ),
+        (
+            lambda p: p["channels"][0]["permission_overwrites"][0].update(type=0, id="9"),
+            "overwrite_role_unresolved",
+        ),
+        pytest.param(_break("channels.0.parent_id"), "category_missing", id="room-parent-omitted"),
+        (lambda p: p["channels"][0].update(parent_id="1"), "category_invalid"),
+        pytest.param(
+            lambda p: p["channels"].extend(
+                [
+                    {
+                        "id": "8",
+                        "name": "item-a",
+                        "type": 4,
+                        "parent_id": None,
+                        "permission_overwrites": [],
+                    },
+                    {
+                        "id": "9",
+                        "name": "item-b",
+                        "type": 4,
+                        "parent_id": "8",
+                        "permission_overwrites": [],
+                    },
+                ]
+            ),
+            "category_invalid",
+            id="nested-category",
+        ),
+        (lambda p: p["threads"]["threads"][0].update(parent_id="9"), "thread_parent_unresolved"),
+        (_break("threads.threads.0.thread_metadata.archived"), "thread_metadata"),
+        (
+            lambda p: p["threads"]["threads"][0]["thread_metadata"].update(archived=True),
+            "thread_archived",
+        ),
+        (lambda p: p["channels"][0].update(permissions="0"), "permission_shape"),
+        pytest.param(None, None, id="category-parent-null"),
+        pytest.param(_break("channels.2.parent_id"), None, id="category-parent-omitted"),
+    ],
+)
+def test_signed_validation_binds_bot_categories_and_complete_pages(change, reason):
+    payloads = _signed_payloads()
+    guild_id = str(fake.GUILD)
+    payloads.update(now=NOW, bot_user_id=str(fake.BOT))
+    if reason is not None:
+        change(payloads)
+        for key in ("guild", "channels", "threads"):
+            payloads.setdefault(key, None)
+        assert validate_rest_payloads(guild_id, **payloads) == ValidationError(reason)
+        return
+    payloads["channels"][0]["parent_id"] = "8"
+    payloads["channels"].append(
+        {
+            "id": "8",
+            "name": "item-a",
+            "type": 4,
+            "parent_id": None,
+            "nsfw": False,
+            "permission_overwrites": [],
+        }
+    )
+    if change is not None:
+        change(payloads)
+    original_page = payloads["member_pages"][0]
+    payloads["member_pages"] = [
+        original_page + [fake.rest_member(100 + n, fake.CORE) for n in range(992)],
+        [],
+    ]
+    before = copy.deepcopy(payloads)
+    assert validate_rest_payloads(guild_id, **payloads) == ValidatedScan(
+        ScanFacts({"1": "8"}, {"8": False}, {"1": False, "2": False}, frozenset(), 0, ()),
+        "40",
+    )
+    assert (
+        snapshot_from_payloads(
+            guild_id,
+            now=NOW,
+            **{k: v for k, v in payloads.items() if k not in {"now", "bot_user_id"}},
+        )
+        .channels[0]
+        .parent_id
+        is None
+    ), "the ordinary snapshot continues to ignore channel categories"
+    assert payloads == before, "the reader's payloads are unchanged"
+    payloads["member_pages"].pop()
+    assert validate_rest_payloads(guild_id, **payloads) == ValidationError(
+        "member_pages_incomplete"
+    )
+
+
+@pytest.mark.parametrize("observer_error", [None, RuntimeError, asyncio.CancelledError])
+async def test_on_parsed_preserves_ordinary_result_and_failures(observer_error):
+    servers = {gid: _payloads(fake.RestServer(gid)) for gid in (fake.GUILD, fake.GUILD + 1)}
+    calls, scans = [], {}
+    reached, release = asyncio.Event(), asyncio.Event()
+
+    class DecodedResponse(httpx.Response):
+        def __init__(self, value):
+            super().__init__(200)
+            self.value = value
+
+        def json(self):
+            return self.value
+
+    async def transport(request):
+        _, _, _, guild_id, *suffix = request.url.path.strip("/").split("/")
+        gid = int(guild_id)
+        route = suffix[0] if suffix else "guild"
+        calls.append((gid, route))
+        if route == "guild" and gid == fake.GUILD:
+            reached.set()
+            await release.wait()
+        if route == "members":
+            assert request.url.params == httpx.QueryParams({"after": "0", "limit": "1000"})
+            return DecodedResponse(servers[gid]["member_pages"][0])
+        return DecodedResponse(servers[gid][route])
+
+    def observe(scan):
+        scans[scan.guild_id] = scan
+        if observer_error is not None:
+            raise observer_error("optional observer")
+
+    clock = 2.0
+    second_now = NOW + timedelta(seconds=1)
+    reader = DiscordRestReader(
+        SecretStr("example"), transport=httpx.MockTransport(transport), monotonic=lambda: clock
+    )
+    reader.limits.global_until = 1.0
+    first = asyncio.create_task(reader.read(fake.GUILD, now=NOW, on_parsed=observe))
+    try:
+        await asyncio.wait_for(reached.wait(), timeout=2)
+        second = await reader.read(fake.GUILD + 1, now=second_now, on_parsed=observe)
+        assert str(fake.GUILD) not in scans, "an incomplete simultaneous scan has no callback"
+    finally:
+        release.set()
+        first_snapshot = await first
+    for snapshot, now in [(first_snapshot, NOW), (second, second_now)]:
+        scan = scans[snapshot.guild_id]
+        payloads = servers[int(snapshot.guild_id)]
+        assert scan.snapshot is snapshot and scan.now is now
+        assert scan.guild is payloads["guild"] and scan.channels is payloads["channels"]
+        assert (
+            scan.threads is payloads["threads"]
+            and scan.member_pages[0] is payloads["member_pages"][0]
+        )
+        before = copy.deepcopy(payloads)
+        expected = (
+            ValidatedScan(ScanFacts({}, {}, {"1": False, "2": False}, frozenset(), 0, ()), "40")
+            if scan.guild_id == str(fake.GUILD)
+            else ValidationError("overwrite_role_unresolved")
+        )
+        assert (
+            validate_rest_payloads(
+                scan.guild_id,
+                guild=scan.guild,
+                channels=scan.channels,
+                threads=scan.threads,
+                member_pages=scan.member_pages,
+                bot_user_id=str(fake.BOT),
+                now=now,
+            )
+            == expected
+        ), "signed validation runs separately on the captured payload"
+        assert snapshot_from_payloads(scan.guild_id, now=now, **payloads) == snapshot, (
+            "signed validation preserves the ordinary result"
+        )
+        assert payloads == before, "signed validation leaves the captured input untouched"
+    assert sorted(calls) == [
+        (gid, route)
+        for gid in (fake.GUILD, fake.GUILD + 1)
+        for route in ("channels", "guild", "members", "threads")
+    ]
+    assert reader.limits.global_until == 1.0 and not reader.limits.routes
+    scans.clear()
+    del servers[fake.GUILD]["guild"]["owner_id"]
+    with pytest.raises(ReadFailed, match="owner_id_missing"):
+        await reader.read(fake.GUILD, now=NOW, on_parsed=observe)
+    reached.clear()
+    release.clear()
+    cancelled = asyncio.create_task(reader.read(fake.GUILD, now=NOW, on_parsed=observe))
+    await asyncio.wait_for(reached.wait(), timeout=2)
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+    assert not scans, "failed and cancelled ordinary reads do not invoke the callback"
+
+
+@pytest.mark.parametrize(
+    ("features", "level", "expected"),
+    [
+        pytest.param(["EXAMPLE"], 0, (), id="unfamiliar"),
+        pytest.param(
+            ["discoverable", " PREVIEW_ENABLED", "DISCOVERABLE "], 1, (), id="exact-spelling"
+        ),
+        pytest.param(["MEMBER_VERIFICATION_GATE_ENABLED"], 2, (), id="screening-only"),
+        pytest.param(["COMMUNITY"], 3, (), id="community-only"),
+        pytest.param(["DISCOVERABLE"], 0, ("DISCOVERABLE",), id="discoverable"),
+        pytest.param(["PREVIEW_ENABLED"], 0, ("PREVIEW_ENABLED",), id="preview"),
+        pytest.param(
+            ["DISCOVERABLE", "PREVIEW_ENABLED"], 0, ("DISCOVERABLE", "PREVIEW_ENABLED"), id="both"
+        ),
+        pytest.param(
+            ["PREVIEW_ENABLED", "EXAMPLE", "DISCOVERABLE"],
+            0,
+            ("DISCOVERABLE", "PREVIEW_ENABLED"),
+            id="reordered",
+        ),
+        pytest.param(["EXAMPLE", "EXAMPLE"], 0, "guild_features_invalid", id="duplicate-unknown"),
+        pytest.param(
+            ["DISCOVERABLE", "DISCOVERABLE"], 0, "guild_features_invalid", id="duplicate-protected"
+        ),
+        pytest.param("DISCOVERABLE", 0, "guild_features_invalid", id="features-not-list"),
+        pytest.param([], False, "guild_nsfw_level_invalid", id="level-false"),
+        pytest.param([], True, "guild_nsfw_level_invalid", id="level-true"),
+        pytest.param([], 0.0, "guild_nsfw_level_invalid", id="level-float"),
+        pytest.param([], "0", "guild_nsfw_level_invalid", id="level-string"),
+        pytest.param([], -1, "guild_nsfw_level_invalid", id="level-negative"),
+    ],
+)
+def test_signed_scan_normalizes_guild_evidence(features, level, expected):
+    payloads = _signed_payloads()
+    payloads["guild"].update(features=features, nsfw_level=level)
+    found = validate_rest_payloads(str(fake.GUILD), bot_user_id=str(fake.BOT), now=NOW, **payloads)
+    if isinstance(expected, str):
+        assert found == ValidationError(expected), "malformed guild evidence refuses certification"
+    else:
+        assert found == ValidatedScan(
+            ScanFacts({}, {}, {"1": False, "2": False}, frozenset(), level, expected), "40"
+        ), "only explicitly protected feature names are certified"
+
+
+@pytest.mark.parametrize(
+    ("target", "supplied", "expected"),
+    [
+        pytest.param(target, supplied, expected, id=f"{target}-{label}")
+        for target in ("room", "category")
+        for label, supplied, expected in (
+            ("false", False, False),
+            ("true", True, True),
+            ("null", None, None),
+            ("omitted", ..., None),
+            ("numeric", 0, None),
+            ("malformed", {"example": True}, None),
+        )
+    ],
+)
+def test_signed_scan_age_evidence_is_local(target, supplied, expected):
+    payloads = _signed_payloads()
+    room = payloads["channels"][0]
+    category = {"id": "8", "type": 4, "name": "item-a", "nsfw": False, "permission_overwrites": []}
+    room["parent_id"] = "8"
+    payloads["channels"].append(category)
+    for channel_id, kind in [("11", 2), ("12", 13), ("13", 15), ("14", 16)]:
+        payloads["channels"].append(
+            {
+                "id": channel_id,
+                "type": kind,
+                "name": "item-a",
+                "parent_id": "8",
+                "nsfw": False,
+                "permission_overwrites": [],
+            }
+        )
+    selected = room if target == "room" else category
+    if supplied is ...:
+        del selected["nsfw"]
+    else:
+        selected["nsfw"] = supplied
+    found = validate_rest_payloads(str(fake.GUILD), bot_user_id=str(fake.BOT), now=NOW, **payloads)
+    assert found == ValidatedScan(
+        ScanFacts(
+            {"1": "8", "11": "8", "12": "8", "13": "8", "14": "8"},
+            {"8": expected if target == "category" else False},
+            {"1": expected if target == "room" else False, "2": False, "13": False, "14": False},
+            frozenset(),
+            0,
+            (),
+        ),
+        "40",
+    ), "the scan retains local uncertainty and ignores voice and stage age fields"
+
+
+@pytest.mark.parametrize(
+    ("kind", "supplied", "parent_age", "category_age", "expected"),
+    [
+        pytest.param(10, ..., False, False, False, id="announcement-omitted"),
+        pytest.param(10, True, False, False, True, id="announcement-true"),
+        pytest.param(11, ..., False, False, False, id="public-omitted"),
+        pytest.param(11, False, False, False, False, id="public-false"),
+        pytest.param(11, True, False, False, True, id="public-true"),
+        pytest.param(11, None, False, False, True, id="public-null"),
+        pytest.param(11, 0, False, False, True, id="public-zero"),
+        pytest.param(11, 1, False, False, True, id="public-one"),
+        pytest.param(11, {}, False, False, True, id="public-object"),
+        pytest.param(11, True, True, False, False, id="restricted-parent"),
+        pytest.param(11, True, None, False, False, id="unknown-parent-age"),
+        pytest.param(11, True, False, True, False, id="restricted-category"),
+        pytest.param(11, True, False, None, False, id="unknown-category-age"),
+        pytest.param(12, True, False, False, False, id="private"),
+        pytest.param(11, ..., False, False, "thread_parent_unresolved", id="missing-parent"),
+        pytest.param(10, ..., False, False, "thread_parent_unresolved", id="incompatible-parent"),
+        pytest.param(11, True, False, False, "thread_archived", id="archived"),
+    ],
+)
+def test_signed_scan_thread_exceptions_follow_the_eligible_parent(
+    kind,
+    supplied,
+    parent_age,
+    category_age,
+    expected,
+):
+    payloads = _signed_payloads()
+    thread = payloads["threads"]["threads"][0]
+    thread["type"] = kind
+    parent = payloads["channels"][0]
+    parent.update(parent_id="8", nsfw=parent_age)
+    if kind == 10 and expected != "thread_parent_unresolved":
+        parent["type"] = 5
+    payloads["channels"].append(
+        {"id": "8", "type": 4, "name": "item-a", "nsfw": category_age, "permission_overwrites": []}
+    )
+    if supplied is not ...:
+        thread["nsfw"] = supplied
+    if expected == "thread_parent_unresolved" and kind == 11:
+        thread["parent_id"] = "9"
+    if expected == "thread_archived":
+        thread["thread_metadata"]["archived"] = True
+    payloads["channels"].reverse()
+    found = validate_rest_payloads(str(fake.GUILD), bot_user_id=str(fake.BOT), now=NOW, **payloads)
+    wanted = (
+        ValidationError(expected)
+        if isinstance(expected, str)
+        else ValidatedScan(
+            ScanFacts(
+                {"1": "8"},
+                {"8": category_age},
+                {"1": parent_age, "2": False},
+                frozenset({"3"}) if expected else frozenset(),
+                0,
+                (),
+            ),
+            "40",
+        )
+    )
+    assert found == wanted, "only an eligible public branch can need a thread exception"

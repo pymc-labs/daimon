@@ -1,0 +1,57 @@
+{
+  "claims": {
+    "aud": "acme-records",
+    "aud_sha": "cI9adTMJLTZsi8O-PKL50BUsdz-0veR3gGd6PUjbAO0",
+    "exp": 1797206520,
+    "iat": 1797206400,
+    "iss": "daimon-examples",
+    "jti": "example-v2-030",
+    "ws": "chat:workspace-1"
+  },
+  "document": "{\"caller\":{\"entry\":\"routine\",\"kind\":\"unattended\",\"person\":null},\"operation\":{\"kind\":\"read\"},\"place\":{\"evidence\":\"established\",\"outcome\":\"unplaced\"},\"server\":\"acme-records\",\"v\":2}",
+  "expected": {
+    "arguments": {
+      "query": "launch"
+    },
+    "outcome": "ran",
+    "reading": {
+      "caller": {
+        "attended": false,
+        "entry": "routine",
+        "kind": "unattended",
+        "person": null
+      },
+      "operation": {
+        "kind": "read"
+      },
+      "place": {
+        "evidence": "established",
+        "outcome": "unplaced"
+      },
+      "server": "acme-records"
+    },
+    "signed_arguments": null,
+    "tool": "records_search",
+    "tools_run": 1
+  },
+  "issuer": "daimon-examples",
+  "name": "routine-without-a-destination",
+  "needs_a_person": [
+    "records_share"
+  ],
+  "path": "/mcp",
+  "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAljwRRY0gFT3BEqo2Oo6yWqc1+PHs7Jogtsdc5yicvXY=\n-----END PUBLIC KEY-----\n",
+  "reads": [
+    "records_search"
+  ],
+  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_search\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"entry\\\":\\\"routine\\\",\\\"kind\\\":\\\"unattended\\\",\\\"person\\\":null},\\\"operation\\\":{\\\"kind\\\":\\\"read\\\"},\\\"place\\\":{\\\"evidence\\\":\\\"established\\\",\\\"outcome\\\":\\\"unplaced\\\"},\\\"server\\\":\\\"acme-records\\\",\\\"v\\\":2}\"}}}",
+  "server_name": "acme-records",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiY0k5YWRUTUpMVFpzaThPLVBLTDUwQlVzZHotMHZlUjNnR2Q2UFVqYkFPMCIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTAzMCIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.GOYKyr8Xa1e1ZpU34DsCgGupHqf4DF272xPWqXaN1BYG-CrwORlPbaSAkZx2t9lxkE-07t3m6ycm-BSqPNYDDQ",
+  "verify_at": 1797206401,
+  "why": "a routine's read with no destination: it names nobody, and is unplaced with nothing that depends on a place, never private",
+  "workspace": "chat:workspace-1",
+  "writes": [
+    "records_add",
+    "records_share"
+  ]
+}

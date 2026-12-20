@@ -22,15 +22,19 @@ from daimon.core.defaults.loader import DeploymentDefault
 from daimon.core.hub_identity import HubTenant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.membership import CachedMembershipResolver, Membership
+from daimon.core.mux_backend import resource_scope
+from daimon.core.mux_compat import create_owned_agent
 from daimon.core.scope import ChannelScopeRef, TenantScopeRef
 from daimon.core.stores import workspace_members as members_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import Role
-from daimon.core.stores.scoped_config_write import set_fields
+from daimon.core.stores.scoped_config_write import set_fields, unset_fields
 from daimon.testing.factories import make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent_payload
 from fastmcp.exceptions import ToolError
+from mux.contracts.ids import ModelRef
+from mux.contracts.resources import AgentSpec
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -208,10 +212,21 @@ async def test_hub_never_lists_or_resolves_an_isolated_channels_own_agent(
     )
     await db_session.commit()
     router = _agents_router({t1.tenant_id: [("ag_1", "helper"), ("ag_2", "local")]})
-    runtime = _runtime(build_fake_anthropic(router.dispatch), db_session_factory)
+
+    async def fetch(tenant_id: uuid.UUID, guild_id: str, user_id: str) -> Membership:
+        return Membership(is_member=True, is_admin=stored_admin)
+
+    runtime = replace(
+        _runtime(build_fake_anthropic(router.dispatch), db_session_factory),
+        membership_resolver=CachedMembershipResolver(fetch),
+    )
 
     daimons = await _list_daimons_impl(runtime, hub)
     assert [d.name for d in daimons] == ["helper"], "the isolated channel's agent stays hidden"
+    without_hidden = _agents_router({t1.tenant_id: [("ag_1", "helper")]})
+    assert daimons == await _list_daimons_impl(
+        replace(runtime, client=build_fake_anthropic(without_hidden.dispatch)), hub
+    ), "a hidden agent leaves the entire listing unchanged"
     hidden = str(derive_agent_uuid(tenant_id=t1.tenant_id, ma_agent_id="ag_2"))
     with pytest.raises(ToolError, match="not found"):
         await _resolve_daimon(runtime, hub, hidden)
@@ -263,6 +278,31 @@ async def test_resolve_daimon_rejects_ids_outside_the_callers_tenants(
         await _resolve_daimon(runtime, hub, "not-a-uuid")
 
 
+async def test_an_agent_kept_only_by_daimon_is_listed_and_resolved_as_any_other(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    hub = await _two_tenant_hub(db_session)
+    t1, t2 = hub.tenants
+    owned = await create_owned_agent(
+        None,
+        AgentSpec(name="helper", model=ModelRef(provider="selfhosted", id="example")),
+        scope=resource_scope(tenant_id=str(t2.tenant_id), account_id=str(t2.account_id)),
+        records=db_session_factory,
+    )
+    client = build_fake_anthropic(_agents_router({t1.tenant_id: [("ag_1", "helper")]}).dispatch)
+    runtime = _runtime(client, db_session_factory)
+    daimon_id = str(derive_agent_uuid(tenant_id=t2.tenant_id, ma_agent_id=owned.id))
+
+    listed = await _list_daimons_impl(runtime, hub)
+
+    assert [(d.name, d.id) for d in listed] == [
+        ("helper", daimon_id),
+        ("helper", str(derive_agent_uuid(tenant_id=t1.tenant_id, ma_agent_id="ag_1"))),
+    ], "both the remote and the locally kept agent appear in the hub"
+    tenant, agent = await _resolve_daimon(runtime, hub, daimon_id)
+    assert (tenant.tenant_id, agent.id) == (t2.tenant_id, owned.id), "every daimon_id tool finds it"
+
+
 async def test_auth_for_acts_as_the_callers_account_in_that_tenant(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -283,14 +323,20 @@ async def test_auth_for_acts_as_the_callers_account_in_that_tenant(
 
 
 @pytest.mark.parametrize("admin", [False, True])
+@pytest.mark.parametrize("responder", ["helper", None])
 async def test_hub_member_lists_only_workspace_responder_while_admin_sees_drafts(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     admin: bool,
+    responder: str | None,
 ) -> None:
     hub = await _two_tenant_hub(db_session)
     tenant = hub.tenants[0]
     await set_role(db_session, tenant.account_id, Role.ADMIN if admin else Role.USER)
+    if responder is None:
+        await unset_fields(
+            db_session, scope=TenantScopeRef(tenant_id=tenant.tenant_id), fields=["agent_name"]
+        )
     await db_session.commit()
     client = build_fake_anthropic(
         _agents_router(
@@ -307,7 +353,8 @@ async def test_hub_member_lists_only_workspace_responder_while_admin_sees_drafts
         _runtime(client, db_session_factory), membership_resolver=CachedMembershipResolver(fetch)
     )
     listed = await _list_daimons_impl(runtime, hub)
-    assert {agent.name for agent in listed} == ({"helper", "draft"} if admin else {"helper"})
+    expected = ["draft", "helper"] if admin else ["helper"] if responder else []
+    assert [agent.name for agent in listed] == expected, "drafts require current admin access"
     hidden = str(derive_agent_uuid(tenant_id=tenant.tenant_id, ma_agent_id="ag_draft"))
     if not admin:
         with pytest.raises(ToolError, match="not found"):

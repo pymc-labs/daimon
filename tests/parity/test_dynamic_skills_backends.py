@@ -178,10 +178,11 @@ def test_each_skill_is_attached_or_loadable_on_every_backend() -> None:
             assert (attached, loadable) == want, f"{value} on {backend}"
 
 
-def test_the_read_tool_gates_channel_skills_on_claude_alone() -> None:
+def test_the_read_tool_gates_channel_skills_off_gemini_and_openai() -> None:
     """`channel_skills` depends on `tool.read` only where read opens a skill's files
-    (`depends_on_at`): elsewhere an agent with read off still attaches its channel's
-    skills, as before Dynamic; an explicit Off leaves them out everywhere."""
+    (`depends_on_at`), on Claude and self-hosted: on Gemini and OpenAI an agent with read
+    off still attaches its channel's skills, as before Dynamic; an explicit Off leaves them
+    out everywhere."""
 
     def toolset(read: bool) -> dict[str, Any]:
         allow = {"enabled": True, "permission_policy": {"type": "always_allow"}}
@@ -205,7 +206,7 @@ def test_the_read_tool_gates_channel_skills_on_claude_alone() -> None:
             spec = FEATURES["channel_skills"]
             found = resolve_one(spec, None, place, rows, {"tool.read": read})
             identity = SessionIdentity.of(FeatureSnapshot(place, 1, {"channel_skills": found}))
-            read_off = tools == [toolset(False)] and backend == "anthropic"
+            read_off = tools == [toolset(False)] and backend in ("anthropic", "selfhosted")
             want = () if value == "off" or read_off else (_CHANNEL,)
             got = identity.extra_skills((_CHANNEL,), frozenset())
             assert got == want, (backend, tools, value)

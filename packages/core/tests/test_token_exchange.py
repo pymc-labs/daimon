@@ -6,13 +6,12 @@ from urllib.parse import parse_qs
 import httpx
 import jwt
 import pytest
-from daimon.core.mcp_identity import generate_signing_key
+from daimon.core.mcp_identity import IdentitySigner, generate_signing_key
 from daimon.core.token_exchange import (
     TOKEN_EXCHANGE_GRANT,
     ExchangeClient,
     TokenExchangeError,
     exchange_subject_token,
-    sign_subject_token,
 )
 
 _NOW = datetime(2026, 5, 1, tzinfo=UTC)
@@ -26,8 +25,7 @@ _CLIENT = ExchangeClient(
 
 def test_the_subject_token_names_the_person_and_workspace_for_two_minutes() -> None:
     key = generate_signing_key()
-    token = sign_subject_token(
-        key=key,
+    token = IdentitySigner(key, door_names=frozenset()).subject_token(
         issuer="iss-1",
         audience="https://data.example.com",
         subject="discord:u-1",
@@ -85,3 +83,21 @@ async def test_a_refused_exchange_raises_with_only_the_error_code(
         with pytest.raises(TokenExchangeError, match=match) as caught:
             await exchange_subject_token(http, _CLIENT, subject_token="st", timeout=1.0)
     assert "secret detail" not in str(caught.value), "descriptions are never echoed"
+
+
+def test_ordinary_subject_token_keeps_its_exact_bytes() -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
+    token = IdentitySigner(key, door_names=frozenset()).subject_token(
+        issuer="iss-1",
+        audience="billing",
+        subject="discord:u-1",
+        workspace="discord:g-1",
+        now=_NOW,
+        jti="fixed-jti",
+    )
+    assert (
+        token
+        == "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJpc3MtMSIsImF1ZCI6ImJpbGxpbmciLCJpYXQiOjE3Nzc1OTM2MDAsImV4cCI6MTc3NzU5MzcyMCwianRpIjoiZml4ZWQtanRpIiwic3ViIjoiZGlzY29yZDp1LTEiLCJ3cyI6ImRpc2NvcmQ6Zy0xIn0.GyF9j-xRpqeqD77-2bosuhAR3Pz3HabRxoFXIFhrVrxddrPI555UeXAkFzm9z7EU9u9Mng4NQ5a_7yP5IdVFDA"
+    ), "ordinary exchange bytes stay unchanged"

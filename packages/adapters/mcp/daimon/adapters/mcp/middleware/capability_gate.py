@@ -32,7 +32,6 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import get_verified_origin, list_running_origins
 from daimon.adapters.mcp.tools._pageless import WATCH_TOOLS, without_pages
 from daimon.adapters.mcp.tools.skill_loading import session_skills
-from daimon.core.anthropic_guard import anthropic_disabled
 from daimon.core.config import Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.features.deployment import in_workspace
@@ -47,14 +46,12 @@ from daimon.core.features.tool_gate import (
     server_gate_key,
 )
 from daimon.core.ma_resolver import find_agent_by_derived_uuid_cached
-from daimon.core.mux_backend import resource_scope
 from daimon.core.own_tools import ACTION_STEP_TOOLS, candidate_old_names
 from daimon.core.rule_views import routine_feature_place
 from daimon.core.security_audit import record_denial
 from daimon.core.skill_loading import SKILL_LOADER_TOOLS
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.routines import get_routine
-from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.stores.session_settle_state import AgentChatSession, find_agent_chat_session
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS, ToolCall
@@ -229,12 +226,7 @@ async def find_executing_agent(
     runtime: McpRuntime, auth: AuthIdentity, derived: uuid.UUID
 ) -> ExecutingAgent | None:
     """The agent behind `derived`, read as fresh as the provider listing; None when there is
-    none (deleted, archived or another tenant's)."""
-    if auth.anthropic_disabled or anthropic_disabled():
-        record = await SelfHostedAgents(runtime.session_factory).find_by_derived_uuid(
-            resource_scope(tenant_id=str(auth.tenant_id)), derived
-        )
-        return None if record is None else ExecutingAgent(record.ref.id, record.spec.name)
+    none (deleted, archived or another tenant's). A self-hosted reply reads it the same way."""
     agent = await find_agent_by_derived_uuid_cached(
         runtime.client,
         runtime.resolver_cache,

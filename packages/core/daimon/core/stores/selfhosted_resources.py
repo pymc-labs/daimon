@@ -25,7 +25,6 @@ from daimon.core._models import (
     SelfHostedResourceOperation,
     Tenant,
 )
-from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.privacy_session_deletes import lock_account
 from mux.contracts.ids import Page, PageRequest, ResourceRef, Revision, Scope
 from mux.contracts.receipts import DeletionReceipt, Operation
@@ -110,7 +109,13 @@ async def _skill_attachments(
     previous: list[dict[str, str]],
     previous_spec: AgentSpec | None,
 ) -> list[dict[str, str]]:
-    """Keep provenance; authorize only pins introduced by this write."""
+    """Keep provenance; authorize only pins introduced by this write.
+
+    A library version is the team's, so any writer's pin of one is attached.
+    """
+    # Imported here: the catalog reaches the defaults package, which imports this module.
+    from daimon.core.stores.neutral_catalog import LIBRARY_AGENT_NAME, library_owner
+
     previous_pins: set[tuple[str, str | None]] = (
         {(ref.id, ref.version) for ref in (previous_spec.skills or ())}
         if previous_spec is not None
@@ -131,24 +136,36 @@ async def _skill_attachments(
         if old is not None:
             attachments.append(old)
             continue
-        # An unchanged but unattached pin must stay unattached. Another editor
-        # may have added it without the current writer's authorization.
-        if (ref.id, ref.version) in previous_pins:
-            continue
-        # Operator-created seeded refs have no personal catalog ownership.
-        if scope.account_id == "operator":
-            continue
         retained = await session.scalar(
             select(NeutralSkillVersion).where(
                 NeutralSkillVersion.tenant_id == UUID(scope.tenant_id),
-                NeutralSkillVersion.account_id == UUID(scope.account_id),
+                NeutralSkillVersion.account_id == library_owner(UUID(scope.tenant_id)),
                 NeutralSkillVersion.provider == "selfhosted",
                 NeutralSkillVersion.account_scope_id == scope.tenant_id,
+                NeutralSkillVersion.agent_name == LIBRARY_AGENT_NAME,
                 NeutralSkillVersion.skill_id == ref.id,
                 NeutralSkillVersion.version == ref.version,
-                NeutralSkillVersion.principal_id == scope.principal_id,
             )
         )
+        if retained is None:
+            # An unchanged but unattached pin must stay unattached. Another editor
+            # may have added it without the current writer's authorization.
+            if (ref.id, ref.version) in previous_pins:
+                continue
+            # Operator-created seeded refs have no personal catalog ownership.
+            if scope.account_id == "operator":
+                continue
+            retained = await session.scalar(
+                select(NeutralSkillVersion).where(
+                    NeutralSkillVersion.tenant_id == UUID(scope.tenant_id),
+                    NeutralSkillVersion.account_id == UUID(scope.account_id),
+                    NeutralSkillVersion.provider == "selfhosted",
+                    NeutralSkillVersion.account_scope_id == scope.tenant_id,
+                    NeutralSkillVersion.skill_id == ref.id,
+                    NeutralSkillVersion.version == ref.version,
+                    NeutralSkillVersion.principal_id == scope.principal_id,
+                )
+            )
         if retained is not None:
             attachments.append(
                 {
@@ -621,37 +638,11 @@ class _Resources[
             return DeletionReceipt(operation_id=receipt.operation_id, deleted=(ref,))
 
 
-async def record_agent_row(
-    session: AsyncSession, *, tenant_id: UUID, agent_id: UUID
-) -> SelfHostedAgentRecord | None:
-    """The tenant's live agent record whose derived uuid is `agent_id`, if any."""
-    rows = await session.scalars(
-        select(SelfHostedAgentRecord).where(
-            SelfHostedAgentRecord.tenant_id == tenant_id,
-            SelfHostedAgentRecord.archived_at.is_(None),
-        )
-    )
-    return next(
-        (
-            row
-            for row in rows
-            if derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=row.id) == agent_id
-        ),
-        None,
-    )
-
-
 class SelfHostedAgents(_Resources[AgentSpec, AgentPatch, Agent]):
     table = SelfHostedAgentRecord
     spec_type = AgentSpec
     result_type = Agent
     kind = "agent"
-
-    async def find_by_derived_uuid(self, scope: Scope, agent_id: UUID) -> Agent | None:
-        """Resolve a chat credential's execution identity among this tenant's live records."""
-        async with self.sessionmaker() as session:
-            row = await record_agent_row(session, tenant_id=self._tenant(scope), agent_id=agent_id)
-            return None if row is None else self._result(scope, row)
 
     async def list(self, scope: Scope, *, filters: AgentFilter, page: PageRequest) -> Page[Agent]:
         return await self._list(scope, filters=filters, page=page)

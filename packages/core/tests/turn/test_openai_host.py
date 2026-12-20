@@ -1437,17 +1437,12 @@ async def test_final_host_outcome_preserves_observed_root(
     )
     assert sum(r.method == "POST" and r.url.path.endswith("/events") for r in wire.requests) == 1
     assert all(source.closed for source in wire.sources)
-    assert outcome.state.termination == (
-        TerminationReason.UPSTREAM if native_status == "failed" else TerminationReason.INTERRUPTED
-    )
-    assert (
-        lifecycle.terminal_success == []
-        if native_status == "failed" or mode == "replay"
-        else len(lifecycle.terminal_success) == 1
-    )
-    if native_status == "failed" or mode == "replay":
-        assert outcome.state.error is not None
-        assert len(lifecycle.terminal_failures) == 1
+    # A root the backend ended unasked, cancelled or failed, fails the reply on both paths;
+    # the journal still records what the backend reported.
+    assert outcome.state.termination == TerminationReason.UPSTREAM
+    assert lifecycle.terminal_success == []
+    assert outcome.state.error is not None
+    assert len(lifecycle.terminal_failures) == 1
 
 
 @pytest.mark.parametrize("append_mode", ["record", "record_many"])

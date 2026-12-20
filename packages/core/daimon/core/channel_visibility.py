@@ -11,6 +11,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 
 DISCORD_ADMINISTRATOR = 1 << 3
+DISCORD_MANAGE_GUILD = 1 << 5
 DISCORD_VIEW_CHANNEL = 1 << 10
 DISCORD_SEND_MESSAGES = 1 << 11
 DISCORD_EMBED_LINKS = 1 << 14

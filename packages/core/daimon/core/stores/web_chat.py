@@ -14,7 +14,7 @@ from typing import Any, Literal
 
 from daimon.core._models import WebMessage, WebThread
 from daimon.core.cursor import Cursor
-from daimon.core.stores import file_uploads
+from daimon.core.stores import file_uploads, usage_events
 from daimon.core.stores.domain import (
     WebMessageBlocks,
     WebMessageRow,
@@ -235,6 +235,34 @@ async def insert_user_message(
     return WebMessageRow.model_validate(existing), False
 
 
+async def priced(
+    session: AsyncSession, rows: list[WebMessageRow], *, markup: Decimal
+) -> list[WebMessageRow]:
+    """`rows` with each reply's cost priced from its requests' usage as it stands now, and
+    marked while that holds an estimate, so a request read late corrects it in any process.
+    A reply keeps its stored cost while any request has no usage row (none metered yet)."""
+    refs = {(r["session_id"], r["event_id"]) for row in rows for r in row.usage_refs}
+    if not refs:
+        return rows
+    marked: set[tuple[str, str]] = set()
+    costs = await usage_events.cost_by_request(
+        session, tenant_id=rows[0].tenant_id, requests=refs, estimated=marked
+    )
+    out: list[WebMessageRow] = []
+    for row in rows:
+        keys = [(r["session_id"], r["event_id"]) for r in row.usage_refs]
+        if keys and all(key in costs for key in keys):
+            cost = Decimal(str(sum(costs[key] for key in keys))) * markup
+            row = row.model_copy(
+                update={
+                    "cost_usd": cost.quantize(Decimal("0.000001")),
+                    "cost_estimated": any(key in marked for key in keys),
+                }
+            )
+        out.append(row)
+    return out
+
+
 async def upsert_assistant_message(
     session: AsyncSession,
     *,
@@ -247,6 +275,7 @@ async def upsert_assistant_message(
     status: WebMessageStatus,
     cost_usd: Decimal | None = None,
     duration_ms: int | None = None,
+    usage_refs: Collection[dict[str, str]] = (),
 ) -> WebMessageRow | None:
     """Write a reply as it stands: first while it runs, then as it ended.
 
@@ -265,6 +294,7 @@ async def upsert_assistant_message(
         "status": status,
         "cost_usd": cost_usd,
         "duration_ms": duration_ms,
+        "usage_refs": list(usage_refs),
     }
     orm = (
         await session.execute(

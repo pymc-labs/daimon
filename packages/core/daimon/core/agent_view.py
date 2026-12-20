@@ -25,7 +25,6 @@ from cryptography.fernet import MultiFernet
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_editing import (
     BUILTIN_NAMES,
-    builtin_enabled,
     ma_tool_to_param,
 )
 from daimon.core.agent_editing import system_agent_rejection as _system_agent_rejection
@@ -43,6 +42,7 @@ from daimon.core.defaults.metadata import (
 )
 from daimon.core.defaults.skills import resolve_custom_skill_titles
 from daimon.core.errors import StoreError
+from daimon.core.features.model_input import builtin_enabled
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     internal_token_label,
@@ -62,7 +62,6 @@ from daimon.core.platform_names import UNNAMED_CHANNEL, ChannelLookup, lookup_ch
 from daimon.core.scope import ChannelConfigRow, DeploymentDefault, TenantConfigRow
 from daimon.core.stores import (
     agent_backends,
-    agent_helpers,
     agent_owners,
     agent_tool_rules,
     identity,
@@ -87,7 +86,7 @@ from daimon.core.turn.mcp_context import ContextServer, context_servers
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.errors import ScopeViolation
 from mux.contracts.ids import Provider
-from mux.profiles import backend_selection
+from mux.profiles import fixed_default_model
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -175,13 +174,6 @@ class PlaceDoc(_Doc):
     confidential: bool | None = Field(default=None, exclude_if=_omit_none)
 
 
-class HelperDoc(_Doc):
-    """An agent this one may ask for help: its Managed Agents id and configuration name."""
-
-    id: str
-    name: str
-
-
 class AgentConfigDoc(_Doc):
     """`AgentConfig` in the web contract: what a draft edits and a version stores."""
 
@@ -194,8 +186,6 @@ class AgentConfigDoc(_Doc):
     tools: list[BuiltinTool]
     mcp_servers: list[McpServer]
     places: list[PlaceDoc] | None
-    # None where the viewer reads no details, and in configs stored before helpers existed.
-    helpers: list[HelperDoc] | None = None
 
 
 class PersonRef(_Doc):
@@ -213,10 +203,9 @@ class AgentView(AgentConfigDoc):
     updated_by: PersonRef
     last_used_at: datetime | None
     spend_usd: float
+    spend_estimated: bool = False
+    """Whether `spend_usd` holds an estimate: a request priced before its usage was read."""
     can_edit: bool
-    # An admin changes a seeded agent's helpers in place (`agent_admin.set_helpers`); the rest
-    # of its canvas stays read-only.
-    can_edit_helpers: bool = False
     can_view_details: bool
 
 
@@ -232,6 +221,7 @@ class AgentSummary(_Doc):
     updated_by: PersonRef
     last_used_at: datetime | None
     spend_usd: float
+    spend_estimated: bool = False
     can_edit: bool
     draft_changes: int
     model_label: str
@@ -258,7 +248,6 @@ class AgentFacts:
     tool_rules: Sequence[AgentToolRule] = ()
     credential_urls: frozenset[str] = frozenset()
     places: Sequence[PlaceDoc] = ()
-    helpers: Sequence[HelperDoc] = ()
     owner_account_id: uuid.UUID | None = None
     # The account the agent's metadata says made it, when it resolves to a person. Names
     # the owner where none is recorded; it grants no access.
@@ -268,6 +257,7 @@ class AgentFacts:
     updated_by_account_id: uuid.UUID | None = None
     last_used_at: datetime | None = None
     spend_usd: float = 0.0
+    spend_estimated: bool = False
     avatar_url: str = ""
     # What the skills' metadata says, by title; a skill not listed has no description.
     skill_descriptions: Mapping[str, str] = field(default_factory=dict[str, str])
@@ -296,7 +286,7 @@ def _model(agent: BetaManagedAgentsAgent, backend: AgentBackendRevision | None) 
     if backend is not None and backend.backend is not None and backend.backend != DEFAULT_BACKEND:
         return ModelChoice(
             # No model stored means the provider's default one.
-            id=backend.model or backend_selection(backend.backend).model or "",
+            id=backend.model or fixed_default_model(backend.backend) or "",
             backend=backend.backend,
             speed="standard",
             effort=backend.effort,
@@ -408,7 +398,6 @@ def config_of(facts: AgentFacts) -> AgentConfigDoc:
         ],
         mcp_servers=_servers(facts),
         places=list(facts.places),
-        helpers=list(facts.helpers),
     )
 
 
@@ -445,8 +434,8 @@ def build_agent_view(facts: AgentFacts, viewer: AgentViewer) -> AgentView:
         updated_by=_person(facts, facts.updated_by_account_id or shown_owner),
         last_used_at=facts.last_used_at,
         spend_usd=facts.spend_usd,
+        spend_estimated=facts.spend_estimated,
         can_edit=details and viewer.may_edit and not seeded,
-        can_edit_helpers=seeded and viewer.is_admin and viewer.may_edit,
         can_view_details=details,
     )
     return redact_for(view, details=details, is_admin=viewer.is_admin)
@@ -457,7 +446,7 @@ def redact_config[Config: AgentConfigDoc](
 ) -> Config:
     """Strip what a viewer may not read. Pure.
 
-    Without details: no prompt, no places, no helpers, and no MCP servers but Daimon's own,
+    Without details: no prompt, no places, and no MCP servers but Daimon's own,
     whose presence is a capability (as `get_agent` shows a member), without URL,
     credential state or tool rules.
     With details but no admin: confidential places stay hidden.
@@ -467,7 +456,6 @@ def redact_config[Config: AgentConfigDoc](
             update={
                 "system": None,
                 "places": None,
-                "helpers": None,
                 "mcp_servers": [
                     server.model_copy(
                         update={"url": "", "credential": None, "tools": [], "listed": False}
@@ -502,6 +490,7 @@ def summary_of(view: AgentView, *, draft_changes: int, runs_in: Sequence[str]) -
         updated_by=view.updated_by,
         last_used_at=view.last_used_at,
         spend_usd=view.spend_usd,
+        spend_estimated=view.spend_estimated,
         can_edit=view.can_edit,
         draft_changes=draft_changes,
         model_label=view.model.id,
@@ -902,29 +891,6 @@ async def _sign_ins(
     }
 
 
-async def _helper_docs(
-    deps: AgentViewDeps,
-    *,
-    tenant_id: uuid.UUID,
-    agents: Sequence[BetaManagedAgentsAgent],
-    ids: Mapping[str, Sequence[str]],
-) -> dict[str, list[HelperDoc]]:
-    """Each agent's helpers by name. A helper that is gone or archived is left out.
-
-    Names come from ``agents`` where they hold the helper; only the rest is retrieved.
-    """
-    known = {agent.id: agent for agent in agents}
-    names = {agent.id: _avatar_name(agent) for agent in agents if agent.archived_at is None}
-    for helper_id in sorted({h for helpers in ids.values() for h in helpers} - known.keys()):
-        helper = await fetch_tenant_agent(deps, tenant_id=tenant_id, ma_agent_id=helper_id)
-        if helper is not None:
-            names[helper_id] = _avatar_name(helper)
-    return {
-        agent_id: [HelperDoc(id=h, name=names[h]) for h in helpers if h in names]
-        for agent_id, helpers in ids.items()
-    }
-
-
 async def load_agent_facts(
     deps: AgentViewDeps,
     *,
@@ -938,21 +904,18 @@ async def load_agent_facts(
     ``spend_since=None`` skips use and spend, for callers that need only the config.
     """
     titles, _truncated = await resolve_custom_skill_titles(
-        deps.client, agents=agents, tenant_id=tenant_id
+        deps.client, agents=agents, tenant_id=tenant_id, sessions=deps.session_factory
     )
     facts: list[AgentFacts] = []
     async with deps.session_factory() as session:
         shared = await _tenant_places(session, tenant_id)
-        helper_ids = await agent_helpers.list_helper_ids_many(
-            session, tenant_id=tenant_id, agent_ids=[agent.id for agent in agents]
-        )
     shared = await _named_places(shared, deps, tenant_id)
-    helper_docs = await _helper_docs(deps, tenant_id=tenant_id, agents=agents, ids=helper_ids)
     async with deps.session_factory() as session:
         # The credit pages' source: billed spend by agent, markup included.
+        estimated_agents: set[str | None] = set()
         costs = (
             await usage_events.costs_by_agent_in_tenant_since(
-                session, tenant_id=tenant_id, since=spend_since
+                session, tenant_id=tenant_id, since=spend_since, estimated=estimated_agents
             )
             if spend_since is not None
             else {}
@@ -1029,7 +992,6 @@ async def load_agent_facts(
                         platform=shared.platform,
                         channel_names=shared.channel_names,
                     ),
-                    helpers=helper_docs.get(agent.id, ()),
                     owner_account_id=owner,
                     creator_account_id=creator if creator in people else None,
                     co_owner_account_ids=tuple(agent_co_owners),
@@ -1041,6 +1003,7 @@ async def load_agent_facts(
                     updated_by_account_id=editor,
                     last_used_at=last_used.get(agent.id),
                     spend_usd=float(billed(costs.get(agent.id), deps.markup)),
+                    spend_estimated=agent.id in estimated_agents,
                     avatar_url=served_avatar_url(deps.avatar_base_url, avatar),
                 )
             )

@@ -14,6 +14,7 @@ from mux.profiles import (
     MANAGED_AGENTS,
     PROFILES,
     backend_selection,
+    open_models,
     runnable_selection,
     selectable_models,
 )
@@ -109,8 +110,11 @@ def agent_catalog() -> tuple[AgentModel, ...]:
         if not name.endswith("-fast")
     ]
     for provider in PROVIDERS:
-        if provider == MANAGED_AGENTS.provider or not any(
-            profile.provider == provider for profile in PROFILES.values()
+        # An open backend's models are its host offer, never a static table.
+        if (
+            provider == MANAGED_AGENTS.provider
+            or not any(profile.provider == provider for profile in PROFILES.values())
+            or open_models(provider)
         ):
             continue
         selection = backend_selection(provider)
@@ -280,7 +284,10 @@ def resolve_switch_model(backend: Provider | None, model: str | None) -> str | N
                 f"{provider_name(meant)}. Nothing changed. Say which one you want."
             )
         return None
-    if model is None or backend is None or model in selectable_models(backend):
+    # An open backend's models are the tenant's offer, checked by id where it is stored.
+    if model is None or backend is None or open_models(backend):
+        return model
+    if model in selectable_models(backend):
         return model
     candidates = tuple(entry.model for entry in agent_catalog() if entry.model.provider == backend)
     return resolve_model(model, available=candidates).id

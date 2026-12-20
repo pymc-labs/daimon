@@ -128,6 +128,7 @@ class HereCog(commands.Cog):
                     channel_id=str(channel.id),
                     thread_id=thread_id,
                     caller_id=str(interaction.user.id),
+                    default=runtime.deployment_default,
                 ),
                 runtime.sessionmaker() as session,
             ):

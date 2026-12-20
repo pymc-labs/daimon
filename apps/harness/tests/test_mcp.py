@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import httpx
-from daimon_harness import model_adapter
+from daimon_harness import tools
 
 from .mcp_probe import mcp_turn_probe
 
@@ -21,11 +21,11 @@ async def test_credential_http_client_does_not_follow_redirects(monkeypatch) -> 
 
     original = httpx.AsyncClient
     monkeypatch.setattr(
-        model_adapter.httpx,
+        tools.httpx,
         "AsyncClient",
         lambda **kwargs: original(transport=httpx.MockTransport(redirect), **kwargs),
     )
-    client = model_adapter.bound_mcp_http_client(headers={"X-Credential": "synthetic-secret"})
+    client = tools.bound_mcp_http_client(headers={"X-Credential": "synthetic-secret"})
     async with client:
         response = await client.get("https://allowed.example/mcp")
     assert response.status_code == 307

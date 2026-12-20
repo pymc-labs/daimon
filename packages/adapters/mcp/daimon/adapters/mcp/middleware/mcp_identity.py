@@ -686,11 +686,9 @@ class IdentityMiddleware(Middleware):
         # Only dedicated external agent_id credentials select the restricted
         # agent-chat surface. Chat execution identity leaves visibility intact.
         # Malformed identity fails closed at tools that require an agent.
-        if _host_memory_visible(identity):
-            await enable_components(fastmcp_ctx, tags={HOST_MEMORY_TAG})
-        if identity.no_confirmation_surface:
-            # No provider-turn backend has a page fetch of its own.
-            await enable_components(fastmcp_ctx, tags={HOST_WEB_FETCH_TAG})
+        if identity.daimon_builtins:
+            # No provider-turn backend or harness has a memory or page fetch of its own.
+            await enable_components(fastmcp_ctx, tags={HOST_MEMORY_TAG, HOST_WEB_FETCH_TAG})
         if agent_id is not None:
             await disable_components(fastmcp_ctx, match_all=True)
             await enable_components(fastmcp_ctx, tags={"agent-chat"})
@@ -783,7 +781,7 @@ class IdentityMiddleware(Middleware):
                 await report_held_refusal(self._sessionmaker, identity, tool_name)
                 raise ToolError(refusal)
         await narrow_to_held_tools(fastmcp_ctx)
-        if not _host_memory_visible(identity):
+        if not identity.daimon_builtins:
             await disable_components(fastmcp_ctx, names=set(HOST_MEMORY_TOOLS))
         if context.method in _TOOL_METHODS:
             await narrow_to_own_tool_set(fastmcp_ctx, identity)
@@ -837,11 +835,6 @@ def _called_tool(message: object) -> tuple[str, bool]:
         else None
     )
     return (inner, True) if isinstance(inner, str) else (name, False)
-
-
-def _host_memory_visible(identity: AuthIdentity) -> bool:
-    """Host memory is for provider turns: a Claude session mounts its stores natively."""
-    return identity.no_confirmation_surface and not identity.anthropic_disabled
 
 
 def _hold_from_claims(claims: Mapping[str, object]) -> TurnHold | None:

@@ -74,11 +74,10 @@ from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_identity import (
+    ReservedAudience,
     caller_claims,
-    load_signing_key,
     origin_turn_place,
     relay_base,
-    sign_identity,
 )
 from daimon.core.mcp_skills.install import fetch_server_skill, server_access
 from daimon.core.operation_policy import OperationKind, decide_operation
@@ -507,17 +506,13 @@ async def _load_mcp_skill(
     )
     identity = runtime.settings.mcp_identity
     public_url = runtime.settings.mcp.public_url
-    key = (
-        load_signing_key(identity.signing_key.get_secret_value())
-        if identity.signing_key is not None
-        else None
-    )
+    signer = runtime.identity_signer
     # As the relay: a sender from another organisation is not one of the workspace's people.
     foreign = await _sender_is_foreign(runtime, auth, origin) is not False
 
     def relay_token(configured: SignedIdentityServer) -> str | None:
         workspace = f"{auth.platform}:{auth.external_id}"
-        if key is None or (
+        if signer is None or (
             configured.workspaces is not None and workspace not in configured.workspaces
         ):
             return None
@@ -531,7 +526,10 @@ async def _load_mcp_skill(
             agent_name=agent_name,
             place=origin_turn_place(origin) if origin is not None and not foreign else None,
         )
-        return sign_identity(claims, key=key, now=datetime.now(UTC))
+        try:
+            return signer.token(claims, now=datetime.now(UTC))
+        except ReservedAudience:
+            return None
 
     access = server_access(
         server=server,
@@ -540,7 +538,7 @@ async def _load_mcp_skill(
         relay_base=relay_base(str(public_url)) if public_url is not None else None,
         relay_servers={
             configured.name: configured
-            for configured in identity.servers
+            for configured in identity.ordinary_servers
             if configured.auth == "signed"
         },
         relay_token=relay_token,

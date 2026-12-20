@@ -151,6 +151,8 @@ class PanelState:
     details: AgentDetails | None = None
     # The model select's choices and current model; None when the viewer can't switch it.
     model_picker: ModelPicker | None = None
+    # What the person last searched the model select for; empty lists the first models.
+    model_query: str = ""
     # Public URLs for agents whose Details have been loaded in this panel.
     avatar_urls: dict[str, str | None] = dataclasses.field(default_factory=dict[str, str | None])
     answering_map: AnsweringMap | None = None
