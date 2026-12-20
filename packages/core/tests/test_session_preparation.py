@@ -4072,7 +4072,7 @@ async def test_turn_queued_behind_long_replacements_waits_then_runs(
     from daimon.core.session_fence_retry import FenceUnavailable
     from sqlalchemy.ext.asyncio import AsyncSessionTransaction
 
-    original_lock = session_preparation_stages.try_fence
+    original_lock = session_preparation_stages.try_fence_or_busy
     original_exit = AsyncSessionTransaction.__aexit__
     original_sleep = asyncio.sleep
     rollback_finished = asyncio.Event()
@@ -4105,7 +4105,7 @@ async def test_turn_queued_behind_long_replacements_waits_then_runs(
             await resume_retry.wait()
         return await original_sleep(delay, *args, **kwargs)
 
-    monkeypatch.setattr(session_preparation_stages, "try_fence", observed_lock)
+    monkeypatch.setattr(session_preparation_stages, "try_fence_or_busy", observed_lock)
     monkeypatch.setattr(AsyncSessionTransaction, "__aexit__", delayed_rollback)
     monkeypatch.setattr(asyncio, "sleep", observed_sleep)
     advance = _advance_fence_clock(monkeypatch)

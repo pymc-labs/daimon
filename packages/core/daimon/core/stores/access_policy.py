@@ -38,7 +38,12 @@ from daimon.core.access_policy import (
 )
 from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.provider_keys import default_enabled_backends
-from daimon.core.session_fence_retry import FenceUnavailable, retry_fences, try_fence
+from daimon.core.session_fence_retry import (
+    FenceUnavailable,
+    retry_fences,
+    try_fence,
+    try_fence_or_busy,
+)
 from daimon.core.stores import selfhosted_catalog
 from daimon.core.stores.audience_facts import (
     StoredChannelFact,
@@ -159,7 +164,16 @@ class PolicyBusyError(DaimonError):
 
 
 async def lock_policy_writes_shared(session: AsyncSession, *, tenant_id: uuid.UUID) -> None:
-    """Try once; retry_fences must unwind the tidy transaction AND gate on a miss."""
+    await try_fence_or_busy(
+        session,
+        _policy_write_key(tenant_id),
+        shared=True,
+        timeout_s=POLICY_WRITE_TIMEOUT_S,
+        schema_scoped=True,
+    )
+
+
+async def lock_policy_writes_shared_once(session: AsyncSession, *, tenant_id: uuid.UUID) -> None:
     await try_fence(
         session,
         _policy_write_key(tenant_id),
@@ -178,7 +192,7 @@ async def lock_policy_writes_exclusive(session: AsyncSession, *, tenant_id: uuid
     work. Writers never take tidy, post, preparation/mutation or support fences.
     """
     try:
-        await try_fence(
+        await try_fence_or_busy(
             session,
             _policy_write_key(tenant_id),
             timeout_s=POLICY_WRITE_TIMEOUT_S,
@@ -233,7 +247,7 @@ async def policy_write_transaction(
         session: AsyncSession | None = None
         try:
             session = await stack.enter_async_context(factory.begin())
-            await try_fence(
+            await try_fence_or_busy(
                 session,
                 _policy_write_key(tenant_id),
                 timeout_s=POLICY_WRITE_TIMEOUT_S,

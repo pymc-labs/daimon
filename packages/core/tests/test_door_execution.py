@@ -1858,6 +1858,61 @@ async def test_failed_acquisition_releases_every_resource_before_retry(
             assert not active and engine.pool.checkedout() == 0
 
 
+@pytest.mark.parametrize("lock", ["policy", "origin"])
+async def test_execution_lock_query_timeout_is_terminal(
+    execution_api, running_execution, inspect_pool, monkeypatch, lock
+):
+    api = execution_api
+    async with running_execution() as run:
+        pin = (await run.identify(api)).pin
+        engine = run.sessions.kw["bind"]
+        active, _ = inspect_pool(engine)
+        execute = AsyncSession.execute
+        attempts = []
+        failure = TimeoutError("private driver timeout")
+
+        async def fail_query(db, statement, params=None, *args, **kwargs):
+            key = params.get("key") if isinstance(params, dict) else None
+            if "pg_try_advisory_xact_lock_shared" in str(statement) and isinstance(key, str):
+                if key == f"policy_writes:{pin.tenant_id}":
+                    actual = "policy"
+                elif key == f"turn-origin-session:{pin.grant}":
+                    actual = "origin"
+                else:
+                    actual = None
+
+                if actual is not None:
+                    attempts.append(actual)
+                    if actual == lock:
+                        assert attempts.count(lock) == 1
+                        raise failure
+
+            return await execute(db, statement, params, *args, **kwargs)
+
+        async def no_wait(delay):
+            pytest.fail(f"unexpected acquisition retry: {delay}")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio.get_running_loop(), "time", lambda: 100.0)
+            patch.setattr(AsyncSession, "execute", fail_query)
+            patch.setattr(
+                session_fence_retry,
+                "asyncio",
+                SimpleNamespace(
+                    get_running_loop=asyncio.get_running_loop,
+                    timeout_at=asyncio.timeout_at,
+                    sleep=no_wait,
+                ),
+            )
+            with pytest.raises(api.ExecutionRefused, match="^unavailable$") as refused:
+                await _decision(run, api, pin, deadline=103.0)
+
+        assert refused.value.reason == "unavailable"
+        assert attempts == (["policy"] if lock == "policy" else ["policy", "origin"])
+        assert not active and engine.pool.checkedout() == 0
+        await _decision(run, api, pin)
+
+
 async def _write_marker(run, db, value):
     await db.execute(
         update(Tenant)
