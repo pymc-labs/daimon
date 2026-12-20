@@ -435,6 +435,16 @@ class PhaseGate:
         async with asyncio.timeout(HANG_S):
             await self.entered.wait()
 
+    async def wait_at(self, case, operation):
+        try:
+            await self.wait()
+        except TimeoutError as error:
+            driver = case.driver
+            raise AssertionError(
+                f"worker never reached {operation}: phase={driver._phase}, "
+                f"processed={driver.processed}, issued={case.handle.issued}, lost={driver._lost}"
+            ) from error
+
     def release(self):
         if self.future is not None:
             future = self.future
@@ -1018,6 +1028,13 @@ async def test_manage_server_change_withdraws_authorizing_publication(
         room["permission_overwrites"][0]["allow"] = "32"
         await _assert_effect(case, first, "CHANNEL_UPDATE", dict(room, guild_id=G), "no")
 
+        name, payload = report(original, changed)
+        frame = json.dumps({"op": 0, "t": name, "s": 2, "d": payload})
+        projection = case.driver._projections[fake.GUILD]
+        assert proof.classify_frame(frame, case.driver._projections) == (
+            proof.EventEffect(fake.GUILD, "yes"),
+        ), f"{source} must detect the Manage Server change before renewal"
+
         gate = PhaseGate()
         actual_renew = proof.renew
 
@@ -1030,10 +1047,10 @@ async def test_manage_server_change_withdraws_authorizing_publication(
         await case.step_to(4)
         await case.advance(1, settle=False)
         try:
-            await gate.wait()
+            await gate.wait_at(case, f"renewal before {source} change")
             assert guild.submitted == first.certification
-            name, payload = report(original, changed)
-            _frame_effect(case, name, payload, "yes")
+            assert case.driver._projections[fake.GUILD] is projection
+            case.handle.frame(frame)
             name, payload = report(changed, original)
             case.dispatch(name, payload)
         finally:
@@ -1404,6 +1421,8 @@ async def test_lost_worker_cannot_recover_from_healthy_reports(installation, mon
 
     monkeypatch.setattr(inbox, "offer", reject_writer)
     case.handle.writers_changed(TENANT, replace(case.handle.writers[TENANT], raw_version=1))
+    # A later notice exposes the missing number even if the worker ignores lost_through.
+    case.dispatch("MESSAGE_CREATE", _message(1, fake.CORE))
     assert (await case.withdrawn()).certification == first.certification
     requests = inbox.requested_report
     after_loss = len(case.sql)
@@ -2637,11 +2656,35 @@ async def test_withdrawal_precedes_allocation_wait_and_keeps_its_own_retry(
             raise ConnectionError
         return await actual(session, tenant_id=tenant_id, certification=certification)
 
+    async def check_due_pass(at, expected):
+        gate = PhaseGate()
+        maintain = case.driver._maintain
+
+        async def observe():
+            due = guild.withdraw_through is not None and guild.withdraw_due <= case.clock.now
+            delay = await maintain()
+            if due:
+                await gate.hold()
+            return delay
+
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(case.driver, "_maintain", observe)
+                await case.advance(at - case.clock.now, settle=False)
+                await gate.wait_at(case, f"withdrawal decision at {at}")
+                assert calls == expected, (
+                    f"withdrawal at {at}, phase={case.driver._phase}, "
+                    f"due={guild.withdraw_due}, allocate_due={guild.allocate_due}"
+                )
+        finally:
+            gate.release()
+
     monkeypatch.setattr(proof, "withdraw", fail_once)
     await case.switch("off")
-    await case.step_to(5)
+    await case.step_to(3.8)
+    await check_due_pass(5.0, [(5.0, first.certification)])
     await _settled(case)
-    assert calls == [(5.0, first.certification)]
+    assert len(calls) == 1, "no immediate retry after failure"
     assert guild.allocate_due == 10.0
     assert guild.withdraw_due == 6.0
     assert guild.withdraw_through == first.certification
@@ -2655,10 +2698,10 @@ async def test_withdrawal_precedes_allocation_wait_and_keeps_its_own_retry(
     assert guild.withdraw_due == 6.0
     assert guild.allocate_due == 10.0
 
-    await case.step_to(6)
+    await check_due_pass(6.0, [(5.0, first.certification), (6.0, first.certification)])
     assert (await case.withdrawn()).certification == first.certification
     await _settled(case)
-    assert calls == [(5.0, first.certification), (6.0, first.certification)]
+    assert len(calls) == 2, "no extra withdrawal after the retry"
     assert guild.withdraw_through is None
     assert guild.withdraw_due == proof._NEVER
     assert guild.allocate_due == 10.0
@@ -3073,7 +3116,7 @@ async def test_late_raw_insert_and_room_closure_refuse(installation, monkeypatch
     monkeypatch.setattr(proof.SignedProof, "_compare", held)
     await case.publish(await case.take())
     try:
-        await gate.wait()
+        await gate.wait_at(case, f"before comparison for {late}")
         statement = {
             "extra_member": """
                 INSERT INTO discord_member_facts (tenant_id, user_id, role_ids, is_bot)
@@ -3097,10 +3140,10 @@ async def test_late_raw_insert_and_room_closure_refuse(installation, monkeypatch
     finally:
         gate.release()
 
-    async def refused():
-        return ("compare", "contents", "digest_mismatch", None) in refusals
-
-    await case.wait_for(refused)
+    await case.steps.idle()
+    assert ("compare", "contents", "digest_mismatch", None) in refusals, (
+        f"{late} must fail stored contents comparison, got {refusals!r}"
+    )
     assert await case.evidence() is None, "a late write after publication refuses the grant"
 
 

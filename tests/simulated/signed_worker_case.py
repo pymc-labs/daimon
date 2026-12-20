@@ -361,11 +361,25 @@ def _observe_publication(monkeypatch, bot, observer):
     ],
 )
 async def test_signed_worker_case(
-    mode, db_preflight, db_schema, db_clean, db_committing_engine, db_nullpool_engine, monkeypatch
+    request,
+    mode,
+    db_preflight,
+    db_schema,
+    db_clean,
+    db_committing_engine,
+    db_nullpool_engine,
+    monkeypatch,
 ):
-    summary = await run_case(
-        mode, db_preflight, db_schema, db_committing_engine, db_nullpool_engine, monkeypatch
-    )
+    if mode == "permanent" and (
+        hasattr(request.config, "workerinput") or request.session.testscollected > 1
+    ):
+        from packages.adapters.discord.tests.test_signed_worker import permanent_case
+
+        summary = await permanent_case()
+    else:
+        summary = await run_case(
+            mode, db_preflight, db_schema, db_committing_engine, db_nullpool_engine, monkeypatch
+        )
     print("SIGNED_WORKER_CASE " + json.dumps(summary, sort_keys=True), flush=True)
 
 
@@ -409,6 +423,7 @@ async def run_case(
     operation = None
     transport = _Transport()
     owner_sql = []
+    gateway_attempts = 0
     signed_sql = []
     signed_checkouts = 0
     peak = 0
@@ -516,6 +531,9 @@ async def run_case(
             ordinary[checked_out_for][2] += 1
 
     def owner_statement(conn, cursor, statement, params, context, executemany):
+        nonlocal gateway_attempts
+        if "pg_try_advisory_lock" in statement and params[0] == gateway_key:
+            gateway_attempts += 1
         if (
             "pg_try_advisory_lock" in statement
             or "discord_worker_heartbeats" in statement
@@ -892,21 +910,13 @@ async def run_case(
                 assert daemon is not None and not daemon.exited, (
                     "shutdown leaves the blocked daemon behind"
                 )
+            assert gateway_attempts == 1, "the private gateway key needs one attempt"
+            assert signed_checkouts == 0, "no signed checkout may survive gateway shutdown"
             summary.update(
                 {
                     "mode": mode,
                     "ordinary": dict(ordinary),
-                    # Other tests briefly hold the database-wide gateway key, so
-                    # the number of repeated lock attempts before acquisition varies.
-                    "owner_sql": [
-                        statement
-                        for index, statement in enumerate(owner_sql)
-                        if not (
-                            index
-                            and statement == owner_sql[index - 1]
-                            and "pg_try_advisory_lock" in statement
-                        )
-                    ],
+                    "owner_sql": owner_sql,
                     "http": [(r.method, r.path, r.query) for r in d.api.seen],
                     "answers": posts,
                     "peak": peak,

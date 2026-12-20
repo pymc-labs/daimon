@@ -120,7 +120,8 @@ async def child_result(arguments, marker, *, startup_guard):
         assert lines.count(marker) == 1
         return lines
     except TimeoutError:
-        pytest.fail(f"child hung during {stage}\n" + "\n".join(lines[-15:]))
+        evidence = [line for line in lines[:-15] if line.startswith(SUMMARY)]
+        pytest.fail(f"child hung during {stage}\n" + "\n".join(evidence + lines[-15:]))
     finally:
         try:
             if child.get_returncode() is None:
@@ -175,7 +176,10 @@ async def test_frozen_then_dead_worker_leaves_gateway_work_and_release_unchanged
     db_nullpool_engine,
     discard_runs,
 ):
-    from tests.simulated.signed_worker_case import run_case
+    # Match pytest's package name for tests/simulated, even with core's tests installed.
+    with pytest.MonkeyPatch.context() as path:
+        path.syspath_prepend(str(Path(__file__).resolve().parents[4] / "tests"))
+        from simulated.signed_worker_case import run_case
 
     async def run(selected):
         with pytest.MonkeyPatch.context() as patch:
