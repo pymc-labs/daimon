@@ -6,6 +6,7 @@ from uuid import UUID
 
 import pytest
 from daimon.core.member_reloads import MemberState
+from daimon.core.signed_contents import ScanFacts
 from daimon.core.stores.audience_facts import publish_facts
 from daimon.core.stores.discord_gateway_lease import DISCORD_GATEWAY_LOCK_KEY
 from daimon.core.stores.discord_raw_facts import Member, RawFacts, replace_raw_facts
@@ -118,7 +119,7 @@ async def _grant(
         owner_key=owner,
         bot_user_id="11",
         contents_sha256=_DIGEST,
-        categories={"20": "100"},
+        scan_facts=ScanFacts({"20": "100"}, {"100": False}, {"20": False}, frozenset(), 0, ()),
         confirmed_at=_at(seconds),
     )
 
@@ -143,7 +144,7 @@ async def _row(sessions: async_sessionmaker[AsyncSession], tenant_id: UUID) -> t
             await session.execute(
                 text("""
             SELECT certification, generation, holder_owner_key, bot_user_id, contents_sha256,
-                   categories, scan_started_at, confirmed_at
+                   scan_facts, scan_started_at, confirmed_at, scan_facts IS NULL
             FROM discord_signed_evidence WHERE tenant_id = :tenant
         """),
                 {"tenant": tenant_id},
@@ -218,7 +219,7 @@ async def test_positive_writes_require_current_raw_and_ordinary_state(
         assert (
             await _renew(session, authority, basis.certification, 5) is EvidenceRefusal.NOT_CURRENT
         ), "renewal requires live matching generations"
-    assert (await _row(sessions, tenant_id))[-1] == _at(2), "the last confirmation is preserved"
+    assert (await _row(sessions, tenant_id))[-2] == _at(2), "the last confirmation is preserved"
 
 
 @pytest.mark.parametrize("cutoff", ["withdraw", "new-grant"])
@@ -257,7 +258,7 @@ async def test_delayed_writer_cannot_replace_the_committed_cutoff(
                     await withdraw(session, tenant_id=tenant_id, certification=older.certification)
                     is None
                 ), "withdrawal records a cutoff even on an empty table"
-            expected = (older.certification, None, None, None, None, None, None, None)
+            expected = (older.certification, None, None, None, None, None, None, None, True)
         else:
             newer = await _sample(sessions, owner, 1)
             assert newer.certification > older.certification, "allocation orders concurrent scans"
@@ -266,7 +267,25 @@ async def test_delayed_writer_cannot_replace_the_committed_cutoff(
                 assert await _grant(session, authority, newer, 4) is None, (
                     "newer grant commits first"
                 )
-            expected = (newer.certification, 1, owner, "11", _DIGEST, {"20": "100"}, _at(1), _at(4))
+            expected = (
+                newer.certification,
+                1,
+                owner,
+                "11",
+                _DIGEST,
+                {
+                    "v": 2,
+                    "categories": {"20": "100"},
+                    "category_nsfw": {"100": False},
+                    "room_nsfw": {"20": False},
+                    "unknown_threads": [],
+                    "nsfw_level": 0,
+                    "preview_features": [],
+                },
+                _at(1),
+                _at(4),
+                False,
+            )
         release.set()
     assert await _row(sessions, tenant_id) == expected, "the first committed cutoff survives"
 
@@ -295,15 +314,19 @@ async def test_renewal_preserves_scan_time_and_requires_both_old_deadlines(
     async with sessions.begin() as session:
         await _clock(session, previous_at)
         assert await _grant(session, authority, basis, previous_at) is None, "seed a current grant"
+    before = await _row(sessions, tenant_id)
     async with sessions.begin() as session:
         await _clock(session, now)
         assert await _renew(session, authority, basis.certification, confirmed_at) is outcome, (
             "the deadline check uses the previous confirmation and original scan"
         )
-    assert (await _row(sessions, tenant_id))[-2:] == (
-        _at(scan_at),
-        _at(confirmed_at if outcome is None else previous_at),
-    ), "renewal only moves the confirmation timestamp"
+    after = await _row(sessions, tenant_id)
+    assert (*after[:-2], after[-1]) == (*before[:-2], before[-1]), (
+        "renewal preserves every other stored field"
+    )
+    assert after[-2] == _at(confirmed_at if outcome is None else previous_at), (
+        "only a successful renewal advances confirmation"
+    )
 
 
 class _PausingSession(AsyncSession):
@@ -362,7 +385,7 @@ async def test_lease_advance_after_the_lock_observation_refuses_positive_work(
         EvidenceRefusal.OWNER if operation == "sample" else EvidenceRefusal.NOT_CURRENT
     ), "lease authority uses a fresh snapshot"
     if operation == "renew":
-        assert (await _row(sessions, tenant_id))[-1] == _at(2), "the old proof was never renewed"
+        assert (await _row(sessions, tenant_id))[-2] == _at(2), "the old proof was never renewed"
 
 
 async def test_withdrawal_wins_while_renewal_is_in_flight(
@@ -396,7 +419,7 @@ async def test_withdrawal_wins_while_renewal_is_in_flight(
     assert renewing.result() is EvidenceRefusal.NOT_CURRENT, (
         "the row changed while renewal was in flight"
     )
-    assert await _row(sessions, tenant_id) == (basis.certification,) + (None,) * 7, (
+    assert await _row(sessions, tenant_id) == (basis.certification, *(None,) * 7, True), (
         "withdrawal clears every positive field"
     )
 

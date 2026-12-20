@@ -36,19 +36,32 @@ from daimon.core.place_decision import (
     Restriction,
     decide_operation,
 )
-from daimon.core.signed_contents import signed_contents
+from daimon.core.signed_contents import (
+    ScanFacts,
+    decode_scan_facts,
+    encode_scan_facts,
+    preview_features,
+    signed_contents,
+)
 from daimon.core.signed_evidence import (
     EvidenceCandidate,
     EvidenceRefused,
     SignedEvidence,
     SignedViewer,
+    _confirmed_history,
     confirm_signed_evidence,
     signed_evidence_in,
 )
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import discord_signed_evidence
 from daimon.core.stores.access_policy import load_access_policy_and_revision, set_access_policy
-from daimon.core.stores.audience_facts import StoredRoom, close_rooms, publish_facts, stored_rooms
+from daimon.core.stores.audience_facts import (
+    StoredChannelFact,
+    StoredRoom,
+    close_rooms,
+    publish_facts,
+    stored_rooms,
+)
 from daimon.core.stores.discord_gateway_lease import DISCORD_GATEWAY_LOCK_KEY
 from daimon.core.stores.discord_raw_facts import (
     MEMBER,
@@ -87,7 +100,14 @@ NONVIEWER = "730000000000000005"
 OWNER = FACTS.owner_id
 AGENT = "agent_example"
 OPERATION = Operation(AGENT, "tools", "https://app.example/mcp-identity/tools", "read")
-CATEGORIES = {GENERAL: CATEGORY, SMALL: CATEGORY}
+SCAN_FACTS = ScanFacts(
+    {GENERAL: CATEGORY, SMALL: CATEGORY},
+    {CATEGORY: False},
+    {GENERAL: False, SMALL: False},
+    frozenset(),
+    0,
+    (),
+)
 Sessions = async_sessionmaker[AsyncSession]
 
 
@@ -177,12 +197,12 @@ class CertifiedRoom:
         rows: Mapping[str, StoredRoom],
         generation: int,
         *,
-        categories: Mapping[str, str] = CATEGORIES,
+        scan_facts: ScanFacts = SCAN_FACTS,
         bot: str = BOT,
         started: int = 0,
         confirmed: int = 2,
     ) -> None:
-        digest = sha256(signed_contents(raw, rows, bot_user_id=bot, categories=categories)).digest()
+        digest = sha256(signed_contents(raw, rows, bot_user_id=bot, scan_facts=scan_facts)).digest()
         basis = await _sample(self.sessions, self.owner_key, started)
         async with self.sessions.begin() as writer:
             await _clock(writer, confirmed)
@@ -194,7 +214,7 @@ class CertifiedRoom:
                 owner_key=self.owner_key,
                 bot_user_id=bot,
                 contents_sha256=digest,
-                categories=categories,
+                scan_facts=scan_facts,
                 confirmed_at=_at(confirmed),
             )
             assert refused is None, "the owner granted the publication"
@@ -204,14 +224,14 @@ class CertifiedRoom:
         raw: RawFacts,
         rows: Mapping[str, StoredRoom],
         *,
-        categories: Mapping[str, str] = CATEGORIES,
+        scan_facts: ScanFacts = SCAN_FACTS,
         bot: str = BOT,
         fresh: float = 181,
         confirmed: int = 2,
     ) -> None:
         generation = await self.publish(raw, rows, fresh=fresh)
         await self.certify(
-            raw, rows, generation, categories=categories, bot=bot, confirmed=confirmed
+            raw, rows, generation, scan_facts=scan_facts, bot=bot, confirmed=confirmed
         )
 
     async def candidate(self) -> EvidenceCandidate:
@@ -400,6 +420,9 @@ async def test_committed_room_is_independently_consumable(
     }
     assert candidate.checked_at == _at(3) and candidate.valid_until == _at(22)
     assert candidate.deadline == 119.0
+    assert (
+        decode_scan_facts(json.loads(candidate.proof.scan_facts_json), raw=room.raw) == SCAN_FACTS
+    ), "the snapshot carries the complete certified object"
     assert (result.policy.automatic_channel_rules, result.policy.automatic_public_threads) == (
         {GENERAL: ChannelRule(), SMALL: ChannelRule()},
         {THREAD: GENERAL},
@@ -537,6 +560,164 @@ async def test_certified_asker_platform_admin_uses_guild_permissions(
     assert isinstance(confirmed, SignedEvidence), confirmed
     assert candidate.facts.asker_platform_admin is expected
     assert confirmed.asker_platform_admin is expected
+
+
+@pytest.mark.parametrize(
+    ("case", "changes"),
+    [
+        pytest.param(case, changes, id=case)
+        for case, changes in (
+            ("default-view", {}),
+            ("default-denied", {}),
+            ("level-0", {"nsfw_level": 0}),
+            ("level-1", {"nsfw_level": 1}),
+            ("level-2", {"nsfw_level": 2}),
+            ("level-3", {"nsfw_level": 3}),
+            ("discovery", {"preview_features": ("DISCOVERABLE",)}),
+            ("preview", {"preview_features": ("PREVIEW_ENABLED",)}),
+            ("both-features", {"preview_features": ("DISCOVERABLE", "PREVIEW_ENABLED")}),
+            ("restricted-parent", {"room_nsfw": {GENERAL: True, SMALL: False}}),
+            ("unknown-parent", {"room_nsfw": {GENERAL: None, SMALL: False}}),
+            ("restricted-category", {"category_nsfw": {CATEGORY: True}}),
+            ("unknown-category", {"category_nsfw": {CATEGORY: None}}),
+            ("unknown-destination", {"unknown_threads": frozenset({THREAD})}),
+        )
+    ],
+)
+async def test_signed_destination_requires_certified_preview_and_age(certified_room, case, changes):
+    room = certified_room
+    await room.candidate()
+    raw = room.raw
+    if case == "default-view":
+        raw = replace(raw, roles={**raw.roles, GUILD: VR})
+        raw = _channel(raw, GENERAL, overwrites=(Overwrite(MEMBER, NONVIEWER, 0, VR),))
+        raw = _channel(raw, SMALL, overwrites=(Overwrite(MEMBER, NONVIEWER, 0, VR),))
+    if "preview_features" in changes:
+        changes = {
+            **changes,
+            "preview_features": preview_features(list(changes["preview_features"])),
+        }
+    await room.republish(raw, _ordinary(raw), scan_facts=replace(SCAN_FACTS, **changes))
+    found = await room.read()
+    if case in {"default-view", "default-denied", "level-0", "level-2"}:
+        assert isinstance(found, EvidenceCandidate), found
+        assert tuple(viewer.discord_id for viewer in found.facts.viewers) == (
+            ASKER,
+            OTHER,
+            OWNER,
+        ), "the roleless nonviewer remains outside either destination"
+    else:
+        assert found == EvidenceRefused("policy_denied"), (
+            "the certified condition closes the destination"
+        )
+
+
+async def test_legacy_or_fabricated_scan_facts_never_qualify(certified_room):
+    room = certified_room
+    candidate = await room.candidate()
+    await room.write(
+        "UPDATE discord_signed_evidence SET scan_facts=CAST(:facts AS jsonb), "
+        "contents_sha256=:digest WHERE tenant_id=:tenant",
+        facts=json.dumps(dict(SCAN_FACTS.categories)),
+        digest=bytes.fromhex("7c41483b1102911e69265695ad40d73b208724b018537aa68185f059f1e969ba"),
+    )
+    assert await room.read() == EvidenceRefused("invalid"), "legacy evidence is undecodable"
+    async with room.sessions.begin() as writer:
+        await _clock(writer, 4)
+        assert (
+            await discord_signed_evidence.renew(
+                writer,
+                tenant_id=room.tenant_id,
+                certification=candidate.proof.certification,
+                generation=room.generation,
+                owner_key=room.owner_key,
+                confirmed_at=_at(4),
+            )
+            is None
+        ), "the current owner can renew the old timestamp"
+    assert await room.read(seconds=5) == EvidenceRefused("invalid"), (
+        "renewal cannot upgrade the object"
+    )
+    await room.write(
+        "UPDATE discord_signed_evidence SET scan_facts=CAST(:facts AS jsonb) WHERE tenant_id=:tenant",
+        facts=json.dumps(encode_scan_facts(SCAN_FACTS)),
+    )
+    assert await room.read(seconds=5) == EvidenceRefused("invalid"), (
+        "an envelope cannot upgrade the digest"
+    )
+    await room.republish(room.raw, room.rows, confirmed=5)
+    async with room.snapshot(6) as reader:
+        refreshed = await signed_evidence_in(reader, caller=room.caller, operation=OPERATION)
+    assert isinstance(refreshed, EvidenceCandidate), refreshed
+    assert refreshed.proof.certification > candidate.proof.certification, (
+        "a new grant certifies new evidence"
+    )
+
+
+def test_confirmed_history_closes_exceptions_in_each_history():
+    raw = replace(
+        _publication(),
+        channels=(
+            *_publication().channels,
+            Channel("91", 11, SMALL),
+            Channel("92", 12, SMALL),
+            Channel("93", 11, GENERAL),
+            Channel("94", 11, GENERAL),
+            Channel("95", 11, SMALL),
+        ),
+    )
+    facts = replace(
+        SCAN_FACTS,
+        categories={GENERAL: CATEGORY},
+        room_nsfw={GENERAL: False, SMALL: True},
+        unknown_threads=frozenset({"93", "94"}),
+    )
+    rows = (
+        StoredChannelFact(GENERAL, None, False, False),
+        StoredChannelFact(SMALL, None, False, False),
+        StoredChannelFact(THREAD, GENERAL, False, False, public_thread=True),
+        StoredChannelFact("91", SMALL, False, False, public_thread=True),
+        StoredChannelFact("92", SMALL, False, False, public_thread=True),
+        StoredChannelFact("93", GENERAL, False, False, public_thread=True),
+    )
+    room, excluded, destination, public, private, exception, never_opened, archive = (
+        f"discord:{GUILD}:{item}" for item in (GENERAL, SMALL, THREAD, "91", "92", "93", "94", "95")
+    )
+    foreign = "discord:10:91"
+    for history, expected in (
+        (
+            History(
+                (excluded, room, room),
+                (archive,),
+                (public, exception, destination, destination, private, foreign, THREAD),
+            ),
+            History(
+                (room,),
+                (
+                    THREAD,
+                    foreign,
+                    public,
+                    private,
+                    exception,
+                    never_opened,
+                    archive,
+                ),
+                (destination,),
+            ),
+        ),
+        (
+            History((excluded,), (destination, destination), (destination, private, public)),
+            History((), (destination, public, private, exception, never_opened), ()),
+        ),
+    ):
+        result = _confirmed_history(history, raw=raw, rows=rows, scan_facts=facts)
+        assert result == expected, (
+            "each history narrows independently and explicitly closes exceptions"
+        )
+        assert not set(result.open_threads) & set(result.closed_threads), "closure wins"
+        assert _confirmed_history(result, raw=raw, rows=rows, scan_facts=facts) == result, (
+            "filtering the same history again has no effect"
+        )
 
 
 @pytest.mark.parametrize(
@@ -730,6 +911,12 @@ async def test_two_guilds_do_not_share_evidence(certified_room: CertifiedRoom) -
         "manage server",
         "overwrite",
         "category",
+        "categories",
+        "category_nsfw",
+        "room_nsfw",
+        "unknown_threads",
+        "nsfw_level",
+        "preview_features",
         "thread parent",
         "extra raw channel",
         "extra raw member",
@@ -740,7 +927,24 @@ async def test_complete_digest_detects_independent_changes(
     certified_room: CertifiedRoom, change: str
 ) -> None:
     room = certified_room
-    if change == "extra raw channel":
+    await room.candidate()
+    supplementary = {
+        "category": {},
+        "categories": {SMALL: CATEGORY},
+        "category_nsfw": {CATEGORY: True},
+        "room_nsfw": {GENERAL: False, SMALL: None},
+        "unknown_threads": [THREAD],
+        "nsfw_level": 2,
+        "preview_features": ["PREVIEW_ENABLED"],
+    }
+    if change in supplementary:
+        await room.write(
+            "UPDATE discord_signed_evidence SET scan_facts=jsonb_set("
+            "scan_facts, ARRAY[CAST(:key AS text)], CAST(:value AS jsonb)) WHERE tenant_id=:tenant",
+            key="categories" if change == "category" else change,
+            value=json.dumps(supplementary[change]),
+        )
+    elif change == "extra raw channel":
         await room.write(
             "INSERT INTO discord_channel_facts (tenant_id, channel_id, type) VALUES (:tenant, '91', 0)"
         )
@@ -758,11 +962,6 @@ async def test_complete_digest_detects_independent_changes(
                 TEAM,
             ),
             "overwrite": ("discord_overwrite_facts SET deny=0", "channel_id", SMALL),
-            "category": (
-                "discord_signed_evidence SET categories='{}'",
-                "tenant_id",
-                room.tenant_id,
-            ),
             "thread parent": ("discord_channel_facts SET parent_id=:small", "channel_id", THREAD),
             "ordinary flag": ("discord_channel_audience SET narrow=true", "channel_id", GENERAL),
         }
@@ -1011,7 +1210,7 @@ def _channel(raw: RawFacts, channel_id: str, **updates: object) -> RawFacts:
         ("forum", None),
         ("media", None),
         ("private", "not_public"),
-        ("incompatible", "not_public"),
+        ("incompatible", "invalid"),
         ("different raw parent", "not_public"),
         ("different ordinary parent", "not_public"),
         ("public false", "not_public"),
@@ -1030,14 +1229,25 @@ async def test_exact_public_destination(
     certified_room: CertifiedRoom, case: str, reason: str | None
 ) -> None:
     room = certified_room
-    raw, rows, categories = room.raw, dict(room.rows), dict(CATEGORIES)
+    await room.candidate()
+    raw, rows = room.raw, dict(room.rows)
+    facts = SCAN_FACTS
     parent_type = {"text": 0, "announcement": 5, "forum": 15, "media": 16}.get(case)
     if parent_type is not None:
         raw = _channel(raw, GENERAL, type=parent_type)
         raw = _channel(raw, THREAD, type=10 if case == "announcement" else 11)
         rows = _ordinary(raw)
-    elif case in ("private", "incompatible"):
-        raw = _channel(raw, THREAD, type=12 if case == "private" else 10)
+    elif case == "private":
+        raw = _channel(raw, THREAD, type=12)
+    elif case == "incompatible":
+        await room.write(
+            "UPDATE discord_channel_facts SET type=10 WHERE tenant_id=:tenant AND channel_id=:thread",
+            thread=THREAD,
+        )
+        assert await room.read() == EvidenceRefused(reason), (
+            "incompatible raw facts cannot be certified"
+        )
+        return
     elif case == "different raw parent":
         raw = _channel(raw, THREAD, parent_id=SMALL)
     elif case == "different ordinary parent":
@@ -1061,10 +1271,10 @@ async def test_exact_public_destination(
             raw = replace(
                 raw, channels=tuple(c for c in raw.channels if c.id not in (GENERAL, THREAD))
             )
-            del categories[GENERAL]
+            facts = replace(facts, categories={SMALL: CATEGORY}, room_nsfw={SMALL: False})
         if case in ("ordinary parent absent", "both parents absent"):
             del rows[GENERAL]
-    await room.republish(raw, rows, categories=categories)
+    await room.republish(raw, rows, scan_facts=facts)
     result = await room.read()
     if reason is None:
         assert isinstance(result, EvidenceCandidate), result
@@ -1090,8 +1300,11 @@ async def test_category_is_certified(
     certified_room: CertifiedRoom, case: str, reason: str | None
 ) -> None:
     room = certified_room
+    await room.candidate()
     if case == "no category":
-        await room.republish(room.raw, room.rows, categories={SMALL: CATEGORY})
+        await room.republish(
+            room.raw, room.rows, scan_facts=replace(SCAN_FACTS, categories={SMALL: CATEGORY})
+        )
     elif case == "channel deleted":
         await room.write(
             "DELETE FROM discord_channel_facts WHERE tenant_id=:tenant AND channel_id=:category",
@@ -1104,7 +1317,8 @@ async def test_category_is_certified(
         )
     elif case in ("map move", "malformed"):
         await room.write(
-            "UPDATE discord_signed_evidence SET categories=CAST(:map AS jsonb) WHERE tenant_id=:tenant",
+            "UPDATE discord_signed_evidence SET scan_facts=jsonb_set("
+            "scan_facts, '{categories}', CAST(:map AS jsonb)) WHERE tenant_id=:tenant",
             map=json.dumps({GENERAL: SMALL if case == "map move" else 3}),
         )
     elif case.startswith("raw parent"):
@@ -1158,6 +1372,13 @@ async def test_strict_policy_ignores_ordinary_hold_mode(
         assert result.facts.room.readers == "inside"
         assert result.facts.history == History(
             (f"discord:{GUILD}:{GENERAL}",), (), (f"discord:{GUILD}:{THREAD}",)
+        )
+        await room.write(
+            "UPDATE discord_channel_audience SET narrow=false WHERE tenant_id=:tenant AND channel_id=:room",
+            room=GENERAL,
+        )
+        assert await room.read() == EvidenceRefused("invalid"), (
+            "each hold mode verifies the ordinary rows"
         )
         return
     if case in ("inside", "own"):
@@ -1369,11 +1590,28 @@ async def test_expected_viewer_equality(
 
 
 @pytest.mark.parametrize(
-    "case", ["complete", "ordinary missing", "excluded thread", "excluded room", "denied history"]
+    "case",
+    [
+        "complete",
+        "ordinary missing",
+        "excluded thread",
+        "excluded room",
+        "denied history",
+        "voice",
+        "stage",
+        "room-unknown",
+        "room-restricted",
+        "category-restricted",
+        "category-unknown",
+        "thread-exception",
+        "uncategorized-source",
+    ],
 )
 async def test_history_can_only_shrink(certified_room: CertifiedRoom, case: str) -> None:
     room = certified_room
+    await room.candidate()
     public, private, missing = "91", "92", "93"
+    source_category, voice, stage = "94", "95", "96"
     raw = _channel(room.raw, SMALL, overwrites=())
     raw = replace(
         raw,
@@ -1384,6 +1622,38 @@ async def test_history_can_only_shrink(certified_room: CertifiedRoom, case: str)
             Channel(missing, 11, GENERAL),
         ),
     )
+    facts = SCAN_FACTS
+    attached_rooms = (GENERAL, SMALL)
+    if case in {"voice", "stage"}:
+        channel = Channel(voice, 2) if case == "voice" else Channel(stage, 13)
+        raw = replace(raw, channels=(*raw.channels, channel))
+        attached_rooms += (channel.id,)
+    if case in {
+        "room-unknown",
+        "room-restricted",
+        "category-restricted",
+        "category-unknown",
+        "thread-exception",
+        "uncategorized-source",
+    }:
+        raw = replace(raw, channels=(*raw.channels, Channel(source_category, 4)))
+        edges = (
+            {GENERAL: CATEGORY}
+            if case == "uncategorized-source"
+            else {GENERAL: CATEGORY, SMALL: source_category}
+        )
+        source_age = {"room-unknown": None, "room-restricted": True}.get(case, False)
+        category_age = {"category-unknown": None, "category-restricted": True}.get(case, False)
+        facts = replace(
+            facts,
+            categories=edges,
+            category_nsfw={CATEGORY: False, source_category: category_age},
+            room_nsfw={GENERAL: False, SMALL: source_age},
+            unknown_threads=frozenset({public}) if case == "thread-exception" else frozenset(),
+        )
+    if case in {"voice", "stage"}:
+        async with room.sessions.begin() as writer:
+            await _policy(writer, room.tenant_id, attached_rooms)
     rows = _ordinary(raw)
     del rows[missing]
     if case == "ordinary missing":
@@ -1395,7 +1665,18 @@ async def test_history_can_only_shrink(certified_room: CertifiedRoom, case: str)
             await _policy(writer, room.tenant_id, (GENERAL,), excluded_room_ids=[SMALL])
     if case == "denied history":
         await _stored_change(room, channel_rules={SMALL: {"readers": "inside"}})
-    await room.republish(raw, rows)
+    await room.republish(raw, rows, scan_facts=facts)
+    if case in {"voice", "stage"} or source_category in facts.category_nsfw:
+        ordinary = await decide_operation(
+            room.sessions, room.caller, OPERATION, clock=lambda: _at(3)
+        )
+        assert isinstance(ordinary, Placed), ordinary
+        assert {f"discord:{GUILD}:{key}" for key in attached_rooms[1:]} <= set(
+            ordinary.history.rooms
+        ), "the ordinary calculation includes each excluded source"
+        assert f"discord:{GUILD}:{public}" in ordinary.history.open_threads, (
+            "the ordinary calculation includes the public source thread"
+        )
     result = await room.candidate()
     general, small, main, other, hidden, unconfirmed = (
         f"discord:{GUILD}:{item}" for item in (GENERAL, SMALL, THREAD, public, private, missing)
@@ -1406,8 +1687,38 @@ async def test_history_can_only_shrink(certified_room: CertifiedRoom, case: str)
         "excluded thread": History((general, small), (other, hidden, unconfirmed), (main,)),
         "excluded room": History((general,), (other, hidden, unconfirmed), (main,)),
         "denied history": History((general,), (other, hidden, unconfirmed), (main,)),
+        "voice": History((general, small), (hidden, unconfirmed), (main, other)),
+        "stage": History((general, small), (hidden, unconfirmed), (main, other)),
+        "room-unknown": History((general,), (other, hidden, unconfirmed), (main,)),
+        "room-restricted": History((general,), (other, hidden, unconfirmed), (main,)),
+        "category-restricted": History((general,), (other, hidden, unconfirmed), (main,)),
+        "category-unknown": History((general,), (other, hidden, unconfirmed), (main,)),
+        "thread-exception": History((general, small), (other, hidden, unconfirmed), (main,)),
+        "uncategorized-source": History((general, small), (hidden, unconfirmed), (main, other)),
     }
     assert result.facts.history == expected[case]
+    if case == "complete":
+        ordinary_rows = tuple(
+            StoredChannelFact(
+                key,
+                value.parent_id,
+                value.facts.contained,
+                value.facts.narrow,
+                value.facts.team_by_mark,
+                value.public_thread or key == private,
+            )
+            for key, value in rows.items()
+        )
+        contradictory_history = History((general, small), (unconfirmed,), (hidden, main, other))
+        assert (
+            _confirmed_history(
+                contradictory_history,
+                raw=raw,
+                rows=ordinary_rows,
+                scan_facts=facts,
+            )
+            == expected[case]
+        ), "an ordinary public flag cannot open a certified private thread"
 
 
 @pytest.mark.parametrize(
@@ -1776,7 +2087,14 @@ async def test_reconnect_around_each_confirmation_boundary(
         ("renew", "synchronizing"),
         ("certification", "synchronizing"),
         ("digest", "synchronizing"),
-        ("categories", "synchronizing"),
+        ("scan-facts", "synchronizing"),
+        ("category-nsfw", "synchronizing"),
+        ("room-nsfw", "synchronizing"),
+        ("unknown-threads", "synchronizing"),
+        ("nsfw-level", "synchronizing"),
+        ("preview-features", "synchronizing"),
+        ("version", "synchronizing"),
+        ("level-decimal", "synchronizing"),
         ("bot", "synchronizing"),
         ("generation", "synchronizing"),
         ("publication generation", "unavailable"),
@@ -1816,11 +2134,36 @@ async def test_exact_proof_survives_no_replacement(
         await room.publish(room.raw, room.rows)
     elif case == "retire state":
         await room.write("UPDATE discord_audience_state SET complete=false WHERE tenant_id=:tenant")
+    elif case in {
+        "scan-facts",
+        "category-nsfw",
+        "room-nsfw",
+        "unknown-threads",
+        "nsfw-level",
+        "preview-features",
+        "version",
+        "level-decimal",
+    }:
+        key, value = {
+            "scan-facts": ("categories", {SMALL: CATEGORY}),
+            "category-nsfw": ("category_nsfw", {CATEGORY: None}),
+            "room-nsfw": ("room_nsfw", {GENERAL: True, SMALL: False}),
+            "unknown-threads": ("unknown_threads", [THREAD]),
+            "nsfw-level": ("nsfw_level", 2),
+            "preview-features": ("preview_features", ["DISCOVERABLE"]),
+            "version": ("v", 1),
+            "level-decimal": ("nsfw_level", 0.0),
+        }[case]
+        await room.write(
+            "UPDATE discord_signed_evidence SET scan_facts=jsonb_set("
+            "scan_facts, ARRAY[CAST(:key AS text)], CAST(:value AS jsonb)) WHERE tenant_id=:tenant",
+            key=key,
+            value=json.dumps(value),
+        )
     else:
         assignment = {
             "certification": "certification=certification+1",
             "digest": "contents_sha256=:digest",
-            "categories": "categories='{}'",
             "bot": "bot_user_id=:bot",
             "generation": "generation=generation+1",
         }[case]
@@ -2152,11 +2495,12 @@ async def test_no_duplicate_reads_or_secondary_placement(
         "calculate_place_in",
         "load_access_policy_and_revision",
         "_contents_digest",
+        "decode_scan_facts",
     )
     calls = []
 
     def watch(name, function):
-        if name == "_contents_digest":
+        if name in {"_contents_digest", "decode_scan_facts"}:
 
             def digest(*args, **kwargs):
                 calls.append(name)
