@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import inspect
 import json
 import threading
 from contextlib import asynccontextmanager, suppress
@@ -12,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from secrets import randbits
 
 import pytest
+from daimon.adapters.discord import audience_rest
 from daimon.adapters.discord import signed_proof as proof
 from daimon.adapters.discord import signed_worker as worker
 from daimon.adapters.discord.audience_raw import raw_facts_of
@@ -1813,93 +1816,85 @@ async def test_changes_cannot_reverse_a_crossed_candidate(installation, monkeypa
     assert fresh.generation == generation + 1, "only a fresh publication qualifies again"
 
 
-VALIDATION_CODES = (
-    "now_timezone",
-    "invalid_id",
-    "guild_id_mismatch",
-    "permission_bits",
-    "role_duplicate",
-    "everyone_role_missing",
-    "member_page_too_long",
-    "member_page_short",
-    "member_pages_incomplete",
-    "member_order",
-    "owner_not_a_member",
-    "member_role_unresolved",
-    "member_role_duplicate",
-    "member_bot",
-    "timeout",
-    "timeout_timezone",
-    "bot_missing",
-    "bot_not_bot",
-    "guild_features_missing",
-    "guild_features_invalid",
-    "guild_nsfw_level_missing",
-    "guild_nsfw_level_invalid",
-    "channel_duplicate",
-    "channel_flags",
-    "channel_masked",
-    "permission_shape",
-    "channel_type",
-    "overwrite_type",
-    "overwrite_duplicate",
-    "overwrite_role_unresolved",
-    "category_missing",
-    "category_invalid",
-    "thread_parent_unresolved",
-    "thread_metadata",
-    "thread_archived",
-    *(
-        f"{field}_missing"
-        for field in (
-            "guild",
-            "guild_id",
-            "owner_id",
-            "roles",
-            "role",
-            "role_id",
-            "role_permissions",
-            "channels",
-            "channel",
-            "channel_type",
-            "channel_id",
-            "channel_name",
-            "overwrites",
-            "overwrite",
-            "overwrite_type",
-            "overwrite_id",
-            "overwrite_allow",
-            "overwrite_deny",
-            "threads",
-            "thread",
-            "thread_type",
-            "thread_id",
-            "thread_name",
-            "thread_parent",
-            "members",
-            "member",
-            "member_user",
-            "member_id",
-            "member_role",
-            "timeout",
-        )
-    ),
-)
+def _parser_validation_codes():
+    """Every reason the REST validator can return, read from the parser's source.
+
+    Follows module functions reachable from `validate_rest_payloads`, expands each
+    helper's field name into its `*_missing` reason and fails on any reason it cannot
+    read, so a new parser code cannot be left out of the safe causes unnoticed."""
+    tree = ast.parse(inspect.getsource(audience_rest))
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    raised = set()
+    returned = []
+    seen = set()
+
+    def values(node, env):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return {node.value}
+        if isinstance(node, ast.IfExp):
+            return values(node.body, env) | values(node.orelse, env)
+        if isinstance(node, ast.Name) and env.get(node.id) is not None:
+            return env[node.id]
+        if isinstance(node, ast.JoinedStr):
+            results = {""}
+            for part in node.values:
+                if isinstance(part, ast.FormattedValue) and part.format_spec is None:
+                    options = values(part.value, env)
+                else:
+                    options = values(part, env)
+                results = {left + right for left in results for right in options}
+            return results
+        raise AssertionError(f"unfamiliar reason expression: {ast.unparse(node)}")
+
+    def visit(name, env):
+        key = (name, tuple(sorted((k, tuple(sorted(v))) for k, v in env.items() if v)))
+        if key in seen:
+            return
+        seen.add(key)
+        function = functions[name]
+        for node in ast.walk(function):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                continue
+            callee = node.func.id
+            if callee == "ReadFailed":
+                assert len(node.args) == 1 and not node.keywords, ast.unparse(node)
+                raised.update(values(node.args[0], env))
+            elif callee == "ValidationError":
+                assert len(node.args) == 1 and not node.keywords, ast.unparse(node)
+                returned.append(node.args[0])
+            elif callee in functions:
+                target = functions[callee].args
+                params = [arg.arg for arg in (*target.posonlyargs, *target.args)]
+                bound = {}
+                for param, arg in zip(params, node.args, strict=False):
+                    bound[param] = _literal_or_bound(arg, env)
+                for keyword in node.keywords:
+                    assert keyword.arg is not None, ast.unparse(node)
+                    bound[keyword.arg] = _literal_or_bound(keyword.value, env)
+                visit(callee, bound)
+
+    def _literal_or_bound(node, env):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return frozenset({node.value})
+        if isinstance(node, ast.Name):
+            return env.get(node.id)
+        return None
+
+    visit("validate_rest_payloads", {})
+    codes = set()
+    for reason in returned:
+        if ast.unparse(reason) == "error.reason":
+            codes |= raised
+        else:
+            codes |= values(reason, {})
+    return frozenset(codes)
 
 
-@pytest.mark.parametrize(
-    "case_name",
-    [
-        "inventory",
-        "real_payload",
-        pytest.param(
-            "thread_type",
-            marks=pytest.mark.xfail(
-                strict=True, reason="the parser's thread_type code is not a safe validation cause"
-            ),
-        ),
-    ],
-)
+def test_validation_causes_match_parser_inventory():
+    assert proof._VALIDATION_CAUSES == _parser_validation_codes()  # noqa: SIM300 -- the worker's set is the subject
+
+
+@pytest.mark.parametrize("case_name", ["inventory", "real_payload", "thread_type"])
 async def test_validate_original_payloads_without_changing_ordinary_success(
     installation, monkeypatch, case_name
 ):
@@ -1934,7 +1929,11 @@ async def test_validate_original_payloads_without_changing_ordinary_success(
             return proof.ValidationError(next(code))
 
         monkeypatch.setattr(proof, "validate_rest_payloads", refuse)
-        names = VALIDATION_CODES if case_name == "inventory" else ("thread_type",)
+        names = (
+            sorted(_parser_validation_codes() - {"thread_type"})
+            if case_name == "inventory"
+            else ("thread_type",)
+        )
         codes = [(name, name) for name in names]
         if case_name == "inventory":
             codes.append(("free text from a payload", "invalid_payload"))

@@ -183,6 +183,7 @@ _VALIDATION_CAUSES = frozenset(
         "overwrite_role_unresolved",
         "category_missing",
         "category_invalid",
+        "thread_type",
         "thread_parent_unresolved",
         "thread_metadata",
         "thread_archived",
