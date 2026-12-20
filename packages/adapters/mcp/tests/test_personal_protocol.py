@@ -868,7 +868,7 @@ async def test_personal_handshake_forwards_only_protocol_fields(base, params, ex
         chunks, path=ORDINARY_PATH, raw_path=ORDINARY_PATH.encode(), headers=(VERSION,)
     )
     assert await parse_door_request(ordinary, _registration(READ_DECLARATION)) == DoorRequest(
-        original, "2025-11-25"
+        expected, "2025-11-25"
     )
 
 
@@ -927,49 +927,53 @@ def test_personal_initialize_projection(failed):
 
 @pytest.mark.parametrize("field", ["inputSchema", "outputSchema"])
 @pytest.mark.parametrize(
-    "fragment",
+    ("fragment", "ordinary_refuses"),
     [
-        {"_meta": {"daimon/audience": "private-marker"}},
-        {"daimon/withheld": True},
-        {"properties": {"_meta": {"daimon/audience": "private-marker"}}},
-        {"$defs": {"row": {"anyOf": [{"items": {"_meta": "private-marker"}}]}}},
-        {"additionalProperties": {"privateComparison": {"value": "private-marker"}}},
-        {"if": {"headers": {"Authorization": "private-marker"}}},
-        {"then": {"AUTHORIZATION": "private-marker"}},
-        {"else": {"audience": "private-marker"}},
-        {"not": {"withheld": True}},
-        {"x-extra": [{"properties": {"daimon/link": {"type": "string"}}}]},
-        {"examples": [{"_meta": {"daimon/audience": "private-marker"}}]},
-        {"properties": {"daimon/audience": "private-marker"}},
-        {"dependentRequired": {"row": {"type": "string"}}},
-        {"dependencies": {"row": ["count", 1]}},
-    ],
-    ids=[
-        "root",
-        "prefix",
-        "property",
-        "nested",
-        "comparison",
-        "headers",
-        "authorization",
-        "audience",
-        "withheld",
-        "extension",
-        "literal",
-        "bad-map",
-        "bad-dependent-required",
-        "bad-dependencies",
+        pytest.param({"_meta": {"daimon/audience": "private-marker"}}, True, id="root"),
+        pytest.param({"daimon/withheld": True}, True, id="prefix"),
+        pytest.param(
+            {"properties": {"_meta": {"daimon/audience": "private-marker"}}}, True, id="property"
+        ),
+        pytest.param(
+            {"$defs": {"row": {"anyOf": [{"items": {"_meta": "private-marker"}}]}}},
+            True,
+            id="nested",
+        ),
+        pytest.param(
+            {"additionalProperties": {"privateComparison": {"value": "private-marker"}}},
+            False,
+            id="comparison",
+        ),
+        pytest.param({"if": {"headers": {"Authorization": "private-marker"}}}, False, id="headers"),
+        pytest.param({"then": {"AUTHORIZATION": "private-marker"}}, False, id="authorization"),
+        pytest.param({"else": {"audience": "private-marker"}}, False, id="audience"),
+        pytest.param({"not": {"withheld": True}}, False, id="withheld"),
+        pytest.param(
+            {"x-extra": [{"properties": {"daimon/link": {"type": "string"}}}]}, True, id="extension"
+        ),
+        pytest.param(
+            {"examples": [{"_meta": {"daimon/audience": "private-marker"}}]}, True, id="literal"
+        ),
+        pytest.param({"properties": {"daimon/audience": "private-marker"}}, True, id="bad-map"),
+        pytest.param(
+            {"dependentRequired": {"row": {"type": "string"}}}, False, id="bad-dependent-required"
+        ),
+        pytest.param({"dependencies": {"row": ["count", 1]}}, False, id="bad-dependencies"),
     ],
 )
-async def test_personal_listing_refuses_schema_metadata(field, fragment):
+async def test_personal_listing_refuses_schema_metadata(field, fragment, ordinary_refuses):
     tool = READ | {field: {"type": "object"} | fragment}
     reply = await _listing(READ_DECLARATION, {"tools": [tool]})
     admitted = DoorRequest(LIST, "2025-06-18")
-    assert public_door_answer(admitted, reply) == {
-        "jsonrpc": "2.0",
-        "id": 9,
-        "result": {"tools": [tool]},
-    }
+    if ordinary_refuses:
+        with pytest.raises(ValueError, match="^invalid receiver response$"):
+            public_door_answer(admitted, reply)
+    else:
+        assert public_door_answer(admitted, reply) == {
+            "jsonrpc": "2.0",
+            "id": 9,
+            "result": {"tools": [tool]},
+        }
     with pytest.raises(ValueError, match="^invalid receiver response$"):
         personal_protocol.public_personal_answer(
             admitted, reply, declaration=READ_DECLARATION, permitted_reads=("summary",)

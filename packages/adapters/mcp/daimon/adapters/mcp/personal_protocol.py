@@ -9,7 +9,7 @@ from daimon.adapters.mcp.door_transport import (
     DoorRequest,
     canonical_post,
     parse_door_body,
-    public_door_answer,
+    project_door_reply,
     supported_door_protocol,
 )
 from daimon.core.config import DoorSettings
@@ -53,33 +53,7 @@ async def parse_personal_request(
     admitted = await parse_door_body(request)
     if isinstance(admitted, BufferedDoorReply):
         return admitted
-
-    body = admitted.body
-    method = body["method"]
-    if method == "initialize":
-        params = body.get("params")
-        if not isinstance(params, dict):
-            return BufferedDoorReply(400)
-        version = params.get("protocolVersion")
-        client = params.get("clientInfo")
-        if (
-            not isinstance(version, str)
-            or not supported_door_protocol(version)
-            or not isinstance(params.get("capabilities"), dict)
-            or not isinstance(client, dict)
-            or not isinstance(client.get("name"), str)
-            or not isinstance(client.get("version"), str)
-        ):
-            return BufferedDoorReply(400)
-        # This stateless relay cannot handle callbacks to the client.
-        body["params"] = {
-            "protocolVersion": version,
-            "capabilities": {},
-            "clientInfo": {"name": client["name"], "version": client["version"]},
-        }
-    elif method in ("ping", "notifications/initialized"):
-        body.pop("params", None)
-    return DoorRequest(body, protocol)
+    return DoorRequest(admitted.body, protocol)
 
 
 def catalogue_agrees(
@@ -106,79 +80,6 @@ def catalogue_agrees(
     return True
 
 
-def _check_schema_members(node: dict[str, JsonValue]) -> None:
-    for key in node:
-        if (
-            key == "_meta"
-            or key.startswith("daimon/")
-            or key in ("audience", "withheld", "privateComparison")
-            or key.lower() in ("headers", "authorization")
-        ):
-            raise ValueError("invalid receiver response")
-
-
-def _check_personal_schema(root: JsonValue) -> None:
-    # Only a schema keyword can introduce a map of user-defined names.
-    schemas = [root]
-    other: list[JsonValue] = []
-    while schemas:
-        node = schemas.pop()
-        if not isinstance(node, dict):
-            other.append(node)
-            continue
-        _check_schema_members(node)
-        for key, value in node.items():
-            if key in (
-                "properties",
-                "patternProperties",
-                "$defs",
-                "definitions",
-                "dependentSchemas",
-                "dependencies",
-                "dependentRequired",
-            ) and isinstance(value, dict):
-                for child in value.values():
-                    if (
-                        key in ("dependencies", "dependentRequired")
-                        and isinstance(child, list)
-                        and all(isinstance(item, str) for item in child)
-                    ):
-                        continue
-                    if key == "dependentRequired" or not isinstance(child, dict | bool):
-                        raise ValueError("invalid receiver response")
-                    schemas.append(child)
-            elif key in ("allOf", "anyOf", "oneOf", "prefixItems", "items") and isinstance(
-                value, list
-            ):
-                schemas.extend(value)
-            elif key in (
-                "items",
-                "additionalItems",
-                "additionalProperties",
-                "unevaluatedItems",
-                "unevaluatedProperties",
-                "contains",
-                "propertyNames",
-                "contentSchema",
-                "if",
-                "then",
-                "else",
-                "not",
-            ):
-                schemas.append(value)
-            else:
-                other.append(value)
-
-    # A default or extension cannot create a name exemption by nesting "properties".
-    while other:
-        item = other.pop()
-        if isinstance(item, dict):
-            _check_schema_members(item)
-            other.extend(item.values())
-        elif isinstance(item, list):
-            other.extend(item)
-
-
 def public_personal_answer(
     admitted: DoorRequest,
     reply: BufferedDoorReply,
@@ -186,7 +87,16 @@ def public_personal_answer(
     declaration: DoorSettings,
     permitted_reads: tuple[str, ...],
 ) -> dict[str, JsonValue] | None:
-    public = public_door_answer(admitted, reply)
+    method = admitted.body.get("method")
+    ordered_reads: tuple[str, ...] | None = None
+    if method == "tools/list":
+        if not catalogue_agrees(declaration, reply.catalogue):
+            raise ValueError("invalid receiver response")
+        permitted = frozenset(permitted_reads)
+        ordered_reads = tuple(
+            name for name, kind in declaration.tools if kind == "read" and name in permitted
+        )
+    public = project_door_reply(admitted, reply, ordered_reads=ordered_reads)
     if public is None:
         return None
     if "error" in public:
@@ -200,31 +110,7 @@ def public_personal_answer(
 
     result = public["result"]
     assert isinstance(result, dict)
-    method = admitted.body["method"]
-    if method == "tools/list":
-        if not catalogue_agrees(declaration, reply.catalogue):
-            raise ValueError("invalid receiver response")
-        tools = result["tools"]
-        assert isinstance(tools, list)
-        advertised: dict[str, dict[str, JsonValue]] = {}
-        for tool in tools:
-            assert isinstance(tool, dict)
-            name = tool["name"]
-            assert isinstance(name, str)
-            advertised[name] = tool
-        permitted = frozenset(permitted_reads)
-        visible: list[JsonValue] = []
-        for name, kind in declaration.tools:
-            if kind == "read" and name in permitted:
-                if name not in advertised:
-                    raise ValueError("invalid receiver response")
-                tool = advertised[name]
-                _check_personal_schema(tool["inputSchema"])
-                if "outputSchema" in tool:
-                    _check_personal_schema(tool["outputSchema"])
-                visible.append(tool)
-        result["tools"] = visible
-    elif method == "tools/call":
+    if method == "tools/call":
         content = result["content"]
         assert isinstance(content, list)
         for block in content:
