@@ -1,8 +1,8 @@
 """Every `model` feature Off, on each backend: the agent gets only the turn's framing, the
 safety block, its own system prompt and the person's text. No tools, no skills.
 
-Honest exceptions: Gemini and OpenAI agents always carry their own skills (`EXCEPTIONS`), and
-every non-isolated agent carries Daimon's tools and the full turn controls, which are fixed.
+Honest exceptions: every non-isolated agent carries Daimon's tools and the full turn controls,
+which are fixed. A pinned Gemini or OpenAI agent keeps its own skills (`session_channel_skills`).
 """
 
 from __future__ import annotations
@@ -26,10 +26,6 @@ from daimon.testing.ma_models import ma_agent
 from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
 
 BACKENDS = (MANAGED_AGENTS.provider, INLINE_REUSE.provider, PERSISTENT_WORKSPACE.provider)
-EXCEPTIONS = {
-    INLINE_REUSE.provider: {"agent_skills": "on"},
-    PERSISTENT_WORKSPACE.provider: {"agent_skills": "on"},
-}
 PUBLIC = "https://daimon.example/mcp"
 SYSTEM = "You are the stats agent."
 _SKILL = BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_platform", version="1")
@@ -70,11 +66,9 @@ def _agent() -> Any:
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_every_model_feature_off_leaves_only_the_base_input(backend: str) -> None:
     features, agent = _all_off(backend), _agent()
-    fixed = EXCEPTIONS.get(backend, {})
     model_keys = [key for key, spec in FEATURES.items() if spec.effect == "model"]
     for key in model_keys:
-        expected = fixed.get(key, "off")
-        assert features.value(key) == expected, f"{backend}: {key} is Off or a declared exception"
+        assert features.value(key) == "off", f"{backend}: {key} is Off"
 
     toolset = SessionToolset.of(features, {})
     assert toolset.builtins and not any(toolset.builtins.values()), "every builtin tool is Off"
@@ -98,8 +92,8 @@ def test_every_model_feature_off_leaves_only_the_base_input(backend: str) -> Non
 
     identity = SessionIdentity.of(features)
     assert identity.extra_skills((_SKILL, _CHANNEL), frozenset({"skill_platform"})) == ()
-    own = session_skills(agent, (), agent_skills=identity.agent_skills)
-    assert [s.skill_id for s in own] == (["skill_own"] if fixed else []), "no agent skills"
+    own = session_skills(agent, (), identity=identity)
+    assert own == [], "no agent skills"
     assert identity.system(SYSTEM, "slack") is None, "the agent's own prompt, unframed"
     guided = apply_credential_guidance(
         SYSTEM, guidance=guidance_applies(isolated=False, features=features)

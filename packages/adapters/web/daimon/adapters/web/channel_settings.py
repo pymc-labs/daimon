@@ -652,6 +652,7 @@ def channel_settings_router(runtime: WebRuntime) -> APIRouter:
                         platform_skills=load_platform_skills(
                             settings.defaults_root, features=settings.configured_features
                         ),
+                        settings=settings,
                         expected=Expected(tuple(body.expected)),
                     )
                 except SkillsListTruncatedError as exc:

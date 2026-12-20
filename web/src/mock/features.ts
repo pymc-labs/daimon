@@ -10,7 +10,11 @@ const schema = (key: string, name: string, tiers: Tier[] = ALL, fallback = "on",
   key, name, category: "chat", categoryName: "Chat", values: ON_OFF, default: fallback, tiers, lockable: tiers.filter((t) => t === "workspace" || t === "channel"),
   platforms: ["discord", "slack", "teams"], threadAnyone: false, native: false, doc: "", ...more,
 })
+const DYNAMIC = [{ value: "on", label: "On" }, { value: "dynamic", label: "Dynamic" }, { value: "off", label: "Off" }]
+const SKILLS = { category: "model_input", categoryName: "What the agent sees", values: DYNAMIC }
 const GUARDRAILS = { category: "guardrails", categoryName: "Guardrails", default: "off" }
+/** The agent on a non-Claude model, which cannot load skills on demand, so its Dynamic runs as On. */
+const FALLBACK_AGENT = "ag_support"
 const KEPT: Tier[] = ["deployment", "workspace", "agent"]
 const SCHEMA = [
   schema("progress_plans", "Progress plans"), schema("participation", "Thread participation"),
@@ -18,6 +22,8 @@ const SCHEMA = [
   schema("support_own_channel", "Own request channel", ["deployment"]),
   schema("guidance", "Setup guidance", ["deployment", "workspace", "agent"]),
   schema("direct_messages", "Direct messages", ["deployment", "workspace", "agent"]), schema("tool.bash", "Built-in tool: bash"), schema("cost_footer", "Cost footer"),
+  schema("platform_skills", "Platform skills", ALL, "on", SKILLS), schema("agent_skills", "Agent skills", ALL, "on", SKILLS), schema("channel_skills", "Channel skills", ALL, "on", SKILLS),
+  schema("artifacts", "Artifacts", ALL, "off", { category: "capabilities", categoryName: "Capabilities", values: DYNAMIC }),
   schema("monitor_direct_messages", "Monitor direct messages", KEPT, "off", GUARDRAILS), schema("monitor_mcp", "Monitor coding tools", KEPT, "off", GUARDRAILS),
 ]
 /** Locked at the workspace, so every level below reads it as locked; `value` is what the lock holds. */
@@ -29,6 +35,10 @@ const REASON = "Needs a sandbox. Ask an admin."
 const own = new Map<string, string>([["ag_review//|agent|direct_messages", "off"], ["//|workspace|support_escalation", "on"], [`/${NO_SANDBOX}/|channel|tool.bash`, "off"], [`/${NO_SANDBOX}/t_launch|thread|tool.bash`, "off"]])
 /** Set `?support=unmet` to see Ask a person without a request channel. */
 const flag = () => (typeof location === "undefined" ? "" : new URLSearchParams(location.search).get("support") ?? "")
+/** Dynamic skills: a Claude agent where it takes effect, and `FALLBACK_AGENT` (another model provider) where it runs as On. */
+own.set("ag_review//|agent|agent_skills", "dynamic")
+own.set("ag_review//|agent|artifacts", "dynamic")
+own.set(`${FALLBACK_AGENT}//|agent|agent_skills`, "dynamic")
 /** Monitoring on an agent's own tier: seeded for two agents so the admin pages have something to show. */
 const SEEDED: [string, string, string][] = [
   ["ag_pricing", "monitor_direct_messages", "on"], ["ag_pricing", "monitor_mcp", "on"], ["ag_mmm", "monitor_direct_messages", "on"],
@@ -54,7 +64,14 @@ function viewOf(url: URL, s: FeatureSchema): FeatureView {
   const unavailable = s.key === "tool.bash" && url.searchParams.get("channel") === NO_SANDBOX ? REASON : s.key === "support_escalation" && flag() === "unmet" ? "Pick a support channel." : null
   // An unmet requirement resolves to off, as the server does.
   const shown = unavailable && s.key === "support_escalation" ? "off" : value
-  return { key: s.key, tiers, value: shown, source: set?.tier ?? "default", locked: !!locked, unavailable, summary: ON_OFF.find((o) => o.value === shown)?.label ?? shown }
+  // Dynamic on an agent whose model provider can't load skills on demand runs as On, as the server reports it.
+  const fallback = shown === "dynamic" && url.searchParams.get("agent") === FALLBACK_AGENT
+  const label = s.values.find((o) => o.value === shown)?.label ?? shown
+  return {
+    key: s.key, tiers, value: fallback ? "on" : shown, source: set?.tier ?? "default", locked: !!locked, unavailable,
+    summary: fallback ? `${label}, set for this agent; runs as On, since this agent's model provider can't load skills on demand` : label,
+    ...(fallback ? { fallback: "backend" as const } : {}),
+  }
 }
 
 /** The agents and channels that have a value of their own for `key`, as `{ scope, id }`. */

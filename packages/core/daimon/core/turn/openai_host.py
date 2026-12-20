@@ -26,6 +26,7 @@ from daimon.core.mux_backend import (
 )
 from daimon.core.pricing import ProviderPrice
 from daimon.core.session_compat import ReplaceSession
+from daimon.core.skill_loading import loadable_digest, loader_refs
 from daimon.core.stores import agent_backends, mux_state
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.turn.admission import reauthorize
@@ -62,11 +63,22 @@ from daimon.core.turn.replace_binding import (
     retire_session,
 )
 from daimon.core.turn.runtimes import HostedBackend
+from daimon.core.turn.session_skills import (
+    fetches_skill_files,
+    session_channel_skills,
+    tell_skill_notices,
+)
 from daimon.core.usage_recording import record_provider_usage
 from mux.contracts.config import ConfigRevision
 from mux.contracts.digest import digest_body
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
-from mux.contracts.resources import ProviderBinding, ResourceBinding, Session, SessionSpec
+from mux.contracts.resources import (
+    SESSION_CREATED,
+    ProviderBinding,
+    ResourceBinding,
+    Session,
+    SessionSpec,
+)
 from mux.contracts.usage import UsageObservation
 from mux.drivers.openai import (
     Authorization,
@@ -82,6 +94,7 @@ from mux.errors import (
     ScopeViolation,
     UnsupportedCapability,
 )
+from mux.profiles import get_profile
 from mux.profiles.openai import NATIVE_MODELS, PERSISTENT_WORKSPACE
 from mux.state.lease import Lease, Slot
 from mux.state.operations import request_digest
@@ -369,7 +382,9 @@ async def _create(
             resource=native.ref,
             result=native.model_dump(mode="json"),
         )
-        return native
+        # Marked created as Gemini's driver does; a replay above returns it unmarked.
+        kept = native.native if isinstance(native.native, dict) else {}
+        return native.model_copy(update={"native": {**kept, SESSION_CREATED: True}})
     finally:
         if replacing is None:
             await store.release_lease(lease)
@@ -552,9 +567,17 @@ async def _prepare_with_runtime(
             }
         )
     )
+    # The skills it loads are part of its plan; none leaves the digest as it was.
+    split = session_channel_skills(request)
+    loadable = loadable_digest(split.loadable)
     plan_digest = request_digest(
-        {"spec": digest_body(planned_spec), "controls": digest_body(runtime.controls)}
+        {
+            "spec": digest_body(planned_spec),
+            "controls": digest_body(runtime.controls),
+            **({"loadable": loadable} if loadable else {}),
+        }
     )
+    downloads = bool(split.loadable) and fetches_skill_files(request, get_profile(revision.profile))
     binding = await store.get_binding(slot)
     reused = binding is not None
     continuity = CONTINUED
@@ -598,6 +621,7 @@ async def _prepare_with_runtime(
                     else {}
                 ),
                 **({ERA_REF: era} if era else {}),
+                **loader_refs(split.identity, split.loadable, downloads=downloads),
             },
             generation=1,
             config_revision=revision.local,
@@ -664,6 +688,7 @@ async def _prepare_with_runtime(
                     uploaded=uploaded,
                 )
             verified, published = await publishable(created, old.id, era)
+            await tell_skill_notices(request, split, created.native)
             successors.append(verified)
             return published
 
@@ -728,6 +753,7 @@ async def _prepare_with_runtime(
             else str(uuid5(NAMESPACE_URL, "openai:binding:" + slot.model_dump_json())),
         )
         native, published = await publishable(created, binding_id, era)
+        await tell_skill_notices(request, split, created.native)
         binding = await store.put_binding(published, expected_generation=0)
         backend = driver(runtime, revision, request.scope, binding)
     else:

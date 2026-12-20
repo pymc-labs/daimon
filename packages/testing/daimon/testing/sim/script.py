@@ -7,6 +7,7 @@ session events, OpenAI Agents turn items, Gemini interaction steps.
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 from pydantic import JsonValue
@@ -33,6 +34,9 @@ class Turn:
     tool: Tool | None = None
     input_tokens: int = 1200
     output_tokens: int = 80
+    # Runs while the model works, before its events land: the person's turn is live, as it is
+    # when the agent calls Daimon's tools (Managed Agents only).
+    during: Callable[[], Awaitable[None]] | None = None
 
 
 @dataclass

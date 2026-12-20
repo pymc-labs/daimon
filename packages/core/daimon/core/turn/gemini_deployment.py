@@ -774,4 +774,5 @@ BACKEND = HostedBackend(
     prepare=prepare_gemini_turn,
     reader=old_gemini_session,
     completions=_side_call_completions,
+    reaches_loader=True,
 )

@@ -22,10 +22,10 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from functools import partial
+from functools import cache, partial
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
@@ -77,12 +77,14 @@ from daimon.core.channel_backend import (
 from daimon.core.channel_backend import log_backend_unsupported as _log_backend_unsupported
 from daimon.core.channel_budget_notice import spawn_budget_notice
 from daimon.core.channel_skills import (
+    SkillLeaves,
     feature_skill_refs,
+    fit_skills,
+    remember_seeded_skills,
     turn_channel_skills,
     turn_platform_skills,
 )
 from daimon.core.config import env_admits
-from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.errors import TurnError
@@ -103,7 +105,13 @@ from daimon.core.features.model_input import (
     builtins_of,
     turn_limit_minutes,
 )
-from daimon.core.features.registry import FEATURES
+from daimon.core.features.registry import (
+    DYNAMIC,
+    FEATURES,
+    GUIDE_SKILLS,
+    SKILL_FEATURES,
+    WORKSPACE_SKILLS,
+)
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.session_identity import IDENTITY_KEYS, SessionIdentity
 from daimon.core.features.snapshot import (
@@ -151,6 +159,11 @@ from daimon.core.scope import HelperTarget, ResolvedConfig, ScopeContext
 from daimon.core.session_fence_retry import retry_fences
 from daimon.core.session_snapshot import MaSkill
 from daimon.core.setup_conversations import get_setup_agent, get_setup_responder
+from daimon.core.skill_loading import (
+    admission_reaches_loader,
+    recorded_identity,
+    session_identity,
+)
 from daimon.core.spend_gate import (
     AFTER_QUEUE_CHECKS,
     SpendPerson,
@@ -541,6 +554,11 @@ class Admission:
     # Which of `channel_skills` are the platform's, so a create the provider
     # refuses for one of them can run without it (`create_ma_session`).
     platform_skill_ids: frozenset[str] = frozenset()
+    # The capability skills among them whose capability is Dynamic here.
+    dynamic_skill_ids: frozenset[str] = frozenset()
+    # The platform's, channel's and capabilities' skills past the attached limit
+    # (`fit_skills`), named to a new conversation's agent at its start.
+    skills_left_out: tuple[MaSkill, ...] = field(default=(), compare=False, repr=False)
     # What admission was decided on; `reauthorize` decides it again at the
     # moment the session is built. None only for hand-built test admissions.
     grant: AdmissionGrant | None = field(default=None, compare=False, repr=False)
@@ -592,6 +610,11 @@ class Admission:
     # The turn-bound, session-tool and session-identity features at this place; None only
     # for hand-built admissions, which render every turn control and keep every tool.
     features: FeatureSnapshot | None = field(default=None, compare=False, repr=False)
+    # The identity values the thread's provider conversation recorded (`recorded_identity`);
+    # None when no provider conversation was read.
+    recorded_identity: tuple[tuple[str, str], ...] | None = field(
+        default=None, compare=False, repr=False
+    )
     # A routine fire whose admin opt-in matched this run keeps its built-in tools.
     routine_sandbox_tools: bool = field(default=False, compare=False, repr=False)
     # No person pays for this turn (`admit(billing_exempt=...)`): no spend gate ran,
@@ -615,7 +638,7 @@ class Admission:
     @property
     def identity(self) -> SessionIdentity:
         """What a session created now at this place is built with."""
-        return SessionIdentity.of(self.features)
+        return replace(SessionIdentity.of(self.features), dynamic_skills=self.dynamic_skill_ids)
 
     @property
     def history_depth(self) -> HistoryDepth:
@@ -1988,6 +2011,7 @@ async def _admit_gates(
             backend_revision_origin=origin,
             backend_agent_revision=agent_revision,
             backend_thread_id=_thread_of(agent_revision),
+            recorded_identity=_recorded(retained_binding),
         )
         provisional = replace(provisional, features=await features_at(provisional))
         try:
@@ -2288,38 +2312,48 @@ async def _admit_gates(
             )
         )
 
+    async def gather_skills(
+        holder: BetaManagedAgentsAgent, leaves: SkillLeaves | None
+    ) -> tuple[tuple[MaSkill, ...], tuple[MaSkill, ...], tuple[MaSkill, ...]]:
+        """The platform's, then the channel's, skills under the caps (`fit_skills`), and
+        those left out past the attached one."""
+        platform_fit = await turn_platform_skills(
+            deps.anthropic,
+            tenant_id=tenant_id,
+            platform=platform,
+            agent=holder,
+            platform_skills=deps.platform_skills,
+            now=now,
+            memory=deps.platform_skill_memory,
+            cache=deps.resolver_cache,
+            leaves=leaves,
+        )
+        found = platform_fit.kept
+        if is_dm:
+            return found, (), platform_fit.over
+        fit = await turn_channel_skills(
+            deps.sessionmaker,
+            deps.anthropic,
+            tenant_id=tenant_id,
+            platform=platform,
+            channel_id=channel_id,
+            agent=holder,
+            agent_names=grant.agent.names,
+            rows=channel_skill_rows,
+            cache=deps.resolver_cache,
+            platform_skills=found,
+            leaves=leaves,
+        )
+        return found, fit.kept, (*platform_fit.over, *fit.over)
+
+    skills_left_out: tuple[MaSkill, ...] = ()
     if daimon_record:
         # Daimon record skills are record references, resolved by the harness's
         # mount pipeline. Anthropic's platform/channel catalog is never queried.
         platform_skills: tuple[MaSkill, ...] = ()
         channel_skills: tuple[MaSkill, ...] = ()
     else:
-        platform_skills = await turn_platform_skills(
-            deps.anthropic,
-            tenant_id=tenant_id,
-            platform=platform,
-            agent=agent,
-            platform_skills=deps.platform_skills,
-            now=now,
-            memory=deps.platform_skill_memory,
-            cache=deps.resolver_cache,
-        )
-        channel_skills = (
-            ()
-            if is_dm
-            else await turn_channel_skills(
-                deps.sessionmaker,
-                deps.anthropic,
-                tenant_id=tenant_id,
-                platform=platform,
-                channel_id=channel_id,
-                agent=agent,
-                agent_names=grant.agent.names,
-                rows=channel_skill_rows,
-                cache=deps.resolver_cache,
-                platform_skills=platform_skills,
-            )
-        )
+        platform_skills, channel_skills, skills_left_out = await gather_skills(agent, None)
 
     mark("channel_skills")
 
@@ -2361,6 +2395,7 @@ async def _admit_gates(
     result = Admission(
         is_platform_admin=platform_admin,
         effective_is_admin=effective_admin,
+        recorded_identity=_recorded(retained_binding),
         backend_revision=backend_revision,
         backend_revision_origin=backend_revision_origin,
         backend_counterpart=backend_counterpart,
@@ -2396,6 +2431,7 @@ async def _admit_gates(
         billing_exempt=billing_exempt,
         channel_skills=channel_skills,
         platform_skill_ids=frozenset(skill.skill_id for skill in platform_skills),
+        skills_left_out=skills_left_out,
         grant=grant,
         model_override=thread_model.model_override,
         model_effort=thread_model.model_effort,
@@ -2405,6 +2441,23 @@ async def _admit_gates(
     )
     result = replace(result, features=await features_at(result))
     if not daimon_record:
+        result = await _with_guide_skills(deps, result, tenant_id=tenant_id)
+        # Gathered again only where a skill feature is Dynamic and the session can load:
+        # a skill left to the loader takes no attached slot, so more of them fit.
+        preview = session_identity(result, deps.mcp)
+        if preview.loads_skills and any(
+            preview.values.get(key) == DYNAMIC for key in SKILL_FEATURES
+        ):
+            platform_skills, extra, left_out = await gather_skills(result.agent, preview.leaves)
+            platform_skills = backend_platform_skills(
+                platform_skills, None if backend_revision is None else backend_revision.profile
+            )
+            result = replace(
+                result,
+                channel_skills=(*platform_skills, *extra),
+                platform_skill_ids=frozenset(skill.skill_id for skill in platform_skills),
+                skills_left_out=left_out,
+            )
         result = await _with_feature_skills(
             deps, result, tenant_id=tenant_id, platform=platform, now=now
         )
@@ -2588,6 +2641,10 @@ def _room_rule(
 def _narrow_by_facts(audience: ChannelAudience | None, mode: AudienceMode) -> bool:
     """Whether the stored facts call the room narrow, in mode `on`."""
     return mode == "on" and audience is not None and audience.source == "facts" and audience.narrow
+
+
+def _recorded(binding: ProviderBinding | None) -> tuple[tuple[str, str], ...] | None:
+    return None if binding is None else recorded_identity(binding.native_refs)
 
 
 def _without_identity_servers(
@@ -3522,15 +3579,17 @@ async def _capture_backend_source(
             seals = limiting_ids_at(policy, channel_id=grant.channel_id, thread_id=grant.thread_id)
             mark("place")
             skills = (
-                await turn_channel_skills(
-                    deps.sessionmaker,
-                    deps.anthropic,
-                    tenant_id=context.tenant_id,
-                    platform=context.platform or account.platform,
-                    channel_id=grant.channel_id,
-                    agent=actual,
-                    agent_names=grant.agent.names,
-                )
+                (
+                    await turn_channel_skills(
+                        deps.sessionmaker,
+                        deps.anthropic,
+                        tenant_id=context.tenant_id,
+                        platform=context.platform or account.platform,
+                        channel_id=grant.channel_id,
+                        agent=actual,
+                        agent_names=grant.agent.names,
+                    )
+                ).kept
                 if context.channel_id is not None
                 else ()
             )
@@ -3671,31 +3730,97 @@ _TURN_FEATURE_KEYS: Final = tuple(
 async def _with_feature_skills(
     deps: TurnDeps, admission: Admission, *, tenant_id: uuid.UUID, platform: str, now: datetime
 ) -> Admission:
-    """`admission` with the skill of each capability On where its turn runs, as a platform
-    skill (`feature_skill_refs`): read from the turn's own features, under the cap."""
+    """`admission` with the skill of each capability On or Dynamic where its turn runs, as
+    a platform skill (`feature_skill_refs`): read from the turn's own features, under the
+    caps (`fit_skills`), a skill the session leaves to the loader in no attached slot."""
     refs = feature_skill_refs(admission.features)
-    revision = admission.backend_revision
-    if not refs or (revision is not None and revision.profile != MANAGED_AGENTS.profile_id):
+    if not refs or not _managed(admission):
         return admission
+    names = _dynamic_here(admission, WORKSPACE_SKILLS)
+    memory = deps.platform_skill_memory
+
+    @cache
+    def identity() -> SessionIdentity:
+        """Read first when trimming, once `turn_platform_skills` has found the ids."""
+        found = (memory.found.get((tenant_id, name)) for name in names)
+        dynamic = frozenset(skill_id for skill_id in found if skill_id is not None)
+        held = admission.dynamic_skill_ids
+        return session_identity(replace(admission, dynamic_skill_ids=held | dynamic), deps.mcp)
+
+    def leaves(skill: MaSkill, key: str) -> bool:
+        return identity().leaves(skill, key)
+
+    found = (
+        await turn_platform_skills(
+            deps.anthropic,
+            tenant_id=tenant_id,
+            platform=platform,
+            agent=admission.agent,
+            platform_skills={},
+            now=now,
+            memory=memory,
+            cache=deps.resolver_cache,
+            extra=refs,
+            leaves=leaves,
+        )
+    ).kept
     held = {skill.skill_id for skill in admission.channel_skills}
-    room = AGENT_SKILL_CAP - len(admission.agent.skills) - len(held)
-    found = await turn_platform_skills(
-        deps.anthropic,
-        tenant_id=tenant_id,
-        platform=platform,
-        agent=admission.agent,
-        platform_skills={},
-        now=now,
-        memory=deps.platform_skill_memory,
-        cache=deps.resolver_cache,
-        extra=refs,
+    built = identity()
+    platform_ids = admission.platform_skill_ids
+    pairs = (
+        *((s, "agent_skills") for s in admission.agent.skills),
+        *(
+            (s, "platform_skills" if s.skill_id in platform_ids else "channel_skills")
+            for s in admission.channel_skills
+        ),
     )
-    added = tuple(skill for skill in found if skill.skill_id not in held)[: max(0, room)]
+    wanted = tuple(skill for skill in found if skill.skill_id not in held)
+    fit = fit_skills(pairs, wanted, "platform_skills", built.leaves)
+    added = fit.kept
     return replace(
         admission,
         channel_skills=(*added, *admission.channel_skills),
-        platform_skill_ids=admission.platform_skill_ids | {skill.skill_id for skill in added},
+        skills_left_out=(*admission.skills_left_out, *fit.over),
+        platform_skill_ids=platform_ids | {skill.skill_id for skill in added},
+        dynamic_skill_ids=admission.dynamic_skill_ids
+        | (frozenset(s.skill_id for s in added) & built.dynamic_skills),
     )
+
+
+async def _with_guide_skills(
+    deps: TurnDeps, admission: Admission, *, tenant_id: uuid.UUID
+) -> Admission:
+    """`admission` with the ids of the guide skills (`GUIDE_SKILLS`) whose capability is
+    Dynamic here, which a session leaves to the loader from whichever list brings them. The
+    skills list is read only when one is Dynamic and the session reaches the loader."""
+    names = _dynamic_here(admission, GUIDE_SKILLS)
+    if not names or not _managed(admission) or not admission_reaches_loader(admission, deps.mcp):
+        return admission
+    memory = deps.platform_skill_memory
+    await remember_seeded_skills(
+        deps.anthropic, tenant_id=tenant_id, names=names, memory=memory, cache=deps.resolver_cache
+    )
+    found = (memory.found.get((tenant_id, name)) for name in names)
+    ids = frozenset(skill_id for skill_id in found if skill_id is not None)
+    return replace(admission, dynamic_skill_ids=admission.dynamic_skill_ids | ids)
+
+
+def _managed(admission: Admission) -> bool:
+    """The turn runs on Managed Agents, which attaches seeded skills by id."""
+    revision = admission.backend_revision
+    return revision is None or revision.profile == MANAGED_AGENTS.profile_id
+
+
+def _dynamic_here(admission: Admission, skills: Mapping[str, str]) -> list[str]:
+    """The seeded skills in `skills` whose capability is Dynamic where `admission` runs."""
+    features = admission.features
+    if features is None:
+        return []
+    return [
+        name
+        for name, key in skills.items()
+        if key in features.features and features.get(key).value == DYNAMIC
+    ]
 
 
 async def place_features(

@@ -6,7 +6,14 @@ consumer uses the neutral resource records (tracked in sprint FOLLOWUPS.md).
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Mapping,
+    Sequence,
+)
 from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
@@ -684,7 +691,7 @@ async def publish_skill_version(
 
 async def list_skill_versions(
     client: AsyncAnthropic, skill_id: str, *, limit: int | None = None, scope: Scope
-) -> AsyncIterator[VersionListResponse]:
+) -> AsyncGenerator[VersionListResponse, None]:
     backend = managed_agents(client, scope=scope, resources=frozenset({("skill", skill_id)}))
     port = backend.extension(ResourceWalk, namespace=RESOURCE_WALK_NAMESPACE, version=1)
     async for record in legacy_iter(port.skill_versions(scope, skill_id, limit=limit)):

@@ -81,6 +81,7 @@ from pydantic import (
 )
 
 if TYPE_CHECKING:
+    from anthropic.types.beta import BetaManagedAgentsAgent
     from daimon.core.config import Settings
     from daimon.core.neutral_resources import NeutralResourceHost
     from daimon.core.stores.domain import (
@@ -392,6 +393,7 @@ async def capture_preparation_source(
     from daimon.core.channel_backend import load_backend_agent
     from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
     from daimon.core.sessions import project_session_resources
+    from daimon.core.turn.session_skills import session_channel_skills
 
     mark = stage_timer(stage_ms)
     if fresh:
@@ -432,6 +434,7 @@ async def capture_preparation_source(
             actual_agent=request.admission.agent,
         )
         mark("load_backend_agent")
+    split = session_channel_skills(request)
     captured = await project_session_resources(
         source,
         agent=request.admission.agent,
@@ -444,7 +447,8 @@ async def capture_preparation_source(
         resource_scope=request.scope,
         memory_read_only=request.admission.memory_read_only,
         fernet=request.deps.fernet,
-        channel_skills=request.admission.channel_skills,
+        channel_skills=split.attached,
+        skill_identity=split.identity,
         tool_safety=request.deps.tool_safety,
         legacy_memory_servers=request.admission.toolset.legacy_memory_servers(
             get_repo_memory_settings(request.deps).legacy_servers
@@ -2342,32 +2346,22 @@ def validate_counterpart_pins(
 def _matching_rows(
     rows: list[dict[str, JsonValue]],
     revision: ConfigRevision,
-    request: ProviderPreparationRequest,
+    place: RuntimePlace,
     *,
     allow_wildcard: bool,
 ) -> list[dict[str, JsonValue]]:
     """`profile` and `tenant_id` are always exact. The other scope fields are
     exact-matched first; `allow_wildcard` additionally accepts `_WILDCARD` rows
     on those fields only — the caller tries exact-only before falling back."""
-    from daimon.core.ma_identity import derive_agent_uuid
-
-    if request.admission.backend_revision_origin != "agent":
-        kind: TurnKind = "channel"
-        source_agent_id, source_agent_version = None, None
-    else:
-        agent = request.admission.agent
-        kind = "root"
-        source_agent_id = str(derive_agent_uuid(tenant_id=request.tenant_id, ma_agent_id=agent.id))
-        source_agent_version = agent.version
     return _rows_for(
         rows,
         revision,
-        tenant_id=request.scope.tenant_id,
-        account_id=request.scope.account_id,
+        tenant_id=place.tenant_id,
+        account_id=place.account_id,
         allow_wildcard=allow_wildcard,
-        kind=kind,
-        source_agent_id=source_agent_id,
-        source_agent_version=source_agent_version,
+        kind="channel" if place.source is None else "root",
+        source_agent_id=None if place.source is None else str(place.source[0]),
+        source_agent_version=None if place.source is None else place.source[1],
     )
 
 
@@ -2391,7 +2385,7 @@ def _rows_for(
     revision: ConfigRevision,
     *,
     tenant_id: str,
-    account_id: str,
+    account_id: str | None,
     allow_wildcard: bool,
     kind: TurnKind,
     source_agent_id: str | None,
@@ -2475,9 +2469,66 @@ def _configured_rows() -> list[dict[str, JsonValue]]:
         raise AdmissionDenied(reason="backend_unsupported") from None
 
 
+@dataclass(frozen=True)
+class RuntimePlace:
+    """Who a runtime row is selected for, beside the channel its revision names."""
+
+    tenant_id: str
+    account_id: str | None
+    """The caller's; None for a person no row names by account."""
+    source: tuple[UUID, int] | None
+    """The agent's id (`derive_agent_uuid`) and version where its own choice selected the
+    backend (`Admission.backend_revision_origin` "agent"); None on a channel's pin."""
+
+    @classmethod
+    def of(cls, request: ProviderPreparationRequest) -> RuntimePlace:
+        admission = request.admission
+        own = admission.backend_revision_origin == "agent"
+        return cls(
+            request.scope.tenant_id,
+            request.scope.account_id,
+            _source(request.tenant_id, admission.agent) if own else None,
+        )
+
+    @classmethod
+    def agent_own(cls, tenant_id: UUID, agent: BetaManagedAgentsAgent) -> RuntimePlace:
+        """A person's conversation on the agent's own choice of backend."""
+        return cls(str(tenant_id), None, _source(tenant_id, agent))
+
+
+def _source(tenant_id: UUID, agent: BetaManagedAgentsAgent) -> tuple[UUID, int]:
+    from daimon.core.ma_identity import derive_agent_uuid
+
+    return derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id), agent.version
+
+
 def select_runtime_manifest[Plan: CounterpartPlan](
     request: ProviderPreparationRequest, plan_type: type[Plan]
 ) -> Plan:
+    """The turn's plan: its `runtime_row`, as `plan_type`."""
+    from daimon.core.turn.runtime_defaults import default_rows
+
+    revision = request.admission.backend_revision
+    if revision is None:
+        raise AdmissionDenied(reason="backend_unsupported")
+    row = runtime_row(
+        revision,
+        RuntimePlace.of(request),
+        lambda: default_rows(request.scope.tenant_id, request),
+    )
+    try:
+        return plan_type.model_validate(row)
+    except ValidationError:
+        raise AdmissionDenied(reason="backend_unsupported") from None
+
+
+def runtime_row(
+    revision: ConfigRevision,
+    place: RuntimePlace,
+    defaults: Callable[[], list[dict[str, JsonValue]]],
+    *,
+    key_checked: bool = True,
+) -> dict[str, JsonValue]:
     """Select exactly one installed scope/configuration grant before credential discovery.
 
     A deployment-wide default is one row with `_WILDCARD` ("*") on `platform`,
@@ -2490,25 +2541,22 @@ def select_runtime_manifest[Plan: CounterpartPlan](
     or refuse" rule refuses them as ambiguous.
     The resolved plan always carries the request's real platform/channel_id/
     account_id — a wildcard row is a template, never a literal "*" identity.
+    `defaults` are the deployment's code-default rows (`runtime_defaults`). `key_checked`
+    False skips the deployment key check, for a caller outside the turn's process.
     """
-
     from daimon.core.provider_keys import DEFAULT_KEY_ENV, provider_key_present
-    from daimon.core.turn.runtime_defaults import default_rows
 
-    revision = request.admission.backend_revision
-    if revision is None:
-        raise AdmissionDenied(reason="backend_unsupported")
     try:
         rows = _configured_rows()
-        selected = _matching_rows(rows, revision, request, allow_wildcard=False)
+        selected = _matching_rows(rows, revision, place, allow_wildcard=False)
         if not selected:
-            selected = _most_specific(_matching_rows(rows, revision, request, allow_wildcard=True))
-        if not selected and not _operator_configured(rows, request.scope.tenant_id, revision):
+            selected = _most_specific(_matching_rows(rows, revision, place, allow_wildcard=True))
+        if not selected and not _operator_configured(rows, place.tenant_id, revision):
             # The operator configured nothing for this tenant's profile: the
             # deployment's code defaults serve it. Where the operator configured
             # the profile, its rows alone decide, so a narrower scope never widens.
             provider = get_profile(revision.profile).provider
-            if provider in DEFAULT_KEY_ENV and not provider_key_present(provider):
+            if key_checked and provider in DEFAULT_KEY_ENV and not provider_key_present(provider):
                 # The operator's step, named only in the log: set DEFAULT_KEY_ENV[provider].
                 log.warning(
                     "provider_runtime.not_configured",
@@ -2520,11 +2568,10 @@ def select_runtime_manifest[Plan: CounterpartPlan](
                     cause="provider_not_configured",
                     provider=provider,
                 )
-            defaults = default_rows(request.scope.tenant_id, request)
             selected = _most_specific(
-                _matching_rows(defaults, revision, request, allow_wildcard=True)
+                _matching_rows(defaults(), revision, place, allow_wildcard=True)
             )
-            if not selected and request.admission.backend_revision_origin != "agent":
+            if not selected and place.source is None:
                 # A channel pin the code defaults can't serve: name the fix.
                 raise AdmissionDenied(
                     reason="backend_unsupported", cause="channel_row_missing", provider=provider
@@ -2535,13 +2582,48 @@ def select_runtime_manifest[Plan: CounterpartPlan](
         for field, actual in (
             ("platform", revision.channel.platform),
             ("channel_id", revision.channel.channel_id),
-            ("account_id", request.scope.account_id),
+            ("account_id", place.account_id),
         ):
             if resolved.get(field) == _WILDCARD:
                 resolved[field] = actual
-        return plan_type.model_validate(resolved)
+        return resolved
     except (OSError, ValidationError):
         raise AdmissionDenied(reason="backend_unsupported") from None
+
+
+def template_reaches_loader(
+    revision: ConfigRevision,
+    place: RuntimePlace,
+    openai_project: str | None,
+    *,
+    key_checked: bool = True,
+) -> bool:
+    """Whether a conversation on `revision` for `place` can call the skill loader off Claude:
+    its backend serves one (`HostedBackend.reaches_loader`) and its row is the agent's own
+    template, which mounts Daimon's tools under the turn's credential. A row an operator
+    pinned to the agent attaches the exact skills its own native agent holds
+    (`SourceCapabilities.skills`), so none can be left off. A channel's pin or own
+    deployment runs the row's fixed agent, with no Daimon tools under a caller's
+    credential (`load_gemini_deployment`, `OpenAIDeployment`). A row its plan type refuses
+    refuses the turn itself (`select_runtime_manifest`). The code defaults are read as a
+    capture reads them (`capture_template_rows`), before the tenant's OpenAI environment is
+    known, so a capture, its turn and a skill add decide alike."""
+    from daimon.core.turn.runtime_defaults import capture_template_rows
+    from daimon.core.turn.runtimes import hosted_backend
+
+    backend = hosted_backend(revision.profile)
+    if place.source is None or backend is None or not backend.reaches_loader:
+        return False
+    try:
+        row = runtime_row(
+            revision,
+            place,
+            lambda: capture_template_rows(place.tenant_id, openai_project=openai_project),
+            key_checked=key_checked,
+        )
+    except AdmissionDenied:
+        return False
+    return row.get("root_materialization") is True and row.get("template_capabilities") == "mcp"
 
 
 def manifest_has_row(request: ProviderPreparationRequest) -> bool:

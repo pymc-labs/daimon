@@ -296,6 +296,15 @@ class McpSettings(BaseModel):
             "production)."
         ),
     )
+    skill_downloads_per_hour: int = Field(
+        default=60,
+        description=(
+            "Most skill file downloads (GET /skill-files) one skill of one tenant may "
+            "have per rolling hour. Each download reads the skill from the provider and "
+            "builds its archive in memory. Set to 0 to disable (not recommended in "
+            "production)."
+        ),
+    )
     coding_claim_attempts: int = Field(
         default=30,
         description=(

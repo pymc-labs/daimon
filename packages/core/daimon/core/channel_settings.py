@@ -48,6 +48,7 @@ from daimon.core.channel_environments import (
     save_scope_environment,
 )
 from daimon.core.channel_skills import REFUSALS, add_skill_to_channel, may_set_channel_skills
+from daimon.core.config import Settings
 from daimon.core.errors import StaleChannelValue
 from daimon.core.models_catalog import catalog_model
 from daimon.core.permissions import channel_rule, with_channel_rule
@@ -180,6 +181,7 @@ async def add_skill(
     skill: str,
     default: DeploymentDefault,
     platform_skills: Mapping[str, Sequence[SkillRef]],
+    settings: Settings | None,
     expected: Expected[Sequence[str]] | None = None,
 ) -> ChannelSkillRow:
     """Add `skill` for the agent answering here. Raises SkillsListTruncatedError when unread."""
@@ -197,6 +199,7 @@ async def add_skill(
             actor_account_id=actor.account_id,
             platform_skills=platform_skills,
             surface=actor.surface,
+            settings=settings,
             records=sessionmaker,
         )
         if isinstance(added, str):

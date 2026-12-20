@@ -180,7 +180,11 @@ def identity_change_reasons(
             "model",
         ),
         (recorded.system_sha256 != desired.system_sha256, "system_prompt"),
-        (recorded.skills_sha256 != desired.skills_sha256, "skills"),
+        (
+            recorded.skills_sha256 != desired.skills_sha256
+            or recorded.loadable_skills != desired.loadable_skills,
+            "skills",
+        ),
         (recorded.environment_id != desired.environment_id, "environment"),
         (recorded.github_mode != desired.github_mode, "github_mode"),
         (

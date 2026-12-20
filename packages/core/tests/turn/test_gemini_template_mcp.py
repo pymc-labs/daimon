@@ -1590,3 +1590,252 @@ async def test_a_moved_provider_default_just_applies(template):
     request = replace(request, admission=replace(request.admission, backend_revision=moved))
     selected, _ = await _prepared(request)
     assert selected.target_spec.model.id == "gemini-4-argon", "the turn runs on the new default"
+
+
+async def _bound(request, admission, *, reuse=True):
+    """Prepare a turn for `admission`, with what its slot's conversation recorded as admission
+    reads it, and return the slot's binding."""
+    from daimon.core.turn.admission import _recorded
+    from daimon.core.turn.prepare import bind_session_impl
+    from mux.contracts.ids import ThreadRef
+    from mux.state.lease import Slot
+
+    thread = ThreadRef(channel=admission.backend_revision.channel, thread_id=request.thread_id)
+    slot = Slot(thread=thread, account_id=request.scope.account_id)
+    async with request.deps.sessionmaker() as db:
+        prior = await mux_state.get_binding(db, slot)
+    admission = replace(admission, recorded_identity=_recorded(prior))
+    await bind_session_impl(
+        request.deps,
+        admission,
+        tenant_id=request.tenant_id,
+        platform=request.platform,
+        external_user_id=request.external_user_id,
+        thread_id=request.thread_id,
+        session_account_id=request.session_account_id,
+        reuse_existing=reuse,
+    )
+    async with request.deps.sessionmaker() as db:
+        bound = await mux_state.get_binding(db, slot)
+    assert bound is not None, "the turn bound its conversation"
+    return bound
+
+
+async def dynamic_channel_skills_load(request, router, monkeypatch, bound):
+    """Shared by the Gemini and OpenAI template tests; `bound(admission)` prepares a turn
+    on that backend's own path and returns its binding."""
+    from types import SimpleNamespace
+
+    from anthropic.types.beta import BetaManagedAgentsCustomSkill
+    from daimon.core import skill_loading
+    from daimon.core.features.session_identity import SessionIdentity
+    from daimon.core.skill_loading import CallerSkills, caller_loadable_skills
+    from daimon.core.stores.agent_notices import take_agent_notices
+    from daimon.core.turn import gemini_prepare, openai_host, session_skills
+    from daimon.core.turn.admission import Admission
+
+    from .test_openai_template_mcp import serve_skill
+
+    values: dict[str, str] = {}
+    monkeypatch.setattr(Admission, "identity", property(lambda _s: SessionIdentity(dict(values))))
+    copied: list[set[str]] = []
+    copy = session_skills.copy_skills
+
+    async def spy(*args, pins, **kwargs):
+        copied.append({pin.id for pin in pins})
+        return await copy(*args, pins=pins, **kwargs)
+
+    monkeypatch.setattr(session_skills, "copy_skills", spy)
+    skills = {}
+    for skill_id in ("skill_team", "skill_more"):
+        serve_skill(router, skill_id, default_skill_bundles()[0][3], version="7")
+        skills[skill_id] = BetaManagedAgentsCustomSkill(
+            type="custom", skill_id=skill_id, version="7"
+        )
+    admission = replace(request.admission, channel_skills=(skills["skill_team"],))
+    since = datetime.now(UTC)
+
+    async def told() -> list[str]:
+        async with request.deps.sessionmaker.begin() as db:
+            return await take_agent_notices(
+                db,
+                tenant_id=request.tenant_id,
+                platform=request.platform,
+                thread_id=request.thread_id,
+                agent_id=admission.agent.id,
+                since=since,
+            )
+
+    # Nothing Dynamic: the loader is not looked for, and nothing for it is recorded.
+    def unread(*_a, **_k):
+        raise AssertionError("the loader is looked for only where a value is Dynamic")
+
+    reaches = skill_loading.loader_reaches
+    monkeypatch.setattr(skill_loading, "loader_reaches", unread)
+    plain = await bound(admission)
+    assert not {"loadable_skills", "identity_features"} & set(plain.native_refs), "inert"
+    assert "skill_team" in copied[-1], "On: the channel's skill is attached"
+    assert not await told(), "and no skills to load are told"
+    monkeypatch.setattr(skill_loading, "loader_reaches", reaches)
+    values["platform_skills"] = "dynamic"  # Dynamic, with no platform skill to load
+    kept = await bound(admission)
+    assert kept.native_refs == plain.native_refs, "Dynamic with nothing to load: as it was"
+    assert kept.generation == plain.generation
+    values["channel_skills"] = "dynamic"
+    live = await bound(admission)
+    assert live.native_refs == plain.native_refs, "a live conversation keeps On until /new"
+    assert live.generation == plain.generation
+    copied.clear()
+    # A sandbox that reaches Daimon (`fetches_skill_files`) gets the download command.
+    for host in (openai_host, gemini_prepare):
+        monkeypatch.setattr(host, "fetches_skill_files", lambda *_a: True)
+    first = await bound(admission, reuse=False)
+    assert first.generation > plain.generation, "a fresh start takes Dynamic"
+    assert "skill_team" not in set().union(*copied), "Dynamic: left off the conversation"
+    assert json.loads(first.native_refs["loadable_skills"]) == [["skill_team", "7"]]
+    notices = await told()
+    assert len(notices) == 1 and "list_loadable_skills" in notices[0], notices
+    origin = SimpleNamespace(
+        platform=request.platform,
+        parent_channel_id=admission.backend_revision.channel.channel_id,
+        session_thread_id=request.thread_id,
+    )
+    found = await caller_loadable_skills(
+        request.deps.sessionmaker,
+        tenant_id=request.tenant_id,
+        account_id=admission.account_id,
+        chat_session_id="turn-grant",
+        origin=origin,
+    )
+    assert found == CallerSkills((("skill_team", "7"),), downloads=True), found
+
+    again = await bound(admission)
+    assert again.generation == first.generation, "the same set keeps it"
+    assert not await told(), "told once"
+    more = replace(admission, channel_skills=tuple(skills.values()))
+    grown = await bound(more)
+    assert grown.generation > first.generation, "a new skill replaces"
+    assert len(await told()) == 1, "the new conversation is told its skills"
+
+    values["channel_skills"] = "on"
+    on = await bound(more)
+    assert on.native_refs == grown.native_refs, "Dynamic to On keeps it on what it recorded"
+    fresh = await bound(more, reuse=False)
+    assert "loadable_skills" not in fresh.native_refs, "a fresh start takes the place's On"
+
+    past = BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_past", version="7")
+    await bound(replace(more, skills_left_out=(past,)), reuse=False)
+    (notice,) = await told()
+    assert "skill_past" in notice and "skills attached" in notice, (
+        "a new conversation is told what admission left out past the attached limit"
+    )
+
+
+async def dynamic_agent_skills_load(request, monkeypatch, bound):
+    """The agent's own skills at Dynamic and Off, as `dynamic_channel_skills_load`: left off
+    a new conversation's copy, Dynamic told and served to that conversation alone."""
+    from types import SimpleNamespace
+
+    from daimon.core.features.registry import DYNAMIC
+    from daimon.core.features.session_identity import SessionIdentity
+    from daimon.core.skill_loading import caller_loadable_skills
+    from daimon.core.stores.agent_notices import take_agent_notices
+    from daimon.core.turn import session_skills
+    from daimon.core.turn.admission import Admission
+
+    values: dict[str, str] = {}
+    monkeypatch.setattr(Admission, "identity", property(lambda _s: SessionIdentity(dict(values))))
+    copied: set[str] = set()
+    copy = session_skills.copy_skills
+
+    async def spy(*args, pins, **kwargs):
+        copied.update(pin.id for pin in pins)
+        return await copy(*args, pins=pins, **kwargs)
+
+    monkeypatch.setattr(session_skills, "copy_skills", spy)
+    admission = request.admission
+    own = {s.skill_id for s in admission.agent.skills if s.type == "custom"}
+    since = datetime.now(UTC)
+
+    async def told() -> list[str]:
+        async with request.deps.sessionmaker.begin() as db:
+            return await take_agent_notices(
+                db,
+                tenant_id=request.tenant_id,
+                platform=request.platform,
+                thread_id=request.thread_id,
+                agent_id=admission.agent.id,
+                since=since,
+            )
+
+    async def loads(account_id):
+        origin = SimpleNamespace(
+            platform=request.platform,
+            parent_channel_id=admission.backend_revision.channel.channel_id,
+            session_thread_id=request.thread_id,
+        )
+        found = await caller_loadable_skills(
+            request.deps.sessionmaker,
+            tenant_id=request.tenant_id,
+            account_id=account_id,
+            chat_session_id="turn-grant",
+            origin=origin,
+        )
+        return None if found is None else {skill_id for skill_id, _ in found.skills}
+
+    plain = await bound(admission)
+    assert own and own <= copied, "On: the agent's own skills are in the conversation's copy"
+    assert "identity_features" not in plain.native_refs, "recorded as before"
+    for value in (DYNAMIC, "off"):
+        values["agent_skills"] = value
+        live = await bound(admission)
+        assert live.native_refs == plain.native_refs, f"{value}: one running keeps them"
+        assert live.generation == plain.generation
+    values["agent_skills"] = DYNAMIC
+    copied.clear()
+    first = await bound(admission, reuse=False)
+    assert not own & copied, "Dynamic: left off the conversation's copy"
+    assert {i for i, _ in json.loads(first.native_refs["loadable_skills"])} == own
+    assert any("list_loadable_skills" in text for text in await told()), "and told"
+    assert await loads(admission.account_id) == own, "served to that conversation"
+    assert await loads(uuid.uuid4()) is None, "and to no one else's"
+    values.clear()
+    copied.clear()
+    on = await bound(admission, reuse=False)
+    assert own <= copied and "identity_features" not in on.native_refs, "On: as before"
+    # Last: Off drops the built-ins' losses too, a template of its own that the fake's one
+    # agent would hold in place of the first.
+    values["agent_skills"] = "off"
+    copied.clear()
+    off = await bound(admission, reuse=False)
+    assert not own & copied and "loadable_skills" not in off.native_refs, "Off: left out"
+    assert json.loads(off.native_refs["identity_features"]) == [["agent_skills", "off"]]
+
+
+#: The source as Daimon's own agents are defined: its Daimon server named (`loader_reaches`).
+DAIMON_PARAMS = {
+    **PARAMS,
+    "mcp_servers": [{"type": "url", "name": "daimon-mcp", "url": "https://mcp.invalid/mcp"}],
+}
+
+
+@pytest.mark.parametrize("switched_request", [DAIMON_PARAMS], indirect=True)
+async def test_dynamic_channel_skills_load_through_a_template_conversation(
+    template, switched_request, monkeypatch
+):
+    """Gemini: the capture, create, binding decision and the loader's read, on its own path."""
+    request, *_ = template
+    await _prepared(request)
+    await dynamic_channel_skills_load(
+        request, switched_request[5], monkeypatch, lambda a, **k: _bound(request, a, **k)
+    )
+
+
+@pytest.mark.parametrize("switched_request", [DAIMON_PARAMS], indirect=True)
+async def test_agent_skills_at_dynamic_and_off_through_a_template_conversation(
+    template, switched_request, monkeypatch
+):
+    """Gemini: the agent's own skills, on its own path (`dynamic_agent_skills_load`)."""
+    request, *_ = template
+    await _prepared(request)
+    await dynamic_agent_skills_load(request, monkeypatch, lambda a, **k: _bound(request, a, **k))
