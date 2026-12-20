@@ -9,6 +9,7 @@ import pytest
 from daimon.adapters.mcp.hub.claims import decode_personal_claims
 from daimon.adapters.mcp.hub.identity import HubIdentity
 from daimon.adapters.mcp.hub.personal import personal_resource, select_workspace
+from daimon.core.config import Settings
 from daimon.core.hub_identity import HubTenant
 from hypothesis import given
 from hypothesis import strategies as st
@@ -82,17 +83,55 @@ def test_personal_resource_refuses_another_platform_or_ambiguous_workspace(
     )
 
 
-def test_personal_address_preserves_the_public_prefix_and_external_id():
-    resource = personal_resource(ROOT, "discord", "19", "records")
-    assert resource == personal_resource(ROOT + "/", "discord", "19", "records")
+def test_personal_oauth_and_registration_use_the_same_resource():
+    from daimon.core.door_registration import personal_registrations
+
+    hub_root = "https://login.example.test/base/personal"
+    settings = Settings.model_validate(
+        {
+            "database": {"url": "postgresql+asyncpg://example.invalid/example"},
+            "mcp": {"public_url": "https://app.example.test/base/mcp"},
+            "hub": {
+                "public_url": hub_root,
+                "discord_client_id": "example",
+                "discord_client_secret": "synthetic",
+            },
+            "mcp_identity": {
+                "servers": [
+                    {
+                        "name": "records",
+                        "audience": "records",
+                        "issuer": "example",
+                        "url": "https://records.example.test/mcp",
+                        "workspaces": ["discord:19"],
+                        "agents": ["example-agent"],
+                        "channel_scoped": False,
+                        "door": {"personal_claims": True, "tools": [["summary", "read"]]},
+                    }
+                ]
+            },
+        }
+    )
+    (registration,) = personal_registrations(settings)
+    resource = personal_resource(hub_root, "discord", "19", "records")
+    assert resource == personal_resource(hub_root + "/", "discord", "19", "records")
+    assert resource.url == registration.hub_url
+    assert (
+        resource.url == "https://login.example.test/base/personal/discord/mcp-identity/19/records"
+    )
+    assert resource.metadata_url == (
+        "https://login.example.test/.well-known/oauth-protected-resource"
+        "/base/personal/discord/mcp-identity/19/records"
+    )
     assert resource.mcp_path == "/mcp-identity/19/records"
-    assert resource.url == D19
-    assert resource.metadata_url == METADATA + "/base/discord/mcp-identity/19/records"
     assert (
         personal_resource(ROOT, "discord", "019", "records").url
-        == ROOT + "/discord/mcp-identity/019/records"
+        == "https://login.example.test/base/discord/mcp-identity/019/records"
     )
-    assert personal_resource(ROOT, "slack", "T19", "records").url == S19
+    assert (
+        personal_resource(ROOT, "slack", "T19", "records").url
+        == "https://login.example.test/base/slack/mcp-identity/T19/records"
+    )
 
 
 @pytest.mark.parametrize("segment", ["", "/", "\\", "%2F", "..", " ", "name\n"])
