@@ -15,7 +15,7 @@ from daimon.core.session_preparation_gate import pool_headroom
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from sqlalchemy import event, select, text, update
-from sqlalchemy.exc import DBAPIError, MultipleResultsFound, OperationalError
+from sqlalchemy.exc import DBAPIError, MultipleResultsFound, OperationalError, ResourceClosedError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
@@ -90,7 +90,7 @@ async def test_personal_read_reserves_both_connections_before_erasure_protection
     decision = reader.read()
     second_checkout = asyncio.Event()
     release_checkout = asyncio.Event()
-    start = AsyncConnection.start
+    start = door_execution._Attempt.checkout
 
     async def hold_second(connection, *args, **kwargs):
         if asyncio.current_task() is owner and reader.engine.pool.checkedout() == 1:
@@ -102,7 +102,7 @@ async def test_personal_read_reserves_both_connections_before_erasure_protection
         async with decision as locked:
             assert await _read_marker(locked, reader.account_id) == "user", "The read must finish"
 
-    monkeypatch.setattr(AsyncConnection, "start", hold_second)
+    monkeypatch.setattr(door_execution._Attempt, "checkout", hold_second)
     async with asyncio.timeout(3), asyncio.TaskGroup() as group:
         owner = group.create_task(read())
         await second_checkout.wait()
@@ -232,6 +232,8 @@ async def test_personal_read_preserves_caller_failure(
         "child-exit",
         "child-outer",
         "child-commit",
+        "child-commit-outer",
+        "child-commit-snapshot",
         "during-commit",
         "late-connection",
         "caught",
@@ -297,6 +299,19 @@ async def test_personal_snapshot_has_one_owner_and_one_completed_entry(
                         patch.setattr(AsyncSession, "execute", no_probe)
                         with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
                             await asyncio.create_task(finish())
+                if use.startswith("child-commit"):
+                    await locked.outer.execute(
+                        update(Tenant)
+                        .where(Tenant.id == reader.tenant_id)
+                        .values(last_reconcile_error=use)
+                    )
+                if use in {"child-commit-outer", "child-commit-snapshot"}:
+                    with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                        async with locked.snapshot() as snapshot:
+                            db = locked.outer if use == "child-commit-outer" else snapshot
+                            connection = await db.connection()
+                            with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                                await asyncio.create_task(connection.commit())
                 if use in {"child-outer", "child-commit", "late-connection"}:
                     async with locked.snapshot() as snapshot:
                         saved = await snapshot.connection()
@@ -346,22 +361,37 @@ async def test_personal_snapshot_has_one_owner_and_one_completed_entry(
                     assert exit_refused.value.reason == "invalid", "A lost snapshot must be refused"
     assert refused.value.reason == "invalid", "Misuse must invalidate the read"
     await _reuse(reader)
+    if use.startswith("child-commit"):
+        marker = select(Tenant.last_reconcile_error).where(Tenant.id == reader.tenant_id)
+        async with reader.sessions() as observer:
+            assert await observer.scalar(marker) is None, "A refused commit must leave no write"
 
 
+@pytest.mark.parametrize("dirty", [False, True])
 async def test_personal_fence_retry_releases_every_resource_first(
-    two_connection_reader: PersonalReader, monkeypatch: pytest.MonkeyPatch
+    two_connection_reader: PersonalReader, monkeypatch: pytest.MonkeyPatch, dirty: bool
 ) -> None:
     reader = two_connection_reader
     engine = reader.engine
     deadline = asyncio.get_running_loop().time() + 3
     attempts = 0
     retries = 0
+    end = AsyncSession.close
+    victim = None
+
+    async def close_session(db):
+        await end(db)
+        if dirty and db.bind.sync_connection is victim:
+            await victim.connection.driver_connection.execute("BEGIN")
+
+    monkeypatch.setattr(AsyncSession, "close", close_session)
 
     def fail_first_fence(_conn, _cursor, statement, _parameters, _context, _executemany):
-        nonlocal attempts
+        nonlocal attempts, victim
         if "pg_try_advisory_xact_lock_shared" in statement:
             attempts += 1
             if attempts == 1:
+                victim = _conn
                 raise FenceUnavailable(deadline)
 
     async def retry_now(_delay: float) -> None:
@@ -381,9 +411,16 @@ async def test_personal_fence_retry_releases_every_resource_first(
             sleep=retry_now,
         ),
     )
-    async with reader.read(deadline=deadline) as locked:
-        assert await _read_marker(locked, reader.account_id) == "user", "The retry must succeed"
-    assert (attempts, retries) == (2, 1), "Only the failed acquisition may retry"
+    if dirty:
+        with pytest.raises(door_execution.ExecutionRefused, match="^unavailable$"):
+            async with reader.read(deadline=deadline):
+                pytest.fail("An unsafe release must stop retry")
+        assert (attempts, retries) == (1, 0)
+        assert victim.closed and engine.pool.checkedout() == 0
+    else:
+        async with reader.read(deadline=deadline) as locked:
+            assert await _read_marker(locked, reader.account_id) == "user", "The retry must succeed"
+        assert (attempts, retries) == (2, 1), "Only the failed acquisition may retry"
 
 
 async def test_personal_uncertain_commit_never_returns_or_retries(
@@ -501,7 +538,7 @@ async def test_personal_cancelled_owner_releases_both_connections(
     decision = reader.read()
     reached = asyncio.Event()
     resume = asyncio.Event()
-    start = AsyncConnection.start
+    start = door_execution._Attempt.checkout
     close = AsyncConnection.close
     outer_connection = None
 
@@ -529,7 +566,7 @@ async def test_personal_cancelled_owner_releases_both_connections(
                     await hold()
 
     with monkeypatch.context() as patch:
-        patch.setattr(AsyncConnection, "start", hold_checkout)
+        patch.setattr(door_execution._Attempt, "checkout", hold_checkout)
         patch.setattr(AsyncConnection, "close", hold_close)
         async with asyncio.timeout(3), asyncio.TaskGroup() as group:
             owner = group.create_task(read())
@@ -538,4 +575,261 @@ async def test_personal_cancelled_owner_releases_both_connections(
             resume.set()
             with pytest.raises(asyncio.CancelledError):
                 await owner
+    await _reuse(reader)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_refused_commit_during_query(personal_reader, cancel):
+    reader = personal_reader
+    reached = asyncio.Event()
+    refused = asyncio.Event()
+    key = "hashtextextended(current_schema() || 'child-commit', 0)"
+
+    def notice(_raw, message):
+        if message.message == "owner running":
+            reached.set()
+
+    async with reader.sessions() as blocker:
+        await blocker.execute(text(f"SELECT pg_advisory_xact_lock({key})"))
+        with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+            async with reader.read() as locked:
+                await _read_marker(locked, reader.account_id)
+                conn = await locked.outer.connection()
+                raw = (await conn.get_raw_connection()).driver_connection
+                raw.add_log_listener(notice)
+
+                async def child():
+                    await reached.wait()
+                    if cancel:
+                        asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
+                    with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                        await conn.commit()
+                    assert not raw.is_closed() and raw.is_in_transaction()
+                    refused.set()
+                    if cancel:
+                        await asyncio.Future()
+
+                async def release():
+                    try:
+                        task = asyncio.create_task(child())
+                        if cancel:
+                            with pytest.raises(asyncio.CancelledError):
+                                await task
+                        else:
+                            await task
+                    finally:
+                        await blocker.rollback()
+
+                waiter = asyncio.create_task(release())
+                try:
+                    await conn.execute(
+                        text(
+                            "DO $$ BEGIN RAISE INFO 'owner running'; "
+                            f"PERFORM pg_advisory_xact_lock({key}); END; $$"
+                        )
+                    )
+                finally:
+                    raw.remove_log_listener(notice)
+                    if not reached.is_set():
+                        waiter.cancel()
+                    await waiter
+                assert refused.is_set(), "The refusal must precede the next suspension"
+                await conn.rollback()
+                with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                    await conn.scalar(text("SELECT 1"))
+        assert raw.is_closed()
+    await _reuse(reader)
+
+
+@pytest.mark.parametrize("side", ["outer", "snapshot"])
+async def test_child_session_cannot_start_flush(personal_reader, side):
+    reader = personal_reader
+    with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+        async with reader.read() as locked, locked.snapshot() as snapshot:
+            db = locked.outer if side == "outer" else snapshot
+            conn = await db.connection()
+            db.add(ErasedAccount(account_id=reader.account_id))
+
+            def fail_flush(*_args):
+                pytest.fail("A child reached flush")
+
+            event.listen(db.sync_session, "before_flush", fail_flush)
+            with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                await asyncio.create_task(db.commit())
+            assert conn.in_transaction()
+            with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                await conn.scalar(text("SELECT 1"))
+    await _reuse(reader)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "inactive",
+        "server",
+        "registered",
+        "adapter",
+        "early-close",
+        "lost",
+        "invalidate",
+        "cancel-discard",
+        "cancel-close",
+        "dirty-snapshot",
+    ],
+)
+async def test_reserved_return(personal_reader, monkeypatch, fault):
+    reader = personal_reader
+    close = AsyncConnection.close
+    invalidate = AsyncConnection.invalidate
+    fired = False
+
+    async def interrupt(conn, *args, **kwargs):
+        nonlocal fired
+        if conn is target and not fired:
+            fired = True
+            if fault == "cancel-discard":
+                fired = raw.is_closed()  # Must be dead before pool bookkeeping.
+            raise asyncio.CancelledError
+        original = close if fault == "cancel-close" else invalidate
+        await original(conn, *args, **kwargs)
+
+    with pytest.raises(door_execution.ExecutionRefused):
+        async with reader.read() as locked:
+            if fault == "dirty-snapshot":
+                async with locked.snapshot() as snapshot:
+                    target = await snapshot.connection()
+                    raw = (await target.get_raw_connection()).driver_connection
+                    end = AsyncSession.close
+
+                    async def leave_open(db):
+                        await end(db)
+                        if db is snapshot:
+                            await raw.execute("BEGIN")
+
+                    monkeypatch.setattr(AsyncSession, "close", leave_open)
+                pytest.fail("B must be clean before A can commit")
+
+            await _read_marker(locked, reader.account_id)
+            target = await locked.outer.connection()
+            proxy = await target.get_raw_connection()
+            raw = proxy.driver_connection
+            if fault == "cancel-close":
+                monkeypatch.setattr(AsyncConnection, "close", interrupt)
+            elif fault == "lost":
+                raw.terminate()
+            elif fault == "invalidate":
+                await target.invalidate()
+                await target.rollback()
+                with pytest.raises(ResourceClosedError):
+                    await target.scalar(text("SELECT 1"))
+            else:
+                if fault in {"inactive", "server", "registered", "adapter"}:
+                    await target.rollback()
+                    if fault == "inactive":
+                        await target.begin()
+                    elif fault == "server":
+                        await raw.execute("BEGIN")
+                    elif fault == "registered":
+                        raw._top_xact = raw.transaction()
+                    else:
+                        proxy.dbapi_connection._transaction = raw.transaction()
+                if fault in {"inactive", "early-close", "cancel-discard"}:
+                    with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                        await asyncio.create_task(target.commit())
+                if fault == "early-close":
+                    with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                        await target.close()
+                    with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                        await target.run_sync(lambda sync: sync.close())
+                    assert proxy.is_valid
+                if fault == "cancel-discard":
+                    monkeypatch.setattr(AsyncConnection, "invalidate", interrupt)
+    assert fired == fault.startswith("cancel-")
+    assert raw.is_closed(), "An unsafe checkout must be discarded"
+    await _reuse(reader)
+
+
+@pytest.mark.parametrize("operation", ["begin", "statement", "commit", "rollback"])
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_interrupted_driver_call(personal_reader, monkeypatch, operation, cancel):
+    reader = personal_reader
+    reached = False
+    raw = None
+
+    async def interrupt():
+        nonlocal reached
+        reached = True
+        if cancel:
+            asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
+            await asyncio.Future()
+        raise OperationalError(operation, {}, RuntimeError("fixture"))
+
+    async def read():
+        nonlocal raw
+        async with reader.read() as locked:
+            await _read_marker(locked, reader.account_id)
+            conn = await locked.outer.connection()
+            proxy = await conn.get_raw_connection()
+            raw = proxy.driver_connection
+            adapter = proxy.dbapi_connection
+            execute = type(raw).execute
+            prepare = type(adapter)._prepare
+
+            async def fail_control(driver, query, *args, **kwargs):
+                if driver is raw and query.lower().startswith(operation):
+                    await interrupt()
+                return await execute(driver, query, *args, **kwargs)
+
+            async def fail_statement(db, *args, **kwargs):
+                if db is adapter:
+                    await interrupt()
+                return await prepare(db, *args, **kwargs)
+
+            monkeypatch.setattr(type(raw), "execute", fail_control)
+            if operation == "statement":
+                monkeypatch.setattr(type(adapter), "_prepare", fail_statement)
+            if operation in {"begin", "rollback"}:
+                await conn.rollback()
+            if operation == "commit":
+                await conn.commit()
+            else:
+                await conn.execute(text("SELECT 1"))
+
+    with pytest.raises(asyncio.CancelledError if cancel else OperationalError):
+        await asyncio.create_task(read())
+    assert reached
+    assert raw.is_closed() or (not raw.is_in_transaction() and raw._top_xact is None)
+    if operation in {"begin", "commit", "rollback"}:
+        assert raw.is_closed()
+    await _reuse(reader)
+
+
+@pytest.mark.parametrize("kind", ["batch", "cursor", "savepoint", "flush"])
+async def test_refused_statement_paths(personal_reader, kind):
+    reader = personal_reader
+    with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+        async with reader.read() as locked:
+            await _read_marker(locked, reader.account_id)
+            conn = await locked.outer.connection()
+            raw = (await conn.get_raw_connection()).driver_connection
+
+            async def child():
+                if kind == "batch":
+                    await conn.execute(
+                        ErasedAccount.__table__.insert().returning(ErasedAccount.account_id),
+                        [{"account_id": UUID(int=i)} for i in (1, 2)],
+                    )
+                elif kind == "cursor":
+                    await conn.run_sync(
+                        lambda c: c._cursor_execute(c.connection.cursor(), "SELECT 1", ())
+                    )
+                elif kind == "savepoint":
+                    await conn.begin_nested()
+                else:
+                    locked.outer.add(ErasedAccount(account_id=reader.account_id))
+                    await locked.outer.flush()
+
+            with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                await asyncio.create_task(child())
+    assert raw.is_closed() or (not raw.is_in_transaction() and raw._top_xact is None)
     await _reuse(reader)

@@ -13,7 +13,7 @@ from contextlib import (
 )
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Literal, Never, cast
+from typing import Literal, Never, Protocol, cast
 from uuid import UUID
 
 import structlog
@@ -44,7 +44,7 @@ from mux.errors import ScopeViolation
 from mux.profiles.anthropic import MANAGED_AGENTS
 from mux.state.lease import Lease, Slot
 from pydantic import ValidationError
-from sqlalchemy import event, text
+from sqlalchemy import Connection, event, text
 from sqlalchemy.exc import DBAPIError, MultipleResultsFound, NoResultFound
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
@@ -55,6 +55,7 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
 )
 from sqlalchemy.pool import PoolProxiedConnection, StaticPool
+from sqlalchemy.util import greenlet_spawn
 
 type Sessions = async_sessionmaker[AsyncSession]
 type Phase = Literal["dispatch", "release"]
@@ -440,10 +441,29 @@ async def _begin(db: AsyncSession, conn: AsyncConnection, statement: str) -> _Ow
     return owned
 
 
+class _Driver(Protocol):
+    def is_closed(self) -> bool: ...
+    def is_in_transaction(self) -> bool: ...
+    def terminate(self) -> None: ...
+
+
+class _ReservedConnection(Connection):
+    # Both AsyncConnection.close and run_sync can reach this method.
+    disposer: asyncio.Task[object] | None = None
+
+    def close(self) -> None:
+        if not self.closed and (
+            self.disposer is None or asyncio.current_task() is not self.disposer
+        ):
+            raise ExecutionRefused("invalid")
+        super().close()
+
+
 @dataclass
 class _Side:
     conn: AsyncConnection
-    proxy: PoolProxiedConnection | None = None
+    sync: _ReservedConnection
+    proxy: PoolProxiedConnection
     db: AsyncSession | None = None
     ending: asyncio.Task[None] | None = None
 
@@ -457,35 +477,59 @@ class _Side:
         return self.ending
 
     def returned(self) -> bool:
-        return bool(
-            (self.conn.closed or self.conn.invalidated)
-            and (self.proxy is None or not self.proxy.is_valid)
+        return self.sync.closed and not self.proxy.is_valid
+
+    def clean(self) -> bool:
+        # A failed commit can leave an inactive root. A failed rollback can
+        # remove the root and leave only driver state. Fail closed on drift.
+        if (
+            self.sync.closed
+            or self.sync.get_transaction() is not None
+            or self.sync.get_nested_transaction() is not None
+        ):
+            return False
+        raw = cast(_Driver | None, self.proxy.driver_connection)
+        adapter = self.proxy.dbapi_connection
+        return (
+            raw is not None
+            and not raw.is_closed()
+            and not raw.is_in_transaction()
+            and getattr(raw, "_top_xact", True) is None
+            and getattr(adapter, "_started", True) is False
+            and getattr(adapter, "_transaction", True) is None
         )
 
     async def discard(self) -> None:
-        if not self.conn.closed and not self.conn.invalidated:
+        if self.sync.closed:
+            return
+        raw = cast(_Driver | None, self.proxy.driver_connection)
+        if raw is not None and not raw.is_closed():
+            raw.terminate()
+        try:
             await self.conn.invalidate()
-        if not self.conn.closed:
-            await self.conn.close()
+        except asyncio.CancelledError:
+            # The driver is dead. Finish interrupted pool bookkeeping
+            # outside a greenlet, without another graceful close.
+            if not self.sync.closed:
+                self.sync.invalidate()
+            raise
+        await self.conn.close()
 
     async def dispose(self, deadline: float, errors: list[BaseException]) -> bool:
+        self.sync.disposer = asyncio.current_task()
         try:
-            await self.end()
-        except (Exception, asyncio.CancelledError) as error:
-            errors.append(error)
-            await self.discard()
-            return False
-        if asyncio.get_running_loop().time() >= deadline:
-            await self.discard()
-            return False
-        try:
-            await self.conn.close()
-        except (Exception, asyncio.CancelledError) as error:
-            errors.append(error)
+            try:
+                await self.end()
+                if asyncio.get_running_loop().time() < deadline and self.clean():
+                    await self.conn.close()
+                    return self.returned()
+            except (Exception, asyncio.CancelledError) as error:
+                errors.append(error)
             if not self.returned():
                 await self.discard()
             return False
-        return self.returned()
+        finally:
+            self.sync.disposer = None
 
 
 @dataclass
@@ -497,15 +541,14 @@ class _Attempt:
     failures: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
 
     async def checkout(self, engine: AsyncEngine) -> _Side:
-        side = _Side(await engine.connect())
+        # A replacement checkout would not own the original locks.
+        sync = await greenlet_spawn(
+            _ReservedConnection, engine.sync_engine, _allow_revalidate=False
+        )
+        side = _Side(AsyncConnection(engine, sync), sync, sync.connection)
         self.sides.append(side)
-        side.proxy = await side.conn.get_raw_connection()
         adapter = side.proxy.dbapi_connection
-        if (
-            adapter is None
-            or side.conn.in_transaction()
-            or engine.dialect.detect_autocommit_setting(adapter)
-        ):
+        if adapter is None or not side.clean() or engine.dialect.detect_autocommit_setting(adapter):
             raise ExecutionRefused("unavailable")
         return side
 
@@ -523,7 +566,7 @@ class _Attempt:
                 raise error
             # dispose observes this same task and reports the failure once.
             raise ExecutionRefused("unavailable") from None
-        if loop.time() >= self.deadline:
+        if loop.time() >= self.deadline or not side.clean():
             raise ExecutionRefused("unavailable")
 
     async def dispose(self) -> bool:
@@ -619,19 +662,32 @@ class _ProtectedTransaction:
             self.refuse_use()
 
     def guard_connections(self) -> None:
-        snapshot = self.snapshot_side.conn.sync_connection
+        snapshot = self.snapshot_side.sync
+        blocked = False
 
-        def guard(conn: object, *_args: object) -> None:
-            self.require_owner()
-            if self.state == "retired" or (
-                conn is snapshot and self.snapshot_side.ending is not None
+        def guard(target: object, *_args: object) -> None:
+            nonlocal blocked
+            if (
+                blocked
+                or self.owner is None
+                or asyncio.current_task() is not self.owner
+                or self.state == "retired"
+                or (
+                    (target is snapshot or target is self.inner.sync_session)
+                    and self.snapshot_side.ending is not None
+                )
             ):
+                blocked = True
                 self.refuse_use()
 
-        # Keep guarding saved connections until disposal returns both checkouts.
+        # Refuse before a session can flush, and cover direct root commits.
         for side in self.attempt.sides:
-            target = side.conn.sync_connection
-            for name in ("before_cursor_execute", "commit"):
+            assert side.db is not None
+            for target, name in (
+                (side.sync, "before_cursor_execute"),
+                (side.sync, "commit"),
+                (side.db.sync_session, "before_commit"),
+            ):
                 event.listen(target, name, guard)
                 self.attempt.permit.callback(event.remove, target, name, guard)
 
@@ -725,9 +781,7 @@ async def _protected_transaction[T](
                 a = await attempt.checkout(engine)
                 b = await attempt.checkout(engine)
                 if (
-                    a.proxy is None
-                    or b.proxy is None
-                    or a.proxy.dbapi_connection is None
+                    a.proxy.dbapi_connection is None
                     or b.proxy.dbapi_connection is None
                     or a.proxy.dbapi_connection is b.proxy.dbapi_connection
                 ):
