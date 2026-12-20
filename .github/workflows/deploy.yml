@@ -637,6 +637,15 @@ jobs:
           gcloud compute ssh ${{ vars.GCP_AR_REPO }}-harness --zone "$ZONE" --tunnel-through-iap --command '
             # Same refresh order and failure rules as the workers refresh below.
             set -euo pipefail
+            # A first boot or a replaced VM may still be installing Docker and its registry login.
+            for i in $(seq 1 60); do
+              [ "$(systemctl is-active google-startup-scripts || true)" = activating ] || break
+              if [ "$i" = "60" ]; then
+                echo "harness VM startup script still running after 10 minutes" >&2
+                exit 1
+              fi
+              sleep 10
+            done
             export HARNESS_IMAGE="${{ steps.images.outputs.harness }}"
             export DOCKER_CONFIG=/root/.docker
             config() { sudo cat /etc/daimon/daimon.env /etc/daimon/compose.harness.yml 2>/dev/null | sha256sum || true; }

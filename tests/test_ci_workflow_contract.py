@@ -865,6 +865,10 @@ def test_every_harness_step_skips_without_a_harness_and_gates_before_promotion()
     assert position < names.index("Refresh worker VM containers (recreate in place)")
     run = refresh["run"]
     skip = run.index('echo "harness config unchanged: nothing to recreate"')
+    # First, a bounded wait for the VM's startup script (Docker, registry login).
+    remote = run[run.index("set -euo pipefail") :]
+    assert remote.index("systemctl is-active google-startup-scripts") < remote.index("config()")
+    assert "for i in $(seq 1 60); do" in remote.split("config()")[0]
     assert run.index("before=$(config)") < run.index("daimon-refresh-env") < skip
     assert skip < run.index("compose pull") < run.index("/readiness") < run.index("image prune")
     assert "--env-file /etc/daimon/daimon.env -f /etc/daimon/compose.harness.yml" in run
