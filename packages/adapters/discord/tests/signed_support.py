@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import math
 import threading
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -28,7 +32,7 @@ from daimon.adapters.discord.signed_events import (
 )
 from daimon.testing.db import build_test_engine, require_owned_sessionmaker
 from discord.gateway import DiscordWebSocket
-from sqlalchemy import event, text
+from sqlalchemy import event, make_url, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 if TYPE_CHECKING:
@@ -40,6 +44,22 @@ OWNER = 7
 BOT = "9"
 FRAME = '{"op":0,"t":"GUILD_MEMBER_UPDATE","s":2,"d":{"guild_id":"1","user":{"id":"2"}}}'
 QUIET = WriterState(0, 0, 0, False, 0, 0, False, 0, False, 0)
+
+
+@asynccontextmanager
+async def gateway_case_lock(url: str, *, exclusive: bool):
+    database = make_url(url)
+    identity = repr((database.host, database.port, database.database)).encode()
+    directory = Path.home() / ".cache" / "daimon" / "test-locks"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = directory / f"signed-gateway-{sha256(identity).hexdigest()}.lock"
+    operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+    with path.open("a") as lock:
+        await asyncio.to_thread(fcntl.flock, lock, operation)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 class Clock:

@@ -382,8 +382,15 @@ async def test_signed_worker_case(
     peak = 0
     renewed_at = []
 
+    heartbeat_finished = asyncio.Event()
+    heartbeat_entries = 0
+
     async def probe_sleep(delay):
+        nonlocal heartbeat_entries
         assert delay == 0, "only the controlled ownership heartbeat may wait"
+        heartbeat_entries += 1
+        if heartbeat_entries == 2:
+            heartbeat_finished.set()
         await heartbeat.wait()
         heartbeat.clear()
 
@@ -457,7 +464,7 @@ async def test_signed_worker_case(
 
     async def observe_idle(driver):
         delay = await maintain(driver)
-        if delay > 0 and signed_checkouts == 0:
+        if delay > 0 and driver._phase == "service" and signed_checkouts == 0:
             loop.call_soon_threadsafe(idle.set)
         return delay
 
@@ -650,6 +657,19 @@ async def test_signed_worker_case(
                     daemon.start()
                     async with asyncio.timeout(3):
                         await ready.wait()
+                before_heartbeat = len(owner_sql)
+                heartbeat.set()
+                async with asyncio.timeout(3):
+                    await heartbeat_finished.wait()
+                assert heartbeat_entries == 2
+                assert not lost.is_set()
+                assert (
+                    sum(
+                        "UPDATE discord_worker_heartbeats" in statement
+                        for statement in owner_sql[before_heartbeat:]
+                    )
+                    == 1
+                )
                 operation = "initial publication"
                 assert await sync.reconcile(guild), (
                     "the ordinary transaction publishes the first scan"

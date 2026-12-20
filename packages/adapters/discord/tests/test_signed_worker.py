@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import json
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -37,6 +35,7 @@ from .signed_support import (
     Probe,
     connect,
     drain,
+    gateway_case_lock,
     wait_thread,
 )
 
@@ -55,12 +54,12 @@ BATCHES = {
 
 
 @pytest.mark.parametrize("batch", list(BATCHES))
-async def test_frozen_then_dead_worker_leaves_gateway_work_and_release_unchanged(batch):
+async def test_frozen_then_dead_worker_leaves_gateway_work_and_release_unchanged(
+    batch, db_preflight
+):
     root = Path(__file__).resolve().parents[4]
     modes = BATCHES[batch]
-    # The children take the database-wide gateway key, so batches never overlap.
-    with (Path(tempfile.gettempdir()) / "daimon-signed-worker-case.lock").open("a") as lock:
-        await asyncio.to_thread(fcntl.flock, lock, fcntl.LOCK_EX)
+    async with gateway_case_lock(db_preflight.url, exclusive=True):
         child = await asyncio.create_subprocess_exec(
             sys.executable,
             "-m",
