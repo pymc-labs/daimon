@@ -7,6 +7,7 @@ import copy
 import dataclasses
 import errno
 import pickle
+import ssl
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -53,11 +54,13 @@ from mux.state.lease import Lease, Slot
 from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
 from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
 from mux.testing.isolated_sdk import build_async_anthropic
-from sqlalchemy import event, select, update
+from sqlalchemy import event, exc, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import NullPool
+from structlog.testing import capture_logs
 
 from .conftest import OriginClock
+from .test_db_transient import ServerError, database_failures, propagation_cases, unreadable_failure
 from .test_place_decision import _connecting
 from .test_signed_evidence import (
     AGENT,
@@ -73,6 +76,7 @@ from .test_signed_evidence import (
     CertifiedRoom,
     _at,
     _clock,
+    inject_certificate_failure,
 )
 from .test_signed_evidence import certified_room as certified_room
 from .test_signed_evidence import sessions as sessions
@@ -91,6 +95,70 @@ def api():
     from daimon.core import door_decision
 
     return door_decision
+
+
+async def test_database_boundary_refuses_every_database_failure(api):
+    for error in database_failures():
+        with capture_logs() as logs, pytest.raises(api.ReadRefused) as refused:
+            async with api._database_io():
+                raise error
+        assert refused.value.reason == "unavailable", type(error)
+        assert str(refused.value) == "unavailable"
+        assert refused.value.__cause__ is None
+        assert refused.value.__suppress_context__
+        assert len(logs) == 1
+        assert logs[0]["event"] == "door_decision.database_unavailable"
+        assert logs[0]["log_level"] == "warning"
+        assert logs[0]["error_type"] == type(error).__qualname__
+
+
+async def test_database_boundary_preserves_caller_errors(api):
+    for error in propagation_cases():
+        with capture_logs() as logs, pytest.raises(BaseException) as caught:
+            async with api._database_io():
+                raise error
+        assert caught.value is error
+        assert logs == []
+
+
+async def test_database_boundary_preserves_invalid_results(api):
+    with capture_logs() as logs, pytest.raises(api.ReadRefused) as refused:
+        async with api._database_io():
+            raise exc.MultipleResultsFound("private")
+    assert refused.value.reason == "invalid"
+    assert logs == []
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (
+            PermissionError(errno.EACCES, "private", "/private/ca.pem"),
+            {"error_type": "PermissionError", "errno": errno.EACCES},
+        ),
+        (
+            exc.ProgrammingError("SELECT private", {}, ServerError("42501")),
+            {"error_type": "ProgrammingError", "sqlstate": "42501"},
+        ),
+        (
+            asyncpg.InterfaceError("private 192.0.2.1"),
+            {"error_type": "InterfaceError"},
+        ),
+        (unreadable_failure(), {"error_type": "ExceptionGroup"}),
+    ],
+)
+async def test_read_database_diagnostic(api, error, expected):
+    with capture_logs() as logs, pytest.raises(api.ReadRefused) as refused:
+        async with api._database_io():
+            raise error
+    assert refused.value.reason == "unavailable"
+    assert logs == [
+        {
+            "event": "door_decision.database_unavailable",
+            "log_level": "warning",
+            **expected,
+        }
+    ]
 
 
 @dataclass
@@ -1785,6 +1853,35 @@ async def test_read_release_requires_acknowledged_commit_and_cancellation_cleara
             False,
             id="combined-refusal",
         ),
+        pytest.param(
+            lambda _message: OSError(
+                "Multiple exceptions: "
+                f"[Errno {errno.ENETUNREACH}] Network is unreachable, "
+                f"[Errno {errno.ECONNREFUSED}] Connect call failed ('192.0.2.1', 5432)"
+            ),
+            False,
+            id="mixed-network",
+        ),
+        pytest.param(PermissionError, False, id="permission"),
+        pytest.param(FileNotFoundError, False, id="missing-file"),
+        pytest.param(ssl.SSLCertVerificationError, False, id="certificate"),
+        pytest.param(OSError, False, id="opaque"),
+        pytest.param(asyncpg.InterfaceError, False, id="interface"),
+        pytest.param(
+            lambda message: ExceptionGroup(
+                message,
+                [
+                    OSError(errno.ENETUNREACH, message),
+                    ConnectionRefusedError(errno.ECONNREFUSED, message),
+                ],
+            ),
+            False,
+            id="mixed-structured",
+        ),
+        pytest.param(exc.ArgumentError, True, id="argument"),
+        pytest.param(exc.CompileError, True, id="compile"),
+        pytest.param(exc.InvalidRequestError, True, id="invalid-request"),
+        pytest.param(exc.MissingGreenlet, True, id="greenlet"),
         pytest.param(asyncio.CancelledError, True, id="cancel"),
         pytest.param(RuntimeError, True, id="programming-error"),
     ],
@@ -1858,21 +1955,135 @@ async def test_read_checkout_failure(
         "record_door_release_in",
     ],
 )
-async def test_read_refuses_database_failure_under_lock(api, read_setup, monkeypatch, boundary):
+@pytest.mark.parametrize(
+    "failure_type",
+    [ConnectionRefusedError, TimeoutError, asyncpg.TargetServerAttributeNotMatched],
+    ids=["refused", "early-timeout", "no-primary"],
+)
+async def test_read_refuses_database_failure_under_lock(
+    api, read_setup, monkeypatch, boundary, failure_type
+):
     setup = read_setup
     dispatch = await _dispatch(setup, api)
     requests = len(setup.script.requests)
-    failure = AsyncMock(side_effect=ConnectionRefusedError("offline"))
-    monkeypatch.setattr(api, boundary, failure)
+    error = failure_type("synthetic-private-input")
+    failure = AsyncMock(side_effect=error)
 
     async def unexpected_poll(interval):
         pytest.fail(f"database failure must not poll for {interval}")
 
-    monkeypatch.setattr(api, "sleep", unexpected_poll)
     setup.queue()
-    await _refused(setup, api, "unavailable", previous=dispatch)
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio.get_running_loop(), "time", lambda: 100.0)
+        patch.setattr(api, boundary, failure)
+        patch.setattr(api, "sleep", unexpected_poll)
+        with capture_logs() as logs:
+            await _refused(setup, api, "unavailable", previous=dispatch)
+
     failure.assert_awaited_once()
+    assert [entry for entry in logs if entry["event"] == "door_decision.database_unavailable"] == [
+        {
+            "event": "door_decision.database_unavailable",
+            "log_level": "warning",
+            "error_type": failure_type.__qualname__,
+        }
+    ]
+    assert "synthetic-private-input" not in repr(logs)
     assert len(setup.script.requests) == requests + 2
+    assert not setup.checkouts
+    assert await setup.stored() == (None, None)
+
+
+@pytest.mark.parametrize("phase", ["dispatch", "release"])
+@pytest.mark.parametrize("site", ["roles", "spaces"])
+async def test_read_refuses_certificate_failure(api, read_setup, monkeypatch, phase, site):
+    setup = read_setup
+    previous = await _dispatch(setup, api) if phase == "release" else None
+    requests = len(setup.script.requests)
+    writer = AsyncMock(side_effect=AssertionError("unexpected release write"))
+
+    async def no_wait(delay):
+        pytest.fail(f"unexpected poll: {delay}")
+
+    setup.queue()
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio.get_running_loop(), "time", lambda: 100.0)
+        patch.setattr(api, "sleep", no_wait)
+        patch.setattr(api, "record_door_release_in", writer)
+        _, assert_injected = inject_certificate_failure(patch, site, setup.room.tenant_id)
+        with capture_logs() as logs:
+            await _refused(setup, api, "unavailable", previous=previous)
+        assert_injected()
+
+    assert [entry for entry in logs if entry["event"] == "door_decision.database_unavailable"] == [
+        {
+            "event": "door_decision.database_unavailable",
+            "log_level": "warning",
+            "error_type": "SSLCertVerificationError",
+        }
+    ]
+    assert "/private/ca.pem" not in repr(logs)
+    assert "192.0.2.1" not in repr(logs)
+    assert len(setup.script.requests) == requests + 2
+    writer.assert_not_called()
+    assert not setup.checkouts
+    assert await setup.stored() == (None, None)
+
+
+@pytest.mark.parametrize("phase", ["dispatch", "release"])
+@pytest.mark.parametrize("lock", ["policy", "origin"])
+async def test_read_lock_query_timeout_is_terminal(api, read_setup, monkeypatch, phase, lock):
+    from daimon.core import session_fence_retry
+
+    setup = read_setup
+    previous = await _dispatch(setup, api) if phase == "release" else None
+    requests = len(setup.script.requests)
+    execute = AsyncSession.execute
+    attempts = []
+    failure = TimeoutError("driver command timeout")
+    writer = AsyncMock(side_effect=AssertionError("unexpected release write"))
+
+    async def fail_query(db, statement, params=None, *args, **kwargs):
+        key = params.get("key") if isinstance(params, dict) else None
+        if "pg_try_advisory_xact_lock_shared" in str(statement) and isinstance(key, str):
+            if key.startswith("policy_writes:"):
+                actual = "policy"
+            elif key.startswith("turn-origin-session:"):
+                actual = "origin"
+            else:
+                actual = None
+
+            if actual is not None:
+                attempts.append(actual)
+                if actual == lock:
+                    assert attempts.count(lock) == 1
+                    raise failure
+
+        return await execute(db, statement, params, *args, **kwargs)
+
+    async def no_wait(delay):
+        pytest.fail(f"unexpected retry or poll: {delay}")
+
+    setup.queue()
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio.get_running_loop(), "time", lambda: 100.0)
+        patch.setattr(AsyncSession, "execute", fail_query)
+        patch.setattr(api, "record_door_release_in", writer)
+        patch.setattr(api, "sleep", no_wait)
+        patch.setattr(
+            session_fence_retry,
+            "asyncio",
+            SimpleNamespace(
+                get_running_loop=asyncio.get_running_loop,
+                timeout_at=asyncio.timeout_at,
+                sleep=no_wait,
+            ),
+        )
+        await _refused(setup, api, "unavailable", previous=previous)
+
+    assert attempts == (["policy"] if lock == "policy" else ["policy", "origin"])
+    assert len(setup.script.requests) == requests + 2
+    writer.assert_not_called()
     assert not setup.checkouts
     assert await setup.stored() == (None, None)
 

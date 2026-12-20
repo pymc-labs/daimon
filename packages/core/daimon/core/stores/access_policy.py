@@ -514,19 +514,17 @@ async def _stored_policy_of(
             "backends_explicit": explicit,
         }
     try:
-        # JSON null, an array or a string fail validation like a bad field does.
         policy = TenantAccessPolicy.model_validate(payload)
         _check_spaces(policy)
-        if not await _roles_supported(session, tenant_id, policy):
-            raise AccessPolicyUnreadable(
-                tenant_id=tenant_id,
-                detail=(
-                    "this space has unsupported role access settings; ask an admin to fix them"
-                ),
-            )
-        return policy
     except (ValidationError, ValueError) as exc:
         raise AccessPolicyUnreadable(tenant_id=tenant_id) from exc
+
+    if not await _roles_supported(session, tenant_id, policy):
+        raise AccessPolicyUnreadable(
+            tenant_id=tenant_id,
+            detail=("this space has unsupported role access settings; ask an admin to fix them"),
+        )
+    return policy
 
 
 def _row_digest(record: TenantAccessPolicyRecord | None) -> str:

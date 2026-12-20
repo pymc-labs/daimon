@@ -15,16 +15,16 @@ from functools import partial
 from typing import Literal, cast
 from weakref import WeakKeyDictionary
 
+import structlog
 from anthropic import AnthropicError, APIStatusError, AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSession
-from asyncpg import TargetServerAttributeNotMatched  # pyright: ignore[reportMissingTypeStubs]
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.anthropic_guard import AnthropicDisabled, require_anthropic
 from daimon.core.authz import build_agent_ref
 from daimon.core.call_place import CallPlace
 from daimon.core.config import DoorServer, Settings
 from daimon.core.db import read_only_snapshot
-from daimon.core.db_transient import is_database_io_failure
+from daimon.core.db_transient import database_failure_fields, is_database_io_failure
 from daimon.core.door_comparison import (
     effective_session_matches,
     installed_read_present,
@@ -85,6 +85,8 @@ from mux.state.lease import Lease
 from pydantic import ValidationError
 from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncSession
+
+log = structlog.get_logger(__name__)
 
 type ReadRefusalReason = Literal[
     "credential",
@@ -412,11 +414,10 @@ async def _database_io() -> AsyncIterator[None]:
         raise ReadRefused("access") from None
     except (UnflushedReadState, ValidationError, MultipleResultsFound):
         raise ReadRefused("invalid") from None
-    except TargetServerAttributeNotMatched:
-        raise ReadRefused("unavailable") from None
     except Exception as error:
         if not is_database_io_failure(error):
             raise
+        log.warning("door_decision.database_unavailable", **database_failure_fields(error))
         raise ReadRefused("unavailable") from None
 
 

@@ -52,7 +52,7 @@ from mux.errors import ScopeViolation
 from mux.profiles.anthropic import MANAGED_AGENTS
 from mux.state.lease import Lease, Slot
 from pydantic import ValidationError
-from sqlalchemy import event, func, insert, select, text, update
+from sqlalchemy import event, exc, func, insert, select, text, update
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -944,6 +944,82 @@ async def test_locked_read_refuses_stamp_store_failures(
         assert not active
         async with _lock_read(run, api, pin, phase=phase or "dispatch") as (_, answer):
             assert answer == 42
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        exc.MissingGreenlet("private"),
+        exc.ArgumentError("private"),
+        exc.CompileError("private"),
+        exc.InvalidRequestError("private"),
+        RuntimeError("private"),
+    ],
+)
+@pytest.mark.parametrize("stage", ["checkout", "stamp", "commit"])
+async def test_execution_preserves_programming_failure(
+    execution_api, running_execution, inspect_pool, monkeypatch, error, stage
+):
+    api = execution_api
+    async with running_execution() as run:
+        pin, _ = await _identify_read(run, api)
+        active, _ = inspect_pool(run.sessions.kw["bind"])
+        calls = 0
+
+        async def fail(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            raise error
+
+        with monkeypatch.context() as patch:
+            if stage == "checkout":
+                patch.setattr(api._Attempt, "checkout", fail)
+            elif stage == "stamp":
+                patch.setattr(api, "read_stamp_in", fail)
+            else:
+                patch.setattr(AsyncSession, "commit", fail)
+
+            with capture_logs() as logs, pytest.raises(BaseException) as caught:
+                if stage == "stamp":
+                    await _identify_read(run, api)
+                else:
+                    await _decision(run, api, pin.execution)
+
+        assert caught.value is error
+        assert calls == 1
+        assert not active
+        assert not any(entry["event"] == "door_execution.database_unavailable" for entry in logs)
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (
+            TimeoutError("private"),
+            {"error_type": "TimeoutError"},
+        ),
+        (
+            OperationalError("SELECT private", {}, PermissionError(13, "private")),
+            {"error_type": "OperationalError", "errno": 13},
+        ),
+    ],
+)
+def test_execution_database_diagnostic(execution_api, error, expected):
+    api = execution_api
+    with capture_logs() as logs, pytest.raises(api.ExecutionRefused) as refused:
+        with api._execution_errors():
+            raise error
+
+    assert refused.value.reason == "unavailable"
+    assert refused.value.__cause__ is None
+    assert refused.value.__suppress_context__
+    assert logs == [
+        {
+            "event": "door_execution.database_unavailable",
+            "log_level": "warning",
+            **expected,
+        }
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1904,8 +1980,22 @@ async def test_execution_lock_query_timeout_is_terminal(
                     sleep=no_wait,
                 ),
             )
-            with pytest.raises(api.ExecutionRefused, match="^unavailable$") as refused:
+            with (
+                capture_logs() as logs,
+                pytest.raises(api.ExecutionRefused, match="^unavailable$") as refused,
+            ):
                 await _decision(run, api, pin, deadline=103.0)
+
+            assert [
+                entry for entry in logs if entry["event"] == "door_execution.database_unavailable"
+            ] == [
+                {
+                    "event": "door_execution.database_unavailable",
+                    "log_level": "warning",
+                    "error_type": "TimeoutError",
+                }
+            ]
+            assert "private driver timeout" not in repr(logs)
 
         assert refused.value.reason == "unavailable"
         assert attempts == (["policy"] if lock == "policy" else ["policy", "origin"])
@@ -3075,9 +3165,14 @@ async def _stalled_disposal(
                             {
                                 "event": "door_execution.cleanup_failed",
                                 "released": False,
+                                "failures": [
+                                    {"error_type": "OperationalError"},
+                                    {"error_type": "OperationalError"},
+                                ],
                                 "log_level": "error",
                             }
                         ]
+                        assert "fixture" not in repr(logs)
                     elif cancel:
                         with pytest.raises(asyncio.CancelledError):
                             await wait(caller)
@@ -3152,14 +3247,35 @@ async def _stalled_disposal(
             if where == "invalidation":
                 assert invalidating.completed.is_set() and len(closes) == 1
                 assert completed_invalidations == completed_closes == [connections["b"]]
-            if not unrecovered and logs:
-                assert logs == [
-                    {
-                        "event": "door_execution.cleanup_failed",
-                        "released": True,
-                        "log_level": "error",
-                    }
+            if not unrecovered:
+                database_logs = [
+                    entry
+                    for entry in logs
+                    if entry["event"] == "door_execution.database_unavailable"
                 ]
+                cleanup_logs = [
+                    entry for entry in logs if entry["event"] == "door_execution.cleanup_failed"
+                ]
+                assert len(logs) == len(database_logs) + len(cleanup_logs)
+                if where == "a-rollback":
+                    assert database_logs == [
+                        {
+                            "event": "door_execution.database_unavailable",
+                            "error_type": "OperationalError",
+                            "log_level": "warning",
+                        }
+                    ]
+                else:
+                    assert database_logs == []
+                if cleanup_logs:
+                    assert cleanup_logs == [
+                        {
+                            "event": "door_execution.cleanup_failed",
+                            "released": True,
+                            "log_level": "error",
+                        }
+                    ]
+                assert "fixture" not in repr(logs)
         await _decision(run, api, pin, sessions=sessions)
     finally:
         event.remove(engine.sync_engine, "rollback", block_rollback)

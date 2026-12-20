@@ -18,6 +18,7 @@ from uuid import UUID
 
 import structlog
 from daimon.core.call_place import CallPlace, of_turn
+from daimon.core.db_transient import database_failure_fields, is_database_io_failure
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import DoorAuthority, DoorTokenFacts
 from daimon.core.mcp_identity import parse_door_binding
@@ -39,7 +40,7 @@ from mux.profiles.anthropic import MANAGED_AGENTS
 from mux.state.lease import Lease, Slot
 from pydantic import ValidationError
 from sqlalchemy import text
-from sqlalchemy.exc import DBAPIError, MultipleResultsFound, NoResultFound, SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, MultipleResultsFound, NoResultFound
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
     AsyncEngine,
@@ -120,7 +121,12 @@ def _execution_errors() -> Iterator[None]:
         yield
     except (UnflushedReadState, ValidationError, MultipleResultsFound, ScopeViolation):
         raise ExecutionRefused("invalid") from None
-    except (FenceUnavailable, SQLAlchemyError, TimeoutError):
+    except FenceUnavailable:
+        raise ExecutionRefused("unavailable") from None
+    except Exception as error:
+        if not is_database_io_failure(error):
+            raise
+        _log.warning("door_execution.database_unavailable", **database_failure_fields(error))
         raise ExecutionRefused("unavailable") from None
 
 
@@ -456,10 +462,11 @@ class _Side:
         if not self.conn.closed:
             await self.conn.close()
 
-    async def dispose(self, deadline: float) -> bool:
+    async def dispose(self, deadline: float, errors: list[BaseException]) -> bool:
         try:
             await self.end()
-        except (Exception, asyncio.CancelledError):
+        except (Exception, asyncio.CancelledError) as error:
+            errors.append(error)
             await self.discard()
             return False
         if asyncio.get_running_loop().time() >= deadline:
@@ -467,7 +474,8 @@ class _Side:
             return False
         try:
             await self.conn.close()
-        except (Exception, asyncio.CancelledError):
+        except (Exception, asyncio.CancelledError) as error:
+            errors.append(error)
             if not self.returned():
                 await self.discard()
             return False
@@ -480,6 +488,7 @@ class _Attempt:
     permit: AsyncExitStack = field(default_factory=AsyncExitStack)
     sides: list[_Side] = field(default_factory=list[_Side])
     released: bool = False
+    failures: list[dict[str, object]] = field(default_factory=list)
 
     async def checkout(self, engine: AsyncEngine) -> _Side:
         side = _Side(await engine.connect())
@@ -500,19 +509,36 @@ class _Attempt:
         left = self.deadline - loop.time()
         if left <= 0 or not (await asyncio.wait({task}, timeout=left))[0]:
             raise ExecutionRefused("unavailable")
-        if task.cancelled() or task.exception() is not None or loop.time() >= self.deadline:
+        if task.cancelled():
+            raise ExecutionRefused("unavailable")
+        error = task.exception()
+        if error is not None:
+            if not is_database_io_failure(error):
+                raise error
+            # dispose observes this same task and reports the failure once.
+            raise ExecutionRefused("unavailable") from None
+        if loop.time() >= self.deadline:
             raise ExecutionRefused("unavailable")
 
     async def dispose(self) -> bool:
+        errors: list[BaseException] = []
         results = await asyncio.gather(
-            *(side.dispose(self.deadline) for side in self.sides),
+            *(side.dispose(self.deadline, errors) for side in self.sides),
             return_exceptions=True,
         )
-        if not all(side.returned() for side in self.sides):
-            return False
-        await self.permit.aclose()
-        self.released = True
-        return all(result is True for result in results)
+        errors.extend(e for e in results if isinstance(e, BaseException))
+        if all(side.returned() for side in self.sides):
+            try:
+                await self.permit.aclose()
+            except (Exception, asyncio.CancelledError) as error:
+                errors.append(error)
+            else:
+                self.released = True
+        self.failures = [database_failure_fields(e) for e in errors]
+        for error in errors:
+            if not isinstance(error, asyncio.CancelledError) and not is_database_io_failure(error):
+                raise error
+        return self.released and not errors and all(result is True for result in results)
 
 
 _disposals: dict[asyncio.Future[bool], _Attempt] = {}
@@ -521,11 +547,18 @@ _log = structlog.get_logger(__name__)
 
 def _settled(task: asyncio.Future[bool]) -> None:
     attempt = _disposals[task]
-    ok = not task.cancelled() and task.exception() is None and task.result()
+    error = None if task.cancelled() else task.exception()
+    ok = not task.cancelled() and error is None and task.result()
     if attempt.released:
         del _disposals[task]
     if not ok:
-        _log.error("door_execution.cleanup_failed", released=attempt.released)
+        failures = attempt.failures
+        if error is not None and not failures:
+            failures = [database_failure_fields(error)]
+        fields: dict[str, object] = {"released": attempt.released}
+        if failures:
+            fields["failures"] = failures
+        _log.error("door_execution.cleanup_failed", **fields)
 
 
 async def _finish(attempt: _Attempt, original: BaseException | None = None) -> None:
@@ -547,6 +580,10 @@ async def _finish(attempt: _Attempt, original: BaseException | None = None) -> N
         raise cancelled
     if original is not None and not isinstance(original, FenceUnavailable):
         return
+    if task.done() and not task.cancelled():
+        failure = task.exception()
+        if failure is not None and not is_database_io_failure(failure):
+            raise failure
     if (
         loop.time() >= attempt.deadline
         or not task.done()
@@ -583,38 +620,33 @@ async def locked_execution(
                 ):
                     raise ExecutionRefused("unavailable")
                 information = cast("dict[str, object] | None", sessions.kw.get("info"))
-                try:
-                    await attempt.permit.enter_async_context(pool_headroom(sessions))
-                    a = await attempt.checkout(engine)
-                    b = await attempt.checkout(engine)
-                    if (
-                        a.proxy is None
-                        or b.proxy is None
-                        or a.proxy.dbapi_connection is None
-                        or b.proxy.dbapi_connection is None
-                        or a.proxy.dbapi_connection is b.proxy.dbapi_connection
-                    ):
-                        raise ExecutionRefused("unavailable")
-                    outer = AsyncSession(
-                        a.conn,
-                        expire_on_commit=False,
-                        autoflush=False,
-                        close_resets_only=False,
-                        info=dict(information or {}),
-                    )
-                    a.db = outer
-                    inner = AsyncSession(
-                        b.conn,
-                        expire_on_commit=False,
-                        autoflush=False,
-                        close_resets_only=False,
-                        info=dict(information or {}),
-                    )
-                    b.db = inner
-                except ExecutionRefused:
-                    raise
-                except Exception:
-                    raise ExecutionRefused("unavailable") from None
+                await attempt.permit.enter_async_context(pool_headroom(sessions))
+                a = await attempt.checkout(engine)
+                b = await attempt.checkout(engine)
+                if (
+                    a.proxy is None
+                    or b.proxy is None
+                    or a.proxy.dbapi_connection is None
+                    or b.proxy.dbapi_connection is None
+                    or a.proxy.dbapi_connection is b.proxy.dbapi_connection
+                ):
+                    raise ExecutionRefused("unavailable")
+                outer = AsyncSession(
+                    a.conn,
+                    expire_on_commit=False,
+                    autoflush=False,
+                    close_resets_only=False,
+                    info=dict(information or {}),
+                )
+                a.db = outer
+                inner = AsyncSession(
+                    b.conn,
+                    expire_on_commit=False,
+                    autoflush=False,
+                    close_resets_only=False,
+                    info=dict(information or {}),
+                )
+                b.db = inner
                 original = await _begin(
                     outer, a.conn, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE"
                 )
@@ -679,8 +711,12 @@ async def locked_execution(
                             await inner.execute(text("SELECT 1"))
                         except DBAPIError as error:
                             if getattr(error.orig, "sqlstate", None) == "25P02":
+                                _log.warning(
+                                    "door_execution.snapshot_aborted",
+                                    **database_failure_fields(error),
+                                )
                                 raise ExecutionRefused("invalid") from None
-                            raise ExecutionRefused("unavailable") from None
+                            raise
                     tx.check()
                     await attempt.wait_for_end(b)
                     if b.conn.in_transaction() or control.state != "entered":
@@ -727,12 +763,7 @@ async def locked_execution(
                     if loop.time() >= execution_deadline:
                         raise ExecutionRefused("expired")
                     original.check()
-                    try:
-                        await locked.outer.commit()
-                    except ExecutionRefused:
-                        raise
-                    except Exception:
-                        raise ExecutionRefused("unavailable") from None
+                    await locked.outer.commit()
                     if phase == "release":
                         await locked.outer.begin()
                         await locked.outer.execute(
