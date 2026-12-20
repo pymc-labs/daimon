@@ -248,6 +248,24 @@ async def make_platform_principal(
     return PlatformPrincipalRow.model_validate(orm)
 
 
+async def relink_platform_principal(
+    session: AsyncSession, *, principal: PlatformPrincipalRow, account_id: uuid.UUID
+) -> None:
+    """Move an existing principal to another account without replacing its identity."""
+    statement = (
+        update(PlatformPrincipal)
+        .where(
+            PlatformPrincipal.id == principal.id,
+            PlatformPrincipal.account_id == principal.account_id,
+        )
+        .values(account_id=account_id)
+        .returning(PlatformPrincipal.id)
+    )
+    result = await session.execute(statement)
+    assert result.scalar_one() == principal.id
+    await session.flush()
+
+
 async def mark_principal_foreign(
     session: AsyncSession, *, account_id: uuid.UUID, home_id: str = "other-org"
 ) -> None:

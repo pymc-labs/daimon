@@ -29,7 +29,6 @@ from daimon.adapters.slack.privacy_panel.submit import (
     run_purge_and_update,
 )
 from daimon.adapters.slack.runtime import SlackRuntime
-from daimon.core._models import PlatformPrincipal
 from daimon.core.config import DoorServer
 from daimon.core.errors import DaimonError, StoreError
 from daimon.core.ma import SessionDeletionReport
@@ -45,12 +44,16 @@ from daimon.core.purge import (
 from daimon.core.stores import erasure_work
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.identity import find_platform_principal
-from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.factories import (
+    make_account,
+    make_platform_principal,
+    make_tenant,
+    relink_platform_principal,
+)
 from daimon.testing.turn_fakes import deps_for
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from pydantic import SecretStr
 from slack_sdk.errors import SlackApiError
-from sqlalchemy import update
 from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -631,11 +634,7 @@ async def test_binding_changes_after_slack_preflight(
 
     async def relink_then_purge(**kwargs):
         async with sm.begin() as session:
-            await session.execute(
-                update(PlatformPrincipal)
-                .where(PlatformPrincipal.id == principal.id)
-                .values(account_id=current.id)
-            )
+            await relink_platform_principal(session, principal=principal, account_id=current.id)
         return await purge_account(**kwargs)
 
     monkeypatch.setattr(submit_module, "purge_account", relink_then_purge)
@@ -655,3 +654,8 @@ async def test_binding_changes_after_slack_preflight(
     async with sm() as session:
         assert await get_account(session, target.id) is not None
         assert await get_account(session, current.id) is not None
+        bound = await find_platform_principal(
+            session, tenant_id=tenant.id, platform="slack", external_id="U1"
+        )
+        assert bound is not None
+        assert (bound.id, bound.account_id) == (principal.id, current.id)

@@ -29,7 +29,6 @@ from daimon.adapters.slack.privacy_panel.actions import (
     handle_privacy_command,
 )
 from daimon.adapters.slack.runtime import SlackRuntime
-from daimon.core._models import Tenant
 from daimon.core.config import DoorServer
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.errors import StoreError
@@ -39,9 +38,10 @@ from daimon.core.privacy import PurgePreview, PurgePreviewRow
 from daimon.core.stores.identity import find_platform_principal, get_or_create_platform_principal
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.core.stores.slack_user_tokens import get_slack_user_token, upsert_slack_user_token
+from daimon.core.stores.tenants import get_tenant
+from daimon.testing.factories import make_tenant
 from pydantic import SecretStr
 from slack_sdk.errors import SlackApiError
-from sqlalchemy import update
 from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -240,20 +240,24 @@ async def test_delete_open_pushes_confirm_modal_onto_stack(
     team_id = "T_DELETE_OPEN_01"
     user_id = "U_DELETE_OPEN_01"
     fernet_key = Fernet.generate_key().decode()
+    tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
+    if unreadable:
+        async with db_session_factory.begin() as db:
+            await make_tenant(db, platform="slack", workspace_id=" bad", id=tenant_id)
+
     await _seed_tenant_principal_and_bot_token(
         db_session_factory, team_id=team_id, user_id=user_id, fernet_key=fernet_key
     )
 
-    tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
     async with db_session_factory.begin() as db:
         principal = await find_platform_principal(
             db, tenant_id=tenant_id, platform="slack", external_id=user_id
         )
         assert principal is not None
         if unreadable:
-            await db.execute(
-                update(Tenant).where(Tenant.id == tenant_id).values(external_id=" bad")
-            )
+            stored = await get_tenant(db, tenant_id)
+            assert stored is not None
+            assert stored.external_id == " bad"
     runtime = _build_runtime(fernet_key, db_session_factory)
     runtime.settings.mcp_identity.doors = (
         DoorServer.model_validate(

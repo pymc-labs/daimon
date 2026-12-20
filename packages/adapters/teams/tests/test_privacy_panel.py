@@ -25,7 +25,6 @@ from daimon.adapters.teams.privacy_card import (
     post_delete_card,
 )
 from daimon.adapters.teams.privacy_panel import DELETE_PAUSED, DELETING, NAME_MISMATCH
-from daimon.core._models import PlatformPrincipal
 from daimon.core.config import DoorServer, MicrosoftAccountsSettings
 from daimon.core.errors import DaimonError, StoreError
 from daimon.core.ma import SessionDeletionReport
@@ -44,9 +43,9 @@ from daimon.core.purge import (
 from daimon.core.stores import accounts, erasure_work
 from daimon.core.stores import microsoft_user_tokens as microsoft_tokens
 from daimon.core.stores.identity import find_platform_principal, get_or_create_platform_principal
+from daimon.testing.factories import relink_platform_principal
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic, make_fake_ma_handler
 from pydantic import HttpUrl, SecretStr
-from sqlalchemy import update
 from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -537,16 +536,16 @@ async def test_teams_binding_changes_before_background_purge(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
-    target = await _account(sm, AAD_OBJECT_ID)
+    async with sm.begin() as session:
+        principal = await get_or_create_platform_principal(
+            session, tenant_id=TENANT, platform="teams", external_id=AAD_OBJECT_ID
+        )
+    target = principal.account_id
     current = await _account(sm, OTHER_AAD_OBJECT_ID)
 
     async def relink_before_purge(**kwargs):
         async with sm.begin() as writer:
-            await writer.execute(
-                update(PlatformPrincipal)
-                .where(PlatformPrincipal.account_id == target)
-                .values(account_id=current)
-            )
+            await relink_platform_principal(writer, principal=principal, account_id=current)
         return await purge_account(**kwargs)
 
     monkeypatch.setattr(panel_module, "purge_account", relink_before_purge)
@@ -564,6 +563,11 @@ async def test_teams_binding_changes_before_background_purge(
     async with sm() as session:
         assert await accounts.account_exists(session, account_id=target)
         assert await accounts.account_exists(session, account_id=current)
+        bound = await find_platform_principal(
+            session, tenant_id=TENANT, platform="teams", external_id=AAD_OBJECT_ID
+        )
+        assert bound is not None
+        assert (bound.id, bound.account_id) == (principal.id, current)
 
 
 @pytest.mark.parametrize(
