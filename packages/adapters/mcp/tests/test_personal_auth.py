@@ -126,19 +126,42 @@ def _claims(token: str):
 
 async def test_account_entrance_accepts_only_its_two_registered_personal_credentials(
     keys: AccountKeys,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     dedicated = await keys.mint_personal()
     cli = await keys.mint_cli()
     async with keys.sessions() as session:
         row = await store.get_mcp_token(session, jti=uuid.UUID(_claims(cli)["jti"]))
     assert row is not None, "the CLI issuer must register the bearer"
-    assert await keys.inspect(dedicated.token) == dedicated.facts, "dedicated account facts"
-    assert await keys.inspect(cli) == PersonalCliFacts(row, keys.now + timedelta(days=1)), (
+    dedicated_facts = await keys.inspect(dedicated.token)
+    cli_facts = await keys.inspect(cli)
+    assert dedicated_facts == dedicated.facts, "dedicated account facts"
+    assert isinstance(cli_facts, PersonalCliFacts), "ordinary CLI account facts"
+    assert cli_facts == PersonalCliFacts(row, keys.now + timedelta(days=1)), (
         "ordinary CLI facts should refer to the issued registration"
     )
+    bearers_are_hidden = dedicated.token not in repr(dedicated_facts) and cli not in repr(cli_facts)
+    assert bearers_are_hidden, "credential facts must omit both bearers"
+
+    clock = SimpleNamespace(get_running_loop=lambda: SimpleNamespace(time=lambda: 100.0))
+    monkeypatch.setattr(personal_auth, "asyncio", clock)
+    monkeypatch.setattr(mcp_auth, "asyncio", clock)
+    for token, facts, expires_at in (
+        (dedicated.token, dedicated.facts, dedicated.facts.expires_at),
+        (cli, cli_facts, cli_facts.signed_expiry),
+    ):
+        checked_at = expires_at - timedelta(seconds=1)
+        monkeypatch.setattr(
+            store.func, "clock_timestamp", lambda checked_at=checked_at: literal(checked_at)
+        )
+        async with keys.sessions.begin() as session:
+            deadline = await confirm_account_credential(
+                session, settings=keys.settings, token=token, expected=facts
+            )
+        assert deadline == 101.0, "a live key confirms with one second of authority"
 
 
-@pytest.mark.parametrize("failure", ["subject", "audience", "row"])
+@pytest.mark.parametrize("failure", ["subject", "audience", "row", "duplicate-kind"])
 async def test_account_entrance_never_falls_back_after_a_personal_failure(
     keys: AccountKeys, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
@@ -156,7 +179,12 @@ async def test_account_entrance_never_falls_back_after_a_personal_failure(
                 text("UPDATE mcp_tokens SET label = 'other' WHERE jti = :jti"),
                 {"jti": issued.facts.jti},
             )
-    candidate = pyjwt.encode(claims, _SECRET, algorithm="HS256")
+    if failure == "duplicate-kind":
+        candidate = pyjwt.PyJWS().encode(
+            b'{"kind":"personal_read","kind":"cli"}', _SECRET, algorithm="HS256"
+        )
+    else:
+        candidate = pyjwt.encode(claims, _SECRET, algorithm="HS256")
 
     async def unexpected_verification(_token):
         pytest.fail("a rejected dedicated key reached the ordinary verifier")
