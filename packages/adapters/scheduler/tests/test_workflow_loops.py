@@ -21,7 +21,7 @@ from daimon.core.workflows.preflight import Refusal
 from daimon.testing.factories import make_account, make_tenant
 from pydantic import BaseModel, JsonValue, PostgresDsn, SecretStr, ValidationError
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 NOW = datetime(2026, 11, 20, 12, tzinfo=UTC)
 NODES: dict[str, Any] = {
@@ -38,6 +38,7 @@ NODES: dict[str, Any] = {
 
 async def _started(
     db_session: AsyncSession,
+    db_committing_engine: AsyncEngine,
 ) -> tuple[async_sessionmaker[AsyncSession], Settings, uuid.UUID]:
     tenant = await make_tenant(db_session)
     owner = await make_account(db_session, tenant=tenant)
@@ -56,7 +57,7 @@ async def _started(
         published_by=owner.id,
     )
     await db_session.commit()
-    sm = async_sessionmaker(bind=db_session.bind, expire_on_commit=False)
+    sm = async_sessionmaker(bind=db_committing_engine, expire_on_commit=False)
     settings = Settings.model_validate(
         {
             "database": DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@localhost/d")),
@@ -71,8 +72,10 @@ async def _started(
     return sm, settings, run.id
 
 
-async def test_a_manual_run_finishes_through_the_loops(db_session: AsyncSession) -> None:
-    sm, settings, run_id = await _started(db_session)
+async def test_a_manual_run_finishes_through_the_loops(
+    db_session: AsyncSession, db_committing_engine: AsyncEngine
+) -> None:
+    sm, settings, run_id = await _started(db_session, db_committing_engine)
 
     async def agent(work: runs.StepWork) -> engine.Outcome:
         return engine.Succeeded({"n": 3})
@@ -91,8 +94,9 @@ async def test_a_manual_run_finishes_through_the_loops(db_session: AsyncSession)
 
 async def test_the_loops_stop_runs_without_spending_while_workflows_are_off(
     db_session: AsyncSession,
+    db_committing_engine: AsyncEngine,
 ) -> None:
-    sm, settings, run_id = await _started(db_session)
+    sm, settings, run_id = await _started(db_session, db_committing_engine)
     off = settings.model_copy(update={"features": {"workflows": "off"}})
     called: list[runs.StepWork] = []
 
@@ -128,8 +132,11 @@ class _Rows:
 
 async def _polling(
     db_session: AsyncSession,
+    db_committing_engine: AsyncEngine,
 ) -> tuple[async_sessionmaker[AsyncSession], Settings, uuid.UUID]:
-    sm, settings, run_id = await _started(db_session)  # a manual run to finish beside the polls
+    sm, settings, run_id = await _started(
+        db_session, db_committing_engine
+    )  # a manual run to finish beside the polls
     tenant = await make_tenant(db_session)
     owner = await make_account(db_session, tenant=tenant)
     await tenants.set_funding_mode(db_session, tenant_id=tenant.id, funding_mode="operator_funded")
@@ -157,8 +164,10 @@ async def _polling(
     return sm, on, run_id
 
 
-async def test_the_polls_loop_starts_a_run_for_a_new_row(db_session: AsyncSession) -> None:
-    sm, settings, _ = await _polling(db_session)
+async def test_the_polls_loop_starts_a_run_for_a_new_row(
+    db_session: AsyncSession, db_committing_engine: AsyncEngine
+) -> None:
+    sm, settings, _ = await _polling(db_session, db_committing_engine)
     client, now = _Rows(), [NOW]
     engine_ = WorkflowEngine(sm, settings, {}, owner="w1", clock=lambda: now[0], poll_client=client)
     await run_once(engine_)  # the baseline
@@ -174,8 +183,10 @@ async def test_the_polls_loop_starts_a_run_for_a_new_row(db_session: AsyncSessio
     assert client.calls == 2 and found == 1, "one new row starts one run, through start_run"
 
 
-async def test_a_crashing_poll_does_not_stop_the_other_loops(db_session: AsyncSession) -> None:
-    sm, settings, run_id = await _polling(db_session)
+async def test_a_crashing_poll_does_not_stop_the_other_loops(
+    db_session: AsyncSession, db_committing_engine: AsyncEngine
+) -> None:
+    sm, settings, run_id = await _polling(db_session, db_committing_engine)
 
     async def agent(work: runs.StepWork) -> engine.Outcome:
         return engine.Succeeded({"n": 3})
@@ -194,11 +205,12 @@ async def test_a_crashing_poll_does_not_stop_the_other_loops(db_session: AsyncSe
 
 async def test_a_run_whose_spec_no_longer_reads_is_left_and_the_others_go_on(
     db_session: AsyncSession,
+    db_committing_engine: AsyncEngine,
 ) -> None:
     """A version published by a later release (a field this server does not know) leaves its
     run for a scheduler that reads it; the loops go on and finish the other runs."""
-    sm, settings, broken = await _started(db_session)
-    _, _, healthy = await _started(db_session)
+    sm, settings, broken = await _started(db_session, db_committing_engine)
+    _, _, healthy = await _started(db_session, db_committing_engine)
     await db_session.execute(
         text(
             "UPDATE workflow_versions SET spec = (spec::jsonb || '{\"later\": true}')::json"
@@ -221,12 +233,15 @@ async def test_a_run_whose_spec_no_longer_reads_is_left_and_the_others_go_on(
 
 @pytest.mark.parametrize("error", [RuntimeError("executor bug"), LookupError("gone")])
 async def test_a_run_whose_item_raises_fails_alone_and_closes_its_asks(
-    db_session: AsyncSession, error: Exception, monkeypatch: pytest.MonkeyPatch
+    db_session: AsyncSession,
+    db_committing_engine: AsyncEngine,
+    error: Exception,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An error Daimon cannot get past fails that run (`engine_error`), closes its asks and
     leaves its ledger intact; a healthy run in the same tick still finishes."""
-    sm, settings, broken = await _started(db_session)
-    _, _, healthy = await _started(db_session)
+    sm, settings, broken = await _started(db_session, db_committing_engine)
+    _, _, healthy = await _started(db_session, db_committing_engine)
     async with sm.begin() as session:
         step = (await workflow_runs.list_steps(session, broken))[0]
         wait = await workflow_runs.open_wait(
@@ -269,10 +284,11 @@ async def test_a_run_whose_item_raises_fails_alone_and_closes_its_asks(
 
 async def test_a_workspace_at_its_cap_does_not_hold_up_another_workspaces_steps(
     db_session: AsyncSession,
+    db_committing_engine: AsyncEngine,
 ) -> None:
     """Workspace A has an agent step running at its cap and an older backlog than the
     steps loop reads at once; workspace B's later step is still claimed."""
-    sm, settings, first = await _started(db_session)
+    sm, settings, first = await _started(db_session, db_committing_engine)
     async with sm() as session:
         run = await workflow_runs.get_run(session, first)
     assert run is not None
@@ -283,7 +299,7 @@ async def test_a_workspace_at_its_cap_does_not_hold_up_another_workspaces_steps(
         more = await runs.start_run(sm, settings, tenant_id=run.tenant_id, start=start, now=NOW)
         assert not isinstance(more, Refusal), more
     later = NOW + timedelta(seconds=1)
-    _, _, other = await _started(db_session)
+    _, _, other = await _started(db_session, db_committing_engine)
     async with sm.begin() as session:
         await session.execute(
             text("UPDATE workflow_steps SET ready_at = :at WHERE run_id = :run"),
