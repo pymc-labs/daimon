@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from types import SimpleNamespace
 from typing import Any
@@ -17,7 +18,7 @@ from daimon.adapters.discord.privacy_panel.modal import DeleteConfirmModal
 from daimon.adapters.discord.privacy_panel.read import resolve_privacy_account
 from daimon.core.config import DoorServer
 from daimon.core.discord_card import component_text
-from daimon.core.errors import DaimonError
+from daimon.core.errors import DaimonError, StoreError
 from daimon.core.ma import SessionDeletionReport
 from daimon.core.purge import (
     AccountPurgeFailed,
@@ -32,6 +33,8 @@ from daimon.core.purge import (
 from daimon.core.stores import accounts, erasure_work
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from discord.ext import commands
+from sqlalchemy.exc import MultipleResultsFound
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from .conftest import GUILD_ID, TENANT_ID, USER_ID, _make_runtime
@@ -48,7 +51,7 @@ _ACCOUNT_ID = uuid.UUID(int=301)
 
 
 def _make_modal(
-    *, user_name: str = "carlos", account_id: uuid.UUID = _ACCOUNT_ID
+    *, user_name: str = "user-1", account_id: uuid.UUID = _ACCOUNT_ID
 ) -> DeleteConfirmModal:
     return DeleteConfirmModal(
         runtime=_make_runtime(),
@@ -133,16 +136,9 @@ def _make_purge_result(
 
 
 def test_modal_label_and_placeholder_both_show_expected_username() -> None:
-    """D-CONFIRM-01: label AND placeholder show the verbatim user_name."""
-    modal = _make_modal(user_name="carlos")
-    label = modal.name_in.label
-    assert label is not None and "carlos" in label, (
-        f"Modal TextInput label must show user_name 'carlos'; got {label!r}"
-    )
-    assert modal.name_in.placeholder == "carlos", (
-        "Modal TextInput placeholder must equal user_name 'carlos'; "
-        f"got {modal.name_in.placeholder!r}"
-    )
+    modal = _make_modal()
+    assert modal.name_in.label == "Type 'user-1' to confirm"
+    assert modal.name_in.placeholder == "user-1"
 
 
 @pytest.mark.parametrize(
@@ -508,38 +504,121 @@ async def test_on_submit_mismatch_does_not_emit_completion_log(
     )
 
 
+_GENERIC_READ_FAILURE = (
+    "Something went wrong on our side.\n\nTry again. If it keeps happening, tell an admin."
+)
+_OUTCOME_UNKNOWN = (
+    "I couldn't get the result of this deletion. "
+    "Please check with the person who runs this service before trying again."
+)
+
+
 @pytest.mark.parametrize(
-    ("error", "message"),
+    ("phase", "error", "message", "propagates"),
     [
         (
-            ErasureRecordingFailed,
+            "purge",
+            ErasureRecordingFailed(
+                "I couldn't save the deletion requests, so nothing was deleted. Please try again."
+            ),
             "I couldn't save the deletion requests, so nothing was deleted. Please try again.",
+            False,
         ),
         (
-            AccountPurgeUncertain,
+            "purge",
+            AccountPurgeUncertain(
+                "I couldn't confirm whether your account was deleted. Please check with the person who runs this service before trying again."
+            ),
             "I couldn't confirm whether your account was deleted. Please check with the person who runs this service before trying again.",
+            False,
         ),
         (
-            StalePurgeConfirmation,
+            "purge",
+            StalePurgeConfirmation(
+                "I couldn't verify that this is still your account. Nothing was deleted by this request. Open Privacy again."
+            ),
             "I couldn't verify that this is still your account. Nothing was deleted by this request. Open Privacy again.",
+            False,
         ),
         (
-            AccountPurgeFailed,
+            "purge",
+            AccountPurgeFailed(
+                "Deleting your account didn't finish, so nothing was deleted. Try again in a minute."
+            ),
             "Deleting your account didn't finish, so nothing was deleted. Try again in a minute.",
+            False,
+        ),
+        *(
+            pytest.param(
+                phase, error, _GENERIC_READ_FAILURE, False, id=f"{phase}-{type(error).__name__}"
+            )
+            for phase in ("tenant", "principal")
+            for error in (
+                ConnectionRefusedError("private database detail"),
+                PoolTimeoutError("private pool detail"),
+                StoreError("private store detail"),
+            )
+        ),
+        *(
+            pytest.param("principal", error, None, True, id=f"principal-{type(error).__name__}")
+            for error in (
+                RuntimeError("programming fault"),
+                MultipleResultsFound("programming fault"),
+                ExceptionGroup(
+                    "mixed", [ConnectionRefusedError("private detail"), RuntimeError("bug")]
+                ),
+                asyncio.CancelledError(),
+            )
+        ),
+        pytest.param(
+            "purge",
+            ConnectionRefusedError("private database detail"),
+            _OUTCOME_UNKNOWN,
+            True,
+            id="purge-raw",
         ),
     ],
 )
 async def test_delete_failure_uses_private_followup(
     monkeypatch: pytest.MonkeyPatch,
-    error: type[Exception],
-    message: str,
+    phase: str,
+    error: BaseException,
+    message: str | None,
+    propagates: bool,
 ) -> None:
     modal = _make_modal(user_name="user-1")
     modal.name_in = SimpleNamespace(value="user-1")
     monkeypatch.setattr(modal_module, "generate_request_id", lambda: "example-123456")
-    monkeypatch.setattr(modal_module, "purge_account", AsyncMock(side_effect=error(message)))
+    tenant = AsyncMock(return_value=TENANT_ID)
+    principal = AsyncMock(return_value=_ACCOUNT_ID)
+    purge = AsyncMock()
+    {"tenant": tenant, "principal": principal, "purge": purge}[phase].side_effect = error
+    monkeypatch.setattr(modal_module, "resolve_tenant_for_interaction", tenant)
+    monkeypatch.setattr(modal_module, "resolve_privacy_account", principal)
+    monkeypatch.setattr(modal_module, "purge_account", purge)
+    log = MagicMock()
+    monkeypatch.setattr(modal_module, "log", log)
     interaction = _make_interaction_with_response()
-    await modal.on_submit(interaction)
+    if propagates:
+        with pytest.raises(type(error)) as caught:
+            await modal.on_submit(interaction)
+        assert caught.value is error
+    else:
+        await modal.on_submit(interaction)
 
-    _assert_notice_sent(interaction.followup.send, f"{message}\n\n-# Ref 123456")
+    interaction.response.defer.assert_awaited_once_with()
+    tenant.assert_awaited_once()
+    if phase == "tenant":
+        principal.assert_not_awaited()
+    else:
+        principal.assert_awaited_once()
+    if phase == "purge":
+        purge.assert_awaited_once()
+    else:
+        purge.assert_not_awaited()
+    if message is None:
+        interaction.followup.send.assert_not_awaited()
+    else:
+        _assert_notice_sent(interaction.followup.send, f"{message}\n\n-# Ref 123456")
     interaction.edit_original_response.assert_not_awaited()
+    assert all(call.args[0] != "privacy.delete.completed" for call in log.info.call_args_list)

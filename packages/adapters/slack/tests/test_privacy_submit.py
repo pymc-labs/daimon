@@ -17,10 +17,13 @@ import uuid
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
+import anthropic
 import httpx
 import pytest
 import yarl
 from daimon.adapters.slack.privacy_panel import submit as submit_module
+from daimon.adapters.slack.privacy_panel import views
 from daimon.adapters.slack.privacy_panel.submit import (
     evaluate_delete_submission,
     run_purge_and_update,
@@ -28,11 +31,15 @@ from daimon.adapters.slack.privacy_panel.submit import (
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core._models import PlatformPrincipal
 from daimon.core.config import DoorServer
+from daimon.core.errors import DaimonError, StoreError
 from daimon.core.ma import SessionDeletionReport
 from daimon.core.purge import (
     AccountPurgeFailed,
+    AccountPurgeResult,
     AccountPurgeUncertain,
     ErasureRecordingFailed,
+    PurgeReport,
+    StalePurgeConfirmation,
     purge_account,
 )
 from daimon.core.stores import erasure_work
@@ -42,7 +49,10 @@ from daimon.testing.factories import make_account, make_platform_principal, make
 from daimon.testing.turn_fakes import deps_for
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from pydantic import SecretStr
+from slack_sdk.errors import SlackApiError
 from sqlalchemy import update
+from sqlalchemy.exc import MultipleResultsFound
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 
@@ -81,57 +91,165 @@ async def test_paused_background_handler_does_not_purge(
     )
 
 
+_GENERIC_READ_FAILURE = (
+    "Something went wrong on our side.\n\nTry again. If it keeps happening, tell an admin."
+)
+_STALE_FAILURE = "Could not verify your account — nothing was deleted. Please re-open `/privacy`."
+_OUTCOME_UNKNOWN = (
+    "I couldn't get the result of this deletion. "
+    "Please check with the person who runs this service before trying again."
+)
+
+
 @pytest.mark.parametrize(
-    ("error", "message"),
+    ("stage", "value", "message", "propagates"),
     [
         (
-            ErasureRecordingFailed,
+            "purge",
+            ErasureRecordingFailed(
+                "I couldn't save the deletion requests, so nothing was deleted. Please try again."
+            ),
             "I couldn't save the deletion requests, so nothing was deleted. Please try again.",
+            False,
         ),
         (
-            AccountPurgeUncertain,
+            "purge",
+            AccountPurgeUncertain(
+                "I couldn't confirm whether your account was deleted. Please check with the person who runs this service before trying again."
+            ),
             "I couldn't confirm whether your account was deleted. Please check with the person who runs this service before trying again.",
+            False,
         ),
         (
-            AccountPurgeFailed,
+            "purge",
+            AccountPurgeFailed(
+                "Deleting your account didn't finish, so nothing was deleted. Try again in a minute."
+            ),
             "Deleting your account didn't finish, so nothing was deleted. Try again in a minute.",
+            False,
+        ),
+        pytest.param("account", uuid.UUID(int=2), _STALE_FAILURE, False, id="preflight-mismatch"),
+        pytest.param("account", None, _STALE_FAILURE, False, id="preflight-absent"),
+        pytest.param(
+            "purge",
+            StalePurgeConfirmation(_STALE_FAILURE),
+            _STALE_FAILURE,
+            False,
+            id="locked-stale",
+        ),
+        *(
+            pytest.param(
+                "account", error, _GENERIC_READ_FAILURE, False, id=f"account-{type(error).__name__}"
+            )
+            for error in (
+                ConnectionRefusedError("private database detail"),
+                PoolTimeoutError("private pool detail"),
+                StoreError("private store detail"),
+            )
+        ),
+        *(
+            pytest.param(
+                "purge", error, _OUTCOME_UNKNOWN, False, id=f"purge-{type(error).__name__}"
+            )
+            for error in (
+                DaimonError("private diagnostic"),
+                StoreError("private diagnostic"),
+                anthropic.APIConnectionError(request=httpx.Request("GET", "https://example.test")),
+                SlackApiError("down", {"ok": False, "error": "ratelimited"}),
+            )
+        ),
+        *(
+            pytest.param("purge", error, _OUTCOME_UNKNOWN, True, id=f"purge-{type(error).__name__}")
+            for error in (
+                ConnectionRefusedError("private database detail"),
+                RuntimeError("programming fault"),
+                MultipleResultsFound("programming fault"),
+                ExceptionGroup(
+                    "mixed", [ConnectionRefusedError("private detail"), RuntimeError("bug")]
+                ),
+            )
+        ),
+        pytest.param("purge", asyncio.CancelledError(), None, True, id="purge-cancelled"),
+        pytest.param(
+            "receipt", aiohttp.ClientConnectionError("unavailable"), None, False, id="lost-receipt"
+        ),
+        pytest.param(
+            "pause", aiohttp.ClientConnectionError("unavailable"), None, False, id="lost-pause"
         ),
     ],
 )
 async def test_slack_deletion_outcome_replaces_deleting_view(
     monkeypatch: pytest.MonkeyPatch,
-    error: type[Exception],
-    message: str,
+    stage: str,
+    value: object,
+    message: str | None,
+    propagates: bool,
 ) -> None:
-    account_id = uuid.uuid4()
+    account_id = uuid.UUID(int=1)
     runtime = MagicMock()
     runtime.settings.mcp_identity.doors = ()
-    runtime.settings.privacy.delete_enabled = True
+    runtime.settings.privacy.delete_enabled = stage != "pause"
+    runtime.settings.slack = None
     session = MagicMock()
     session.__aenter__ = AsyncMock(return_value=session)
     session.__aexit__ = AsyncMock(return_value=None)
     runtime.sessionmaker = MagicMock(return_value=session)
     web_client = MagicMock()
     web_client.views_update = AsyncMock()
-    monkeypatch.setattr(
-        "daimon.adapters.slack.privacy_panel.submit.resolve_privacy_account",
-        AsyncMock(return_value=account_id),
-    )
-    monkeypatch.setattr(
-        "daimon.adapters.slack.privacy_panel.submit.purge_account",
-        AsyncMock(side_effect=error(message)),
-    )
-    await run_purge_and_update(
-        runtime,
-        web_client,
-        account_id=account_id,
-        tenant_id=uuid.uuid4(),
-        platform_user_id="U1",
-        view_id="V1",
-    )
-    view = web_client.views_update.await_args.kwargs["view"]
-    assert view["blocks"][0]["text"]["text"] == message
-    assert web_client.views_update.await_args.kwargs["view_id"] == "V1"
+    monkeypatch.setattr(views, "generate_request_id", lambda: "example-123456")
+    resolve = AsyncMock(return_value=account_id)
+    purge = AsyncMock(return_value=AccountPurgeResult(db=PurgeReport(accounts=1)))
+    monkeypatch.setattr(submit_module, "resolve_privacy_account", resolve)
+    monkeypatch.setattr(submit_module, "purge_account", purge)
+    if stage == "account":
+        if isinstance(value, Exception):
+            resolve.side_effect = value
+        else:
+            resolve.return_value = value
+    elif stage == "purge":
+        purge.side_effect = value
+    else:
+        web_client.views_update.side_effect = value
+
+    async def invoke() -> None:
+        await run_purge_and_update(
+            runtime,
+            web_client,
+            account_id=account_id,
+            tenant_id=uuid.UUID(int=3),
+            platform_user_id="U1",
+            view_id="V1",
+        )
+
+    if propagates:
+        with pytest.raises(type(value)) as caught:
+            await invoke()
+        assert caught.value is value
+    else:
+        await invoke()
+
+    assert resolve.await_count == int(stage != "pause")
+    assert purge.await_count == int(stage in ("purge", "receipt"))
+    if isinstance(value, asyncio.CancelledError):
+        web_client.views_update.assert_not_awaited()
+        return
+    web_client.views_update.assert_awaited_once()
+    (edit,) = web_client.views_update.await_args_list
+    assert edit.kwargs["view_id"] == "V1"
+    view = edit.kwargs["view"]
+    if message is not None:
+        assert view["blocks"][0]["text"]["text"] == message
+        assert view["blocks"][1]["type"] == "context"
+        assert view["blocks"][1]["elements"][0]["text"] == "Ref 123456"
+        assert view["close"]["text"] == "Close"
+        assert "submit" not in view
+    elif stage == "receipt":
+        assert view["title"]["text"] == "✅ Account deleted"
+    else:
+        assert view["blocks"][0]["text"]["text"] == (
+            "Deleting your account is paused during the event.\n\n"
+            "Ask the team running Daimon if you need it deleted now."
+        )
 
 
 # ---------------------------------------------------------------------------

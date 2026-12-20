@@ -11,10 +11,10 @@ from __future__ import annotations
 
 import uuid
 
+import anthropic
 import structlog
 from daimon.adapters.teams.card_actions import (
     FAILED,
-    PANEL_ERRORS,
     card_actor,
     edit_origin_card,
     guarded,
@@ -24,9 +24,11 @@ from daimon.adapters.teams.card_actions import (
 )
 from daimon.adapters.teams.commands import CommandContext
 from daimon.adapters.teams.identity import DENIED
+from daimon.adapters.teams.lifecycle import bound_request_id
 from daimon.adapters.teams.output_delivery import Spawn
 from daimon.adapters.teams.privacy_card import (
     CONFIRM_INPUT,
+    back,
     confirm_card,
     export_card,
     microsoft_disconnected_card,
@@ -36,15 +38,19 @@ from daimon.adapters.teams.privacy_card import (
 )
 from daimon.adapters.teams.runtime import TeamsRuntime
 from daimon.core.channel_backend import backend_refusal_causes
-from daimon.core.errors import StoreError
+from daimon.core.errors import DaimonError
 from daimon.core.monitoring import monitors_any
 from daimon.core.observability import capture_exception_with_scope
 from daimon.core.privacy import (
     DELETE_PAUSED,
+    DELETION_RESULT_UNAVAILABLE,
+    RECEIVER_PREVIEW_FAILED,
+    PrivacyReadFailed,
     account_other_providers,
     collect_purge_preview,
     deletion_scope,
     legal_links,
+    privacy_read,
 )
 from daimon.core.purge import (
     AccountPurgeFailed,
@@ -56,6 +62,7 @@ from daimon.core.purge import (
 )
 from daimon.core.stores import microsoft_user_tokens as microsoft_tokens
 from daimon.core.stores.identity import find_platform_principal
+from daimon.core.turn.notices import short_ref
 from microsoft_teams.api import AdaptiveCardInvokeActivity, AdaptiveCardInvokeResponse
 from microsoft_teams.apps import ActivityContext
 from microsoft_teams.cards import AdaptiveCard
@@ -65,6 +72,15 @@ log = structlog.get_logger()
 NAME_MISMATCH = "That doesn't match your name."
 STALE = "Could not verify your account, so nothing was deleted. Please send privacy again."
 DELETING = "⏳ Deleting… this may take a moment."
+
+
+def _deletion_failure(message: str, *, rid: str) -> AdaptiveCard:
+    return text_card(
+        "🔒 Privacy",
+        message,
+        f"Ref {short_ref(rid)}",
+        back=back(),
+    )
 
 
 class PrivacyPanel:
@@ -151,7 +167,7 @@ class PrivacyPanel:
             return replace_card(no_data_card(bot))
         if op == "confirm_delete" and str(data.get("account")) != str(account_id):
             log.warning("teams.privacy.account_mismatch", account_id=str(account_id))
-            return replace_card(text_card("🔒 Privacy", STALE))
+            return replace_card(_deletion_failure(STALE, rid=bound_request_id()))
         if op == "export":
             preview = await collect_purge_preview(
                 sm=self._runtime.sessionmaker, account_id=account_id
@@ -167,15 +183,23 @@ class PrivacyPanel:
                 self._runtime.sessionmaker, account_id=account_id
             )
             try:
-                scope = await deletion_scope(
-                    self._runtime.sessionmaker,
-                    account_id=account_id,
-                    doors=self._runtime.settings.mcp_identity.doors,
-                    display_name=bot,
-                    providers=providers,
+                with privacy_read(RECEIVER_PREVIEW_FAILED):
+                    scope = await deletion_scope(
+                        self._runtime.sessionmaker,
+                        account_id=account_id,
+                        doors=self._runtime.settings.mcp_identity.doors,
+                        display_name=bot,
+                        providers=providers,
+                    )
+            except PrivacyReadFailed as error:
+                rid = bound_request_id()
+                log.warning(
+                    "teams.privacy.preview_failed",
+                    rid=rid,
+                    phase="preview",
+                    error_type=type(error.__cause__).__name__,
                 )
-            except StoreError as error:
-                return replace_card(text_card("🔒 Privacy", str(error)))
+                return replace_card(_deletion_failure(str(error), rid=rid))
             return replace_card(
                 confirm_card(
                     preview,
@@ -201,7 +225,7 @@ class PrivacyPanel:
     ) -> None:
         """Purge, then edit the card to the outcome. Logs carry counts, never who."""
         if not self._runtime.settings.privacy.delete_enabled:
-            await edit_origin_card(ctx, text_card("🔒 Privacy", DELETE_PAUSED))
+            await edit_origin_card(ctx, text_card("🔒 Privacy", DELETE_PAUSED, back=back()))
             return
         try:
             runtime = self._runtime
@@ -223,16 +247,35 @@ class PrivacyPanel:
             )
             card = post_delete_card(result, bot=bot)
         except StalePurgeConfirmation:
-            card = text_card("🔒 Privacy", STALE)
+            card = _deletion_failure(STALE, rid=bound_request_id())
         except (AccountPurgeFailed, ErasureRecordingFailed, AccountPurgeUncertain) as exc:
-            card = text_card("🔒 Privacy", str(exc))
-        except PANEL_ERRORS as exc:
+            rid = bound_request_id()
+            log.warning(
+                "teams.privacy.purge_refused",
+                rid=rid,
+                phase="purge",
+                error_type=type(exc).__name__,
+            )
+            card = _deletion_failure(str(exc), rid=rid)
+        except (DaimonError, anthropic.APIError) as exc:
+            rid = bound_request_id()
             log.error(
                 "teams.privacy.purge_failed",
+                rid=rid,
+                phase="purge",
+                error_type=type(exc).__name__,
                 causes=backend_refusal_causes(exc),
-                account_id=str(account_id),
                 exc_info=exc,
             )
             capture_exception_with_scope(exc)
-            card = text_card("🔒 Privacy", FAILED)
+            card = _deletion_failure(DELETION_RESULT_UNAVAILABLE, rid=rid)
+        except Exception:
+            await edit_origin_card(
+                ctx,
+                _deletion_failure(
+                    DELETION_RESULT_UNAVAILABLE,
+                    rid=bound_request_id(),
+                ),
+            )
+            raise
         await edit_origin_card(ctx, card)

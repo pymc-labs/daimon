@@ -273,6 +273,19 @@ class AccountPurgeResult(BaseModel):
     )
     receiver_cleanup_queued: bool = False
 
+    def personal_memory_warning(self, display_name: str) -> str | None:
+        return None
+
+
+class AccountPurgeWithPendingMemory(AccountPurgeResult):
+    """Local deletion committed, but personal-memory cleanup was not confirmed."""
+
+    def personal_memory_warning(self, display_name: str) -> str:
+        return (
+            "We could not confirm deletion of all your personal memories "
+            f"from Anthropic. Ask the person who runs {display_name} to check."
+        )
+
 
 @dataclass(frozen=True)
 class ChatConfirmation:
@@ -809,6 +822,7 @@ async def purge_account(
     # a failure in one tenant does not skip the remaining tenants. With no
     # Anthropic key the work item stays queued for an install that adds one.
     sessions = SessionDeletionReport()
+    result_type: type[AccountPurgeResult] = AccountPurgeResult
     if anthropic is not None and anthropic_configured(anthropic):
         try:
             sessions = await retry_account_session_delete(
@@ -823,14 +837,14 @@ async def purge_account(
             if not await delete_personal_memory_stores_for_account(
                 anthropic, sm, account_id=account_id
             ):
-                sessions = replace(sessions, upstream_error=True)
+                result_type = AccountPurgeWithPendingMemory
         except Exception as error:
             log.warning(
                 "purge.provider_cleanup_failed", phase="memory", error_type=type(error).__name__
             )
-            sessions = replace(sessions, upstream_error=True)
+            result_type = AccountPurgeWithPendingMemory
 
-    return AccountPurgeResult(
+    return result_type(
         db=db_report,
         sessions=sessions,
         mux_retained=mux_retained,

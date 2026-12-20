@@ -45,6 +45,7 @@ from daimon.core.config import DoorServer, Settings, valid_door_workspace
 from daimon.core.credential_requests import mint_request_token
 from daimon.core.erasure_queue import sweep_erasure
 from daimon.core.errors import StoreError
+from daimon.core.ma import SessionDeletionReport
 from daimon.core.privacy import collect_purge_preview, held_lines
 from daimon.core.purge import (
     AccountPurgeResult,
@@ -546,20 +547,40 @@ async def test_purge_commit_failure_reports_the_correct_outcome(
         )
 
 
-@pytest.mark.parametrize("failure", ["sessions", "memory"])
+_PERSONAL_MEMORY_WARNING = (
+    "We could not confirm deletion of all your personal memories "
+    "from Anthropic. Ask the person who runs research-bot to check."
+)
+
+
+@pytest.mark.parametrize(
+    ("failure", "session_report", "memory_warning"),
+    [
+        ("clean", SessionDeletionReport(deleted=2), None),
+        ("sessions", SessionDeletionReport(upstream_error=True), None),
+        ("memory-exception", SessionDeletionReport(deleted=2), _PERSONAL_MEMORY_WARNING),
+        ("memory-false", SessionDeletionReport(deleted=2), _PERSONAL_MEMORY_WARNING),
+        ("both", SessionDeletionReport(upstream_error=True), _PERSONAL_MEMORY_WARNING),
+    ],
+)
 async def test_purge_post_commit_failure_keeps_receiver_receipt(
     db_clean: None,
     db_committing_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
+    session_report: SessionDeletionReport,
+    memory_warning: str | None,
 ) -> None:
     sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     async with sm.begin() as session:
         tenant = await make_tenant(session, workspace_id="1")
         account = await make_account(session, id=uuid.UUID(int=1), tenant=tenant)
-    sessions = AsyncMock(return_value=purge_module.SessionDeletionReport(deleted=2))
-    memory = AsyncMock(return_value=True)
-    (sessions if failure == "sessions" else memory).side_effect = OSError("unavailable")
+    sessions = AsyncMock(return_value=SessionDeletionReport(deleted=2))
+    memory = AsyncMock(return_value=failure != "memory-false")
+    if failure in ("sessions", "both"):
+        sessions.side_effect = OSError("unavailable")
+    if failure in ("memory-exception", "both"):
+        memory.side_effect = OSError("unavailable")
     monkeypatch.setattr(purge_module, "anthropic_configured", lambda _: True)
     monkeypatch.setattr(purge_module, "retry_account_session_delete", sessions)
     monkeypatch.setattr(purge_module, "delete_personal_memory_stores_for_account", memory)
@@ -567,8 +588,15 @@ async def test_purge_post_commit_failure_keeps_receiver_receipt(
         sm=sm, account_id=account.id, doors=(_receiver(),), confirmation=None, anthropic=object()
     )
     assert result.db.accounts == 1
-    assert result.sessions.upstream_error is True
-    assert result.sessions.deleted == (0 if failure == "sessions" else 2)
+    assert result.sessions == session_report
+    assert result.personal_memory_warning("research-bot") == memory_warning
+    assert set(type(result).model_fields) == {
+        "db",
+        "sessions",
+        "mux_retained",
+        "receiver_cleanup_queued",
+    }
+    assert set(result.model_dump()) == set(AccountPurgeResult.model_fields)
     assert result.receiver_cleanup_queued is True
     async with sm() as session:
         assert await session.get(Account, account.id) is None
@@ -2809,7 +2837,8 @@ async def test_account_erasure_deletes_the_persons_own_memory_stores_and_retries
     )
 
     assert first.db.accounts == 1
-    assert first.sessions.upstream_error is True, "an undeleted store keeps the erasure open"
+    assert first.sessions == SessionDeletionReport()
+    assert first.personal_memory_warning("research-bot") == _PERSONAL_MEMORY_WARNING
     async with db_session_factory() as session:
         assert (
             await get_personal_memory_store_id(

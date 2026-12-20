@@ -21,9 +21,9 @@ from daimon.adapters.discord.privacy_panel.embeds import build_post_delete_conta
 from daimon.adapters.discord.privacy_panel.read import resolve_privacy_account
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.channel_backend import backend_refusal_causes
-from daimon.core.errors import DaimonError
+from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.privacy import DELETE_PAUSED
+from daimon.core.privacy import DELETE_PAUSED, DELETION_RESULT_UNAVAILABLE, privacy_read
 from daimon.core.purge import (
     AccountPurgeFailed,
     AccountPurgeUncertain,
@@ -104,25 +104,42 @@ class DeleteConfirmModal(discord.ui.Modal, title="Confirm delete"):
 
         await interaction.response.defer()
         try:
-            tenant_id = await resolve_tenant_for_interaction(interaction.client, interaction)
-            if tenant_id != self.tenant_id:
-                raise StalePurgeConfirmation(_STALE)
-            platform_user_id = str(interaction.user.id)
-            async with self.runtime.sessionmaker() as session:
-                resolved_account = await resolve_privacy_account(
-                    session, tenant_id=self.tenant_id, platform_user_id=platform_user_id
+            with privacy_read():
+                tenant_id = await resolve_tenant_for_interaction(interaction.client, interaction)
+                if tenant_id != self.tenant_id:
+                    raise StalePurgeConfirmation(_STALE)
+                platform_user_id = str(interaction.user.id)
+                async with self.runtime.sessionmaker() as session:
+                    resolved_account = await resolve_privacy_account(
+                        session,
+                        tenant_id=self.tenant_id,
+                        platform_user_id=platform_user_id,
+                    )
+                if resolved_account != self.account_id:
+                    raise StalePurgeConfirmation(_STALE)
+            try:
+                result = await purge_account(
+                    sm=self.runtime.sessionmaker,
+                    account_id=self.account_id,
+                    doors=self.runtime.settings.mcp_identity.doors,
+                    confirmation=ChatConfirmation(self.tenant_id, "discord", platform_user_id),
+                    anthropic=self.runtime.anthropic,
+                    legacy_anthropic=self.runtime.turn_deps.legacy_anthropic,
+                    openai_project=self.runtime.turn_deps.openai_project,
                 )
-            if resolved_account != self.account_id:
-                raise StalePurgeConfirmation(_STALE)
-            result = await purge_account(
-                sm=self.runtime.sessionmaker,
-                account_id=self.account_id,
-                doors=self.runtime.settings.mcp_identity.doors,
-                confirmation=ChatConfirmation(self.tenant_id, "discord", platform_user_id),
-                anthropic=self.runtime.anthropic,
-                legacy_anthropic=self.runtime.turn_deps.legacy_anthropic,
-                openai_project=self.runtime.turn_deps.openai_project,
-            )
+            except (DaimonError, anthropic.APIError):
+                raise
+            except Exception:
+                await interaction.followup.send(
+                    view=notice_card(
+                        render_error(
+                            UserFacingError(DELETION_RESULT_UNAVAILABLE),
+                            request_id=rid,
+                        )
+                    ),
+                    ephemeral=True,
+                )
+                raise
         except (
             AccountPurgeFailed,
             ErasureRecordingFailed,

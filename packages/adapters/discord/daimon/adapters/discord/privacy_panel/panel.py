@@ -10,14 +10,17 @@ import uuid
 
 from daimon.adapters.discord import layout
 from daimon.adapters.discord.card import notice_card
+from daimon.adapters.discord.errors import generate_request_id, render_error
 from daimon.adapters.discord.runtime import DiscordRuntime
-from daimon.core.errors import StoreError
 from daimon.core.privacy import (
     DELETE_PAUSED,
     PRIVACY_TITLE,
+    RECEIVER_PREVIEW_FAILED,
+    PrivacyReadFailed,
     deletion_scope,
     legal_links,
     privacy_lines,
+    privacy_read,
 )
 
 import discord
@@ -135,20 +138,26 @@ class PrivacyPanelView(discord.ui.LayoutView):
         from daimon.adapters.discord.privacy_panel.cascade import CascadePreviewView
         from daimon.adapters.discord.privacy_panel.read import load_purge_preview
 
-        preview = await load_purge_preview(
-            session_factory=self.runtime.sessionmaker,
-            account_id=self.account_id,
-        )
+        await interaction.response.defer()
         try:
-            scope = await deletion_scope(
-                self.runtime.sessionmaker,
-                account_id=self.account_id,
-                doors=self.runtime.settings.mcp_identity.doors,
-                display_name=self._bot_display_name,
-                providers=self.providers,
+            with privacy_read():
+                preview = await load_purge_preview(
+                    session_factory=self.runtime.sessionmaker,
+                    account_id=self.account_id,
+                )
+            with privacy_read(RECEIVER_PREVIEW_FAILED):
+                scope = await deletion_scope(
+                    self.runtime.sessionmaker,
+                    account_id=self.account_id,
+                    doors=self.runtime.settings.mcp_identity.doors,
+                    display_name=self._bot_display_name,
+                    providers=self.providers,
+                )
+        except PrivacyReadFailed as error:
+            await interaction.followup.send(
+                view=notice_card(render_error(error, request_id=generate_request_id())),
+                ephemeral=True,
             )
-        except StoreError as error:
-            await interaction.response.send_message(view=notice_card(str(error)), ephemeral=True)
             return
         cascade_view = CascadePreviewView(
             runtime=self.runtime,
@@ -161,7 +170,7 @@ class PrivacyPanelView(discord.ui.LayoutView):
             monitored=self.monitored,
             providers=self.providers,
         )
-        await interaction.response.edit_message(
+        await interaction.edit_original_response(
             view=cascade_view,
             allowed_mentions=discord.AllowedMentions.none(),
         )

@@ -24,14 +24,15 @@ scope and erases those rows.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import fields
 from typing import TYPE_CHECKING, Final, NamedTuple
 
 from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.erasure import ERASABLE, subject_of
-from daimon.core.errors import StoreError
+from daimon.core.errors import StoreError, UserFacingError
 from daimon.core.stores import accounts as accounts_store
 from daimon.core.stores import erasure_capture, erasure_work
 from daimon.core.stores import github_links as github_links_store
@@ -396,6 +397,34 @@ RECEIVER_DELETE_RECEIPT: Final[str] = (
 )
 
 
+PRIVACY_READ_FAILED: Final[str] = (
+    "Something went wrong on our side.\n\nTry again. If it keeps happening, tell an admin."
+)
+
+RECEIVER_PREVIEW_FAILED: Final[str] = (
+    "I couldn't check which connected servers would receive deletion requests. Please try again."
+)
+
+DELETION_RESULT_UNAVAILABLE: Final[str] = (
+    "I couldn't get the result of this deletion. "
+    "Please check with the person who runs this service before trying again."
+)
+
+
+class PrivacyReadFailed(UserFacingError):
+    """An account-deletion read failed before a deletion decision."""
+
+
+@contextmanager
+def privacy_read(message: str = PRIVACY_READ_FAILED) -> Iterator[None]:
+    try:
+        yield
+    except Exception as error:
+        if not isinstance(error, StoreError) and not is_database_io_failure(error):
+            raise
+        raise PrivacyReadFailed(message) from error
+
+
 async def deletion_scope(
     sm: async_sessionmaker[AsyncSession],
     *,
@@ -418,10 +447,7 @@ async def deletion_scope(
     except Exception as error:
         if not isinstance(error, (StoreError, ValueError)) and not is_database_io_failure(error):
             raise
-        raise StoreError(
-            "I couldn't check which connected servers would receive deletion requests. "
-            "Please try again."
-        ) from error
+        raise StoreError(RECEIVER_PREVIEW_FAILED) from error
     return (*scope, RECEIVER_DELETE_SCOPE) if preserved or any(routes.values()) else scope
 
 

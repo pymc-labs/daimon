@@ -148,11 +148,14 @@ def post_delete_card(result: AccountPurgeResult, *, bot: str) -> AdaptiveCard:
         noun = "chat transcript" if sessions.failed == 1 else "chat transcripts"
         lines.append(f"We could not delete {sessions.failed} {noun} from Anthropic.")
         lines.append(f"You do not need to retry while {bot} keeps trying.")
+    memory_warning = result.personal_memory_warning(bot)
+    if memory_warning is not None:
+        lines.append(memory_warning)
     if result.receiver_cleanup_queued:
         lines.append(RECEIVER_DELETE_RECEIPT)
     return text_card(
         "⚠ Deletion incomplete"
-        if sessions.failed > 0 or sessions.upstream_error
+        if sessions.failed > 0 or sessions.upstream_error or memory_warning is not None
         else "✅ Account deleted",
         (
             f"Your {bot} account was deleted, but chat transcript deletion is incomplete."

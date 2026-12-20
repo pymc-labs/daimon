@@ -47,6 +47,9 @@ def build_post_delete_container(
         noun = "chat transcript" if count == 1 else "chat transcripts"
         rows.append(f"-# We could not delete {count} {noun} from Anthropic.")
         rows.append(f"-# You do not need to retry while {bot_display_name} keeps trying.")
+    memory_warning = result.personal_memory_warning(bot_display_name)
+    if memory_warning is not None:
+        rows.append(f"-# {memory_warning}")
     if result.receiver_cleanup_queued:
         rows.append(f"-# {RECEIVER_DELETE_RECEIPT}")
     # Carve-out disclosures — always shown (same three as cascade-preview).
@@ -67,7 +70,7 @@ def build_post_delete_container(
             "but chat transcript deletion is incomplete."
         )
     else:
-        title = "✅ Account deleted"
+        title = "⚠ Deletion incomplete" if memory_warning is not None else "✅ Account deleted"
         subtext = (
             f"Your {bot_display_name} account has been deleted.\n"
             f"-# You can start again by using {bot_display_name}."

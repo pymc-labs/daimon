@@ -12,14 +12,18 @@ then views.update either way):
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
+import uuid
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
 import yarl
 from cryptography.fernet import Fernet
+from daimon.adapters.slack.privacy_panel import actions, views
 from daimon.adapters.slack.privacy_panel.actions import (
     handle_privacy_block_action,
     handle_privacy_command,
@@ -28,13 +32,18 @@ from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core._models import Tenant
 from daimon.core.config import DoorServer
 from daimon.core.defaults.provisioning import provision_tenant
+from daimon.core.errors import StoreError
 from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.privacy import PurgePreview, PurgePreviewRow
 from daimon.core.stores.identity import find_platform_principal, get_or_create_platform_principal
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.core.stores.slack_user_tokens import get_slack_user_token, upsert_slack_user_token
 from pydantic import SecretStr
+from slack_sdk.errors import SlackApiError
 from sqlalchemy import update
+from sqlalchemy.exc import MultipleResultsFound
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .harness import build_slack_runtime
@@ -188,11 +197,41 @@ async def test_disconnect_result_offers_reconnect_link_when_mintable(
     )
 
 
-@pytest.mark.parametrize("unreadable", [False, True])
+_GENERIC_READ_FAILURE = (
+    "Something went wrong on our side.\n\nTry again. If it keeps happening, tell an admin."
+)
+_SCOPE_FAILURE = (
+    "I couldn't check which connected servers would receive deletion requests. Please try again."
+)
+_STALE_FAILURE = "Could not verify your account — nothing was deleted. Please re-open `/privacy`."
+
+
+def _assert_delete_failure(view: dict[str, Any], message: str) -> None:
+    assert view["blocks"][0]["text"]["text"] == message
+    assert [block for block in view["blocks"] if block["type"] == "context"] == [
+        {"type": "context", "elements": [{"type": "mrkdwn", "text": "Ref 123456"}]}
+    ]
+    assert view["close"]["text"] == "Close"
+    assert "submit" not in view
+    assert "private_metadata" not in view
+
+
+@pytest.mark.parametrize(
+    ("read", "unreadable"),
+    [
+        ("resolve_privacy_account", False),
+        ("load_purge_preview", False),
+        ("account_other_providers", False),
+        ("deletion_scope", False),
+        (None, True),
+    ],
+)
 async def test_delete_open_pushes_confirm_modal_onto_stack(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    read: str | None,
     unreadable: bool,
 ) -> None:
     """Delete… is clicked inside the open privacy modal, so the confirm modal
@@ -232,39 +271,255 @@ async def test_delete_open_pushes_confirm_modal_onto_stack(
         team_id=team_id, user_id=user_id, action_id="privacy_delete_open"
     )
 
-    await handle_privacy_block_action(runtime, payload)
-
+    monkeypatch.setattr(views, "generate_request_id", lambda: "example-123456")
     push_key = ("POST", yarl.URL("https://slack.com/api/views.push"))
     open_key = ("POST", yarl.URL("https://slack.com/api/views.open"))
-    push_calls = fake_slack_web_client.mock.requests.get(push_key)
-    assert push_calls, "confirm modal must be stacked via views.push"
-    assert open_key not in fake_slack_web_client.mock.requests, (
-        "views.open from a modal trigger silently renders nothing — must not be used"
-    )
-    body: dict[str, Any] = push_calls[0].kwargs["json"]
-    if unreadable:
-        assert body["view"]["blocks"][0]["text"]["text"] == (
-            "I couldn't check which connected servers would receive deletion requests. Please try again."
-        )
-        assert "submit" not in body["view"]
-        return
-    assert body["view"]["callback_id"] == "privacy_delete", (
-        "pushed view must be the delete confirmation modal"
-    )
+    update_key = ("POST", yarl.URL("https://slack.com/api/views.update"))
+    requests = fake_slack_web_client.mock.requests
+    if read is None:
+        await handle_privacy_block_action(runtime, payload)
+    else:
+        original = getattr(actions, read)
+        entered, release = asyncio.Event(), asyncio.Event()
 
-    assert json.loads(body["view"]["private_metadata"]) == {
+        async def hold_read(*args: Any, **kwargs: Any) -> Any:
+            entered.set()
+            await release.wait()
+            return await original(*args, **kwargs)
+
+        with monkeypatch.context() as inject:
+            inject.setattr(actions, read, hold_read)
+            task = asyncio.create_task(handle_privacy_block_action(runtime, payload))
+            observer = asyncio.create_task(entered.wait())
+            try:
+                done, _ = await asyncio.wait({task, observer}, return_when=asyncio.FIRST_COMPLETED)
+                if task in done:
+                    await task
+                    pytest.fail("handler finished before the protected read")
+                assert entered.is_set()
+                assert len(requests.get(push_key, ())) == 1
+                assert not requests.get(open_key)
+                assert not requests.get(update_key)
+                loading = requests[push_key][0].kwargs["json"]
+                assert loading["trigger_id"] == "TRIGGER_TEST"
+                assert loading["view"]["blocks"][0]["text"]["text"] == "Loading…"
+                assert "submit" not in loading["view"]
+            finally:
+                release.set()
+                observer.cancel()
+                await asyncio.gather(observer, return_exceptions=True)
+                await task
+
+    assert not requests.get(open_key)
+    assert len(requests.get(push_key, ())) == 1
+    assert len(requests.get(update_key, ())) == 1
+    body = requests[update_key][0].kwargs["json"]
+    assert body["view_id"] == "V_TEST"
+    view = body["view"]
+    if unreadable:
+        _assert_delete_failure(view, _SCOPE_FAILURE)
+        return
+    assert view["callback_id"] == "privacy_delete"
+    assert view["submit"]["text"] == "Delete"
+    assert any(
+        block["block_id"] == "confirm_name_block"
+        for block in view["blocks"]
+        if block["type"] == "input"
+    )
+    assert json.loads(view["private_metadata"]) == {
         "account_id": str(principal.account_id),
         "user_name": "tester",
         "view_id": "V_PRIVACY_MAIN",
     }
     assert (
-        body["view"]["blocks"][0]["text"]["text"].count(
+        view["blocks"][0]["text"]["text"].count(
             "Connected servers may also have records about your account, such as sign-ins, links "
             "and search receipts. Deletion requests to those servers may finish later. "
             "Copied messages and files follow their original sources."
         )
         == 1
     )
+
+    # Closing the child is client-side. A retry uses the parent and a new trigger.
+    await handle_privacy_block_action(runtime, payload | {"trigger_id": "TRIGGER_RETRY"})
+    assert len(requests[push_key]) == len(requests[update_key]) == 2
+    assert requests[push_key][1].kwargs["json"]["trigger_id"] == "TRIGGER_RETRY"
+    assert requests[update_key][1].kwargs["json"]["view_id"] == "V_TEST"
+    assert requests[update_key][1].kwargs["json"]["view"]["callback_id"] == "privacy_delete"
+
+
+@pytest.mark.parametrize(
+    ("stage", "value", "message"),
+    [
+        pytest.param("paused", None, None, id="paused"),
+        pytest.param("token", None, None, id="no-token"),
+        pytest.param(
+            "push",
+            SlackApiError("down", {"ok": False, "error": "ratelimited"}),
+            None,
+            id="push-api",
+        ),
+        pytest.param(
+            "push", aiohttp.ClientConnectionError("unavailable"), None, id="push-transport"
+        ),
+        pytest.param("child", {}, None, id="missing-child"),
+        pytest.param("child", {"view": {"id": "V_PRIVACY_MAIN"}}, None, id="parent-as-child"),
+        pytest.param("account", None, _STALE_FAILURE, id="no-account"),
+        *(
+            pytest.param(
+                "account", error, _GENERIC_READ_FAILURE, id=f"account-{type(error).__name__}"
+            )
+            for error in (
+                ConnectionRefusedError("private database detail"),
+                PoolTimeoutError("private pool detail"),
+                StoreError("private store detail"),
+                RuntimeError("programming fault"),
+                MultipleResultsFound("programming fault"),
+                ExceptionGroup(
+                    "mixed", [ConnectionRefusedError("private detail"), RuntimeError("bug")]
+                ),
+            )
+        ),
+        pytest.param("account", asyncio.CancelledError(), None, id="account-cancelled"),
+        pytest.param(
+            "counts",
+            ConnectionRefusedError("private database detail"),
+            _GENERIC_READ_FAILURE,
+            id="counts",
+        ),
+        pytest.param(
+            "providers",
+            PoolTimeoutError("private pool detail"),
+            _GENERIC_READ_FAILURE,
+            id="providers",
+        ),
+        pytest.param(
+            "scope",
+            ConnectionRefusedError("private database detail"),
+            _SCOPE_FAILURE,
+            id="scope-connection",
+        ),
+        pytest.param("scope", StoreError("private store detail"), _SCOPE_FAILURE, id="scope-store"),
+        pytest.param(
+            "update",
+            SlackApiError("down", {"ok": False, "error": "ratelimited"}),
+            None,
+            id="update-api",
+        ),
+        pytest.param(
+            "update", aiohttp.ClientConnectionError("unavailable"), None, id="update-transport"
+        ),
+    ],
+)
+async def test_delete_open_finishes_only_the_pushed_view(
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    value: object,
+    message: str | None,
+) -> None:
+    runtime = MagicMock()
+    runtime.settings.privacy.delete_enabled = stage != "paused"
+    runtime.settings.slack = None
+    runtime.settings.mcp_identity.doors = ()
+    session = MagicMock()
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=None)
+    runtime.sessionmaker = MagicMock(return_value=session)
+    client = MagicMock()
+    client.views_push = AsyncMock(return_value={"view": {"id": "V_CHILD"}})
+    client.views_update = AsyncMock()
+    client.views_open = AsyncMock()
+    client.chat_postEphemeral = AsyncMock()
+    monkeypatch.setattr(
+        actions, "resolve_web_client", AsyncMock(return_value=None if stage == "token" else client)
+    )
+    monkeypatch.setattr(views, "generate_request_id", lambda: "example-123456")
+    empty = PurgePreviewRow(count=0, example=None)
+    preview = PurgePreview(
+        linked_principals=empty,
+        principal_links=empty,
+        routines=empty,
+        user_configs=empty,
+        account=PurgePreviewRow(count=1, example=None),
+        user_skills=empty,
+        github_user_links=empty,
+        mcp_tokens=empty,
+        slack_user_tokens=empty,
+        slack_turn_contexts=empty,
+        credential_requests=empty,
+        wizard_sessions=empty,
+        message_feedback=empty,
+        support_escalations=empty,
+    )
+    reads = {
+        "account": AsyncMock(return_value=uuid.UUID(int=1)),
+        "counts": AsyncMock(return_value=preview),
+        "providers": AsyncMock(return_value=()),
+        "scope": AsyncMock(return_value=("Connected server records may take longer.",)),
+    }
+    for name, read in zip(
+        (
+            "resolve_privacy_account",
+            "load_purge_preview",
+            "account_other_providers",
+            "deletion_scope",
+        ),
+        reads.values(),
+        strict=True,
+    ):
+        monkeypatch.setattr(actions, name, read)
+    if stage == "push":
+        client.views_push.side_effect = value
+    elif stage == "child":
+        client.views_push.return_value = value
+    elif stage == "update":
+        client.views_update.side_effect = value
+    elif stage in reads:
+        if isinstance(value, BaseException):
+            reads[stage].side_effect = value
+        else:
+            reads[stage].return_value = value
+
+    payload = _modal_action_payload(
+        team_id="T_TEST", user_id="U_TEST", action_id="privacy_delete_open"
+    )
+    if isinstance(
+        value, (RuntimeError, MultipleResultsFound, ExceptionGroup, asyncio.CancelledError)
+    ):
+        with pytest.raises(type(value)) as caught:
+            await handle_privacy_block_action(runtime, payload)
+        assert caught.value is value
+    else:
+        await handle_privacy_block_action(runtime, payload)
+
+    client.views_open.assert_not_awaited()
+    client.chat_postEphemeral.assert_not_awaited()
+    if stage == "token":
+        client.views_push.assert_not_awaited()
+    else:
+        client.views_push.assert_awaited_once()
+        loading = client.views_push.await_args.kwargs["view"]
+        assert loading["blocks"][0]["text"]["text"] == (
+            "Deleting your account is paused during the event.\n\n"
+            "Ask the team running Daimon if you need it deleted now."
+            if stage == "paused"
+            else "Loading…"
+        )
+        assert "submit" not in loading
+
+    if stage in ("paused", "token", "push", "child"):
+        assert not any(read.await_count for read in reads.values())
+        client.views_update.assert_not_awaited()
+        return
+    reached = list(reads) if stage == "update" else list(reads)[: list(reads).index(stage) + 1]
+    assert [name for name, read in reads.items() if read.await_count] == reached
+    if isinstance(value, asyncio.CancelledError):
+        client.views_update.assert_not_awaited()
+        return
+    client.views_update.assert_awaited_once()
+    assert client.views_update.await_args.kwargs["view_id"] == "V_CHILD"
+    if message is not None:
+        _assert_delete_failure(client.views_update.await_args.kwargs["view"], message)
 
 
 async def test_export_pushes_summary_modal_not_ephemeral(

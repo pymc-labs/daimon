@@ -13,6 +13,7 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from daimon.adapters.slack import app as app_module
 from daimon.adapters.slack.admin import SlackRequester
 from daimon.adapters.slack.requester_org import decide_requester_org
 from daimon.core.turn_hold import RequesterOrg
@@ -137,29 +138,90 @@ def _submission(callback_id: str, *, user_team: str | None) -> SocketModeRequest
     )
 
 
-@pytest.mark.parametrize(("verdict", "allowed"), _VERDICTS)
+@pytest.mark.parametrize(
+    ("form", "verdict", "allowed", "unavailable"),
+    [
+        *(
+            pytest.param(form, *case.values, False, id=f"{form}-{case.id}")
+            for form in ("routines", "wrong-name", "matching-name", "paused")
+            for case in _VERDICTS
+        ),
+        pytest.param("wrong-name", None, False, True, id="unavailable"),
+    ],
+)
 async def test_a_submission_that_does_not_prove_membership_is_checked_before_it_runs(
-    verdict: SlackRequester | None, allowed: bool
+    verdict: SlackRequester | None,
+    allowed: bool,
+    form: str,
+    unavailable: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     app = _make_app()
     app._workspace_names[_HOST] = _HOST_NAME  # pyright: ignore[reportPrivateUsage]
     socket = _FakeSocketClient()
+    client = _slack_client()
+    client.views_update = AsyncMock()
+    app.runtime.settings.privacy.delete_enabled = form != "paused"
+    if unavailable:
+        monkeypatch.setattr(app, "_host_check", AsyncMock(return_value="unavailable"))
+    submission = _submission(
+        "routines__delete_confirm" if form == "routines" else "privacy_delete",
+        user_team=None,
+    )
+    if form != "routines":
+        view = submission.payload["view"]
+        view["private_metadata"] = json.dumps(
+            {
+                "account_id": "00000000-0000-0000-0000-000000000001",
+                "user_name": "user-1",
+                "view_id": "V_TEST",
+            }
+        )
+        view["state"]["values"] = {
+            "confirm_name_block": {
+                "confirm_name": {"value": "wrong-user" if form == "wrong-name" else "user-1"}
+            }
+        }
     with (
         _lookup(verdict),
-        patch(
-            "daimon.adapters.slack.app.resolve_web_client",
-            new=AsyncMock(return_value=_slack_client()),
-        ),
+        patch("daimon.adapters.slack.app.resolve_web_client", new=AsyncMock(return_value=client)),
         patch(
             "daimon.adapters.slack.app.run_routines_delete_submission", new_callable=AsyncMock
         ) as ran,
+        patch("daimon.adapters.slack.app.run_purge_and_update", new_callable=AsyncMock) as purge,
+        patch.object(
+            app_module, "evaluate_delete_submission", wraps=app_module.evaluate_delete_submission
+        ) as evaluate,
     ):
-        await app.on_request(socket, _submission("routines__delete_confirm", user_team=None))  # type: ignore[arg-type]
-        await asyncio.gather(*list(app._bg_tasks), return_exceptions=True)  # pyright: ignore[reportPrivateUsage]
-    assert ran.await_count == int(allowed)
+        await app.on_request(socket, submission)  # type: ignore[arg-type]
+        results = await asyncio.gather(*list(app._bg_tasks), return_exceptions=True)  # pyright: ignore[reportPrivateUsage]
+
+    assert not any(isinstance(result, BaseException) for result in results)
+    assert ran.await_count == int(allowed and form == "routines")
+    assert evaluate.call_count == int(allowed and form != "routines")
+    assert purge.await_count == int(allowed and form == "matching-name")
+    client.views_update.assert_not_awaited()
+    (response,) = socket.sent_responses
+    body = response.payload or {}
     if not allowed:
-        view = (socket.sent_responses[0].payload or {})["view"]
-        assert view["blocks"][0]["text"]["text"] == _HOST_COPY
+        assert body["view"]["blocks"][0]["text"]["text"] == (
+            "I couldn't verify you just now. Try again." if unavailable else _HOST_COPY
+        )
+    elif form == "wrong-name":
+        assert body == {
+            "response_action": "errors",
+            "errors": {"confirm_name_block": "That doesn't match your username."},
+        }
+    elif form == "paused":
+        assert body["response_action"] == "update"
+        assert body["view"]["blocks"][0]["text"]["text"] == (
+            "Deleting your account is paused during the event.\n\n"
+            "Ask the team running Daimon if you need it deleted now."
+        )
+    elif form == "matching-name":
+        assert body["response_action"] == "update"
+        assert body["view"]["blocks"][0]["text"]["text"] == "⏳ Deleting… this may take a moment."
+        assert purge.await_args.kwargs["view_id"] == "V_TEST"
 
 
 async def test_an_unplaced_user_cannot_create_an_agent_from_an_open_form() -> None:
