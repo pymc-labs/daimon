@@ -22,19 +22,35 @@ here or cancelled).
 from __future__ import annotations
 
 import asyncio
-import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from types import MappingProxyType
 from typing import Any, cast
 
 import httpx
 import structlog
 from daimon.adapters.discord.signed_events import guard_observation
-from daimon.core.audience_facts import AudienceChannel, AudienceMember, compute_room_facts
+from daimon.core.audience_facts import (
+    PUBLIC_THREAD_TYPES,
+    AudienceChannel,
+    AudienceMember,
+    compute_room_facts,
+)
 from daimon.core.channel_visibility import DiscordOverwrite
 from daimon.core.config import Settings
+from daimon.core.signed_contents import (
+    AGE_ROOM_TYPES,
+    COSMETIC_CHANNEL_FLAGS,
+    ROOM_TYPES,
+    THREAD_PARENT_TYPES,
+    ScanFacts,
+    guild_nsfw_level,
+    is_canonical_id,
+    observed_restriction,
+    preview_features,
+    signed_room_allowed,
+    thread_age_contradiction,
+)
 from daimon.core.stores.audience_facts import StoredRoom, stored_rooms
 from pydantic import SecretStr
 
@@ -82,7 +98,7 @@ class GuildSnapshot:
 
 @dataclass(frozen=True)
 class ValidatedScan:
-    categories: Mapping[str, str]
+    scan_facts: ScanFacts
     bot_user_id: str
 
 
@@ -559,13 +575,8 @@ def _bits(value: object, what: str) -> int:
     return int(value)
 
 
-_CANONICAL_ID = re.compile(r"[1-9][0-9]*")
-_COSMETIC_CHANNEL_FLAGS = (1 << 1) | (1 << 4) | (1 << 15)
-_THREAD_PARENT_TYPES = {10: {5}, 11: {0, 15, 16}, 12: {0}}
-
-
 def _canonical_id(value: object) -> str:
-    if not isinstance(value, str) or not _CANONICAL_ID.fullmatch(value):
+    if not is_canonical_id(value):
         raise ReadFailed("invalid_id")
     return value
 
@@ -662,10 +673,26 @@ def validate_rest_payloads(
         if bot is None or not bot.is_bot:
             raise ReadFailed("bot_missing" if bot is None else "bot_not_bot")
 
+        if "features" not in body:
+            raise ReadFailed("guild_features_missing")
+        try:
+            preview = preview_features(body["features"])
+        except ValueError as exc:
+            raise ReadFailed("guild_features_invalid") from exc
+        if "nsfw_level" not in body:
+            raise ReadFailed("guild_nsfw_level_missing")
+        try:
+            level = guild_nsfw_level(body["nsfw_level"])
+        except ValueError as exc:
+            raise ReadFailed("guild_nsfw_level_invalid") from exc
+
         channel_types = {room.id: room.type for room in snapshot.channels}
         if len(channel_types) != len(snapshot.channels):
             raise ReadFailed("channel_duplicate")
         categories: dict[str, str] = {}
+        category_nsfw: dict[str, bool | None] = {}
+        room_nsfw: dict[str, bool | None] = {}
+        unknown_threads: set[str] = set()
         for row in (*channel_rows, *thread_rows):
             _canonical_id(row["id"])
             _nested_guild(row, guild_id)
@@ -674,12 +701,12 @@ def validate_rest_payloads(
                 raise ReadFailed("channel_flags")
             if flags & (1 << 17):
                 raise ReadFailed("channel_masked")
-            if flags & ~_COSMETIC_CHANNEL_FLAGS:
+            if flags & ~COSMETIC_CHANNEL_FLAGS:
                 raise ReadFailed("channel_flags")
             if "permissions" in row:
                 raise ReadFailed("permission_shape")
         for row, room in zip(channel_rows, snapshot.channels, strict=False):
-            if room.type not in {0, 2, 4, 5, 13, 15, 16}:
+            if room.type not in ROOM_TYPES and room.type != 4:
                 raise ReadFailed("channel_type")
             targets: set[tuple[int, str]] = set()
             for overwrite, raw in zip(room.overwrites, row["permission_overwrites"], strict=True):
@@ -700,13 +727,16 @@ def validate_rest_payloads(
                 if parent == room.id or room.type == 4 or channel_types.get(parent) != 4:
                     raise ReadFailed("category_invalid")
                 categories[room.id] = parent
+            if room.type == 4:
+                category_nsfw[room.id] = observed_restriction(row.get("nsfw"))
+            elif room.type in AGE_ROOM_TYPES:
+                room_nsfw[room.id] = observed_restriction(row.get("nsfw"))
+
         _nested_guild(thread_body, guild_id)
         for row in thread_rows:
             parent = _canonical_id(row["parent_id"])
-            if (
-                parent == row["id"]
-                or channel_types.get(parent) not in _THREAD_PARENT_TYPES[row["type"]]
-            ):
+            kind = row["type"]
+            if parent == row["id"] or channel_types.get(parent) not in THREAD_PARENT_TYPES[kind]:
                 raise ReadFailed("thread_parent_unresolved")
             metadata: Any = row.get("thread_metadata")
             if (
@@ -725,12 +755,25 @@ def validate_rest_payloads(
             for optional_id in ("owner_id", "last_message_id"):
                 if row.get(optional_id) is not None:
                     _canonical_id(row[optional_id])
+            if (
+                kind in PUBLIC_THREAD_TYPES
+                and signed_room_allowed(
+                    parent, categories=categories, room_nsfw=room_nsfw, category_nsfw=category_nsfw
+                )
+                and thread_age_contradiction(row)
+            ):
+                unknown_threads.add(row["id"])
         for member in _list(thread_body.get("members", []), "members"):
             row = _dict(member, "member")
             _nested_guild(row, guild_id)
             for field in ("id", "user_id"):
                 if field in row:
                     _canonical_id(row[field])
-        return ValidatedScan(MappingProxyType(categories), bot_user_id)
+        return ValidatedScan(
+            ScanFacts(
+                categories, category_nsfw, room_nsfw, frozenset(unknown_threads), level, preview
+            ),
+            bot_user_id,
+        )
     except ReadFailed as error:
         return ValidationError(error.reason)

@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from typing import Final, cast
+from typing import Final
 from uuid import UUID
 
 from daimon.core._models import DiscordSignedEvidence, WorkspaceMember, WorkspaceMemberSync
+from daimon.core.signed_contents import ScanFacts, encode_scan_facts
 from daimon.core.stores.discord_gateway_lease import DISCORD_GATEWAY_LOCK_KEY
 from daimon.core.stores.discord_raw_facts import Member
-from sqlalchemy import BigInteger, DateTime, Nullable, bindparam, func, select, text
+from sqlalchemy import BigInteger, DateTime, Nullable, Text, bindparam, func, select, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -125,7 +125,7 @@ async def grant(
     owner_key: int,
     bot_user_id: str,
     contents_sha256: bytes,
-    categories: Mapping[str, str],
+    scan_facts: ScanFacts,
     confirmed_at: datetime,
 ) -> EvidenceRefusal | None:
     """Store a newer certification in the caller's transaction, returning a refusal on a miss."""
@@ -136,19 +136,19 @@ async def grant(
             {_CLOCK}
             INSERT INTO discord_signed_evidence AS proof
                 (tenant_id, certification, generation, holder_owner_key, bot_user_id,
-                 contents_sha256, categories, scan_started_at, confirmed_at)
+                 contents_sha256, scan_facts, scan_started_at, confirmed_at)
             SELECT :tenant, :certification, :generation, :owner, :bot, :digest,
-                   :categories, :scan_started_at, :confirmed_at
+                   :scan_facts, :scan_started_at, :confirmed_at
             FROM db_time
             WHERE {_LEASE_CURRENT} AND {_GENERATION_CURRENT} AND ({_POSITIVE_DEADLINES})
             ON CONFLICT (tenant_id) DO UPDATE SET
                 certification = excluded.certification, generation = excluded.generation,
                 holder_owner_key = excluded.holder_owner_key, bot_user_id = excluded.bot_user_id,
-                contents_sha256 = excluded.contents_sha256, categories = excluded.categories,
+                contents_sha256 = excluded.contents_sha256, scan_facts = excluded.scan_facts,
                 scan_started_at = excluded.scan_started_at, confirmed_at = excluded.confirmed_at
             WHERE proof.certification < excluded.certification
             RETURNING certification
-        """).bindparams(bindparam("categories", type_=JSONB())),
+        """).bindparams(bindparam("scan_facts", type_=JSONB())),
         {
             "tenant": tenant_id,
             "certification": sample.certification,
@@ -156,7 +156,7 @@ async def grant(
             "owner": owner_key,
             "bot": bot_user_id,
             "digest": contents_sha256,
-            "categories": dict(categories),
+            "scan_facts": encode_scan_facts(scan_facts),
             "scan_started_at": sample.scan_started_at,
             "confirmed_at": confirmed_at,
             "scan_s": SIGNED_SCAN_S,
@@ -229,7 +229,7 @@ async def withdraw(
         ON CONFLICT (tenant_id) DO UPDATE SET
             certification = excluded.certification,
             generation = NULL, holder_owner_key = NULL, bot_user_id = NULL,
-            contents_sha256 = NULL, categories = NULL, scan_started_at = NULL, confirmed_at = NULL
+            contents_sha256 = NULL, scan_facts = NULL, scan_started_at = NULL, confirmed_at = NULL
         WHERE proof.certification <= excluded.certification
         RETURNING certification
     """),
@@ -277,7 +277,7 @@ class StoredProof:
     holder_owner_key: int
     bot_user_id: str
     contents_sha256: bytes
-    categories: tuple[tuple[str, str], ...]
+    scan_facts_json: str
     scan_started_at: datetime
     confirmed_at: datetime
 
@@ -313,7 +313,8 @@ async def read_proof_in(
                    current_setting('transaction_isolation') AS isolation,
                    current_setting('transaction_read_only') AS read_only,
                    p.tenant_id, p.certification, p.generation, p.holder_owner_key,
-                   p.bot_user_id, p.contents_sha256, p.categories, p.scan_started_at,
+                   p.bot_user_id, p.contents_sha256,
+                   CAST(p.scan_facts AS text) AS scan_facts_json, p.scan_started_at,
                    p.confirmed_at
             FROM db_time
             LEFT JOIN discord_signed_evidence AS p ON p.tenant_id = :tenant
@@ -329,21 +330,9 @@ async def read_proof_in(
         return ProofReadRefusal.INVALID
     if row.confirmed_at is None:
         return ProofSnapshot(row.checked_at, None)
-    # The table enforces the positive row's scalar shape, but JSONB admits non-string values.
-    categories: object = row.categories
-    if not isinstance(categories, dict):
+    scan_facts_json: object = row.scan_facts_json
+    if not isinstance(scan_facts_json, str):
         return ProofReadRefusal.INVALID
-    pairs: list[tuple[str, str]] = []
-    items = cast("Mapping[object, object]", categories)
-    for channel, category in items.items():
-        if (
-            not isinstance(channel, str)
-            or not isinstance(category, str)
-            or re.fullmatch(r"[1-9][0-9]*", channel) is None
-            or re.fullmatch(r"[1-9][0-9]*", category) is None
-        ):
-            return ProofReadRefusal.INVALID
-        pairs.append((channel, category))
     return ProofSnapshot(
         row.checked_at,
         StoredProof(
@@ -353,7 +342,7 @@ async def read_proof_in(
             row.holder_owner_key,
             row.bot_user_id,
             row.contents_sha256,
-            tuple(sorted(pairs)),
+            scan_facts_json,
             row.scan_started_at,
             row.confirmed_at,
         ),
@@ -383,7 +372,7 @@ async def confirm_proof_in(
                      AND p.holder_owner_key = :owner
                      AND p.bot_user_id = :bot
                      AND p.contents_sha256 = :digest
-                     AND p.categories = :categories
+                     AND CAST(p.scan_facts AS text) = :scan_facts_json
                      AND p.scan_started_at = :scan_started_at
                      AND p.confirmed_at = :confirmed_at
                ) AS same_proof,
@@ -400,7 +389,7 @@ async def confirm_proof_in(
                 "positive_deadlines": _POSITIVE_DEADLINES,
             }
         )
-    ).bindparams(bindparam("categories", type_=JSONB()))
+    ).bindparams(bindparam("scan_facts_json", type_=Text()))
     params = {
         "tenant": proof.tenant_id,
         "certification": proof.certification,
@@ -408,7 +397,7 @@ async def confirm_proof_in(
         "owner": proof.holder_owner_key,
         "bot": proof.bot_user_id,
         "digest": proof.contents_sha256,
-        "categories": dict(proof.categories),
+        "scan_facts_json": proof.scan_facts_json,
         "scan_started_at": proof.scan_started_at,
         "confirmed_at": proof.confirmed_at,
         "scan_s": SIGNED_SCAN_S,
