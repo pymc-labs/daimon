@@ -72,7 +72,6 @@ from daimon.adapters.mcp.tools.agent_chat import (
 )
 from daimon.adapters.mcp.tools.artifacts import register_hub_artifact_tools
 from daimon.adapters.mcp.tools.sessions import SessionEventOut, SessionInfo
-from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_chat_turns import conversation_of
 from daimon.core.authz import Subject
 from daimon.core.billing import BillingConfig
@@ -81,7 +80,7 @@ from daimon.core.hub_identity import HubTenant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.membership_subject import resolve_subject
 from daimon.core.native_admins import read_stored_admin
-from daimon.core.permissions import agent_permissions
+from daimon.core.permissions import hub_sees
 from daimon.core.scope import ScopeContext
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.accounts import get_account_with_tenant
@@ -183,27 +182,21 @@ async def _agents_by_tenant(
         )
         agents = by_id[tenant.tenant_id]
         out.append(
-            (tenant, [a for a in agents if _hub_sees(policy, subject, a, config.agent_name)])
+            (
+                tenant,
+                [
+                    a
+                    for a in agents
+                    if hub_sees(
+                        policy,
+                        is_admin=subject.is_admin,
+                        names=agent_pin_names(a),
+                        responder=config.agent_name,
+                    )
+                ],
+            )
         )
     return out
-
-
-def _hub_sees(
-    policy: TenantAccessPolicy,
-    subject: Subject,
-    agent: BetaManagedAgentsAgent,
-    responder: str | None,
-) -> bool:
-    names = agent_pin_names(agent)
-    permissions = agent_permissions(policy, names)
-    # a channel's own agent answers only in its home, so no hub lists it.
-    if permissions.home is not None:
-        return False
-    if subject.is_admin:
-        return True
-    # A member's hub is outside every channel: only its effective workspace
-    # responder answers here, and channel-only agents cannot answer here.
-    return not permissions.runs_in and responder is not None and responder in names
 
 
 async def _list_daimons_impl(runtime: McpRuntime, hub: HubIdentity) -> list[DaimonSummary]:
