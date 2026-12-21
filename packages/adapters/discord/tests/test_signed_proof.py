@@ -5228,16 +5228,28 @@ async def test_fresh_comparison_refuses_a_successor_candidate_after_a_delayed_or
                     assert raw.facts.roles[str(fake.CORE)] == changed_bits, (
                         "the old in-place writer affected the successor's raw generation"
                     )
+                async with readers.begin() as session:
+                    assert await session.scalar(text("SHOW transaction_isolation")) == (
+                        "read committed"
+                    )
+                    assert isinstance(
+                        await confirm_proof_in(session, proof=saved.proof), ProofConfirmation
+                    ), "the successor's exact proof still confirms on the same connection"
                     assert (
                         await confirm_proof_in(session, proof=old_snapshot.proof)
                         is ProofReadRefusal.OWNER
-                    )
-                assert isinstance(await candidate(caller), EvidenceRefused), (
-                    "fresh comparison rejects the changed facts"
+                    ), "the predecessor fails the live owner check"
+                fresh = await candidate(caller)
+                assert isinstance(fresh, EvidenceRefused) and fresh.reason == "invalid", (
+                    "fresh comparison rejects the changed contents"
                 )
-                assert isinstance(await confirm(saved), SignedEvidence), (
+                confirmed = await confirm(saved)
+                assert isinstance(confirmed, SignedEvidence), (
                     "confirmation of an already prepared candidate can still use the stored proof"
                 )
+                assert confirmed.generation == higher.generation
+                assert confirmed.certification == higher.certification
+                assert confirmed.asker_platform_admin == saved.facts.asker_platform_admin
     finally:
         release_writer.set()
         release_related.set()

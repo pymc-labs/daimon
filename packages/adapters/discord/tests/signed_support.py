@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections.abc import Callable, Iterable
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -43,6 +43,41 @@ QUIET = WriterState(0, 0, 0, False, 0, 0, False, 0, False, 0)
 
 HANG_S = 30
 SCRIPT_HANG_S = 90
+
+
+@asynccontextmanager
+async def hold_exit(monkeypatch, caller, selected):
+    """Hold the selected real transaction exit inside the factory's cleanup task."""
+    from sqlalchemy.ext.asyncio import AsyncSessionTransaction
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    exits = []
+    original = AsyncSessionTransaction.__aexit__
+
+    async def exit_transaction(transaction, exc_type, exc, traceback):
+        if exc_type is None and selected(transaction.session):
+            exits.append(asyncio.current_task())
+            entered.set()
+            await release.wait()
+        return await original(transaction, exc_type, exc, traceback)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AsyncSessionTransaction, "__aexit__", exit_transaction)
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            assert len(exits) == 1 and exits[0] is not None and exits[0] is not caller, (
+                "the session factory owns the outstanding transaction exit"
+            )
+            assert not caller.done() and not exits[0].done()
+            yield exits[0]
+        finally:
+            release.set()
+            if not caller.done():
+                caller.cancel()
+            await asyncio.wait_for(asyncio.gather(caller, return_exceptions=True), 5)
+            if exits:
+                await asyncio.wait_for(asyncio.shield(exits[0]), 5)
 
 
 def controlled_waits(monkeypatch, module):

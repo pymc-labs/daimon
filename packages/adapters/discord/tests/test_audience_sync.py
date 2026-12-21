@@ -44,7 +44,7 @@ from structlog.testing import capture_logs
 
 from . import audience_fakes as fake
 from . import test_audience_fold as model
-from .signed_support import OWNER, ActiveHandle, Probe, connect, controlled_waits, drain
+from .signed_support import OWNER, ActiveHandle, Probe, connect, controlled_waits, drain, hold_exit
 from .signed_support import Clock as ElapsedClock
 
 START = datetime(2026, 5, 1, tzinfo=UTC)
@@ -736,12 +736,24 @@ WRITER_EXITS = {
         for family in WRITER_EXITS
         for exit in ("normal", "early_return", "sql", "timeout", "cancelled", "lost_ack")
         if exit != "early_return" or family in {"raw_batch", "closure"}
-    ],
+    ]
+    + [("direct_raw", "commit_cancel"), ("stale_mark", "pre_pop_cancel")],
 )
 async def test_writer_completion_covers_every_transaction_exit(pooled, monkeypatch, family, exit):
     from daimon.core.session_fence_retry import FenceUnavailable
 
-    task_name, field, active_at_exit, reason = WRITER_EXITS[family]
+    if family == "direct_raw":
+        task_name, field, active_at_exit, reason = (
+            "discord.audience_reconcile",
+            "raw_active",
+            1,
+            "commit_uncertain",
+        )
+    else:
+        task_name, field, active_at_exit, reason = WRITER_EXITS[family]
+    if exit == "pre_pop_cancel":
+        active_at_exit = 1
+    targets = []
     clock, world = Clock(), World()
     observer = ActiveHandle(OWNER, clock=ElapsedClock(), guilds=(fake.GUILD,))
     inbox = observer.bind(asyncio.get_running_loop())
@@ -772,6 +784,7 @@ async def test_writer_completion_covers_every_transaction_exit(pooled, monkeypat
         "sql": SQLAlchemyError("transaction failed"),
         "timeout": TimeoutError(),
         "cancelled": asyncio.CancelledError("writer cancelled"),
+        "pre_pop_cancel": asyncio.CancelledError("stale mark cancelled"),
         "lost_ack": SQLAlchemyError("commit acknowledgement lost"),
     }.get(exit)
 
@@ -788,6 +801,11 @@ async def test_writer_completion_covers_every_transaction_exit(pooled, monkeypat
     async def transaction(actual):
         nonlocal entries, injected
         chosen = False
+        if exit == "pre_pop_cancel" and entries == 0:
+            entries += 1
+            assert audience._raw_due.get(TENANT)
+            assert observer.writers[TENANT].raw_active == 0
+            raise SQLAlchemyError("raw step failed before dequeue")
         async with step(actual) as session:
             if exit == "early_return" and asyncio.current_task().get_name() == task_name:
                 if family == "raw_batch":
@@ -801,6 +819,7 @@ async def test_writer_completion_covers_every_transaction_exit(pooled, monkeypat
             if family == "stale_mark" and entries == 1:
                 raise SQLAlchemyError("raw batch failed")  # the stale mark follows
             injected = chosen = True
+            targets.append(session)
             active = getattr(observer.writers[TENANT], field)
             timeline.append(("barrier", active, observer.lost_through))
             assert active == active_at_exit, "the writer is active through its transaction"
@@ -828,7 +847,7 @@ async def test_writer_completion_covers_every_transaction_exit(pooled, monkeypat
             if family == "direct_no_roles":
                 async with pooled.begin() as session:
                     await set_access_policy(session, tenant_id=TENANT, policy=TenantAccessPolicy())
-            else:
+            elif family == "direct_busy_fence":
 
                 async def busy(*args, **kwargs):
                     raise FenceUnavailable(0.0, "advisory")
@@ -837,8 +856,34 @@ async def test_writer_completion_covers_every_transaction_exit(pooled, monkeypat
             gate.set()
             audience._request(world.guild, fresh=True)
             task = audience._slots[TENANT].task
+        if exit == "commit_cancel":
+            assert task is not None
+            async with hold_exit(monkeypatch, task, lambda s: s in targets) as committing:
+                assert injected and observer.writers[TENANT].raw_active == 1
+                assert observer.lost_through == 0
+                assert await _status(pooled, clock) is None
+                await asyncio.wait_for(audience.disconnected([]), 5)
+                assert task.cancelled() and not committing.done(), (
+                    "disconnect returns while the database exit is still held"
+                )
+                barrier = next(i for i, item in enumerate(timeline) if item[0] == "barrier")
+                completion = next(
+                    item for item in timeline[barrier + 1 :] if item[:2] == ("active", 0)
+                )
+                assert completion[2] > inbox.base_issued, (
+                    "an unresolved publication exit loses continuity before writer completion"
+                )
+                assert inbox.lost and not observer._eligible_for_service()
+                assert await _status(pooled, clock) is None
+            committed = await _status(pooled, clock)
+            assert committed is not None and committed.complete and committed.generation == 1
+            assert observer.writers[TENANT].raw_active == 0
+            assert observer.lost_through > inbox.base_issued and not observer._reads
+            assert TENANT not in audience._published
+            assert all(n.kind != "published" for n in drain(inbox))
+            return
         (outcome,) = await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
-        if exit == "cancelled":
+        if exit in {"cancelled", "pre_pop_cancel"}:
             assert isinstance(outcome, asyncio.CancelledError), "the cancellation propagates"
         else:
             assert not isinstance(outcome, BaseException), "an expected exit is handled"
@@ -856,9 +901,16 @@ async def test_writer_completion_covers_every_transaction_exit(pooled, monkeypat
         )
         final = max(i for i, e in enumerate(after) if e[0] == "active" and e[1] == 0)
         losses = timeline[barrier][2] < after[final][2]
-        assert losses is (exit == "cancelled" and not family.startswith("direct_")), (
-            "only abnormal propagation from a dequeued writer records loss before completion"
-        )
+        if exit == "pre_pop_cancel":
+            assert entries == 2 and TENANT not in audience._raw_due
+            assert after[first_decrement][2] > timeline[barrier][2], (
+                "the stale-mark writer owns loss even when the batch never dequeued"
+            )
+            assert inbox.lost and TENANT not in audience._raw_writers
+        else:
+            assert losses is (exit == "cancelled" and not family.startswith("direct_")), (
+                "only abnormal propagation from a dequeued writer records loss before completion"
+            )
     finally:
         gate.set()
         await asyncio.wait_for(_writes_done(audience), 5)

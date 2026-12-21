@@ -70,6 +70,17 @@ async def _process(engine: AsyncEngine, lock_key: int, **kwargs: Any):
         yield lease, lost
 
 
+@asynccontextmanager
+async def _standby(lease: GatewayLease) -> AsyncIterator[asyncio.Task[int]]:
+    waiter = asyncio.create_task(lease.acquire(asyncio.Event()))
+    try:
+        yield waiter
+    finally:
+        if not waiter.done():
+            waiter.cancel()
+        await asyncio.wait_for(asyncio.gather(waiter, return_exceptions=True), 5)
+
+
 async def _row(engine: AsyncEngine) -> Any:
     async with async_sessionmaker(engine)() as session:
         return (
@@ -116,23 +127,22 @@ async def test_second_process_waits_for_a_clean_release_then_goes_at_once(
         _process(db_nullpool_engine, lock_key) as (old, _),
         _process(db_nullpool_engine, lock_key) as (new, _),
     ):
-        await old.acquire(asyncio.Event())
-        waiter = asyncio.create_task(new.acquire(asyncio.Event()))
-        poll = await next_poll()
-        assert not waiter.done(), "the standby must not connect while the old holder holds"
-        assert not new.held
+        await asyncio.wait_for(old.acquire(asyncio.Event()), 3)
+        async with _standby(new) as waiter:
+            poll = await next_poll()
+            assert not waiter.done(), "the standby must not connect while the old holder holds"
+            assert not new.held
 
-        await old.release()
-        clock.now = 0.125
-        poll.set()
+            await old.release()
+            clock.now = 0.125
+            poll.set()
 
-        # The old process's owner connection is still alive: a clean release
-        # must not make the successor wait out its liveness.
-        waited_ms = await asyncio.wait_for(waiter, timeout=2)
-        assert waited_ms == 125, "one controlled pause elapsed before acquisition"
-        assert new.held
-        assert (await _row(db_nullpool_engine)).holder_owner_key == new.owner_key
-        await new.release()
+            # A clean release allows takeover while the old owner connection is still alive.
+            waited_ms = await asyncio.wait_for(waiter, timeout=2)
+            assert waited_ms == 125, "one controlled pause elapsed before acquisition"
+            assert new.held
+            assert (await _row(db_nullpool_engine)).holder_owner_key == new.owner_key
+            await new.release()
 
 
 async def test_unclean_holder_loss_makes_the_successor_wait_for_liveness_to_expire(
@@ -157,8 +167,7 @@ async def test_unclean_holder_loss_makes_the_successor_wait_for_liveness_to_expi
         )
         await session.commit()
     try:
-        async with _process(db_nullpool_engine, lock_key) as (new, _):
-            waiter = asyncio.create_task(new.acquire(asyncio.Event()))
+        async with _process(db_nullpool_engine, lock_key) as (new, _), _standby(new) as waiter:
             poll = await next_poll()
             assert not waiter.done(), "the lock is free but the old holder may still be connected"
             assert (await _row(db_nullpool_engine)).holder_owner_key == dead_key
@@ -204,8 +213,7 @@ async def test_cancelled_wait_leaves_the_lease_alone(
         )
         await session.commit()
     try:
-        async with _process(db_nullpool_engine, lock_key) as (new, _):
-            waiter = asyncio.create_task(new.acquire(asyncio.Event()))
+        async with _process(db_nullpool_engine, lock_key) as (new, _), _standby(new) as waiter:
             await next_poll()
             assert await _lock_granted(db_nullpool_engine, lock_key)
             waiter.cancel()
@@ -245,7 +253,7 @@ async def test_holder_keeps_the_lease_across_a_brief_connection_loss(
 ) -> None:
     wait = controlled_waits(monkeypatch, runtime_module)
     async with _process(db_nullpool_engine, lock_key, probe_interval_s=0) as (lease, lost):
-        await lease.acquire(asyncio.Event())
+        await asyncio.wait_for(lease.acquire(asyncio.Event()), 3)
         await _kill_owner_backend(db_nullpool_engine, lease.owner_key)
         (await wait(0)).set()
         await wait(0)
@@ -268,7 +276,7 @@ async def test_lease_taken_during_a_connection_loss_fails_the_old_holder_stop(
 
     monkeypatch.setattr(GatewayLease, "confirm_after_reconnect", confirm_after_thief)
     async with _process(db_nullpool_engine, lock_key, probe_interval_s=0) as (lease, lost):
-        await lease.acquire(asyncio.Event())
+        await asyncio.wait_for(lease.acquire(asyncio.Event()), 3)
         await _kill_owner_backend(db_nullpool_engine, lease.owner_key)
         async with db_nullpool_engine.connect() as thief:
             assert await thief.scalar(text("SELECT pg_try_advisory_lock(:key)"), {"key": lock_key})
@@ -703,8 +711,7 @@ async def test_empty_lease_row_waits_for_an_unrecorded_live_owner(
         )
         await session.commit()
     try:
-        async with _process(db_nullpool_engine, lock_key) as (new, _):
-            waiter = asyncio.create_task(new.acquire(asyncio.Event()))
+        async with _process(db_nullpool_engine, lock_key) as (new, _), _standby(new) as waiter:
             poll = await next_poll()
             assert not waiter.done(), "the legacy process is still connected"
             async with factory() as session:  # it exits gracefully: its row goes
@@ -749,11 +756,22 @@ async def test_recorded_lease_still_waits_for_a_live_pre_lease_owner(
         await session.commit()
     try:
         async with _process(db_nullpool_engine, lock_key) as (new, _):
-            waiter = asyncio.create_task(new.acquire(asyncio.Event()))
-            await next_poll()
-            assert not waiter.done(), "the rolled-back process is still connected"
-            waiter.cancel()
-            await asyncio.gather(waiter, return_exceptions=True)
+            interrupted = RuntimeError("standby assertion interrupted")
+            waiter = None
+            try:
+                with pytest.raises(RuntimeError) as caught:
+                    async with _standby(new) as waiter:
+                        await next_poll()
+                        assert not waiter.done(), "the rolled-back process is still connected"
+                        raise interrupted
+                assert caught.value is interrupted
+                assert waiter is not None and waiter.cancelled(), (
+                    "exceptional standby exit cancels and joins its acquisition"
+                )
+            finally:
+                if waiter is not None and not waiter.done():
+                    waiter.cancel()
+                    await asyncio.wait_for(asyncio.gather(waiter, return_exceptions=True), 5)
     finally:
         async with factory() as session:
             await session.execute(
@@ -785,7 +803,7 @@ async def test_leaving_the_runtime_without_release_frees_the_successor_at_once(
 ) -> None:
     """bot.start raising or any runtime exit: the heartbeat row goes, so no liveness wait."""
     async with _process(db_nullpool_engine, lock_key) as (old, _):
-        await old.acquire(asyncio.Event())
+        await asyncio.wait_for(old.acquire(asyncio.Event()), 3)
     async with _process(db_nullpool_engine, lock_key) as (new, _):
         waited_ms = await asyncio.wait_for(new.acquire(asyncio.Event()), timeout=2)
         assert waited_ms == 0, "the uncontended acquisition needs no poll"
@@ -810,18 +828,16 @@ async def test_taking_the_lease_overwrites_an_earlier_holders_clean_release(
         _process(db_nullpool_engine, lock_key, probe_interval_s=60) as (first, _),
         _process(db_nullpool_engine, lock_key) as (third, _),
     ):
-        await first.acquire(asyncio.Event())
+        await asyncio.wait_for(first.acquire(asyncio.Event()), 3)
         row = await _row(db_nullpool_engine)
         assert row.holder_owner_key == first.owner_key
         assert row.released_at is None
 
         # The first holder's connection dies uncleanly; it may still be on Discord.
         await _kill_owner_backend(db_nullpool_engine, first.owner_key)
-        waiter = asyncio.create_task(third.acquire(asyncio.Event()))
-        await next_poll()
-        assert not waiter.done()
-        waiter.cancel()
-        await asyncio.gather(waiter, return_exceptions=True)
+        async with _standby(third) as waiter:
+            await next_poll()
+            assert not waiter.done()
 
 
 def test_heartbeat_grace_outlasts_the_holders_fail_stop_bound() -> None:
@@ -1080,7 +1096,7 @@ async def test_reconnect_commits_advance_before_gateway_retake(
         return await original_scalar(self, statement, params, **kwargs)
 
     async with _process(engine, lock_key, probe_interval_s=60) as (lease, _):
-        await lease.acquire(asyncio.Event())
+        await asyncio.wait_for(lease.acquire(asyncio.Event()), 3)
         async with engine.connect() as reader:
             before = await _acquired_at(reader)
         await _kill_owner_backend(engine, lease.owner_key)
@@ -1099,7 +1115,7 @@ async def test_reconnect_commits_advance_before_gateway_retake(
                 assert not await _lock_granted(engine, lock_key), "the gateway lock is still free"
             finally:
                 allow_retake.set()
-                confirmed = await retake
+                confirmed = await asyncio.wait_for(retake, 5)
             assert confirmed and await _lock_granted(engine, lock_key), "the lock is retaken"
             async with engine.connect() as reader:
                 assert await _acquired_at(reader) == advanced, (
@@ -1138,7 +1154,7 @@ async def test_reconnect_requires_the_same_unreleased_acquisition(
         engine.connect() as competitor,
         engine.connect() as candidate,
     ):
-        await lease.acquire(asyncio.Event())
+        await asyncio.wait_for(lease.acquire(asyncio.Event()), 3)
         await _kill_owner_backend(engine, lease.owner_key)
         assert await candidate.scalar(
             text("SELECT pg_try_advisory_lock(:key)"), {"key": lease.owner_key}

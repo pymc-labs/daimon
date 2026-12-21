@@ -149,11 +149,11 @@ def _connect(monkeypatch, bot):
     monkeypatch.setattr(KeepAliveHandler, "start", lambda self: None)
 
 
-@pytest.mark.parametrize("release_after_resume", [False, True])
+@pytest.mark.parametrize("release_after_resume", [False, True, pytest.param(None, id="backoff")])
 async def test_socket_epoch_owns_readiness(monkeypatch, release_after_resume):
     from daimon.adapters.discord.bot import DaimonBot
     from daimon.adapters.discord.signed_gateway import SignedGateway
-    from daimon.adapters.discord.signed_worker import WorkerConfig
+    from daimon.adapters.discord.signed_worker import Offered, WorkerConfig
 
     from .test_gateway_lease import _fake_lease, _runtime
 
@@ -223,8 +223,70 @@ async def test_socket_epoch_owns_readiness(monkeypatch, release_after_resume):
         await asyncio.wait_for(entered.wait(), 5)
         delayed = sdk._ready_task
         assert delayed is not None, "the real SDK scheduled a delayed ready callback"
-        await first.received_message(resumed)
-        assert bot._signed_state().connected, "socket one genuinely resumed"
+        tenant = tenant_of(1)
+
+        def offer_for_current_socket():
+            allocation = ReadyAllocation(
+                tenant,
+                observer.socket_epoch,
+                datetime(2026, 5, 1, tzinfo=UTC),
+                1,
+                observer.socket_epoch,
+                runtime.owner_key,
+                "9",
+            )
+            assert inbox.put_ready(1, Offered(allocation, 0.0))
+            return allocation
+
+        if release_after_resume is None:
+            runtime.settings.environment.name = ""
+            guild = SimpleNamespace(id=1, unavailable=False)
+            monkeypatch.setattr(DaimonBot, "guilds", property(lambda self: [guild]))
+            monkeypatch.setattr(bot, "on_disconnect", ready_work)
+            observer.ownership_restored()
+            inbox.report_applied(initial.n, initial.payload)
+            inbox.worker_at = 0.0
+            observer._emit_report()
+            drain(inbox)
+            offer_for_current_socket()
+
+            delivered = []
+            original_dispatch = sdk.dispatch
+
+            def dispatch(event, *args, **kwargs):
+                if event == "ready":
+                    delivered.append(signed_events._socket_provenance.get())
+                return original_dispatch(event, *args, **kwargs)
+
+            monkeypatch.setattr(sdk, "dispatch", dispatch)
+            bot.dispatch("disconnect")
+            before = bot._signed_state()
+            assert (before.connected, before.hook_current) == (False, False)
+            assert bot.ws is first and observer._socket is first
+            finish.set()
+            await asyncio.wait_for(delayed, 5)
+            assert delivered == [(observer, first, 1)], "the delayed SDK callback really ran"
+            current = bot._signed_state()
+            assert (current.connected, current.hook_current) == (False, False), (
+                "disconnect ends readiness even while the old socket remains assigned"
+            )
+            observer._emit_report()
+            reports = [n.payload.gateway for n in drain(inbox) if n.kind == "report"]
+            assert reports and all(not s.connected and not s.hook_current for s in reports)
+            assert observer.take_ready_allocation(1, tenant) is None
+            assert tenant in inbox._ready and tenant not in inbox._claims
+
+            bot.dispatch("connect")
+            await first.received_message(resumed)
+            current = bot._signed_state()
+            assert (current.connected, current.hook_current) == (False, False), (
+                "connect and resumed cannot reopen the disconnected socket"
+            )
+            assert observer.take_ready_allocation(1, tenant) is None
+            assert observer.lost_through == 0
+        else:
+            await first.received_message(resumed)
+            assert bot._signed_state().connected, "socket one genuinely resumed"
 
         at_hello = []
         original_frame = observer.frame
@@ -244,15 +306,31 @@ async def test_socket_epoch_owns_readiness(monkeypatch, release_after_resume):
         observer._emit_report()
         assert observer.take_ready_allocation(1, tenant_of(1)) is None
 
-        if release_after_resume:
+        if release_after_resume is None:
             await second.received_message(resumed)
-        finish.set()
-        await asyncio.wait_for(delayed, 5)
-        assert bot._signed_state().connected is release_after_resume, (
-            "old ready cannot affect the new socket"
-        )
-        if not release_after_resume:
-            await second.received_message(resumed)
+            current = bot._signed_state()
+            assert (current.connected, current.hook_current, current.socket_epoch) == (
+                True,
+                True,
+                2,
+            )
+            assert observer.take_ready_allocation(1, tenant) is None, "the old offer is obsolete"
+            allocation = offer_for_current_socket()
+            ticket = observer.take_ready_allocation(1, tenant)
+            assert ticket is not None and ticket.allocation is allocation, (
+                "the replacement can admit a real mailbox offer"
+            )
+            observer.abandon(ticket)
+        else:
+            if release_after_resume:
+                await second.received_message(resumed)
+            finish.set()
+            await asyncio.wait_for(delayed, 5)
+            assert bot._signed_state().connected is release_after_resume, (
+                "old ready cannot affect the new socket"
+            )
+            if not release_after_resume:
+                await second.received_message(resumed)
         assert bot._signed_state().connected and observer.lost_through == 0
         assert signed_events._socket_provenance.get() is None, "the caller's context is restored"
     finally:

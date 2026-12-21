@@ -23,7 +23,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from . import audience_fakes as fake
-from .signed_support import OWNER, ActiveHandle, Clock, drain
+from .signed_support import OWNER, ActiveHandle, Clock, drain, hold_exit
 
 _GUILD = 123456789012345678
 _OWNER, _MOD, _PLAIN, _BOT = 11, 22, 33, 44
@@ -297,7 +297,9 @@ async def test_a_leave_landing_during_the_reload_write_is_written_again(
 
 
 @pytest.mark.usefixtures("db_clean")
-@pytest.mark.parametrize("exit", ["normal", "sql", "timeout", "cancelled", "lost_ack"])
+@pytest.mark.parametrize(
+    "exit", ["normal", "sql", "timeout", "cancelled", "lost_ack", "commit_cancel"]
+)
 async def test_reload_overlay_completes_the_mirror_at_every_transaction_exit(
     db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, exit: str
 ) -> None:
@@ -336,6 +338,11 @@ async def test_reload_overlay_completes_the_mirror_at_every_transaction_exit(
         nonlocal overlay_session
         overlay_session = session
         await real_apply(session, **kwargs)
+        if exit == "cancelled":
+            barrier.append(observer.writers[tenant].mirror_active)
+            drain(inbox)
+            assert failure is not None
+            raise failure
 
     @asynccontextmanager
     async def begin():
@@ -355,6 +362,44 @@ async def test_reload_overlay_completes_the_mirror_at_every_transaction_exit(
     monkeypatch.setattr(members_store, "apply_changes", overlay)
     monkeypatch.setattr(factory, "begin", begin)
     try:
+        if exit == "commit_cancel":
+            completions = []
+            offer = inbox.offer
+
+            def observe(notice):
+                if notice.kind == "mirror_finished" and notice.payload.is_reload:
+                    completions.append(
+                        (
+                            notice.payload.state.mirror_active,
+                            notice.payload.ok,
+                            observer.lost_through,
+                        )
+                    )
+                return offer(notice)
+
+            monkeypatch.setattr(inbox, "offer", observe)
+            reload = asyncio.create_task(sync.reload(_guild()))
+            async with hold_exit(
+                monkeypatch, reload, lambda session: session is overlay_session
+            ) as committing:
+                assert barrier == [1] and observer.writers[tenant].mirror_active == 1
+                assert observer.lost_through == 0
+                assert "33" in await _rows(factory)
+                reload.cancel()
+                (outcome,) = await asyncio.wait_for(
+                    asyncio.gather(reload, return_exceptions=True), 5
+                )
+                assert isinstance(outcome, asyncio.CancelledError) and not committing.done()
+                assert len(completions) == 1 and completions[0][:2] == (0, False)
+                assert completions[0][2] > inbox.base_issued, (
+                    "an unresolved overlay exit loses continuity before mirror completion"
+                )
+                assert inbox.lost and not observer._eligible_for_service()
+                assert "33" in await _rows(factory)
+            assert "33" not in await _rows(factory), "the interrupted overlay actually committed"
+            assert observer.writers[tenant].mirror_active == 0
+            assert observer.lost_through > inbox.base_issued
+            return
         reload = asyncio.create_task(sync.reload(_guild()))
         (outcome,) = await asyncio.wait_for(asyncio.gather(reload, return_exceptions=True), 5)
         assert barrier == [1], "only the reload is active at its overlay's transaction exit"
