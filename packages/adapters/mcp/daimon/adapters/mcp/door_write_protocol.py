@@ -308,7 +308,7 @@ def classify_write_response(
     ):
         return WriteResolution.LOST, None
     try:
-        if type(request_id) is str:
+        if isinstance(request_id, str):
             request_id.encode("utf-8")
         elif not -_INTEGER_LIMIT < request_id < _INTEGER_LIMIT:
             return WriteResolution.LOST, None
