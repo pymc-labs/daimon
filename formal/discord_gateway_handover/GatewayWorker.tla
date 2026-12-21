@@ -647,6 +647,50 @@ WorkerNext ==
 
 WorkerSpec == WorkerInit /\ [][WorkerNext]_workerVars
 
+\* A shared lifetime slice. OrdinaryNext retains the actual lease protocol.
+\* No worker completion is a prerequisite for ordinary progress.
+TransferStep(p) ==
+    \/ OrdinaryNext(p)
+    \/ Bind(p) \/ FirstReport(p) \/ Launch(p)
+    \/ EndScheduling(p) \/ RequestStop(p) \/ ThreadExit(p)
+
+\* Old can select its withdrawal before New takes the lease, and resolve it
+\* after a higher grant. Only New needs the certification pipeline here.
+HandoverNext ==
+    \/ \E p \in Procs :
+          \/ TransferStep(p)
+          \/ BeginWriter(p) \/ FinishWriter(p)
+    \/ (leaseHolder = Old /\ SelectWithdrawal(Old))
+    \/ CommitWithdrawal(Old)
+    \/ InstallSocket(New) \/ AssignSocket(New)
+    \/ Ready(New) \/ Resumed(New) \/ ApplyReport(New)
+    \/ Offer(New) \/ TakePositive(New) \/ ReplaceOrdinary(New)
+    \/ Submit(New,FALSE)
+    \/ \E op \in W(New).submitted :
+          \/ CheckStatement(New,op)
+          \/ CommitPositive(New,op)
+
+HandoverInit ==
+    /\ WorkerInit
+    /\ (history = "handover" => initialIssued)
+
+HandoverOrSubmission ==
+    IF history = "handover" THEN HandoverNext ELSE WorkerNext
+
+HandoverSpec ==
+    HandoverInit /\ [][HandoverOrSubmission]_workerVars
+
+\* This witness concerns an actual cleanup thread after voluntary stop.
+\* A process exit cannot stand in for the missing ThreadExit transition.
+LateExitNext ==
+    \E p \in Procs :
+        /\ TransferStep(p)
+        /\ ((~gw[New] /\ gw'[New]) =>
+               (P(Old).stopRequested /\ phase[Old] # "exited"))
+
+LateExitSpec ==
+    WorkerInit /\ [][LateExitNext]_workerVars
+
 WorkerFairSpec ==
     /\ WorkerSpec
     /\ \A p \in Procs : WF_workerVars(OrdinaryNext(p) \/ Bind(p) \/ FirstReport(p) \/ Launch(p))

@@ -322,7 +322,12 @@ GapBounded == (~lossSeen /\ ~killSeen /\ (\A p \in Procs : ~gw[p]) /\ ~everConn[
 \* witnesses: each is meant to be violated
 NoUncleanHandover == ~(lossSeen /\ everConn[New])
 NoKillHandover == ~(killSeen /\ everConn[New])
-NoRecovery == ~(lossSeen /\ conn[Old] /\ Running(Old) /\ ownerState[Old] = "ok")
+NoRecovery ==
+    ~( /\ lossSeen
+       /\ acquisition[Old] = 2
+       /\ ownerState[Old] = "ok"
+       /\ Running(Old) /\ gw[Old] /\ conn[Old]
+       /\ lockHolder = Old /\ leaseHolder = Old /\ ~leaseRel )
 NoWaiting == claim[New] # "wait"
 
 NewEventuallyConnects == <>(everConn[New])

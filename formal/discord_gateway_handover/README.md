@@ -67,10 +67,13 @@ The negated witness properties check reachability of loss, kill, recovery and wa
 [The registry](../expected.tsv) contains measured distinct-state counts and the
 expected named invariant for each registered counterexample.
 
-The recovery sensitivity run still reaches `NoRecovery` with `Recover` removed.
-After Old releases and New connects, a loss on New sets the deployment-wide loss
-bit while Old still has its owner connection. That trace leaves the sensitivity
-check open.
+The recovery witness requires Old's own second acquisition, successful
+revalidation and observed recovery while it still handles the gateway.
+A loss on New after Old releases can leave Old's owner connection open.
+That history remains reachable. It does not establish recovery by Old.
+Fresh evidence confirmation requires the matching lease and both advisory
+locks on one database backend, as checked by the
+[evidence store](../../packages/core/daimon/core/stores/discord_signed_evidence.py#L40).
 
 ### Worker guard removals
 
@@ -116,8 +119,26 @@ depend on worker responsiveness violates `OrdinaryProgressIndependent` at
 `LaunchFailure`. In the revocation sensitivity run, committing the withdrawal as
 part of its selection removes the independent confirmation trace.
 
-`WorkerThree` and the sensitivity run requiring thread exit before successor
-connection reached the checker's time limit. Their exhaustive verdicts are open.
+### Focused handover bounds
+
+`WorkerThree` and its two certification-order guard removals share
+`HandoverSpec`. The submission history keeps the full worker transition
+relation. The handover history begins with Old's proof and allows delayed
+withdrawal, New's first ready socket and up to two grants, independent
+writer completion and a further ordinary handover. The third process
+acquires, binds, launches and connects. It has no additional certification
+pipeline. The focused history omits renewal, repeated sampling, independent
+retirement and New's own withdrawal.
+
+`WorkerWitnessLateExit` uses two processes without an initial proof.
+It isolates connection after Old's voluntary stop request while Old's
+process remains alive. The thread may exit on either side of New's
+connection. The sensitivity run delays connection until thread exit.
+
+`WorkerSafe` retains the full two-process safety histories.
+`GatewayThree` retains the independent three-process lease check.
+These bounds do not exhaust all combinations of three active certification
+pipelines, multiple failures and arbitrary worker delays.
 
 ### Measurements
 
