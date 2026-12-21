@@ -1,8 +1,8 @@
 # pyright: reportPrivateUsage=false
 """Discord's raw facts: written beside the room facts only while Spaces is Report only
 or On, as a whole set with each publish and as single changes from each event
-since. With it Off the sync writes and reads none of it. Discord is the same fictional
-server as `test_audience_sync`'s; real waits are milliseconds."""
+since. With it Off the sync writes and reads none of it. The tests use the fictional
+Discord server from `test_audience_sync`."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import asyncio
 import re
 from collections.abc import Iterable
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -316,29 +317,72 @@ async def test_a_change_applied_while_a_read_runs_outlives_that_reads_publish(
     older end. The writer commits the new end first; the publish's whole set states the old
     one, and the room rule cannot tell (timed out either way), so the read stands. The
     publish applies the change again on top of its set: the newest end stays."""
+    from .signed_support import OWNER, ActiveHandle, Clock, Probe, connect, drain
+
     audience, world, clock = await _published(pooled, spaces="shadow")
-    later = "2026-05-03T00:00:00+00:00"
-    gate = sync._gate(world.server)
-    audience.refresh(world.guild)  # a read starts and fetches the old end; held at members
-    await sync._eventually(lambda: sync._members_read(world, 2))
-
-    audience.gateway_event("GUILD_MEMBER_UPDATE", fake.GUILD, _timeout(later), world.guild)
-    await audience._raw_writers[TENANT]
-    applied = await _raw(pooled)
-    assert applied is not None
-    assert _member(applied, 20) == Member(
-        "20", (str(fake.FRIEND),), False, datetime.fromisoformat(later)
+    observer = ActiveHandle(OWNER, clock=Clock(), guilds=(fake.GUILD,))
+    client, _, _ = await connect(observer, bot_user_id=str(fake.BOT))
+    observer.ownership_restored()
+    inbox = observer.bind(asyncio.get_running_loop())
+    Probe().drain(inbox)
+    inbox.worker_at = 0.0
+    ready = sync.ReadyAllocation(
+        TENANT, 1, sync.START, 1, observer.socket_epoch, OWNER, str(fake.BOT)
     )
+    assert inbox.put_ready(fake.GUILD, sync.Offered(ready, 0.0))
+    audience._signed_observer = observer
+    original_read = audience._reader.read
+    snapshots = []
 
-    with capture_logs() as logs:
-        gate.set()
-        await audience.settle()
+    async def read(*args, **kwargs):
+        result = await original_read(*args, **kwargs)
+        snapshots.append(result)
+        return result
+
+    audience._reader.read = read
+    later = "2026-05-03T00:00:00+00:00"
+    entered = asyncio.Event()
+    gate = sync._gate(world.server, entered=entered)
+    audience.refresh(world.guild)  # a read starts and fetches the old end; held at members
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert world.server.reads["members"] == 2
+        audience.gateway_event("GUILD_MEMBER_UPDATE", fake.GUILD, _timeout(later), world.guild)
+        await asyncio.wait_for(audience._raw_writers[TENANT], 2)
+        applied = await _raw(pooled)
+        assert applied is not None
+        assert _member(applied, 20) == Member(
+            "20", (str(fake.FRIEND),), False, datetime.fromisoformat(later)
+        )
+    finally:
+        with capture_logs() as logs:
+            gate.set()
+            await asyncio.wait_for(audience.settle(), 5)
+
     assert "discord.audience.published" in [e["event"] for e in logs], "the read stood"
     raw = await _raw(pooled)
     assert raw is not None and raw.generation > applied.generation, "a whole set was written"
     member = _member(raw, 20)
     assert member is not None and member.timed_out_until == datetime.fromisoformat(later)
     assert raw.usable(clock.now)
+    try:
+        notices = drain(inbox)
+        publications = [n.payload for n in notices if n.kind == "published"]
+        assert len(publications) == 1
+        publication = publications[0]
+        assert publication.generation == raw.generation and publication.raw
+        assert publication.parsed.snapshot is snapshots[0]
+        assert publication.ticket is not None
+        changes = [n.payload for n in notices if n.kind == "writers_changed"]
+        versions = [state.raw_version for state in changes]
+        assert versions == sorted(set(versions))
+        assert any(state.raw_active and not state.raw_due for state in changes)
+        assert not changes[-1].raw_active and not changes[-1].raw_due
+        assert notices[-1].kind == "published", "replay and pruning precede publication"
+        inbox.release_scan(publication.ticket)
+    finally:
+        observer.stop()
+        await client.close()
 
 
 async def test_a_switch_turned_off_stops_the_writes_at_the_next_publish(
@@ -387,7 +431,8 @@ async def test_a_lost_single_change_leaves_no_trusted_raw_facts_until_a_whole_se
     back, and the read the loss asks for does. When even the mark fails, the server is
     withdrawn instead."""
     audience, world, clock = await _published(pooled, spaces="shadow")
-    gate = sync._gate(world.server)
+    entered = asyncio.Event()
+    gate = sync._gate(world.server, entered=entered)
 
     async def fails(*_args: Any, **_kwargs: Any) -> None:
         raise TimeoutError
@@ -399,27 +444,30 @@ async def test_a_lost_single_change_leaves_no_trusted_raw_facts_until_a_whole_se
     audience.gateway_event(
         "GUILD_MEMBER_UPDATE", fake.GUILD, _timeout("2026-05-03T00:00:00+00:00"), world.guild
     )
-    await audience._raw_writers[TENANT]
-    assert TENANT not in audience._raw
-    await sync._eventually(lambda: sync._members_read(world, reads + 1))  # a read was asked for
+    try:
+        await asyncio.wait_for(audience._raw_writers[TENANT], 2)
+        assert TENANT not in audience._raw
+        await asyncio.wait_for(entered.wait(), 2)
+        assert world.server.reads["members"] == reads + 1, "a read was asked for"
 
-    await sync._writes_done(audience)
-    raw = await _raw(pooled)
-    assert raw is not None and not raw.usable(clock.now), "behind, so not trusted"
-    if mark_fails:
-        assert not (await sync._fact(pooled, clock, "1")).known, "the server was withdrawn"
-        assert TENANT not in audience._published, "nothing renews it"
-    else:
-        assert (await sync._fact(pooled, clock, "1")).known, "the room facts stand"
-        await audience._renew({TENANT: world.guild})
+        await asyncio.wait_for(sync._writes_done(audience), 5)
         raw = await _raw(pooled)
-        assert raw is not None and not raw.usable(clock.now), "renewal does not restore trust"
-    audience.gateway_event("GUILD_ROLE_CREATE", fake.GUILD, sync._raw_role(60, 0), world.guild)
-    assert not audience._raw_writers, "single changes stop"
+        assert raw is not None and not raw.usable(clock.now), "behind, so not trusted"
+        if mark_fails:
+            assert not (await sync._fact(pooled, clock, "1")).known, "the server was withdrawn"
+            assert TENANT not in audience._published, "nothing renews it"
+        else:
+            assert (await sync._fact(pooled, clock, "1")).known, "the room facts stand"
+            await audience._renew({TENANT: world.guild})
+            raw = await _raw(pooled)
+            assert raw is not None and not raw.usable(clock.now), "renewal does not restore trust"
+        audience.gateway_event("GUILD_ROLE_CREATE", fake.GUILD, sync._raw_role(60, 0), world.guild)
+        assert not audience._raw_writers, "single changes stop"
 
-    monkeypatch.undo()
-    gate.set()
-    await audience.settle()
+    finally:
+        monkeypatch.undo()
+        gate.set()
+        await asyncio.wait_for(audience.settle(), 5)
     assert TENANT in audience._raw, "the whole set was written again"
     raw = await _raw(pooled)
     assert raw is not None and raw.usable(clock.now)
@@ -430,18 +478,35 @@ async def test_a_stalled_switch_read_counts_as_off_and_the_room_facts_still_publ
 ) -> None:
     """The switch read is bounded on its own: past `switch_wait_s` this publish writes no raw
     facts, and the room facts publish as if both switches were Off."""
-    stalled = asyncio.Event()
+    entered, stalled = asyncio.Event(), asyncio.Event()
+    switch_deadline = asyncio.timeout(None)
+    wait = 2.0
+
+    def timeout(budget: float | None) -> asyncio.Timeout:
+        if budget == wait:
+            return switch_deadline
+        return asyncio.timeout(budget)
 
     async def stall(*_args: Any) -> bool:
+        entered.set()
         await stalled.wait()
         return True
 
     monkeypatch.setattr(audience_sync, "raw_facts_wanted", stall)
+    monkeypatch.setattr(
+        audience_sync, "asyncio", SimpleNamespace(**(vars(asyncio) | {"timeout": timeout}))
+    )
     clock, world = sync.Clock(), sync.World()
-    audience = world.sync(pooled, clock, switch_wait_s=0.01)
+    audience = world.sync(pooled, clock, switch_wait_s=wait)
     with capture_logs() as logs:
         await audience.tick([world.guild])
-        await audience.settle()
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            switch_deadline.reschedule(asyncio.get_running_loop().time())
+            await asyncio.wait_for(audience.settle(), 5)
+        finally:
+            stalled.set()
+    assert switch_deadline.expired()
     assert TENANT in audience._published, "published"
     assert (await sync._fact(pooled, clock, "1")).known
     assert "discord.audience.switch_unread" in [e["event"] for e in logs]

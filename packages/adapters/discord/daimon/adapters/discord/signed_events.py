@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -26,6 +28,7 @@ from discord import ActivityType, EntitlementType, MessageType, utils
 
 if TYPE_CHECKING:
     from daimon.core.stores.audience_facts import StoredRoom
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
     import discord
     from discord.gateway import DiscordWebSocket
@@ -52,6 +55,11 @@ class SignedSink(Protocol):
 class DiscardSignedSink:
     def offer(self, notice: SignedNotice) -> bool:
         return True
+
+
+_socket_provenance: ContextVar[tuple[SignedObservationHandle, DiscordWebSocket, int] | None] = (
+    ContextVar("signed_socket_provenance", default=None)
+)
 
 
 @dataclass(frozen=True)
@@ -135,6 +143,10 @@ class SignedObservationHandle:
         self._state_wrapper: Callable[[DiscordWebSocket], None] | None = None
         self._socket: DiscordWebSocket | None = None
         self._receive_wrapper: Callable[[str], None] | None = None
+        self._received_message_wrapper: Callable[[str | bytes], Awaitable[None]] | None = None
+
+    def _socket_changed(self) -> None:
+        pass
 
     def _offer(
         self, kind: str, guild_id: int | None, tenant_id: UUID | None, payload: object
@@ -216,29 +228,124 @@ def guard_observation[R](
         return default
 
 
+@asynccontextmanager
+async def observed_write(
+    factory: async_sessionmaker[AsyncSession], observer: SignedObservationHandle | None
+) -> AsyncIterator[AsyncSession]:
+    """Disqualify the observation stream if cancellation interrupts transaction exit."""
+    entered = False
+    body_cancel: asyncio.CancelledError | None = None
+    try:
+        async with factory.begin() as session:
+            entered = True
+            try:
+                yield session
+            except asyncio.CancelledError as error:
+                body_cancel = error
+                raise
+    except asyncio.CancelledError as error:
+        if entered and error is not body_cancel and observer is not None:
+            guard_observation(observer, observer._record_loss)  # pyright: ignore[reportPrivateUsage]
+        raise
+
+
+def _message_processor(
+    ws: DiscordWebSocket,
+) -> Callable[[str | bytes], Awaitable[None]] | None:
+    try:
+        return ws.received_message
+    except AttributeError:
+        return None
+
+
 def _install_socket(ws: DiscordWebSocket, handle: SignedObservationHandle) -> None:
     previous_receive = cast("Callable[[str], None]", ws.log_receive)
+    previous_message = _message_processor(ws)
     old_socket = handle._socket  # pyright: ignore[reportPrivateUsage]
-    old_wrapper = handle._receive_wrapper  # pyright: ignore[reportPrivateUsage]
-    if old_socket is ws and previous_receive is old_wrapper:
+    old_receive = handle._receive_wrapper  # pyright: ignore[reportPrivateUsage]
+    old_message = handle._received_message_wrapper  # pyright: ignore[reportPrivateUsage]
+    receive_current = old_socket is ws and previous_receive is old_receive
+    message_current = (
+        old_socket is ws and old_message is not None and previous_message is old_message
+    )
+    if receive_current and message_current:
         return
-    if old_socket is not None and old_socket.log_receive is not old_wrapper:
+    if old_socket is not None and (
+        old_socket.log_receive is not old_receive
+        or _message_processor(old_socket) is not old_message
+    ):
         handle._record_loss()  # pyright: ignore[reportPrivateUsage]
-    if old_socket is not ws:
+    replacement = old_socket is not ws
+    if replacement:
         handle.socket_epoch += 1
+    epoch = handle.socket_epoch
 
-    def receive(data: str, /) -> None:
-        if (
-            handle._receive_wrapper is receive  # pyright: ignore[reportPrivateUsage]
-            and ws.log_receive is receive
-        ):
-            guard_observation(handle, lambda: handle.frame(data))
-        return previous_receive(data)
+    if not receive_current:
 
-    ws.log_receive = receive  # pyright: ignore[reportAttributeAccessIssue]  # SDK passes str before decode
-    handle._socket, handle._receive_wrapper = ws, receive  # pyright: ignore[reportPrivateUsage]
-    if ws.log_receive is not receive:
+        def receive(data: str, /) -> None:
+            def observe() -> None:
+                if (
+                    handle._socket is ws  # pyright: ignore[reportPrivateUsage]
+                    and handle.socket_epoch == epoch
+                    and handle._receive_wrapper is receive  # pyright: ignore[reportPrivateUsage]
+                    and ws.log_receive is receive
+                ):
+                    handle.frame(data)
+
+            guard_observation(handle, observe)
+            return previous_receive(data)
+
+        ws.log_receive = receive  # pyright: ignore[reportAttributeAccessIssue]  # SDK passes str before decode
+        installed_receive = receive
+    else:
+        installed_receive = previous_receive
+
+    handle._socket = ws  # pyright: ignore[reportPrivateUsage]
+    handle._receive_wrapper = installed_receive  # pyright: ignore[reportPrivateUsage]
+    if not callable(previous_message):
+        handle._received_message_wrapper = None  # pyright: ignore[reportPrivateUsage]
         handle._record_loss()  # pyright: ignore[reportPrivateUsage]
+        return
+
+    if not message_current:
+        process_message = previous_message
+
+        async def message(data: str | bytes, /) -> None:
+            def provenance() -> tuple[SignedObservationHandle, DiscordWebSocket, int] | None:
+                if handle._socket is not ws or handle.socket_epoch != epoch:  # pyright: ignore[reportPrivateUsage]
+                    return None
+                current = (handle, ws, epoch)
+                if (
+                    handle._received_message_wrapper is message  # pyright: ignore[reportPrivateUsage]
+                    and ws.received_message is message
+                ):
+                    return current
+                outer = _socket_provenance.get()
+                if (
+                    outer is not None
+                    and outer[0] is handle
+                    and outer[1] is ws
+                    and outer[2] == epoch
+                ):
+                    return outer
+                return None
+
+            token = _socket_provenance.set(guard_observation(handle, provenance))
+            try:
+                return await process_message(data)
+            finally:
+                _socket_provenance.reset(token)
+
+        ws.received_message = message
+        installed_message = message
+    else:
+        installed_message = previous_message
+
+    handle._received_message_wrapper = installed_message  # pyright: ignore[reportPrivateUsage]
+    if ws.log_receive is not installed_receive or ws.received_message is not installed_message:
+        handle._record_loss()  # pyright: ignore[reportPrivateUsage]
+    elif replacement:
+        guard_observation(handle, handle._socket_changed)  # pyright: ignore[reportPrivateUsage]
 
 
 def install_signed_observer(bot: discord.Client, handle: SignedObservationHandle) -> None:
@@ -277,6 +384,8 @@ def signed_hook_current(bot: discord.Client, handle: SignedObservationHandle) ->
         and state._update_references is handle._state_wrapper  # pyright: ignore[reportPrivateUsage]
         and ws is not None
         and ws.log_receive is handle._receive_wrapper  # pyright: ignore[reportPrivateUsage]
+        and handle._received_message_wrapper is not None  # pyright: ignore[reportPrivateUsage]
+        and ws.received_message is handle._received_message_wrapper  # pyright: ignore[reportPrivateUsage]
         and bot.ws is ws
     ):
         return True

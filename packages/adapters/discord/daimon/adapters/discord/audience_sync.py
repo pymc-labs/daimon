@@ -76,11 +76,12 @@ import contextlib
 import uuid
 from collections import defaultdict
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, MutableMapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import structlog
+from daimon.adapters.discord._guild_identity import tenant_of
 from daimon.adapters.discord.audience_fold import (
     AudienceBasis,
     RoomRow,
@@ -99,11 +100,18 @@ from daimon.adapters.discord.audience_raw import (
 from daimon.adapters.discord.audience_rest import (
     DiscordRestReader,
     GuildSnapshot,
+    ParsedScan,
     ReadFailed,
     rooms_from_snapshot,
 )
 from daimon.adapters.discord.audience_shadow import ShadowFold, ShadowReport
-from daimon.adapters.discord.member_sync import tenant_of
+from daimon.adapters.discord.signed_events import (
+    ScanTicket,
+    SignedObservationHandle,
+    WriterState,
+    guard_observation,
+    observed_write,
+)
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.session_fence_retry import FenceUnavailable
 from daimon.core.stores import audience_facts as facts_store
@@ -328,9 +336,11 @@ class AudienceSync:
         switch_wait_s: float = SWITCH_WAIT_S,
         shadow: bool = True,
         in_place: bool = True,
+        signed_observer: SignedObservationHandle | None = None,
     ) -> None:
         self._sessionmaker = sessionmaker
         self._reader = reader
+        self._signed_observer = signed_observer
         self._clock = clock
         self._fresh_for = timedelta(seconds=fresh_for_s)
         self._renew_every_s = renew_every_s
@@ -507,7 +517,10 @@ class AudienceSync:
         self._basis.clear()
         self._stored.clear()
         self._raw.clear()  # events are lost: only a whole set may follow
+        raw_due = tuple(self._raw_due) if self._signed_observer is not None else ()
         self._raw_due.clear()
+        for tenant_id in raw_due:
+            self._signed_writer(tenant_id, raw=0)
         if self._shadow is not None:
             self._shadow.lose_all("disconnect")
         running = [slot.task for slot in self._slots.values() if slot.task is not None]
@@ -572,6 +585,7 @@ class AudienceSync:
         by_tenant = {tenant_of(guild.id): guild for guild in guilds}
         await self._renew(by_tenant)
         for tenant_id in list(self._unknown_failed):
+            self._signed_invalidate(tenant_id, "retirement")
             self._unknown_due.add(tenant_id)
             self._start_writer(tenant_id)
         read = await asyncio.gather(*(self._read_roles(t) for t in by_tenant))
@@ -701,20 +715,45 @@ class AudienceSync:
             return False
         started = self._clock()
         raw_since = self._raw_count  # changes up to here are in what the read states
+        observer = self._signed_observer
+        ticket = None
         try:
-            snapshot = await self._reader.read(guild.id, now=started)
-        except ReadFailed as err:
-            log.warning("discord.audience.reconcile_failed", guild_id=str(guild.id), why=err.reason)
-            return False
-        return await self._publish(
-            guild,
-            tenant_id,
-            snapshot,
-            epoch=epoch,
-            changes=changes,
-            started=started,
-            raw_since=raw_since,
-        )
+            if observer is not None:
+                ticket = guard_observation(
+                    observer, lambda: observer.take_ready_allocation(guild.id, tenant_id)
+                )
+            try:
+                if observer is not None and ticket is not None:
+                    h, q = observer, ticket
+
+                    def on_parsed(parsed_scan: ParsedScan) -> None:
+                        guard_observation(h, lambda: h.parsed(q, parsed_scan))
+
+                    snapshot = await self._reader.read(guild.id, now=started, on_parsed=on_parsed)
+                else:
+                    snapshot = await self._reader.read(guild.id, now=started)
+            except ReadFailed as err:
+                log.warning(
+                    "discord.audience.reconcile_failed", guild_id=str(guild.id), why=err.reason
+                )
+                return False
+            accepted = await self._publish(
+                guild,
+                tenant_id,
+                snapshot,
+                epoch=epoch,
+                changes=changes,
+                started=started,
+                raw_since=raw_since,
+                ticket=ticket,
+            )
+            if accepted:
+                ticket = None
+            return accepted
+        finally:
+            if observer is not None and ticket is not None:
+                outstanding = ticket
+                guard_observation(observer, lambda: observer.abandon(outstanding))
 
     # --- the database -----------------------------------------------------------------
 
@@ -728,7 +767,7 @@ class AudienceSync:
         async with (
             asyncio.timeout(self._db_wait_s),
             self._lock(tenant_id),
-            self._sessionmaker.begin() as session,
+            observed_write(self._sessionmaker, self._signed_observer) as session,
         ):
             await session.execute(
                 text(f"SET LOCAL lock_timeout = {max(1, int(self._db_wait_s * 500))}")
@@ -762,6 +801,7 @@ class AudienceSync:
         changes: int,
         started: datetime,
         raw_since: int = 0,
+        ticket: ScanTicket | None = None,
     ) -> bool:
         """Write the read's facts, unless a change crossed it, it is too old or the
         policy moved. Whether a full set was written.
@@ -773,106 +813,157 @@ class AudienceSync:
         right after the commit, and that unknown mark waits on this server's lock and lands
         next (a window of one commit plus one withdrawal write, not closed by a lock across
         processes)."""
-        fresh = AudienceBasis.of(snapshot, own_id=_own_id(guild))
-        raw = await self._raw_wanted(tenant_id)
+        raw_entered = False
+        retirement_entered = False
+        uncertainty_reported = False
         try:
-            async with self._step(tenant_id) as session:
-                if not self._current(tenant_id, epoch, changes, fresh) or guild.unavailable:
-                    raise _Crossed
-                now = self._clock()
-                limit = started + self._reconcile_limit
-                if now >= limit:
-                    log.warning("discord.audience.read_too_old", guild_id=str(guild.id))
+            try:
+                fresh = AudienceBasis.of(snapshot, own_id=_own_id(guild))
+                raw = await self._raw_wanted(tenant_id)
+                try:
+                    async with self._step(tenant_id) as session:
+                        if not self._current(tenant_id, epoch, changes, fresh) or guild.unavailable:
+                            raise _Crossed
+                        now = self._clock()
+                        limit = started + self._reconcile_limit
+                        if now >= limit:
+                            log.warning("discord.audience.read_too_old", guild_id=str(guild.id))
+                            return False
+                        tenant = await get_tenant(session, tenant_id)
+                        if tenant is None or tenant.archived_at is not None:
+                            return False
+                        policy = await load_access_policy(session, tenant_id=tenant_id)
+                        roles = _roles_of(policy)
+                        if not policy.internal_role_ids:
+                            retirement_entered = True
+                            self._signed_invalidate(tenant_id, "retirement")
+                            self._signed_writer(tenant_id, retirement=1)
+                            self._published.pop(tenant_id, None)
+                            self._stored.pop(tenant_id, None)
+                            await facts_store.retire_facts(session, tenant_id=tenant_id, now=now)
+                            return False
+                        rooms = rooms_from_snapshot(
+                            snapshot,
+                            internal_role_ids=roles[0],
+                            team_role_ids=roles[1],
+                            team_room_ids=roles[2],
+                        )
+                        # The only place the policy fence is held, and only to the end of this
+                        # transaction: a policy write cannot commit between the role lists and
+                        # marked rooms checked here and the facts written from them. A busy fence
+                        # or a change to either retires the facts.
+                        try:
+                            await lock_policy_writes_shared(session, tenant_id=tenant_id)
+                        except FenceUnavailable:
+                            retirement_entered = True
+                            self._signed_invalidate(tenant_id, "retirement")
+                            self._signed_writer(tenant_id, retirement=1)
+                            return await self._retire_stale(
+                                session, tenant_id, now, why="policy_busy"
+                            )
+                        if await _policy_roles(session, tenant_id) != roles:
+                            retirement_entered = True
+                            self._signed_invalidate(tenant_id, "retirement")
+                            self._signed_writer(tenant_id, retirement=1)
+                            return await self._retire_stale(
+                                session, tenant_id, now, why="roles_changed"
+                            )
+                        generation = await facts_store.publish_facts(
+                            session,
+                            tenant_id=tenant_id,
+                            rooms=rooms,
+                            now=now,
+                            fresh_until=min(now + self._fresh_for, limit),
+                        )
+                        replay = self._raw_replay(tenant_id) if raw else None
+                        raw = replay is not None
+                        if replay is not None:
+                            raw_entered = True
+                            self._signed_writer(tenant_id, raw=1)
+                            await raw_store.replace_raw_facts(
+                                session,
+                                tenant_id=tenant_id,
+                                facts=raw_facts_of(snapshot),
+                                generation=generation,
+                                now=now,
+                            )
+                            if replay:
+                                self._signed_writer(tenant_id, raw=0)
+                            for change in replay:
+                                await change(session, tenant_id)
+                        if not self._current(tenant_id, epoch, changes, fresh) or guild.unavailable:
+                            raise _Crossed  # rolls the write back
+                except _Crossed:
+                    log.info("discord.audience.read_crossed", guild_id=str(guild.id))
                     return False
-                tenant = await get_tenant(session, tenant_id)
-                if tenant is None or tenant.archived_at is not None:
-                    return False
-                policy = await load_access_policy(session, tenant_id=tenant_id)
-                roles = _roles_of(policy)
-                if not policy.internal_role_ids:
+                except (SQLAlchemyError, AccessPolicyUnreadable, TimeoutError) as err:
+                    self._signed_invalidate(tenant_id, "commit_uncertain")
+                    uncertainty_reported = True
                     self._published.pop(tenant_id, None)
                     self._stored.pop(tenant_id, None)
-                    await facts_store.retire_facts(session, tenant_id=tenant_id, now=now)
-                    return False
-                rooms = rooms_from_snapshot(
-                    snapshot,
-                    internal_role_ids=roles[0],
-                    team_role_ids=roles[1],
-                    team_room_ids=roles[2],
-                )
-                # The only place the policy fence is held, and only to the end of this
-                # transaction: a policy write cannot commit between the role lists and
-                # marked rooms checked here and the facts written from them. A busy fence
-                # or a change to either retires the facts.
-                try:
-                    await lock_policy_writes_shared(session, tenant_id=tenant_id)
-                except FenceUnavailable:
-                    return await self._retire_stale(session, tenant_id, now, why="policy_busy")
-                if await _policy_roles(session, tenant_id) != roles:
-                    return await self._retire_stale(session, tenant_id, now, why="roles_changed")
-                generation = await facts_store.publish_facts(
-                    session,
-                    tenant_id=tenant_id,
-                    rooms=rooms,
-                    now=now,
-                    fresh_until=min(now + self._fresh_for, limit),
-                )
-                replay = self._raw_replay(tenant_id) if raw else None
-                raw = replay is not None
-                if replay is not None:
-                    await raw_store.replace_raw_facts(
-                        session,
-                        tenant_id=tenant_id,
-                        facts=raw_facts_of(snapshot),
-                        generation=generation,
-                        now=now,
+                    log.warning(
+                        "discord.audience.publish_failed",
+                        guild_id=str(guild.id),
+                        err_type=type(err).__name__,
                     )
-                    for change in replay:
-                        await change(session, tenant_id)
-                if not self._current(tenant_id, epoch, changes, fresh) or guild.unavailable:
-                    raise _Crossed  # rolls the write back
-        except _Crossed:
-            log.info("discord.audience.read_crossed", guild_id=str(guild.id))
-            return False
-        except (SQLAlchemyError, AccessPolicyUnreadable, TimeoutError) as err:
-            self._published.pop(tenant_id, None)
-            self._stored.pop(tenant_id, None)
-            log.warning(
-                "discord.audience.publish_failed",
+                    self._unknown_due.add(tenant_id)
+                    self._start_writer(tenant_id)
+                    return False
+            except BaseException:
+                if not uncertainty_reported:
+                    self._signed_invalidate(tenant_id, "commit_uncertain")
+                raise
+        finally:
+            if raw_entered:
+                self._signed_writer(tenant_id, raw=-1)
+            if retirement_entered:
+                self._signed_writer(tenant_id, retirement=-1)
+
+        try:
+            self._raw_published(tenant_id, wrote=raw, generation=generation, since=raw_since)
+            # A change during the commit comes after the last check. When the read cannot
+            # vouch for it, the facts just committed are older than the change: withdraw them
+            # here. An event folded in place withdrew nothing, and one that changed nothing
+            # against the basis neither. The withdrawal waits for this transaction's lock and
+            # runs the moment it is released, with no debounce. Nothing renews facts a change
+            # has crossed, so they are visible for at most one commit plus one withdrawal
+            # write. Otherwise the read's inputs become the basis and its rows the set that
+            # events may close in place.
+            if not self._current(tenant_id, epoch, changes, fresh):
+                self._signed_invalidate(tenant_id, "commit_uncertain")
+                uncertainty_reported = True
+                self._invalidate(tenant_id, guild_id=guild.id, cause="read_crossed")
+                log.info("discord.audience.read_crossed", guild_id=str(guild.id))
+                return False
+            self._basis[tenant_id] = fresh
+            self._stored[tenant_id] = _Stored(guild.id, generation, rows_of(rooms), roles)
+            if self._current(tenant_id, epoch, changes):  # else crossed during the commit
+                self._published[tenant_id] = _Published(generation, epoch, changes, started, roles)
+            log.info(
+                "discord.audience.published",
                 guild_id=str(guild.id),
-                err_type=type(err).__name__,
+                rooms=len(rooms),
+                members=len(snapshot.members),
+                member_pages=snapshot.member_pages,
+                generation=generation,
             )
-            self._unknown_due.add(tenant_id)
-            self._start_writer(tenant_id)
-            return False
-        self._raw_published(tenant_id, wrote=raw, generation=generation, since=raw_since)
-        # A change during the commit comes after the last check. When the read cannot
-        # vouch for it, the facts just committed are older than the change: withdraw them
-        # here. An event folded in place withdrew nothing, and one that changed nothing
-        # against the basis neither. The withdrawal waits for this transaction's lock and
-        # runs the moment it is released, with no debounce. Nothing renews facts a change
-        # has crossed, so they are visible for at most one commit plus one withdrawal
-        # write. Otherwise the read's inputs become the basis and its rows the set that
-        # events may close in place.
-        if not self._current(tenant_id, epoch, changes, fresh):
-            self._invalidate(tenant_id, guild_id=guild.id, cause="read_crossed")
-            log.info("discord.audience.read_crossed", guild_id=str(guild.id))
-            return False
-        self._basis[tenant_id] = fresh
-        self._stored[tenant_id] = _Stored(guild.id, generation, rows_of(rooms), roles)
-        if self._current(tenant_id, epoch, changes):  # else crossed during the commit
-            self._published[tenant_id] = _Published(generation, epoch, changes, started, roles)
-        log.info(
-            "discord.audience.published",
-            guild_id=str(guild.id),
-            rooms=len(rooms),
-            members=len(snapshot.members),
-            member_pages=snapshot.member_pages,
-            generation=generation,
-        )
-        if self._shadow is not None:  # never raises or waits: it measures in its own task
-            self._shadow.published(tenant_id, guild.id, snapshot, rooms, roles, own_id=fresh.own_id)
-        return True
+            if self._shadow is not None:  # never raises or waits: it measures in its own task
+                self._shadow.published(
+                    tenant_id, guild.id, snapshot, rooms, roles, own_id=fresh.own_id
+                )
+            observer = self._signed_observer
+            if observer is not None:
+                guard_observation(
+                    observer,
+                    lambda: observer.published(
+                        tenant_id, ticket, generation, raw, roles, rooms, snapshot
+                    ),
+                )
+            return True
+        except BaseException:
+            if not uncertainty_reported:
+                self._signed_invalidate(tenant_id, "commit_uncertain")
+            raise
 
     async def _raw_wanted(self, tenant_id: uuid.UUID) -> bool:
         """Whether a publish writes raw facts: Spaces is Report only or On. Read in its own
@@ -920,6 +1011,7 @@ class AudienceSync:
         if not wrote:
             self._raw.pop(tenant_id, None)
             self._raw_due.pop(tenant_id, None)
+            self._signed_writer(tenant_id, raw=0)
             return
         self._raw[tenant_id] = generation
         due = [c for c in self._raw_due.get(tenant_id, ()) if c[0] > since]
@@ -927,6 +1019,63 @@ class AudienceSync:
             self._raw_due[tenant_id] = due
         else:
             self._raw_due.pop(tenant_id, None)
+        self._signed_writer(tenant_id, raw=0)
+
+    def _signed_invalidate(self, t: uuid.UUID, reason: str) -> None:
+        observer = self._signed_observer
+        if observer is not None:
+            guard_observation(observer, lambda: observer.invalidate(t, reason))
+
+    def _signed_writer(
+        self,
+        t: uuid.UUID,
+        *,
+        raw: int | None = None,
+        retirement: int | None = None,
+        closure: int | None = None,
+    ) -> None:
+        observer = self._signed_observer
+        if observer is None:
+            return
+
+        def observe() -> None:
+            old = observer.writers.get(t, WriterState(0, 0, 0, False, 0, 0, False, 0, False, 0))
+            if raw is not None:
+                state = replace(
+                    old,
+                    raw_version=old.raw_version + 1,
+                    raw_active=old.raw_active + raw,
+                    raw_due=bool(self._raw_due.get(t)),
+                )
+            elif retirement is not None:
+                state = replace(
+                    old,
+                    ordinary_version=old.ordinary_version + 1,
+                    retirement_active=old.retirement_active + retirement,
+                    retirement_due=(
+                        t in self._unknown_due
+                        or t in self._unknown_failed
+                        or t in self._withdraw_cause
+                    ),
+                )
+            else:
+                assert closure is not None
+                state = replace(
+                    old,
+                    ordinary_version=old.ordinary_version + 1,
+                    closure_active=old.closure_active + closure,
+                    closure_due=t in self._closing_due,
+                )
+            if min(state.raw_active, state.retirement_active, state.closure_active) < 0:
+                raise ValueError("Invalid active audience writer count")
+            observer.writers_changed(t, state)
+
+        guard_observation(observer, observe)
+
+    def _signed_loss(self) -> None:
+        observer = self._signed_observer
+        if isinstance(observer, SignedObservationHandle) and not observer.lost_through:
+            guard_observation(observer, lambda: observer._record_loss())  # pyright: ignore[reportPrivateUsage]
 
     def _queue_raw(self, tenant_id: uuid.UUID, event: str, data: Mapping[str, Any]) -> None:
         """Queue the single change an event states for the server's raw facts. A payload
@@ -935,17 +1084,20 @@ class AudienceSync:
         try:
             change = raw_change(event, data)
         except ReadFailed as err:
+            self._signed_invalidate(tenant_id, "raw_failed")
             log.warning(
                 "discord.audience.raw_change_unreadable", gateway_event=event, why=err.reason
             )
             return
         except Exception as err:  # the withdrawal after this must still run
+            self._signed_invalidate(tenant_id, "raw_failed")
             log.exception("discord.audience.raw_change_failed", err_type=type(err).__name__)
             return
         if change is None:
             return
         self._raw_count += 1
         self._raw_due.setdefault(tenant_id, []).append((self._raw_count, change))
+        self._signed_writer(tenant_id, raw=0)
         if tenant_id not in self._raw_writers:
             self._raw_writers[tenant_id] = asyncio.create_task(
                 self._write_raw(tenant_id), name="discord.audience_raw_facts"
@@ -959,24 +1111,40 @@ class AudienceSync:
         await after its last check."""
         try:
             while self._raw_due.get(tenant_id):
+                entered = False
                 try:
-                    async with self._step(tenant_id) as session:
-                        due = self._raw_due.pop(tenant_id, [])
-                        if tenant_id not in self._raw:
-                            return
-                        for _, change in due:
-                            await change(session, tenant_id)
-                except (SQLAlchemyError, TimeoutError) as err:
-                    log.warning(
-                        "discord.audience.raw_facts_failed",
-                        tenant_id=str(tenant_id),
-                        err_type=type(err).__name__,
-                    )
-                    await self._raw_lost(tenant_id)
-                    return
+                    try:
+                        async with self._step(tenant_id) as session:
+                            due = self._raw_due.pop(tenant_id, [])
+                            if due:
+                                entered = True
+                                self._signed_writer(tenant_id, raw=1)
+                            if tenant_id not in self._raw:
+                                return
+                            for _, change in due:
+                                await change(session, tenant_id)
+                    except (SQLAlchemyError, TimeoutError) as err:
+                        self._signed_invalidate(tenant_id, "raw_failed")
+                        self._signed_writer(tenant_id, raw=0)
+                        log.warning(
+                            "discord.audience.raw_facts_failed",
+                            tenant_id=str(tenant_id),
+                            err_type=type(err).__name__,
+                        )
+                        await self._raw_lost(tenant_id)
+                        return
+                except BaseException:
+                    self._signed_invalidate(tenant_id, "raw_failed")
+                    if entered:
+                        self._signed_loss()
+                    raise
+                finally:
+                    if entered:
+                        self._signed_writer(tenant_id, raw=-1)
         finally:
             if self._raw_writers.get(tenant_id) is asyncio.current_task():
                 del self._raw_writers[tenant_id]
+                self._signed_writer(tenant_id, raw=0)
 
     async def _raw_lost(self, tenant_id: uuid.UUID) -> None:
         """Single changes were lost, so the stored raw facts are behind Discord. They are
@@ -986,22 +1154,34 @@ class AudienceSync:
         it then, so its facts lapse within `FRESH_FOR_S`."""
         generation = self._raw.pop(tenant_id, None)
         self._raw_due.pop(tenant_id, None)
+        self._signed_writer(tenant_id, raw=0)
         slot = self._slots.get(tenant_id)
         if generation is not None:
+            self._signed_writer(tenant_id, raw=1)
             try:
-                async with self._step(tenant_id) as session:
-                    await raw_store.stale_raw_facts(
-                        session, tenant_id=tenant_id, generation=generation
+                try:
+                    async with self._step(tenant_id) as session:
+                        await raw_store.stale_raw_facts(
+                            session, tenant_id=tenant_id, generation=generation
+                        )
+                except (SQLAlchemyError, TimeoutError) as err:
+                    self._signed_invalidate(tenant_id, "raw_failed")
+                    log.warning(
+                        "discord.audience.raw_facts_stale_failed",
+                        tenant_id=str(tenant_id),
+                        err_type=type(err).__name__,
                     )
-            except (SQLAlchemyError, TimeoutError) as err:
-                log.warning(
-                    "discord.audience.raw_facts_stale_failed",
-                    tenant_id=str(tenant_id),
-                    err_type=type(err).__name__,
-                )
-                stored = self._stored.get(tenant_id)
-                guild_id = slot.guild.id if slot is not None else stored.guild_id if stored else 0
-                self._invalidate(tenant_id, guild_id=guild_id, cause="raw_facts_lost")
+                    stored = self._stored.get(tenant_id)
+                    guild_id = (
+                        slot.guild.id if slot is not None else stored.guild_id if stored else 0
+                    )
+                    self._invalidate(tenant_id, guild_id=guild_id, cause="raw_facts_lost")
+            except BaseException:
+                self._signed_invalidate(tenant_id, "raw_failed")
+                self._signed_loss()
+                raise
+            finally:
+                self._signed_writer(tenant_id, raw=-1)
         if slot is not None:
             self._request(slot.guild, fresh=True)
 
@@ -1023,6 +1203,7 @@ class AudienceSync:
         the change is an update event (`benign`), which `_note` has recorded to compare
         with what the read saw. `cause` (a gateway event's kind, or what else withdrew the
         facts) is logged with `guild_id` when the write withdraws a published set."""
+        self._signed_invalidate(tenant_id, "retirement")
         self._changes[tenant_id] += 1
         slot = self._slots.get(tenant_id)
         if slot is not None and slot.reading and not benign:
@@ -1034,6 +1215,7 @@ class AudienceSync:
         self._start_writer(tenant_id)
 
     def _start_writer(self, tenant_id: uuid.UUID) -> None:
+        self._signed_writer(tenant_id, retirement=0)
         if tenant_id in self._writers:
             return
         self._writers[tenant_id] = asyncio.create_task(
@@ -1059,30 +1241,41 @@ class AudienceSync:
         while tenant_id in self._unknown_due:
             self._unknown_due.discard(tenant_id)
             cause = self._withdraw_cause.pop(tenant_id, None)
+            self._signed_writer(tenant_id, retirement=1)
             try:
-                async with self._step(tenant_id) as session:
-                    retired = await facts_store.retire_facts(
-                        session, tenant_id=tenant_id, now=self._clock()
+                try:
+                    async with self._step(tenant_id) as session:
+                        self._signed_invalidate(tenant_id, "retirement")
+                        retired = await facts_store.retire_facts(
+                            session, tenant_id=tenant_id, now=self._clock()
+                        )
+                except (SQLAlchemyError, TimeoutError) as err:
+                    if cause is not None:
+                        self._withdraw_cause.setdefault(tenant_id, cause)
+                    self._unknown_failed.add(tenant_id)
+                    self._signed_invalidate(tenant_id, "retirement")
+                    log.warning(
+                        "discord.audience.unknown_failed",
+                        tenant_id=str(tenant_id),
+                        err_type=type(err).__name__,
                     )
-            except (SQLAlchemyError, TimeoutError) as err:
-                if cause is not None:
-                    self._withdraw_cause.setdefault(tenant_id, cause)
-                self._unknown_failed.add(tenant_id)
-                log.warning(
-                    "discord.audience.unknown_failed",
-                    tenant_id=str(tenant_id),
-                    err_type=type(err).__name__,
-                )
-                return
-            self._unknown_failed.discard(tenant_id)
-            if retired and cause is not None:
-                log.info("discord.audience.withdrawn", guild_id=str(cause[0]), cause=cause[1])
+                    return
+                self._unknown_failed.discard(tenant_id)
+                if retired and cause is not None:
+                    log.info("discord.audience.withdrawn", guild_id=str(cause[0]), cause=cause[1])
+            except BaseException:
+                self._signed_invalidate(tenant_id, "retirement")
+                self._signed_loss()
+                raise
+            finally:
+                self._signed_writer(tenant_id, retirement=-1)
 
     async def _wait_writers(self, tenants: Iterable[uuid.UUID]) -> None:
         writers = [w for t in tenants if (w := self._writers.get(t)) is not None]
         await asyncio.gather(*writers, return_exceptions=True)
 
     def _start_closer(self, tenant_id: uuid.UUID) -> None:
+        self._signed_writer(tenant_id, closure=0)
         if tenant_id in self._closers:
             return
         self._closers[tenant_id] = asyncio.create_task(
@@ -1096,7 +1289,15 @@ class AudienceSync:
         try:
             while tenant_id in self._closing_due:
                 self._closing_due.discard(tenant_id)
-                await self._close_once(tenant_id)
+                self._signed_writer(tenant_id, closure=1)
+                try:
+                    await self._close_once(tenant_id)
+                except BaseException:
+                    self._signed_invalidate(tenant_id, "closure")
+                    self._signed_loss()
+                    raise
+                finally:
+                    self._signed_writer(tenant_id, closure=-1)
         finally:
             if self._closers.get(tenant_id) is asyncio.current_task():
                 del self._closers[tenant_id]
@@ -1128,6 +1329,7 @@ class AudienceSync:
             async with self._step(tenant_id) as session:
                 if self._stored.get(tenant_id) is not stored:
                     return
+                self._signed_invalidate(tenant_id, "closure")
                 applied = await facts_store.close_rooms(
                     session,
                     tenant_id=tenant_id,
@@ -1137,6 +1339,7 @@ class AudienceSync:
                     now=self._clock(),
                 )
         except (SQLAlchemyError, TimeoutError) as err:
+            self._signed_invalidate(tenant_id, "closure")
             log.warning(
                 "discord.audience.close_failed",
                 guild_id=str(stored.guild_id),
@@ -1145,6 +1348,7 @@ class AudienceSync:
             self._withdraw_and_read(tenant_id, stored, cause="close_failed")
             return
         except Exception as err:  # a fault here must not leave a room open: withdraw
+            self._signed_invalidate(tenant_id, "closure")
             log.exception(
                 "discord.audience.close_failed",
                 guild_id=str(stored.guild_id),
@@ -1223,6 +1427,7 @@ class AudienceSync:
             )
             return
         if not renewed and self._published.get(tenant_id) is published:
+            self._signed_invalidate(tenant_id, "retirement")
             del self._published[tenant_id]  # lapsed or retired: the next tick reads again
             self._stored.pop(tenant_id, None)
 

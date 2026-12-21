@@ -1,5 +1,5 @@
 """Our own REST read of a server: all or nothing, bounded, and polite to Discord's rate
-limits. Discord is a fake (`httpx.MockTransport`); waits are a few milliseconds."""
+limits. Discord is a fake (`httpx.MockTransport`), with controlled waits."""
 
 from __future__ import annotations
 
@@ -7,10 +7,12 @@ import asyncio
 import copy
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
+from daimon.adapters.discord import audience_rest
 from daimon.adapters.discord.audience_rest import (
     MEMBER_PAGE,
     DiscordRestReader,
@@ -43,7 +45,7 @@ async def test_a_read_turns_raw_payloads_into_room_facts_and_pages_to_the_end() 
     server.members.append(timed_out)
     discord_api = fake.RestDiscord(server)
 
-    snapshot = await discord_api.reader().read(fake.GUILD, now=NOW)
+    snapshot = await discord_api.reader(retry_backoff_s=0).read(fake.GUILD, now=NOW)
 
     assert _facts(snapshot) == {
         "1": RoomFacts(False, False),
@@ -61,7 +63,7 @@ async def test_a_read_turns_raw_payloads_into_room_facts_and_pages_to_the_end() 
 
     server.members = [fake.rest_member(1000 + n, fake.CORE) for n in range(MEMBER_PAGE)]
     server.owner_id = 1000
-    snapshot = await discord_api.reader().read(fake.GUILD, now=NOW)
+    snapshot = await discord_api.reader(retry_backoff_s=0).read(fake.GUILD, now=NOW)
     assert len(snapshot.members) == MEMBER_PAGE
     assert snapshot.member_pages == 2, "exactly 1,000 members: a second, empty page ends it"
 
@@ -160,7 +162,7 @@ async def test_a_failed_member_page_or_a_lost_answer_fails_the_whole_read() -> N
 
     server.hooks["members"] = second_page_down
     with pytest.raises(ReadFailed) as failed:
-        await discord_api.reader(attempts=2).read(fake.GUILD, now=NOW)
+        await discord_api.reader(attempts=2, retry_backoff_s=0).read(fake.GUILD, now=NOW)
     assert failed.value.reason == "attempts_exhausted"
     assert server.reads["members"] == 3, "page one, then page two twice"
 
@@ -169,25 +171,53 @@ async def test_a_failed_member_page_or_a_lost_answer_fails_the_whole_read() -> N
 
     server.hooks = {"channels": forbidden}
     with pytest.raises(ReadFailed) as failed:
-        await discord_api.reader().read(fake.GUILD, now=NOW)
+        await discord_api.reader(retry_backoff_s=0).read(fake.GUILD, now=NOW)
     assert failed.value.reason == "http_403", "no retry for a refusal"
 
 
-async def test_a_read_never_outlives_its_deadline() -> None:
+async def test_a_read_never_outlives_its_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
     server = fake.RestServer()
     discord_api = fake.RestDiscord(server)
-    never = asyncio.Event()
+    entered, never = asyncio.Event(), asyncio.Event()
+    deadline = asyncio.timeout(None)
+    budgets = []
 
     async def hang(_request: httpx.Request) -> None:
+        entered.set()
         await never.wait()
 
+    def timeout(budget: float) -> asyncio.Timeout:
+        budgets.append(budget)
+        return deadline
+
     server.hooks["members"] = hang
-    loop = asyncio.get_running_loop()
-    started = loop.time()
-    with pytest.raises(ReadFailed) as failed:
-        await discord_api.reader(scan_deadline_s=0.05).read(fake.GUILD, now=NOW)
+    _replace_rest_asyncio(monkeypatch, timeout=timeout)
+    reading = asyncio.create_task(
+        discord_api.reader(scan_deadline_s=5, retry_backoff_s=0).read(fake.GUILD, now=NOW)
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert budgets == [5]
+        deadline.reschedule(asyncio.get_running_loop().time())
+        with pytest.raises(ReadFailed) as failed:
+            await asyncio.wait_for(reading, 2)
+    finally:
+        reading.cancel()
+        await asyncio.gather(reading, return_exceptions=True)
     assert failed.value.reason == "deadline"
-    assert loop.time() - started < 0.5
+
+
+def _replace_rest_asyncio(monkeypatch, *, sleep=asyncio.sleep, timeout=asyncio.timeout):
+    monkeypatch.setattr(
+        audience_rest,
+        "asyncio",
+        SimpleNamespace(
+            get_running_loop=asyncio.get_running_loop,
+            TaskGroup=asyncio.TaskGroup,
+            sleep=sleep,
+            timeout=timeout,
+        ),
+    )
 
 
 def _limited(*, is_global: bool, retry_after: float) -> httpx.Response:
@@ -202,100 +232,165 @@ def _limited(*, is_global: bool, retry_after: float) -> httpx.Response:
     )
 
 
-async def test_429_cooldowns_are_shared_kept_between_reads_and_survive_a_cancel() -> None:
+async def test_429_cooldowns_are_shared_kept_between_reads_and_survive_a_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A route 429 holds back only its route, a global one every route of every server.
     The cooldowns are plain numbers on the reader, so a read cancelled while it waits
     leaves them standing, and the next read waits out the rest instead of hanging."""
     one, two = fake.RestServer(), fake.RestServer(4001)
     discord_api = fake.RestDiscord(one, two)
-    reader = discord_api.reader(attempts=2)
-    loop = asyncio.get_running_loop()
+    now = 0.0
+    held = False
+    entered, release = asyncio.Event(), asyncio.Event()
+    delays = []
+
+    async def sleep(delay: float) -> None:
+        nonlocal now
+        delays.append(delay)
+        if held:
+            entered.set()
+            await release.wait()
+        now += delay
+
+    _replace_rest_asyncio(monkeypatch, sleep=sleep)
+    reader = discord_api.reader(attempts=2, retry_backoff_s=0, monotonic=lambda: now)
     sent: list[tuple[str, float]] = []
     first = [True]
 
     async def route_limited(request: httpx.Request) -> httpx.Response | None:
-        sent.append(("members", loop.time()))
+        sent.append(("members", now))
         if first[0]:
             first[0] = False
             return _limited(is_global=False, retry_after=0.03)
         return None
 
     one.hooks["members"] = route_limited
-    started = loop.time()
     await reader.read(fake.GUILD, now=NOW)
-    assert len(sent) == 2 and sent[1][1] - sent[0][1] >= 0.03, "the retry waited out the route"
-    assert reader.limits.global_until < started, "a route limit is not global"
+    assert sent == [("members", 0), ("members", 0.03)], "the retry waited out the route"
+    assert delays == [0.03]
+    assert reader.limits.global_until == 0, "a route limit is not global"
 
     # A global 429 on server one holds back server two's read, which is cancelled while
     # it waits; the next read still waits out the rest, then reaches Discord.
+    global_attempts = 0
+
     async def global_limited(_request: httpx.Request) -> httpx.Response:
+        nonlocal global_attempts, held
+        global_attempts += 1
+        if global_attempts == 2:
+            held = True
         return _limited(is_global=True, retry_after=0.04)
 
     one.hooks = {"guild": global_limited}
     with pytest.raises(ReadFailed):
         await reader.read(fake.GUILD, now=NOW)
+    assert global_attempts == 2
     until = reader.limits.global_until
-    assert until > loop.time()
+    assert until > now
     before = len(discord_api.log)
+    entered.clear()
     waiting = asyncio.create_task(reader.read(4001, now=NOW))
-    await asyncio.sleep(0.01)
-    assert len(discord_api.log) == before, "server two waits for the global cooldown"
-    waiting.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await waiting
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert len(discord_api.log) == before, "server two waits for the global cooldown"
+        assert delays[-1] == pytest.approx(until - now)
+    finally:
+        waiting.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
     assert reader.limits.global_until == until, "the cancel left the cooldown standing"
 
     snapshot = await reader.read(4001, now=NOW)
-    assert loop.time() >= until and snapshot.guild_id == "4001", "then it reads, not hangs"
+    assert now == until and snapshot.guild_id == "4001", "then it reads, not hangs"
     assert len(discord_api.log) == before + 4
 
     # A cooldown longer than the read's deadline fails the read at once.
-    reader_two = fake.RestDiscord(two).reader(scan_deadline_s=1)
-    reader_two.limits.global_until = loop.time() + 10
-    started = loop.time()
+    reader_two = fake.RestDiscord(two).reader(
+        scan_deadline_s=1, retry_backoff_s=0, monotonic=lambda: now
+    )
+    reader_two.limits.global_until = now + 10
+    before_waits = len(delays)
     with pytest.raises(ReadFailed) as failed:
         await reader_two.read(4001, now=NOW)
-    assert failed.value.reason == "rate_limited" and loop.time() - started < 0.5
+    assert failed.value.reason == "rate_limited" and len(delays) == before_waits
 
 
-async def test_a_waiting_request_honours_a_cooldown_that_grew_while_it_slept() -> None:
+async def test_a_waiting_request_honours_a_cooldown_that_grew_while_it_slept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Another server's global 429 can lengthen the cooldown while a request waits out the
     old one: it waits again instead of going early."""
     server = fake.RestServer()
-    reader = fake.RestDiscord(server).reader()
-    loop = asyncio.get_running_loop()
+    now = 0.0
+    reader = fake.RestDiscord(server).reader(retry_backoff_s=0, monotonic=lambda: now)
     sent: list[float] = []
+    sleeping: asyncio.Queue[tuple[float, asyncio.Future[None]]] = asyncio.Queue()
+
+    async def sleep(delay: float) -> None:
+        wake = asyncio.get_running_loop().create_future()
+        sleeping.put_nowait((delay, wake))
+        await wake
 
     async def record(_request: httpx.Request) -> None:
-        sent.append(loop.time())
+        sent.append(now)
+
+    async def collect_waits(delay: float) -> list[asyncio.Future[None]]:
+        waits = [await asyncio.wait_for(sleeping.get(), 2) for _ in range(4)]
+        assert [seconds for seconds, _ in waits] == pytest.approx([delay] * 4)
+        assert sent == [], "all requests are still waiting"
+        return [wake for _, wake in waits]
 
     for route in ("guild", "channels", "threads", "members"):
         server.hooks[route] = record
-    reader.limits.global_until = loop.time() + 0.02
+    _replace_rest_asyncio(monkeypatch, sleep=sleep)
+    reader.limits.global_until = 0.02
     reading = asyncio.create_task(reader.read(fake.GUILD, now=NOW))
-    await asyncio.sleep(0.01)
-    extended = reader.limits.global_until = loop.time() + 0.04  # a 429 elsewhere, meanwhile
-    await reading
-    assert len(sent) == 4 and min(sent) >= extended, "no request before the longer cooldown"
+    try:
+        original = await collect_waits(0.02)
+        reader.limits.global_until = 0.04
+        now = 0.02
+        for wake in original:
+            wake.set_result(None)
+        extended = await collect_waits(0.02)
+        now = 0.04
+        for wake in extended:
+            wake.set_result(None)
+        await asyncio.wait_for(reading, 2)
+    finally:
+        reading.cancel()
+        await asyncio.gather(reading, return_exceptions=True)
+    assert sent == [0.04] * 4, "no request before the longer cooldown"
 
 
-async def test_an_exhausted_bucket_cools_its_route_before_the_next_request() -> None:
+async def test_an_exhausted_bucket_cools_its_route_before_the_next_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     server = fake.RestServer()
     server.members = [fake.rest_member(1000 + n, fake.CORE) for n in range(MEMBER_PAGE)]
     server.owner_id = 1000
     discord_api = fake.RestDiscord(server)
-    loop = asyncio.get_running_loop()
+    now = 0.0
     sent: list[float] = []
+    waits = []
+
+    async def sleep(delay: float) -> None:
+        nonlocal now
+        waits.append(delay)
+        now += delay
 
     async def last_in_bucket(request: httpx.Request) -> httpx.Response:
-        sent.append(loop.time())
+        sent.append(now)
         answer = server.payload("members", request.url.params)
         headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset-After": "0.03"}
         return httpx.Response(200, json=answer, headers=headers)
 
     server.hooks["members"] = last_in_bucket
-    await discord_api.reader().read(fake.GUILD, now=NOW)
-    assert len(sent) == 2 and sent[1] - sent[0] >= 0.03
+    _replace_rest_asyncio(monkeypatch, sleep=sleep)
+    await discord_api.reader(retry_backoff_s=0, monotonic=lambda: now).read(fake.GUILD, now=NOW)
+    assert sent == [0, 0.03]
+    assert waits == [0.03]
 
 
 def _signed_payloads() -> dict[str, Any]:
@@ -632,6 +727,68 @@ async def test_on_parsed_preserves_ordinary_result_and_failures(observer_error):
     with pytest.raises(asyncio.CancelledError):
         await cancelled
     assert not scans, "failed and cancelled ordinary reads do not invoke the callback"
+
+
+@pytest.mark.parametrize("observer_error", [RuntimeError, asyncio.CancelledError])
+@pytest.mark.usefixtures("db_clean")
+async def test_audience_parsed_failure_records_loss_on_the_actual_observer(
+    db_committing_engine, monkeypatch, observer_error
+):
+    from daimon.adapters.discord.member_sync import tenant_of
+    from daimon.adapters.discord.signed_events import ReadyAllocation
+    from daimon.adapters.discord.signed_worker import Offered
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from .signed_support import OWNER, ActiveHandle, Clock, Probe, connect
+    from .test_audience_sync import START, World, _setup, _status
+    from .test_audience_sync import Clock as OrdinaryClock
+
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions() as session:
+        await _setup(session)
+    clock, world = OrdinaryClock(), World()
+    observer = ActiveHandle(OWNER, clock=Clock(), guilds=(fake.GUILD,))
+    client, _, _ = await connect(observer, bot_user_id=str(fake.BOT))
+    observer.ownership_restored()
+    inbox = observer.bind(asyncio.get_running_loop())
+    Probe().drain(inbox)
+    inbox.worker_at = 0.0
+    tenant = tenant_of(fake.GUILD)
+    allocation = ReadyAllocation(tenant, 1, START, 1, observer.socket_epoch, OWNER, str(fake.BOT))
+    assert inbox.put_ready(fake.GUILD, Offered(allocation, 0.0)), "the callback needs a real ticket"
+    audience = world.sync(sessions, clock, signed_observer=observer, reader={"retry_backoff_s": 0})
+    parsed, published = [], []
+    publish = audience._publish
+
+    def broken_callback(ticket, scan):
+        parsed.append((ticket, scan, observer.issued))
+        raise observer_error("optional observer")
+
+    async def record_publication(guild, tenant_id, snapshot, **kwargs):
+        published.append((snapshot, observer.lost_through))
+        return await publish(guild, tenant_id, snapshot, **kwargs)
+
+    monkeypatch.setattr(observer, "parsed", broken_callback)
+    monkeypatch.setattr(audience, "_publish", record_publication)
+    try:
+        assert await asyncio.wait_for(audience.reconcile(world.guild), 5), (
+            "ordinary publication succeeds"
+        )
+        assert len(parsed) == 1, "the reader invoked the ticketed production callback"
+        ((_, scan, issued),) = parsed
+        ((snapshot, loss),) = published
+        assert loss == issued + 1, (
+            "the actual handle recorded loss before the publication transaction"
+        )
+        assert scan.snapshot is snapshot, "the original reader result reaches the transaction"
+        assert world.server.reads["members"] == 1, "observer failure adds no requests"
+        status = await _status(sessions, clock)
+        assert status is not None and status.usable, (
+            "a separate transaction sees the ordinary publication"
+        )
+    finally:
+        observer.stop()
+        await client.close()
 
 
 @pytest.mark.parametrize(

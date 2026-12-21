@@ -214,7 +214,7 @@ class RestDiscord:
         return httpx.Response(200, json=server.payload(route, request.url.params))
 
     def reader(self, **kwargs: Any) -> DiscordRestReader:
-        options: dict[str, Any] = {"retry_backoff_s": 0.001, **kwargs}
+        options: dict[str, Any] = {"retry_backoff_s": 0, **kwargs}
         return DiscordRestReader(
             SecretStr("fictional-token"),
             api=API,

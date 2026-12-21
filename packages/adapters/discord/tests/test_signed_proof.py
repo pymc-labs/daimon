@@ -7,10 +7,11 @@ import asyncio
 import inspect
 import json
 import threading
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from secrets import randbits
 
 import pytest
@@ -113,7 +114,7 @@ class Installation:
                     value = await condition()
                     if value:
                         return value
-                    assert not self.handle.inbox.failed, (
+                    assert not self.handle._inbox.failed, (
                         f"worker failed before {condition.__name__}"
                     )
                     await self.signal.wait()
@@ -298,6 +299,7 @@ async def installation(
         await case.switch("on")
         monkeypatch.setattr(evidence_reader, "_monotonic", clock)
         monkeypatch.setattr(evidence_store, "_monotonic", clock)
+        case.maintain_once = proof.SignedProof._maintain
         case.steps = WorkerSteps(monkeypatch, handle, proof, signal)
         handle.ownership_restored()
         inbox = handle.bind(loop)
@@ -1452,19 +1454,57 @@ async def test_unknown_positive_result_is_never_retried(installation, monkeypatc
     assert len(exit_observations) == 1, "an uncertain grant is never submitted a second time"
 
 
-async def test_lost_worker_cannot_recover_from_healthy_reports(installation, monkeypatch):
+@pytest.mark.parametrize("history", ["rejected", "maintenance", "gap"])
+async def test_lost_worker_cannot_recover_from_healthy_reports(installation, monkeypatch, history):
     case = installation
     first = await case.confirm(await case.publish(await case.take()))
     inbox = case.handle.inbox
     offer = inbox.offer
+    issued = case.handle.issued
+    rejected = []
 
     def reject_writer(notice):
-        return False if notice.kind == "writers_changed" else offer(notice)
+        if notice.kind == "writers_changed":
+            rejected.append(notice.n)
+            return history == "gap"
+        return offer(notice)
 
-    monkeypatch.setattr(inbox, "offer", reject_writer)
-    case.handle.writers_changed(TENANT, replace(case.handle.writers[TENANT], raw_version=1))
-    # A later notice exposes the missing number even if the worker ignores lost_through.
-    case.dispatch("MESSAGE_CREATE", _message(1, fake.CORE))
+    async def inspect_loss():
+        case.driver._observe_loss()
+        guild = case.driver._guilds[TENANT]
+        return case.driver._lost, guild.withdraw_through, guild.withdraw_due
+
+    async def run_on_worker(operation):
+        future = asyncio.run_coroutine_threadsafe(operation, case.steps.loop)
+        return await asyncio.wait_for(asyncio.wrap_future(future), HANG_S)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(inbox, "offer", reject_writer)
+        patch.setattr(case.steps, "wake", lambda: None)
+        case.handle.writers_changed(TENANT, replace(case.handle.writers[TENANT], raw_version=1))
+        assert rejected == [issued + 1]
+        assert case.handle.issued == issued + 1
+        if history == "gap":
+            assert case.handle.lost_through == 0 and not inbox.lost
+            case.dispatch("MESSAGE_CREATE", _message(1, fake.CORE))
+            await run_on_worker(case.driver._drain())
+            assert case.driver._lost, "the later number exposes the silently omitted writer"
+        else:
+            assert case.handle.lost_through == issued + 1, (
+                "the rejected writer records loss before any later notice"
+            )
+            if history == "maintenance":
+                assert await run_on_worker(inspect_loss()) == (True, first.certification, 0.0)
+                await run_on_worker(case.maintain_once(case.driver))
+                row = await case.evidence()
+                assert row is not None
+                assert (row.certification, row.generation, row.confirmed_at) == (
+                    first.certification,
+                    None,
+                    None,
+                ), "one maintenance opportunity withdraws the retained certification"
+                assert row.scan_started_at is None
+    case.steps.wake()
     assert (await case.withdrawn()).certification == first.certification
     requests = inbox.requested_report
     after_loss = len(case.sql)
@@ -3333,12 +3373,11 @@ async def test_ticketless_untracked_publication_does_not_expand_writer_scope(ins
     first = await _fresh(case)
     other = 4999
     tenant = tenant_of(other)
-    case.handle._offer(
-        "published",
-        other,
-        tenant,
-        worker.Publication(1, False, ROLES, None, None, None),
-    )
+    snapshot = audience_rest.GuildSnapshot(str(other), "2", {}, (), (), 0)
+    issued = case.handle.issued
+    case.handle.published(tenant, None, 1, False, ROLES, {}, snapshot)
+    assert case.handle.issued == issued + 1
+    assert case.handle.lost_through == 0
     case.handle._emit_report()
     await _settled(case)
     assert tenant not in case.driver._guilds
@@ -3366,6 +3405,454 @@ async def test_startup_mirror_overlap_misses_no_ordinary_work(installation):
     assert stored == generation, "the ordinary publication is unaffected"
     fresh = await case.confirm(await case.publish(await case.take()))
     assert fresh.generation == generation + 1, "the next ordinary read qualifies"
+
+
+async def test_real_reload_overlap_requires_a_later_ordinary_scan(production_evidence, monkeypatch):
+    from daimon.adapters.discord import member_sync
+
+    case, bot, guild, _, _, _, _, _, _ = production_evidence
+    sync = bot._audience_sync
+    entered, finish = asyncio.Event(), asyncio.Event()
+    replace_list = member_sync.members_store.replace_members
+    publications = []
+    publish = case.handle.published
+
+    async def hold(*args, **kwargs):
+        entered.set()
+        await finish.wait()
+        return await replace_list(*args, **kwargs)
+
+    def record(*args):
+        publications.append((args[2], case.handle.writers[TENANT].mirror_active))
+        return publish(*args)
+
+    monkeypatch.setattr(member_sync.members_store, "replace_members", hold)
+    monkeypatch.setattr(case.handle, "published", record)
+    monkeypatch.setattr(type(guild), "chunked", property(lambda self: True))
+    task = asyncio.create_task(bot._member_sync.reload(guild))
+    try:
+        await asyncio.wait_for(entered.wait(), HANG_S)
+        await asyncio.wait_for(sync.settle(), HANG_S)
+        assert publications == [(1, 1)], "the ordinary scan publishes during the real reload"
+        await case.steps.idle()
+        assert await case.evidence() is None
+        assert len(case.api.log) == 4
+    finally:
+        finish.set()
+        await asyncio.wait_for(task, HANG_S)
+    await case.steps.idle()
+    assert await case.evidence() is None, "completion cannot qualify the overlapping scan"
+    assert len(case.api.log) == 4
+    assert await sync.reconcile(guild)
+    assert (await case.confirm(2)).generation == 2
+    assert len(case.api.log) == 8
+
+
+async def test_raw_disabled_publication_retires_the_real_projection(production_evidence):
+    case, bot, guild, lease, readers, _, _, _, _ = production_evidence
+    sync = bot._audience_sync
+    assert await sync.reconcile(guild)
+    first = await case.confirm(1)
+    fixed = await _saved_production_proof(readers)
+    assert isinstance(await _confirm_production_proof(readers, fixed), ProofConfirmation)
+    await case.switch("off")
+    transfers = []
+    publish = case.handle.published
+
+    def record(t, ticket, generation, raw, roles, rooms, snapshot):
+        transfers.append((t, generation, raw))
+        return publish(t, ticket, generation, raw, roles, rooms, snapshot)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(case.handle, "published", record)
+        assert await sync.reconcile(guild)
+    assert transfers == [(TENANT, 2, False)], "the real disabled scan supersedes the old one"
+    async with case.sessions() as session:
+        state = (
+            await session.execute(
+                text("SELECT generation, complete FROM discord_audience_state WHERE tenant_id=:t"),
+                {"t": TENANT},
+            )
+        ).one()
+    assert tuple(state) == (2, True)
+    await case.steps.idle()
+    assert fake.GUILD not in case.driver._projections
+    row = await case.evidence()
+    assert row.certification == first.certification and row.confirmed_at is None
+    assert lease.held
+    assert await _confirm_production_proof(readers, fixed) is ProofReadRefusal.REPLACED
+
+
+async def test_actual_raw_writer_blocks_worker_maintenance(production_evidence, monkeypatch):
+    from daimon.adapters.discord import audience_sync
+
+    from .test_audience_sync import _raw_member
+
+    case, bot, guild, _, _, _, _, _, _ = production_evidence
+    sync = bot._audience_sync
+    assert await sync.reconcile(guild)
+    first = await case.confirm(1)
+    entered, finish = asyncio.Event(), asyncio.Event()
+    put = audience_sync.raw_store.put_members
+
+    async def hold(*args, **kwargs):
+        entered.set()
+        await finish.wait()
+        return await put(*args, **kwargs)
+
+    monkeypatch.setattr(audience_sync.raw_store, "put_members", hold)
+    before = case.handle.writers[TENANT].raw_version
+    sync._queue_raw(TENANT, "GUILD_MEMBER_UPDATE", _raw_member(fake.OUTSIDER))
+    task = sync._raw_writers[TENANT]
+    try:
+        await asyncio.wait_for(entered.wait(), HANG_S)
+        await case.steps.idle()
+        state = case.driver._guilds[TENANT]
+        assert state.writers.raw_active == 1 and not state.writers.raw_due
+        assert state.writers.raw_version > before and not state.quiet
+        await case.step_to(5)
+        assert (await case.evidence()).confirmed_at == first.confirmed_at
+    finally:
+        finish.set()
+        await asyncio.wait_for(task, HANG_S)
+    await case.steps.idle()
+    assert case.handle.writers[TENANT].raw_active == 0
+    assert case.handle.writers[TENANT].raw_version >= before + 3
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+async def test_socket_receipt_precedes_real_raw_and_member_work(
+    production_evidence, monkeypatch, allowed
+):
+    case, bot, guild, _, _, _, role, tasks, _ = production_evidence
+    sync = bot._audience_sync
+    monkeypatch.setattr(bot, "_allows_guild", lambda guild_id: allowed)
+    case.handle._emit_report()
+    await case.steps.idle()
+    order = []
+    frame = case.handle.frame
+    raw = sync.gateway_event
+    member = bot._member_sync.admins_changed
+    parser = bot.ws._discord_parsers["GUILD_ROLE_UPDATE"]
+    before = len(tasks)
+
+    def receipt(data):
+        order.append("receipt")
+        return frame(data)
+
+    def parse(data):
+        order.append("parser")
+        return parser(data)
+
+    def event(*args):
+        order.append("raw")
+        return raw(*args)
+
+    async def admins(*args):
+        order.append("member")
+        return await member(*args)
+
+    monkeypatch.setattr(case.handle, "frame", receipt)
+    monkeypatch.setitem(bot.ws._discord_parsers, "GUILD_ROLE_UPDATE", parse)
+    monkeypatch.setattr(sync, "gateway_event", event)
+    monkeypatch.setattr(bot._member_sync, "admins_changed", admins)
+    bits = fake.VIEW_BIT | fake.READ_BIT | 32
+    message = {
+        "op": 0,
+        "t": "GUILD_ROLE_UPDATE",
+        "s": 2,
+        "d": {"guild_id": str(guild.id), "role": role(fake.CORE, bits)},
+    }
+    await bot.ws.received_message(json.dumps(message))
+    await asyncio.wait_for(asyncio.gather(*tasks[before:]), HANG_S)
+    await asyncio.wait_for(sync.settle(), HANG_S)
+    assert order == (
+        ["receipt", "parser", "raw", "member"] if allowed else ["receipt", "parser"]
+    ), "one socket receipt precedes the admitted ordinary operations"
+    if not allowed:
+        assert guild.id not in case.handle.gateway_state.allowed_available
+        assert case.handle.take_ready_allocation(guild.id, TENANT) is None
+        assert not case.api.log
+
+
+# Event, member writes, single raw changes, retirements, closures, replacement reads.
+_EVENT_WRITERS = {
+    "member_add": ("GUILD_MEMBER_ADD", 1, 1, 1, 0, 0),
+    "member_update": ("GUILD_MEMBER_UPDATE", 1, 1, 1, 0, 0),
+    "member_remove": ("GUILD_MEMBER_REMOVE", 1, 1, 1, 0, 0),
+    "uncached_update": ("GUILD_MEMBER_UPDATE", 0, 1, 1, 0, 0),
+    "uncached_remove": ("GUILD_MEMBER_REMOVE", 1, 1, 1, 0, 0),
+    "same_member": ("GUILD_MEMBER_UPDATE", 0, 1, 0, 0, 0),
+    "bot_add": ("GUILD_MEMBER_ADD", 0, 1, 1, 0, 0),
+    "role_create": ("GUILD_ROLE_CREATE", 0, 1, 1, 0, 0),
+    "role_update": ("GUILD_ROLE_UPDATE", 1, 1, 1, 0, 0),
+    "role_delete": ("GUILD_ROLE_DELETE", 1, 1, 1, 0, 0),
+    "same_role": ("GUILD_ROLE_UPDATE", 0, 1, 0, 0, 0),
+    "owner": ("GUILD_UPDATE", 1, 0, 1, 0, 0),
+    "same_owner": ("GUILD_UPDATE", 0, 0, 0, 0, 0),
+    "channel_create": ("CHANNEL_CREATE", 0, 1, 1, 0, 0),
+    "channel_update": ("CHANNEL_UPDATE", 0, 1, 1, 0, 0),
+    "channel_delete": ("CHANNEL_DELETE", 0, 1, 1, 0, 0),
+    "same_channel": ("CHANNEL_UPDATE", 0, 1, 0, 0, 0),
+    "tracked_delete": ("CHANNEL_DELETE", 0, 1, 0, 1, 1),
+    "thread_create": ("THREAD_CREATE", 0, 0, 0, 0, 1),
+    "thread_update": ("THREAD_UPDATE", 0, 0, 0, 0, 1),
+    "thread_delete": ("THREAD_DELETE", 0, 0, 0, 0, 0),
+    "disallowed": ("GUILD_ROLE_UPDATE", 0, 0, 0, 0, 0),
+}
+
+
+@pytest.mark.parametrize("variant", list(_EVENT_WRITERS))
+async def test_gateway_event_has_exact_writer_pairs(production_evidence, monkeypatch, variant):
+    from unittest.mock import AsyncMock, MagicMock
+
+    import discord
+    from daimon.adapters.discord import bot as bot_module
+
+    from .test_audience_sync import _raw_channel, _raw_guild, _raw_member, _raw_role
+
+    case, bot, guild, _, _, _, role, tasks, _ = production_evidence
+    sync = bot._audience_sync
+    event_name, mirrors, changes, retirements, closures, reads = _EVENT_WRITERS[variant]
+    async with asyncio.timeout(HANG_S):
+        assert await sync.reconcile(guild)
+        await case.confirm(1)
+        if variant == "tracked_delete":
+            await sync.tick([guild])
+            await sync.settle()
+            assert TENANT in sync._tracked
+        else:
+            assert TENANT not in sync._tracked
+        await case.steps.idle()
+
+    assert sync._raw[TENANT] == 1
+    assert TENANT in sync._basis and TENANT in sync._stored
+    channel = _raw_channel(case.server, 0)
+    guild._add_channel(discord.TextChannel(state=bot._connection, guild=guild, data=channel))
+    if variant in {"uncached_update", "uncached_remove"}:
+        guild._members.pop(fake.OUTSIDER)
+        assert guild.get_member(fake.OUTSIDER) is None
+
+    bits = fake.VIEW_BIT | fake.READ_BIT
+    member = _raw_member(fake.OUTSIDER, fake.FRIEND)
+    added = _raw_member(50, fake.CORE)
+    added_bot = _raw_member(51)
+    added_bot["user"]["bot"] = True
+    removed = {"guild_id": G, "user": _raw_member(fake.OUTSIDER)["user"]}
+    owner = {
+        **_raw_guild(20),
+        "roles": [role(key, value) for key, value in case.server.roles.items()],
+        "features": [],
+        "emojis": [],
+    }
+    thread = {
+        **_thread(),
+        "guild_id": G,
+        "owner_id": "11",
+        "message_count": 0,
+        "member_count": 1,
+        "total_message_sent": 0,
+        "flags": 0,
+        "thread_metadata": {
+            "archived": False,
+            "locked": False,
+            "auto_archive_duration": 60,
+            "archive_timestamp": "2026-04-01T00:00:00+00:00",
+        },
+    }
+    payloads = {
+        "member_add": added,
+        "member_update": member,
+        "member_remove": removed,
+        "uncached_update": member,
+        "uncached_remove": removed,
+        "same_member": {**_raw_member(fake.OUTSIDER), "nick": "updated"},
+        "bot_add": added_bot,
+        "role_create": _raw_role(60, 0),
+        "role_update": _raw_role(fake.CORE, bits | 32),
+        "role_delete": {"guild_id": G, "role_id": str(fake.FRIEND)},
+        "same_role": _raw_role(fake.CORE, bits),
+        "owner": owner,
+        "same_owner": {**owner, "owner_id": str(fake.OWNER)},
+        "channel_create": _raw_channel(case.server, 1, id="77", name="new"),
+        "channel_update": {**channel, "permission_overwrites": []},
+        "channel_delete": channel,
+        "same_channel": {**channel, "topic": "updated"},
+        "tracked_delete": channel,
+        "thread_create": {**thread, "id": "77", "newly_created": True},
+        "thread_update": thread,
+        "thread_delete": {"guild_id": G, "parent_id": "1", "id": "5", "type": 11},
+        "disallowed": _raw_role(fake.CORE, bits | 32),
+    }
+    if variant == "disallowed":
+        monkeypatch.setattr(bot, "_allows_guild", lambda guild_id: False)
+
+    monkeypatch.setattr(bot_module, "remember_guild_channels", MagicMock())
+    errors = AsyncMock()
+    monkeypatch.setattr(bot, "on_error", errors)
+    refresh = MagicMock(wraps=sync.refresh)
+    monkeypatch.setattr(sync, "refresh", refresh)
+    inbox = case.handle._inbox
+    offer = inbox.offer
+    notices = []
+    initial = case.handle.writers[TENANT]
+    before_tasks = len(tasks)
+    before_reads = case.server.reads["guild"]
+    before_changes = sync._raw_count
+
+    def observe(notice):
+        accepted = offer(notice)
+        if notice.kind in {"frame", "mirror_started", "mirror_finished", "writers_changed"}:
+            notices.append((notice, accepted))
+        return accepted
+
+    monkeypatch.setattr(inbox, "offer", observe)
+    message = json.dumps({"op": 0, "t": event_name, "s": 2, "d": payloads[variant]})
+    async with asyncio.timeout(HANG_S):
+        await bot.ws.received_message(message)
+        await asyncio.gather(*tasks[before_tasks:])
+        await sync.settle()
+        await case.steps.idle()
+
+    errors.assert_not_awaited()
+    assert all(accepted for _, accepted in notices)
+    assert case.handle.lost_through == 0
+    assert [n.payload for n, _ in notices if n.kind == "frame"] == [message]
+    assert notices[0][0].kind == "frame"
+    events = [n for n, _ in notices if n.kind != "frame"]
+    assert all(n.tenant_id == TENANT for n in events)
+    mirror = [n for n in events if n.kind != "writers_changed"]
+    assert [n.kind for n in mirror] == ["mirror_started", "mirror_finished"] * mirrors, (
+        "each admitted member operation has exactly one entry and finish"
+    )
+    for notice in mirror:
+        if notice.kind == "mirror_finished":
+            assert notice.payload.ok and not notice.payload.is_reload
+
+    families = ("mirror", "raw", "retirement", "closure")
+    transitions = {family: [] for family in families}
+    previous = initial
+    for notice in events:
+        state = notice.payload.state if notice.kind == "mirror_finished" else notice.payload
+        for family in families:
+            field = f"{family}_active"
+            old, new = getattr(previous, field), getattr(state, field)
+            if old != new:
+                transitions[family].append((old, new))
+        previous = state
+
+    pair = [(0, 1), (1, 0)]
+    assert transitions == {
+        "mirror": pair * mirrors,
+        "raw": pair * (changes + reads),
+        "retirement": pair * retirements,
+        "closure": pair * closures,
+    }, "every writer family has exactly its own entry and finish pairs"
+    assert previous == case.handle.writers[TENANT]
+    assert previous.mirror_version - initial.mirror_version == 2 * mirrors
+    assert previous.raw_version - initial.raw_version == 4 * changes + 3 * reads
+    assert previous.ordinary_version - initial.ordinary_version == 3 * (retirements + closures)
+    assert not any(getattr(previous, f"{family}_active") for family in families)
+    assert not (previous.raw_due or previous.retirement_due or previous.closure_due)
+    assert sync._raw_count - before_changes == changes
+    assert case.server.reads["guild"] - before_reads == reads
+    if variant in {"thread_create", "thread_update"}:
+        refresh.assert_called_once_with(guild)
+    else:
+        refresh.assert_not_called()
+
+
+async def test_dispatch_updates_service_before_ordinary_lifecycle_work(
+    production_evidence, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    case, bot, guild, _, _, _, _, tasks, _ = production_evidence
+    sync = bot._audience_sync
+    seen = []
+
+    async def disconnected(guilds):
+        seen.append(("disconnect", case.handle.gateway_state.connected))
+
+    async def resumed(guilds):
+        state = case.handle.gateway_state
+        seen.append(("resume", state.connected, state.hook_current, state.socket_epoch))
+
+    async def unknown(actual):
+        seen.append(("unavailable", actual.id in case.handle.gateway_state.allowed_available))
+
+    async def reload(guilds):
+        seen.append(("available", guild.id in case.handle.gateway_state.allowed_available))
+
+    monkeypatch.setattr(sync, "disconnected", disconnected)
+    monkeypatch.setattr(sync, "resumed", resumed)
+    monkeypatch.setattr(sync, "mark_unknown", unknown)
+    monkeypatch.setattr(bot._member_sync, "reload_all", reload)
+    monkeypatch.setattr(bot, "_start_audience_renewal", lambda: None)
+    monkeypatch.setattr(bot, "on_resumed", type(bot).on_resumed.__get__(bot))
+    monkeypatch.setattr(bot, "is_ready", lambda: True)
+
+    async def dispatch(name, *args):
+        before = len(tasks)
+        bot.dispatch(name, *args)
+        await asyncio.wait_for(asyncio.gather(*tasks[before:]), HANG_S)
+
+    await dispatch("disconnect")
+    assert seen == [("disconnect", False)]
+    old = case.handle.socket_epoch
+    bot.ws = await DiscordWebSocket.from_client(bot, resume=True, session="example")
+    before = len(tasks)
+    await bot.ws.received_message('{"op":0,"t":"RESUMED","s":2,"d":{}}')
+    await asyncio.wait_for(asyncio.gather(*tasks[before:]), HANG_S)
+    assert seen[-1] == ("resume", True, True, old + 1)
+    guild.unavailable = True
+    await dispatch("guild_unavailable", guild)
+    assert seen[-1] == ("unavailable", False)
+    guild.unavailable = False
+    await dispatch("guild_available", guild)
+    await asyncio.wait_for(asyncio.gather(*tuple(bot._bg_tasks)), HANG_S)
+    assert seen[-1] == ("available", True)
+    previous = list(seen)
+    monkeypatch.setattr(bot, "is_ready", lambda: False)
+    await dispatch("guild_available", guild)
+    monkeypatch.setattr(bot, "is_ready", lambda: True)
+    bot._connection._intents.members = False
+    await dispatch("guild_available", guild)
+    assert seen == previous
+    assert not case.handle.gateway_state.members_intent
+    monkeypatch.setattr(bot, "on_resumed", AsyncMock())
+
+
+async def test_member_chunk_receipt_stays_inside_the_reload(production_evidence, monkeypatch):
+    case, bot, guild, _, _, _, _, _, _ = production_evidence
+    entered, finish = asyncio.Event(), asyncio.Event()
+    recorded = []
+    frame = case.handle.frame
+
+    async def chunk(actual, **kwargs):
+        entered.set()
+        await finish.wait()
+
+    def receipt(data):
+        if json.loads(data).get("t") == "GUILD_MEMBERS_CHUNK":
+            recorded.append(case.handle.writers[TENANT].mirror_active)
+        frame(data)
+
+    monkeypatch.setattr(type(guild), "chunked", property(lambda self: False))
+    monkeypatch.setattr(type(guild), "chunk", chunk)
+    monkeypatch.setattr(case.handle, "frame", receipt)
+    task = asyncio.create_task(bot._member_sync.reload(guild))
+    try:
+        await asyncio.wait_for(entered.wait(), HANG_S)
+        data = {"guild_id": str(guild.id), "members": [], "chunk_index": 0, "chunk_count": 1}
+        await bot.ws.received_message(
+            json.dumps({"op": 0, "t": "GUILD_MEMBERS_CHUNK", "s": 2, "d": data})
+        )
+        assert recorded == [1], "the actual chunk receipt belongs to the active reload"
+    finally:
+        finish.set()
+        await asyncio.wait_for(task, HANG_S)
+        await asyncio.wait_for(bot._audience_sync.settle(), HANG_S)
 
 
 @asynccontextmanager
@@ -3459,3 +3946,1313 @@ async def test_reader_confirms_until_manage_server_withdrawal_commits(installati
     assert isinstance(after, ProofSnapshot) and after.proof is None, (
         "once the withdrawal commits the reader sees no proof"
     )
+
+
+@pytest.fixture
+async def production_evidence(
+    db_clean,
+    db_preflight,
+    db_schema,
+    db_committing_engine,
+    db_nullpool_engine,
+    monkeypatch,
+    request,
+):
+    options = (db_preflight, db_schema, db_committing_engine, db_nullpool_engine)
+    async with _production_gateway(
+        *options, monkeypatch, initial=getattr(request, "param", 0)
+    ) as result:
+        result[0].new_gateway = partial(_production_gateway, *options)
+        yield result
+
+
+@asynccontextmanager
+async def _production_gateway(
+    db_preflight,
+    db_schema,
+    db_committing_engine,
+    db_nullpool_engine,
+    monkeypatch,
+    *,
+    initial=0,
+    base=None,
+    server=None,
+):
+    from unittest.mock import AsyncMock
+
+    import aiohttp
+    import discord
+    from daimon.adapters.discord import runtime as runtime_module
+    from daimon.adapters.discord import signed_gateway
+    from daimon.adapters.discord.__main__ import start_when_leased
+    from daimon.adapters.discord.bot import DaimonBot
+    from daimon.adapters.discord.member_sync import member_states
+    from daimon.adapters.discord.runtime import hold_worker_owner
+    from daimon.testing.discord_builders import discord_runtime
+    from daimon.testing.settings_mock import mock_settings
+    from discord.gateway import KeepAliveHandler
+
+    gateway_key = await private_gateway_key(db_committing_engine, db_schema, monkeypatch)
+    clock = Clock()
+    primary = PrimaryClock(db_schema, db_nullpool_engine)
+    config = worker.WorkerConfig(db_preflight.url, (), True, randbits(62))
+    observer = signed_gateway.SignedGateway(config, clock=clock)
+    lost, connected, finish = (asyncio.Event() for _ in range(3))
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    bootstrap = server is None
+    if bootstrap:
+        server = fake.RestServer()
+        server.channels[0]["parent_id"] = "8"
+        server.channels.append(
+            {"id": "8", "name": "item-a", "type": 4, "parent_id": None, "permission_overwrites": []}
+        )
+        server.threads.append(_thread())
+        server.roles[fake.CORE] |= initial
+        base = await primary.install()
+    assert server is not None and base is not None
+    case = Installation(
+        sessions, clock, primary, base + timedelta(seconds=1), observer, server, asyncio.Event()
+    )
+    case.steps = WorkerSteps(monkeypatch, observer, proof, case.signal, clock=clock)
+    monkeypatch.setattr(evidence_reader, "_monotonic", clock)
+    monkeypatch.setattr(evidence_store, "_monotonic", clock)
+    loop = asyncio.get_running_loop()
+    ready = asyncio.Event()
+    work = None
+
+    def engine_for(actual, timeout_s):
+        engine = primary.engine(actual, timeout_s)
+
+        @event.listens_for(engine.sync_engine, "before_cursor_execute")
+        def observe(conn, cursor, statement, params, context, executemany):
+            case.sql.append(statement)
+            loop.call_soon_threadsafe(case.signal.set)
+
+        @event.listens_for(engine.sync_engine, "checkin")
+        def checkin(*_):
+            loop.call_soon_threadsafe(case.signal.set)
+
+        return engine
+
+    def launch(actual, inbox, *, runner):
+        nonlocal work
+        assert actual is config and runner is proof.run_proof
+        put_ready = inbox.put_ready
+
+        def offered(guild, allocation):
+            accepted = put_ready(guild, allocation)
+            if accepted:
+                case.offers.append(allocation)
+                loop.call_soon_threadsafe(ready.set)
+                loop.call_soon_threadsafe(case.signal.set)
+            return accepted
+
+        monkeypatch.setattr(inbox, "put_ready", offered)
+        work = ObservedWorker(actual, inbox, runner=runner, engine_factory=engine_for)
+        return work
+
+    monkeypatch.setattr(signed_gateway, "SignedWorker", launch)
+    original_call_later = loop.call_later
+
+    def watchdog(delay, callback, *args, **kwargs):
+        if callback == observer._tick:
+            return asyncio.TimerHandle(loop.time() + delay, callback, args, loop)
+        return original_call_later(delay, callback, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "call_later", watchdog)
+    readers_engine = primary.engine(config, HANG_S)
+    owner_engine = primary.engine(config, HANG_S)
+    readers = async_sessionmaker(readers_engine, expire_on_commit=False)
+
+    def role(role_id, bits):
+        return {"id": str(role_id), "name": "example", "permissions": str(bits), "position": 1}
+
+    async def open_socket(_url):
+        class Transport(_SocketTransport):
+            async def receive(self, *, timeout):
+                return aiohttp.WSMessage(
+                    aiohttp.WSMsgType.TEXT, '{"op":10,"d":{"heartbeat_interval":45000}}', ""
+                )
+
+            async def send_str(self, _data):
+                pass
+
+        return Transport()
+
+    from .signed_support import controlled_waits
+
+    case.owner_probe = controlled_waits(monkeypatch, runtime_module)
+    async with AsyncExitStack() as engines, AsyncExitStack() as ownership:
+        engines.push_async_callback(owner_engine.dispose)
+        engines.push_async_callback(readers_engine.dispose)
+        lease = await ownership.enter_async_context(
+            hold_worker_owner(
+                owner_engine,
+                owner_key=config.owner_key,
+                ownership_lost=lost,
+                gateway_lock_key=gateway_key,
+                signed_observer=observer,
+            )
+        )
+        case.close_owner = ownership.aclose
+        caller = None
+        if bootstrap:
+            async with sessions.begin() as session:
+                await make_tenant(session, platform="discord", workspace_id=str(fake.GUILD))
+            await case.switch("on")
+            caller = await _install_reader(case)
+
+        bot = DaimonBot(
+            runtime=discord_runtime(
+                settings=mock_settings(),
+                anthropic=AsyncMock(),
+                sessionmaker=sessions,
+                gateway_lease=lease,
+                ownership_lost=lost,
+                owner_key=config.owner_key,
+                signed_observer=observer,
+            ),
+            intents=discord.Intents(members=True),
+        )
+        await bot._async_setup_hook()
+        state = bot._connection
+
+        def sdk_user(user):
+            return {**user, "username": "example", "discriminator": "0000", "avatar": None}
+
+        state.user = discord.ClientUser(
+            state=state, data=sdk_user({"id": str(fake.BOT), "bot": True})
+        )
+        guild = discord.Guild(
+            data={
+                "id": str(fake.GUILD),
+                "owner_id": str(server.owner_id),
+                "name": "example",
+                "roles": [role(key, bits) for key, bits in server.roles.items()],
+                "emojis": [],
+                "features": [],
+                "unavailable": False,
+            },
+            state=state,
+        )
+        state._add_guild(guild)
+        for member in server.members:
+            guild._add_member(
+                discord.Member(
+                    guild=guild,
+                    state=state,
+                    data={**member, "flags": 0, "user": sdk_user(member["user"])},
+                )
+            )
+        if bootstrap:
+            async with sessions.begin() as session:
+                await replace_members(
+                    session,
+                    tenant_id=TENANT,
+                    members=member_states(guild, guild.members),
+                    workspace_name="example",
+                    now=datetime.now(UTC),
+                )
+
+        sync = bot._audience_sync
+        sync._reader = case.api.reader(retry_backoff_s=0, request_timeout_s=HANG_S)
+        sync._debounce_s = 0
+        sync._clock = lambda: case.started
+        monkeypatch.setattr(KeepAliveHandler, "start", lambda self: None)
+        monkeypatch.setattr(bot.http, "ws_connect", open_socket)
+        # Resume is observed synchronously in dispatch. The ordinary work below
+        # is controlled by the test's explicit reconcile and writer gates.
+        monkeypatch.setattr(bot, "on_resumed", AsyncMock())
+        issued_tasks = []
+        schedule = bot._schedule_event
+
+        def record_task(*args, **kwargs):
+            task = schedule(*args, **kwargs)
+            issued_tasks.append(task)
+            return task
+
+        monkeypatch.setattr(bot, "_schedule_event", record_task)
+
+        async def open_gateway(_token):
+            await primary.set(case.started)
+            bot.ws = await DiscordWebSocket.from_client(bot, resume=True, session="example")
+            await bot.ws.received_message('{"op":0,"t":"RESUMED","s":1,"d":{}}')
+            connected.set()
+            await finish.wait()
+
+        monkeypatch.setattr(bot, "start", open_gateway)
+        launch_task = asyncio.create_task(
+            start_when_leased(bot, "example", stop=asyncio.Event(), started=asyncio.Event())
+        )
+        case.finish_gateway, case.launch_task = finish.set, launch_task
+        try:
+            async with asyncio.timeout(HANG_S):
+                await connected.wait()
+                await ready.wait()
+            assert observer.gateway_state.connected and lease.held
+            case.driver = case.steps.driver
+            await case.steps.idle()
+            yield case, bot, guild, lease, readers, caller, role, issued_tasks, initial
+        finally:
+            try:
+                await asyncio.wait_for(bot.close(), HANG_S)
+            finally:
+                finish.set()
+                async with asyncio.timeout(HANG_S):
+                    await launch_task
+                    await asyncio.gather(*issued_tasks)
+                    await sync.settle()
+                if work is not None:
+                    assert observer.stopped and (not lease.held or lease._connection() is None), (
+                        "shutdown followed acknowledged lease release or owner unlock"
+                    )
+                    case.steps.wake()
+                    await wait_thread(work)
+
+
+async def _saved_production_proof(readers):
+    async with read_only_snapshot(readers) as session:
+        snapshot = await read_proof_in(session, tenant_id=TENANT)
+    assert isinstance(snapshot, ProofSnapshot) and snapshot.proof is not None, (
+        "the independent snapshot contains the committed proof"
+    )
+    return snapshot.proof
+
+
+async def _confirm_production_proof(readers, fixed):
+    async with readers.begin() as session:
+        return await confirm_proof_in(session, proof=fixed)
+
+
+@pytest.fixture
+async def reader_check(production_evidence, db_preflight):
+    case, _, _, _, readers, caller, _, _, _ = production_evidence
+    async with _room_reader(case, db_preflight) as (candidate, confirm):
+
+        async def check(fixed, saved=None, refusal=None, *, elapsed=False, replaced=None):
+            result = await _confirm_production_proof(readers, fixed)
+            if refusal is None:
+                assert isinstance(result, ProofConfirmation)
+            else:
+                assert result is refusal, "the fixed proof fails at the isolated store predicate"
+
+            if saved is not None:
+                assert saved.proof == fixed
+                previous = await confirm(saved)
+                if refusal is None and not elapsed:
+                    assert isinstance(previous, SignedEvidence)
+                else:
+                    assert isinstance(previous, EvidenceRefused)
+
+            if replaced is not None:
+                assert replaced.proof != fixed
+                assert isinstance(await confirm(replaced), EvidenceRefused)
+
+            fresh = await candidate(caller)
+            if refusal is None:
+                assert isinstance(fresh, EvidenceCandidate)
+                assert fresh.proof == fixed
+                assert isinstance(await confirm(fresh), SignedEvidence)
+                return fresh
+
+            if isinstance(fresh, EvidenceCandidate):
+                fresh = await confirm(fresh)
+            assert isinstance(fresh, EvidenceRefused)
+            return None
+
+        yield check
+
+
+async def test_committed_intent_fallback_invalidates_all_three_readers(
+    production_evidence, reader_check, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    import discord
+    from daimon.adapters.discord.__main__ import connect_gateway
+
+    case, bot, guild, lease, readers, _, _, _, _ = production_evidence
+    assert await bot._audience_sync.reconcile(guild)
+    first = await case.confirm(1)
+    fixed = await _saved_production_proof(readers)
+    assert fixed.generation == 1 and fixed.certification == first.certification
+    saved = await reader_check(fixed)
+    assert isinstance(saved, EvidenceCandidate)
+    original_begin = bot.runtime.sessionmaker.begin
+    checkpoints = []
+
+    async def ordinary_state():
+        async with readers.begin() as session:
+            row = (
+                await session.execute(
+                    text("""
+                        SELECT generation, complete, fresh_until,
+                               (SELECT count(*) FROM workspace_members
+                                WHERE tenant_id=:tenant) AS members,
+                               (SELECT count(*) FROM workspace_member_syncs
+                                WHERE tenant_id=:tenant) AS syncs
+                        FROM discord_audience_state WHERE tenant_id=:tenant
+                    """),
+                    {"tenant": TENANT},
+                )
+            ).one()
+        return row
+
+    before = await ordinary_state()
+    assert before.generation == 1 and before.complete and before.fresh_until is not None
+    assert before.members == 7 and before.syncs == 1
+
+    @asynccontextmanager
+    async def checked_transaction():
+        async with original_begin() as session:
+            yield session
+            assert case.handle._retired() and not case.handle.stopped and lease.held
+            assert bot.intents.members and not bot._signed_state().members_intent
+            assert await ordinary_state() == before
+            await reader_check(fixed, saved)
+            checkpoints.append("before_commit")
+
+        assert case.handle._retired() and not case.handle.stopped and lease.held
+        assert bot.intents.members and not bot._signed_state().members_intent
+        after = await ordinary_state()
+        assert (after.generation, after.complete, after.fresh_until) == (2, False, None), (
+            "the committed fallback advances and clears the ordinary generation"
+        )
+        assert (after.members, after.syncs) == (0, 0)
+        assert await _saved_production_proof(readers) == fixed
+        await reader_check(fixed, saved, ProofReadRefusal.EXPIRED)
+        checkpoints.append("after_commit")
+
+    async def reconnect():
+        assert checkpoints == ["before_commit", "after_commit"]
+        assert not bot.intents.members and bot._signed_replacement_intents is None
+        assert case.handle.stopped and lease.held
+        assert await _saved_production_proof(readers) == fixed
+        await reader_check(fixed, saved, ProofReadRefusal.EXPIRED)
+        checkpoints.append("reconnect")
+
+    async with asyncio.timeout(HANG_S), original_begin() as barrier:
+        await barrier.execute(
+            text("SELECT 1 FROM discord_signed_evidence WHERE tenant_id=:tenant FOR UPDATE"),
+            {"tenant": TENANT},
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(bot.runtime.sessionmaker, "begin", checked_transaction)
+            patch.setattr(
+                bot, "start", AsyncMock(side_effect=discord.PrivilegedIntentsRequired(None))
+            )
+            patch.setattr(bot, "connect", reconnect)
+            await connect_gateway(bot, "example")
+        assert checkpoints == ["before_commit", "after_commit", "reconnect"]
+
+
+@pytest.mark.parametrize("production_evidence", [0, 32], ids=["gain", "loss"], indirect=True)
+async def test_production_reader_confirms_only_until_withdrawal_commits(
+    production_evidence, db_preflight, monkeypatch
+):
+    from daimon.adapters.discord import member_sync
+
+    case, bot, guild, lease, readers, caller, role, tasks, initial = production_evidence
+    sync = bot._audience_sync
+    assert await sync.reconcile(guild), "ordinary publication completes through the real producer"
+    initial_row = await case.confirm(1)
+    fixed = await _saved_production_proof(readers)
+    assert fixed.certification == initial_row.certification
+
+    confirm_fixed = partial(_confirm_production_proof, readers, fixed)
+
+    ordinary_release = asyncio.Event()
+    member_entered, audience_entered = asyncio.Event(), asyncio.Event()
+    step = sync._step
+    write_members = member_sync.members_store.update_member_states
+
+    @asynccontextmanager
+    async def held_step(tenant):
+        audience_entered.set()
+        await ordinary_release.wait()
+        async with step(tenant) as session:
+            yield session
+
+    async def held_members(*args, **kwargs):
+        member_entered.set()
+        await ordinary_release.wait()
+        return await write_members(*args, **kwargs)
+
+    monkeypatch.setattr(sync, "_step", held_step)
+    monkeypatch.setattr(member_sync.members_store, "update_member_states", held_members)
+    async with _room_reader(case, db_preflight) as (candidate, confirm):
+        old = await candidate(caller)
+        assert isinstance(old, EvidenceCandidate) and old.facts.asker_platform_admin is bool(
+            initial
+        )
+        assert isinstance(await confirm(old), SignedEvidence)
+        assert isinstance(await confirm_fixed(), ProofConfirmation)
+        try:
+            async with case.sessions.begin() as barrier:
+                await barrier.execute(
+                    text(
+                        "SELECT 1 FROM discord_signed_evidence WHERE tenant_id=:tenant FOR UPDATE"
+                    ),
+                    {"tenant": TENANT},
+                )
+                first = len(case.sql)
+                bits = fake.VIEW_BIT | fake.READ_BIT | (32 ^ initial)
+                case.server.roles[fake.CORE] = bits
+                await bot.ws.received_message(
+                    json.dumps(
+                        {
+                            "op": 0,
+                            "t": "GUILD_ROLE_UPDATE",
+                            "s": 2,
+                            "d": {"guild_id": str(fake.GUILD), "role": role(fake.CORE, bits)},
+                        }
+                    )
+                )
+                await asyncio.wait_for(member_entered.wait(), HANG_S)
+                await asyncio.wait_for(audience_entered.wait(), HANG_S)
+
+                async def withdrawal_in_flight():
+                    return not case.driver._projections and any(
+                        "generation = NULL, holder_owner_key = NULL" in statement
+                        for statement in case.sql[first:]
+                    )
+
+                await case.wait_for(withdrawal_in_flight)
+                assert lease.held and case.clock.now == 0 and not ordinary_release.is_set()
+                assert isinstance(await confirm_fixed(), ProofConfirmation)
+                assert isinstance(await confirm(old), SignedEvidence)
+                fresh = await candidate(caller)
+                assert isinstance(fresh, EvidenceCandidate)
+                assert isinstance(await confirm(fresh), SignedEvidence), (
+                    "fresh transactions can still confirm during the blocked withdrawal"
+                )
+            tombstone = await case.withdrawn()
+            assert tombstone.certification == fixed.certification
+            assert await confirm_fixed() is ProofReadRefusal.REPLACED
+            assert isinstance(await confirm(old), EvidenceRefused)
+            assert isinstance(await candidate(caller), EvidenceRefused)
+        finally:
+            ordinary_release.set()
+            async with asyncio.timeout(HANG_S):
+                await asyncio.gather(*tasks)
+                await sync.settle()
+        await case.advance(1)
+        assert await sync.reconcile(guild), "fresh ordinary publication supplies a new scan"
+        await case.steps.idle()
+        new = await candidate(caller)
+        assert isinstance(new, EvidenceCandidate) and new.facts.asker_platform_admin is (
+            not bool(initial)
+        )
+        assert isinstance(await confirm(new), SignedEvidence)
+        assert isinstance(await confirm(old), EvidenceRefused)
+
+
+async def test_production_reader_refuses_after_successor_loses_its_connection(
+    production_evidence, db_preflight, db_nullpool_engine
+):
+    from daimon.adapters.discord.__main__ import _release_gateway
+    from daimon.adapters.discord.runtime import hold_worker_owner
+
+    case, bot, guild, old, readers, caller, _, _, _ = production_evidence
+    assert await bot._audience_sync.reconcile(guild), "ordinary publication supplied the old proof"
+    await case.confirm(1)
+    fixed = await _saved_production_proof(readers)
+    old_connection = old._connection()
+    assert old_connection is not None
+
+    confirm_fixed = partial(_confirm_production_proof, readers, fixed)
+
+    async with _room_reader(case, db_preflight) as (candidate, confirm):
+        saved = await candidate(caller)
+        assert isinstance(saved, EvidenceCandidate)
+        assert isinstance(await confirm(saved), SignedEvidence)
+        assert isinstance(await confirm_fixed(), ProofConfirmation)
+
+        async def independently_refused():
+            assert await confirm_fixed() is ProofReadRefusal.OWNER
+            assert isinstance(await confirm(saved), EvidenceRefused)
+            fresh = await candidate(caller)
+            if isinstance(fresh, EvidenceCandidate):
+                fresh = await confirm(fresh)
+            assert isinstance(fresh, EvidenceRefused)
+
+        async with case.sessions.begin() as barrier:
+            await barrier.execute(
+                text("SELECT 1 FROM discord_signed_evidence WHERE tenant_id=:tenant FOR UPDATE"),
+                {"tenant": TENANT},
+            )
+            await _release_gateway(bot, old)
+            assert not old.held and case.handle.stopped
+            await independently_refused()
+            new_lost = asyncio.Event()
+            async with hold_worker_owner(
+                db_nullpool_engine,
+                owner_key=randbits(62),
+                ownership_lost=new_lost,
+                gateway_lock_key=old._lock_key,
+            ) as new:
+                await asyncio.wait_for(new.acquire(new_lost), 5)
+                new_connection = new._connection()
+                assert new_connection is not None
+                pid = await new_connection.scalar(text("SELECT pg_backend_pid()"))
+                await new_connection.commit()
+                async with db_nullpool_engine.connect() as control:
+                    assert await control.scalar(
+                        text("SELECT pg_terminate_backend(:pid, 2000)"), {"pid": pid}
+                    ), "the successor's database connection has shut down"
+                    assert not await control.scalar(
+                        text("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid=:pid)"), {"pid": pid}
+                    ), "the successor no longer owns either server lock"
+                assert not old_connection.closed and old._connection() is old_connection
+                await independently_refused()
+                assert (await case.evidence()).certification == fixed.certification
+                assert (await case.evidence()).confirmed_at == fixed.confirmed_at, (
+                    "fresh refusal came from the owner check while the old row was held"
+                )
+
+
+async def test_worker_exit_does_not_imply_database_withdrawal(
+    production_evidence, db_preflight, monkeypatch
+):
+    from .signed_support import ProbeDeath
+
+    case, bot, guild, lease, readers, caller, _, _, _ = production_evidence
+    assert await bot._audience_sync.reconcile(guild), "ordinary publication supplied the proof"
+    await case.confirm(1)
+    fixed = await _saved_production_proof(readers)
+
+    confirm_fixed = partial(_confirm_production_proof, readers, fixed)
+
+    def crash(*args, **kwargs):
+        raise ProbeDeath
+
+    async with _room_reader(case, db_preflight) as (candidate, confirm):
+        saved = await candidate(caller)
+        assert isinstance(saved, EvidenceCandidate)
+        assert isinstance(await confirm(saved), SignedEvidence)
+        assert isinstance(await confirm_fixed(), ProofConfirmation)
+        monkeypatch.setattr(proof, "classify_frame", crash)
+        await bot.ws.received_message('{"op":0,"t":"EXAMPLE_EVENT","s":2,"d":{}}')
+        await wait_thread(case.handle._worker)
+        assert case.handle._worker.failed and lease.held and not case.handle.stopped
+        assert case.handle.take_ready_allocation(fake.GUILD, TENANT) is None
+        assert isinstance(await confirm_fixed(), ProofConfirmation)
+        assert isinstance(await confirm(saved), SignedEvidence)
+        fresh = await candidate(caller)
+        assert isinstance(fresh, EvidenceCandidate)
+        assert isinstance(await confirm(fresh), SignedEvidence)
+        deadline = fixed.confirmed_at + timedelta(seconds=evidence_store.SIGNED_PROOF_S)
+        await case.primary.set(deadline - timedelta(microseconds=1))
+        assert isinstance(await confirm_fixed(), ProofConfirmation)
+        assert isinstance(await confirm(saved), SignedEvidence)
+        fresh = await candidate(caller)
+        assert isinstance(fresh, EvidenceCandidate) and fresh.proof == fixed
+        assert isinstance(await confirm(fresh), SignedEvidence)
+        await case.primary.set(deadline)
+        assert await confirm_fixed() is ProofReadRefusal.EXPIRED
+        assert isinstance(await confirm(saved), EvidenceRefused)
+        fresh = await candidate(caller)
+        if isinstance(fresh, EvidenceCandidate):
+            fresh = await confirm(fresh)
+        assert isinstance(fresh, EvidenceRefused)
+
+
+@pytest.mark.parametrize("retained", [False, True], ids=["unlocked", "retained"])
+async def test_production_reader_distinguishes_owner_unlock_from_local_disposal(
+    production_evidence, db_preflight, monkeypatch, retained
+):
+    from sqlalchemy.ext.asyncio import AsyncConnection
+
+    case, bot, guild, lease, readers, caller, _, _, _ = production_evidence
+    assert await bot._audience_sync.reconcile(guild), "ordinary publication supplied the proof"
+    await case.confirm(1)
+    fixed = await _saved_production_proof(readers)
+    owner = lease._connection()
+    assert owner is not None
+    real_close, real_scalar = AsyncConnection.close, AsyncConnection.scalar
+    disposed = []
+
+    async def missing_ack(connection, statement, params=None, **kwargs):
+        if connection is owner and "pg_advisory_unlock" in str(statement):
+            return False
+        return await real_scalar(connection, statement, params, **kwargs)
+
+    async def local_close(connection):
+        if connection is owner:
+            disposed.append("closed")
+        else:
+            await real_close(connection)
+
+    confirm_fixed = partial(_confirm_production_proof, readers, fixed)
+
+    try:
+        async with _room_reader(case, db_preflight) as (candidate, confirm):
+            saved = await candidate(caller)
+            assert isinstance(saved, EvidenceCandidate)
+            assert isinstance(await confirm(saved), SignedEvidence)
+            assert saved.proof == fixed
+            assert isinstance(await confirm_fixed(), ProofConfirmation)
+            async with case.sessions.begin() as barrier:
+                await barrier.execute(
+                    text(
+                        "SELECT 1 FROM discord_signed_evidence WHERE tenant_id=:tenant FOR UPDATE"
+                    ),
+                    {"tenant": TENANT},
+                )
+                if retained:
+                    from unittest.mock import AsyncMock
+
+                    with monkeypatch.context() as closing:
+                        closing.setattr(bot, "is_closed", lambda: True)
+                        closing.setattr(bot, "close", AsyncMock(side_effect=OSError("unconfirmed")))
+                        case.finish_gateway()
+                        await asyncio.wait_for(case.launch_task, HANG_S)
+                    assert lease.held and not case.handle.stopped
+                else:
+                    bot._retire_signed()
+                assert case.handle._retired() and not case.handle.stopped
+                assert isinstance(await confirm_fixed(), ProofConfirmation)
+                assert isinstance(await confirm(saved), SignedEvidence)
+                fresh = await candidate(caller)
+                assert isinstance(fresh, EvidenceCandidate) and fresh.proof == fixed
+                assert isinstance(await confirm(fresh), SignedEvidence)
+                with monkeypatch.context() as wrapper:
+                    if retained:
+                        wrapper.setattr(AsyncConnection, "scalar", missing_ack)
+                        wrapper.setattr(AsyncConnection, "close", local_close)
+                    await case.close_owner()
+                assert lease.held and lease._connection() is None, (
+                    "the owner context kept the lease unreleased"
+                )
+                assert case.handle.stopped is (not retained)
+                if retained:
+                    assert disposed == ["closed"] and not owner.closed
+                    assert isinstance(await confirm_fixed(), ProofConfirmation)
+                    assert isinstance(await confirm(saved), SignedEvidence)
+                    fresh = await candidate(caller)
+                    assert isinstance(fresh, EvidenceCandidate)
+                    assert isinstance(await confirm(fresh), SignedEvidence)
+                    await barrier.commit()
+                    case.steps.wake()
+                    withdrawn = await case.withdrawn()
+                    assert withdrawn.certification == fixed.certification
+                    assert not owner.closed and not case.handle.stopped
+                    assert await confirm_fixed() is ProofReadRefusal.REPLACED
+                    assert isinstance(await confirm(saved), EvidenceRefused)
+                    assert isinstance(await candidate(caller), EvidenceRefused)
+                    await owner.invalidate()
+                    await real_close(owner)
+                assert await confirm_fixed() is ProofReadRefusal.OWNER
+                assert isinstance(await confirm(saved), EvidenceRefused)
+                fresh = await candidate(caller)
+                if isinstance(fresh, EvidenceCandidate):
+                    fresh = await confirm(fresh)
+                assert isinstance(fresh, EvidenceRefused)
+    finally:
+        if retained:
+            if not owner.closed:
+                await owner.invalidate()
+                await real_close(owner)
+            case.handle.stop()  # The test owns the daemon after the context exits without an acknowledgement.
+
+
+async def test_actual_owner_reacquisition_rejects_the_older_scan(
+    production_evidence, db_nullpool_engine, db_preflight
+):
+    from daimon.core.stores.worker_ownership import OWNER_PROBE_INTERVAL_S
+
+    case, bot, guild, lease, readers, caller, _, _, _ = production_evidence
+    sync = bot._audience_sync
+    assert await sync.reconcile(guild)
+    await case.confirm(1)
+    fixed = await _saved_production_proof(readers)
+    owner = lease._connection()
+    assert owner is not None
+    pid = await owner.scalar(text("SELECT pg_backend_pid()"))
+    await owner.commit()
+    async with _room_reader(case, db_preflight) as (candidate, confirm):
+        saved = await candidate(caller)
+        assert isinstance(saved, EvidenceCandidate)
+        assert isinstance(await confirm(saved), SignedEvidence)
+        async with case.sessions.begin() as barrier:
+            await barrier.execute(
+                text("SELECT 1 FROM discord_signed_evidence WHERE tenant_id=:tenant FOR UPDATE"),
+                {"tenant": TENANT},
+            )
+            next_clock = case.started + timedelta(seconds=2)
+            await case.primary.set(next_clock)
+            async with db_nullpool_engine.connect() as control:
+                assert await control.scalar(
+                    text("SELECT pg_terminate_backend(:pid, 2000)"), {"pid": pid}
+                )
+            (await case.owner_probe(OWNER_PROBE_INTERVAL_S)).set()
+            await case.owner_probe(OWNER_PROBE_INTERVAL_S)
+            assert lease.held and lease._connection() is not owner
+            async with readers.begin() as session:
+                assert (
+                    await session.scalar(
+                        text("SELECT acquired_at FROM discord_gateway_lease WHERE id=1")
+                    )
+                    == next_clock
+                )
+                assert await confirm_proof_in(session, proof=fixed) is ProofReadRefusal.OWNER
+            assert isinstance(await confirm(saved), EvidenceRefused)
+            fresh = await candidate(caller)
+            if isinstance(fresh, EvidenceCandidate):
+                fresh = await confirm(fresh)
+            assert isinstance(fresh, EvidenceRefused)
+            assert (await case.evidence()).generation == fixed.generation, (
+                "the ordinary generation stayed fixed"
+            )
+        await case.advance(3)
+        assert await sync.reconcile(guild), "the recovered owner performs a fresh ordinary scan"
+        new = await case.confirm(2)
+        assert new.scan_started_at > next_clock and new.certification > fixed.certification
+        fresh = await candidate(caller)
+        assert isinstance(fresh, EvidenceCandidate) and isinstance(
+            await confirm(fresh), SignedEvidence
+        )
+        assert isinstance(await confirm(saved), EvidenceRefused)
+
+
+@pytest.mark.parametrize("release_first", [False, True], ids=["withdrawal_first", "release_first"])
+async def test_live_drain_keeps_receipt_until_acknowledged_release(
+    production_evidence, reader_check, monkeypatch, release_first
+):
+    from daimon.adapters.discord import bot as bot_module
+    from daimon.adapters.discord import member_sync
+
+    from .signed_support import controlled_waits
+
+    case, bot, guild, lease, readers, _, role, tasks, _ = production_evidence
+    sync = bot._audience_sync
+    assert await sync.reconcile(guild), "an ordinary scan established the initial proof"
+    await case.confirm(1)
+    fixed = await _saved_production_proof(readers)
+
+    saved = await reader_check(fixed)
+    assert isinstance(saved, EvidenceCandidate)
+
+    turn_started, finish_turn, finish_writers = (asyncio.Event() for _ in range(3))
+    step, update_members = sync._step, member_sync.members_store.update_member_states
+    member_started = asyncio.Event()
+    waits = controlled_waits(monkeypatch, bot_module)
+    receipts = []
+    inbox = case.handle._inbox
+    offer = inbox.offer
+
+    def observe(notice):
+        accepted = offer(notice)
+        if notice.kind in {"frame", "mirror_started"}:
+            receipts.append((notice.kind, accepted))
+        return accepted
+
+    @asynccontextmanager
+    async def hold_step(tenant):
+        await finish_writers.wait()
+        async with step(tenant) as session:
+            yield session
+
+    async def hold_members(*args, **kwargs):
+        member_started.set()
+        await finish_writers.wait()
+        return await update_members(*args, **kwargs)
+
+    async def turn():
+        with bot.runtime.turn_deps.running_turns.track():
+            turn_started.set()
+            await finish_turn.wait()
+
+    monkeypatch.setattr(inbox, "offer", observe)
+    monkeypatch.setattr(sync, "_step", hold_step)
+    monkeypatch.setattr(member_sync.members_store, "update_member_states", hold_members)
+    running = asyncio.create_task(turn())
+    drain = None
+    release_poll = None
+    try:
+        async with asyncio.timeout(HANG_S), case.sessions() as barrier:
+            await barrier.begin()
+            await barrier.execute(
+                text("SELECT 1 FROM discord_signed_evidence WHERE tenant_id=:tenant FOR UPDATE"),
+                {"tenant": TENANT},
+            )
+            await turn_started.wait()
+            first = len(case.sql)
+            drain = asyncio.create_task(bot._drain_and_close())
+            release_poll = await waits(0.5)
+            assert case.handle._retired() and not case.handle.stopped and lease.held
+            assert case.handle.take_ready_allocation(fake.GUILD, TENANT) is None
+            await reader_check(fixed, saved)
+            bits = fake.VIEW_BIT | fake.READ_BIT | 32
+            await bot.ws.received_message(
+                json.dumps(
+                    {
+                        "op": 0,
+                        "t": "GUILD_ROLE_UPDATE",
+                        "s": 2,
+                        "d": {"guild_id": str(fake.GUILD), "role": role(fake.CORE, bits)},
+                    }
+                )
+            )
+            await member_started.wait()
+            assert receipts == [("frame", True), ("mirror_started", True)], (
+                "the live inbox receives the SDK frame and actual mirror writer during drain"
+            )
+
+            async def waiting():
+                return not case.driver._projections and any(
+                    "generation = NULL, holder_owner_key = NULL" in stmt
+                    for stmt in case.sql[first:]
+                )
+
+            await case.wait_for(waiting)
+            await reader_check(fixed, saved)
+            if not release_first:
+                await barrier.commit()
+                await case.withdrawn()
+                await reader_check(fixed, saved, ProofReadRefusal.REPLACED)
+                assert lease.held and not bot.is_closed()
+            finish_turn.set()
+            await running
+            release_poll.set()
+            await drain
+            case.finish_gateway()
+            await case.launch_task
+            assert not lease.held and case.handle.stopped, (
+                "ordinary release acknowledged the final stop"
+            )
+            await reader_check(fixed, saved, ProofReadRefusal.OWNER)
+            if release_first:
+                assert (await case.evidence()).confirmed_at == fixed.confirmed_at, (
+                    "release took effect while the old withdrawal was still blocked"
+                )
+    finally:
+        finish_turn.set()
+        finish_writers.set()
+        if release_poll is not None:
+            release_poll.set()
+        async with asyncio.timeout(HANG_S):
+            await asyncio.gather(running, return_exceptions=True)
+            if drain is not None:
+                await asyncio.gather(drain, return_exceptions=True)
+            await asyncio.gather(*tasks)
+            await sync.settle()
+
+
+@pytest.mark.parametrize("operation", ["grant", "renew"])
+async def test_production_retirement_keeps_the_time_of_an_already_submitted_write(
+    production_evidence, reader_check, monkeypatch, operation
+):
+    case, bot, guild, lease, readers, _, _, _, _ = production_evidence
+    sync = bot._audience_sync
+    assert await sync.reconcile(guild), "a real ordinary scan supplied the first grant"
+    initial = await case.confirm(1)
+    fixed = await _saved_production_proof(readers)
+    original_candidate = await reader_check(fixed)
+    assert isinstance(original_candidate, EvidenceCandidate)
+    commit, withdrawal = PhaseGate(), PhaseGate()
+    original_write = getattr(proof, operation)
+    original_withdraw = proof.withdraw
+    original_exit = proof.SignedProof._exit
+    frozen = []
+
+    async def record_write(session, **values):
+        result = await original_write(session, **values)
+        certification = (
+            values["sample"].certification if operation == "grant" else values["certification"]
+        )
+        frozen.append((certification, values["generation"], values["confirmed_at"], result))
+        return result
+
+    async def hold_commit(stack, error):
+        # The statement and every check passed; only the commit is still in flight.
+        if error is None and frozen and case.driver._phase == operation and commit.future is None:
+            await commit.hold()
+        await original_exit(stack, error)
+
+    async def hold_withdrawal(session, **values):
+        # Hold only the withdrawal that follows the released commit, once.
+        if commit.future is not None and withdrawal.future is None:
+            await withdrawal.hold()
+        return await original_withdraw(session, **values)
+
+    released = []
+
+    def release(gate):
+        if gate.future is not None and gate not in released:
+            released.append(gate)
+            gate.release()
+
+    monkeypatch.setattr(proof, operation, record_write)
+    monkeypatch.setattr(proof.SignedProof, "_exit", staticmethod(hold_commit))
+    monkeypatch.setattr(proof, "withdraw", hold_withdrawal)
+    try:
+        if operation == "grant":
+            await case.advance(1)
+            assert await sync.reconcile(guild), "the second ordinary scan committed independently"
+            case.steps.wake()
+        else:
+            await case.advance(3)
+            await case.advance(2, settle=False)
+        await commit.wait_at(case, f"{operation} commit")
+        ((certification, generation, timestamp, result),) = frozen
+        assert result is None, "the submitted statement succeeded before retirement"
+        assert timestamp == case.started + timedelta(seconds=1 if operation == "grant" else 5)
+        bot._retire_signed()
+        assert case.handle._retired() and lease.held and not case.handle.stopped
+        await case.primary.set(timestamp + timedelta(seconds=2))
+        release(commit)
+        await withdrawal.wait_at(case, "withdrawal")
+        stored = await case.evidence()
+        assert (stored.certification, stored.generation, stored.confirmed_at) == (
+            certification,
+            generation,
+            timestamp,
+        ), "resolving the already submitted operation does not move its frozen sample"
+        if operation == "renew":
+            assert (stored.certification, stored.scan_started_at) == (
+                initial.certification,
+                initial.scan_started_at,
+            ), "a renewal preserves proof identity and its pre-read time"
+        else:
+            assert stored.certification > initial.certification and stored.generation == 2
+        current = await _saved_production_proof(readers)
+        assert current.certification == certification
+        assert current.generation == generation
+        assert current.confirmed_at == timestamp
+        assert current.scan_started_at == stored.scan_started_at
+        assert current != fixed
+        assert await _confirm_production_proof(readers, fixed) is ProofReadRefusal.REPLACED
+        assert case.handle._retired() and not case.handle.stopped and lease.held
+
+        # Advance only the independent readers' elapsed clock. The worker remains
+        # inside the controlled withdrawal, with its service clock unchanged.
+        elapsed = Clock()
+        elapsed.now = (timestamp - case.started).total_seconds() + 2
+        monkeypatch.setattr(evidence_reader, "_monotonic", elapsed)
+        monkeypatch.setattr(evidence_store, "_monotonic", elapsed)
+        saved = await reader_check(current, replaced=original_candidate)
+        assert isinstance(saved, EvidenceCandidate)
+        deadline = timestamp + timedelta(seconds=evidence_store.SIGNED_PROOF_S)
+        assert saved.valid_until == deadline
+        assert deadline < current.scan_started_at + timedelta(seconds=evidence_store.SIGNED_SCAN_S)
+
+        near = deadline - timedelta(microseconds=1)
+        await case.primary.set(near)
+        elapsed.now = (near - case.started).total_seconds()
+        await reader_check(current, saved)
+        assert await _saved_production_proof(readers) == current
+        await case.primary.set(deadline)
+        await reader_check(current, saved, ProofReadRefusal.EXPIRED)
+        assert lease.held and case.handle._retired() and not case.handle.stopped
+    finally:
+        release(commit)
+        release(withdrawal)
+    assert (await case.withdrawn()).certification == certification
+    await reader_check(current, saved, ProofReadRefusal.REPLACED)
+
+
+@pytest.mark.parametrize("boundary", ["freshness", "elapsed", "scan", "proof"])
+async def test_production_reader_checks_each_earlier_deadline(
+    production_evidence, reader_check, boundary
+):
+    case, bot, guild, lease, readers, _, _, _, _ = production_evidence
+    sync = bot._audience_sync
+    if boundary == "freshness":
+        sync._fresh_for = timedelta(seconds=8)
+    if boundary == "scan":
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_member_page(_request):
+            entered.set()
+            await release.wait()
+
+        sync._clock = lambda: case.started + timedelta(seconds=case.clock.now)
+        case.server.hooks["members"] = hold_member_page
+        scanning = asyncio.create_task(sync.reconcile(guild))
+        try:
+            await asyncio.wait_for(entered.wait(), HANG_S)
+            await case.step_to(evidence_store.SIGNED_SCAN_S - 1, step=4.5)
+            release.set()
+            assert await asyncio.wait_for(scanning, HANG_S), (
+                "the long ordinary scan still committed"
+            )
+        finally:
+            release.set()
+            if not scanning.done():
+                scanning.cancel()
+                await asyncio.gather(scanning, return_exceptions=True)
+    else:
+        assert await sync.reconcile(guild), "ordinary publication supplied the proof"
+    await case.confirm(1)
+    fixed = await _saved_production_proof(readers)
+    saved = await reader_check(fixed)
+    assert isinstance(saved, EvidenceCandidate)
+
+    async with asyncio.timeout(HANG_S), case.sessions.begin() as barrier:
+        await barrier.execute(
+            text("SELECT 1 FROM discord_signed_evidence WHERE tenant_id=:tenant FOR UPDATE"),
+            {"tenant": TENANT},
+        )
+        first = len(case.sql)
+        bot._retire_signed()
+        assert case.handle._retired() and not case.handle.stopped and lease.held
+        await reader_check(fixed, saved)
+
+        async def withdrawal_submitted():
+            return not case.driver._projections and any(
+                "generation = NULL, holder_owner_key = NULL" in statement
+                for statement in case.sql[first:]
+            )
+
+        await case.wait_for(withdrawal_submitted)
+        await reader_check(fixed, saved)
+        if boundary == "elapsed":
+            case.clock.now = saved.deadline - 0.125
+            await reader_check(fixed, saved)
+            case.clock.now = saved.deadline
+            await reader_check(fixed, saved, elapsed=True)
+            case.handle._emit_report()
+            await case.steps.tick()
+        else:
+            proof_limit = fixed.confirmed_at + timedelta(seconds=evidence_store.SIGNED_PROOF_S)
+            scan_limit = fixed.scan_started_at + timedelta(seconds=evidence_store.SIGNED_SCAN_S)
+            if boundary == "freshness":
+                cutoff = case.started + timedelta(seconds=8)
+                assert cutoff < min(proof_limit, scan_limit)
+            elif boundary == "scan":
+                cutoff = scan_limit
+                assert cutoff < proof_limit
+            else:
+                cutoff = proof_limit
+                assert cutoff < scan_limit
+            assert saved.valid_until == cutoff
+            await case.primary.set(cutoff - timedelta(microseconds=1))
+            await reader_check(fixed, saved)
+            assert await _saved_production_proof(readers) == fixed
+            await case.primary.set(cutoff)
+            await reader_check(fixed, saved, ProofReadRefusal.EXPIRED)
+            assert await _saved_production_proof(readers) == fixed
+        assert lease.held and not case.handle.stopped
+
+    tombstone = await case.withdrawn()
+    assert tombstone.certification == fixed.certification
+    await reader_check(fixed, saved, ProofReadRefusal.REPLACED)
+
+
+@asynccontextmanager
+async def _successor_during_release(production, monkeypatch):
+    from daimon.adapters.discord.__main__ import _release_gateway
+
+    case, bot, _, lease, _, _, _, _, _ = production
+    release = lease.release
+    released, acknowledged = asyncio.Event(), asyncio.Event()
+
+    async def hold_acknowledgement():
+        await release()
+        released.set()
+        await acknowledged.wait()
+
+    with monkeypatch.context() as old_patch:
+        old_patch.setattr(lease, "release", hold_acknowledgement)
+        bot._retire_signed()
+        handover = asyncio.create_task(_release_gateway(bot, lease))
+        try:
+            await asyncio.wait_for(released.wait(), HANG_S)
+            assert not lease.held and not case.handle.stopped, (
+                "the release committed before its acknowledgement"
+            )
+            successor_time = case.started + timedelta(seconds=2)
+            await case.primary.set(successor_time)
+            with monkeypatch.context() as new_patch:
+                async with case.new_gateway(
+                    new_patch, base=successor_time, server=case.server
+                ) as successor:
+                    yield successor
+        finally:
+            acknowledged.set()
+            await asyncio.wait_for(handover, HANG_S)
+    assert case.handle.stopped, "the old gateway stops after the actual acknowledgement"
+
+
+@pytest.mark.parametrize("old_has_lock", [True, False], ids=["old_first", "new_first"])
+async def test_production_handover_keeps_the_higher_proof_in_both_lock_orders(
+    production_evidence, monkeypatch, old_has_lock
+):
+    case, bot, guild, _, readers, _, _, _, _ = production_evidence
+    assert await bot._audience_sync.reconcile(guild)
+    older = await case.confirm(1)
+    fixed = await _saved_production_proof(readers)
+    async with readers.begin() as session:
+        assert isinstance(await confirm_proof_in(session, proof=fixed), ProofConfirmation)
+    loop = asyncio.get_running_loop()
+    selected, returned = asyncio.Event(), asyncio.Event()
+    resolve = threading.Event()
+    withdraw = proof.withdraw
+    outcomes = []
+
+    async def hold_old(session, **values):
+        if values["certification"] != older.certification:
+            return await withdraw(session, **values)
+        if old_has_lock:
+            result = await withdraw(session, **values)
+        loop.call_soon_threadsafe(selected.set)
+        resolve.wait()
+        if not old_has_lock:
+            result = await withdraw(session, **values)
+        outcomes.append(result)
+        loop.call_soon_threadsafe(returned.set)
+        return result
+
+    monkeypatch.setattr(proof, "withdraw", hold_old)
+    bot._retire_signed()
+    try:
+        await asyncio.wait_for(selected.wait(), HANG_S)
+        async with _successor_during_release(production_evidence, monkeypatch) as successor:
+            new, new_bot, new_guild, new_lease, new_readers, _, _, _, _ = successor
+            assert new_lease.held and await new_bot._audience_sync.reconcile(new_guild)
+            try:
+                if old_has_lock:
+
+                    async def successor_submitted():
+                        return any(
+                            "WHERE proof.certification < excluded.certification" in statement
+                            for statement in new.sql
+                        )
+
+                    await new.wait_for(successor_submitted)
+                    assert (await new.evidence()).certification == older.certification, (
+                        "the successor's actual statement cannot commit through the old row lock"
+                    )
+                    resolve.set()
+                    await asyncio.wait_for(returned.wait(), HANG_S)
+                    higher = await new.confirm(2)
+                else:
+                    higher = await new.confirm(2)
+                    assert not returned.is_set(), "the old withdrawal has not reached its row lock"
+                    resolve.set()
+                    await asyncio.wait_for(returned.wait(), HANG_S)
+                    await case.steps.idle()
+                assert higher.certification > older.certification
+                assert outcomes == [None if old_has_lock else EvidenceRefusal.NOT_CURRENT]
+                latest = await new.evidence()
+                assert (latest.certification, latest.generation, latest.confirmed_at) == (
+                    higher.certification,
+                    higher.generation,
+                    higher.confirmed_at,
+                ), "the old withdrawal cannot replace the successor's exact proof"
+                async with read_only_snapshot(new_readers) as session:
+                    new_snapshot = await read_proof_in(session, tenant_id=TENANT)
+                async with new_readers.begin() as session:
+                    assert isinstance(
+                        await confirm_proof_in(session, proof=new_snapshot.proof), ProofConfirmation
+                    )
+                    assert await confirm_proof_in(session, proof=fixed) is ProofReadRefusal.OWNER
+            finally:
+                resolve.set()
+    finally:
+        resolve.set()
+
+
+async def test_fresh_comparison_refuses_a_successor_candidate_after_a_delayed_ordinary_write(
+    production_evidence, db_preflight, monkeypatch
+):
+    from daimon.adapters.discord import audience_raw, audience_sync, member_sync
+    from daimon.core.stores.discord_raw_facts import raw_facts_in
+
+    case, bot, guild, _, old_readers, caller, role, tasks, _ = production_evidence
+    old_sync = bot._audience_sync
+    assert await old_sync.reconcile(guild)
+    older = await case.confirm(1)
+    async with read_only_snapshot(old_readers) as session:
+        old_snapshot = await read_proof_in(session, tenant_id=TENANT)
+    assert old_snapshot.proof is not None
+    async with old_readers.begin() as session:
+        assert isinstance(
+            await confirm_proof_in(session, proof=old_snapshot.proof), ProofConfirmation
+        )
+    writer_entered, release_writer, release_related = (asyncio.Event() for _ in range(3))
+    put_roles = audience_raw.raw_store.put_roles
+    retire = audience_sync.facts_store.retire_facts
+    update_members = member_sync.members_store.update_member_states
+
+    async def hold_old_role(session, **values):
+        assert asyncio.current_task() is old_sync._raw_writers[TENANT]
+        writer_entered.set()
+        await release_writer.wait()
+        await put_roles(session, **values)
+
+    async def hold_related_retirement(*args, **kwargs):
+        if asyncio.current_task() is old_sync._writers.get(TENANT):
+            await release_related.wait()
+        return await retire(*args, **kwargs)
+
+    async def hold_related_mirror(*args, **kwargs):
+        if asyncio.current_task() in tasks:
+            await release_related.wait()
+        return await update_members(*args, **kwargs)
+
+    monkeypatch.setattr(audience_raw.raw_store, "put_roles", hold_old_role)
+    monkeypatch.setattr(audience_sync.facts_store, "retire_facts", hold_related_retirement)
+    monkeypatch.setattr(member_sync.members_store, "update_member_states", hold_related_mirror)
+    changed_bits = fake.VIEW_BIT | fake.READ_BIT | 32
+    try:
+        await bot.ws.received_message(
+            json.dumps(
+                {
+                    "op": 0,
+                    "t": "GUILD_ROLE_UPDATE",
+                    "s": 2,
+                    "d": {"guild_id": str(fake.GUILD), "role": role(fake.CORE, changed_bits)},
+                }
+            )
+        )
+        await asyncio.wait_for(writer_entered.wait(), HANG_S)
+        writer = old_sync._raw_writers[TENANT]
+        async with _successor_during_release(production_evidence, monkeypatch) as successor:
+            new, new_bot, new_guild, _, readers, _, _, _, _ = successor
+            assert await new_bot._audience_sync.reconcile(new_guild)
+            higher = await new.confirm(2)
+            assert higher.certification > older.certification
+            async with _room_reader(new, db_preflight) as (candidate, confirm):
+                saved = await candidate(caller)
+                assert isinstance(saved, EvidenceCandidate) and isinstance(
+                    await confirm(saved), SignedEvidence
+                )
+                assert not saved.facts.asker_platform_admin
+                release_writer.set()
+                await asyncio.wait_for(writer, HANG_S)
+                async with read_only_snapshot(readers) as session:
+                    raw = await raw_facts_in(session, TENANT)
+                    assert raw is not None and raw.complete and raw.generation == higher.generation
+                    assert raw.facts.roles[str(fake.CORE)] == changed_bits, (
+                        "the old in-place writer affected the successor's raw generation"
+                    )
+                async with readers.begin() as session:
+                    assert await session.scalar(text("SHOW transaction_isolation")) == (
+                        "read committed"
+                    )
+                    assert isinstance(
+                        await confirm_proof_in(session, proof=saved.proof), ProofConfirmation
+                    ), "the successor's exact proof still confirms on the same connection"
+                    assert (
+                        await confirm_proof_in(session, proof=old_snapshot.proof)
+                        is ProofReadRefusal.OWNER
+                    ), "the predecessor fails the live owner check"
+                fresh = await candidate(caller)
+                assert isinstance(fresh, EvidenceRefused) and fresh.reason == "invalid", (
+                    "fresh comparison rejects the changed contents"
+                )
+                confirmed = await confirm(saved)
+                assert isinstance(confirmed, SignedEvidence), (
+                    "confirmation of an already prepared candidate can still use the stored proof"
+                )
+                assert confirmed.generation == higher.generation
+                assert confirmed.certification == higher.certification
+                assert confirmed.asker_platform_admin == saved.facts.asker_platform_admin
+    finally:
+        release_writer.set()
+        release_related.set()
+        async with asyncio.timeout(HANG_S):
+            await asyncio.gather(*tasks)
+            await old_sync.settle()

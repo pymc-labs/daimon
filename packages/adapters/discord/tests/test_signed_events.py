@@ -11,12 +11,14 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID
 
 import aiohttp
 import discord
 import pytest
 from daimon.adapters.discord import audience_rest, signed_events
+from daimon.adapters.discord.member_sync import tenant_of
 from daimon.adapters.discord.signed_events import (
     CertifiedProjection,
     EventEffect,
@@ -36,6 +38,8 @@ from daimon.core.signed_contents import ScanFacts
 from discord.gateway import DiscordWebSocket, KeepAliveHandler
 from hypothesis import given
 from hypothesis import strategies as st
+
+from .signed_support import Clock, drain
 
 HELLO = '{"op":10,"d":{"heartbeat_interval":45000}}'
 UNCACHED = '{"op":0,"t":"GUILD_MEMBER_UPDATE","s":2,"d":{"guild_id":"1","user":{"id":"2"}}}'
@@ -120,6 +124,21 @@ async def test_first_socket_receipt_precedes_sdk_decode_and_parser(monkeypatch, 
     assert order == [("receipt", HELLO), ("receive", HELLO), ("decode", HELLO)], (
         "the replacement socket is observed before the client assigns it"
     )
+    assert signed_events._socket_provenance.get() is None
+    original = discord.utils._from_json
+    for error in (RuntimeError("decode failure"), asyncio.CancelledError()):
+
+        def fail(data, failure=error):
+            assert signed_events._socket_provenance.get() is not None
+            raise failure
+
+        with monkeypatch.context() as patch:
+            patch.setattr(discord.utils, "_from_json", fail)
+            with pytest.raises(type(error)) as caught:
+                await handle._socket.received_message(UNKNOWN)
+            assert caught.value is error
+        assert discord.utils._from_json is original
+        assert signed_events._socket_provenance.get() is None
 
 
 def _connect(monkeypatch, bot):
@@ -130,7 +149,243 @@ def _connect(monkeypatch, bot):
     monkeypatch.setattr(KeepAliveHandler, "start", lambda self: None)
 
 
-async def test_socket_installation_is_idempotent_and_detects_displacement(monkeypatch):
+@pytest.mark.parametrize("release_after_resume", [False, True, pytest.param(None, id="backoff")])
+async def test_socket_epoch_owns_readiness(monkeypatch, release_after_resume):
+    from daimon.adapters.discord.bot import DaimonBot
+    from daimon.adapters.discord.signed_gateway import SignedGateway
+    from daimon.adapters.discord.signed_worker import Offered, WorkerConfig
+
+    from .test_gateway_lease import _fake_lease, _runtime
+
+    lease = _fake_lease([])
+    lease.held = True
+    runtime = _runtime(lease)
+    observer = SignedGateway(WorkerConfig("", (), False, runtime.owner_key), clock=Clock())
+    bot = DaimonBot(
+        runtime=replace(runtime, signed_observer=observer), intents=discord.Intents(members=True)
+    )
+    await bot._async_setup_hook()
+    _connect(monkeypatch, bot)
+    entered, finish = asyncio.Event(), asyncio.Event()
+    sdk = bot._connection
+    delay_ready = sdk._delay_ready
+
+    async def hold_ready():
+        entered.set()
+        await finish.wait()
+        await delay_ready()
+
+    async def finish_empty_inventory(awaitable, *, timeout):
+        assert timeout == sdk.guild_ready_timeout
+        awaitable.close()
+        raise TimeoutError
+
+    async def ready_work():
+        pass
+
+    monkeypatch.setattr(sdk, "_delay_ready", hold_ready)
+    monkeypatch.setattr(
+        discord.state,
+        "asyncio",
+        SimpleNamespace(**(vars(asyncio) | {"wait_for": finish_empty_inventory})),
+    )
+    monkeypatch.setattr(bot, "on_ready", ready_work)
+    monkeypatch.setattr(bot, "on_resumed", ready_work)
+    first = await DiscordWebSocket.from_client(bot, initial=True)
+    bot.ws = first
+    inbox = observer._bind(asyncio.get_running_loop(), state=bot._signed_state)
+    (initial,) = drain(inbox)
+    assert initial.payload.gateway.socket_epoch == 1
+    assert initial.payload.gateway.connected is False
+    resumed = '{"op":0,"t":"RESUMED","s":2,"d":{}}'
+    delayed = None
+    try:
+        await first.received_message(
+            json.dumps(
+                {
+                    "op": 0,
+                    "t": "READY",
+                    "s": 1,
+                    "d": {
+                        "user": {
+                            "id": "9",
+                            "username": "example",
+                            "avatar": None,
+                            "discriminator": "0",
+                        },
+                        "guilds": [],
+                        "session_id": "example",
+                        "resume_gateway_url": "wss://example.test",
+                    },
+                }
+            )
+        )
+        await asyncio.wait_for(entered.wait(), 5)
+        delayed = sdk._ready_task
+        assert delayed is not None, "the real SDK scheduled a delayed ready callback"
+        tenant = tenant_of(1)
+
+        def offer_for_current_socket():
+            allocation = ReadyAllocation(
+                tenant,
+                observer.socket_epoch,
+                datetime(2026, 5, 1, tzinfo=UTC),
+                1,
+                observer.socket_epoch,
+                runtime.owner_key,
+                "9",
+            )
+            assert inbox.put_ready(1, Offered(allocation, 0.0))
+            return allocation
+
+        if release_after_resume is None:
+            runtime.settings.environment.name = ""
+            guild = SimpleNamespace(id=1, unavailable=False)
+            monkeypatch.setattr(DaimonBot, "guilds", property(lambda self: [guild]))
+            monkeypatch.setattr(bot, "on_disconnect", ready_work)
+            observer.ownership_restored()
+            inbox.report_applied(initial.n, initial.payload)
+            inbox.worker_at = 0.0
+            observer._emit_report()
+            drain(inbox)
+            offer_for_current_socket()
+
+            delivered = []
+            original_dispatch = sdk.dispatch
+
+            def dispatch(event, *args, **kwargs):
+                if event == "ready":
+                    delivered.append(signed_events._socket_provenance.get())
+                return original_dispatch(event, *args, **kwargs)
+
+            monkeypatch.setattr(sdk, "dispatch", dispatch)
+            bot.dispatch("disconnect")
+            before = bot._signed_state()
+            assert (before.connected, before.hook_current) == (False, False)
+            assert bot.ws is first and observer._socket is first
+            finish.set()
+            await asyncio.wait_for(delayed, 5)
+            assert delivered == [(observer, first, 1)], "the delayed SDK callback really ran"
+            current = bot._signed_state()
+            assert (current.connected, current.hook_current) == (False, False), (
+                "disconnect ends readiness even while the old socket remains assigned"
+            )
+            observer._emit_report()
+            reports = [n.payload.gateway for n in drain(inbox) if n.kind == "report"]
+            assert reports and all(not s.connected and not s.hook_current for s in reports)
+            assert observer.take_ready_allocation(1, tenant) is None
+            assert tenant in inbox._ready and tenant not in inbox._claims
+
+            bot.dispatch("connect")
+            await first.received_message(resumed)
+            current = bot._signed_state()
+            assert (current.connected, current.hook_current) == (False, False), (
+                "connect and resumed cannot reopen the disconnected socket"
+            )
+            assert observer.take_ready_allocation(1, tenant) is None
+            assert observer.lost_through == 0
+        else:
+            await first.received_message(resumed)
+            assert bot._signed_state().connected, "socket one genuinely resumed"
+
+        at_hello = []
+        original_frame = observer.frame
+
+        def frame(data):
+            if data == HELLO:
+                observer._emit_report()
+                assert observer.take_ready_allocation(1, tenant_of(1)) is None
+                at_hello.append((bot._signed_state().connected, observer.lost_through))
+            original_frame(data)
+
+        monkeypatch.setattr(observer, "frame", frame)
+        second = await DiscordWebSocket.from_client(bot, resume=True)
+        assert at_hello == [(False, 0)], "replacement HELLO cannot inherit readiness or cause loss"
+        bot.ws = second
+        assert not bot._signed_state().connected and observer.lost_through == 0
+        observer._emit_report()
+        assert observer.take_ready_allocation(1, tenant_of(1)) is None
+
+        if release_after_resume is None:
+            await second.received_message(resumed)
+            current = bot._signed_state()
+            assert (current.connected, current.hook_current, current.socket_epoch) == (
+                True,
+                True,
+                2,
+            )
+            assert observer.take_ready_allocation(1, tenant) is None, "the old offer is obsolete"
+            allocation = offer_for_current_socket()
+            ticket = observer.take_ready_allocation(1, tenant)
+            assert ticket is not None and ticket.allocation is allocation, (
+                "the replacement can admit a real mailbox offer"
+            )
+            observer.abandon(ticket)
+        else:
+            if release_after_resume:
+                await second.received_message(resumed)
+            finish.set()
+            await asyncio.wait_for(delayed, 5)
+            assert bot._signed_state().connected is release_after_resume, (
+                "old ready cannot affect the new socket"
+            )
+            if not release_after_resume:
+                await second.received_message(resumed)
+        assert bot._signed_state().connected and observer.lost_through == 0
+        assert signed_events._socket_provenance.get() is None, "the caller's context is restored"
+    finally:
+        finish.set()
+        if delayed is not None:
+            await asyncio.wait_for(asyncio.gather(delayed, return_exceptions=True), 5)
+        observer.stop()
+        bot.ws = None
+        await bot.close()
+
+
+@pytest.mark.parametrize("displaced", ["state", "receive", "message"])
+async def test_displaced_installation_cannot_bind_a_new_prefix(monkeypatch, displaced):
+    from daimon.adapters.discord.signed_gateway import SignedGateway
+    from daimon.adapters.discord.signed_worker import WorkerConfig
+
+    client = discord.Client(intents=discord.Intents.default())
+    await client._async_setup_hook()
+    _connect(monkeypatch, client)
+    observer = SignedGateway(WorkerConfig("", (), False, 7), clock=Clock())
+    install_signed_observer(client, observer)
+    ws = await DiscordWebSocket.from_client(client, initial=True)
+    client.ws = ws
+    if displaced == "state":
+        client._connection._update_references = lambda socket: None
+    elif displaced == "receive":
+        ws.log_receive = lambda data: None
+    else:
+
+        async def process(data):
+            pass
+
+        ws.received_message = process
+    calls = []
+
+    def sample():
+        calls.append(1)
+        return GatewayState(frozenset(), True, None, False, True, False, 1)
+
+    try:
+        assert not signed_hook_current(client, observer)
+        loss = observer.lost_through
+        assert loss > 0, "hook displacement records a lost prefix"
+        observer.start(state=sample)
+        assert calls == [], "a displaced installation cannot sample over loss"
+        assert observer._inbox is None and observer._timer is None and observer._worker is None
+        assert observer.lost_through == loss
+    finally:
+        observer.stop()
+        client.ws = None
+        await client.close()
+
+
+@pytest.mark.parametrize("displaced", ["receive", "message", "both"])
+async def test_socket_installation_is_idempotent_and_detects_displacement(monkeypatch, displaced):
     client = discord.Client(intents=discord.Intents.default())
     await client._async_setup_hook()
     _connect(monkeypatch, client)
@@ -140,8 +395,10 @@ async def test_socket_installation_is_idempotent_and_detects_displacement(monkey
     first = await DiscordWebSocket.from_client(client, initial=True)
     client.ws = first
     state_wrapper, receive = state._update_references, first.log_receive
+    processor = first.received_message
     install_signed_observer(client, handle)
     assert state._update_references is state_wrapper and first.log_receive is receive
+    assert first.received_message is processor, "unchanged socket keeps its message wrapper"
     assert signed_hook_current(client, handle) and (handle.issued, handle.lost_through) == (1, 0)
     calls = []
 
@@ -149,14 +406,28 @@ async def test_socket_installation_is_idempotent_and_detects_displacement(monkey
         calls.append(data)
         return receive(data)
 
-    first.log_receive = external_receive
-    assert not signed_hook_current(client, handle), "receive displacement is a numbered loss"
+    async def external_processor(data, /):
+        return await processor(data)
+
+    if displaced in {"receive", "both"}:
+        first.log_receive = external_receive
+    if displaced in {"message", "both"}:
+        first.received_message = external_processor
+    assert not signed_hook_current(client, handle), "either socket displacement records loss"
+    previous_loss = handle.lost_through
     install_signed_observer(client, handle)
     assert signed_hook_current(client, handle)
     last_loss = handle.lost_through
-    assert last_loss > 1, "reinstall preserved the loss"
-    first.log_receive(UNKNOWN)
-    assert calls == [UNKNOWN] and handle.issued == last_loss + 1, "stale wrapper cannot issue again"
+    assert last_loss == previous_loss + 1, "one discrepancy produces one installation loss"
+    assert (first.log_receive is receive) is (displaced == "message"), "only repair displaced hooks"
+    assert (first.received_message is processor) is (displaced == "receive"), "keep the other hook"
+    await first.received_message(UNKNOWN)
+    if displaced == "message":
+        assert calls == [], "message-only repair keeps the original receive path"
+    else:
+        assert calls == [UNKNOWN], "the displaced receive callable still forwards"
+    assert handle.issued == last_loss + 1, "stale wrappers cannot issue twice"
+    calls.clear()
 
     def external_state(ws):
         calls.append(ws)
@@ -167,7 +438,7 @@ async def test_socket_installation_is_idempotent_and_detects_displacement(monkey
     install_signed_observer(client, handle)
     last_loss = handle.lost_through
     replacement = await DiscordWebSocket.from_client(client, resume=True)
-    assert calls == [UNKNOWN, replacement], "the displaced state callable ran once"
+    assert calls == [replacement], "the displaced state callable ran once"
     assert (handle.socket_epoch, handle.issued, handle.lost_through) == (
         2,
         last_loss + 1,
