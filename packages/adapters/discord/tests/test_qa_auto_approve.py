@@ -243,25 +243,51 @@ async def test_an_expired_card_is_not_approved(gate) -> None:
     assert audit.await_args.kwargs["outcome"] == "denied"
 
 
+@pytest.mark.parametrize("refused", [False, True], ids=["written", "refused"])
 async def test_the_audit_row_names_kind_requester_and_digest(
     db_session_factory: async_sessionmaker[AsyncSession],
+    db_engine,
+    refused: bool,
 ) -> None:
     from daimon.core.stores.security_audit import list_events
     from daimon.testing.factories import make_tenant
+    from sqlalchemy import event
+    from structlog.testing import capture_logs
 
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session)
     prompt: ConfirmationPrompt = _prompt()
-    await qa.audit(
-        db_session_factory,
-        tenant_id=tenant.id,
-        prompt=prompt,
-        outcome="allowed",
-        reason="auto-approved for QA",
-        channel_id=77,
-    )
+    attempts: list[str] = []
+
+    def refuse_insert(_conn, _cursor, statement, _parameters, _context, _many):
+        if "INSERT INTO security_audit_events" in statement:
+            attempts.append(statement)
+            raise OSError("audit database unavailable")
+
+    if refused:
+        event.listen(db_engine.sync_engine, "before_cursor_execute", refuse_insert)
+    try:
+        with capture_logs() as logs:
+            await qa.audit(
+                db_session_factory,
+                tenant_id=tenant.id,
+                prompt=prompt,
+                outcome="allowed",
+                reason="auto-approved for QA",
+                channel_id=77,
+            )
+    finally:
+        if refused:
+            event.remove(db_engine.sync_engine, "before_cursor_execute", refuse_insert)
+
     async with db_session_factory() as session:
-        (row,) = await list_events(session, tenant_id=tenant.id)
+        rows = await list_events(session, tenant_id=tenant.id)
+    if refused:
+        assert len(attempts) == 1
+        assert rows == []
+        assert any(entry["event"] == "security_audit.write_failed" for entry in logs)
+        return
+    (row,) = rows
     assert row.tool_name == qa.AUDIT_TOOL and row.operation == "confirmation"
     assert row.platform_user_id == QA and row.outcome == "allowed"
     assert f"digest={qa.prompt_digest(prompt)}" in row.reason

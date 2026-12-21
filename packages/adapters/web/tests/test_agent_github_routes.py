@@ -352,10 +352,14 @@ async def test_github_authority_when_web_or_platform_admin_then_follows_github_c
     )
 
 
-@pytest.mark.parametrize("chat_admin", [False, True], ids=["workspace-only", "synced-admin"])
+@pytest.mark.parametrize(
+    "case",
+    ["workspace-only", "synced-admin", "foreign", "departed", "incoming"],
+)
 async def test_repository_authority_after_a_web_turn(
-    db_clean, db_committing_engine, web_client, tmp_path, chat_admin
+    db_clean, db_committing_engine, web_client, tmp_path, case
 ):
+    chat_admin = case != "workspace-only"
     from decimal import Decimal
 
     from daimon.core.stores import workspace_members
@@ -377,7 +381,7 @@ async def test_repository_authority_after_a_web_turn(
     if not chat_admin:
         await make_admin(factory, other)
     async with factory.begin() as db:
-        await create_platform_principal(
+        principal = await create_platform_principal(
             db,
             tenant_id=other.tenant_id,
             platform="discord",
@@ -418,6 +422,68 @@ async def test_repository_authority_after_a_web_turn(
         assert account is not None and account.role is Role.USER
 
     url = "/api/agents/ag_w/github"
+    if case in {"foreign", "departed", "incoming"}:
+        from daimon.core.agent_editing import AgentActor, AgentEditDeps
+        from daimon.core.authz import Subject, Surface
+        from daimon.core.ma_resolver import new_resolver_cache
+        from daimon.core.stores.identity import mark_principal_foreign
+        from daimon.core.web_roles_rules import server_admin
+        from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+
+        # The request saw setup before the evidence changed. The repository
+        # decision must still refuse it, even with that earlier admin subject.
+        actor = AgentActor(
+            tenant_id=other.tenant_id,
+            account_id=other.account_id,
+            subject=Subject(
+                is_admin=True,
+                platform_user_id="u-77",
+                client=case == "incoming",
+            ),
+            surface=Surface.WEB,
+        )
+        async with factory.begin() as db:
+            if case == "foreign":
+                await mark_principal_foreign(db, principal_id=principal.id, home_id="elsewhere")
+            elif case == "departed":
+                await set_role(db, other.account_id, Role.ADMIN)
+                await workspace_members.delete_member(
+                    db, tenant_id=other.tenant_id, platform_user_id="u-77"
+                )
+
+        async with build_fake_anthropic(agents.router.dispatch) as upstream:
+            deps = AgentEditDeps(
+                client=upstream,
+                session_factory=factory,
+                public_url=None,
+                door_names=(),
+                denied_tools=(),
+                resolver_cache=new_resolver_cache(),
+            )
+            panel = await agent_github.get_panel(
+                deps, actor=actor, ma_agent_id="ag_w", configured=True
+            )
+        assert (panel.can_manage, panel.can_connect) == (False, False)
+        if case == "incoming":
+            return
+
+        if case == "foreign":
+            async with factory() as db:
+                account = await get_account(db, other.account_id)
+                assert account is not None and account.role is Role.USER
+                assert not await server_admin(db, other)
+                key = (other.tenant_id, other.account_id)
+                standing = (await workspace_members.list_chat_standings(db, people={key}))[key]
+                assert standing.member and standing.is_admin
+
+        async with agent_client(
+            agents, owner.tenant_id, factory, token, settings=_configured()
+        ) as client:
+            read = await client.get(url)
+            put = await client.put(f"{url}/working", json={"repo": None}, headers=OWN)
+            link = await client.post(f"{url}/connect", headers=OWN)
+        assert (read.status_code, put.status_code, link.status_code) == (403, 403, 403)
+        return
     async with agent_client(
         agents, owner.tenant_id, factory, token, settings=_configured()
     ) as client:

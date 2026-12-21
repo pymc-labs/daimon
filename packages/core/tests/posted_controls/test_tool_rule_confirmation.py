@@ -198,7 +198,9 @@ async def test_approved_click_without_save_has_no_rule_to_replay(
         )
 
 
+@pytest.mark.parametrize("lost", [False, True], ids=["delayed", "lost"])
 async def test_committed_save_waits_for_ack_before_reporting_saved(
+    lost: bool,
     monkeypatch: pytest.MonkeyPatch,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -217,6 +219,8 @@ async def test_committed_save_waits_for_ack_before_reporting_saved(
         await real_commit(connection)
         committed.set()
         await release.wait()
+        if lost:
+            raise OSError("commit acknowledgement lost")
 
     monkeypatch.setattr(AsyncAdapt_asyncpg_connection, "_commit_and_discard", delayed_ack)
     independent_engine = build_test_engine(os.environ["DAIMON_DATABASE__TEST_URL"], db_schema)
@@ -245,7 +249,7 @@ async def test_committed_save_waits_for_ack_before_reporting_saved(
             assert row is not None and row.rule == "allow" and count == 1
         release.set()
         async with asyncio.timeout(3):
-            assert await asyncio.shield(save) == "saved"
+            assert await asyncio.shield(save) == ("failed" if lost else "saved")
     finally:
         release.set()
         try:
