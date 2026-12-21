@@ -1559,7 +1559,7 @@ async def run_proof_transaction[T](
         if not _remaining(limit):
             raise ExecutionRefused("expired")
 
-    async def check(db: AsyncSession) -> datetime:
+    async def check(db: AsyncSession, *, approval_expiry: datetime | None = None) -> datetime:
         nonlocal limit
         tx = active
         bound = recovery
@@ -1571,6 +1571,8 @@ async def run_proof_transaction[T](
         now = await mux_state.database_clock(db)
         if now >= facts.origin.expires_at or facts.lease.expires_at - now <= LEASE_MARGIN:
             raise ExecutionRefused("expired")
+        if approval_expiry is not None:
+            bound = min(bound, approval_expiry)
         limit = min(limit, _execution_deadline(facts), sampled + (bound - now).total_seconds())
         tx.check_operation("closed")
         check_time()
@@ -1667,15 +1669,14 @@ async def run_proof_transaction[T](
     reserve = _owned_context(_reserved_body)
     async with reserve(sessions, deadline=deadline, prepare=prepare) as (tx, result):
         with _execution_errors():
-            sample = asyncio.get_running_loop().time()
-            now = await check(tx.original.db)
+            approval_expiry = None
             row = result.row
             if row is not None and (
                 row.status in ("pending", "approved")
                 or result.outcome is write_proofs.Outcome.CLAIMED
             ):
-                limit = min(limit, sample + (row.expires_at - now).total_seconds())
-            check_time()
+                approval_expiry = row.expires_at
+            await check(tx.original.db, approval_expiry=approval_expiry)
             await tx.commit()
     check_time()
     return result
