@@ -6,6 +6,7 @@ import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Literal, cast
 from urllib.parse import ParseResult, urlparse, urlsplit, urlunparse
@@ -517,6 +518,18 @@ def revocation_provider(
     return owners[0] if owners else ordinary
 
 
+def _expiry_from_verified_claims(
+    resource: PersonalResource, claims: Mapping[str, object]
+) -> datetime | None:
+    exp = claims.get("exp")
+    if claims.get("aud") != resource.url or type(exp) is not int:
+        return None
+    try:
+        return datetime.fromtimestamp(exp, UTC)
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
 _ROUTE_METHODS = {
     "/authorize": {"GET", "HEAD", "POST"},
     "/token": {"POST", "OPTIONS"},
@@ -628,6 +641,17 @@ class PersonalOAuth:
         if login is None:
             return PlainTextResponse(_WORKSPACE_ERROR, status_code=403)
         return login
+
+    def access_expiry(self, resource: PersonalResource, token: str) -> datetime | None:
+        """Read the signed expiry after authenticate succeeds for this resource and token."""
+        provider = self._bound_provider(resource)
+        if provider is None or not token:
+            return None
+        try:
+            claims = provider.proxy.jwt_issuer.verify_token(token, expected_token_use="access")
+        except (JoseError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
+            return None
+        return _expiry_from_verified_claims(resource, claims)
 
     async def _select_route_provider(
         self, path: str, request: Request, fields: Sequence[str | UploadFile]
