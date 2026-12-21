@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 import structlog
 
-from .member_sync import tenant_of
+from ._guild_identity import tenant_of
 from .signed_events import (
     DiscardSignedSink,
     GatewayState,

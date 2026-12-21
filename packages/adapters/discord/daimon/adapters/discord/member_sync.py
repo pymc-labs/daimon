@@ -18,9 +18,9 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import structlog
+from daimon.adapters.discord._guild_identity import tenant_of as tenant_of
 from daimon.adapters.discord.checks import is_member_guild_admin
 from daimon.adapters.discord.signed_events import guard_observation
-from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.member_reloads import MemberState, ReloadChanges, overlay
 from daimon.core.stores import workspace_members as members_store
 from daimon.core.stores.tenants import get_tenant
@@ -42,10 +42,6 @@ CHUNK_TIMEOUT_S = 300.0
 
 def _utcnow() -> datetime:
     return datetime.now(UTC)
-
-
-def tenant_of(guild_id: int) -> uuid.UUID:
-    return derive_tenant_uuid(platform="discord", workspace_id=str(guild_id))
 
 
 def member_state(guild: discord.Guild, member: discord.Member) -> MemberState:

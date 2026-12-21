@@ -44,9 +44,9 @@ from daimon.core.stores.tenants import get_tenant
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import signed_worker as worker
+from ._guild_identity import tenant_of
 from .audience_raw import raw_facts_of
 from .audience_rest import ParsedScan, ValidationError, validate_rest_payloads
-from .member_sync import tenant_of
 from .signed_events import (
     CertifiedProjection,
     EventEffect,

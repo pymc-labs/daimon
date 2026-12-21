@@ -81,6 +81,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import structlog
+from daimon.adapters.discord._guild_identity import tenant_of
 from daimon.adapters.discord.audience_fold import (
     AudienceBasis,
     RoomRow,
@@ -104,7 +105,6 @@ from daimon.adapters.discord.audience_rest import (
     rooms_from_snapshot,
 )
 from daimon.adapters.discord.audience_shadow import ShadowFold, ShadowReport
-from daimon.adapters.discord.member_sync import tenant_of
 from daimon.adapters.discord.signed_events import (
     ScanTicket,
     SignedObservationHandle,

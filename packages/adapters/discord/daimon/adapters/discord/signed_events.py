@@ -226,11 +226,18 @@ def guard_observation[R](
         return default
 
 
+def _message_processor(
+    ws: DiscordWebSocket,
+) -> Callable[[str | bytes], Awaitable[None]] | None:
+    try:
+        return ws.received_message
+    except AttributeError:
+        return None
+
+
 def _install_socket(ws: DiscordWebSocket, handle: SignedObservationHandle) -> None:
     previous_receive = cast("Callable[[str], None]", ws.log_receive)
-    previous_message = cast(
-        "Callable[[str | bytes], Awaitable[None]] | None", getattr(ws, "received_message", None)
-    )
+    previous_message = _message_processor(ws)
     old_socket = handle._socket  # pyright: ignore[reportPrivateUsage]
     old_receive = handle._receive_wrapper  # pyright: ignore[reportPrivateUsage]
     old_message = handle._received_message_wrapper  # pyright: ignore[reportPrivateUsage]
@@ -242,7 +249,7 @@ def _install_socket(ws: DiscordWebSocket, handle: SignedObservationHandle) -> No
         return
     if old_socket is not None and (
         old_socket.log_receive is not old_receive
-        or getattr(old_socket, "received_message", None) is not old_message
+        or _message_processor(old_socket) is not old_message
     ):
         handle._record_loss()  # pyright: ignore[reportPrivateUsage]
     replacement = old_socket is not ws
