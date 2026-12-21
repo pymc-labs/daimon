@@ -13,7 +13,7 @@ from typing import Final
 import structlog
 from daimon.core.config import Settings
 from daimon.core.fire.failure import record_fire_error, report_failure
-from daimon.core.fire.run import Dispatch
+from daimon.core.fire.run import Dispatch, UnconfirmedWrite
 from daimon.core.fire.run import fire as fire_guarded
 from daimon.core.fire.store import SLOT_GIVEN_BACK, Fence, FireResult, FireStatus
 from daimon.core.fire.subject import routine_subject
@@ -492,10 +492,12 @@ async def _record_fire_error(
     *,
     error_class: str | None = None,
     notify_owner: OwnerNotifier | None = None,
-) -> None:
-    """Record a failure of `row`'s fire and tell its owner (`record_fire_error`)."""
+) -> bool | None:
+    """Return whether the failure was confirmed, uncertain or superseded."""
     store = RoutineFireStore(sm, row, notify_owner)
-    await record_fire_error(sm, routine_subject(row), store, msg, reason, error_class=error_class)
+    return await record_fire_error(
+        sm, routine_subject(row), store, msg, reason, error_class=error_class
+    )
 
 
 class _ClaimedFire(RoutineFireStore):
@@ -659,7 +661,22 @@ async def run_one_tick(
         except Exception:
             log.exception("configured_routines failed")
             for row in rows:
-                await _record_fire_error(sm, row, "routine_configuration_check_failed", None)
+                recorded = await _record_fire_error(
+                    sm, row, "routine_configuration_check_failed", None
+                )
+                if recorded is False:
+                    # No fire was dispatched and no grant was issued. Finish the
+                    # claim without replaying the failure or advancing its schedule.
+                    try:
+                        async with asyncio.timeout(1), sm() as recovery, recovery.begin():
+                            await complete_claim(recovery, row, finished_at=dispatcher.clock())
+                    except Exception as error:
+                        log.warning(
+                            "scheduler.failure_completion_unconfirmed",
+                            tenant_id=str(row.tenant_id),
+                            routine_id=str(row.id),
+                            error_class=type(error).__name__,
+                        )
             return dispatcher
     except (Exception, asyncio.CancelledError):
         if rows:
@@ -682,11 +699,11 @@ async def run_one_tick(
 
         store = _ClaimedFire(sm, row, notify_owner)
 
-        async def settle(status: FireStatus, unconfirmed: TerminationReason | None) -> None:
+        async def settle(status: FireStatus, unconfirmed: UnconfirmedWrite) -> None:
             recovered = False
             retired = False
             repair = unconfirmed is TerminationReason.INTERRUPTED
-            fenced = repair or store.fence_skip or status in SLOT_GIVEN_BACK
+            fenced = unconfirmed is not None or store.fence_skip or status in SLOT_GIVEN_BACK
             try:
                 async with asyncio.timeout(1), sm() as session, session.begin():
                     finished_at = clock()
@@ -694,6 +711,10 @@ async def run_one_tick(
                         recovered = await recover_interrupted_completion(
                             session, row, finished_at=finished_at
                         )
+                    elif unconfirmed == "failure":
+                        # The first transaction may have committed, rolled back or
+                        # expired before checkout. Only this open claim can match.
+                        await complete_claim(session, row, finished_at=finished_at)
                     await store.retire(session)
                     await skip_slots_during_fire(
                         session,
@@ -716,6 +737,13 @@ async def run_one_tick(
                         ),
                         error_class=type(exc).__name__,
                     )
+                elif unconfirmed == "failure":
+                    log.warning(
+                        "scheduler.failure_completion_unconfirmed",
+                        tenant_id=str(row.tenant_id),
+                        routine_id=str(row.id),
+                        error_class=type(exc).__name__,
+                    )
                 else:
                     log.warning(
                         "scheduler.completion_skip_failed",
@@ -735,13 +763,16 @@ async def run_one_tick(
                             sm, row, notify_owner, store
                         )
                         retired = retired or confirmed
+                    elif status == "unreadable":
+                        # A lost answer may have returned the slot already.
+                        # The conditional return preserves that outcome.
+                        confirmed = await _release_slot(sm, row, store, status)
+                        retired = retired or confirmed
                 finally:
                     if not retired:
                         await store.retire_alone()
 
-        async def join_settlement(
-            status: FireStatus, unconfirmed: TerminationReason | None
-        ) -> None:
+        async def join_settlement(status: FireStatus, unconfirmed: UnconfirmedWrite) -> None:
             task = asyncio.create_task(settle(status, unconfirmed), name="routine.settlement")
             await _join_cleanup(task)
 

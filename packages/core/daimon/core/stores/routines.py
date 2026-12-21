@@ -1444,12 +1444,17 @@ async def lock_unfinished_claim(session: AsyncSession, row: RoutineRow) -> bool 
     return await session.scalar(select(eligible).where(_open_claim(row)).with_for_update())
 
 
-async def complete_claim(session: AsyncSession, row: RoutineRow) -> None:
+async def complete_claim(
+    session: AsyncSession, row: RoutineRow, *, finished_at: datetime | None = None
+) -> None:
     """Finish only this open claim, preserving content and schedule."""
     await session.execute(
         update(Routine)
         .where(_open_claim(row))
-        .values(last_finished_at=datetime.now(UTC), last_finished_claim_at=Routine.last_fired_at)
+        .values(
+            last_finished_at=finished_at or datetime.now(UTC),
+            last_finished_claim_at=Routine.last_fired_at,
+        )
     )
 
 
@@ -1470,7 +1475,7 @@ async def _return_slot(
 
 async def release_claimed_slot(session: AsyncSession, row: RoutineRow) -> bool:
     """Return an unchanged slot, including a recorded feature-read failure."""
-    return await _return_slot(session, row)
+    return await _return_slot(session, row, _captured_routine(row))
 
 
 async def release_unstarted_slot(session: AsyncSession, row: RoutineRow) -> bool:
