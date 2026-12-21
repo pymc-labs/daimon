@@ -785,11 +785,6 @@ async def run_case(
                     initial = renewed
                     await steps.idle()
                     assert signed_checkouts == 0
-                    # The stalled worker's backlog meets each intake limit in its own variant.
-                    if mode == "permanent":
-                        monkeypatch.setattr(worker, "SIGNED_PENDING", 4)
-                    elif mode == "fatal":
-                        monkeypatch.setattr(worker, "SIGNED_FRAME_BYTES", 512)
                     freeze.set()
                     if mode in RENEWAL:
                         # The next renewal of the acknowledged proof freezes.
@@ -818,6 +813,12 @@ async def run_case(
                 if phase == "classification":
                     async with asyncio.timeout(HANG_S):
                         await entered.wait()
+                    # Only the stalled worker's backlog meets each intake limit in its own
+                    # variant: the limit applies once the worker holds the revocation frame.
+                    if mode == "permanent":
+                        monkeypatch.setattr(worker, "SIGNED_PENDING", 4)
+                    elif mode == "fatal":
+                        monkeypatch.setattr(worker, "SIGNED_FRAME_BYTES", 512)
                 await sync.settle()
                 operation = "message while stalled"
                 w.script.add(Turn("Here is the first result."))
