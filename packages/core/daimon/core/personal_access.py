@@ -156,6 +156,7 @@ class ConfirmedPersonalScope:
     checked_at: datetime
     valid_until: datetime
     deadline: float
+    credential_deadline: float | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -1457,3 +1458,42 @@ async def confirm_personal_evidence(
     if isinstance(sampled_at, str):
         return sampled_at
     return await observe_personal_confirmation(session, candidate=candidate, sampled_at=sampled_at)
+
+
+def personal_scope_covers(original: PersonalScope, current: PersonalScope) -> bool:
+    """Require the original private scope to remain authorized."""
+    if (
+        original.identity != current.identity
+        or original.registration != current.registration
+        or original.policy_rev != current.policy_rev
+        or original.policy_digest != current.policy_digest
+        or original.spaces != current.spaces
+        or original.person != current.person
+        or original.tools.agents != current.tools.agents
+    ):
+        return False
+
+    before, after = original.history, current.history
+    if (
+        before.unlisted_threads != "closed"
+        or after.unlisted_threads != "closed"
+        or not set(before.rooms).issubset(after.rooms)
+        or not set(before.open_threads).issubset(after.open_threads)
+        or not set(before.open_threads).isdisjoint(after.closed_threads)
+    ):
+        return False
+
+    old_parents = dict(original.thread_parents)
+    new_parents = dict(current.thread_parents)
+    return (
+        len(old_parents) == len(original.thread_parents)
+        and len(new_parents) == len(current.thread_parents)
+        and old_parents.keys() == set(before.open_threads)
+        and new_parents.keys() == set(after.open_threads)
+        and all(
+            parent in before.rooms
+            and parent in after.rooms
+            and new_parents.get(thread) == parent
+            for thread, parent in old_parents.items()
+        )
+    )

@@ -1424,6 +1424,23 @@ async def confirm_personal_read_key(
     token: str,
     expected: PersonalKeyFacts,
 ) -> ConfirmedPersonalKey | None:
+    result = await confirm_personal_key_status(
+        session,
+        settings=settings,
+        token=token,
+        expected=expected,
+    )
+    return result if isinstance(result, ConfirmedPersonalKey) else None
+
+
+async def confirm_personal_key_status(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    token: str,
+    expected: PersonalKeyFacts,
+) -> ConfirmedPersonalKey | PersonalKeyOwnerFailure | None:
+    """Keep authenticated owner failures separate from invalid key material."""
     from daimon.core.stores.mcp_tokens import lock_personal_key
 
     secret, root = personal_key_configuration(settings)
@@ -1440,6 +1457,8 @@ async def confirm_personal_read_key(
         facts = await _personal_key_facts(session, row=row, claims=parsed[1], root=root)
     except ValidationError:
         return None
+    if isinstance(facts, str):
+        return facts
     if facts != expected:
         return None
     return ConfirmedPersonalKey(facts=expected, checked_at=checked_at, sampled_at=sampled_at)
