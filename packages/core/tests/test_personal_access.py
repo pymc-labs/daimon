@@ -2592,6 +2592,72 @@ async def test_personal_operation_cannot_recover_after_failure_or_retirement(
     _confirmed(await _owned(room, request))
 
 
+@pytest.mark.parametrize("mode", ["normal", "throw", "during"])
+async def test_personal_foreign_exit_cannot_accept_evidence(
+    certified_room, pinned_identity, owned_clock, monkeypatch, mode
+):
+    room, identity = certified_room, pinned_identity
+    request = _request(identity)
+    manager = locked_personal_read(
+        room.sessions,
+        tenant_id=identity.tenant_id,
+        account_id=identity.account_id,
+        principal_id=identity.principal_id,
+        platform_user_id=identity.platform_user_id,
+        deadline=asyncio.get_running_loop().time() + 3,
+    )
+    owner = asyncio.current_task()
+    finishes = []
+    finish = door_execution._finish
+    commit = door_execution._ProtectedTransaction.commit
+    attempts = []
+
+    async def record_finish(*args, **kwargs):
+        finishes.append(asyncio.current_task())
+        await finish(*args, **kwargs)
+
+    async def child():
+        attempts.append(mode)
+        try:
+            if mode == "throw":
+                await manager.__aexit__(ValueError, ValueError("child"), None)
+            else:
+                await manager.__aexit__(None, None, None)
+        except door_execution.ExecutionRefused as error:
+            return error.reason
+        except RuntimeError as error:
+            return type(error).__name__
+        return None
+
+    async def checked_commit(tx):
+        assert mode == "during"
+        assert await asyncio.create_task(child()) == "invalid"
+        assert tx.state == "failed"
+        await commit(tx)
+        pytest.fail("The poisoned commit returned")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(door_execution, "_finish", record_finish)
+        patch.setattr(door_execution._ProtectedTransaction, "commit", checked_commit)
+        reached_exit = False
+        with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+            async with manager as locked:
+                await locked.lock_identity(identity)
+                _confirmed(await locked.evidence(request))
+                assert owned_clock == ["A", "B"]
+                if mode != "during":
+                    reason = await asyncio.create_task(child())
+                    assert finishes == []
+                    assert reason == "invalid"
+                    assert room.sessions.kw["bind"].pool.checkedout() == 3
+                reached_exit = True
+        assert reached_exit
+        assert attempts == [mode]
+        assert finishes == [owner]
+    assert room.sessions.kw["bind"].pool.checkedout() == 1
+    _confirmed(await _owned(room, request))
+
+
 @pytest.mark.parametrize(
     "change",
     [

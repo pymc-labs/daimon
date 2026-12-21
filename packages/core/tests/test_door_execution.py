@@ -2898,6 +2898,121 @@ async def test_snapshot_requires_one_completed_entry(
 
 
 @pytest.mark.parametrize(
+    ("target", "mode"),
+    [
+        (target, mode)
+        for target in ("transaction", "execution", "read", "snapshot", "retired")
+        for mode in ("normal", "throw")
+    ]
+    + [("recheck", "call")],
+)
+async def test_foreign_use_preserves_owner_exit(
+    execution_api, running_execution, inspect_pool, monkeypatch, target, mode
+):
+    api = execution_api
+    seen = []
+    guard = api._ProtectedTransaction.guard_connections
+
+    def capture(tx):
+        guard(tx)
+        seen.append(tx)
+
+    async def acquire(_db, _principal):
+        return None
+
+    async def child(context):
+        try:
+            if mode == "call":
+                await context.recheck()
+            elif mode == "throw":
+                await context.__aexit__(CallerError, CallerError("child"), None)
+            else:
+                await context.__aexit__(None, None, None)
+        except api.ExecutionRefused as error:
+            return error.reason
+        return None
+
+    async with running_execution() as run:
+        pin, _ = await _identify_read(run, api)
+        active, sql = inspect_pool(run.sessions.kw["bind"])
+        if target == "transaction":
+            outer = api._protected_transaction(
+                run.sessions,
+                tenant_id=pin.execution.tenant_id,
+                account_id=pin.execution.account_id,
+                principal_id=run.principal_id,
+                deadline=asyncio.get_running_loop().time() + 3,
+                acquire_context=acquire,
+            )
+        elif target == "read":
+            outer = _lock_read(run, api, pin, phase="release")
+        else:
+            outer = run.lock(api, pin.execution)
+
+        completed = []
+        snapshot = None
+        with monkeypatch.context() as patch:
+            patch.setattr(api._ProtectedTransaction, "guard_connections", capture)
+            with pytest.raises(api.ExecutionRefused, match="^invalid$"):
+                async with outer as value:
+                    (tx,) = seen
+                    if target == "transaction":
+                        assert value == (tx, None)
+                        await _snapshot(tx)
+                    elif target == "read":
+                        assert value[1] == 42
+                    elif target == "recheck":
+                        await _snapshot(value)
+                    else:
+                        snapshot = value.snapshot()
+                        db = await snapshot.__aenter__()
+                        assert await db.scalar(text("SELECT 42")) == 42
+
+                    if target != "retired":
+                        context = outer
+                        if target == "snapshot":
+                            context = snapshot
+                        elif target == "recheck":
+                            context = value
+                        held = dict(active)
+                        assert len(held) == 2
+                        endings = [side.ending for side in tx.attempt.sides]
+                        root = tx.active_snapshot
+                        before = len(sql)
+                        reason = await asyncio.create_task(child(context))
+                        assert tx.state == "failed"
+                        assert reason == "invalid"
+                        assert len(sql) == before
+                        assert active == held
+                        assert not tx.attempt.released
+                        assert [side.ending for side in tx.attempt.sides] == endings
+                        assert tx.active_snapshot is root
+                        tx.original.check()
+                        if root is not None:
+                            assert snapshot is not None
+                            root.check()
+                            with pytest.raises(api.ExecutionRefused, match="^invalid$"):
+                                await snapshot.__aexit__(None, None, None)
+                            assert tx.snapshot_side.ending is not None
+                    completed.append("body")
+            assert completed == ["body"]
+            (tx,) = seen
+            assert tx.state == "retired"
+            assert tx.attempt.released
+            assert all(side.returned() for side in tx.attempt.sides)
+            assert not active
+            if target == "retired":
+                assert snapshot is not None
+                before = len(sql)
+                assert await asyncio.create_task(child(snapshot)) == "invalid"
+                await snapshot.__aexit__(None, None, None)
+                assert tx.state == "retired"
+                assert len(sql) == before
+        await _decision(run, api, pin.execution)
+        assert not active
+
+
+@pytest.mark.parametrize(
     "factory_case",
     [
         "valid",

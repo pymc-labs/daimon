@@ -269,6 +269,7 @@ async def test_personal_read_preserves_caller_failure(
         "child-session",
         "child-connection",
         "child-exit",
+        "child-throw",
         "child-outer",
         "child-commit",
         "child-commit-outer",
@@ -334,20 +335,28 @@ async def test_personal_snapshot_has_one_owner_and_one_completed_entry(
                             db = snapshot if use == "child-session" else await snapshot.connection()
                             with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
                                 await asyncio.create_task(db.scalar(text("SELECT 43")))
-                if use == "child-exit":
-                    context = locked.snapshot()
+                if use in {"child-exit", "child-throw"}:
+                    context = locked.locked.snapshot()
                     await context.__aenter__()
 
-                    async def finish() -> None:
-                        await context.__aexit__(None, None, None)
+                    async def finish() -> str | None:
+                        try:
+                            if use == "child-throw":
+                                await context.__aexit__(ValueError, ValueError("child"), None)
+                            else:
+                                await context.__aexit__(None, None, None)
+                        except door_execution.ExecutionRefused as error:
+                            return error.reason
+                        return None
 
                     def no_probe(*_args: object) -> None:
-                        pytest.fail("A child must be refused before the probe")
+                        pytest.fail("A failed snapshot must not reach the probe")
 
                     with monkeypatch.context() as patch:
                         patch.setattr(AsyncSession, "execute", no_probe)
+                        assert await asyncio.create_task(finish()) == "invalid"
                         with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
-                            await asyncio.create_task(finish())
+                            await context.__aexit__(None, None, None)
                 if use.startswith("child-commit"):
                     await locked.outer.execute(
                         update(Tenant)
