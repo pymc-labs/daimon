@@ -28,7 +28,7 @@ QA, HUMAN = "111", "222"
 
 def _prompt(requester: str = QA, *, admin: bool = False, expires_in=timedelta(minutes=10)):
     call = ToolCall(
-        tool_use_id="tu_1", server_name="linear", tool_name="create_issue", input={"title": "Bug"}
+        tool_use_id="tu_1", server_name="issues", tool_name="create_issue", input={"title": "Bug"}
     )
     prompt = prompt_for_tool_call(call, requester_platform_user_id=requester, now=datetime.now(UTC))
     return prompt.model_copy(update={"expires_at": datetime.now(UTC) + expires_in, "admin": admin})
@@ -358,7 +358,7 @@ async def test_a_tool_rule_card_is_approved_once_without_saving_a_rule(
                 tenant_id=uuid.uuid4(),
                 agent_id="ma-1",
                 agent_name="Helper",
-                tool_key="linear/create_issue",
+                tool_key="issues/create_issue",
                 server_url="https://example.test/mcp",
             ),
         }

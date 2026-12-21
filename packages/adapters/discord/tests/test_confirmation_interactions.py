@@ -19,7 +19,7 @@ from daimon.adapters.discord import tool_confirmation as cards
 from daimon.core.authz import Subject
 from daimon.core.confirmation import ApprovedConfirmation
 from daimon.core.posted_controls import tool_rule_confirmation as rules
-from daimon.core.posted_controls.lifecycle import drain_card_edits
+from daimon.core.posted_controls.lifecycle import drain_card_edits, queue_card_edit
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.approvals import interactive_decider
 from daimon.core.turn.posture import PolicyApproval
@@ -34,21 +34,31 @@ from .test_tool_confirmation import (
 )
 
 
+@pytest.mark.parametrize("queued", [False, True])
 @pytest.mark.parametrize("answer", ["approved", "denied"])
 async def test_gated_press_defers_before_the_audience_read(
-    monkeypatch: pytest.MonkeyPatch, answer: str
+    monkeypatch: pytest.MonkeyPatch, answer: str, queued: bool
 ) -> None:
     channel = MagicMock()
     message = SimpleNamespace(id=501, edit=AsyncMock())
     posted = asyncio.Event()
+    editing, release = asyncio.Event(), asyncio.Event()
+    outside = False
+    handler: asyncio.Task[None] | None = None
     order: list[str] = []
 
     async def send(**kwargs: object) -> SimpleNamespace:
         posted.set()
         return message
 
+    async def blocker() -> None:
+        editing.set()
+        await release.wait()
+
     async def audience() -> None:
         order.append("audience")
+        if outside:
+            raise PermissionError("room is no longer private")
 
     channel.send = AsyncMock(side_effect=send)
     monkeypatch.setattr(cards, "_card_audience_check", lambda *a, **k: audience)
@@ -63,23 +73,49 @@ async def test_gated_press_defers_before_the_audience_read(
             click = _interaction(111)
             click.response.defer.side_effect = lambda: order.append("defer")
             button = _buttons(view)[0 if answer == "approved" else 1]
-            await button.callback(click)
+            if queued:
+                queue_card_edit(
+                    blocker(),
+                    card_key=view.card_key,
+                    failure_errors=(RuntimeError,),
+                    failed_event="test.blocker_failed",
+                )
+                await editing.wait()
+                handler = asyncio.create_task(button.callback(click))
+                await asyncio.sleep(0)
+                assert order[0] == "defer"
+                outside = True
+                release.set()
+                await handler
+            else:
+                await button.callback(click)
             result = await waiting
+            assert await drain_card_edits(1) == 0
             assert order == ["defer", "audience"]
             click.response.defer.assert_awaited_once_with()
             click.response.edit_message.assert_not_awaited()
-            click.edit_original_response.assert_awaited_once()
+            if queued:
+                click.edit_original_response.assert_not_awaited()
+                notice = click.followup.send.await_args.kwargs
+                assert notice["ephemeral"] is True
+                assert cards.AUDIENCE_CARD_NOTE in _texts(notice["view"])
+            else:
+                click.edit_original_response.assert_awaited_once()
             if answer == "approved":
                 assert isinstance(result, ApprovedConfirmation)
                 assert result.answer == answer
             else:
                 assert result == answer
     finally:
+        release.set()
         waiting.cancel()
+        if handler is not None:
+            await asyncio.gather(handler, return_exceptions=True)
         await asyncio.gather(waiting, return_exceptions=True)
+        await drain_card_edits(1)
 
 
-@pytest.mark.parametrize("visibility", ["hidden", "changed", "retired"])
+@pytest.mark.parametrize("visibility", ["hidden", "changed", "retired", "queued", "retire-queued"])
 async def test_always_rechecks_the_room_before_each_public_edit(
     monkeypatch: pytest.MonkeyPatch, visibility: str
 ) -> None:
@@ -87,16 +123,28 @@ async def test_always_rechecks_the_room_before_each_public_edit(
     message = SimpleNamespace(id=502, edit=AsyncMock())
     posted = asyncio.Event()
     checking = asyncio.Event()
+    editing = asyncio.Event()
     release = asyncio.Event()
+    outside = False
     checks: list[int] = []
+    retirement_checks: list[bool] = []
 
     async def send(**kwargs: object) -> SimpleNamespace:
         posted.set()
         return message
 
+    async def slow_edit(**kwargs: object) -> None:
+        editing.set()
+        await release.wait()
+
+    async def retirement_check() -> None:
+        retirement_checks.append(outside)
+        if outside:
+            raise PermissionError("room is no longer private")
+
     async def audience() -> None:
         checks.append(len(checks) + 1)
-        if visibility == "hidden" or (visibility == "changed" and len(checks) == 2):
+        if outside or visibility == "hidden" or (visibility == "changed" and len(checks) == 2):
             raise PermissionError("room is no longer private")
         if visibility == "retired" and len(checks) == 2:
             checking.set()
@@ -111,9 +159,14 @@ async def test_always_rechecks_the_room_before_each_public_edit(
     )
     save = AsyncMock(return_value="saved")
     monkeypatch.setattr(cards, "save_always_allow", save)
+    if visibility == "retire-queued":
+        monkeypatch.setattr(cards, "_card_audience_check", lambda *a, **k: retirement_check)
     waiting = asyncio.create_task(cards.discord_confirmation_hook(channel)(prompt))
     click = _interaction(222)
+    if visibility in {"queued", "retire-queued"}:
+        click.edit_original_response.side_effect = slow_edit
     handler: asyncio.Task[None] | None = None
+    retirement: asyncio.Task[None] | None = None
     try:
         async with asyncio.timeout(2):
             await posted.wait()
@@ -128,12 +181,31 @@ async def test_always_rechecks_the_room_before_each_public_edit(
             assert isinstance(result, ApprovedConfirmation)
             if visibility == "retired":
                 await checking.wait()
-                await result.retire_unsent()
+                retirement = asyncio.create_task(result.retire_unsent())
+                await asyncio.sleep(0)
+                assert view.retired
                 release.set()
+                await retirement
+            elif visibility in {"queued", "retire-queued"}:
+                await editing.wait()
+                await handler
+                assert click.edit_original_response.await_count == 1
+                if visibility == "retire-queued":
+                    retirement = asyncio.create_task(result.retire_unsent())
+                    await asyncio.sleep(0)
+                    assert view.retired
+                outside = True
+                release.set()
+                if retirement is not None:
+                    await retirement
             await handler
+            assert await rules.drain_rule_saves(1) == 0
             assert await drain_card_edits(1) == 0
             save.assert_awaited_once()
-            assert checks == [1, 2]
+            if visibility != "retire-queued":
+                assert checks == [1, 2]
+            else:
+                assert retirement_checks == [False, True]
             assert click.edit_original_response.await_count == int(visibility != "hidden")
             if visibility != "hidden":
                 edited = click.edit_original_response.await_args.kwargs["view"]
@@ -149,7 +221,11 @@ async def test_always_rechecks_the_room_before_each_public_edit(
         if handler is not None:
             handler.cancel()
             await asyncio.gather(handler, return_exceptions=True)
+        if retirement is not None:
+            await asyncio.gather(retirement, return_exceptions=True)
         await asyncio.gather(waiting, return_exceptions=True)
+        await rules.drain_rule_saves(1)
+        await drain_card_edits(1)
 
 
 @pytest.mark.parametrize("finish", ["saved", "cancel", "drain"])
@@ -166,7 +242,7 @@ async def test_accepted_turn_keeps_its_card_during_a_delayed_rule_save(
                     type="agent.mcp_tool_use",
                     name="create_issue",
                     input={"title": "Bug"},
-                    mcp_server_name="linear",
+                    mcp_server_name="issues",
                     processed_at=at,
                 )
             ),
@@ -271,8 +347,8 @@ async def test_accepted_turn_keeps_its_card_during_a_delayed_rule_save(
             message.edit.assert_not_awaited()
             edited = click.edit_original_response.await_args.kwargs["view"]
             assert _texts(edited)[0] == "**Approved**"
-            footer = "Approved once" if finish == "cancel" else "Always allowed"
-            assert f"-# {footer} by <@222>" in _texts(edited)
+            assert click.edit_original_response.await_count == 2
+            assert "-# Always allowed by <@222>" in _texts(edited)
     finally:
         release.set()
         turn.cancel()

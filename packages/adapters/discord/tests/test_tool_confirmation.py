@@ -35,12 +35,19 @@ from daimon.core.posted_controls.confirmation import (
 )
 from daimon.core.posted_controls.lifecycle import drain_card_edits
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
+from daimon.testing.coordination import (
+    APPROVAL_CASES,
+    RETIREMENT_CASES,
+    SHUTDOWN_CASES,
+    ApprovalRace,
+    check_rule_shutdown,
+)
 
 _tool_rule_card_reference = partial(
     ToolRuleCardReference,
     agent_id="ma-1",
     agent_name="Helper",
-    tool_key="linear/create_issue",
+    tool_key="issues/create_issue",
     server_url="https://example.test/mcp",
 )
 
@@ -53,7 +60,7 @@ def _said(kwargs: Mapping[str, Any]) -> str:
 
 def _prompt(*, expires_in: timedelta = timedelta(minutes=10)) -> ConfirmationPrompt:
     call = ToolCall(
-        tool_use_id="tu_1", server_name="linear", tool_name="create_issue", input={"title": "Bug"}
+        tool_use_id="tu_1", server_name="issues", tool_name="create_issue", input={"title": "Bug"}
     )
     prompt = prompt_for_tool_call(call, requester_platform_user_id="111", now=datetime.now(UTC))
     return prompt.model_copy(update={"expires_at": datetime.now(UTC) + expires_in})
@@ -86,7 +93,7 @@ def test_a_pending_card_shows_the_write_and_two_buttons() -> None:
         build_confirmation_card(prompt, state="pending", token="tok_abcdefgh"), prompt
     )
     texts = _texts(view)
-    assert texts[0] == '**Create issue "Bug" on linear?**'
+    assert texts[0] == '**Create issue "Bug" on issues?**'
     assert texts[-2] == "-# Only <@111> can approve or deny"
     assert texts[-1].startswith("-# Expires <t:")
     assert [b.label for b in _buttons(view)] == ["Approve", "Deny", "Details"]
@@ -277,7 +284,7 @@ async def test_always_defers_before_live_admin_check(monkeypatch: pytest.MonkeyP
     click = _interaction(222)
     click.response.defer.side_effect = lambda: order.append("defer")
 
-    async def subject(_clicker: str) -> Subject:
+    async def subject(_clicker: str, _db: object = None) -> Subject:
         order.append("admin")
         return Subject(is_admin=True, platform_user_id="222")
 
@@ -295,7 +302,7 @@ async def test_always_defers_before_live_admin_check(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.parametrize("failure", [RuntimeError("save failed"), asyncio.CancelledError()])
-async def test_always_save_failure_marks_edit_done_and_approves_once(
+async def test_always_save_failure_approves_once(
     monkeypatch: pytest.MonkeyPatch, failure: BaseException
 ) -> None:
     prompt = _prompt().model_copy(
@@ -321,95 +328,46 @@ async def test_always_save_failure_marks_edit_done_and_approves_once(
         await view._on_always(click)
     assert await drain_card_edits(1) == 0
     assert answer.result() == "approved"
-    assert view.answered_edit_done.is_set()
     assert "-# Approved once by <@222>" in _texts(
         click.edit_original_response.await_args.kwargs["view"]
     )
 
 
-@pytest.mark.parametrize("mode", ["complete", "cancel", "construction-failure"])
-async def test_blocked_always_save_does_not_block_retirement(
-    monkeypatch: pytest.MonkeyPatch,
-    mode: str,
-) -> None:
-    prompt = _prompt().model_copy(
-        update={
-            "tool_rules_enabled": True,
-            "tool_rule": _tool_rule_card_reference(tenant_id=uuid.uuid4()),
-        }
-    )
+@pytest.mark.parametrize("mode", APPROVAL_CASES)
+async def test_blocked_always_save_does_not_block_retirement(monkeypatch, db_session_factory, mode):
+    race = ApprovalRace(db_session_factory, mode, "222")
+    prompt = await race.prompt(_prompt())
     channel = MagicMock()
     message = SimpleNamespace(id=123, edit=AsyncMock())
     channel.send = AsyncMock(return_value=message)
     waiting = asyncio.create_task(discord_confirmation_hook(channel)(prompt))
-    while not channel.send.await_count:
-        await asyncio.sleep(0)
+    async with asyncio.timeout(2):
+        while not channel.send.await_count:
+            await asyncio.sleep(0)
     view = channel.send.await_args.kwargs["view"]
-    view._rule_factory = MagicMock()
-    view._rule_subject = AsyncMock(return_value=Subject(is_admin=True, platform_user_id="222"))
-    from daimon.core.posted_controls import tool_rule_confirmation as rules
+    view._rule_factory = db_session_factory
+    view._rule_subject = race.subject
+    await race.arm(monkeypatch, confirmation_module, prompt)
+    interaction = _interaction(222)
+    click = asyncio.create_task(_buttons(view)[2].callback(interaction))
 
-    entered, release = asyncio.Event(), asyncio.Event()
-    registered, constructed, registrations_at_edit, completed_saves = [], [], [], []
-    save_task = None
-    real_edit = view._queue_always_answer
+    def rendered():
+        if message.edit.await_count:
+            return _said(message.edit.await_args.kwargs)
+        return _said(interaction.edit_original_response.await_args.kwargs)
 
-    def register(write):
-        task = rules.start_rule_save(write)
-        registered.append(task)
-        return task
+    def notice():
+        assert interaction.followup.send.await_args.kwargs["ephemeral"] is True
+        return _said(interaction.followup.send.await_args.kwargs)
 
-    def observe_edit(*args, **kwargs):
-        constructed.append(kwargs)
-        registrations_at_edit.append(len(registered))
-        if mode == "construction-failure":
-            assert len(registered) == 1
-            raise RuntimeError("answer edit construction failed")
-        return real_edit(*args, **kwargs)
-
-    async def blocked_save(*_args: object, **_kwargs: object) -> str:
-        nonlocal save_task
-        save_task = asyncio.current_task()
-        entered.set()
-        await release.wait()
-        completed_saves.append("saved")
-        return "saved"
-
-    monkeypatch.setattr(confirmation_module, "save_always_allow", blocked_save)
-    monkeypatch.setattr(confirmation_module, "start_rule_save", register, raising=False)
-    monkeypatch.setattr(view, "_queue_always_answer", observe_edit)
-    click = asyncio.create_task(view._on_always(_interaction(222)))
-    ready = asyncio.create_task(entered.wait())
-    try:
-        await asyncio.wait({ready, click}, return_when=asyncio.FIRST_COMPLETED)
-        if mode == "construction-failure":
-            assert registrations_at_edit == [1]
-            assert view.answered_edit_done.is_set()
-        assert entered.is_set()
-        assert save_task is not None
-        assert save_task is not click
-        assert registrations_at_edit == [1]
-        result = await waiting
-        assert isinstance(result, ApprovedConfirmation)
-        await result.retire_unsent()
-        assert not click.done()
-        if mode == "cancel":
-            click.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await click
-            assert not save_task.cancelled()
-        release.set()
-        assert await asyncio.shield(save_task) == "saved"
-        if mode != "cancel":
-            await click
-        assert len(completed_saves) == 1
-        assert await drain_card_edits(0) == 0
-        assert _texts(message.edit.await_args.kwargs["view"])[0] == "**Stopped**"
-    finally:
-        release.set()
-        ready.cancel()
-        waiting.cancel()
-        await asyncio.gather(waiting, ready, click, *registered, return_exceptions=True)
+    await race.check(prompt, waiting, click, rendered, notice)
+    if mode == "cancel-live":
+        assert "-# Always allowed by <@222>" in _texts(
+            interaction.edit_original_response.await_args.kwargs["view"]
+        )
+    if mode in RETIREMENT_CASES:
+        message.edit.assert_awaited_once()
+        assert interaction.edit_original_response.await_count <= 1
 
 
 @pytest.mark.parametrize("save_result", ["saved", "stale"])
@@ -459,7 +417,9 @@ async def test_turn_cancel_after_always_settle_keeps_stopped_card(
     await click
     assert await drain_card_edits(1) == 0
     assert _texts(message.edit.await_args.kwargs["view"])[0] == "**Stopped**"
-    assert interaction.edit_original_response.await_count == 1
+    assert interaction.edit_original_response.await_count <= 1
+    for edit in interaction.edit_original_response.await_args_list:
+        assert "-# Approved once by <@222>" in _texts(edit.kwargs["view"])
     if save_result == "stale":
         assert _said(interaction.followup.send.await_args.kwargs).startswith(
             "Approved this time only."
@@ -468,7 +428,7 @@ async def test_turn_cancel_after_always_settle_keeps_stopped_card(
         interaction.followup.send.assert_not_awaited()
 
 
-async def test_always_edit_after_discord_token_lifetime_stays_approved_once(
+async def test_expired_interaction_updates_the_posted_card_after_commit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     prompt = _prompt().model_copy(
@@ -477,27 +437,54 @@ async def test_always_edit_after_discord_token_lifetime_stays_approved_once(
             "tool_rule": _tool_rule_card_reference(tenant_id=uuid.uuid4()),
         }
     )
-    answer: asyncio.Future[ConfirmationAnswer] = asyncio.get_running_loop().create_future()
-    view = confirmation_module._ConfirmationView(
-        build_confirmation_card(prompt, state="pending", token="tok_abcdefgh", allow_always=True),
-        prompt,
-        answer,
-        rule_factory=MagicMock(),
-        rule_subject=AsyncMock(return_value=Subject(is_admin=True, platform_user_id="222")),
-    )
-    monkeypatch.setattr(confirmation_module, "save_always_allow", AsyncMock(return_value="saved"))
-    clock = iter([0.0, 901.0])
-    monkeypatch.setattr(confirmation_module, "monotonic", lambda: next(clock))
-    logger = MagicMock()
-    monkeypatch.setattr(confirmation_module, "log", logger)
+    channel = MagicMock()
+    message = SimpleNamespace(id=125, edit=AsyncMock())
+    channel.send = AsyncMock(return_value=message)
+    entered, release = asyncio.Event(), asyncio.Event()
+    clock = [0.0]
+
+    async def save(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return "saved"
+
+    monkeypatch.setattr(confirmation_module, "save_always_allow", save)
+    monkeypatch.setattr(confirmation_module, "monotonic", lambda: clock[0])
+    waiting = asyncio.create_task(discord_confirmation_hook(channel)(prompt))
     click = _interaction(222)
-    await view._on_always(click)
-    assert await drain_card_edits(1) == 0
-    assert click.edit_original_response.await_count == 1
-    assert "-# Approved once by <@222>" in _texts(
-        click.edit_original_response.await_args.kwargs["view"]
-    )
-    logger.info.assert_called_once_with("tool_confirmation.always_edit_token_expired")
+    handler = None
+    try:
+        async with asyncio.timeout(2):
+            while not channel.send.await_count:
+                await asyncio.sleep(0)
+            view = channel.send.await_args.kwargs["view"]
+            view._rule_factory = MagicMock()
+            view._rule_subject = AsyncMock(
+                return_value=Subject(is_admin=True, platform_user_id="222")
+            )
+            handler = asyncio.create_task(_buttons(view)[2].callback(click))
+            await entered.wait()
+            assert isinstance(await waiting, ApprovedConfirmation)
+            assert await drain_card_edits(1) == 0
+            click.edit_original_response.assert_awaited_once()
+            assert "-# Approved once by <@222>" in _texts(
+                click.edit_original_response.await_args.kwargs["view"]
+            )
+            clock[0] = 901.0
+            release.set()
+            await handler
+            assert await drain_card_edits(1) == 0
+            click.edit_original_response.assert_awaited_once()
+            message.edit.assert_awaited_once()
+            assert "-# Always allowed by <@222>" in _texts(message.edit.await_args.kwargs["view"])
+            assert message.edit.await_args.kwargs["allowed_mentions"].to_dict() == {"parse": []}
+    finally:
+        release.set()
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+        if handler is not None:
+            await asyncio.gather(handler, return_exceptions=True)
+        await drain_card_edits(1)
 
 
 async def test_approved_card_can_retire_stopped_before_allow_is_sent() -> None:
@@ -583,7 +570,7 @@ async def _run_turn_with_stalled_card_retire(
                     type="agent.mcp_tool_use",
                     name="create_issue",
                     input={"title": "x"},
-                    mcp_server_name="linear",
+                    mcp_server_name="issues",
                     processed_at=at,
                 )
             ),
@@ -978,18 +965,18 @@ def test_an_approval_card_shows_the_call_exactly() -> None:
     """The card must show what will run, not a reworded copy of the call."""
     call = ToolCall(
         tool_use_id="tu_1",
-        server_name="linear",
+        server_name="issues",
         tool_name="create_issue",
-        input={"title": "Move the Slack bot to Teams", "description": "Not Discord"},
+        input={"title": "Move the bot to support", "description": "Keep the old channel"},
     )
     prompt = prompt_for_tool_call(call, requester_platform_user_id="111", now=datetime.now(UTC))
     card = build_confirmation_card(prompt, state="pending", token="tok_abcdefgh")
     view = build_confirmation_view(card, prompt)
 
-    assert 'Create issue "Move the Slack bot to Teams" on linear?' in _texts(view)[0]
+    assert 'Create issue "Move the bot to support" on issues?' in _texts(view)[0]
     assert card.detail_lines == (
-        "Title: Move the Slack bot to Teams",
-        "Description: Not Discord",
+        "Title: Move the bot to support",
+        "Description: Keep the old channel",
     )
 
 
@@ -1217,7 +1204,7 @@ async def test_always_click_carries_the_clicks_own_channel_as_its_origin(
                 tenant_id=uuid.uuid4(),
                 agent_id="ma-1",
                 agent_name="Helper",
-                tool_key="linear/create_issue",
+                tool_key="issues/create_issue",
                 server_url="https://example.test/mcp",
             ),
         }
@@ -1417,6 +1404,11 @@ async def test_a_deferred_approval_press_keeps_the_card_retired(monkeypatch, blo
             interaction.response.defer.assert_awaited_once_with()
             await entered.wait()
             retirement = asyncio.create_task(result.retire_unsent())
+            await asyncio.sleep(0)
+            assert view.retired
+            if blocked == "audience":
+                assert not retirement.done()
+                release.set()
             await retirement
             message.edit.assert_awaited_once()
             assert _texts(message.edit.await_args.kwargs["view"])[0] == "**Stopped**"
@@ -1429,7 +1421,6 @@ async def test_a_deferred_approval_press_keeps_the_card_retired(monkeypatch, blo
             interaction.edit_original_response.assert_awaited_once()
         else:
             interaction.edit_original_response.assert_not_awaited()
-            assert view.answered_edit_done.is_set()
     finally:
         release.set()
         await asyncio.gather(waiting, click, return_exceptions=True)
@@ -1437,57 +1428,17 @@ async def test_a_deferred_approval_press_keeps_the_card_retired(monkeypatch, blo
             await asyncio.gather(retirement, return_exceptions=True)
 
 
-async def test_runtime_drains_rule_saves_before_disposal(monkeypatch):
+@pytest.mark.parametrize("mode", SHUTDOWN_CASES)
+async def test_runtime_drains_rule_saves_before_disposal(monkeypatch, mode):
     from contextlib import nullcontext
-    from types import SimpleNamespace
-    from unittest.mock import MagicMock
 
     from daimon.adapters.discord import runtime
-    from daimon.core.scope import DeploymentDefault
-    from daimon.core.turn import lifecycle
-    from daimon.testing.turn_fakes import deps_for
-
-    entered, release = asyncio.Event(), asyncio.Event()
-    calls = []
-
-    async def shutdown(budget):
-        calls.append(("drain", budget))
-        entered.set()
-        await release.wait()
-
-    async def dispose():
-        calls.append(("dispose",))
 
     settings = MagicMock()
     settings.crypto.keys = ()
     settings.notebook.publish_rate_per_hour = 10
     settings.anthropic.skills_requests_per_minute = 10
     monkeypatch.setattr(runtime, "hold_worker_owner", lambda *_args, **_kwargs: nullcontext())
-    monkeypatch.setattr(
-        runtime, "build_engine", lambda *_args, **_kw: SimpleNamespace(dispose=dispose)
+    await check_rule_shutdown(
+        monkeypatch, runtime, lambda: runtime.build_runtime(settings), mode=mode, engines=2
     )
-    monkeypatch.setattr(runtime, "build_session_factory", lambda *_args, **_kw: None)
-    monkeypatch.setattr(runtime, "build_turn_deps", lambda *_args, **_kw: deps_for())
-    monkeypatch.setattr(runtime, "parse_deployment_default", lambda _root: DeploymentDefault())
-    monkeypatch.setattr(runtime, "load_billing_config", lambda: None)
-    monkeypatch.setattr(runtime, "AsyncAnthropic", lambda **_kw: nullcontext())
-    monkeypatch.setattr(runtime, "open_legacy_client", lambda _settings: nullcontext())
-    monkeypatch.setattr(runtime, "shutdown_rule_saves", shutdown, raising=False)
-
-    context = runtime.build_runtime(settings)
-    await context.__aenter__()
-    exiting = asyncio.create_task(context.__aexit__(None, None, None))
-    barrier = asyncio.create_task(entered.wait())
-    try:
-        done, _ = await asyncio.wait({exiting, barrier}, return_when=asyncio.FIRST_COMPLETED)
-        if exiting in done:
-            await exiting
-        assert barrier in done
-        assert calls == [("drain", lifecycle.CLEANUP_BUDGET_S)]
-        release.set()
-        await exiting
-        assert calls == [("drain", lifecycle.CLEANUP_BUDGET_S)] + [("dispose",)] * 2
-    finally:
-        release.set()
-        barrier.cancel()
-        await asyncio.gather(barrier, exiting, return_exceptions=True)

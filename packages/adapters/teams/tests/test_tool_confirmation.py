@@ -40,6 +40,12 @@ from daimon.core.posted_controls.confirmation import (
 )
 from daimon.core.posted_controls.lifecycle import drain_card_edits
 from daimon.core.tool_safety import ToolCall
+from daimon.testing.coordination import (
+    APPROVAL_CASES,
+    SHUTDOWN_CASES,
+    ApprovalRace,
+    check_rule_shutdown,
+)
 from microsoft_teams.api import (
     Account,
     AdaptiveCardInvokeActivity,
@@ -69,14 +75,14 @@ _tool_rule_card_reference = partial(
     ToolRuleCardReference,
     agent_id="ma-1",
     agent_name="Helper",
-    tool_key="linear/create_issue",
+    tool_key="issues/create_issue",
     server_url="https://example.test/mcp",
 )
 
 
 def _prompt(*, expires_in: timedelta = timedelta(minutes=10)) -> ConfirmationPrompt:
     call = ToolCall(
-        tool_use_id="tu_1", server_name="linear", tool_name="create_issue", input={"title": "Bug"}
+        tool_use_id="tu_1", server_name="issues", tool_name="create_issue", input={"title": "Bug"}
     )
     now = datetime.now(UTC)
     prompt = prompt_for_tool_call(call, requester_platform_user_id=AAD_OBJECT_ID, now=now)
@@ -220,7 +226,7 @@ async def test_always_ack_precedes_live_admin_check() -> None:
     checked = asyncio.Event()
     release = asyncio.Event()
 
-    async def subject(_clicker: str) -> Subject:
+    async def subject(_clicker: str, _db: object = None) -> Subject:
         checked.set()
         await release.wait()
         return Subject()
@@ -324,119 +330,41 @@ async def test_always_save_failure_marks_edit_done_and_approves_once(
     assert "Approved once by" in _json(sender, -1)
 
 
-@pytest.mark.parametrize("mode", ["complete", "cancel", "construction-failure"])
-async def test_blocked_always_save_does_not_block_retirement(
-    monkeypatch: pytest.MonkeyPatch,
-    mode: str,
-) -> None:
-    prompt = _prompt().model_copy(
-        update={
-            "tool_rules_enabled": True,
-            "tool_rule": _tool_rule_card_reference(tenant_id=uuid.uuid4()),
-        }
-    )
+@pytest.mark.parametrize("mode", APPROVAL_CASES)
+async def test_blocked_always_save_does_not_block_retirement(monkeypatch, db_session_factory, mode):
+    race = ApprovalRace(db_session_factory, mode, OTHER_AAD_OBJECT_ID)
+    prompt = await race.prompt(_prompt())
     sender = FakeSender()
     cards = TeamsConfirmationCards(sender)
     waiting = asyncio.create_task(
         cards.hook(conversation_id=CONVERSATION_ID, service_url=SERVICE_URL)(prompt)
     )
-    while not sender.sent:
-        await asyncio.sleep(0)
+    async with asyncio.timeout(2):
+        while not sender.sent:
+            await asyncio.sleep(0)
     token_match = re.search(r'"token":"([^"]+)"', _json(sender, 0))
     assert token_match is not None
     token = token_match.group(1)
     posted = cards._controls.cards[token]
-    object.__setattr__(posted, "rule_factory", MagicMock())
-    object.__setattr__(
-        posted,
-        "rule_subject",
-        AsyncMock(return_value=Subject(is_admin=True, platform_user_id=OTHER_AAD_OBJECT_ID)),
-    )
-    from daimon.core.posted_controls import tool_rule_confirmation as rules
-
-    entered, release = asyncio.Event(), asyncio.Event()
-    registered, constructed, registrations_at_edit, completed_saves = [], [], [], []
-    save_task = None
-    real_edit = confirmation_module.build_confirmation_card
-    sender_edited = asyncio.Event()
-    real_send = sender.send
-
-    async def observe_send(*args, **kwargs):
-        result = await real_send(*args, **kwargs)
-        sender_edited.set()
-        return result
-
-    monkeypatch.setattr(sender, "send", observe_send)
-
-    def register(write):
-        task = rules.start_rule_save(write)
-        registered.append(task)
-        return task
-
-    def observe_edit(*args, **kwargs):
-        if kwargs.get("state") == "approved":
-            constructed.append(kwargs)
-            registrations_at_edit.append(len(registered))
-            if mode == "construction-failure":
-                assert len(registered) == 1
-                raise RuntimeError("answer edit construction failed")
-        return real_edit(*args, **kwargs)
-
-    async def blocked_save(*_args: object, **_kwargs: object) -> str:
-        nonlocal save_task
-        save_task = asyncio.current_task()
-        entered.set()
-        await release.wait()
-        completed_saves.append("saved")
-        return "saved"
-
-    monkeypatch.setattr(confirmation_module, "save_always_allow", blocked_save)
-    monkeypatch.setattr(confirmation_module, "start_rule_save", register, raising=False)
-    monkeypatch.setattr(confirmation_module, "build_confirmation_card", observe_edit)
-    await cards.on_action(_click(token, "always", OTHER_AAD_OBJECT_ID))
+    object.__setattr__(posted, "rule_factory", db_session_factory)
+    object.__setattr__(posted, "rule_subject", race.subject)
+    await race.arm(monkeypatch, confirmation_module, prompt)
+    action = _click(token, "always", OTHER_AAD_OBJECT_ID)
+    response = await cards.on_action(action)
+    assert response.value == "Checking you're an admin..."
     (click,) = cards._always_tasks
-    ready = asyncio.create_task(entered.wait())
-    try:
-        await asyncio.wait({ready, click}, return_when=asyncio.FIRST_COMPLETED)
-        if mode == "construction-failure":
-            assert registrations_at_edit == [1]
-            assert posted.answered_edit_done.is_set()
-        assert entered.is_set()
-        assert save_task is not None
-        assert save_task is not click
-        assert registrations_at_edit == [1]
-        if mode != "construction-failure":
-            assert constructed == [
-                {
-                    "state": "approved",
-                    "answered_by_platform_user_id": OTHER_AAD_OBJECT_ID,
-                    "how": "once",
-                }
-            ]
-            await drain_card_edits(0)
-            assert sender_edited.is_set()
-            assert "Approved once by" in _json(sender, -1)
-        result = await waiting
-        assert isinstance(result, ApprovedConfirmation)
-        await result.retire_unsent()
-        assert not click.done()
-        if mode == "cancel":
-            click.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await click
-            assert not save_task.cancelled()
-        release.set()
-        assert await asyncio.shield(save_task) == "saved"
-        if mode != "cancel":
-            await click
-        assert len(completed_saves) == 1
-        assert await drain_card_edits(0) == 0
-        assert "Stopped" in _json(sender, -1)
-    finally:
-        release.set()
-        ready.cancel()
-        waiting.cancel()
-        await asyncio.gather(waiting, ready, click, *registered, return_exceptions=True)
+
+    def rendered():
+        return _json(sender, -1)
+
+    def notice():
+        return shown_text(action.send.await_args.args[0])
+
+    await race.check(prompt, waiting, click, rendered, notice)
+    if mode == "cancel-live":
+        assert f"Always allowed by {USER_NAME}" in rendered()
+    if mode != "construction-failure":
+        assert "Approved once by" in _json(sender, 1)
 
 
 async def test_turn_cancel_after_always_settle_keeps_stopped_card(
@@ -928,55 +856,15 @@ async def test_always_click_carries_the_clicks_own_conversation_as_its_origin(
     assert bool(decision) is inside, decision.reason
 
 
-async def test_runtime_drains_rule_saves_before_disposal(monkeypatch):
+@pytest.mark.parametrize("mode", SHUTDOWN_CASES)
+async def test_runtime_drains_rule_saves_before_disposal(monkeypatch, mode):
     from contextlib import nullcontext
-    from types import SimpleNamespace
-    from unittest.mock import MagicMock
 
     from daimon.adapters.teams import runtime
-    from daimon.core.scope import DeploymentDefault
-    from daimon.core.turn import lifecycle
-    from daimon.testing.turn_fakes import deps_for
-
-    entered, release = asyncio.Event(), asyncio.Event()
-    calls = []
-
-    async def shutdown(budget):
-        calls.append(("drain", budget))
-        entered.set()
-        await release.wait()
-
-    async def dispose():
-        calls.append(("dispose",))
 
     settings = MagicMock()
     settings.crypto.keys = ()
     monkeypatch.setattr(runtime, "hold_owner_key", lambda *_args: nullcontext())
-    monkeypatch.setattr(
-        runtime, "build_engine", lambda *_args, **_kw: SimpleNamespace(dispose=dispose)
+    await check_rule_shutdown(
+        monkeypatch, runtime, lambda: runtime.build_runtime(settings), mode=mode, engines=1
     )
-    monkeypatch.setattr(runtime, "build_session_factory", lambda *_args, **_kw: None)
-    monkeypatch.setattr(runtime, "build_turn_deps", lambda *_args, **_kw: deps_for())
-    monkeypatch.setattr(runtime, "parse_deployment_default", lambda _root: DeploymentDefault())
-    monkeypatch.setattr(runtime, "load_billing_config", lambda: None)
-    monkeypatch.setattr(runtime, "AsyncAnthropic", lambda **_kw: nullcontext())
-    monkeypatch.setattr(runtime, "open_legacy_client", lambda _settings: nullcontext())
-    monkeypatch.setattr(runtime, "shutdown_rule_saves", shutdown, raising=False)
-
-    context = runtime.build_runtime(settings)
-    await context.__aenter__()
-    exiting = asyncio.create_task(context.__aexit__(None, None, None))
-    barrier = asyncio.create_task(entered.wait())
-    try:
-        done, _ = await asyncio.wait({exiting, barrier}, return_when=asyncio.FIRST_COMPLETED)
-        if exiting in done:
-            await exiting
-        assert barrier in done
-        assert calls == [("drain", lifecycle.CLEANUP_BUDGET_S)]
-        release.set()
-        await exiting
-        assert calls == [("drain", lifecycle.CLEANUP_BUDGET_S)] + [("dispose",)] * 1
-    finally:
-        release.set()
-        barrier.cancel()
-        await asyncio.gather(barrier, exiting, return_exceptions=True)

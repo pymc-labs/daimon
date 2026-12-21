@@ -34,6 +34,11 @@ from sqlalchemy.dialects.postgresql.asyncpg import AsyncAdapt_asyncpg_connection
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
+async def _admin(clicker: str, db: AsyncSession | None) -> Subject:
+    assert db is not None
+    return Subject(is_admin=True, platform_user_id=clicker)
+
+
 def _prompt(tenant_id: uuid.UUID, *, channel: str | None = "home") -> ConfirmationPrompt:
     return ConfirmationPrompt(
         title="Append note?",
@@ -222,6 +227,7 @@ async def test_committed_save_waits_for_ack_before_reporting_saved(
             scope="agent",
             subject=Subject(is_admin=True, platform_user_id="admin"),
             clicker="admin",
+            reload_subject=_admin,
         )
     )
     try:
@@ -296,7 +302,12 @@ async def test_blind_upsert_and_scoped_saves(
         await session.commit()
     assert (
         await save_always_allow(
-            db_session_factory, reference=reference, scope="agent", subject=admin, clicker="admin"
+            db_session_factory,
+            reference=reference,
+            scope="agent",
+            subject=admin,
+            clicker="admin",
+            reload_subject=_admin,
         )
         == "stale"
     )
@@ -312,6 +323,7 @@ async def test_blind_upsert_and_scoped_saves(
             scope="channel",
             subject=admin,
             clicker="admin",
+            reload_subject=_admin,
         )
         == "saved"
     )
@@ -334,6 +346,7 @@ async def test_blind_upsert_and_scoped_saves(
             scope="agent",
             subject=admin,
             clicker="admin",
+            reload_subject=_admin,
         )
         == "saved"
     )
@@ -355,13 +368,21 @@ async def test_rule_save_drain_observes_owned_tasks(monkeypatch) -> None:
         await release.wait()
         return "saved"
 
+    other_entered, other_release = asyncio.Event(), asyncio.Event()
+
+    async def second_write() -> rules.SaveResult:
+        other_entered.set()
+        await other_release.wait()
+        return "stale"
+
     task = rules.start_rule_save(write())
+    other = rules.start_rule_save(second_write())
     try:
-        assert task in rules._RULE_SAVES
         await _blocked(task, entered)
-        assert await rules.drain_rule_saves(0) == 1
-        assert not task.cancelled()
-        assert task in rules._RULE_SAVES
+        await _blocked(other, other_entered)
+        assert await rules.drain_rule_saves(0) == 2
+        assert not task.cancelled() and not other.cancelled()
+        assert {task, other} <= rules._RULE_SAVES
         from types import SimpleNamespace
 
         loop = asyncio.get_running_loop()
@@ -371,11 +392,16 @@ async def test_rule_save_drain_observes_owned_tasks(monkeypatch) -> None:
         original_wait = asyncio.wait
 
         async def controlled_wait(pending, *, timeout):
-            assert pending == {task}
             budgets.append(timeout)
             if len(budgets) == 1:
+                assert pending == {task, other}
+                other_release.set()
+                await original_wait({other})
+                assert other.result() == "stale"
+                assert not task.done()
                 clock[0] += 2.0
-                return set(), pending
+                return {other}, {task}
+            assert pending == {task}
             if len(budgets) == 2:
                 clock[0] += 3.0
                 return set(), pending
@@ -416,7 +442,8 @@ async def test_rule_save_drain_observes_owned_tasks(monkeypatch) -> None:
         assert task not in rules._RULE_SAVES
     finally:
         release.set()
-        await asyncio.gather(task, return_exceptions=True)
+        other_release.set()
+        await asyncio.gather(task, other, return_exceptions=True)
 
 
 @pytest.mark.parametrize("remaining", [0, 1])
