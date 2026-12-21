@@ -1,7 +1,7 @@
 """Resolve and preserve receiver relationships in the caller's transaction."""
 
 from collections import defaultdict
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from typing import cast
 from uuid import UUID
 
@@ -11,12 +11,32 @@ from daimon.core.door_registration import ErasureRoute, erasure_receivers
 from daimon.core.erasure import ErasureMembershipChanged
 from daimon.core.errors import StoreError
 from daimon.core.stores import erasure_work
-from sqlalchemy import or_, select
+from sqlalchemy import any_, literal, or_, select
+from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import BindParameter
 
 
 def _invalid_tenant() -> StoreError:
     return StoreError("Invalid tenant identity for connected-server deletion.")
+
+
+def uuid_array(ids: Collection[UUID]) -> BindParameter[Sequence[UUID]]:
+    return literal(list(ids), type_=ARRAY(PG_UUID()))
+
+
+def capture_workspace(platform: str, external_id: str | None) -> str | None:
+    from daimon.core.node_exchange import workspace_of
+
+    if platform in ("cli", "web"):
+        return None
+    if not isinstance(external_id, str):
+        raise _invalid_tenant()
+    workspace = workspace_of(platform, external_id)
+    if not valid_door_workspace(workspace):
+        raise _invalid_tenant()
+    return cast("str", workspace)
 
 
 async def routes_for_tenants(
@@ -25,15 +45,15 @@ async def routes_for_tenants(
     tenant_ids: Collection[UUID],
     doors: tuple[DoorServer, ...],
 ) -> dict[UUID, tuple[ErasureRoute, ...]]:
-    from daimon.core.node_exchange import workspace_of
-
     requested = frozenset(tenant_ids)
     if not requested:
         return {}
 
     rows = (
         await session.execute(
-            select(Tenant.id, Tenant.platform, Tenant.external_id).where(Tenant.id.in_(requested))
+            select(Tenant.id, Tenant.platform, Tenant.external_id).where(
+                Tenant.id == any_(uuid_array(requested))
+            )
         )
     ).all()
     if len(rows) != len(requested):
@@ -42,15 +62,11 @@ async def routes_for_tenants(
     workspaces: dict[UUID, str] = {}
     routes: dict[UUID, tuple[ErasureRoute, ...]] = {}
     for tenant_id, platform, external_id in rows:
-        if platform in ("cli", "web"):
+        workspace = capture_workspace(platform, external_id)
+        if workspace is None:
             routes[tenant_id] = ()
-            continue
-        if not isinstance(external_id, str):
-            raise _invalid_tenant()
-        workspace = workspace_of(platform, external_id)
-        if not valid_door_workspace(workspace):
-            raise _invalid_tenant()
-        workspaces[tenant_id] = cast("str", workspace)
+        else:
+            workspaces[tenant_id] = workspace
 
     by_workspace: dict[str, list[ErasureRoute]] = defaultdict(list)
     for route in sorted(set(erasure_receivers(doors, workspaces=frozenset(workspaces.values())))):
@@ -97,7 +113,7 @@ async def lock_capture_tenants(
         return frozenset()
     query = (
         select(Tenant.id)
-        .where(Tenant.id.in_(tenant_ids))
+        .where(Tenant.id == any_(uuid_array(tenant_ids)))
         .order_by(Tenant.id)
         .with_for_update(read=True, key_share=True)
     )
@@ -111,7 +127,7 @@ async def lock_capture_accounts(
         return {}
     query = (
         select(Account.id, Account.tenant_id)
-        .where(Account.id.in_(account_ids))
+        .where(Account.id == any_(uuid_array(account_ids)))
         .order_by(Account.id)
         .with_for_update(nowait=True)
     )
@@ -124,21 +140,51 @@ async def lock_erasure_web_rows(
     if not account_ids:
         return frozenset(), frozenset()
 
-    people = select(WebPerson.id).where(WebPerson.account_id.in_(account_ids))
+    return await _lock_web_rows(session, tenant_id=None, account_ids=account_ids)
+
+
+async def lock_tenant_erasure_web_rows(
+    session: AsyncSession,
+    *,
+    tenant_id: UUID,
+    account_ids: Collection[UUID],
+) -> tuple[frozenset[UUID], frozenset[UUID]]:
+    return await _lock_web_rows(session, tenant_id=tenant_id, account_ids=account_ids)
+
+
+async def _lock_web_rows(
+    session: AsyncSession,
+    *,
+    tenant_id: UUID | None,
+    account_ids: Collection[UUID],
+) -> tuple[frozenset[UUID], frozenset[UUID]]:
+    person_account = WebPerson.account_id == any_(uuid_array(account_ids))
+    people = select(WebPerson.id).where(
+        person_account
+        if tenant_id is None
+        else or_(WebPerson.tenant_id == tenant_id, person_account)
+    )
+    person_membership = WebSessionPerson.person_id.in_(people)
+    memberships = select(WebSessionPerson.session_id).where(
+        person_membership
+        if tenant_id is None
+        else or_(WebSessionPerson.tenant_id == tenant_id, person_membership)
+    )
+    reaches_person = or_(
+        WebSession.current_person_id.in_(people),
+        WebSession.id.in_(memberships),
+    )
     sessions = select(WebSession.id).where(
-        or_(
-            WebSession.current_person_id.in_(people),
-            WebSession.id.in_(
-                select(WebSessionPerson.session_id).where(WebSessionPerson.person_id.in_(people))
-            ),
-        )
+        reaches_person
+        if tenant_id is None
+        else or_(WebSession.tenant_id == tenant_id, reaches_person)
     )
     person_ids = frozenset(await session.scalars(people))
     session_ids = frozenset(await session.scalars(sessions))
     locked_sessions = frozenset(
         await session.scalars(
             select(WebSession.id)
-            .where(WebSession.id.in_(session_ids))
+            .where(WebSession.id == any_(uuid_array(session_ids)))
             .order_by(WebSession.id)
             .with_for_update(nowait=True)
         )
@@ -146,7 +192,7 @@ async def lock_erasure_web_rows(
     locked_people = frozenset(
         await session.scalars(
             select(WebPerson.id)
-            .where(WebPerson.id.in_(person_ids))
+            .where(WebPerson.id == any_(uuid_array(person_ids)))
             .order_by(WebPerson.id)
             .with_for_update(nowait=True)
         )

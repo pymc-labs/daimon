@@ -41,7 +41,7 @@ from daimon.core._models import (
     Watch,
     WriteProof,
 )
-from daimon.core.config import DoorServer, Settings, valid_door_workspace
+from daimon.core.config import Settings, valid_door_workspace
 from daimon.core.credential_requests import mint_request_token
 from daimon.core.erasure_queue import sweep_erasure
 from daimon.core.errors import StoreError
@@ -76,6 +76,7 @@ from daimon.testing.factories import (
     link_principals,
     make_account,
     make_cli_principal,
+    make_erasure_receiver,
     make_platform_principal,
     make_tenant,
 )
@@ -137,19 +138,6 @@ async def test_capture_validates_persisted_workspace_identifiers(
                 await erasure_capture.routes_for_tenants(session, tenant_ids=[tenant_id], doors=())
 
 
-def _receiver(workspace: str = "discord:1", *, name: str = "records") -> DoorServer:
-    return DoorServer.model_validate(
-        {
-            "name": name,
-            "url": "https://records.example/mcp",
-            "issuer": "daimon",
-            "audience": name,
-            "workspaces": [workspace],
-            "door": {"tools": [], "erasure": True},
-        }
-    )
-
-
 async def test_account_erasure_preserves_home_without_principals(
     db_clean: None, db_committing_engine: AsyncEngine
 ) -> None:
@@ -158,7 +146,7 @@ async def test_account_erasure_preserves_home_without_principals(
         tenant = await make_tenant(session, workspace_id="1")
         account = await make_account(session, id=uuid.UUID(int=1), tenant=tenant)
     result = await purge_account(
-        sm=sm, account_id=account.id, doors=(_receiver(),), confirmation=None
+        sm=sm, account_id=account.id, doors=(make_erasure_receiver(),), confirmation=None
     )
     async with sm() as session:
         assert await session.get(Account, account.id) is None
@@ -195,7 +183,9 @@ async def test_principal_removal_preserves_foreign_workspace_until_account_delet
             else await make_cli_principal(session, tenant=foreign, account=account)
         )
 
-    await purge_principal(sm=sm, principal_id=principal.id, kind=kind, doors=(_receiver(),))
+    await purge_principal(
+        sm=sm, principal_id=principal.id, kind=kind, doors=(make_erasure_receiver(),)
+    )
     request_id = uuid.UUID("3732b570-4f02-562a-86b0-cf1b31cef65b")
     async with sm() as session:
         assert await session.get(Account, account.id) is not None
@@ -256,7 +246,7 @@ async def test_confirmation_is_checked_again_after_relink(
         await purge_account(
             sm=sm,
             account_id=target.id,
-            doors=(_receiver(),),
+            doors=(make_erasure_receiver(),),
             confirmation=ChatConfirmation(tenant.id, "discord", "user-1"),
         )
     async with sm() as session:
@@ -316,7 +306,9 @@ async def test_repeated_absent_purge_never_reopens_receiver_work(
     async with sm.begin() as session:
         tenant = await make_tenant(session, workspace_id="1")
         account = await make_account(session, id=uuid.UUID(int=1), tenant=tenant)
-    await purge_account(sm=sm, account_id=account.id, doors=(_receiver(),), confirmation=None)
+    await purge_account(
+        sm=sm, account_id=account.id, doors=(make_erasure_receiver(),), confirmation=None
+    )
     request_id = uuid.UUID("3732b570-4f02-562a-86b0-cf1b31cef65b")
     async with sm.begin() as session:
         work = await erasure_work.get_pending(session, request_id=request_id)
@@ -343,7 +335,7 @@ async def test_repeated_absent_purge_never_reopens_receiver_work(
     result = await purge_account(
         sm=sm,
         account_id=account.id,
-        doors=(_receiver(), _receiver(name="records-new")),
+        doors=(make_erasure_receiver(), make_erasure_receiver(name="records-new")),
         confirmation=None,
     )
     assert result.receiver_cleanup_queued is False
@@ -436,7 +428,7 @@ async def test_recording_failure_keeps_account_and_every_local_row(
         operation_id="operation-1",
         now=datetime(2026, 1, 1, tzinfo=UTC),
     )
-    doors = (_receiver(), _receiver(name="records-two"))
+    doors = (make_erasure_receiver(), make_erasure_receiver(name="records-two"))
     if failure == "route":
         doors = (doors[0].model_copy(update={"issuer": " invalid"}),)
     elif failure == "query":
@@ -483,7 +475,19 @@ async def test_recording_failure_keeps_account_and_every_local_row(
     assert await mux.get_operation(scope, "operation-1") is not None
 
 
-@pytest.mark.parametrize("phase", ["pre-commit", "before-response", "lost-response", "close"])
+@pytest.mark.parametrize(
+    "phase",
+    [
+        "pre-commit",
+        "before-response",
+        "lost-response",
+        "close",
+        "pre-commit-close",
+        "before-response-close",
+        "lost-response-close",
+        "pre-commit-rollback-close",
+    ],
+)
 async def test_purge_commit_failure_reports_the_correct_outcome(
     db_clean: None,
     db_committing_engine: AsyncEngine,
@@ -494,25 +498,36 @@ async def test_purge_commit_failure_reports_the_correct_outcome(
         tenant = await make_tenant(session, workspace_id="1")
         account = await make_account(session, id=uuid.UUID(int=1), tenant=tenant)
     commits = 0
+    close = phase.endswith("close")
+    rollback = "rollback" in phase
+    failure_phase = phase.removesuffix("-close").removesuffix("-rollback")
 
     class InterruptedSession(AsyncSession):
         async def commit(self):
             nonlocal commits
             commits += 1
-            if phase == "before-response":
+            if failure_phase == "before-response":
                 raise OSError("connection lost before commit")
             await super().commit()
-            if phase == "lost-response":
+            if failure_phase == "lost-response":
                 raise OSError("connection lost after commit")
 
         async def flush(self, objects=None):
-            if phase == "pre-commit" and await self.get(ErasedAccount, account.id) is not None:
+            if (
+                failure_phase == "pre-commit"
+                and await self.get(ErasedAccount, account.id) is not None
+            ):
                 await self.execute(text("SELECT 1 / 0"))
             await super().flush(objects)
 
+        async def rollback(self):
+            await super().rollback()
+            if rollback:
+                raise OSError("transaction rollback failed")
+
         async def close(self):
             await super().close()
-            if phase == "close":
+            if close:
                 raise OSError("connection close failed")
 
     interrupted = async_sessionmaker(
@@ -521,26 +536,37 @@ async def test_purge_commit_failure_reports_the_correct_outcome(
     if phase == "close":
         (result,) = await asyncio.gather(
             purge_account(
-                sm=interrupted, account_id=account.id, doors=(_receiver(),), confirmation=None
+                sm=interrupted,
+                account_id=account.id,
+                doors=(make_erasure_receiver(),),
+                confirmation=None,
             ),
             return_exceptions=True,
         )
         assert isinstance(result, AccountPurgeResult), result
         assert result.receiver_cleanup_queued is True
     else:
-        expected = DBAPIError if phase == "pre-commit" else AccountPurgeUncertain
-        with pytest.raises(expected) as error:
-            await purge_account(
-                sm=interrupted, account_id=account.id, doors=(_receiver(),), confirmation=None
-            )
-        if phase != "pre-commit":
-            assert str(error.value) == (
+        expected = DBAPIError if failure_phase == "pre-commit" else AccountPurgeUncertain
+        (error,) = await asyncio.gather(
+            purge_account(
+                sm=interrupted,
+                account_id=account.id,
+                doors=(make_erasure_receiver(),),
+                confirmation=None,
+            ),
+            return_exceptions=True,
+        )
+        assert isinstance(error, expected), (
+            "ordinary cleanup failure must preserve the primary outcome"
+        )
+        if failure_phase != "pre-commit":
+            assert str(error) == (
                 "I couldn't confirm whether your account was deleted. "
                 "Please check with the person who runs this service before trying again."
             )
-    assert commits == (0 if phase == "pre-commit" else 1)
+    assert commits == (0 if failure_phase == "pre-commit" else 1)
     async with sm() as session:
-        committed = phase in ("lost-response", "close")
+        committed = failure_phase in ("lost-response", "close")
         assert (await session.get(Account, account.id) is None) is committed
         assert tuple(await session.scalars(select(ErasureWork.request_id))) == (
             (uuid.UUID("3732b570-4f02-562a-86b0-cf1b31cef65b"),) if committed else ()
@@ -585,7 +611,11 @@ async def test_purge_post_commit_failure_keeps_receiver_receipt(
     monkeypatch.setattr(purge_module, "retry_account_session_delete", sessions)
     monkeypatch.setattr(purge_module, "delete_personal_memory_stores_for_account", memory)
     result = await purge_account(
-        sm=sm, account_id=account.id, doors=(_receiver(),), confirmation=None, anthropic=object()
+        sm=sm,
+        account_id=account.id,
+        doors=(make_erasure_receiver(),),
+        confirmation=None,
+        anthropic=object(),
     )
     assert result.db.accounts == 1
     assert result.sessions == session_report
@@ -632,7 +662,7 @@ async def test_uncommitted_capture_is_never_delivered(
     settings = Settings(
         _env_file=None,
         database={"url": "postgresql+asyncpg://example@database.invalid/example"},
-        mcp_identity={"servers": [_receiver()]},
+        mcp_identity={"servers": [make_erasure_receiver()]},
     )
     dispatch = AsyncMock(return_value=True)
     purge = asyncio.create_task(
@@ -717,7 +747,7 @@ async def test_principal_removal_and_account_purge_serialize(
             await fence(session, account_id=account_id)
 
     monkeypatch.setattr(purge_module.privacy_deletes_store, "lock_account", hold_first)
-    doors = (_receiver(),)
+    doors = (make_erasure_receiver(),)
 
     async def remove(which):
         if which == "principal":
@@ -793,7 +823,7 @@ async def test_principal_parent_changes_before_its_lock(
 
     monkeypatch.setattr(identity_store, "get_principal_by_id", move_after_first_lookup)
     report = await purge_principal(
-        sm=sm, principal_id=principal.id, kind=kind, doors=(_receiver(),)
+        sm=sm, principal_id=principal.id, kind=kind, doors=(make_erasure_receiver(),)
     )
     assert report.db.platform_principals + report.db.cli_principals == 1
     assert parents_seen == [former.id, current.id]
@@ -843,7 +873,7 @@ async def test_principal_capture_failure_rolls_back_removal(
             sm=sm,
             principal_id=principal.id,
             kind="platform",
-            doors=(_receiver(), _receiver(name="records-two")),
+            doors=(make_erasure_receiver(), make_erasure_receiver(name="records-two")),
         )
     async with sm() as session:
         assert await session.get(Account, account.id) is not None
@@ -1311,12 +1341,12 @@ async def test_purge_account_with_linked_principals(
 
     report = await purge_account(
         doors=(
-            _receiver("discord:home", name="home"),
-            _receiver("slack:cli", name="cli"),
-            _receiver("discord:platform", name="platform"),
-            _receiver("discord:unrelated", name="unrelated"),
-            _receiver("discord:home", name="opted-out").model_copy(
-                update={"door": _receiver().door.model_copy(update={"erasure": False})}
+            make_erasure_receiver("discord:home", name="home"),
+            make_erasure_receiver("slack:cli", name="cli"),
+            make_erasure_receiver("discord:platform", name="platform"),
+            make_erasure_receiver("discord:unrelated", name="unrelated"),
+            make_erasure_receiver("discord:home", name="opted-out").model_copy(
+                update={"door": make_erasure_receiver().door.model_copy(update={"erasure": False})}
             ),
         ),
         confirmation=None,
@@ -1398,7 +1428,10 @@ async def test_purge_account_rolls_back_on_partial_failure(
 
     with pytest.raises(RuntimeError, match="boom"):
         await purge_account(
-            doors=(_receiver(),), confirmation=None, sm=db_session_factory, account_id=account.id
+            doors=(make_erasure_receiver(),),
+            confirmation=None,
+            sm=db_session_factory,
+            account_id=account.id,
         )
 
     # All original rows must still exist — full transaction rollback.
@@ -1971,7 +2004,7 @@ async def test_purge_account_deletes_sessions_across_all_principal_tenants(
     client = build_fake_anthropic(router.dispatch)
 
     report = await purge_account(
-        doors=(_receiver(),),
+        doors=(make_erasure_receiver(),),
         confirmation=None,
         sm=db_session_factory,
         account_id=account.id,
@@ -2992,3 +3025,55 @@ async def test_purge_clears_where_the_accounts_agent_chat_sessions_came_from(
         assert await settle.find_agent_chat_session(
             db, grant="grant-sesn-other", account_id=other.id
         ) == settle.AgentChatSession(managed_session_id="sesn-other", channel_id="chan-k")
+
+
+@pytest.mark.parametrize("selection", ["routes", "tenants", "accounts", "browser"])
+async def test_capture_collections_use_bounded_binds(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    selection: str,
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    identifiers = [uuid.UUID(int=index << 96) for index in range(1, 33001)]
+    async with sm.begin() as writer:
+        tenant = await make_tenant(writer, id=identifiers[0], workspace_id="1")
+        account = await make_account(writer, id=identifiers[0], tenant=tenant)
+    statements: list[str] = []
+
+    def bounded(conn, cursor, statement, params, context, executemany):
+        statements.append(statement)
+        assert len(params) <= 2, "the collection must use a bounded number of driver binds"
+
+    event.listen(db_committing_engine.sync_engine, "before_cursor_execute", bounded)
+    try:
+        async with sm() as session:
+            if selection == "routes":
+                with pytest.raises(
+                    StoreError, match="^Invalid tenant identity for connected-server deletion\\.$"
+                ):
+                    await erasure_capture.routes_for_tenants(
+                        session,
+                        tenant_ids=identifiers,
+                        doors=(),
+                    )
+            elif selection == "tenants":
+                assert await erasure_capture.lock_capture_tenants(
+                    session,
+                    tenant_ids=identifiers,
+                ) == {tenant.id}
+            elif selection == "accounts":
+                assert await erasure_capture.lock_capture_accounts(
+                    session,
+                    account_ids=identifiers,
+                ) == {account.id: tenant.id}
+            else:
+                assert await erasure_capture.lock_erasure_web_rows(
+                    session,
+                    account_ids=identifiers,
+                ) == (frozenset(), frozenset())
+    finally:
+        event.remove(db_committing_engine.sync_engine, "before_cursor_execute", bounded)
+    assert any("ANY" in sql and "UUID[]" in sql for sql in statements), "use a typed UUID array"
+    if selection in ("tenants", "accounts"):
+        clause = "FOR KEY SHARE" if selection == "tenants" else "FOR UPDATE NOWAIT"
+        assert any("ORDER BY" in sql and clause in sql for sql in statements)

@@ -41,6 +41,7 @@ from daimon.core._models import (
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.channel_budget_notice import BudgetAlert
+from daimon.core.config import DoorServer
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.scope import TenantConfigRow, TenantScopeRef
 from daimon.core.stores import (
@@ -142,6 +143,19 @@ async def make_task_continuation(
     await session.flush()
     await session.refresh(orm)
     return TaskContinuationRow.model_validate(orm)
+
+
+def make_erasure_receiver(workspace: str = "discord:1", *, name: str = "records") -> DoorServer:
+    return DoorServer.model_validate(
+        {
+            "name": name,
+            "url": "https://records.example/mcp",
+            "issuer": "daimon",
+            "audience": name,
+            "workspaces": [workspace],
+            "door": {"tools": [], "erasure": True},
+        }
+    )
 
 
 async def make_tenant(
