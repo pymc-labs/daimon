@@ -2862,18 +2862,38 @@ async def test_snapshot_requires_one_completed_entry(
 
                     async def second():
                         with pytest.raises(api.ExecutionRefused, match="^invalid$"):
-                            await _snapshot(locked)
+                            async with locked.snapshot():
+                                pytest.fail("A second snapshot was admitted")
 
                     if use == "two":
                         await _snapshot(locked)
                         await second()
                     else:
-                        async with locked.snapshot() as db:
-                            if use == "simultaneous":
-                                await asyncio.create_task(second())
-                            else:
-                                await second()
-                            assert await db.scalar(text("SELECT 42")) == 42
+                        starts = []
+                        refusals = []
+                        end = api._Side.end
+
+                        def record_end(side):
+                            if side.ending is None:
+                                starts.append(side.db)
+                            return end(side)
+
+                        with pytest.MonkeyPatch.context() as patch:
+                            patch.setattr(api._Side, "end", record_end)
+                            with pytest.raises(api.ExecutionRefused, match="^invalid$"):
+                                async with locked.snapshot() as db:
+                                    assert await db.scalar(text("SELECT 42")) == 42
+                                    if use == "simultaneous":
+                                        await asyncio.create_task(second())
+                                    else:
+                                        await second()
+                                    assert len(starts) == 0
+                                    for session in (db, locked.outer):
+                                        with pytest.raises(api.ExecutionRefused) as caught:
+                                            await session.scalar(text("SELECT 42"))
+                                        refusals.append(caught.value.reason)
+                            assert refusals == ["invalid", "invalid"]
+                            assert starts == [db]
         assert not active
 
 

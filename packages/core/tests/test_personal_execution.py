@@ -296,6 +296,16 @@ async def test_personal_snapshot_has_one_owner_and_one_completed_entry(
     else:
         with pytest.raises(door_execution.ExecutionRefused) as refused:
             async with reader.read() as locked:
+                if use in {"child-first", "concurrent", "child-exit"}:
+                    owner = asyncio.current_task()
+                    end = door_execution._Side.end
+
+                    def checked_end(side):
+                        if side.db is locked.inner and side.sync.disposer is None:
+                            assert asyncio.current_task() is owner
+                        return end(side)
+
+                    monkeypatch.setattr(door_execution._Side, "end", checked_end)
                 if use == "second":
                     await _read_marker(locked, reader.account_id)
                     with pytest.raises(door_execution.ExecutionRefused) as entry:

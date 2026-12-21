@@ -2379,6 +2379,7 @@ async def test_personal_window_rejects_every_invalid_operand(
     ]
     + [
         ("probe", "snapshot root"),
+        ("calculate", "second snapshot"),
         ("closing", "cancel"),
         ("disposal", "cancel"),
         ("disposal", "child"),
@@ -2438,6 +2439,18 @@ async def test_personal_operation_cannot_recover_after_failure_or_retirement(
             transaction.original.check()
         elif fault == "retired":
             transaction.state = "retired"
+        elif fault == "second snapshot":
+            assert transaction.active_snapshot is not None
+            assert transaction.snapshot_side.ending is None
+
+            async def second_snapshot():
+                async with locked_read.snapshot():
+                    pytest.fail("A child entered the active evidence snapshot")
+
+            with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                await asyncio.create_task(second_snapshot())
+            assert transaction.state == "failed"
+            assert transaction.snapshot_side.ending is None
         else:
             with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
                 await asyncio.create_task(locked_read.evidence(request))
