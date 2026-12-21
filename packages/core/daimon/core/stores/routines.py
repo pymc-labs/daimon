@@ -37,7 +37,7 @@ from daimon.core.stores.domain import (
 )
 from daimon.core.stores.security_audit import append_event
 from daimon.core.stores.tenants import background_tenant_ids
-from sqlalchemy import and_, delete, false, func, or_, select, text, true, update
+from sqlalchemy import and_, case, delete, false, func, or_, select, text, true, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -791,7 +791,12 @@ async def pause_for_lapsed_role(session: AsyncSession, row: RoutineRow, *, error
         "CursorResult[Any]",
         await session.execute(
             update(Routine)
-            .where(Routine.id == row.id, Routine.enabled.is_(True), _captured_routine(row))
+            .where(
+                Routine.id == row.id,
+                Routine.enabled.is_(True),
+                _writable_claim(row),
+                _captured_routine(row),
+            )
             .values(
                 enabled=False,
                 next_fire_at=None,
@@ -802,17 +807,7 @@ async def pause_for_lapsed_role(session: AsyncSession, row: RoutineRow, *, error
             )
         ),
     )
-    await session.execute(
-        update(Routine)
-        .where(
-            Routine.id == row.id,
-            Routine.tenant_id == row.tenant_id,
-            Routine.last_fired_at.is_not(None),
-            Routine.last_fired_at == row.last_fired_at,
-            Routine.last_finished_claim_at.is_distinct_from(Routine.last_fired_at),
-        )
-        .values(last_finished_at=datetime.now(UTC), last_finished_claim_at=Routine.last_fired_at)
-    )
+    await complete_claim(session, row)
     await session.flush()
     return result.rowcount == 1
 
@@ -988,8 +983,10 @@ async def record_result(
             # Persist the actual producer, including resolver self-healing, in
             # the same fenced write as its content. Delivery verifies THIS ID.
             values["agent_id"] = producing_agent_id
-    content = await session.execute(statement.values(**values))
     fired_row = expected_row or expected_private
+    if fired_row is not None:
+        statement = statement.where(Routine.id == fired_row.id, _writable_claim(fired_row))
+    content = await session.execute(statement.values(**values))
     first_problem = False
     if error is None and problem is not None and cast(CursorResult[Any], content).rowcount == 1:
         streak = await session.execute(
@@ -1004,20 +1001,16 @@ async def record_result(
             .execution_options(synchronize_session=False)
         )
         first_problem = cast(CursorResult[Any], streak).rowcount == 1
-    # Completion is independent of content/configuration fences: even a fire
-    # whose edited destination rejects its result has finished. Fence by claim
-    # time so an older completion cannot settle a newer claim.
-    completion = update(Routine).where(Routine.id == routine_id)
-    if fired_row is not None:
-        completion = completion.where(
-            Routine.tenant_id == fired_row.tenant_id,
-            Routine.last_fired_at == fired_row.last_fired_at,
+    if fired_row is None:
+        await session.execute(
+            update(Routine)
+            .where(Routine.id == routine_id)
+            .values(
+                last_finished_at=datetime.now(UTC), last_finished_claim_at=Routine.last_fired_at
+            )
         )
-    await session.execute(
-        completion.values(
-            last_finished_at=datetime.now(UTC), last_finished_claim_at=Routine.last_fired_at
-        )
-    )
+    elif fired_row.id == routine_id:
+        await complete_claim(session, fired_row)
     await session.flush()
     return first_problem
 
@@ -1045,7 +1038,9 @@ async def queue_failure_notice(
             update(Routine)
             .where(
                 Routine.id == routine_id,
-                _captured_routine(expected_row) if expected_row is not None else true(),
+                and_(_writable_claim(expected_row), _captured_routine(expected_row))
+                if expected_row is not None
+                else true(),
                 Routine.destination_kind.is_not(None),
                 or_(Routine.last_error.is_(None), Routine.last_error == INTERRUPTED_ERROR),
                 or_(
@@ -1421,20 +1416,41 @@ def _unfinished() -> ColumnElement[bool]:
     )
 
 
-async def lock_unfinished_claim(session: AsyncSession, row: RoutineRow) -> bool:
-    """Serialize a guard failure with any result already committed for its claim."""
-    if row.last_fired_slot is None:
-        return False
-    identity = await session.scalar(
-        select(Routine.id)
-        .where(
-            _slot_moved_on(row, row.last_fired_slot),
-            _captured_routine(row),
-            _unfinished(),
-        )
-        .with_for_update()
+def _open_claim(row: RoutineRow) -> ColumnElement[bool]:
+    """The same execution, still unfinished and not returned to the schedule."""
+    if row.last_fired_at is None:
+        return false()
+    slot = row.last_fired_slot
+    return and_(
+        Routine.id == row.id,
+        Routine.tenant_id == row.tenant_id,
+        Routine.last_fired_at == row.last_fired_at,
+        Routine.last_fired_slot.is_not_distinct_from(slot),
+        Routine.next_fire_at.is_distinct_from(slot) if slot is not None else true(),
+        _unfinished(),
     )
-    return identity is not None
+
+
+def _writable_claim(row: RoutineRow) -> ColumnElement[bool]:
+    """Content can be written only for a current, enabled execution."""
+    if row.last_fired_at is None:
+        return Routine.last_fired_at.is_(None)
+    return and_(_open_claim(row), Routine.enabled.is_(True))
+
+
+async def lock_unfinished_claim(session: AsyncSession, row: RoutineRow) -> bool | None:
+    """Lock the claim. Return None if lost, otherwise whether its content is current."""
+    eligible = and_(Routine.enabled.is_(True), _captured_routine(row))
+    return await session.scalar(select(eligible).where(_open_claim(row)).with_for_update())
+
+
+async def complete_claim(session: AsyncSession, row: RoutineRow) -> None:
+    """Finish only this open claim, preserving content and schedule."""
+    await session.execute(
+        update(Routine)
+        .where(_open_claim(row))
+        .values(last_finished_at=datetime.now(UTC), last_finished_claim_at=Routine.last_fired_at)
+    )
 
 
 async def _return_slot(
@@ -1462,38 +1478,41 @@ async def release_unstarted_slot(session: AsyncSession, row: RoutineRow) -> bool
     return await _return_slot(session, row, _captured_routine(row), _unfinished())
 
 
-async def _record_cut(session: AsyncSession, row: RoutineRow, finished_at: datetime) -> bool:
-    """Record a cut only while this unchanged claim still lacks both completion fields."""
-    if row.last_fired_slot is None:
-        return False
+async def _record_cut(session: AsyncSession, row: RoutineRow, finished_at: datetime) -> bool | None:
+    """Return None for a lost claim, False for completion alone, True for a recorded cut."""
+    slot = row.last_fired_slot
+    if slot is None:
+        return None
+    eligible = and_(_slot_moved_on(row, slot), _captured_routine(row))
     result = await session.execute(
         update(Routine)
-        .where(
-            _slot_moved_on(row, row.last_fired_slot),
-            _captured_routine(row),
-            _unfinished(),
-        )
+        .where(_open_claim(row))
         .values(
-            last_result_tail=None,
-            last_error=func.coalesce(Routine.last_error, INTERRUPTED_ERROR),
+            last_result_tail=case((eligible, None), else_=Routine.last_result_tail),
+            last_error=case(
+                (eligible, func.coalesce(Routine.last_error, INTERRUPTED_ERROR)),
+                else_=Routine.last_error,
+            ),
             last_finished_at=finished_at,
             last_finished_claim_at=Routine.last_fired_at,
         )
+        .returning(eligible)
         .execution_options(synchronize_session=False)
     )
+    matched = result.scalar_one_or_none()
     await session.flush()
-    return cast(CursorResult[Any], result).rowcount == 1
+    return None if matched is None else bool(matched)
 
 
 async def record_cut_unless_given_back(session: AsyncSession, row: RoutineRow) -> bool:
-    """An uncertain return records a cut only if the claim still needs a finish."""
-    return await _record_cut(session, row, datetime.now(UTC))
+    """Offer a cut notice only for a matching, unchanged, unreturned execution."""
+    return await _record_cut(session, row, datetime.now(UTC)) is True
 
 
 async def recover_interrupted_completion(
     session: AsyncSession, row: RoutineRow, *, finished_at: datetime
-) -> bool:
-    """Record a missing interruption. Only a confirmed match permits an owner offer."""
+) -> bool | None:
+    """Complete an interrupted claim and report whether its content still belongs to it."""
     return await _record_cut(session, row, finished_at)
 
 

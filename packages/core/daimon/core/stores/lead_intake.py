@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
+import structlog
 from cryptography.fernet import MultiFernet
 from daimon.core._models import (
     LeadIntakeConfig,
@@ -1161,6 +1162,7 @@ async def routine_execution(
 ) -> AsyncIterator[None]:
     """A standalone routine grant. Dispatched fires retire it with their outcome."""
     identity = uuid4()
+    completed = False
     try:
         async with bind_routine_execution(
             sessions,
@@ -1171,9 +1173,20 @@ async def routine_execution(
             revision=revision,
         ):
             yield
+        completed = True
     finally:
-        async with sessions() as session, session.begin():
-            await retire_routine_execution(session, tenant_id, routine_id, identity)
+        try:
+            async with sessions() as session, session.begin():
+                await retire_routine_execution(session, tenant_id, routine_id, identity)
+        except Exception as error:
+            if completed:
+                raise
+            structlog.get_logger(__name__).warning(
+                "scheduler.standalone_grant_cleanup_failed",
+                tenant_id=str(tenant_id),
+                routine_id=str(routine_id),
+                error_class=type(error).__name__,
+            )
 
 
 @asynccontextmanager
