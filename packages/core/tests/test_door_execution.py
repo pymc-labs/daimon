@@ -7,7 +7,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -153,8 +153,8 @@ class RunningExecution:
 @pytest.fixture
 def running_execution(origin_clock):
     @asynccontextmanager
-    async def seed(channel="11") -> AsyncIterator[RunningExecution]:
-        async with origin_clock(INSTANT) as clock:
+    async def seed(channel="11", *, initial=INSTANT) -> AsyncIterator[RunningExecution]:
+        async with origin_clock(initial) as clock:
             grant = str(uuid4())
             snapshot = SessionSnapshot(
                 ma_agent_id="agent-1",
@@ -374,6 +374,7 @@ async def test_identify_read_pins_the_original_author_and_principal(
         active, sql = inspect_pool(run.sessions.kw["bind"])
         pin, facts = await _identify_read(run, api)
 
+        assert getattr(pin.execution, "acquired_at", None) == run.lease.acquired_at
         assert pin.execution == api.ExecutionPin(
             tenant_id=run.authority.tenant_id,
             account_id=run.authority.account_id,
@@ -808,6 +809,393 @@ async def test_locked_read_keeps_the_pin_across_attempts_and_release(
             assert answer == 42
 
 
+def _execution_lease_row(run):
+    return (
+        ThreadLease.tenant_id == run.authority.tenant_id,
+        ThreadLease.platform == "discord",
+        ThreadLease.channel_id == "11",
+        ThreadLease.thread_id == "12",
+        ThreadLease.account_id == str(run.authority.account_id),
+    )
+
+
+async def _write_execution_acquisition(writer, run, body, **columns):
+    changed_id = (
+        await writer.execute(
+            update(ThreadLease)
+            .where(*_execution_lease_row(run))
+            .values(active=body, **columns)
+            .returning(ThreadLease.id)
+        )
+    ).scalar_one()
+    assert changed_id is not None
+
+
+async def _stored_execution_acquisition(run):
+    async with run.sessions() as reader:
+        body = (
+            await reader.execute(select(ThreadLease.active).where(*_execution_lease_row(run)))
+        ).scalar_one()
+    return Lease.model_validate(body).acquired_at
+
+
+@pytest.mark.parametrize(
+    ("phase", "finish"),
+    [
+        ("dispatch", "commit"),
+        ("dispatch", "rollback"),
+        ("release", "commit"),
+        ("release", "rollback"),
+    ],
+    ids=["dispatch-commit", "dispatch-rollback", "release-commit", "release-rollback"],
+)
+async def test_locked_read_distinguishes_acquisition_time(
+    execution_api, running_execution, monkeypatch, record_property, phase, finish
+) -> None:
+    api = execution_api
+    async with running_execution() as run:
+        pin, original = await _identify_read(run, api)
+        await run.clock.set(INSTANT + timedelta(seconds=1))
+        changed_at = INSTANT + timedelta(microseconds=1)
+        original_current_lease = mux_state.current_lease
+        waiter_pid = asyncio.get_running_loop().create_future()
+        calls = 0
+
+        async def observe_current_lease(session, slot, *, lock, **kwargs):
+            if lock and not waiter_pid.done():
+                pid = await session.scalar(text("SELECT pg_backend_pid()"))
+                assert pid is not None
+                waiter_pid.set_result(pid)
+            return await original_current_lease(session, slot, lock=lock, **kwargs)
+
+        async def calculate(db, facts, caller):
+            nonlocal calls
+            calls += 1
+            return await _read_number(db, facts, caller)
+
+        async def contend():
+            try:
+                async with _lock_read(run, api, pin, phase=phase, read_snapshot=calculate) as (
+                    locked,
+                    answer,
+                ):
+                    returned_pin = locked.facts.pin
+                return answer, returned_pin
+            except api.ExecutionRefused as refused:
+                assert refused.args == (refused.reason,) and str(refused) == refused.reason
+                return refused.reason, None
+
+        monkeypatch.setattr(mux_state, "current_lease", observe_current_lease)
+        async with run.sessions() as writer:
+            transaction = await writer.begin()
+            contender = None
+            try:
+                writer_pid = await writer.scalar(text("SELECT pg_backend_pid()"))
+                assert writer_pid is not None
+                await _write_execution_acquisition(
+                    writer,
+                    run,
+                    original.lease.model_dump(mode="json")
+                    | {"acquired_at": changed_at.isoformat()},
+                )
+                contender = asyncio.create_task(contend())
+                async with asyncio.timeout(2):
+                    waiter = await waiter_pid
+                    assert writer_pid != waiter
+                    await wait_for_origin_lock(run.sessions, blocker=writer_pid, waiter=waiter)
+                record_property("lease_wait", "pg_blocking_pids confirmed the separate writer")
+                if finish == "commit":
+                    await transaction.commit()
+                else:
+                    await transaction.rollback()
+                async with asyncio.timeout(2):
+                    answer, returned_pin = await contender
+            finally:
+                if transaction.is_active:
+                    await transaction.rollback()
+                if contender is not None and not contender.done():
+                    contender.cancel()
+                    await asyncio.gather(contender, return_exceptions=True)
+
+        stored = await _stored_execution_acquisition(run)
+        if finish == "commit":
+            assert (answer, calls) == ("changed", 0)
+            assert stored == changed_at
+        else:
+            assert (answer, calls) == (42, 1)
+            assert stored == INSTANT and returned_pin == pin.execution
+            assert getattr(returned_pin, "acquired_at", None) == INSTANT
+
+
+async def test_execution_pin_preserves_database_precision(execution_api, running_execution) -> None:
+    api = execution_api
+    instant = INSTANT.replace(microsecond=123456)
+    async with running_execution(initial=instant) as run:
+        assert run.lease.acquired_at == instant
+        found = await run.identify(api)
+        assert getattr(found.pin, "acquired_at", None) == instant
+        async with run.lock(api, found.pin) as locked:
+            await _snapshot(locked)
+            assert locked.facts.pin.acquired_at == instant
+
+
+async def test_execution_pin_normalizes_acquisition_instant(
+    execution_api, running_execution
+) -> None:
+    api = execution_api
+    async with running_execution() as run:
+        original = (await run.identify(api)).pin
+        offset = INSTANT.astimezone(timezone(timedelta(hours=5, minutes=30)))
+        async with run.sessions.begin() as writer:
+            await _write_execution_acquisition(
+                writer, run, run.lease.model_dump(mode="json") | {"acquired_at": offset.isoformat()}
+            )
+        found = await run.identify(api)
+        assert found.lease.acquired_at.utcoffset() == timedelta(hours=5, minutes=30)
+        assert getattr(found.pin, "acquired_at", None) == INSTANT
+        assert found.pin.acquired_at.tzinfo is UTC and found.pin == original
+        async with run.lock(api, original) as locked:
+            await _snapshot(locked)
+            assert locked.facts.pin.acquired_at.tzinfo is UTC
+            assert locked.facts.pin == original
+
+
+@pytest.mark.parametrize(
+    ("case", "value"),
+    [
+        ("underflow", "0001-01-01T00:00:00+02:00"),
+        ("overflow", "9999-12-31T23:59:59-02:00"),
+        ("missing", None),
+        ("null", None),
+        ("malformed", "bad"),
+        ("naive", "2026-12-01T00:00:00"),
+    ],
+    ids=["underflow", "overflow", "missing", "null", "malformed", "naive"],
+)
+@pytest.mark.parametrize("pinned", [False, True], ids=["discovery", "protected"])
+async def test_execution_pin_rejects_unrepresentable_acquisition(
+    execution_api, running_execution, monkeypatch, case, value, pinned
+) -> None:
+    api = execution_api
+    async with running_execution() as run:
+        pin = (await run.identify(api)).pin
+        body = run.lease.model_dump(mode="json")
+        if case == "missing":
+            del body["acquired_at"]
+        else:
+            body["acquired_at"] = value
+        async with run.sessions.begin() as writer:
+            await _write_execution_acquisition(writer, run, body)
+
+        grants = []
+        lock_grant = api.lock_origin_grant
+
+        async def observe_grant(*args, **kwargs):
+            grants.append("grant")
+            return await lock_grant(*args, **kwargs)
+
+        monkeypatch.setattr(api, "lock_origin_grant", observe_grant)
+        result = "accepted"
+        try:
+            if pinned:
+                await _decision(run, api, pin)
+            else:
+                await run.identify(api)
+        except api.ExecutionRefused as refused:
+            assert refused.args == (refused.reason,) and str(refused) == refused.reason
+            result = refused.reason
+        assert (result, grants) == ("invalid", [])
+
+
+@pytest.mark.parametrize("phase", ["dispatch", "release"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "live",
+        "expired",
+        "margin",
+        "expired-origin",
+        "invalid-origin",
+        "invalid-mapping",
+        "cancelled",
+        "holder",
+        "fence",
+        "turn",
+        "slot",
+        "binding",
+        "responder-name",
+        "responder-agent",
+        "blank-responder",
+    ],
+)
+async def test_execution_refuses_before_unneeded_locks(
+    execution_api, running_execution, monkeypatch, phase, case
+) -> None:
+    api = execution_api
+    async with running_execution() as run:
+        pin, _ = await _identify_read(run, api)
+        origin_cases = ("responder-name", "responder-agent", "blank-responder")
+        if case == "expired-origin":
+            await run.set_origin(expires_at=INSTANT)
+        elif case in ("invalid-origin", "blank-responder"):
+            await run.set_origin(responder_name=" ")
+        elif case == "responder-name":
+            await run.set_origin(responder_name="agent-b")
+        elif case == "responder-agent":
+            await run.set_origin(responder_ma_agent_id="agent-2")
+        elif case == "invalid-mapping":
+            async with run.sessions.begin() as writer:
+                await writer.execute(
+                    update(ThreadSession)
+                    .where(ThreadSession.id == run.mapping_id)
+                    .values(effective_config=None)
+                )
+        elif case == "cancelled":
+            await run.cancel()
+
+        if case == "slot":
+            slot = pin.execution.slot
+            channel = slot.thread.channel.model_copy(update={"channel_id": "14"})
+            other_slot = slot.model_copy(
+                update={"thread": slot.thread.model_copy(update={"channel": channel})}
+            )
+            pin = replace(pin, execution=replace(pin.execution, slot=other_slot))
+        elif case == "binding":
+            pin = replace(pin, execution=replace(pin.execution, binding_id="item-b"))
+        elif case not in origin_cases:
+            body = run.lease.model_dump(mode="json")
+            columns = {}
+            if case == "holder":
+                body["holder"] = "worker-2"
+            elif case == "fence":
+                body["fence"] = 2
+                columns["last_fence"] = 2
+            elif case == "turn":
+                body["turn_id"] = "turn-2"
+            else:
+                body["acquired_at"] = (INSTANT + timedelta(microseconds=1)).isoformat()
+            if case == "expired":
+                await run.clock.set(run.lease.expires_at)
+            elif case == "margin":
+                await run.clock.set(run.lease.expires_at - timedelta(seconds=30))
+            async with run.sessions.begin() as writer:
+                await _write_execution_acquisition(writer, run, body, **columns)
+
+        calls = []
+
+        def watch(name, function):
+            async def observe(*args, **kwargs):
+                calls.append(name)
+                return await function(*args, **kwargs)
+
+            return observe
+
+        for owner, name in (
+            (mux_state, "current_lease"),
+            (api, "lock_origin_grant"),
+            (api, "read_execution_origin"),
+            (api, "read_execution_mapping"),
+            (api, "_require_not_cancelled"),
+        ):
+            monkeypatch.setattr(owner, name, watch(name, getattr(owner, name)))
+        result = "accepted"
+        try:
+            async with _lock_read(
+                run, api, pin, phase=phase, read_snapshot=watch("callback", _read_number)
+            ):
+                pass
+        except api.ExecutionRefused as refused:
+            assert refused.args == (refused.reason,) and str(refused) == refused.reason
+            result = refused.reason
+        if case in origin_cases:
+            assert (result, calls) == (
+                "invalid" if case == "blank-responder" else "changed",
+                ["current_lease", "lock_origin_grant", "read_execution_origin"],
+            )
+        else:
+            assert (result, calls) == (
+                "changed",
+                [] if case in ("slot", "binding") else ["current_lease"],
+            )
+
+
+@pytest.mark.parametrize("change", ["acquisition", "renewal"])
+async def test_identify_read_rejects_split_acquisition(
+    execution_api, running_execution, monkeypatch, change
+) -> None:
+    api = execution_api
+    async with running_execution() as run:
+        original, _ = await _identify_read(run, api)
+        real_read_stamp = api.read_stamp_in
+        read_columns = turn_origins.read_persisted_columns
+        evidence_reads = []
+
+        async def observe_evidence(*args, **kwargs):
+            evidence_reads.append("evidence")
+            return await read_columns(*args, **kwargs)
+
+        async def commit_before_read(db, *, origin_id, grant, lease):
+            async with run.sessions.begin() as writer:
+                if change == "acquisition":
+                    await _write_execution_acquisition(
+                        writer,
+                        run,
+                        run.lease.model_dump(mode="json")
+                        | {
+                            "acquired_at": (INSTANT + timedelta(microseconds=1)).isoformat(),
+                        },
+                    )
+                else:
+                    await mux_state.renew_lease(writer, lease, clock=run.clock.read, ttl=TTL * 2)
+            with monkeypatch.context() as patch:
+                patch.setattr(turn_origins, "read_persisted_columns", observe_evidence)
+                return await real_read_stamp(db, origin_id=origin_id, grant=grant, lease=lease)
+
+        monkeypatch.setattr(api, "read_stamp_in", commit_before_read)
+        try:
+            observed, _ = await _identify_read(run, api)
+        except api.ExecutionRefused as refused:
+            assert refused.args == (refused.reason,) and str(refused) == refused.reason
+            observed = refused.reason
+        if change == "acquisition":
+            assert (observed, evidence_reads) == ("changed", [])
+        else:
+            assert observed == original and evidence_reads == ["evidence"]
+
+
+@pytest.mark.parametrize("phase", ["dispatch", "release"])
+@pytest.mark.parametrize("recheck", ["explicit", "final"])
+async def test_execution_rechecks_acquisition_before_commit(
+    execution_api, running_execution, phase, recheck
+) -> None:
+    api = execution_api
+    async with running_execution() as run:
+        original = (await run.identify(api)).pin
+        result = "accepted"
+        expected_boundary = "explicit recheck" if recheck == "explicit" else "context exit"
+        boundary = "entry"
+        try:
+            async with run.lock(api, original, phase=phase) as locked:
+                await _snapshot(locked)
+                await _write_execution_acquisition(
+                    locked.outer,
+                    run,
+                    run.lease.model_dump(mode="json")
+                    | {
+                        "acquired_at": (INSTANT + timedelta(microseconds=1)).isoformat(),
+                    },
+                )
+                if recheck == "explicit":
+                    boundary = "explicit recheck"
+                    await locked.recheck()
+                boundary = "context exit"
+        except api.ExecutionRefused as refused:
+            assert refused.args == (refused.reason,) and str(refused) == refused.reason
+            result = refused.reason
+        assert (result, boundary) == ("changed", expected_boundary)
+        assert await _stored_execution_acquisition(run) == INSTANT
+
+
 @pytest.mark.parametrize("phase", ["dispatch", "release"])
 @pytest.mark.parametrize("change", ["fence", "turn"])
 async def test_locked_read_accepts_renewal_but_never_a_new_acquisition(
@@ -833,6 +1221,8 @@ async def test_locked_read_accepts_renewal_but_never_a_new_acquisition(
         async with _lock_read(run, api, pin, phase=phase) as (locked, answer):
             assert answer == 42
             assert locked.facts.lease.expires_at == INSTANT + timedelta(seconds=135)
+            assert getattr(locked.facts.pin, "acquired_at", None) == original.lease.acquired_at
+            assert locked.facts.pin == pin.execution
         assert observed_expiries == [INSTANT + timedelta(seconds=135)] * 2
         await run.clock.set(INSTANT + timedelta(seconds=105))
         with pytest.raises(api.ExecutionRefused) as refused:
@@ -1158,6 +1548,7 @@ async def test_identification_pins_only_the_current_personal_execution(
         relay = run.authority.relay
         if reason is None:
             found = await run.identify(api)
+            assert getattr(found.pin, "acquired_at", None) == run.lease.acquired_at
             assert found.pin == api.ExecutionPin(
                 tenant_id=run.authority.tenant_id,
                 account_id=run.authority.account_id,

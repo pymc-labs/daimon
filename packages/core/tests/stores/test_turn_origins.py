@@ -6,7 +6,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from functools import partial
 
 import pytest
@@ -1058,6 +1058,73 @@ async def origin_binding(origin_clock: OriginClockFactory) -> AsyncIterator[_Ori
         finally:
             if not binding.released:
                 await binding.release()
+
+
+@pytest.mark.parametrize("operation", ["read", "confirmation", "qualified", "unqualified"])
+async def test_origin_requires_the_exact_acquisition(
+    origin_binding: _OriginBinding, operation: str
+) -> None:
+    fixture = origin_binding
+    sessions = fixture.clock.sessions
+    async with sessions.begin() as writer:
+        assert await fixture.bind(writer) == fixture.stamp
+    before = _evidence(await fixture.read(fixture.target.id))
+    predecessor = _evidence(await fixture.read(fixture.predecessor.id))
+    async with sessions() as reader:
+        genuine = await fixture.read_stamp(reader)
+    assert genuine is not None
+    assert await fixture.confirm() == fixture.stamp
+    offset = replace(
+        fixture,
+        lease=fixture.lease.model_copy(
+            update={
+                "acquired_at": fixture.lease.acquired_at.astimezone(timezone(timedelta(hours=2))),
+            }
+        ),
+    )
+    async with sessions.begin() as writer:
+        assert await offset.bind(writer) == fixture.stamp
+        assert await offset.read_stamp(writer) == genuine
+    assert await offset.confirm() == fixture.stamp
+
+    earlier = replace(
+        fixture,
+        lease=fixture.lease.model_copy(
+            update={
+                "acquired_at": fixture.lease.acquired_at - timedelta(microseconds=1),
+            }
+        ),
+    )
+    statements = []
+
+    def observe(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if TurnOrigin.__tablename__ in statement:
+            statements.append("origin")
+        if "pg_advisory_xact_lock(" in statement:
+            statements.append("grant")
+
+    engine = sessions.kw["bind"].sync_engine
+    event.listen(engine, "before_cursor_execute", observe)
+    try:
+        if operation == "read":
+            async with sessions() as reader:
+                stamp = await earlier.read_stamp(reader)
+            result = "stamp" if stamp is not None else None
+        elif operation == "confirmation":
+            result = "stamp" if await earlier.confirm() is not None else None
+        else:
+            result = "bound"
+            try:
+                async with sessions.begin() as writer:
+                    await earlier.bind(writer, human_invocation=operation == "qualified")
+            except StaleFence:
+                result = "stale"
+    finally:
+        event.remove(engine, "before_cursor_execute", observe)
+    assert (result, statements) == (None if operation in ("read", "confirmation") else "stale", [])
+    assert _evidence(await fixture.read(fixture.target.id)) == before
+    assert _evidence(await fixture.read(fixture.predecessor.id)) == predecessor
+    assert await fixture.confirm() == fixture.stamp
 
 
 @pytest.mark.parametrize(

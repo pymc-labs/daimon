@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 import pytest_asyncio
@@ -412,7 +412,10 @@ async def test_current_lease_reads_stored_expiry_after_share_lock(
         ({"holder": " "}, 1, "invalid"),
         ({"turn_id": " "}, 1, "invalid"),
         ({"acquired_at": "2026-01-01T00:00:00"}, 1, "invalid"),
+        ({"acquired_at": "0001-01-01T00:00:00+02:00"}, 1, "invalid"),
+        ({"acquired_at": "9999-12-31T23:59:59-02:00"}, 1, "invalid"),
         ({"expires_at": "bad"}, 1, "invalid"),
+        ({"expires_at": "9999-12-31T23:59:59-02:00"}, 1, "invalid"),
     ],
 )
 async def test_current_lease_rejects_inconsistent_acquisition(
@@ -433,6 +436,82 @@ async def test_current_lease_rejects_inconsistent_acquisition(
         body = None if changes is None else lease.model_dump(mode="json") | changes
         await db.execute(update(ThreadLease).values(active=body, last_fence=highest))
         assert await mux_state.current_lease(db, _slot(), lock=False) == expected
+
+
+@pytest.mark.parametrize("caller", ["earlier", "matching"])
+async def test_renewal_cannot_restore_an_old_acquisition(
+    factory: async_sessionmaker[AsyncSession], caller
+) -> None:
+    slot = _slot()
+    ttl = timedelta(seconds=90)
+    async with factory.begin() as writer:
+        original = await mux_state.acquire_lease(
+            writer,
+            slot,
+            holder="worker-1",
+            turn_id="turn-1",
+            clock=mux_state.fixed_clock(NOW),
+            ttl=ttl,
+        )
+    later = original.model_copy(update={"acquired_at": NOW + timedelta(microseconds=1)})
+    stored = later.model_dump(mode="json")
+    where = (
+        ThreadLease.tenant_id == uuid.UUID(slot.tenant_id),
+        ThreadLease.platform == slot.thread.channel.platform,
+        ThreadLease.channel_id == slot.thread.channel.channel_id,
+        ThreadLease.thread_id == slot.thread.thread_id,
+        ThreadLease.account_id == slot.account_id,
+    )
+    async with factory.begin() as writer:
+        changed = await writer.execute(
+            update(ThreadLease).where(*where).values(active=stored).returning(ThreadLease.id)
+        )
+        assert changed.scalar_one() is not None
+    renewed_at = NOW + timedelta(seconds=1)
+    supplied = (
+        original
+        if caller == "earlier"
+        else later.model_copy(
+            update={
+                "acquired_at": later.acquired_at.astimezone(timezone(timedelta(hours=2))),
+                "took_over": True,
+            }
+        )
+    )
+    result = "renewed"
+    try:
+        async with factory.begin() as writer:
+            await mux_state.renew_lease(
+                writer, supplied, clock=mux_state.fixed_clock(renewed_at), ttl=ttl
+            )
+    except StaleFence:
+        result = "stale"
+    async with factory() as reader:
+        body, highest = (
+            await reader.execute(select(ThreadLease.active, ThreadLease.last_fence).where(*where))
+        ).one()
+    assert body is not None and highest == original.fence
+    if caller == "earlier":
+        assert (result, body["acquired_at"], body["expires_at"]) == (
+            "stale",
+            stored["acquired_at"],
+            stored["expires_at"],
+        )
+        assert body == stored
+        async with factory.begin() as writer:
+            renewed = await mux_state.renew_lease(
+                writer, later, clock=mux_state.fixed_clock(renewed_at), ttl=ttl
+            )
+        assert renewed.acquired_at == later.acquired_at
+        async with factory() as reader:
+            body, highest = (
+                await reader.execute(
+                    select(ThreadLease.active, ThreadLease.last_fence).where(*where)
+                )
+            ).one()
+    assert result == ("stale" if caller == "earlier" else "renewed")
+    assert highest == original.fence
+    assert body == stored | {"expires_at": (renewed_at + ttl).isoformat().replace("+00:00", "Z")}
 
 
 async def test_execution_binding_refuses_release_and_tracks_generation(
