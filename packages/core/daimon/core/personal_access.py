@@ -263,7 +263,6 @@ def _settings_inputs(
             type(declaration) is not DoorServer
             or type(door) is not DoorSettings
             or type(cast(object, declaration.agents)) is not tuple
-            or not declaration.agents
             or not all(_name(name) for name in declaration.agents)
             or type(cast(object, declaration.workspaces)) is not frozenset
             or type(cast(object, declaration.channel_scoped)) is not bool
@@ -816,7 +815,8 @@ def _policy_spaces(
 class _SpaceDomain:
     named: dict[str, UUID]
     identities: frozenset[UUID]
-    agents: dict[str, tuple[UUID, str]]
+    # Preparation and live rules can record different names for the same agent.
+    agents: dict[str, UUID]
 
 
 def _space_domain(
@@ -881,7 +881,7 @@ def _space_domain(
         or placed.fenced is not tells_people_apart(policy, spaces_on=True)
     ):
         raise ValueError("inconsistent Space domain")
-    agents: dict[str, tuple[UUID, str]] = {}
+    agents: dict[str, UUID] = {}
     claimed: set[UUID] = set()
     for raw_tenant, agent_uuid, agent, name, raw_space in _rows(sources.space_agents, 5):
         if (
@@ -897,7 +897,7 @@ def _space_domain(
         if space_id not in stored or space_id in claimed or agent in agents:
             raise ValueError("contradictory Space agent")
         claimed.add(space_id)
-        agents[agent] = space_id, name
+        agents[agent] = space_id
     return _SpaceDomain(named, frozenset(stored), agents)
 
 
@@ -972,7 +972,7 @@ def _stored_rules(
             raise ValueError("invalid restriction owner")
         space_id = UUID(raw_space)
         if space_id not in domain.identities or (
-            owner != (space_id, name) if owner is not None else agent != f"space:{space_id}"
+            owner != space_id if owner is not None else agent != f"space:{space_id}"
         ):
             raise ValueError("contradictory restriction owner")
 
