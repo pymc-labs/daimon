@@ -22,6 +22,10 @@ _INVALID = "invalid write request"
 _SPACE = " \t\r\n"
 _ENVELOPE = frozenset({"jsonrpc", "id", "method", "params"})
 _PARAMS = frozenset({"name", "arguments"})
+_MAX_JSON_DEPTH = 10
+_MAX_INTEGER_DIGITS = 640
+_INTEGER_LIMIT = 10**_MAX_INTEGER_DIGITS
+_MAX_EXPONENT_DIGITS = 7
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +48,47 @@ type WriteAnswer = (
 
 def _bad_constant(_: str) -> Never:
     raise ValueError(_INVALID)
+
+
+def _wire_numbers(data: bytes) -> Iterator[bytes]:
+    """Bound JSON value depth and yield unsigned number spellings before decoding."""
+    depth = 0
+    index = 0
+    while index < len(data):
+        byte = data[index]
+        index += 1
+        if byte in b" \t\r\n":
+            continue
+        if byte in b"}]":
+            depth -= 1
+            if depth < 0:
+                raise ValueError(_INVALID)
+            continue
+        if depth > _MAX_JSON_DEPTH:
+            raise ValueError(_INVALID)
+        if byte in b"{[":
+            depth += 1
+        elif byte == 34:  # Opening quote.
+            while index < len(data):
+                current = data[index]
+                index += 1
+                if current == 34:
+                    break
+                if current == 92:  # Skip the escaped byte.
+                    index += 1
+        elif byte in b"0123456789":
+            start = index - 1
+            while index < len(data) and data[index] in b"0123456789.eE+-":
+                index += 1
+            yield data[start:index]
+
+
+def _check_number(token: bytes) -> None:
+    coefficient, marker, exponent = token.lower().partition(b"e")
+    if marker and len(exponent.lstrip(b"+-0")) > _MAX_EXPONENT_DIGITS:
+        raise ValueError(_INVALID)
+    if not marker and b"." not in coefficient and len(coefficient) > _MAX_INTEGER_DIGITS:
+        raise ValueError(_INVALID)
 
 
 def _check_pairs(pairs: list[tuple[str, object]]) -> None:
@@ -130,6 +175,8 @@ def parse_write_request(*, server: str, body: bytes) -> WriteRequest:
     if type(server) is not str:
         raise ValueError(_INVALID)
     try:
+        for token in _wire_numbers(body):
+            _check_number(token)
         return _request(server, body.decode("utf-8"))
     except (ValueError, RecursionError):
         raise ValueError(_INVALID) from None
@@ -178,6 +225,13 @@ def _answer_object(body: bytes, content_type: str) -> dict[str, JsonValue]:
         (text,) = _events(text)
     elif content_type != "application/json":
         raise ValueError("invalid receiver response")
+    for token in _wire_numbers(text.encode("utf-8")):
+        _check_number(token)
+        if token.isdigit():
+            continue
+        coefficient = token.lower().partition(b"e")[0]
+        if coefficient.strip(b"0.") and float(token) == 0.0:
+            raise ValueError("invalid receiver response")
     answer = strict_json(text)
     if not isinstance(answer, dict) or set(answer) - {"jsonrpc", "id", "result", "error"}:
         raise ValueError("invalid receiver response")
@@ -254,7 +308,10 @@ def classify_write_response(
     ):
         return WriteResolution.LOST, None
     try:
-        str(request_id).encode("utf-8")
+        if type(request_id) is str:
+            request_id.encode("utf-8")
+        elif not -_INTEGER_LIMIT < request_id < _INTEGER_LIMIT:
+            return WriteResolution.LOST, None
         if status_code == 403 and content_type == "application/json" and body == b"{}":
             return WriteResolution.REFUSED, None
         if status_code != 200:
