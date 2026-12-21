@@ -62,7 +62,10 @@ def _parse(body: bytes, *, server: str = SERVER) -> protocol.WriteRequest:
 
 
 def _invalid(body: object, *, server: object = SERVER) -> None:
-    error = _attempt(body, server=server)
+    _ordinary_refusal(_attempt(body, server=server))
+
+
+def _ordinary_refusal(error: object) -> None:
     assert type(error) is ValueError
     assert error.args == ("invalid write request",)
     assert error.__cause__ is None
@@ -118,6 +121,31 @@ def _answer(
         assert answer[0] in (WriteResolution.REFUSED, WriteResolution.LOST)
         assert answer[1] is None
     return answer
+
+
+def _before_json(body: bytes) -> None:
+    with (
+        patch.object(
+            json.JSONDecoder,
+            "raw_decode",
+            autospec=True,
+            side_effect=json.JSONDecoder.raw_decode,
+        ) as decode,
+        patch.object(protocol, "strict_json", wraps=strict_json) as read,
+        patch.object(protocol, "prepare_arguments", wraps=prepare_arguments) as prepare,
+    ):
+        error = _attempt(body)
+    decode.assert_not_called()
+    read.assert_not_called()
+    prepare.assert_not_called()
+    _ordinary_refusal(error)
+
+
+def _before_answer_json(body: bytes, *, media: str = JSON) -> None:
+    with patch.object(protocol, "strict_json", wraps=strict_json) as read:
+        answer = _answer(body, media=media)
+    read.assert_not_called()
+    assert answer == LOST
 
 
 def test_write_request_passes_the_exact_argument_member_bytes() -> None:
@@ -201,6 +229,16 @@ def test_write_request_preserves_the_original_id_type() -> None:
         assert type(admitted.request_id) is type(expected)
         assert admitted.request_id == expected
 
+    digits = b"9" * 640
+    for sign, expected in ((b"", 10**640 - 1), (b"-", 1 - 10**640)):
+        admitted = _parse(_call(request_id=sign + digits))
+        assert type(admitted.request_id) is int
+        assert admitted.request_id == expected
+        _before_json(_call(request_id=sign + digits + b"9"))
+
+    quoted = b'"' + b"9" * 10_000 + b'"'
+    assert _parse(_call(request_id=quoted)).request_id == "9" * 10_000
+
 
 def test_write_request_refuses_every_other_envelope() -> None:
     base = _call()
@@ -269,8 +307,34 @@ def test_write_request_refuses_every_other_envelope() -> None:
     for name in ("", " change", "change ", "*", "a/b", "a" * 129):
         _invalid(_envelope(_json({"name": name})))
 
+    with patch.object(json.JSONDecoder, "raw_decode", side_effect=RecursionError) as decode:
+        _early(base)
+    decode.assert_called_once()
+
+    for leaf in (b"0", b"true", b"null", b'""', b"[]", b"{}"):
+        raw = b'{"x":' + b"[" * 7 + leaf + b"]" * 7 + b"}"
+        assert _parse(_call(raw)).arguments.ordered == raw.decode()
+
+    for leaf in (b"0", b"true", b"null", b'""', b"[]", b"{}"):
+        raw = b'{"x":' + b"[" * 8 + leaf + b"]" * 8 + b"}"
+        _before_json(_call(raw))
+
+    objects = b'{"x":' * 8 + b"0" + b"}" * 8
+    assert _parse(_call(objects)).arguments.ordered == objects.decode()
+    _before_json(_call(b'{"x":' + objects + b"}"))
+
+    mixed = b'{"x":' + b'[{"v":' * 3 + b"[0]" + b"}]" * 3 + b"}"
+    assert _parse(_call(mixed)).arguments.ordered == mixed.decode()
+    _before_json(_call(mixed.replace(b"[0]", b"[[0]]")))
+
+    note = '雪"\\' + "[{" * 2048 + "}]"
+    raw = _json({"note": note, "tail": "\\"})
+    assert _parse(_call(raw)).arguments.ordered == raw.decode()
+
     deep = b'{"x":' + b"[" * 2048 + b"0" + b"]" * 2048 + b"}"
-    _early(_call(deep))
+    _before_json(_call(deep))
+    _before_json(_call(request_id=b"[" * 2048 + b"0" + b"]" * 2048))
+    _before_json(base[:-1] + b',"extra":' + deep + b"}")
 
 
 def test_write_request_refuses_duplicate_members_before_preparation() -> None:
@@ -380,6 +444,16 @@ def test_write_request_refuses_values_the_receiver_cannot_preserve() -> None:
     prepare.assert_called_once_with(SERVER, TOOL, aggregate)
     _invalid(_call(b'{"x":' + b"9" * 10_000 + b"}"))
 
+    digits = b"9" * 640
+    for sign in (b"", b"-"):
+        raw = b'{"rows":[{"n":' + sign + digits + b"}]}"
+        assert _parse(_call(raw)).arguments.ordered == raw.decode()
+        over = b'{"rows":[{"n":' + sign + digits + b"9}]}"
+        _before_json(_call(over))
+
+    quoted = _json({"n": "9" * 641})
+    assert _parse(_call(quoted)).arguments.ordered == quoted.decode()
+
 
 def test_write_request_keeps_numeric_types_order_and_comparison() -> None:
     args = _parse(_call(b'{"b":20e-1,"a":1.0,"z":-0.00}')).arguments
@@ -413,9 +487,25 @@ def test_write_request_keeps_numeric_types_order_and_comparison() -> None:
     assert decomposed.ordered == '{"x":"e\u0301"}'
     assert not composed.matches(decomposed)
 
+    assert _parse(_call(b'{"x":1e+00000001}')).arguments.ordered == '{"x":10.0}'
+    for token in (b"0e9999999", b"0E-9999999"):
+        raw = b'{"x":' + token + b"}"
+        with patch.object(protocol, "prepare_arguments", wraps=prepare_arguments) as prepare:
+            _invalid(_call(raw))
+        prepare.assert_called_once_with(SERVER, TOOL, raw)
+
+    for token in (b"0e10000000", b"0E-10000000", b"1e+00010000000"):
+        _before_json(_call(b'{"x":' + token + b"}"))
+
 
 def test_write_request_round_trips_through_the_public_receiver() -> None:
-    raw = b'{"n":9007199254740993,"parts":[1.00,{"v":true}]}'
+    raw = (
+        b'{"n":9007199254740993,"parts":[1.00,{"v":true}],"edge":'
+        + b"[" * 7
+        + b"9" * 640
+        + b"]" * 7
+        + b"}"
+    )
     admitted = _parse(_call(raw))
     args = admitted.arguments
     assert args.op == digest(f"{SERVER}\n{TOOL}\n{args.ordered}")
@@ -450,6 +540,13 @@ def test_write_request_round_trips_through_the_public_receiver() -> None:
     assert call.arguments["n"] == 9007199254740993
     call.arguments["n"] = 0
     assert door.recheck(call, TOOL).arguments["n"] == 9007199254740993
+    assert args.ordered == raw.decode()
+    edge = door.recheck(call, TOOL).arguments["edge"]
+    for _ in range(7):
+        assert isinstance(edge, list) and len(edge) == 1
+        edge = edge[0]
+    assert type(edge) is int
+    assert edge == 10**640 - 1
 
     changed = {**params, "_meta": {**params["_meta"], "daimon/arguments": args.ordered + " "}}
     with pytest.raises(Refused) as refused:
@@ -510,6 +607,16 @@ def test_write_answer_projects_public_content_and_removes_receiver_links() -> No
     ordinary = {"content": [{"type": "text", "text": uri}], "structuredContent": {"id": uri}}
     assert _answer(_result(ordinary)) == (Success(uri), ordinary)
 
+    template = _result({"content": [], "structuredContent": {"x": 0}})
+    for token, value in ((b"1e-300", 1e-300), (b"0e-400", 0.0), (b"-0.0", -0.0)):
+        body = template.replace(b'"x":0', b'"x":' + token)
+        assert _answer(body) == (Success(None), {"content": [], "structuredContent": {"x": value}})
+
+    for token in (b"1e-400", b"-1E-400", b"0.0001e-9999"):
+        body = template.replace(b'"x":0', b'"x":' + token)
+        assert _answer(body) == LOST, token
+        assert _answer(b"data: " + body + b"\n\n", media=SSE) == LOST, token
+
 
 def test_write_answer_distinguishes_tool_failure_and_uncertainty() -> None:
     assert _answer(_result(write_result("Refused.", outcome="failed"))) == REFUSED
@@ -529,6 +636,15 @@ def test_write_answer_distinguishes_tool_failure_and_uncertainty() -> None:
     for expected in ({"content": content, "isError": False}, {"content": content}):
         result = {**expected, "_meta": {"daimon/outcome": "unconfirmed"}}
         assert _answer(_result(result)) == (Success("Added."), expected), expected
+
+    template = _result({"content": [], "isError": True, "_meta": {"n": 0}})
+    for token in (b"0e9999999", b"0E-9999999"):
+        body = template.replace(b'"n":0', b'"n":' + token)
+        assert _answer(body) == REFUSED, token
+    for token in (b"0e10000000", b"0E-10000000"):
+        body = template.replace(b'"n":0', b'"n":' + token)
+        _before_answer_json(body)
+        _before_answer_json(b"data: " + body + b"\n\n", media=SSE)
 
 
 def test_write_answer_validates_rpc_refusals_without_returning_their_details() -> None:
@@ -551,6 +667,18 @@ def test_write_answer_validates_rpc_refusals_without_returning_their_details() -
         assert _answer(_json({**root, "error": bad})) == LOST, bad
     assert _answer(_json({**root, "id": 2})) == LOST
 
+    digits = b"9" * 640
+    for sign in (b"", b"-"):
+        code = sign + digits
+        assert _answer(ERROR.replace(b"-32000", code)) == REFUSED
+        over = ERROR.replace(b"-32000", code + b"9")
+        _before_answer_json(over)
+        _before_answer_json(b"data: " + over + b"\n\n", media=SSE)
+
+    template = _result({"content": [], "structuredContent": {"n": 0}})
+    _before_answer_json(template.replace(b'"n":0', b'"n":' + digits + b"9"))
+    _before_answer_json(OK.replace(b'"id":1', b'"id":' + digits + b"9"))
+
 
 def test_write_answer_limits_definitive_http_refusal_to_the_original_shape() -> None:
     assert _answer(b"{}", status=403) == REFUSED
@@ -564,6 +692,13 @@ def test_write_answer_limits_definitive_http_refusal_to_the_original_shape() -> 
         assert _answer(b"{}", status=403, request_id=original) == LOST, original
     assert _answer(b"{}", status=403, request_id="\ud800") == LOST
     assert _answer(b"{}", status=403, request_id=10**10000) == LOST
+    for original in (10**640 - 1, 1 - 10**640):
+        assert _answer(b"{}", status=403, request_id=original) == REFUSED
+        body = _result({"content": []}, request_id=original)
+        assert _answer(body, request_id=original) == (Success(None), {"content": []})
+    for original in (10**640, -(10**640)):
+        assert _answer(b"{}", status=403, request_id=original) == LOST
+    assert _answer(b"{}", status=403, request_id="9" * 10_000) == REFUSED
 
 
 def test_write_answer_rejects_unexpected_http_and_session_evidence() -> None:
@@ -706,8 +841,28 @@ def test_write_answer_refuses_malformed_envelopes_and_public_results() -> None:
     for token in (b"NaN", b"Infinity", b"-Infinity", b"1e400", b'"\\ud800"'):
         body = _result({"content": [], "structuredContent": {"x": 0}})
         assert _answer(body.replace(b'"x":0', b'"x":' + token)) == LOST, token
-    deep = b"[" * 2048 + b"0" + b"]" * 2048
-    assert _answer(OK.replace(b'"Added."', deep)) == LOST
+    template = _result({"content": [], "structuredContent": {"x": 0}})
+    for leaf in (b"0", b"[]", b"{}"):
+        value = b"[" * 7 + leaf + b"]" * 7
+        body = template.replace(b'"x":0', b'"x":' + value)
+        expected = (Success(None), {"content": [], "structuredContent": {"x": json.loads(value)}})
+        assert _answer(body) == expected
+        assert _answer(b"data: " + body + b"\n\n", media=SSE) == expected
+
+    for count in (8, 2048):
+        value = b"[" * count + b"0" + b"]" * count
+        body = template.replace(b'"x":0', b'"x":' + value)
+        _before_answer_json(body)
+        _before_answer_json(b"data: " + body + b"\n\n", media=SSE)
+
+    data = b"[" * 9 + b"0" + b"]" * 9
+    refusal = ERROR[:-2] + b',"data":' + data + b"}}"
+    _before_answer_json(refusal)
+    _before_answer_json(b"data: " + refusal + b"\n\n", media=SSE)
+
+    note = '雪"\\' + "[{" * 2048 + "}]"
+    result = {"content": [], "structuredContent": {"note": note, "tail": "\\"}}
+    assert _answer(_result(result)) == (Success(None), result)
 
     for projected in (
         None,
@@ -887,11 +1042,16 @@ def _protocol_references(tree: ast.Module) -> Iterator[int]:
                 alias.name == _LEAF for alias in node.names
             ):
                 yield node.lineno
-        elif isinstance(node, ast.Attribute) and node.attr == _LEAF:
+        elif (
+            isinstance(node, ast.Attribute)
+            and node.attr == _LEAF
+            or (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and _LEAF in node.value.split(".")
+            )
+        ):
             yield node.lineno
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            if _LEAF in node.value.split("."):
-                yield node.lineno
 
 
 def _product_sources() -> Iterator[Path]:
