@@ -29,7 +29,7 @@ _CHOICE: Final = (
     "**Chat with the agent**\n"
     "Connect this agent to your coding tool.\n\n"
     "**Search company data**\n"
-    "Search as yourself using the data your workspace lets you see."
+    "Search as yourself, using only the data your company lets you see."
 )
 _BUSY: Final = "This request is already in progress."
 _PARTIAL: Final = "Some connections couldn’t be checked. Try again later."
