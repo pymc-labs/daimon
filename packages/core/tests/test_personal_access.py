@@ -329,6 +329,10 @@ async def test_personal_release_compares_setting_types(
         thread_parents=((thread, general),),
     )
     assert covers(before, before)
+    missing_parent = replace(before, history=History((small,), (), (thread,), "closed"))
+    assert not covers(missing_parent, before)
+    unlisted = replace(before, history=History((general, small)), thread_parents=())
+    assert not covers(before, unlisted)
     assert not covers(before, replace(before, thread_parents=((thread, small),)))
     assert not covers(before, replace(before, thread_parents=()))
     assert not covers(before, replace(before, thread_parents=before.thread_parents * 2))

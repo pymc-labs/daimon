@@ -20,6 +20,7 @@ from daimon.adapters.mcp.personal_auth import PersonalAccountVerifier
 from daimon.core import door_execution, personal_access
 from daimon.core.door_registration import personal_registration
 from daimon.core.hub_identity import HubTenant
+from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.mcp_auth import (
     mint_agent_mcp_token,
     mint_cli_mcp_token,
@@ -637,6 +638,8 @@ async def test_personal_catalogue_never_grows_or_loses_a_read(build):
 )
 async def test_personal_release_binding(build, monkeypatch, change):
     case = await build("hub")
+    if change == "method":
+        case.options["admitted"] = _discovery("tools/list")
     first = await case.decide()
     hub = case.options["entrance"]
     changes = {}
@@ -942,7 +945,12 @@ async def _credential_operation(case, family, field=None):
     )
     assert not isinstance(facts, str)
     if family == "key":
-        if field is not None:
+        if field == "tenant_id":
+            tenant = derive_tenant_uuid(platform="discord", workspace_id="99")
+            assert tenant != facts.owner.tenant_id
+            owner = facts.owner.model_copy(update={"tenant_id": tenant, "workspace_id": "99"})
+            facts = replace(facts, owner=owner)
+        elif field is not None:
             value = "slack" if field == "platform" else "99"
             if field.endswith("_id") and field not in ("workspace_id", "platform_user_id"):
                 value = uuid4()
@@ -969,19 +977,33 @@ async def _credential_operation(case, family, field=None):
 
 @pytest.mark.parametrize("family", _FAMILIES)
 @pytest.mark.parametrize("misuse", ["child", "repeated", "late", "retired"])
-async def test_personal_credential_operation_has_one_owner(build, family, misuse):
+async def test_personal_credential_operation_has_one_owner(build, monkeypatch, family, misuse):
     case = await build(family)
     operate = await _credential_operation(case, family)
     room, identity = case.room, case.identity
     refused = door_execution.ExecutionRefused
+
+    async def reject(locked):
+        owned = door_execution._OwnedTransaction
+        check = Mock(wraps=owned.check)
+        with monkeypatch.context() as patch, pytest.raises(refused, match="^invalid$"):
+            patch.setattr(owned, "check", lambda tx: check(tx))
+            if misuse == "child":
+                await asyncio.create_task(operate(locked))
+            else:
+                await operate(locked)
+        if misuse in ("child", "retired"):
+            check.assert_not_called()
+        else:
+            check.assert_called_once()
+
     if misuse == "retired":
         async with private._locked(room, identity) as locked:
             assert await operate(locked) > asyncio.get_running_loop().time()
             await locked.lock_identity(identity)
             async with locked.snapshot() as snapshot:
                 assert await snapshot.role() is not None
-        with pytest.raises(refused, match="^invalid$"):
-            await operate(locked)
+        await reject(locked)
     else:
         with pytest.raises(refused, match="^invalid$"):
             async with private._locked(room, identity) as locked:
@@ -989,11 +1011,7 @@ async def test_personal_credential_operation_has_one_owner(build, family, misuse
                     await locked.lock_identity(identity)
                 elif misuse == "repeated":
                     await operate(locked)
-                with pytest.raises(refused, match="^invalid$"):
-                    if misuse == "child":
-                        await asyncio.create_task(operate(locked))
-                    else:
-                        await operate(locked)
+                await reject(locked)
                 with pytest.raises(refused, match="^invalid$"):
                     async with locked.snapshot():
                         pytest.fail("misuse must poison the transaction")
