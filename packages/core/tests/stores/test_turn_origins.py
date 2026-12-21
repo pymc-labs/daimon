@@ -1363,10 +1363,27 @@ async def test_read_stamp_in_rejects_stale_and_unflushed_sources(
         db.expunge(pending)
 
         model = type(cached)
+        row_id = cached.id
         async with sessions.begin() as writer:
-            await writer.execute(update(model).values(**{field: replacement}))
-        assert await fixture.read_stamp(db) is None, "stale ORM state cannot confirm"
-        assert getattr(cached, field) == original
+            await writer.execute(
+                update(model).where(model.id == row_id).values(**{field: replacement})
+            )
+        try:
+            assert await fixture.read_stamp(db) is None, "stale ORM state cannot confirm"
+            assert getattr(cached, field) == original
+            if source == "lease":
+                with pytest.raises(StaleFence):
+                    await fixture.store.release_lease(fixture.lease)
+        finally:
+            if source == "lease":
+                async with sessions.begin() as writer:
+                    restored = await writer.execute(
+                        update(ThreadLease)
+                        .where(ThreadLease.id == row_id, ThreadLease.last_fence == replacement)
+                        .values(last_fence=original)
+                        .returning(ThreadLease.active)
+                    )
+                    assert restored.scalar_one() == fixture.lease.model_dump(mode="json")
 
 
 async def test_binding_commit_after_expiry_cannot_prove_a_stamp(

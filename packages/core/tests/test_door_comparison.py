@@ -523,6 +523,12 @@ def test_write_execution_binds_each_attempt_input(settings, execution, token, ca
     assert proof.mapping_id == identity[10]
     assert proof.token_id == identity[26]
     assert proof.recovery_deadline == _TURN_DEADLINE
+    if case == "empty_channel":
+        explicit = _with_proof_value(inputs, (*_MAPPING, "channel_id"), "")
+        assert door_comparison.write_execution(**explicit) == proof
+        for invalid in (False, 0):
+            malformed = _with_proof_value(inputs, (*_MAPPING, "channel_id"), invalid)
+            _refused_proof(malformed, "invalid")
 
 
 @pytest.mark.parametrize(

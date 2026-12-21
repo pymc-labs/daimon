@@ -482,6 +482,37 @@ async def check_renewal_preserves_the_stored_acquisition(make: StoreMaker) -> No
         with raises(StaleFence):
             leases.release(different, initial)
 
+    def take(current: LeaseState, at: datetime) -> tuple[LeaseState, Lease]:
+        return leases.acquire(
+            current,
+            initial.slot,
+            holder=initial.holder,
+            turn_id=initial.turn_id,
+            now=at,
+            ttl=TTL,
+        )
+
+    behind = state.model_copy(update={"last_fence": initial.fence + 1})
+    with raises(StaleFence):
+        take(behind, NOW)
+    with raises(StaleFence):
+        take(behind, initial.expires_at - timedelta(microseconds=1))
+    recovered, fresh = take(behind, initial.expires_at)
+    assert fresh.fence == behind.last_fence + 1
+    assert fresh.acquired_at == initial.expires_at and fresh.took_over
+    assert recovered.last_fence == fresh.fence and recovered.active == fresh
+    with raises(StaleFence):
+        leases.release(recovered, initial)
+    with raises(StaleFence):
+        take(state.model_copy(update={"last_fence": 0}), initial.expires_at)
+    with raises(StaleFence):
+        take(state.model_copy(update={"slot": SHARED}), initial.expires_at)
+
+    channel = ChannelRef(tenant_id="tenant", platform="custom", channel_id="")
+    opaque = Slot(thread=ThreadRef(channel=channel, thread_id=""), account_id=None)
+    ordinary = initial.model_copy(update={"slot": opaque})
+    assert leases.acquisition_key(ordinary)[0] == opaque
+
     expiry = await _check_renewal_source(store, initial, renewed_at)
     supplied_future = initial.model_copy(update={"expires_at": expiry + TTL})
     with raises(StaleFence):
