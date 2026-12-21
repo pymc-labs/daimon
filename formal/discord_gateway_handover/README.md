@@ -119,6 +119,17 @@ part of its selection removes the independent confirmation trace.
 `WorkerThree` and the sensitivity run requiring thread exit before successor
 connection reached the checker's time limit. Their exhaustive verdicts are open.
 
+### Measurements
+
+`GatewayWitnessRecovery` reaches `Recover(Old)` at 69 distinct states.
+Removing only `Recover(p)` exhausts 1,134 states cleanly.
+
+`WorkerThree` exhausts 966,377 distinct states with all sixteen invariants.
+`WorkerWitnessLateExit` reaches New's connection while Old's thread is alive
+at 86 distinct states. Requiring Old's thread to exit before New connects
+exhausts 157 states cleanly. The complementary witness reaches
+`ConnectWorker(New)` after `ThreadExit(Old)` at 89 distinct states.
+
 ## Replay status
 
 The gateway lease is implemented. Its local acquisition and release tests are in

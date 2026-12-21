@@ -336,6 +336,7 @@ discord_gateway_handover	GatewayHandover	GatewayBootstrapNoWait	violates:AtMostO
 # ---- Discord signed gateway worker lifetime ----
 discord_gateway_handover	GatewayWorker	WorkerSafe	clean	1391264	-	worker safety with two processes
 discord_gateway_handover	GatewayWorker	WorkerProgress	clean	6478	-	fair ordinary handover with an independent worker
+discord_gateway_handover	GatewayWorker	WorkerThree	clean	966377	-	three-process handover with delayed predecessor withdrawal and higher successor certification
 discord_gateway_handover	GatewayWorker	WorkerBootstrapEmpty	clean	862	-	lease-aware start waits for a legacy owner with an empty row
 discord_gateway_handover	GatewayWorker	WorkerBootstrapReleased	clean	862	-	lease-aware start waits for a legacy owner with a released row
 discord_gateway_handover	GatewayWorker	WorkerRollbackStopFirst	clean	264	-	the legacy replacement starts after the modern process exits
@@ -351,13 +352,13 @@ discord_gateway_handover	GatewayWorker	WorkerBugStopBeforeFence	violates:NoEarly
 discord_gateway_handover	GatewayWorker	WorkerBugDiscardStop	violates:NoUnobservedStop	423	-	guard removal: NoUnobservedStop
 discord_gateway_handover	GatewayWorker	WorkerBugRetiredReceipt	violates:NoVoluntaryDeafness	152	-	guard removal: NoVoluntaryDeafness
 discord_gateway_handover	GatewayWorker	WorkerBugReadAcquisition	violates:NoConfirmationAcrossAcquisition	2539	-	guard removal: NoConfirmationAcrossAcquisition
-discord_gateway_handover	GatewayWorker	WorkerBugWithdrawalOrder	violates:HigherCertificationSurvivesWithdrawal	116545	-	guard removal: HigherCertificationSurvivesWithdrawal
-discord_gateway_handover	GatewayWorker	WorkerBugGrantOrder	violates:HigherCertificationSurvivesGrant	314	-	guard removal: HigherCertificationSurvivesGrant
+discord_gateway_handover	GatewayWorker	WorkerBugWithdrawalOrder	violates:HigherCertificationSurvivesWithdrawal	37103	-	guard removal: HigherCertificationSurvivesWithdrawal
+discord_gateway_handover	GatewayWorker	WorkerBugGrantOrder	violates:HigherCertificationSurvivesGrant	106	-	guard removal: HigherCertificationSurvivesGrant
 discord_gateway_handover	GatewayWorker	WorkerBugOrdinaryDependency	violates:OrdinaryProgressIndependent	141	-	guard removal: OrdinaryProgressIndependent
 discord_gateway_handover	GatewayWorker	WorkerWitnessStartup	violates:NoRunningBeforeConnect	744	-	reachable history: NoRunningBeforeConnect
 discord_gateway_handover	GatewayWorker	WorkerWitnessLaunchFailure	violates:NoConnectAfterLaunchFailure	906	-	reachable history: NoConnectAfterLaunchFailure
 discord_gateway_handover	GatewayWorker	WorkerWitnessDrainReceipt	violates:NoReceiptDuringDrain	24	-	reachable history: NoReceiptDuringDrain
-discord_gateway_handover	GatewayWorker	WorkerWitnessLateExit	violates:NoOldThreadAtNewConnect	2024	-	reachable history: NoOldThreadAtNewConnect
+discord_gateway_handover	GatewayWorker	WorkerWitnessLateExit	violates:NoOldThreadAtNewConnect	86	-	reachable history: NoOldThreadAtNewConnect
 discord_gateway_handover	GatewayWorker	WorkerWitnessConnectFailure	violates:NoRetiredFailedConnect	1127	-	reachable history: NoRetiredFailedConnect
 discord_gateway_handover	GatewayWorker	WorkerWitnessReacquisition	violates:NoAcquisitionAdvanceBeforeRecovery	45	-	reachable history: NoAcquisitionAdvanceBeforeRecovery
 discord_gateway_handover	GatewayWorker	WorkerWitnessFallback	violates:NoStopAfterBulkRetirement	17	-	reachable history: NoStopAfterBulkRetirement
