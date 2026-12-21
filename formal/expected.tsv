@@ -71,18 +71,20 @@ discord_test_connections	DiscordTestConnections	DiscordTestConnectionsShared	vio
 privacy_delete	PrivacyDelete	PrivacyDeleteSafe	clean	49	-	durable local commit keeps upstream work across crashes and failures
 privacy_delete	PrivacyDelete	PrivacyDeleteUnsafe	violates:LocalDeletionTracked	2	-	old local commit loses the target immediately
 privacy_delete	PrivacyDelete	PrivacyDeleteProgress	clean	49	-	fair restarts and successful API calls eventually delete the session
-scheduler	RoutineScheduler	RoutineScheduler	clean	7204	-	claims, outcomes and grant retirement
-scheduler	RoutineScheduler	RoutineSchedulerProgress	clean	7204	-	progress under fairness
-scheduler	RoutineScheduler	InterruptedRecovery	clean	11427	-	interruption, competition and fallback
-scheduler	RoutineScheduler	InterruptedBefore	violates:MissingCompletionRecovered	450	-	missing recovery
-scheduler	RoutineScheduler	InterruptedOverwrite	violates:NoDuplicateCompletion	450	-	duplicate completion
-scheduler	RoutineScheduler	InterruptedSkip	violates:WinningSchedulePreserved	564	-	unfenced skip
-scheduler	RoutineScheduler	InterruptedFirstGrant	violates:FirstCommitRetiresGrant	82	-	first grant
-scheduler	RoutineScheduler	InterruptedRecoveryGrant	violates:SettlementRetiresGrant	618	-	recovery grant
-scheduler	RoutineScheduler	InterruptedNormalGrant	violates:NormalCommitRetiresGrant	29	-	result grant
-scheduler	RoutineScheduler	InterruptedLateOverwrite	violates:LateCancellationPreservesResult	72	-	late overwrite
-scheduler	RoutineScheduler	InterruptedLateSkip	violates:ElapsedScheduleAdvanced	245	-	late missing skip
-scheduler	RoutineScheduler	InterruptedCleanupGrant	violates:CleanupRetiresGrant	1671	-	failed independent retirement
+scheduler	RoutineScheduler	RoutineScheduler	clean	11972	-	claims, outcomes and grant retirement
+scheduler	RoutineScheduler	RoutineSchedulerProgress	clean	11972	-	progress under fairness
+scheduler	RoutineScheduler	InterruptedRecovery	clean	18465	-	interruption, competition and fallback
+scheduler	RoutineScheduler	InterruptedBefore	violates:MissingCompletionRecovered	1392	-	missing recovery
+scheduler	RoutineScheduler	InterruptedOverwrite	violates:NoDuplicateCompletion	1392	-	duplicate completion
+scheduler	RoutineScheduler	InterruptedSkip	violates:WinningSchedulePreserved	2150	-	unfenced skip
+scheduler	RoutineScheduler	InterruptedFirstGrant	violates:FirstCommitRetiresGrant	152	-	first grant
+scheduler	RoutineScheduler	InterruptedRecoveryGrant	violates:SettlementRetiresGrant	2248	-	recovery grant
+scheduler	RoutineScheduler	InterruptedNormalGrant	violates:NormalCommitRetiresGrant	31	-	result grant
+scheduler	RoutineScheduler	InterruptedLateOverwrite	violates:LateCancellationPreservesResult	110	-	late overwrite
+scheduler	RoutineScheduler	InterruptedLateSkip	violates:ElapsedScheduleAdvanced	961	-	late missing skip
+scheduler	RoutineScheduler	InterruptedCleanupGrant	violates:CleanupRetiresGrant	5082	-	failed independent retirement
+scheduler	RoutineScheduler	InterruptedNormalAdvance	violates:NormalAdvance	219	-	cancelled ordinary advance
+scheduler	RoutineScheduler	InterruptedUnstarted	violates:UnstartedCompletion	864	-	refused return
 # ---- session preparation ----
 session_preparation	SessionPreparation	SessionPreparation	clean	3532	-	per-thread advisory lock, reuse/replace/handoff safety
 session_preparation	SessionPreparation	SessionPreparationProgress	clean	3532	-	liveness: every started caller returns

@@ -7,9 +7,19 @@ A dispatched fire holds an execution grant. A committed ordinary result, interru
 recovery, slot return or fallback retires the grant in the same transaction. An acknowledged
 write and a committed write whose answer was lost have the same durable effect.
 
-A cancellation can arrive after an ordinary result committed. The result survives. Settlement
-advances elapsed occurrences while the same claim still owns its schedule. A changed owner,
-revision, claim or returned slot defeats that advance.
+An unfinished claim can receive its completion after an edit or pause. Its old content,
+error and notices remain subject to their own checks. A returned occurrence or a different
+claim cannot receive that completion.
+
+Before dispatch, an admission failure can finish the claim. Shutdown attempts to return
+an unstarted occurrence. A successful return keeps it runnable. If an edit or pause
+prevents the return, the same transaction records completion and preserves the edit.
+
+An ordinary result survives a later cancellation. The dispatcher joins bounded settlement,
+including when another shutdown arrives during the grant deletion or schedule update.
+A committing settlement advances eligible elapsed occurrences. Recovery and rejected
+interruption writes also check the captured claim before advancing. An unavailable database
+or process death can prevent settlement.
 
 A failed settlement can leave an execution grant live. A separate deletion can retire it
 without writing a completion or changing the routine. If that deletion also fails, the grant
@@ -48,18 +58,20 @@ FORMAL_CHECK_FILTER=scheduler/ TLC_JOBS=1 bash formal/check.sh
 
 | Configuration | Expected verdict | Distinct states |
 | --- | --- | ---: |
-| RoutineScheduler | clean | 7204 |
-| RoutineSchedulerProgress | clean | 7204 |
-| InterruptedRecovery | clean | 11427 |
-| InterruptedBefore | MissingCompletionRecovered | 450 |
-| InterruptedOverwrite | NoDuplicateCompletion | 450 |
-| InterruptedSkip | WinningSchedulePreserved | 564 |
-| InterruptedFirstGrant | FirstCommitRetiresGrant | 82 |
-| InterruptedRecoveryGrant | SettlementRetiresGrant | 618 |
-| InterruptedNormalGrant | NormalCommitRetiresGrant | 29 |
-| InterruptedLateOverwrite | LateCancellationPreservesResult | 72 |
-| InterruptedLateSkip | ElapsedScheduleAdvanced | 245 |
-| InterruptedCleanupGrant | CleanupRetiresGrant | 1671 |
+| RoutineScheduler | clean | 11972 |
+| RoutineSchedulerProgress | clean | 11972 |
+| InterruptedRecovery | clean | 18465 |
+| InterruptedBefore | MissingCompletionRecovered | 1392 |
+| InterruptedOverwrite | NoDuplicateCompletion | 1392 |
+| InterruptedSkip | WinningSchedulePreserved | 2150 |
+| InterruptedFirstGrant | FirstCommitRetiresGrant | 152 |
+| InterruptedRecoveryGrant | SettlementRetiresGrant | 2248 |
+| InterruptedNormalGrant | NormalCommitRetiresGrant | 31 |
+| InterruptedLateOverwrite | LateCancellationPreservesResult | 110 |
+| InterruptedLateSkip | ElapsedScheduleAdvanced | 961 |
+| InterruptedCleanupGrant | CleanupRetiresGrant | 5082 |
+| InterruptedNormalAdvance | NormalAdvance | 219 |
+| InterruptedUnstarted | UnstartedCompletion | 864 |
 
 The named invariants are the expected first violations in deliberately unsafe configurations.
 
@@ -73,3 +85,6 @@ The named invariants are the expected first violations in deliberately unsafe co
 - Suppressing settlement after a preserved success leaves an elapsed slot due.
 - After both completion writes fail, a successful grant-only transaction that omits its
   deletion leaves a live grant.
+- Cancelling ordinary settlement without joining its writer leaves an elapsed occurrence due
+  despite a committed result and an available database.
+- Treating a refused return as a successful return leaves an edited claim unfinished.
