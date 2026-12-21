@@ -1521,6 +1521,19 @@ async def recover_interrupted_completion(
     return await _record_cut(session, row, finished_at)
 
 
+def _due_during_fire(through: datetime) -> ColumnElement[bool]:
+    """A due slot other than the occurrence the current claim gave back.
+
+    A dispatcher snapshot or an older settlement can outlive a committed return.
+    Compare the stored slots in the locking query, independently of finish markers.
+    A legacy NULL claimed slot supplies no evidence of a return.
+    """
+    return and_(
+        Routine.next_fire_at <= through,
+        Routine.next_fire_at.is_distinct_from(Routine.last_fired_slot),
+    )
+
+
 async def advance_stale(
     session: AsyncSession,
     *,
@@ -1556,7 +1569,7 @@ async def advance_stale(
                         Routine.next_fire_at.is_(None),
                     ),
                 ),
-                and_(unchanged_active, Routine.next_fire_at <= now),
+                and_(unchanged_active, _due_during_fire(now)),
             ),
         )
         .order_by(
@@ -1611,7 +1624,7 @@ async def skip_slots_during_fire(
         Routine.id == routine_id,
         Routine.enabled.is_(True),
         Routine.updated_at == expected_updated_at,
-        Routine.next_fire_at <= finished_at,
+        _due_during_fire(finished_at),
     )
     if expected_claim is not None:
         slot = expected_claim.last_fired_slot
