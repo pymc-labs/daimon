@@ -645,6 +645,159 @@ async def test_unknown_retry_remains_observed_between_writer_tasks(
         observer.stop()
 
 
+WRITER_EXITS = {
+    # family: (writer task, active field, active count at the transaction exit, failure reason)
+    "raw_batch": ("discord.audience_raw_facts", "raw_active", 1, "raw_failed"),
+    "stale_mark": ("discord.audience_raw_facts", "raw_active", 2, "raw_failed"),
+    "queued_retirement": ("discord.audience_unknown", "retirement_active", 1, "retirement"),
+    "direct_no_roles": ("discord.audience_reconcile", "retirement_active", 1, "commit_uncertain"),
+    "direct_busy_fence": (
+        "discord.audience_reconcile",
+        "retirement_active",
+        1,
+        "commit_uncertain",
+    ),
+    "closure": ("discord.audience_close", "closure_active", 1, "closure"),
+}
+
+
+@pytest.mark.parametrize(
+    "family,exit",
+    [
+        (family, exit)
+        for family in WRITER_EXITS
+        for exit in ("normal", "early_return", "sql", "timeout", "cancelled", "lost_ack")
+        if exit != "early_return" or family in {"raw_batch", "closure"}
+    ],
+)
+async def test_writer_completion_covers_every_transaction_exit(pooled, monkeypatch, family, exit):
+    from daimon.core.session_fence_retry import FenceUnavailable
+
+    task_name, field, active_at_exit, reason = WRITER_EXITS[family]
+    clock, world = Clock(), World()
+    observer = ActiveHandle(OWNER, clock=ElapsedClock(), guilds=(fake.GUILD,))
+    inbox = observer.bind(asyncio.get_running_loop())
+    drain(inbox)
+    async with pooled.begin() as session:
+        await set_feature_value(
+            session,
+            tenant_id=TENANT,
+            target=FeatureTarget("workspace"),
+            key="spaces",
+            value="on",
+            set_by=None,
+            surface="chat",
+        )
+    audience = world.sync(pooled, clock, signed_observer=observer)
+    state = _watched(audience, world)
+    if not family.startswith("direct_"):
+        await audience.tick([world.guild])  # connects, publishes raw facts and keeps a basis
+        await audience.settle()
+        assert TENANT in audience._raw and TENANT in audience._stored
+    gate = _gate(world.server)  # hold any read the writer asks for
+    timeline = []
+    offer = inbox.offer
+    step = audience._step
+    entries = 0
+    injected = False
+    failure = {
+        "sql": SQLAlchemyError("transaction failed"),
+        "timeout": TimeoutError(),
+        "cancelled": asyncio.CancelledError("writer cancelled"),
+        "lost_ack": SQLAlchemyError("commit acknowledgement lost"),
+    }.get(exit)
+
+    def observe(notice):
+        accepted = offer(notice)
+        if notice.tenant_id == TENANT and asyncio.current_task().get_name() == task_name:
+            if notice.kind == "writers_changed":
+                timeline.append(("active", getattr(notice.payload, field), observer.lost_through))
+            elif notice.kind == "invalidate":
+                timeline.append(("invalidate", notice.payload, observer.lost_through))
+        return accepted
+
+    @asynccontextmanager
+    async def transaction(actual):
+        nonlocal entries, injected
+        chosen = False
+        async with step(actual) as session:
+            if exit == "early_return" and asyncio.current_task().get_name() == task_name:
+                if family == "raw_batch":
+                    audience._raw.pop(TENANT)
+                else:
+                    audience._stored[TENANT] = replace(audience._stored[TENANT])
+            yield session
+            if injected or asyncio.current_task().get_name() != task_name:
+                return
+            entries += 1
+            if family == "stale_mark" and entries == 1:
+                raise SQLAlchemyError("raw batch failed")  # the stale mark follows
+            injected = chosen = True
+            active = getattr(observer.writers[TENANT], field)
+            timeline.append(("barrier", active, observer.lost_through))
+            assert active == active_at_exit, "the writer is active through its transaction"
+            if failure is not None and exit != "lost_ack":
+                raise failure
+        if chosen and exit == "lost_ack":
+            raise failure
+
+    monkeypatch.setattr(inbox, "offer", observe)
+    monkeypatch.setattr(audience, "_step", transaction)
+    try:
+        if family in {"raw_batch", "stale_mark"}:
+            audience._queue_raw(
+                TENANT, "GUILD_MEMBER_UPDATE", {**_raw_member(fake.OUTSIDER), "nick": "example"}
+            )
+            task = audience._raw_writers[TENANT]
+        elif family == "queued_retirement":
+            audience._invalidate(TENANT, guild_id=fake.GUILD, cause="channel_changed")
+            task = audience._writers[TENANT]
+        elif family == "closure":
+            _open_room_one(world.server)
+            state.parsers["CHANNEL_UPDATE"](_raw_channel(world.server, 0))
+            task = audience._closers[TENANT]
+        else:
+            if family == "direct_no_roles":
+                async with pooled.begin() as session:
+                    await set_access_policy(session, tenant_id=TENANT, policy=TenantAccessPolicy())
+            else:
+
+                async def busy(*args, **kwargs):
+                    raise FenceUnavailable(0.0, "advisory")
+
+                monkeypatch.setattr(audience_sync, "lock_policy_writes_shared", busy)
+            gate.set()
+            audience._request(world.guild, fresh=True)
+            task = audience._slots[TENANT].task
+        (outcome,) = await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
+        if exit == "cancelled":
+            assert isinstance(outcome, asyncio.CancelledError), "the cancellation propagates"
+        else:
+            assert not isinstance(outcome, BaseException), "an expected exit is handled"
+        assert injected, "the chosen transaction exit was reached"
+        await asyncio.wait_for(_writes_done(audience), 5)  # follow-up withdrawals complete too
+        assert getattr(observer.writers[TENANT], field) == 0, "every exit completes the writer"
+        barrier = timeline.index(next(e for e in timeline if e[0] == "barrier"))
+        after = timeline[barrier + 1 :]
+        first_decrement = next(
+            i for i, e in enumerate(after) if e[0] == "active" and e[1] < active_at_exit
+        )
+        failures = [e for e in after[:first_decrement] if e == ("invalidate", reason, e[2])]
+        assert bool(failures) is (failure is not None), (
+            "a failed exit invalidates before the decrement and a clean exit does not"
+        )
+        final = max(i for i, e in enumerate(after) if e[0] == "active" and e[1] == 0)
+        losses = timeline[barrier][2] < after[final][2]
+        assert losses is (exit == "cancelled" and not family.startswith("direct_")), (
+            "only abnormal propagation from a dequeued writer records loss before completion"
+        )
+    finally:
+        gate.set()
+        await asyncio.wait_for(_writes_done(audience), 5)
+        await asyncio.wait_for(audience.settle(), 5)
+        observer.stop()
+
+
 async def test_a_reconcile_corrects_a_missed_change_and_a_missed_leave(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
