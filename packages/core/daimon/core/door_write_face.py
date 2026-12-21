@@ -316,7 +316,7 @@ def _address(value: object) -> str:
         raise ValueError
     local, host = value.split("@")
     _require(len(value) <= 254 and len(local) <= 64)
-    _require(bool(re.fullmatch(r"[a-zA-Z0-9+-]+(?:\.[a-zA-Z0-9+-]+)*", local)))
+    _require(bool(re.fullmatch(r"[a-zA-Z0-9_+-]+(?:\.[a-zA-Z0-9_+-]+)*", local)))
     labels = host.lower().split(".")
     _require(len(labels) > 1 and labels[-1].isalpha() and len(labels[-1]) >= 2)
     for label in labels:
