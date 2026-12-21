@@ -11,8 +11,61 @@ import pytest
 import uvicorn
 from daimon_harness.model_adapter import ModelAdapter
 from daimon_harness.runtime import TurnContext
-from daimon_harness.service import create_app
+from daimon_harness.service import CLEANUP_RETRY_DELAY, CLEANUP_TIMEOUT, Supervisor, create_app
 from pydantic import JsonValue
+
+
+@asynccontextmanager
+async def first_cleanup_timeout(
+    supervisor: Supervisor, turn_id: str, *, enabled: bool = True
+) -> AsyncIterator[None]:
+    """Expire one cleanup round and hold its retry until the caller is ready."""
+    if not enabled:
+        yield
+        return
+
+    real_timeout = asyncio.timeout
+    real_sleep = asyncio.sleep
+    waiting = asyncio.Event()
+    release = asyncio.Event()
+    attempts = 0
+
+    def coordinator() -> bool:
+        task = supervisor.cleanups.get(turn_id)
+        return task is not None and asyncio.current_task() is task
+
+    def timeout(delay: float | None) -> asyncio.Timeout:
+        nonlocal attempts
+        if delay == CLEANUP_TIMEOUT and coordinator():
+            attempts += 1
+            if attempts == 1:
+                return real_timeout(0)
+        return real_timeout(delay)
+
+    async def sleep(delay: float, result: object = None) -> object:
+        if delay == CLEANUP_RETRY_DELAY and coordinator():
+            assert attempts == 1, "cleanup failed again after the injected timeout"
+            waiting.set()
+            await release.wait()
+            return result
+        return await real_sleep(delay, result)
+
+    with pytest.MonkeyPatch.context() as clock:
+        clock.setattr(asyncio, "timeout", timeout)
+        clock.setattr(asyncio, "sleep", sleep)
+        try:
+            yield
+            cleanup = supervisor.cleanups[turn_id]
+            assert waiting.is_set()
+            assert not cleanup.done()
+            assert supervisor.cleanup_failures[turn_id] == 1
+            assert isinstance(supervisor.cleanup_results[turn_id].exception(), TimeoutError)
+        finally:
+            release.set()
+        # The supervisor registered its retirement callback before this
+        # waiter, and the retry was still pending when we released it.
+        await cleanup
+        assert attempts == 2
 
 
 class FakeModelAdapter:
