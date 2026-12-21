@@ -34,7 +34,7 @@ from daimon.core._models import (
     TenantGitHubRepo,
 )
 from daimon.core.errors import StoreError
-from sqlalchemy import and_, delete, or_, select, text
+from sqlalchemy import Nullable, and_, delete, or_, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -110,7 +110,7 @@ class SpaceBinding:
 async def space_bindings(session: AsyncSession, *, tenant_id: uuid.UUID) -> list[SpaceBinding]:
     """Every stored Space and its current agent claim, including retained room sets."""
     query = (
-        select(Space, SpaceAgent)
+        select(Space, Nullable(SpaceAgent))
         .outerjoin(
             SpaceAgent,
             and_(SpaceAgent.space_id == Space.id, SpaceAgent.tenant_id == tenant_id),

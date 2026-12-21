@@ -82,10 +82,14 @@ async def review_spaces(
             if agent not in door.agents:
                 lines.append(f"{prefix} agent {agent} is excluded")
                 review = True
-            if space_id is not None and (binding := rows.get(space_id)) is not None:
-                if binding.agent_name is not None and binding.agent_name != agent:
-                    lines.append(f"{prefix} agent differs from the stored claim")
-                    review = True
+            if (
+                space_id is not None
+                and (binding := rows.get(space_id)) is not None
+                and binding.agent_name is not None
+                and binding.agent_name != agent
+            ):
+                lines.append(f"{prefix} agent differs from the stored claim")
+                review = True
         for room in sorted(spec.rooms):
             lines.append(f"{prefix} room {room}")
             if space_id is None or ids.pinned.get(room) != space_id:
