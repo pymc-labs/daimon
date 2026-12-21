@@ -1491,9 +1491,7 @@ def personal_scope_covers(original: PersonalScope, current: PersonalScope) -> bo
         and old_parents.keys() == set(before.open_threads)
         and new_parents.keys() == set(after.open_threads)
         and all(
-            parent in before.rooms
-            and parent in after.rooms
-            and new_parents.get(thread) == parent
+            parent in before.rooms and parent in after.rooms and new_parents.get(thread) == parent
             for thread, parent in old_parents.items()
         )
     )

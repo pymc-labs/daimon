@@ -181,8 +181,10 @@ class LockedPersonalRead:
 
 class PersonalIdentityChanged(ExecutionRefused):
     def __init__(self, failure: PersonalKeyOwnerFailure) -> None:
+        if failure not in ("link", "membership", "suspended", "missing_tenant"):
+            raise ValueError("Unexpected personal key owner failure")
         super().__init__("changed")
-        self.failure = failure
+        self.failure: PersonalKeyOwnerFailure = failure
 
 
 def _credential_now() -> float:
