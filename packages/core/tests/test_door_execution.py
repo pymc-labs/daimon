@@ -2906,12 +2906,14 @@ def _manager_cases():
         for actor in ("owner", "nested", "child"):
             for stage in ("fresh", "broken", "closed", "thrown", "open"):
                 for op in ("enter", "check", "normal", "throw"):
-                    if stage == "fresh" and op == "enter":
-                        if target not in _INNERS or actor != "child":
-                            continue
-                    if stage == "open" and op != "enter":
-                        if actor != "child" or op != "check":
-                            continue
+                    if (
+                        stage == "fresh"
+                        and op == "enter"
+                        and (target not in _INNERS or actor != "child")
+                    ):
+                        continue
+                    if stage == "open" and op != "enter" and (actor != "child" or op != "check"):
+                        continue
                     yield target, f"{stage}-{actor}-{op}"
             if actor != "owner":
                 for stage in ("starting", "closing"):
