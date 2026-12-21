@@ -53,9 +53,20 @@ class Facts:
 
 
 @dataclass(frozen=True)
+class Quote:
+    """One bounded, direction-isolated block of literal rows, including wraps.
+
+    Render each row as inert text. Never parse markup, links, mentions or emoji.
+    If the client cannot preserve the entire block, refuse the approval.
+    """
+
+    rows: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Line:
     label: str
-    value: str
+    value: Quote | str
     when: int | None = None
     outside: bool = False
 
@@ -269,80 +280,19 @@ def _notices(action: str) -> dict[WriteProofStatus, Notice]:
 
 
 _NOTICES = {action: _notices(action) for action in _PLANS}
-_QUOTES = str.maketrans("‘’ʼ′", "''''")
 
 
-def _normal(value: str) -> str:
-    folded = unicodedata.normalize("NFKC", value).casefold().translate(_QUOTES)
-    return " ".join(folded.split()).rstrip(".!?:")
+def _quote(value: str) -> Quote:
+    return Quote(tuple(f"│ {row}" for row in value.split("\n")))
 
 
-def _impersonation() -> re.Pattern[str]:
-    refusal = Refusal()
-    lines: set[str] = {
-        *_Heading,
-        _CANCEL,
-        _OUTSIDE,
-        _UNDO,
-        _NO_SIGNATURE,
-        _REMOVE_SIGNATURE,
-        _RESTRICTION,
-        _EXPIRY,
-        refusal.title,
-        refusal.detail,
-        "Stopped.",
-        "Denied",
-        "Nothing was sent.",
-        "Stopped. Nothing was sent.",
-        "Read the full change in the attached file before approving.",
-        "There's more to this invitation.",
-        "Review all {count} shelves",
-    }
-    for delivery in (*_DELIVERY.values(), _MANY, _NOTIFY_ALL):
-        warning = _UNSEND_CHANGES if delivery == _NOTIFY_ALL else _UNSEND_INVITE
-        lines.update((delivery, warning, f"{delivery} {warning}"))
-    for action, plan in _PLANS.items():
-        lines.update((plan.question, plan.heading, plan.button))
-        for status, notice in _NOTICES[action].items():
-            whole = f"{notice.lead} {notice.detail}".strip()
-            lines.update((notice.lead, whole))
-            if status != "done":
-                lines.add(notice.detail)
-            if status in ("pending", "done"):
-                lines.add(f"{whole} {{time}}")
-    lines.add(f"{_EXPIRY} {{time}}")
-    time = (
-        r"(?:now|soon|today|tomorrow|yesterday|\d+|\d{1,2}:\d{2}(?::\d{2})?(?: ?[ap]m)?"
-        r"|in (?:an?|\d+) (?:second|minute|hour|day|week)s?)"
-    )
-    forms = {re.escape(_normal(line)) for line in lines if line}
-    pattern = "|".join(sorted(forms))
-    pattern = pattern.replace(re.escape("{duration}"), r"\d+ minutes?")
-    pattern = pattern.replace(re.escape("{count}"), r"\d+")
-    pattern = pattern.replace(re.escape("{time}"), time)
-    return re.compile(pattern + rf"|(?:.+ )?\({re.escape(_OUTSIDE)}\)")
-
-
-_IMPERSONATION = _impersonation()
-_UNSAFE = re.compile(
-    r"[\\<>@*_~|\x60\[\]\t\u2500-\u257f\u2800\u26a0\u25b6\u25bc\U0001d400-\U0001d7ff]"
-    r"|^\s*(?:#|-#|[-+]($|\s)|\d+[.)]\s)|://|//|\bxn--|\bwww\.|[⚠▶▼🔽🔻⬇]"
-    r"|:(?!\d{2}:\d{2}\b)\w+:|(?<!\S)[:;=][-^]?[()DPp/](?!\w)"
-    # Hold ambiguous host-like text. Permit initials and common plain document names.
-    r"|\w\.(?!(?:pdf|txt|xlsx?|docx?|pptx?|csv|ics|json|js|py|png|jpe?g)\b)[^\W\d_]{2,}",
-    re.IGNORECASE,
-)
-
-
-def _text(value: object, *, prose: bool = False) -> str:
+def _text(value: object, *, prose: bool = False) -> Quote:
     if not isinstance(value, str) or not value.strip():
         raise ValueError
     _require(prose or "\n" not in value)
     directions: set[str] = set()
     for line in value.split("\n"):
-        plain = _normal(line)
-        _require(line == line.strip() and not _UNSAFE.search(line))
-        _require(not _IMPERSONATION.fullmatch(plain))
+        _require("\u2800" not in line)
         marks = 0
         base = False
         for char in line:
@@ -358,7 +308,7 @@ def _text(value: object, *, prose: bool = False) -> str:
             if direction in ("R", "AL", "L"):
                 directions.add("L" if direction == "L" else "R")
     _require("R" not in directions or (prose and "L" not in directions))
-    return value
+    return _quote(value)
 
 
 def _address(value: object) -> str:
@@ -444,14 +394,15 @@ def _invite(fields: dict[str, object], facts: Facts) -> tuple[tuple[Group, ...],
     lines = [
         Line("Event", _text(fields["event"])),
         Line("", f"({duration})", _instant(fields["start"])),
-        Line("Calendar", facts.account),
+        Line("Calendar", _quote(facts.account)),
     ]
     if "location" in fields:
         lines.append(Line("Location", _text(fields["location"])))
     inside = set(facts.insiders)
 
     def people(names: tuple[str, ...], title: str) -> Group:
-        return Group(tuple(Line("", g, outside=g not in inside) for g in names), title)
+        members = tuple(Line("", _quote(g), outside=g not in inside) for g in names)
+        return Group(members, title)
 
     if facts.action == "guests":
         lines.append(Line("Event ID", _text(fields["event_id"])))
@@ -491,7 +442,7 @@ def _log(fields: dict[str, object], account: Line) -> tuple[Group, ...]:
 def _batch(fields: dict[str, object], account: Line) -> tuple[Group, ...]:
     rows = _items(fields["changes"])
     _require(bool(rows))
-    seen: set[str] = set()
+    seen: set[Quote] = set()
     aisle = Line("Aisle", _text(fields["aisle"]))
     groups = [Group((account, aisle, Line("Shelves", str(len(rows)))))]
     for item in rows:
@@ -546,7 +497,7 @@ def _inventory(action: str, fields: dict[str, object], account: Line) -> tuple[G
 
 def _settings(action: str, fields: dict[str, object], account: Line) -> tuple[Group, ...]:
     if action == "preference":
-        setting = _text(fields["setting"])
+        setting = fields["setting"]
         _require(setting in ("language", "signature"))
         before, after = fields["before"], fields["after"]
         if setting == "language":
@@ -562,7 +513,7 @@ def _settings(action: str, fields: dict[str, object], account: Line) -> tuple[Gr
         if after != "":
             new = Group((Line("", _text(after, prose=True)),), _Heading.NEW)
         return Group((account,)), old, new
-    lines = [account, Line("Incoming mail from", _address(fields["sender"]))]
+    lines = [account, Line("Incoming mail from", _quote(_address(fields["sender"])))]
     if action == "delete_filter":
         lines.append(Line("Filter to delete", _text(fields["filter"])))
         label = "Stop applying this label"
@@ -599,7 +550,7 @@ def _card(review: Review, facts: Facts, ordered: str) -> Card:
         _require(facts.notifications == () and facts.insiders == ())
     fields = _fields(review, plan, ordered)
     _require(_address(fields.pop("account")) == facts.account)
-    account = Line("Account", facts.account)
+    account = Line("Account", _quote(facts.account))
     irreversible = review.declaration.cannot_undo
     warning = _UNDO if irreversible else ""
     question, heading = plan.question, plan.heading
