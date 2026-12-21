@@ -299,6 +299,7 @@ async def installation(
         await case.switch("on")
         monkeypatch.setattr(evidence_reader, "_monotonic", clock)
         monkeypatch.setattr(evidence_store, "_monotonic", clock)
+        case.maintain_once = proof.SignedProof._maintain
         case.steps = WorkerSteps(monkeypatch, handle, proof, signal)
         handle.ownership_restored()
         inbox = handle.bind(loop)
@@ -1453,19 +1454,57 @@ async def test_unknown_positive_result_is_never_retried(installation, monkeypatc
     assert len(exit_observations) == 1, "an uncertain grant is never submitted a second time"
 
 
-async def test_lost_worker_cannot_recover_from_healthy_reports(installation, monkeypatch):
+@pytest.mark.parametrize("history", ["rejected", "maintenance", "gap"])
+async def test_lost_worker_cannot_recover_from_healthy_reports(installation, monkeypatch, history):
     case = installation
     first = await case.confirm(await case.publish(await case.take()))
     inbox = case.handle.inbox
     offer = inbox.offer
+    issued = case.handle.issued
+    rejected = []
 
     def reject_writer(notice):
-        return False if notice.kind == "writers_changed" else offer(notice)
+        if notice.kind == "writers_changed":
+            rejected.append(notice.n)
+            return history == "gap"
+        return offer(notice)
 
-    monkeypatch.setattr(inbox, "offer", reject_writer)
-    case.handle.writers_changed(TENANT, replace(case.handle.writers[TENANT], raw_version=1))
-    # A later notice exposes the missing number even if the worker ignores lost_through.
-    case.dispatch("MESSAGE_CREATE", _message(1, fake.CORE))
+    async def inspect_loss():
+        case.driver._observe_loss()
+        guild = case.driver._guilds[TENANT]
+        return case.driver._lost, guild.withdraw_through, guild.withdraw_due
+
+    async def run_on_worker(operation):
+        future = asyncio.run_coroutine_threadsafe(operation, case.steps.loop)
+        return await asyncio.wait_for(asyncio.wrap_future(future), HANG_S)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(inbox, "offer", reject_writer)
+        patch.setattr(case.steps, "wake", lambda: None)
+        case.handle.writers_changed(TENANT, replace(case.handle.writers[TENANT], raw_version=1))
+        assert rejected == [issued + 1]
+        assert case.handle.issued == issued + 1
+        if history == "gap":
+            assert case.handle.lost_through == 0 and not inbox.lost
+            case.dispatch("MESSAGE_CREATE", _message(1, fake.CORE))
+            await run_on_worker(case.driver._drain())
+            assert case.driver._lost, "the later number exposes the silently omitted writer"
+        else:
+            assert case.handle.lost_through == issued + 1, (
+                "the rejected writer records loss before any later notice"
+            )
+            if history == "maintenance":
+                assert await run_on_worker(inspect_loss()) == (True, first.certification, 0.0)
+                await run_on_worker(case.maintain_once(case.driver))
+                row = await case.evidence()
+                assert row is not None
+                assert (row.certification, row.generation, row.confirmed_at) == (
+                    first.certification,
+                    None,
+                    None,
+                ), "one maintenance opportunity withdraws the retained certification"
+                assert row.scan_started_at is None
+    case.steps.wake()
     assert (await case.withdrawn()).certification == first.certification
     requests = inbox.requested_report
     after_loss = len(case.sql)
@@ -3334,12 +3373,11 @@ async def test_ticketless_untracked_publication_does_not_expand_writer_scope(ins
     first = await _fresh(case)
     other = 4999
     tenant = tenant_of(other)
-    case.handle._offer(
-        "published",
-        other,
-        tenant,
-        worker.Publication(1, False, ROLES, None, None, None),
-    )
+    snapshot = audience_rest.GuildSnapshot(str(other), "2", {}, (), (), 0)
+    issued = case.handle.issued
+    case.handle.published(tenant, None, 1, False, ROLES, {}, snapshot)
+    assert case.handle.issued == issued + 1
+    assert case.handle.lost_through == 0
     case.handle._emit_report()
     await _settled(case)
     assert tenant not in case.driver._guilds
@@ -3367,6 +3405,267 @@ async def test_startup_mirror_overlap_misses_no_ordinary_work(installation):
     assert stored == generation, "the ordinary publication is unaffected"
     fresh = await case.confirm(await case.publish(await case.take()))
     assert fresh.generation == generation + 1, "the next ordinary read qualifies"
+
+
+async def test_real_reload_overlap_requires_a_later_ordinary_scan(production_evidence, monkeypatch):
+    from daimon.adapters.discord import member_sync
+
+    case, bot, guild, _, _, _, _, _, _ = production_evidence
+    sync = bot._audience_sync
+    entered, finish = asyncio.Event(), asyncio.Event()
+    replace_list = member_sync.members_store.replace_members
+    publications = []
+    publish = case.handle.published
+
+    async def hold(*args, **kwargs):
+        entered.set()
+        await finish.wait()
+        return await replace_list(*args, **kwargs)
+
+    def record(*args):
+        publications.append((args[2], case.handle.writers[TENANT].mirror_active))
+        return publish(*args)
+
+    monkeypatch.setattr(member_sync.members_store, "replace_members", hold)
+    monkeypatch.setattr(case.handle, "published", record)
+    monkeypatch.setattr(type(guild), "chunked", property(lambda self: True))
+    task = asyncio.create_task(bot._member_sync.reload(guild))
+    try:
+        await asyncio.wait_for(entered.wait(), HANG_S)
+        await asyncio.wait_for(sync.settle(), HANG_S)
+        assert publications == [(1, 1)], "the ordinary scan publishes during the real reload"
+        await case.steps.idle()
+        assert await case.evidence() is None
+        assert len(case.api.log) == 4
+    finally:
+        finish.set()
+        await asyncio.wait_for(task, HANG_S)
+    await case.steps.idle()
+    assert await case.evidence() is None, "completion cannot qualify the overlapping scan"
+    assert len(case.api.log) == 4
+    assert await sync.reconcile(guild)
+    assert (await case.confirm(2)).generation == 2
+    assert len(case.api.log) == 8
+
+
+async def test_raw_disabled_publication_retires_the_real_projection(production_evidence):
+    case, bot, guild, lease, readers, _, _, _, _ = production_evidence
+    sync = bot._audience_sync
+    assert await sync.reconcile(guild)
+    first = await case.confirm(1)
+    fixed = await _saved_production_proof(readers)
+    assert isinstance(await _confirm_production_proof(readers, fixed), ProofConfirmation)
+    await case.switch("off")
+    transfers = []
+    publish = case.handle.published
+
+    def record(t, ticket, generation, raw, roles, rooms, snapshot):
+        transfers.append((t, generation, raw))
+        return publish(t, ticket, generation, raw, roles, rooms, snapshot)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(case.handle, "published", record)
+        assert await sync.reconcile(guild)
+    assert transfers == [(TENANT, 2, False)], "the real disabled scan supersedes the old one"
+    async with case.sessions() as session:
+        state = (
+            await session.execute(
+                text("SELECT generation, complete FROM discord_audience_state WHERE tenant_id=:t"),
+                {"t": TENANT},
+            )
+        ).one()
+    assert tuple(state) == (2, True)
+    await case.steps.idle()
+    assert fake.GUILD not in case.driver._projections
+    row = await case.evidence()
+    assert row.certification == first.certification and row.confirmed_at is None
+    assert lease.held
+    assert await _confirm_production_proof(readers, fixed) is ProofReadRefusal.REPLACED
+
+
+async def test_actual_raw_writer_blocks_worker_maintenance(production_evidence, monkeypatch):
+    from daimon.adapters.discord import audience_sync
+
+    from .test_audience_sync import _raw_member
+
+    case, bot, guild, _, _, _, _, _, _ = production_evidence
+    sync = bot._audience_sync
+    assert await sync.reconcile(guild)
+    first = await case.confirm(1)
+    entered, finish = asyncio.Event(), asyncio.Event()
+    put = audience_sync.raw_store.put_members
+
+    async def hold(*args, **kwargs):
+        entered.set()
+        await finish.wait()
+        return await put(*args, **kwargs)
+
+    monkeypatch.setattr(audience_sync.raw_store, "put_members", hold)
+    before = case.handle.writers[TENANT].raw_version
+    sync._queue_raw(TENANT, "GUILD_MEMBER_UPDATE", _raw_member(fake.OUTSIDER))
+    task = sync._raw_writers[TENANT]
+    try:
+        await asyncio.wait_for(entered.wait(), HANG_S)
+        await case.steps.idle()
+        state = case.driver._guilds[TENANT]
+        assert state.writers.raw_active == 1 and not state.writers.raw_due
+        assert state.writers.raw_version > before and not state.quiet
+        await case.step_to(5)
+        assert (await case.evidence()).confirmed_at == first.confirmed_at
+    finally:
+        finish.set()
+        await asyncio.wait_for(task, HANG_S)
+    await case.steps.idle()
+    assert case.handle.writers[TENANT].raw_active == 0
+    assert case.handle.writers[TENANT].raw_version >= before + 3
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+async def test_socket_receipt_precedes_real_raw_and_member_work(
+    production_evidence, monkeypatch, allowed
+):
+    case, bot, guild, _, _, _, role, tasks, _ = production_evidence
+    sync = bot._audience_sync
+    monkeypatch.setattr(bot, "_allows_guild", lambda guild_id: allowed)
+    case.handle._emit_report()
+    await case.steps.idle()
+    order = []
+    frame = case.handle.frame
+    raw = sync.gateway_event
+    member = bot._member_sync.admins_changed
+    parser = bot.ws._discord_parsers["GUILD_ROLE_UPDATE"]
+    before = len(tasks)
+
+    def receipt(data):
+        order.append("receipt")
+        return frame(data)
+
+    def parse(data):
+        order.append("parser")
+        return parser(data)
+
+    def event(*args):
+        order.append("raw")
+        return raw(*args)
+
+    async def admins(*args):
+        order.append("member")
+        return await member(*args)
+
+    monkeypatch.setattr(case.handle, "frame", receipt)
+    monkeypatch.setitem(bot.ws._discord_parsers, "GUILD_ROLE_UPDATE", parse)
+    monkeypatch.setattr(sync, "gateway_event", event)
+    monkeypatch.setattr(bot._member_sync, "admins_changed", admins)
+    bits = fake.VIEW_BIT | fake.READ_BIT | 32
+    message = {
+        "op": 0,
+        "t": "GUILD_ROLE_UPDATE",
+        "s": 2,
+        "d": {"guild_id": str(guild.id), "role": role(fake.CORE, bits)},
+    }
+    await bot.ws.received_message(json.dumps(message))
+    await asyncio.wait_for(asyncio.gather(*tasks[before:]), HANG_S)
+    await asyncio.wait_for(sync.settle(), HANG_S)
+    assert order == (
+        ["receipt", "parser", "raw", "member"] if allowed else ["receipt", "parser"]
+    ), "one socket receipt precedes the admitted ordinary operations"
+    if not allowed:
+        assert guild.id not in case.handle.gateway_state.allowed_available
+        assert case.handle.take_ready_allocation(guild.id, TENANT) is None
+        assert not case.api.log
+
+
+async def test_dispatch_updates_service_before_ordinary_lifecycle_work(
+    production_evidence, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    case, bot, guild, _, _, _, _, tasks, _ = production_evidence
+    sync = bot._audience_sync
+    seen = []
+
+    async def disconnected(guilds):
+        seen.append(("disconnect", case.handle.gateway_state.connected))
+
+    async def resumed(guilds):
+        state = case.handle.gateway_state
+        seen.append(("resume", state.connected, state.hook_current, state.socket_epoch))
+
+    async def unknown(actual):
+        seen.append(("unavailable", actual.id in case.handle.gateway_state.allowed_available))
+
+    async def reload(guilds):
+        seen.append(("available", guild.id in case.handle.gateway_state.allowed_available))
+
+    monkeypatch.setattr(sync, "disconnected", disconnected)
+    monkeypatch.setattr(sync, "resumed", resumed)
+    monkeypatch.setattr(sync, "mark_unknown", unknown)
+    monkeypatch.setattr(bot._member_sync, "reload_all", reload)
+    monkeypatch.setattr(bot, "_start_audience_renewal", lambda: None)
+    monkeypatch.setattr(bot, "on_resumed", type(bot).on_resumed.__get__(bot))
+    monkeypatch.setattr(bot, "is_ready", lambda: True)
+
+    async def dispatch(name, *args):
+        before = len(tasks)
+        bot.dispatch(name, *args)
+        await asyncio.wait_for(asyncio.gather(*tasks[before:]), HANG_S)
+
+    await dispatch("disconnect")
+    assert seen == [("disconnect", False)]
+    old = case.handle.socket_epoch
+    bot.ws = await DiscordWebSocket.from_client(bot, resume=True, session="example")
+    before = len(tasks)
+    await bot.ws.received_message('{"op":0,"t":"RESUMED","s":2,"d":{}}')
+    await asyncio.wait_for(asyncio.gather(*tasks[before:]), HANG_S)
+    assert seen[-1] == ("resume", True, True, old + 1)
+    guild.unavailable = True
+    await dispatch("guild_unavailable", guild)
+    assert seen[-1] == ("unavailable", False)
+    guild.unavailable = False
+    await dispatch("guild_available", guild)
+    await asyncio.wait_for(asyncio.gather(*tuple(bot._bg_tasks)), HANG_S)
+    assert seen[-1] == ("available", True)
+    previous = list(seen)
+    monkeypatch.setattr(bot, "is_ready", lambda: False)
+    await dispatch("guild_available", guild)
+    monkeypatch.setattr(bot, "is_ready", lambda: True)
+    bot._connection._intents.members = False
+    await dispatch("guild_available", guild)
+    assert seen == previous
+    assert not case.handle.gateway_state.members_intent
+    monkeypatch.setattr(bot, "on_resumed", AsyncMock())
+
+
+async def test_member_chunk_receipt_stays_inside_the_reload(production_evidence, monkeypatch):
+    case, bot, guild, _, _, _, _, _, _ = production_evidence
+    entered, finish = asyncio.Event(), asyncio.Event()
+    recorded = []
+    frame = case.handle.frame
+
+    async def chunk(actual, **kwargs):
+        entered.set()
+        await finish.wait()
+
+    def receipt(data):
+        if json.loads(data).get("t") == "GUILD_MEMBERS_CHUNK":
+            recorded.append(case.handle.writers[TENANT].mirror_active)
+        frame(data)
+
+    monkeypatch.setattr(type(guild), "chunked", property(lambda self: False))
+    monkeypatch.setattr(type(guild), "chunk", chunk)
+    monkeypatch.setattr(case.handle, "frame", receipt)
+    task = asyncio.create_task(bot._member_sync.reload(guild))
+    try:
+        await asyncio.wait_for(entered.wait(), HANG_S)
+        data = {"guild_id": str(guild.id), "members": [], "chunk_index": 0, "chunk_count": 1}
+        await bot.ws.received_message(
+            json.dumps({"op": 0, "t": "GUILD_MEMBERS_CHUNK", "s": 2, "d": data})
+        )
+        assert recorded == [1], "the actual chunk receipt belongs to the active reload"
+    finally:
+        finish.set()
+        await asyncio.wait_for(task, HANG_S)
+        await asyncio.wait_for(bot._audience_sync.settle(), HANG_S)
 
 
 @asynccontextmanager
@@ -3985,7 +4284,17 @@ async def test_production_reader_distinguishes_owner_unlock_from_local_disposal(
                     ),
                     {"tenant": TENANT},
                 )
-                bot._retire_signed()
+                if retained:
+                    from unittest.mock import AsyncMock
+
+                    with monkeypatch.context() as closing:
+                        closing.setattr(bot, "is_closed", lambda: True)
+                        closing.setattr(bot, "close", AsyncMock(side_effect=OSError("unconfirmed")))
+                        case.finish_gateway()
+                        await asyncio.wait_for(case.launch_task, HANG_S)
+                    assert lease.held and not case.handle.stopped
+                else:
+                    bot._retire_signed()
                 assert case.handle._retired() and not case.handle.stopped
                 assert isinstance(await confirm_fixed(), ProofConfirmation)
                 with monkeypatch.context() as wrapper:
@@ -4004,6 +4313,14 @@ async def test_production_reader_distinguishes_owner_unlock_from_local_disposal(
                     fresh = await candidate(caller)
                     assert isinstance(fresh, EvidenceCandidate)
                     assert isinstance(await confirm(fresh), SignedEvidence)
+                    await barrier.commit()
+                    case.steps.wake()
+                    withdrawn = await case.withdrawn()
+                    assert withdrawn.certification == fixed.certification
+                    assert not owner.closed and not case.handle.stopped
+                    assert await confirm_fixed() is ProofReadRefusal.REPLACED
+                    assert isinstance(await confirm(saved), EvidenceRefused)
+                    assert isinstance(await candidate(caller), EvidenceRefused)
                     await owner.invalidate()
                     await real_close(owner)
                 assert await confirm_fixed() is ProofReadRefusal.OWNER

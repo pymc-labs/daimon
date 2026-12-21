@@ -107,6 +107,8 @@ async def child_result(arguments, marker, *, startup_guard):
             while raw := await reader.readline():
                 line = raw.decode(errors="replace").rstrip("\r\n")
                 lines.append(line)
+                if line.startswith("SIGNED_DEPENDENCY_FAILURE "):
+                    pytest.fail(line)
                 if marker == EXIT_READY and line.startswith(SUMMARY):
                     stage = "pytest teardown"
                 if line == marker:
@@ -441,7 +443,11 @@ async def test_binding_requires_one_accepted_finite_report(production_start, mon
         if failure not in {"false", "raise", "offer_cancelled", "zero"}:
             assert attempts == [], "a failed initial sample or inbox cannot emit a first report"
         else:
-            (first,) = attempts
+            assert attempts and (attempts[0].kind, attempts[0].n) == ("report", 4), (
+                "the first attempted offer continues the acquired prefix with a report"
+            )
+            assert len(attempts) == 1, "initialization makes exactly one offer"
+            first = attempts[0]
             assert (first.kind, first.n) == ("report", 4), "first report continues the prefix"
             assert first.payload.at == 0.0 and first.payload.verified_owner_key == OWNER
             assert first.payload.gateway == _disconnected_state()
@@ -1172,6 +1178,21 @@ async def test_stop_wins_with_full_inbox_and_stalled_cleanup(
             "worker reached the selected barrier"
         )
         if phase == "disposal":
+            assert inbox.stopped and not inbox.failed and handle.lost_through == 0
+            attempts = []
+            report = handle._report
+
+            def observe_report(request):
+                attempts.append(request)
+                return report(request)
+
+            monkeypatch.setattr(handle, "_report", observe_report)
+            callbacks = active[3]
+            (timer,) = callbacks.periodic
+            timer._callback()
+            assert attempts == [], "a stopped inbox cannot attempt periodic reporting"
+            assert handle._loop is None and handle._timer is None
+            assert callbacks.periodic == [timer]
             assert not handle.stopped and not daemon.exited, (
                 "cleanup has begun before explicit stop"
             )
@@ -1307,14 +1328,27 @@ async def test_publication_transfers_only_the_exact_reserved_scan(active, monkey
         )
 
 
-@pytest.mark.parametrize("generation,tenant", [(0, TENANT), (8, tenant_of(2))])
-async def test_invalid_ordinary_publication_loses_receipt_before_offer(active, generation, tenant):
+@pytest.mark.parametrize(
+    "generation,tenant", [(0, TENANT), (8, tenant_of(2))], ids=["generation", "tenant"]
+)
+async def test_invalid_ordinary_publication_loses_receipt_before_offer(
+    active, monkeypatch, generation, tenant
+):
     handle, inbox, *_ = active
     drain(inbox)
     previous = handle.issued
     snapshot = GuildSnapshot(str(GUILD), "2", {}, (), (), 0)
+    attempted = []
+    offer = inbox.offer
+
+    def record(notice):
+        attempted.append(notice.kind)
+        return offer(notice)
+
+    monkeypatch.setattr(inbox, "offer", record)
     handle.published(tenant, None, generation, True, ROLES, {}, snapshot)
     assert handle.lost_through == previous + 1, "invalid replacement is loss even without a ticket"
+    assert attempted == [], "invalid identity cannot reach the inbox"
     assert drain(inbox) == [], "an invalid publication never reaches the worker"
 
 
@@ -1343,6 +1377,41 @@ async def test_take_resamples_only_the_affected_interval(active, monkeypatch, ch
     assert [notice.kind for notice in drain(inbox)] == (
         ["gateway_changed", "report"] if relevant else ["gateway_changed", "report", "take"]
     ), "the state change and complete report precede the claim"
+
+
+@pytest.mark.parametrize("history", ["remove_unrelated", "cross_during_report"])
+async def test_take_checks_the_state_after_the_change_report(active, monkeypatch, history):
+    handle, inbox, *_ = active
+    original = handle.gateway_state
+    expanded = replace(original, allowed_available=frozenset({GUILD, 2}))
+    if history == "remove_unrelated":
+        handle.gateway_changed(expanded)
+    Probe().drain(inbox)
+    inbox.worker_at = 0.0
+    assert inbox.put_ready(GUILD, offered())
+    samples = []
+
+    def state():
+        samples.append(1)
+        if history == "remove_unrelated":
+            return original
+        if len(samples) == 1:
+            return expanded
+        return replace(expanded, socket_epoch=2)
+
+    monkeypatch.setattr(handle, "_sample_state", state)
+    ticket = handle.take_ready_allocation(GUILD, TENANT)
+    notices = drain(inbox)
+    if history == "remove_unrelated":
+        assert ticket is not None
+        assert [n.kind for n in notices] == ["gateway_changed", "report", "take"]
+        handle.abandon(ticket)
+    else:
+        assert len(samples) >= 2
+        assert ticket is None and TENANT not in inbox._claims, (
+            "a second relevant transition prevents the claim"
+        )
+        assert [n.kind for n in notices] == ["gateway_changed", "gateway_changed", "report"]
 
 
 @pytest.mark.parametrize(

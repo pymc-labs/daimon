@@ -438,6 +438,48 @@ def worker_events(monkeypatch):
     return events
 
 
+@pytest.mark.parametrize("outcome", ["failed_close", "open", "owner_lost"])
+async def test_unconfirmed_gateway_never_stops_the_installed_worker(
+    monkeypatch, worker_events, outcome
+):
+    lease = _fake_lease(worker_events)
+    lease.held = False
+    runtime = _runtime(lease)
+    handle = SignedGateway(WorkerConfig("", (), False, runtime.owner_key), clock=Clock())
+    handle.ownership_restored()
+    bot = make_bot(dataclasses.replace(runtime, signed_observer=handle))
+
+    async def acquire(_lost):
+        lease.held = True
+        return 0
+
+    async def connect(_token):
+        assert handle._inbox is not None and handle._inbox.started
+        if outcome == "owner_lost":
+            runtime.ownership_lost.set()
+
+    async def close():
+        assert handle._retired()
+        if outcome == "failed_close":
+            raise OSError("close unconfirmed")
+
+    lease.acquire = acquire
+    monkeypatch.setattr(bot, "start", connect)
+    monkeypatch.setattr(bot, "is_closed", lambda: outcome != "open")
+    monkeypatch.setattr(bot, "close", close)
+    try:
+        async with asyncio.timeout(5):
+            await start_when_leased(bot, "token", stop=asyncio.Event(), started=asyncio.Event())
+        lease.release.assert_not_awaited()
+        assert handle._retired() and lease.held
+        assert not handle.stopped and not handle._inbox.stopped, (
+            "unconfirmed connection cleanup leaves the installed worker receiving"
+        )
+        assert worker_events == []
+    finally:
+        handle.stop()
+
+
 @pytest.mark.parametrize("outcome", ["held_after_return", "released", "error", "cancelled"])
 async def test_release_failure_does_not_stop_observation(monkeypatch, outcome, worker_events):
     events = worker_events
@@ -975,6 +1017,9 @@ async def test_production_intent_fallback_keeps_replacement_through_commit(
         assert replacement is not original and not replacement.members
         assert handle._retired() and not handle.stopped
         assert handle._inbox is not None and not handle._inbox.stopped
+        assert bot._signed_state().members_intent is False
+        assert bot._connection._intents is original and bot.intents.members
+        assert observations == [(replacement, False, True, True, False)] * 2
         written.set()
         if fail_at in {"clear", "unknown"}:
             with pytest.raises(type(failure)) as caught:

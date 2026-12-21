@@ -569,6 +569,60 @@ async def run_case(
             actual_signed = observer.published
             ready_task = None
             main_succeeded = False
+            forbidden_start = asyncio.Event()
+            forbidden_exit = asyncio.Event()
+            ready_states = []
+            original_connected = sync.connected
+
+            def connected():
+                if isinstance(observer, SignedGateway):
+                    state = observer.gateway_state
+                    ready_states.append((state.connected, state.hook_current, state.socket_epoch))
+                return original_connected()
+
+            async def wait_for_start():
+                if mode == "starting":
+                    forbidden_start.set()
+                    await asyncio.to_thread(runner_released.wait)
+
+            async def wait_for_exit():
+                if mode == "permanent":
+                    forbidden_exit.set()
+                    await asyncio.to_thread(daemon.done.wait)
+
+            async def independent(operation, forbidden, label):
+                ordinary_task = asyncio.create_task(operation)
+                dependency = asyncio.create_task(forbidden.wait())
+                try:
+                    async with asyncio.timeout(HANG_S):
+                        done, _ = await asyncio.wait(
+                            {ordinary_task, dependency}, return_when=asyncio.FIRST_COMPLETED
+                        )
+                    if forbidden.is_set():
+                        print(f"SIGNED_DEPENDENCY_FAILURE {label}", flush=True)
+                    assert ordinary_task in done and not forbidden.is_set(), label
+                    return await ordinary_task
+                finally:
+                    dependency.cancel()
+                    if not ordinary_task.done():
+                        ordinary_task.cancel()
+                    await asyncio.wait_for(
+                        asyncio.gather(ordinary_task, dependency, return_exceptions=True), HANG_S
+                    )
+
+            async def unexpected_poll(delay):
+                raise AssertionError(f"uncontended gateway attempted a lease poll of {delay}")
+
+            from daimon.core.stores import discord_gateway_lease
+
+            monkeypatch.setattr(
+                discord_gateway_lease,
+                "asyncio",
+                SimpleNamespace(**(vars(asyncio) | {"sleep": unexpected_poll})),
+            )
+            monkeypatch.setattr(sync, "connected", connected)
+            monkeypatch.setattr(sync, "_test_wait_for_start", wait_for_start, raising=False)
+            monkeypatch.setattr(bot, "_test_wait_for_exit", wait_for_exit, raising=False)
 
             async def hold_ready_work():
                 nonlocal ready_task
@@ -740,9 +794,19 @@ async def run_case(
                     == 1
                 )
                 operation = "initial publication"
-                assert await sync.reconcile(guild), (
-                    "the ordinary transaction publishes the first scan"
-                )
+                if isinstance(observer, SignedGateway):
+                    assert ready_states == [(True, True, observer.socket_epoch)], (
+                        "the signed ready report precedes ordinary connected work"
+                    )
+                if mode == "starting":
+                    accepted = await independent(
+                        sync.reconcile(guild),
+                        forbidden_start,
+                        "ordinary publication entered the worker-start dependency",
+                    )
+                else:
+                    accepted = await sync.reconcile(guild)
+                assert accepted, "the ordinary transaction publishes the first scan"
                 await sync.settle()
                 operation = None
                 initial = None
@@ -813,6 +877,13 @@ async def run_case(
                 if phase == "classification":
                     async with asyncio.timeout(HANG_S):
                         await entered.wait()
+                    assert not daemon.inbox.lost and observer.lost_through == 0, (
+                        "the revocation reached classification before any intake loss"
+                    )
+                    charged = daemon.inbox._admitted - daemon.inbox._released
+                    retained = daemon.inbox._admitted_bytes - daemon.inbox._released_bytes
+                    assert 0 < charged <= worker.SIGNED_PENDING
+                    assert 0 < retained <= worker.SIGNED_FRAME_BYTES
                     # Only the stalled worker's backlog meets each intake limit in its own
                     # variant: the limit applies once the worker holds the revocation frame.
                     if mode == "permanent":
@@ -942,9 +1013,17 @@ async def run_case(
             monkeypatch.setattr(bot, "start", offline_start)
             try:
                 async with asyncio.timeout(SCRIPT_HANG_S):
-                    await start_when_leased(
+                    serving = start_when_leased(
                         bot, "example", stop=asyncio.Event(), started=asyncio.Event()
                     )
+                    if mode == "permanent":
+                        await independent(
+                            serving,
+                            forbidden_exit,
+                            "ordinary shutdown entered the worker-exit dependency",
+                        )
+                    else:
+                        await serving
                 if daemon is not None:
                     assert observer.stopped and observer._timer is None, (
                         "ordinary shutdown acknowledged release and requested signed stop"

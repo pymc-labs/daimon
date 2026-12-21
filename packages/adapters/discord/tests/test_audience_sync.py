@@ -219,6 +219,11 @@ async def test_a_reconcile_publishes_what_discord_says_and_a_disconnect_withdraw
             "take read parsed enter retirement T+ commit T- abandon",
             (3, False),
         ),
+        (
+            "changed_team_room",
+            "take read parsed enter retirement T+ commit T- abandon",
+            (3, False),
+        ),
         ("absent_ticket", "read enter R+ commit R- R0 ordinary", (1, True)),
         ("missing_parsed_callback", "take read enter R+ commit R- R0 abandon ordinary", (1, True)),
         ("failed_parsed_callback", "take read enter R+ commit R- R0", (1, True)),
@@ -312,6 +317,7 @@ async def test_signed_observations_cover_each_ordinary_publication_exit(
         "no_internal_roles",
         "busy_policy_fence",
         "changed_policy_roles",
+        "changed_team_room",
         "cancelled_direct_retirement_commit",
     }
     if seed:
@@ -347,6 +353,27 @@ async def test_signed_observations_cover_each_ordinary_publication_exit(
     raw_replace = audience_sync.raw_store.replace_raw_facts
     raw_published = audience._raw_published
     previous = observer.writers.get(tenant, WriterState(0, 0, 0, False, 0, 0, False, 0, False, 0))
+    before_exit = []
+    at_mark = []
+    at_uncertainty = []
+    mark = store.mark_unknown
+
+    async def observed_mark(session, **kwargs):
+        if asyncio.current_task() is attempt:
+            state = observer.writers[tenant]
+            at_mark.append((timeline.count("retirement"), state.retirement_active))
+        return await mark(session, **kwargs)
+
+    monkeypatch.setattr(store, "mark_unknown", observed_mark)
+    invalidate = observer.invalidate
+
+    def observed_invalidation(actual, reason):
+        if reason == "commit_uncertain" and asyncio.current_task() is attempt:
+            state = observer.writers[actual]
+            at_uncertainty.append((state.raw_active, state.retirement_active, tuple(timeline)))
+        invalidate(actual, reason)
+
+    monkeypatch.setattr(observer, "invalidate", observed_invalidation)
 
     def observe(notice):
         nonlocal previous
@@ -417,6 +444,7 @@ async def test_signed_observations_cover_each_ordinary_publication_exit(
             async with step(actual) as session:
                 timeline.append("enter")
                 yield session
+                before_exit.append(tuple(timeline))
                 if outcome == "cancelled_direct_retirement_commit":
                     raise cancelled
                 if outcome == "commit_failure":
@@ -447,10 +475,15 @@ async def test_signed_observations_cover_each_ordinary_publication_exit(
     async def policy_fence(*args, **kwargs):
         if outcome == "busy_policy_fence":
             raise FenceUnavailable(0.0, "advisory")
-        async with pooled.begin() as session:
-            await set_access_policy(
-                session, tenant_id=tenant, policy=TenantAccessPolicy(internal_role_ids=(ROLES[0],))
+        changed = TenantAccessPolicy(internal_role_ids=(ROLES[0],))
+        if outcome == "changed_team_room":
+            changed = TenantAccessPolicy(
+                internal_role_ids=ROLES,
+                team_role_ids=(str(fake.CORE),),
+                team_room_ids=("2",),
             )
+        async with pooled.begin() as session:
+            await set_access_policy(session, tenant_id=tenant, policy=changed)
         await real_fence(*args, **kwargs)
 
     monkeypatch.setattr(inbox, "offer", observe)
@@ -459,7 +492,7 @@ async def test_signed_observations_cover_each_ordinary_publication_exit(
     monkeypatch.setattr(audience, "_step", transaction)
     monkeypatch.setattr(audience_sync.raw_store, "replace_raw_facts", replace_raw)
     monkeypatch.setattr(audience, "_raw_published", prune)
-    if outcome in {"busy_policy_fence", "changed_policy_roles"}:
+    if outcome in {"busy_policy_fence", "changed_policy_roles", "changed_team_room"}:
         real_fence = audience_sync.lock_policy_writes_shared
         monkeypatch.setattr(audience_sync, "lock_policy_writes_shared", policy_fence)
     if outcome == "failed_parsed_callback":
@@ -493,6 +526,41 @@ async def test_signed_observations_cover_each_ordinary_publication_exit(
                 or "ordinary" in sequence
                 or outcome == "failed_parsed_callback"
             ), "the signed path does not choose the ordinary return"
+
+        if outcome in {"busy_policy_fence", "changed_policy_roles", "changed_team_room"}:
+            assert at_mark == [(1, 1)], "retirement invalidation and activity precede mark_unknown"
+        if outcome == "raw_success":
+            assert before_exit == [("take", "read", "parsed", "enter", "R+")], (
+                "the publication has not escaped before transaction acknowledgement"
+            )
+        if outcome == "post_commit_crossing":
+            assert "published" not in timeline and "ordinary" not in timeline, (
+                "a crossed committed generation never transfers"
+            )
+        if outcome == "raw_commit_error":
+            assert at_uncertainty == [
+                (1, 0, ("take", "read", "parsed", "enter", "R+", "commit"))
+            ], "raw activity remains live at commit uncertainty"
+        if outcome == "cancelled_direct_retirement_commit":
+            assert at_uncertainty == [
+                (0, 1, ("take", "read", "parsed", "enter", "retirement", "T+", "rollback"))
+            ], "direct retirement remains active at commit uncertainty"
+        if outcome == "raw_success":
+            transfers = [
+                n.payload for n, accepted in notifications if accepted and n.kind == "published"
+            ]
+            assert len(transfers) == 1
+            publication = transfers[0]
+            assert publication.raw and publication.rooms is not None
+            expected_rows = rows_of(publication.rooms)
+            async with pooled() as session:
+                committed_rows = await store.read_channel_rows(
+                    session,
+                    tenant_id=tenant,
+                    channel_ids=set(publication.rooms),
+                    now=clock.now,
+                )
+            assert committed_rows == expected_rows, "the notice carries the committed room inputs"
 
         assert timeline == sequence.split(), (
             "publication keeps the exact observation and commit order"
@@ -796,6 +864,377 @@ async def test_writer_completion_covers_every_transaction_exit(pooled, monkeypat
         await asyncio.wait_for(_writes_done(audience), 5)
         await asyncio.wait_for(audience.settle(), 5)
         observer.stop()
+
+
+@pytest.mark.parametrize("family", ["raw", "closure"])
+@pytest.mark.parametrize("failure", ["normal", "cancelled", "unexpected"])
+@pytest.mark.parametrize("again", [False, True])
+async def test_dequeued_writer_owns_its_outcome(pooled, monkeypatch, family, failure, again):
+    clock, world = Clock(), World()
+    observer = ActiveHandle(OWNER, clock=ElapsedClock(), guilds=(fake.GUILD,))
+    inbox = observer.bind(asyncio.get_running_loop())
+    async with pooled.begin() as session:
+        await set_feature_value(
+            session,
+            tenant_id=TENANT,
+            target=FeatureTarget("workspace"),
+            key="spaces",
+            value="on",
+            set_by=None,
+            surface="chat",
+        )
+    audience = world.sync(pooled, clock, signed_observer=observer)
+    state = _watched(audience, world)
+    gate = await _held_read(audience, world)
+    drain(inbox)
+    entered, finish = asyncio.Event(), asyncio.Event()
+    raw = family == "raw"
+    registry = audience._raw_writers if raw else audience._closers
+    reason = "raw_failed" if raw else "closure"
+    field = "raw_active" if raw else "closure_active"
+    error = RuntimeError("dequeued operation failed")
+    original = audience_sync.raw_store.put_members if raw else store.close_rooms
+    observed = []
+    completions = []
+    offer = inbox.offer
+    first = True
+
+    def record(notice):
+        if notice.kind == "invalidate":
+            observed.append(notice.payload)
+        if notice.kind == "writers_changed" and getattr(notice.payload, field) == 0:
+            completions.append(observer.lost_through)
+        return offer(notice)
+
+    async def write(*args, **kwargs):
+        nonlocal first
+        if first:
+            first = False
+            entered.set()
+            await finish.wait()
+            if failure == "unexpected":
+                raise error
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(inbox, "offer", record)
+    if raw:
+        monkeypatch.setattr(audience_sync.raw_store, "put_members", write)
+    else:
+        monkeypatch.setattr(store, "close_rooms", write)
+
+    def admit():
+        if raw:
+            audience._queue_raw(TENANT, "GUILD_MEMBER_UPDATE", _raw_member(fake.OUTSIDER))
+        else:
+            audience._closing_due.add(TENANT)
+            audience._start_closer(TENANT)
+
+    if raw:
+        admit()
+    else:
+        _open_room_one(world.server)
+        state.parsers["CHANNEL_UPDATE"](_raw_channel(world.server, 0))
+    task = registry[TENANT]
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        current = observer.writers[TENANT]
+        if raw:
+            assert not audience._raw_due.get(TENANT)
+            assert (current.raw_due, current.raw_active) == (False, 1), (
+                "a popped raw batch remains active at its first mutation"
+            )
+        else:
+            assert observed.count("closure") == 1, "closure invalidation precedes close_rooms"
+            assert (current.closure_due, current.closure_active) == (False, 1)
+        if again:
+            admit()
+            assert registry[TENANT] is task
+            current = observer.writers[TENANT]
+            if raw:
+                assert current.raw_due and current.raw_active == 1
+            else:
+                assert current.closure_due and current.closure_active == 1
+        completions.clear()
+        observed.clear()
+        before = observer.issued
+        if failure == "cancelled":
+            task.cancel()
+        else:
+            finish.set()
+        (result,) = await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
+        if failure == "normal":
+            assert result is None and observer.lost_through == 0
+        elif failure == "unexpected" and not raw:
+            assert result is None, "the ordinary closer handles a computation or SQL fault"
+            assert "closure" in observed
+        else:
+            if failure == "cancelled":
+                assert isinstance(result, asyncio.CancelledError)
+            else:
+                assert result is error
+            assert reason in observed
+            assert completions and completions[0] > before, (
+                "a dequeued failure records loss before completion despite later admissions"
+            )
+            due = bool(audience._raw_due.get(TENANT)) if raw else TENANT in audience._closing_due
+            assert due is again
+        assert TENANT not in registry
+        assert getattr(observer.writers[TENANT], field) == 0
+    finally:
+        finish.set()
+        gate.set()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
+        await asyncio.wait_for(audience.settle(), 5)
+        observer.stop()
+
+
+@pytest.mark.parametrize("failure", ["read", "unexpected"])
+async def test_raw_construction_failure_precedes_the_ordinary_response(
+    pooled, monkeypatch, failure
+):
+    clock, world = Clock(), World()
+    observer = ActiveHandle(OWNER, clock=ElapsedClock(), guilds=(fake.GUILD,))
+    inbox = observer.bind(asyncio.get_running_loop())
+    drain(inbox)
+    audience = world.sync(pooled, clock, signed_observer=observer)
+    order = []
+    offer = inbox.offer
+
+    def record(notice):
+        if notice.kind == "invalidate":
+            order.append(notice.payload)
+        return offer(notice)
+
+    def broken(*args):
+        if failure == "read":
+            raise audience_sync.ReadFailed("roles_missing")
+        raise RuntimeError("malformed change")
+
+    def ordinary(*args, **kwargs):
+        order.append("ordinary")
+
+    logger = types.SimpleNamespace(warning=ordinary, exception=ordinary)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(inbox, "offer", record)
+            patch.setattr(audience_sync, "raw_change", broken)
+            patch.setattr(audience_sync, "log", logger)
+            audience._queue_raw(TENANT, "GUILD_MEMBER_UPDATE", {})
+        assert order == ["raw_failed", "ordinary"], "raw failure precedes the ordinary response"
+        assert not audience._raw_due and not audience._raw_writers
+    finally:
+        observer.stop()
+
+
+@pytest.mark.parametrize("mark_fails", [False, True])
+async def test_raw_batch_failure_is_visible_before_each_fallback(pooled, monkeypatch, mark_fails):
+    clock, world = Clock(), World()
+    observer = ActiveHandle(OWNER, clock=ElapsedClock(), guilds=(fake.GUILD,))
+    inbox = observer.bind(asyncio.get_running_loop())
+    async with pooled.begin() as session:
+        await set_feature_value(
+            session,
+            tenant_id=TENANT,
+            target=FeatureTarget("workspace"),
+            key="spaces",
+            value="on",
+            set_by=None,
+            surface="chat",
+        )
+    audience = world.sync(pooled, clock, signed_observer=observer)
+    gate = await _held_read(audience, world)
+    drain(inbox)
+    order = []
+    offer = inbox.offer
+    stale = audience_sync.raw_store.stale_raw_facts
+    step = audience._step
+    stale_session = None
+    at_exit = []
+
+    def record(notice):
+        if notice.kind == "invalidate":
+            order.append(notice.payload)
+        return offer(notice)
+
+    async def fail(*args, **kwargs):
+        raise TimeoutError
+
+    async def mark(session, **kwargs):
+        nonlocal stale_session
+        stale_session = session
+        order.append("stale")
+        if mark_fails:
+            raise TimeoutError
+        return await stale(session, **kwargs)
+
+    @asynccontextmanager
+    async def transaction(tenant):
+        async with step(tenant) as session:
+            try:
+                yield session
+            finally:
+                if session is stale_session:
+                    at_exit.append(observer.writers[TENANT].raw_active)
+
+    monkeypatch.setattr(inbox, "offer", record)
+    monkeypatch.setattr(audience_sync.raw_store, "put_members", fail)
+    monkeypatch.setattr(audience_sync.raw_store, "stale_raw_facts", mark)
+    monkeypatch.setattr(audience, "_step", transaction)
+    try:
+        audience._queue_raw(TENANT, "GUILD_MEMBER_UPDATE", _raw_member(fake.OUTSIDER))
+        await asyncio.wait_for(audience._raw_writers[TENANT], 5)
+        assert order[:2] == ["raw_failed", "stale"], "batch failure precedes stale marking"
+        assert at_exit == [2]
+        if mark_fails:
+            assert order[2:4] == ["raw_failed", "retirement"], (
+                "stale failure precedes ordinary retirement"
+            )
+    finally:
+        gate.set()
+        await asyncio.wait_for(audience.settle(), 5)
+        observer.stop()
+
+
+async def test_failed_closure_admits_retirement_before_quiet(pooled, monkeypatch):
+    clock, world = Clock(), World()
+    observer = ActiveHandle(OWNER, clock=ElapsedClock(), guilds=(fake.GUILD,))
+    inbox = observer.bind(asyncio.get_running_loop())
+    audience = world.sync(pooled, clock, signed_observer=observer)
+    state = _watched(audience, world)
+    gate = await _held_read(audience, world)
+    drain(inbox)
+    fallback = audience._withdraw_and_read
+    overlap = []
+
+    async def fail(*args, **kwargs):
+        raise TimeoutError
+
+    def withdraw(*args, **kwargs):
+        fallback(*args, **kwargs)
+        current = observer.writers[TENANT]
+        overlap.append((current.closure_active, current.retirement_due))
+
+    monkeypatch.setattr(store, "close_rooms", fail)
+    monkeypatch.setattr(audience, "_withdraw_and_read", withdraw)
+    try:
+        _open_room_one(world.server)
+        state.parsers["CHANNEL_UPDATE"](_raw_channel(world.server, 0))
+        await asyncio.wait_for(_writes_done(audience), 5)
+        assert overlap == [(1, True)], "retirement is due before closure becomes quiet"
+        assert not (await _status(pooled, clock)).complete
+    finally:
+        gate.set()
+        await asyncio.wait_for(audience.settle(), 5)
+        observer.stop()
+    assert (await _status(pooled, clock)).complete
+
+
+@pytest.mark.parametrize("outcome", ["renewed", "refused", "replaced"])
+async def test_renewal_invalidates_only_the_current_publication(pooled, monkeypatch, outcome):
+    clock, world = Clock(), World()
+    observer = ActiveHandle(OWNER, clock=ElapsedClock(), guilds=(fake.GUILD,))
+    inbox = observer.bind(asyncio.get_running_loop())
+    audience = world.sync(pooled, clock, signed_observer=observer)
+    try:
+        assert await audience.reconcile(world.guild)
+        drain(inbox)
+        original = audience._published[TENANT]
+        renewed = store.renew_fresh_until
+
+        async def renew(*args, **kwargs):
+            if outcome == "renewed":
+                return await renewed(*args, **kwargs)
+            if outcome == "replaced":
+                audience._published[TENANT] = replace(original)
+            return False
+
+        monkeypatch.setattr(store, "renew_fresh_until", renew)
+        clock.now += timedelta(seconds=60)
+        await audience._renew_one(TENANT, original)
+        notices = drain(inbox)
+        assert [(n.kind, n.payload) for n in notices] == (
+            [("invalidate", "retirement")] if outcome == "refused" else []
+        ), "only refusal of the current generation invalidates"
+        assert (TENANT in audience._published) is (outcome != "refused")
+        if outcome == "replaced":
+            assert audience._published[TENANT] is not original
+    finally:
+        observer.stop()
+
+
+@pytest.mark.parametrize("outcome", ["partial", "before_parse", "after_parse", "expired"])
+async def test_interrupted_scan_abandons_only_its_own_ticket(pooled, monkeypatch, outcome):
+    from daimon.adapters.discord.signed_events import ScanTicket
+
+    clock, world = Clock(), World()
+    observer = ActiveHandle(OWNER, clock=ElapsedClock(), guilds=(fake.GUILD,))
+    client, _, _ = await connect(observer, bot_user_id=str(fake.BOT))
+    observer.ownership_restored()
+    inbox = observer.bind(asyncio.get_running_loop())
+    Probe().drain(inbox)
+    inbox.worker_at = 0.0
+    ready = ReadyAllocation(TENANT, 1, START, 1, observer.socket_epoch, OWNER, str(fake.BOT))
+    other = replace(ready, t=tenant_of(fake.GUILD + 1))
+    held = ScanTicket(99, fake.GUILD + 1, other.t, other)
+    assert inbox.reserve_scan(held)
+    assert inbox.put_ready(fake.GUILD, Offered(ready, 0.0))
+    audience = world.sync(pooled, clock, signed_observer=observer, reader={"attempts": 2})
+    entered, finish = asyncio.Event(), asyncio.Event()
+    read = audience._reader.read
+
+    async def hold(*args, **kwargs):
+        if outcome == "before_parse":
+            entered.set()
+            await finish.wait()
+        snapshot = await read(*args, **kwargs)
+        if outcome == "after_parse":
+            entered.set()
+            await finish.wait()
+        if outcome == "expired":
+            clock.now += timedelta(seconds=601)
+        return snapshot
+
+    if outcome == "partial":
+        world.server.members += [fake.rest_member(1000 + n, fake.CORE) for n in range(1000)]
+
+        async def fail_page(request):
+            return httpx.Response(503) if request.url.params["after"] != "0" else None
+
+        world.server.hooks["members"] = fail_page
+
+    monkeypatch.setattr(audience._reader, "read", hold)
+    audience.request_reconcile(world.guild)
+    task = audience._slots[TENANT].task
+    assert task is not None
+    try:
+        if outcome in {"before_parse", "after_parse"}:
+            await asyncio.wait_for(entered.wait(), 5)
+            assert (TENANT in inbox._reservations) is (outcome == "after_parse")
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+        else:
+            await asyncio.wait_for(task, 5)
+        notices = drain(inbox)
+        expected = ["take"]
+        if outcome in {"after_parse", "expired"}:
+            expected.append("parsed")
+        assert [n.kind for n in notices] == [*expected, "abandon"], (
+            "the interrupted read abandons exactly once without a publication or retirement"
+        )
+        assert notices[-1].payload is notices[0].payload.ticket
+        assert not observer._reads
+        assert set(inbox._reservations) == {other.t}
+        assert inbox._reservations[other.t].ticket is held
+        assert await _status(pooled, clock) is None
+    finally:
+        finish.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
+        inbox.release_scan(held)
+        observer.stop()
+        await client.close()
 
 
 async def test_a_reconcile_corrects_a_missed_change_and_a_missed_leave(

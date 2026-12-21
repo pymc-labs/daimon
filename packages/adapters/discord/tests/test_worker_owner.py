@@ -570,6 +570,21 @@ async def test_runtime_ends_scheduling_without_stopping_uncertain_worker(
         ),
     )
     observer = None
+    before_entry_retirement = []
+    retire = entry._retire_signed
+    disposed = []
+    dispose = AsyncEngine.dispose
+
+    def record_retirement(bot):
+        before_entry_retirement.append(bot.runtime.signed_observer._retired())
+        retire(bot)
+
+    async def record_disposal(engine, *args, **kwargs):
+        disposed.append((engine, observer._loop, observer._timer))
+        return await dispose(engine, *args, **kwargs)
+
+    monkeypatch.setattr(entry, "_retire_signed", record_retirement)
+    monkeypatch.setattr(AsyncEngine, "dispose", record_disposal)
     try:
         async with runtime_module.build_runtime(worker_settings) as runtime:
             lease, observer = runtime.gateway_lease, runtime.signed_observer
@@ -578,6 +593,22 @@ async def test_runtime_ends_scheduling_without_stopping_uncertain_worker(
             bot = make_bot(runtime)
             observer.start(state=bot._signed_state)
             assert observer._inbox.started and observer._timer is not None, "teardown starts live"
+            cleanup = []
+            deps = runtime.turn_deps
+
+            def watch_provider(provider, label):
+                close = type(provider).aclose
+
+                async def observed(actual, *args, **kwargs):
+                    if actual is provider:
+                        cleanup.append((label, observer._loop, observer._timer))
+                    return await close(actual, *args, **kwargs)
+
+                monkeypatch.setattr(type(provider), "aclose", observed)
+
+            watch_provider(deps.context_providers, "context")
+            watch_provider(deps.provider_clients, "clients")
+            ordinary_engine = runtime.sessionmaker.kw["bind"]
             original_scalar = AsyncConnection.scalar
 
             async def no_restoration(connection, statement, params=None, **kwargs):
@@ -621,6 +652,13 @@ async def test_runtime_ends_scheduling_without_stopping_uncertain_worker(
         assert observer._loop is None and observer._timer is None
         assert not observer.stopped and not observer._inbox.stopped
         observer._worker.stop.assert_not_called()
+        assert before_entry_retirement == [True], (
+            "the owner guard retired before the independently scheduled entrypoint ran"
+        )
+        assert cleanup == [("context", None, None), ("clients", None, None)]
+        assert len(disposed) >= 2
+        assert disposed[-1] == (ordinary_engine, None, None)
+        assert all(loop is None and timer is None for _, loop, timer in disposed[-2:])
     finally:
         if observer is not None:
             observer.stop()

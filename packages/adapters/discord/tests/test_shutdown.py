@@ -307,9 +307,13 @@ async def test_signal_retires_before_scheduling_drain(monkeypatch, phase):
 
     def create_task(coro, **kwargs):
         if coro.__name__ == "_drain_and_close":
-            assert observer._retired() and observer._inbox.started and not observer.stopped, (
-                "signal retirement precedes task creation while receipt stays live"
-            )
+            assert (
+                observer._retired()
+                and observer._inbox.started
+                and not observer.stopped
+                and not observer._inbox.stopped
+                and "stop" not in events
+            ), "signal retirement precedes task creation while receipt stays live"
             events.append("schedule drain")
         return asyncio.create_task(coro, **kwargs)
 

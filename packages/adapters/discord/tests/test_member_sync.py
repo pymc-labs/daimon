@@ -59,6 +59,93 @@ async def _rows(factory: async_sessionmaker[AsyncSession]) -> dict[str, bool]:
         return {user_id: is_admin for user_id, is_admin in rows.tuples()}
 
 
+@pytest.mark.parametrize("outcome", ["normal", "timeout", "cancelled", "archived"])
+async def test_mirror_brackets_the_real_reload_and_each_member_write(
+    db_session, db_session_factory, monkeypatch, outcome
+):
+    from daimon.core.stores.tenants import set_provision_status
+
+    audience, sync, gate = await _with_room_facts(db_session, db_session_factory)
+    tenant = tenant_of(_GUILD)
+    observer = ActiveHandle(OWNER, clock=Clock(), guilds=(_GUILD,))
+    inbox = observer.bind(asyncio.get_running_loop())
+    drain(inbox)
+    monkeypatch.setattr(sync, "_signed_observer", observer)
+    guild = _guild()
+    request = audience.request_reconcile
+    begin = db_session_factory.begin
+    boundaries = []
+    calls = []
+
+    def active():
+        return observer.writers[tenant].mirror_active
+
+    def reconcile(actual):
+        calls.append((actual, active(), [n.kind for n in drain(inbox)]))
+        request(actual)
+
+    @asynccontextmanager
+    async def transaction():
+        async with begin() as session:
+            boundaries.append(("enter", active()))
+            yield session
+            boundaries.append(("exit", active()))
+
+    factory = MagicMock()
+    factory.begin = transaction
+    monkeypatch.setattr(sync, "_sessionmaker", factory)
+    monkeypatch.setattr(audience, "request_reconcile", reconcile)
+    if outcome == "archived":
+        await set_provision_status(db_session_factory, tenant_id=tenant, archive=True)
+    if outcome in {"timeout", "cancelled"}:
+        error = TimeoutError() if outcome == "timeout" else asyncio.CancelledError()
+        guild.chunk.side_effect = error
+
+    try:
+        if outcome in {"timeout", "cancelled"}:
+            with pytest.raises(type(error)) as caught:
+                await sync.reload(guild)
+            assert caught.value is error
+        else:
+            await sync.reload(guild)
+        assert calls == [(guild, 1, ["mirror_started"])], (
+            "reload entry precedes the actual reconcile request"
+        )
+        notices = drain(inbox)
+        ok = outcome == "normal"
+        assert [n.kind for n in notices] == ["mirror_finished"] + ([] if ok else ["invalidate"])
+        finished = notices[0].payload
+        assert (finished.state.mirror_active, finished.ok, finished.is_reload) == (0, ok, True)
+        if not ok:
+            assert notices[1].payload == "mirror_failed"
+        assert boundaries == (
+            [] if outcome in {"timeout", "cancelled"} else [("enter", 1), ("exit", 1)]
+        )
+        if not ok:
+            return
+
+        for operation, args in (
+            (sync.joined, (_member(guild, 55),)),
+            (sync.admins_changed, (guild, [guild.members[2]])),
+            (sync.left, (_GUILD, 55)),
+            (sync.removed, (_GUILD,)),
+        ):
+            boundaries.clear()
+            await operation(*args)
+            assert boundaries == [("enter", 1), ("exit", 1)]
+            pair = drain(inbox)
+            assert [n.kind for n in pair] == ["mirror_started", "mirror_finished"]
+            assert all(n.tenant_id == tenant for n in pair)
+            assert pair[0].payload.mirror_active == 1
+            assert pair[1].payload.state.mirror_active == 0
+            assert pair[1].payload.ok and not pair[1].payload.is_reload
+        assert observer.lost_through == 0
+    finally:
+        gate.set()
+        await asyncio.wait_for(audience.settle(), 5)
+        observer.stop()
+
+
 async def test_the_list_follows_reload_and_events(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:

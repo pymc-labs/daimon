@@ -317,7 +317,29 @@ async def test_a_change_applied_while_a_read_runs_outlives_that_reads_publish(
     older end. The writer commits the new end first; the publish's whole set states the old
     one, and the room rule cannot tell (timed out either way), so the read stands. The
     publish applies the change again on top of its set: the newest end stays."""
+    from .signed_support import OWNER, ActiveHandle, Clock, Probe, connect, drain
+
     audience, world, clock = await _published(pooled, spaces="shadow")
+    observer = ActiveHandle(OWNER, clock=Clock(), guilds=(fake.GUILD,))
+    client, _, _ = await connect(observer, bot_user_id=str(fake.BOT))
+    observer.ownership_restored()
+    inbox = observer.bind(asyncio.get_running_loop())
+    Probe().drain(inbox)
+    inbox.worker_at = 0.0
+    ready = sync.ReadyAllocation(
+        TENANT, 1, sync.START, 1, observer.socket_epoch, OWNER, str(fake.BOT)
+    )
+    assert inbox.put_ready(fake.GUILD, sync.Offered(ready, 0.0))
+    audience._signed_observer = observer
+    original_read = audience._reader.read
+    snapshots = []
+
+    async def read(*args, **kwargs):
+        result = await original_read(*args, **kwargs)
+        snapshots.append(result)
+        return result
+
+    audience._reader.read = read
     later = "2026-05-03T00:00:00+00:00"
     entered = asyncio.Event()
     gate = sync._gate(world.server, entered=entered)
@@ -343,6 +365,24 @@ async def test_a_change_applied_while_a_read_runs_outlives_that_reads_publish(
     member = _member(raw, 20)
     assert member is not None and member.timed_out_until == datetime.fromisoformat(later)
     assert raw.usable(clock.now)
+    try:
+        notices = drain(inbox)
+        publications = [n.payload for n in notices if n.kind == "published"]
+        assert len(publications) == 1
+        publication = publications[0]
+        assert publication.generation == raw.generation and publication.raw
+        assert publication.parsed.snapshot is snapshots[0]
+        assert publication.ticket is not None
+        changes = [n.payload for n in notices if n.kind == "writers_changed"]
+        versions = [state.raw_version for state in changes]
+        assert versions == sorted(set(versions))
+        assert any(state.raw_active and not state.raw_due for state in changes)
+        assert not changes[-1].raw_active and not changes[-1].raw_due
+        assert notices[-1].kind == "published", "replay and pruning precede publication"
+        inbox.release_scan(publication.ticket)
+    finally:
+        observer.stop()
+        await client.close()
 
 
 async def test_a_switch_turned_off_stops_the_writes_at_the_next_publish(

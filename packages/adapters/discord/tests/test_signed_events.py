@@ -124,6 +124,21 @@ async def test_first_socket_receipt_precedes_sdk_decode_and_parser(monkeypatch, 
     assert order == [("receipt", HELLO), ("receive", HELLO), ("decode", HELLO)], (
         "the replacement socket is observed before the client assigns it"
     )
+    assert signed_events._socket_provenance.get() is None
+    original = discord.utils._from_json
+    for error in (RuntimeError("decode failure"), asyncio.CancelledError()):
+
+        def fail(data, failure=error):
+            assert signed_events._socket_provenance.get() is not None
+            raise failure
+
+        with monkeypatch.context() as patch:
+            patch.setattr(discord.utils, "_from_json", fail)
+            with pytest.raises(type(error)) as caught:
+                await handle._socket.received_message(UNKNOWN)
+            assert caught.value is error
+        assert discord.utils._from_json is original
+        assert signed_events._socket_provenance.get() is None
 
 
 def _connect(monkeypatch, bot):
@@ -217,6 +232,7 @@ async def test_socket_epoch_owns_readiness(monkeypatch, release_after_resume):
         def frame(data):
             if data == HELLO:
                 observer._emit_report()
+                assert observer.take_ready_allocation(1, tenant_of(1)) is None
                 at_hello.append((bot._signed_state().connected, observer.lost_through))
             original_frame(data)
 
@@ -246,6 +262,48 @@ async def test_socket_epoch_owns_readiness(monkeypatch, release_after_resume):
         observer.stop()
         bot.ws = None
         await bot.close()
+
+
+@pytest.mark.parametrize("displaced", ["state", "receive", "message"])
+async def test_displaced_installation_cannot_bind_a_new_prefix(monkeypatch, displaced):
+    from daimon.adapters.discord.signed_gateway import SignedGateway
+    from daimon.adapters.discord.signed_worker import WorkerConfig
+
+    client = discord.Client(intents=discord.Intents.default())
+    await client._async_setup_hook()
+    _connect(monkeypatch, client)
+    observer = SignedGateway(WorkerConfig("", (), False, 7), clock=Clock())
+    install_signed_observer(client, observer)
+    ws = await DiscordWebSocket.from_client(client, initial=True)
+    client.ws = ws
+    if displaced == "state":
+        client._connection._update_references = lambda socket: None
+    elif displaced == "receive":
+        ws.log_receive = lambda data: None
+    else:
+
+        async def process(data):
+            pass
+
+        ws.received_message = process
+    calls = []
+
+    def sample():
+        calls.append(1)
+        return GatewayState(frozenset(), True, None, False, True, False, 1)
+
+    try:
+        assert not signed_hook_current(client, observer)
+        loss = observer.lost_through
+        assert loss > 0, "hook displacement records a lost prefix"
+        observer.start(state=sample)
+        assert calls == [], "a displaced installation cannot sample over loss"
+        assert observer._inbox is None and observer._timer is None and observer._worker is None
+        assert observer.lost_through == loss
+    finally:
+        observer.stop()
+        client.ws = None
+        await client.close()
 
 
 @pytest.mark.parametrize("displaced", ["receive", "message", "both"])
