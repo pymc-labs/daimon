@@ -197,19 +197,24 @@ RepairMatches(r) ==
     /\ CurrentClaim(r)
     /\ (~CheckMarkers \/ Missing(r))
 
+InFlightDue(r, t) ==
+    /\ r.next > 0
+    /\ r.next <= t
+    /\ (~FenceSkip \/ r.next # r.claimedSlot)
+
+AdvanceRow(r, t) ==
+    [r EXCEPT !.skipped = r.next, !.until = t, !.next = t + 1]
+
 SkipMatches(r, t) ==
     /\ r.enabled
     /\ r.rev = 1
-    /\ r.next > 0
-    /\ r.next <= t
+    /\ InFlightDue(r, t)
     /\ LET uncertain == h.stage = "committed" /\ h.ordinary = NoResult
        IN ~((h.requested \/ h.late \/ uncertain) /\ FenceSkip) \/
           (Moved(r) /\ Captured(r))
 
 SkipRow(r, t) ==
-    IF SkipMatches(r, t)
-    THEN [r EXCEPT !.skipped = r.next, !.until = t, !.next = t + 1]
-    ELSE r
+    IF SkipMatches(r, t) THEN AdvanceRow(r, t) ELSE r
 
 NormalExit(a, t, cancel, join) ==
     /\ h.stage = "committed"
@@ -568,7 +573,7 @@ WinningChangePreserved ==
         /\ (h.change \in {"return", "new"} => Content(db) = Content(h.before))
 
 WinningSchedulePreserved ==
-    (DurableSettlement /\ (h.requested \/ h.late) /\
+    (DurableSettlement /\ (h.requested \/ h.late \/ h.change = "return") /\
      h.change \in {"rename", "erase", "pause", "owner", "return", "new"})
         => Schedule(db) = Schedule(h.before)
 
@@ -625,7 +630,8 @@ NormalAdvance ==
     (h.normalAnswer \in {"ack", "lost"} /\
      ~h.batch /\ h.before.enabled /\ h.before.rev = 1 /\
      (h.ordinary # NoResult \/ (Moved(h.before) /\ Captured(h.before))) /\
-     h.before.next > 0 /\ h.before.next <= h.at) =>
+     h.before.next > 0 /\ h.before.next <= h.at /\
+     h.before.next # h.before.claimedSlot) =>
         /\ db.skipped = h.before.next
         /\ db.until = h.at
         /\ db.next = h.at + 1
@@ -824,4 +830,119 @@ FailureOverwriteNext ==
 
 FailureOverwriteSpec ==
     FailureStart("sent", TRUE, FALSE, 2) /\ [][FailureOverwriteNext]_vars
+
+\* A feature-read failure returns a claimed occurrence. The error write
+\* may already have committed. A later tick snapshots the active revision
+\* separately from its locking read. A return may commit between them.
+ReturnStart(saved) ==
+    /\ lockOwner = P1
+    /\ status = Pending
+    /\ claimedBy = P1
+    /\ dispatches = 0
+    /\ result = NoResult
+    /\ slot = 1
+    /\ db = [EmptyRow EXCEPT !.claim = 1, !.claimedSlot = 1, !.next = 2,
+                              !.finish = IF saved THEN 1 ELSE 0,
+                              !.marker = IF saved THEN 1 ELSE 0,
+                              !.err = IF saved THEN 2 ELSE 0]
+    /\ h = [saved |-> saved, first |-> "none", retry |-> "none",
+            snapshot |-> 0, observed |-> 0]
+
+ReturnInit == \E saved \in BOOLEAN : ReturnStart(saved)
+
+ReturnDone == h.first = "ack" \/ h.retry # "none"
+
+WasReturned ==
+    h.first \in {"ack", "lost"} \/ h.retry \in {"ack", "lost"}
+
+TryReturn(a) ==
+    /\ ~ReturnDone
+    /\ a \in Answers
+    /\ LET give == a # "down" /\ Moved(db) /\ Captured(db)
+       IN db' = IF give THEN [db EXCEPT !.next = db.claimedSlot] ELSE db
+    /\ h' = IF h.first = "none"
+            THEN [h EXCEPT !.first = a]
+            ELSE [h EXCEPT !.retry = a]
+    /\ UNCHANGED <<lockOwner, status, claimedBy, dispatches, result, slot>>
+
+SnapshotActive ==
+    /\ ~ReturnDone
+    /\ h.snapshot = 0
+    /\ h' = [h EXCEPT !.snapshot = db.rev]
+    /\ UNCHANGED <<lockOwner, status, claimedBy, dispatches, result, slot, db>>
+
+ReadActive ==
+    /\ h.snapshot # 0
+    /\ h.observed = 0
+    /\ h' = [h EXCEPT !.observed = db.next]
+    /\ db' = IF db.enabled /\ db.rev = h.snapshot /\ InFlightDue(db, 2)
+             THEN AdvanceRow(db, 2) ELSE db
+    /\ UNCHANGED <<lockOwner, status, claimedBy, dispatches, result, slot>>
+
+\* A later inactive tick claims and dispatches the returned occurrence.
+ReclaimReturned ==
+    /\ ReturnDone
+    /\ h.observed # 0
+    /\ dispatches = 0
+    /\ db.enabled
+    /\ db.next > 0
+    /\ db.next <= 2
+    /\ dispatches' = 1
+    /\ db' = [db EXCEPT !.claim = 2, !.claimedSlot = db.next,
+                          !.next = 3, !.finish = 0, !.marker = 0]
+    /\ UNCHANGED <<lockOwner, status, claimedBy, result, slot, h>>
+
+ReturnNext ==
+    \/ \E a \in Answers : TryReturn(a)
+    \/ SnapshotActive
+    \/ ReadActive
+    \/ ReclaimReturned
+    \/ /\ ReturnDone
+       /\ UNCHANGED vars
+
+ReturnSpec == ReturnInit /\ [][ReturnNext]_vars
+
+ReturnPreserved ==
+    /\ (WasReturned /\ dispatches = 0 => db.next = 1)
+    /\ db.skipped # 1
+    /\ (h.observed = 2 => db.skipped = 2 /\ db.until = 2)
+    /\ (h.observed = 1 => db.skipped = 0 /\ db.until = 0)
+    /\ (dispatches = 0 =>
+           /\ db.finish = IF h.saved THEN 1 ELSE 0
+           /\ db.marker = IF h.saved THEN 1 ELSE 0)
+    /\ (dispatches = 1 =>
+           /\ WasReturned
+           /\ db.claim = 2
+           /\ db.claimedSlot = 1
+           /\ db.next = 3
+           /\ Missing(db))
+
+\* First return rolls back, a tick snapshots the fire, the retry commits,
+\* and the tick finally reads the row.
+ReturnBeforeNext ==
+    \/ /\ h.first = "none"
+       /\ TryReturn("down")
+    \/ /\ h.first = "down"
+       /\ SnapshotActive
+    \/ /\ h.snapshot # 0
+       /\ TryReturn("ack")
+    \/ /\ ReturnDone
+       /\ ReadActive
+
+ReturnBeforeSpec ==
+    ReturnStart(FALSE) /\ [][ReturnBeforeNext]_vars
+
+\* A confirmed first write has no recovery fence. Its ordinary settlement
+\* must still exclude a returned slot.
+ConfirmedReturnNext ==
+    \/ Interrupt
+    \/ FirstWrite("ack", TRUE)
+    \/ FirstOffer
+    \/ /\ h.stage = "between"
+       /\ ChangeRow(P2, "return")
+    \/ /\ h.change = "return"
+       /\ Settle("ack", 2, TRUE, TRUE)
+
+ConfirmedReturnSpec ==
+    FailureStart("sent", TRUE, FALSE, 2) /\ [][ConfirmedReturnNext]_vars
 =============================================================================

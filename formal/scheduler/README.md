@@ -43,8 +43,15 @@ matching fallback offers a notice.
 
 The model treats each transaction as atomic. It abstracts the execution identity to one grant
 per modeled occurrence. It excludes SQL isolation, driver cancellation, expiry timing, actual
-tool calls, notice delivery, multiple simultaneous competitors and outbox leases. Ordinary
-confirmed settlement retains its existing ownership assumptions.
+tool calls, notice delivery, multiple simultaneous competitors and outbox leases.
+
+Every in-flight skip excludes a returned occurrence. Confirmed settlement otherwise retains
+its existing ownership assumptions. The focused return model separates the dispatcher's
+active snapshot from the tick's locking read. It explores a recorded or missing failure,
+first-attempt success, rollback, lost acknowledgement, one retry and a later eligible claim.
+It also requires genuine elapsed slots to advance. The inactive tick in this exploration
+represents an occurrence eligible under the catch-up policy. Expiry is covered by database
+tests.
 
 Progress assumes fair scheduling and recurring opportunities to repair a NULL schedule.
 It establishes no real-time bound.
@@ -87,6 +94,9 @@ FORMAL_CHECK_FILTER=scheduler/ TLC_JOBS=1 bash formal/check.sh
 | OrdinaryBefore | FailureCompleted | 4 |
 | OrdinarySkip | FailureSchedule | 4 |
 | OrdinaryOverwrite | NoDuplicateCompletion | 3 |
+| ReturnedRecovery | clean | 98 |
+| ReturnedBefore | ReturnPreserved | 5 |
+| ConfirmedReturnBefore | WinningSchedulePreserved | 6 |
 
 The named invariants are the expected first violations in deliberately unsafe configurations.
 
@@ -95,6 +105,8 @@ The named invariants are the expected first violations in deliberately unsafe co
 - Missing recovery leaves an interrupted claim unfinished after a successful settlement.
 - An unconfirmed admission failure can leave an edited claim unfinished after settlement.
 - An unfenced ordinary settlement can consume a returned occurrence.
+- An active snapshot taken before a successful retry can consume the returned occurrence.
+- A confirmed settlement can skip a returned occurrence even without requesting recovery.
 - Ignoring the finish markers can finish an ordinary failure twice after a lost commit answer.
 - Removing the completion guards lets recovery overwrite a committed first write.
 - Removing the recovery schedule fence consumes an elapsed slot under a changed owner.

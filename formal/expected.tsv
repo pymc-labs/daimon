@@ -89,6 +89,9 @@ scheduler	RoutineScheduler	OrdinaryRecovery	clean	4770	-	ordinary failure recove
 scheduler	RoutineScheduler	OrdinaryBefore	violates:FailureCompleted	4	-	lost failure
 scheduler	RoutineScheduler	OrdinarySkip	violates:FailureSchedule	4	-	returned slot
 scheduler	RoutineScheduler	OrdinaryOverwrite	violates:NoDuplicateCompletion	3	-	lost answer
+scheduler	RoutineScheduler	ReturnedRecovery	clean	98	-	return and active tick
+scheduler	RoutineScheduler	ReturnedBefore	violates:ReturnPreserved	5	-	stale snapshot
+scheduler	RoutineScheduler	ConfirmedReturnBefore	violates:WinningSchedulePreserved	6	-	confirmed skip
 # ---- session preparation ----
 session_preparation	SessionPreparation	SessionPreparation	clean	3532	-	per-thread advisory lock, reuse/replace/handoff safety
 session_preparation	SessionPreparation	SessionPreparationProgress	clean	3532	-	liveness: every started caller returns
