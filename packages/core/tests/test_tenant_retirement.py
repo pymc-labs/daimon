@@ -2519,9 +2519,12 @@ async def test_provider_reads_require_the_expected_retirement(
 async def test_retirement_finish_revisits_an_identity_added_after_the_last_batch(
     db_clean: None,
     db_committing_engine: AsyncEngine,
-    monkeypatch: pytest.MonkeyPatch,
     kind: str,
 ) -> None:
+    from daimon.core.config import DoorServer
+    from daimon.core.stores.tenant_erasure import RetirementNeedsPass
+    from sqlalchemy import Table
+
     sm = _erasure_sessions(db_committing_engine)
     account_id = uuid.UUID(int=1)
     async with sm.begin() as session:
@@ -2532,10 +2535,6 @@ async def test_retirement_finish_revisits_an_identity_added_after_the_last_batch
             if kind != "home_only"
             else None
         )
-    original_finish = store.finish_retirement
-    original_batch = store.purge_batch
-    first_finish = asyncio.Event()
-    release = asyncio.Event()
     expected_work = (
         erasure_work.ErasureWorkRow(
             uuid.UUID("3732b570-4f02-562a-86b0-cf1b31cef65b"),
@@ -2547,44 +2546,14 @@ async def test_retirement_finish_revisits_an_identity_added_after_the_last_batch
             "preview",
         ),
     )
-    finish_pid: int | None = None
-    finish_outcomes: list[object] = []
-    first_table = store.purge_tables()[0]
-    traversal_starts: list[object] = []
+    tables = store.purge_tables()
+    assert tables
+    batches: list[Table] = []
+    finish_outcomes: list[type[RetirementNeedsPass] | bool] = []
 
-    async def observe_batch(session: AsyncSession, **kwargs: Any) -> int | None:
-        if kwargs["table"] is first_table:
-            traversal_starts.append(first_table)
-        return await original_batch(session, **kwargs)
-
-    async def pause_before_finish(session: AsyncSession, **kwargs: Any) -> bool:
-        nonlocal finish_pid
-        if not first_finish.is_set():
-            finish_pid = await session.scalar(text("SELECT pg_backend_pid()"))
-            first_finish.set()
-            await release.wait()
-        else:
-            row = await get_tenant(session, target.id)
-            assert row is not None and row.retired_at is None
-            assert (
-                await erasure_work.for_account(session, account_id=account_id) == expected_work
-            ), "the complete second pass records receiver work before the completion mark"
-        try:
-            finished = await original_finish(session, **kwargs)
-        except Exception as error:
-            finish_outcomes.append(type(error).__name__)
-            raise
-        finish_outcomes.append(finished)
-        return finished
-
-    monkeypatch.setattr(store, "finish_retirement", pause_before_finish)
-    monkeypatch.setattr(store, "purge_batch", observe_batch)
-    async with asyncio.TaskGroup() as tasks:
-        retiring = tasks.create_task(
-            tenant_retirement.retire(sm, tenant_id=target.id, doors=(make_erasure_receiver(),))
-        )
-        async with asyncio.timeout(4):
-            await first_finish.wait()
+    async def insert_identity(session: AsyncSession) -> None:
+        finish_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+        assert finish_pid is not None
         async with sm.begin() as writer:
             assert await writer.scalar(text("SELECT pg_backend_pid()")) != finish_pid
             if kind == "home_only":
@@ -2599,14 +2568,55 @@ async def test_retirement_finish_revisits_an_identity_added_after_the_last_batch
                 )
             else:
                 await make_cli_principal(writer, tenant=target, account=parent)
-        release.set()
-    assert finish_outcomes == ["RetirementNeedsPass", True], (
+
+    class ObservedTraversal:
+        async def purge_batch(
+            self,
+            session: AsyncSession,
+            *,
+            start: store.RetirementStart,
+            table: Table,
+            limit: int,
+            doors: tuple[DoorServer, ...],
+        ) -> int | None:
+            batches.append(table)
+            return await store.purge_batch(
+                session, start=start, table=table, limit=limit, doors=doors
+            )
+
+        async def finish_retirement(
+            self, session: AsyncSession, *, start: store.RetirementStart
+        ) -> bool:
+            assert batches == tables, "finish follows a complete traversal from the first table"
+            batches.clear()
+            if not finish_outcomes:
+                # The last batch committed. Insert on another connection before
+                # finish takes the tenant lock and checks for local identities.
+                await insert_identity(session)
+            else:
+                row = await get_tenant(session, target.id)
+                assert row is not None and row.retired_at is None
+                work = await erasure_work.for_account(session, account_id=account_id)
+                assert work == expected_work, "receiver work precedes the completion mark"
+            try:
+                finished = await store.finish_retirement(session, start=start)
+            except RetirementNeedsPass:
+                finish_outcomes.append(RetirementNeedsPass)
+                raise
+            finish_outcomes.append(finished)
+            return finished
+
+    retired = await tenant_retirement.retire(
+        sm,
+        tenant_id=target.id,
+        doors=(make_erasure_receiver(),),
+        traversal=ObservedTraversal(),
+    )
+    assert finish_outcomes == [RetirementNeedsPass, True], (
         "finish refuses to mark retirement while a late local identity exists"
     )
-    assert traversal_starts == [first_table, first_table], (
-        "a late identity restarts at the first table"
-    )
-    assert retiring.result() is True
+    assert not batches
+    assert retired is True
     async with sm() as observer:
         assert await erasure_work.for_account(observer, account_id=account_id) == expected_work
         assert (await observer.get(Account, account_id) is None) is (kind == "home_only")

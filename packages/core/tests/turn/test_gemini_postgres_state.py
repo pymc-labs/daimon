@@ -17,11 +17,13 @@ from mux.contracts.resources import Artifact
 from mux.drivers.gemini.flash import FLASH_PRIMARY, FlashAttempt
 from mux.drivers.gemini.storage import ArtifactRecord
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+type PostgresState = tuple[async_sessionmaker[AsyncSession], Scope, Scope, Scope]
 
 
 @pytest.fixture
-async def postgres_state(db_committing_engine, db_clean):
+async def postgres_state(db_committing_engine: AsyncEngine, db_clean: None) -> PostgresState:
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     async with sessions.begin() as db:
         tenant = await make_tenant(db)
@@ -565,30 +567,42 @@ async def test_account_purge_previews_and_deletes_records_but_retains_financial_
 
 @pytest.mark.parametrize("refused", [False, True])
 async def test_post_dispatch_outcome_waits_past_busy_bound_without_wedging_session(
-    postgres_state, refused, monkeypatch
-):
+    postgres_state: PostgresState, refused: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    from collections.abc import Mapping
+
+    from daimon.core.session_fence_retry import FenceUnavailable
     from mux.contracts.actions import UserMessage
     from mux.contracts.events import TextPart
     from mux.contracts.extensions import ExtensionConfig
     from mux.contracts.ids import ChannelRef, ThreadRef
     from mux.contracts.resources import AgentSpec, EnvironmentSpec, SessionSpec
     from mux.drivers.gemini import GeminiManagedAgents
+    from mux.drivers.gemini.storage import session_keys
+    from mux.drivers.gemini.transport import Object
     from mux.errors import ProviderError
     from mux.state.memory import MemoryStateStore
     from mux.testing.drivers.gemini.fake import FakeTransport
+    from pydantic import JsonValue
 
     from .test_gemini_codec import interaction
 
     sessions, scope, _, _ = postgres_state
-    dispatched, release_response = asyncio.Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
+    dispatched: asyncio.Future[None] = loop.create_future()
+    retried: asyncio.Future[None] = loop.create_future()
+    release_response = asyncio.Event()
+    release_retry = asyncio.Event()
 
     class PausedResponse(FakeTransport):
-        async def create(self, request):
+        async def create(self, request: Mapping[str, JsonValue]) -> Object:
             try:
                 return await super().create(request)
             finally:
-                dispatched.set()
-                await release_response.wait()
+                if not dispatched.done():
+                    dispatched.set_result(None)
+                    await release_response.wait()
 
     transport, state = PausedResponse(), MemoryStateStore()
     storage = PostgresGeminiStorage(sessions, scope=scope, project="project")
@@ -628,24 +642,62 @@ async def test_post_dispatch_outcome_waits_past_busy_bound_without_wedging_sessi
     transport.responses.append(failure if refused else interaction("accepted"))
     message = (UserMessage(content=(TextPart(text="hello"),)),)
     task = asyncio.create_task(backend.events.send(scope, session.ref, message, key="first"))
+    real_time = loop.time
+    real_sleep = asyncio.sleep
+    offset = 0.0
+    deadline: float | None = None
+
+    def now() -> float:
+        current = real_time()
+        if asyncio.current_task(loop=loop) is task:
+            return current + offset
+        return current
+
+    async def backoff(delay: float, result: object = None) -> object:
+        nonlocal deadline, offset
+        # retry_fences sleeps inside its FenceUnavailable handler, after
+        # releasing the failed acquisition's transaction and connection.
+        busy = sys.exception()
+        if asyncio.current_task() is not task or not isinstance(busy, FenceUnavailable):
+            return await real_sleep(delay, result)
+        assert busy.reason == "row_nowait"
+        if deadline is None:
+            deadline = busy.deadline
+            offset = 2 * gemini_runtime_state.PRE_DISPATCH_BUSY_BOUND_S
+        else:
+            assert busy.deadline == deadline
+            assert deadline > loop.time()
+            retried.set_result(None)
+            await release_retry.wait()
+        return result
+
+    async def reach(signal: asyncio.Future[None]) -> None:
+        await asyncio.wait((signal, task), return_when=asyncio.FIRST_COMPLETED)
+        if task.done():
+            await task
+            pytest.fail("send completed before reaching the expected contention point")
+        assert signal.done()
+
     try:
-        await asyncio.wait_for(dispatched.wait(), 3)
-        # The POST has completed, but another session's provider I/O holds the
-        # account/project Records row while this outcome needs to be committed.
-        # Shrink the pre-dispatch busy bound and hold the row twice as long,
-        # rather than outlasting the production 5 s.
-        monkeypatch.setattr(gemini_runtime_state, "PRE_DISPATCH_BUSY_BOUND_S", 0.3)
-        async with storage.transaction() as records:
-            assert records.sessions[session.ref.id].unknown_delivery
-            release_response.set()
-            await asyncio.sleep(0.6)
-            assert not task.done()
+        await reach(dispatched)
+        with monkeypatch.context() as clock:
+            async with storage.transaction(session_keys(session.ref.id, lock=True)) as records:
+                assert records.sessions[session.ref.id].unknown_delivery
+                clock.setattr(loop, "time", now)
+                clock.setattr(asyncio, "sleep", backoff)
+                release_response.set()
+                await reach(retried)
+                assert not task.done()
+            # The competing transaction has committed and released the row.
+            release_retry.set()
+            await asyncio.wait((task,))
+
         if refused:
             with pytest.raises(ProviderError) as error:
-                await asyncio.wait_for(task, 3)
+                task.result()
             assert error.value is failure
         else:
-            receipt = await asyncio.wait_for(task, 3)
+            receipt = task.result()
             assert receipt.status == "queued"
             assert await backend.events.send(scope, session.ref, message, key="first") == receipt
         async with storage.transaction() as records:
@@ -662,6 +714,7 @@ async def test_post_dispatch_outcome_waits_past_busy_bound_without_wedging_sessi
         assert len(transport.requests) == 2
     finally:
         release_response.set()
+        release_retry.set()
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
