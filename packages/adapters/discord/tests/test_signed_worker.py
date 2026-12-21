@@ -1397,7 +1397,7 @@ async def test_take_checks_the_state_after_the_change_report(active, monkeypatch
             return original
         if len(samples) == 1:
             return expanded
-        return replace(expanded, socket_epoch=2)
+        return replace(expanded, bot_user_id="2")
 
     monkeypatch.setattr(handle, "_sample_state", state)
     ticket = handle.take_ready_allocation(GUILD, TENANT)
