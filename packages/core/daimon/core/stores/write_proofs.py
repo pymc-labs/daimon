@@ -305,6 +305,23 @@ def _linked(subject: Subject, principal: PlatformPrincipalRow, tenant: UUID) -> 
     ) == (tenant, "discord", subject.platform_user_id, subject.account_id)
 
 
+async def lock_dispatch_proof(
+    session: AsyncSession, *, tenant: UUID, run: UUID, proof: UUID
+) -> WriteProofRow | None:
+    """Hold only the selected proof for a first transport attempt."""
+    row = await session.scalar(
+        select(WriteProof)
+        .where(
+            WriteProof.tenant_id == tenant,
+            WriteProof.run_id == run,
+            WriteProof.id == proof,
+        )
+        .with_for_update(read=True)
+        .execution_options(populate_existing=True)
+    )
+    return None if row is None else WriteProofRow.model_validate(row)
+
+
 async def _lock_rows(
     session: AsyncSession,
     tenant: UUID,
