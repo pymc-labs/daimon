@@ -29,7 +29,7 @@ EmptyHistory ==
      releaseAnswer |-> "none", lockAtClaim |-> NoProcess,
      live |-> FALSE, ordinary |-> NoResult, late |-> FALSE,
      cleanupAnswer |-> "none", fallbackAnswer |-> "none",
-     normalAnswer |-> "none", normalCancelled |-> FALSE]
+     normalAnswer |-> "none", normalCancelled |-> FALSE, batch |-> FALSE]
 
 Init ==
     /\ lockOwner = NoProcess
@@ -82,9 +82,9 @@ CurrentClaim(r) ==
     /\ r.claimedSlot = 1
     /\ r.next # 1
 
-Complete(r, retire) ==
+Attempt(r, retire, lost) ==
     /\ status = Pending
-    /\ (h.stage = "sent" \/ (h.stage = "unstarted" /\ r = Error))
+    /\ (h.stage = "sent" \/ (h.stage = "unstarted" /\ r # Success))
     /\ r \in {Success, Error, NoResult}
     /\ LET saved == r # NoResult /\ CurrentClaim(db) /\ Missing(db)
            finished == [db EXCEPT !.finish = 1, !.marker = db.claim]
@@ -93,12 +93,13 @@ Complete(r, retire) ==
            row == IF saved THEN IF Captured(db) THEN content ELSE finished ELSE db
        IN /\ db' = row
           /\ h' = [h EXCEPT !.stage = "committed",
-                             !.ordinary = r,
+                             !.ordinary = IF lost THEN NoResult ELSE r,
                              !.before = row,
                              !.live = IF saved /\ retire THEN FALSE ELSE @,
                              !.writes = @ + (IF saved THEN 1 ELSE 0)]
     /\ UNCHANGED <<lockOwner, status, claimedBy, dispatches, result, slot>>
 
+Complete(r, retire) == Attempt(r, retire, FALSE)
 DispatchSuccess == Complete(Success, TRUE)
 DispatchError == Complete(Error, TRUE)
 DispatchErrorRecordLost == Complete(NoResult, TRUE)
@@ -164,21 +165,24 @@ CompetingRow(k) ==
       [] k = "mark" -> [db EXCEPT !.next = 2]
       [] OTHER -> db
 
-Compete(q, k) ==
-    /\ (h.stage = "between" \/
-        ((h.stage \in {"sent", "unstarted", "returned"} \/
-          (h.stage = "fallback" /\ h.releaseAnswer = "down")) /\
-         k \in {"rename", "pause"}))
+ChangeRow(q, k) ==
     /\ h.change = "none"
     /\ h.late => k \in {"rename", "owner", "return", "new"}
     /\ q = Other(claimedBy)
     /\ k \in Changes \ {"none"}
     /\ k = "new" => db.next = 2
-    /\ k \in {"time", "marker", "finish"} => h.first = "down"
     /\ db' = CompetingRow(k)
     /\ lockOwner' = IF k = "new" THEN q ELSE lockOwner
     /\ h' = [h EXCEPT !.change = k]
     /\ UNCHANGED <<status, claimedBy, dispatches, result, slot>>
+
+Compete(q, k) ==
+    /\ (h.stage = "between" \/
+        ((h.stage \in {"sent", "unstarted", "returned"} \/
+          (h.stage = "fallback" /\ h.releaseAnswer = "down")) /\
+         k \in {"rename", "pause"}))
+    /\ k \in {"time", "marker", "finish"} => h.first = "down"
+    /\ ChangeRow(q, k)
 
 Moved(r) ==
     /\ r.enabled
@@ -198,7 +202,9 @@ SkipMatches(r, t) ==
     /\ r.rev = 1
     /\ r.next > 0
     /\ r.next <= t
-    /\ (~((h.requested \/ h.late) /\ FenceSkip) \/ (Moved(r) /\ Captured(r)))
+    /\ LET uncertain == h.stage = "committed" /\ h.ordinary = NoResult
+       IN ~((h.requested \/ h.late \/ uncertain) /\ FenceSkip) \/
+          (Moved(r) /\ Captured(r))
 
 SkipRow(r, t) ==
     IF SkipMatches(r, t)
@@ -211,12 +217,19 @@ NormalExit(a, t, cancel, join) ==
     /\ t \in 1..3
     /\ cancel \in BOOLEAN
     /\ LET durable == a # "down" /\ (~cancel \/ join)
-       IN /\ db' = IF durable THEN SkipRow(db, t) ELSE db
+           stamp == durable /\ Repair /\ h.ordinary = NoResult /\
+                    CurrentClaim(db) /\ (~CheckMarkers \/ Missing(db))
+           finished == IF stamp
+                       THEN [db EXCEPT !.finish = t + 3, !.marker = db.claim]
+                       ELSE db
+           posted == IF h.batch THEN finished ELSE SkipRow(finished, t)
+       IN /\ db' = IF durable THEN posted ELSE db
           /\ status' = IF durable THEN Done ELSE Pending
           /\ result' = IF durable THEN h.ordinary ELSE NoResult
           /\ h' = [h EXCEPT !.stage = IF durable THEN "closed" ELSE "cleanup",
                              !.before = db, !.at = t,
                              !.normalAnswer = a, !.normalCancelled = cancel,
+                             !.writes = @ + (IF stamp THEN 1 ELSE 0),
                              !.live = IF durable THEN FALSE ELSE @]
     /\ UNCHANGED <<lockOwner, claimedBy, dispatches, slot>>
 
@@ -353,7 +366,7 @@ DispatchAny ==
     \/ SendAny
     \/ DispatchSuccess
     \/ DispatchError
-    \/ DispatchErrorRecordLost
+    \/ (h.stage = "sent" /\ DispatchErrorRecordLost)
     \/ NormalExitAny
     \/ LateCancel(TRUE)
     \/ Interrupt
@@ -483,6 +496,7 @@ TypeOK ==
     /\ h.live \in BOOLEAN
     /\ h.ordinary \in {Success, Error, NoResult}
     /\ h.late \in BOOLEAN
+    /\ h.batch \in BOOLEAN
     /\ h.normalAnswer \in Answers \cup {"none"}
     /\ h.normalCancelled \in BOOLEAN
     /\ h.fallbackAnswer \in Answers \cup {"none"}
@@ -609,7 +623,8 @@ EditedClaimCompleted ==
 
 NormalAdvance ==
     (h.normalAnswer \in {"ack", "lost"} /\
-     h.before.enabled /\ h.before.rev = 1 /\
+     ~h.batch /\ h.before.enabled /\ h.before.rev = 1 /\
+     (h.ordinary # NoResult \/ (Moved(h.before) /\ Captured(h.before))) /\
      h.before.next > 0 /\ h.before.next <= h.at) =>
         /\ db.skipped = h.before.next
         /\ db.until = h.at
@@ -712,4 +727,101 @@ CommittedFallbackEnabled ==
 
 PendingEventuallyCompletes == status = Pending ~> status = Done
 FirstOccurrenceAdvances == (slot = 1 /\ status = Done) ~> (slot = 2)
+
+\* A focused exploration of an unconfirmed ordinary failure.
+\* Start immediately after a claim, before or after dispatch. A batch
+\* configuration failure has neither an execution grant nor a schedule skip.
+FailureStart(stage, issued, batch, n) ==
+    /\ lockOwner = P1
+    /\ status = Pending
+    /\ claimedBy = P1
+    /\ dispatches = IF stage = "sent" THEN 1 ELSE 0
+    /\ result = NoResult
+    /\ slot = 1
+    /\ db = [EmptyRow EXCEPT !.claim = 1, !.claimedSlot = 1, !.next = n]
+    /\ h = [EmptyHistory EXCEPT !.stage = stage, !.live = issued,
+                                 !.batch = batch, !.lockAtClaim = P1]
+
+FailureInit ==
+    \E n \in {0, 2} :
+        \/ FailureStart("sent", TRUE, FALSE, n)
+        \/ FailureStart("unstarted", TRUE, FALSE, n)
+        \/ FailureStart("unstarted", FALSE, FALSE, n)
+        \/ FailureStart("unstarted", FALSE, TRUE, n)
+
+FailureCompete ==
+    /\ h.stage \in {"sent", "unstarted", "committed"}
+    /\ \E k \in Changes :
+           /\ (k \in {"time", "marker", "finish"} => Missing(db))
+           /\ ChangeRow(P2, k)
+
+FailureAnswerLost ==
+    /\ CurrentClaim(db)
+    /\ Missing(db)
+    /\ Attempt(Error, TRUE, TRUE)
+
+FailureNext ==
+    \/ DispatchErrorRecordLost
+    \/ FailureAnswerLost
+    \/ FailureCompete
+    \/ NormalExitAny
+    \/ CleanupAny
+    \/ /\ h.stage = "closed"
+       /\ UNCHANGED vars
+
+FailureSpec == FailureInit /\ [][FailureNext]_vars
+
+FailureCompleted ==
+    (h.normalAnswer \in {"ack", "lost"} /\ h.ordinary = NoResult) =>
+        /\ h.stage = "closed"
+        /\ ~h.live
+        /\ h.offers = 0
+        /\ Identity(db) = Identity(h.before)
+        /\ db.err = h.before.err
+        /\ db.preview = h.before.preview
+        /\ IF CurrentClaim(h.before) /\ Missing(h.before)
+           THEN /\ db.finish = h.at + 3
+                /\ db.marker = 1
+                /\ h.writes = 1
+           ELSE Content(db) = Content(h.before)
+
+FailureSchedule ==
+    (h.normalAnswer \in {"ack", "lost"} /\ h.ordinary = NoResult) =>
+        IF ~h.batch /\ Captured(h.before) /\ Moved(h.before) /\
+           h.before.next > 0 /\ h.before.next <= h.at
+        THEN /\ db.skipped = h.before.next
+             /\ db.until = h.at
+             /\ db.next = h.at + 1
+        ELSE Schedule(db) = Schedule(h.before)
+
+FailureRollback ==
+    h.normalAnswer = "down" => db = h.before
+
+\* Each unsafe witness follows a single path to its first bad state.
+FailureBeforeNext ==
+    \/ /\ h.stage = "unstarted"
+       /\ ChangeRow(P2, "rename")
+    \/ /\ h.change = "rename"
+       /\ DispatchErrorRecordLost
+    \/ NormalExit("ack", 1, FALSE, TRUE)
+
+FailureBeforeSpec ==
+    FailureStart("unstarted", TRUE, FALSE, 2) /\ [][FailureBeforeNext]_vars
+
+FailureSkipNext ==
+    \/ DispatchErrorRecordLost
+    \/ /\ h.stage = "committed"
+       /\ ChangeRow(P2, "return")
+    \/ /\ h.change = "return"
+       /\ NormalExit("ack", 1, FALSE, TRUE)
+
+FailureSkipSpec ==
+    FailureStart("sent", TRUE, FALSE, 2) /\ [][FailureSkipNext]_vars
+
+FailureOverwriteNext ==
+    \/ FailureAnswerLost
+    \/ NormalExit("ack", 1, FALSE, TRUE)
+
+FailureOverwriteSpec ==
+    FailureStart("sent", TRUE, FALSE, 2) /\ [][FailureOverwriteNext]_vars
 =============================================================================

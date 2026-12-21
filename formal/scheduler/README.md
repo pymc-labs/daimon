@@ -15,6 +15,17 @@ Before dispatch, an admission failure can finish the claim. Shutdown attempts to
 an unstarted occurrence. A successful return keeps it runnable. If an edit or pause
 prevents the return, the same transaction records completion and preserves the edit.
 
+An ordinary failure can lose its write or just its commit acknowledgement. Recovery finishes
+the same open claim without rewriting its content or offering another notice. It checks the
+captured configuration and claim before advancing elapsed slots. A configuration lookup
+failure before dispatch uses the same completion guard without advancing the schedule.
+
+The focused ordinary model starts after a claim. It covers admission with a grant, feature
+gates without a grant, a dispatched failure and a failed batch configuration check. It lets
+one competitor act before the first write or between that write and settlement. It checks
+both missing and partial finish markers, a lost commit answer, settlement rollback and
+cancellation while joining settlement. Feature-read slot returns remain a separate path.
+
 An ordinary result survives a later cancellation. The dispatcher joins bounded settlement,
 including when another shutdown arrives during the grant deletion or schedule update.
 A committing settlement advances eligible elapsed occurrences. Recovery and rejected
@@ -72,12 +83,19 @@ FORMAL_CHECK_FILTER=scheduler/ TLC_JOBS=1 bash formal/check.sh
 | InterruptedCleanupGrant | CleanupRetiresGrant | 5082 |
 | InterruptedNormalAdvance | NormalAdvance | 219 |
 | InterruptedUnstarted | UnstartedCompletion | 864 |
+| OrdinaryRecovery | clean | 4770 |
+| OrdinaryBefore | FailureCompleted | 4 |
+| OrdinarySkip | FailureSchedule | 4 |
+| OrdinaryOverwrite | NoDuplicateCompletion | 3 |
 
 The named invariants are the expected first violations in deliberately unsafe configurations.
 
 ## Counterexamples to retain
 
 - Missing recovery leaves an interrupted claim unfinished after a successful settlement.
+- An unconfirmed admission failure can leave an edited claim unfinished after settlement.
+- An unfenced ordinary settlement can consume a returned occurrence.
+- Ignoring the finish markers can finish an ordinary failure twice after a lost commit answer.
 - Removing the completion guards lets recovery overwrite a committed first write.
 - Removing the recovery schedule fence consumes an elapsed slot under a changed owner.
 - Omitting retirement from a first write, recovery or ordinary result leaves its grant live.

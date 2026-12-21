@@ -85,6 +85,10 @@ scheduler	RoutineScheduler	InterruptedLateSkip	violates:ElapsedScheduleAdvanced	
 scheduler	RoutineScheduler	InterruptedCleanupGrant	violates:CleanupRetiresGrant	5082	-	failed independent retirement
 scheduler	RoutineScheduler	InterruptedNormalAdvance	violates:NormalAdvance	219	-	cancelled ordinary advance
 scheduler	RoutineScheduler	InterruptedUnstarted	violates:UnstartedCompletion	864	-	refused return
+scheduler	RoutineScheduler	OrdinaryRecovery	clean	4770	-	ordinary failure recovery
+scheduler	RoutineScheduler	OrdinaryBefore	violates:FailureCompleted	4	-	lost failure
+scheduler	RoutineScheduler	OrdinarySkip	violates:FailureSchedule	4	-	returned slot
+scheduler	RoutineScheduler	OrdinaryOverwrite	violates:NoDuplicateCompletion	3	-	lost answer
 # ---- session preparation ----
 session_preparation	SessionPreparation	SessionPreparation	clean	3532	-	per-thread advisory lock, reuse/replace/handoff safety
 session_preparation	SessionPreparation	SessionPreparationProgress	clean	3532	-	liveness: every started caller returns
