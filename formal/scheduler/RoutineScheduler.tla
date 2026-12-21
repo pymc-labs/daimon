@@ -8,8 +8,8 @@ Processes == {P1, P2}
 Answers == {"ack", "lost", "down"}
 Changes == {"none", "rename", "erase", "pause", "owner", "return",
             "new", "time", "marker", "finish", "heal", "mark"}
-Stages == {"idle", "claimed", "sent", "revoking", "cut", "revokeFailed",
-           "grantExpired", "first", "between", "settled", "closed", "dead",
+Stages == {"idle", "claimed", "sent", "cut", "first", "between",
+           "committed", "settled", "cleanup", "closed", "dead",
            "unstarted", "returned", "fallback"}
 
 VARIABLES lockOwner, status, claimedBy, dispatches, result, slot, db, h
@@ -26,7 +26,9 @@ EmptyHistory ==
      change |-> "none", before |-> EmptyRow, at |-> 0,
      writes |-> 0, offers |-> 0, hit |-> FALSE,
      requested |-> FALSE, firstOffered |-> FALSE,
-     releaseAnswer |-> "none", lockAtClaim |-> NoProcess]
+     releaseAnswer |-> "none", lockAtClaim |-> NoProcess,
+     live |-> FALSE, ordinary |-> NoResult, late |-> FALSE,
+     cleanupAnswer |-> "none"]
 
 Init ==
     /\ lockOwner = NoProcess
@@ -69,49 +71,68 @@ Send(p) ==
     /\ claimedBy = p
     /\ lockOwner = p
     /\ dispatches' = dispatches + 1
-    /\ h' = [h EXCEPT !.stage = "sent"]
+    /\ h' = [h EXCEPT !.stage = "sent", !.live = TRUE]
     /\ UNCHANGED <<lockOwner, status, claimedBy, result, slot, db>>
 
-Complete(r) ==
+Complete(r, retire) ==
     /\ status = Pending
     /\ h.stage = "sent"
     /\ r \in {Success, Error, NoResult}
-    /\ status' = Done
-    /\ result' = r
-    /\ db' = IF r = NoResult THEN db
-             ELSE [db EXCEPT !.finish = 1, !.marker = db.claim,
-                              !.err = IF r = Error THEN 2 ELSE 0,
-                              !.preview = (r = Success)]
-    /\ h' = [h EXCEPT !.stage = "closed"]
-    /\ UNCHANGED <<lockOwner, claimedBy, dispatches, slot>>
+    /\ LET saved == r # NoResult
+           row == IF saved
+                  THEN [db EXCEPT !.finish = 1, !.marker = db.claim,
+                                   !.err = IF r = Error THEN 2 ELSE 0,
+                                   !.preview = (r = Success)]
+                  ELSE db
+       IN /\ db' = row
+          /\ h' = [h EXCEPT !.stage = "committed",
+                             !.ordinary = r,
+                             !.before = row,
+                             !.live = IF saved /\ retire THEN FALSE ELSE @,
+                             !.writes = @ + (IF saved THEN 1 ELSE 0)]
+    /\ UNCHANGED <<lockOwner, status, claimedBy, dispatches, result, slot>>
 
-DispatchSuccess == Complete(Success)
-DispatchError == Complete(Error)
-DispatchErrorRecordLost == Complete(NoResult)
-
-Interrupt ==
-    /\ status = Pending
-    /\ h.stage = "sent"
-    /\ h' = [h EXCEPT !.stage = "revoking"]
-    /\ UNCHANGED <<lockOwner, status, claimedBy, dispatches, result, slot, db>>
-
-GrantExit ==
-    /\ h.stage = "revoking"
-    /\ \E nextStage \in {"cut", "revokeFailed", "grantExpired"} :
-           h' = [h EXCEPT !.stage = nextStage]
-    /\ UNCHANGED <<lockOwner, status, claimedBy, dispatches, result, slot, db>>
+DispatchSuccess == Complete(Success, TRUE)
+DispatchError == Complete(Error, TRUE)
+DispatchErrorRecordLost == Complete(NoResult, TRUE)
 
 CutRow(r, t) ==
     [r EXCEPT !.finish = t, !.marker = r.claim, !.preview = FALSE,
               !.err = IF r.err = 0 THEN 1 ELSE r.err]
 
-FirstWrite(a) ==
-    /\ h.stage \in {"cut", "revokeFailed", "grantExpired"}
+NormalExit(a) ==
+    /\ h.stage = "committed"
     /\ a \in Answers
-    /\ h.stage = "grantExpired" => a = "down"
+    /\ status' = IF a = "down" THEN Pending ELSE Done
+    /\ result' = IF a = "down" THEN NoResult ELSE h.ordinary
+    /\ h' = [h EXCEPT !.stage = IF a = "down" THEN "cleanup" ELSE "closed",
+                       !.live = IF a = "down" THEN @ ELSE FALSE]
+    /\ UNCHANGED <<lockOwner, claimedBy, dispatches, slot, db>>
+
+LateCancel(protect) ==
+    /\ h.stage = "committed"
+    /\ h.ordinary \in {Success, Error}
+    /\ LET hit == ~protect \/ (db.finish = 0 /\ db.marker = 0)
+       IN /\ db' = IF hit THEN CutRow(db, 2) ELSE db
+          /\ h' = [h EXCEPT !.stage = "between", !.late = TRUE,
+                             !.live = FALSE,
+                             !.writes = @ + (IF hit THEN 1 ELSE 0),
+                             !.offers = @ + (IF hit THEN 1 ELSE 0)]
+    /\ UNCHANGED <<lockOwner, status, claimedBy, dispatches, result, slot>>
+
+Interrupt ==
+    /\ status = Pending
+    /\ h.stage = "sent"
+    /\ h' = [h EXCEPT !.stage = "cut"]
+    /\ UNCHANGED <<lockOwner, status, claimedBy, dispatches, result, slot, db>>
+
+FirstWrite(a, retire) ==
+    /\ h.stage = "cut"
+    /\ a \in Answers
     /\ db' = IF a = "down" THEN db ELSE CutRow(db, 1)
     /\ h' = [h EXCEPT !.stage = "first", !.first = a,
                        !.requested = (a # "ack"),
+                       !.live = IF a # "down" /\ retire THEN FALSE ELSE @,
                        !.writes = @ + (IF a = "down" THEN 0 ELSE 1)]
     /\ UNCHANGED <<lockOwner, status, claimedBy, dispatches, result, slot>>
 
@@ -143,6 +164,7 @@ CompetingRow(k) ==
 Compete(q, k) ==
     /\ h.stage = "between"
     /\ h.change = "none"
+    /\ h.late => k \in {"rename", "owner", "return", "new"}
     /\ q = Other(claimedBy)
     /\ k \in Changes \ {"none"}
     /\ k = "new" => db.next = 2
@@ -174,40 +196,55 @@ SkipMatches(r, t) ==
     /\ r.rev = 1
     /\ r.next > 0
     /\ r.next <= t
-    /\ (~(Repair /\ h.requested /\ FenceSkip) \/ (Moved(r) /\ Captured(r)))
+    /\ (~((h.requested \/ h.late) /\ FenceSkip) \/ (Moved(r) /\ Captured(r)))
 
 SkipRow(r, t) ==
     IF SkipMatches(r, t)
     THEN [r EXCEPT !.skipped = r.next, !.until = t, !.next = t + 1]
     ELSE r
 
-Settle(a, t) ==
+Settle(a, t, retire, advance) ==
     /\ h.stage = "between"
     /\ a \in Answers
     /\ t \in 1..3
     /\ LET hit == RepairMatches(db)
            repaired == IF hit THEN CutRow(db, t + 3) ELSE db
-           posted == SkipRow(repaired, t)
+           posted == IF advance THEN SkipRow(repaired, t) ELSE repaired
            durable == a # "down"
        IN /\ db' = IF durable THEN posted ELSE db
-          /\ h' = [h EXCEPT !.stage = "settled",
+          /\ h' = [h EXCEPT !.stage = IF durable THEN "settled" ELSE "cleanup",
                              !.before = db, !.at = t, !.second = a,
                              !.hit = hit,
+                             !.live = IF durable /\ retire THEN FALSE ELSE @,
                              !.writes = @ + (IF durable /\ hit THEN 1 ELSE 0)]
     /\ UNCHANGED <<lockOwner, status, claimedBy, dispatches, result, slot>>
+
+FinalResult ==
+    IF h.ordinary # NoResult THEN h.ordinary
+    ELSE IF db.claim = 1 /\ db.marker = 1 /\ db.finish # 0
+         THEN Error ELSE NoResult
+
+Cleanup(a, retire) ==
+    /\ h.stage = "cleanup"
+    /\ a \in Answers
+    /\ h' = [h EXCEPT !.stage = "closed", !.cleanupAnswer = a,
+                       !.live = IF a # "down" /\ retire THEN FALSE ELSE @]
+    /\ status' = Done
+    /\ result' = FinalResult
+    /\ UNCHANGED <<lockOwner, claimedBy, dispatches, slot, db>>
 
 RecoveryOffer ==
     /\ h.stage = "settled"
     /\ h' = [h EXCEPT !.stage = "closed",
                        !.offers = @ + (IF h.hit /\ h.second = "ack" THEN 1 ELSE 0)]
     /\ status' = Done
-    /\ result' = IF db.claim = 1 /\ db.marker = 1 /\ db.finish # 0
-                 THEN Error ELSE NoResult
+    /\ result' = FinalResult
     /\ UNCHANGED <<lockOwner, claimedBy, dispatches, slot, db>>
 
 Unstarted ==
     /\ h.stage = "claimed"
-    /\ h' = [h EXCEPT !.stage = "unstarted"]
+    /\ \E issued \in BOOLEAN :
+           h' = [h EXCEPT !.stage = "unstarted", !.live = issued]
     /\ UNCHANGED <<lockOwner, status, claimedBy, dispatches, result, slot, db>>
 
 UnstartedSkip(a, t) ==
@@ -215,15 +252,17 @@ UnstartedSkip(a, t) ==
     /\ a \in Answers
     /\ t \in 1..3
     /\ db' = IF a = "down" THEN db ELSE SkipRow(db, t)
-    /\ h' = [h EXCEPT !.stage = "returned"]
+    /\ h' = [h EXCEPT !.stage = "returned",
+                       !.live = IF a = "down" THEN @ ELSE FALSE]
     /\ UNCHANGED <<lockOwner, status, claimedBy, dispatches, result, slot>>
 
 GiveBack(a) ==
     /\ h.stage = "returned"
     /\ a \in Answers
-    /\ db' = IF a # "down" /\ Moved(db)
+    /\ db' = IF a # "down" /\ Moved(db) /\ Captured(db) /\ Missing(db)
              THEN [db EXCEPT !.next = 1] ELSE db
     /\ h' = [h EXCEPT !.releaseAnswer = a,
+                       !.live = IF a = "down" THEN @ ELSE FALSE,
                        !.stage = IF a = "ack" THEN "closed" ELSE "fallback"]
     /\ status' = IF a = "ack" THEN Done ELSE Pending
     /\ UNCHANGED <<lockOwner, claimedBy, dispatches, result, slot>>
@@ -231,14 +270,16 @@ GiveBack(a) ==
 Fallback(a) ==
     /\ h.stage = "fallback"
     /\ a \in Answers
-    /\ LET hit == Moved(db)
+    /\ LET hit == Moved(db) /\ Captured(db) /\ Missing(db)
            durable == hit /\ a # "down"
+           cleanup == a = "down" /\ h.live
        IN /\ db' = IF durable THEN CutRow(db, 2) ELSE db
-          /\ h' = [h EXCEPT !.stage = "closed",
+          /\ h' = [h EXCEPT !.stage = IF cleanup THEN "cleanup" ELSE "closed",
+                             !.live = IF a = "down" THEN @ ELSE FALSE,
                              !.writes = @ + (IF durable THEN 1 ELSE 0),
                              !.offers = @ + (IF hit /\ a = "ack" THEN 1 ELSE 0)]
           /\ result' = IF durable THEN Error ELSE NoResult
-    /\ status' = Done
+          /\ status' = IF cleanup THEN Pending ELSE Done
     /\ UNCHANGED <<lockOwner, claimedBy, dispatches, slot>>
 
 Die ==
@@ -276,21 +317,25 @@ ReleaseAny == \E p \in Processes : Release(p)
 ClaimAny == \E p \in Processes, ok \in BOOLEAN : Claim(p, ok)
 SendAny == \E p \in Processes : Send(p)
 RecoverAny == \E p \in Processes : RecoverNull(p)
-FirstAny == \E a \in Answers : FirstWrite(a)
-SettleAny == \E a \in Answers, t \in 1..3 : Settle(a, t)
+FirstAny == \E a \in Answers : FirstWrite(a, TRUE)
+SettleAny == \E a \in Answers, t \in 1..3 : Settle(a, t, TRUE, TRUE)
 CompeteAny == \E q \in Processes, k \in Changes : Compete(q, k)
+NormalExitAny == \E a \in Answers : NormalExit(a)
+CleanupAny == \E a \in Answers : Cleanup(a, TRUE)
 
 DispatchAny ==
     \/ SendAny
     \/ DispatchSuccess
     \/ DispatchError
     \/ DispatchErrorRecordLost
+    \/ NormalExitAny
+    \/ LateCancel(TRUE)
     \/ Interrupt
-    \/ GrantExit
     \/ FirstAny
     \/ FirstOffer
     \/ SettleAny
     \/ RecoveryOffer
+    \/ CleanupAny
 
 Next ==
     \/ AcquireAny
@@ -305,14 +350,8 @@ CutNext ==
     \/ AcquireAny
     \/ ReleaseAny
     \/ ClaimAny
-    \/ SendAny
-    \/ Interrupt
-    \/ GrantExit
-    \/ FirstAny
-    \/ FirstOffer
+    \/ DispatchAny
     \/ CompeteAny
-    \/ SettleAny
-    \/ RecoveryOffer
     \/ Unstarted
     \/ \E a \in Answers, t \in 1..3 : UnstartedSkip(a, t)
     \/ \E a \in Answers : GiveBack(a)
@@ -324,6 +363,7 @@ OverwriteState ==
     /\ h.first \in {"none", "lost"}
 
 SkipState ==
+    /\ ~h.late
     /\ h.change \in {"none", "owner"}
     /\ h.first \in {"none", "down"}
 
@@ -333,6 +373,48 @@ BeforeState ==
 
 Spec == Init /\ [][Next]_vars
 CutSpec == Init /\ [][CutNext]_vars
+
+FirstGrantNext ==
+    \/ CutNext
+    \/ FirstWrite("ack", FALSE)
+
+RecoveryGrantNext ==
+    \/ CutNext
+    \/ /\ h.first = "down"
+       /\ h.change = "none"
+       /\ Settle("ack", 1, FALSE, TRUE)
+
+NormalGrantNext ==
+    \/ CutNext
+    \/ Complete(Success, FALSE)
+
+LateOverwriteNext ==
+    \/ CutNext
+    \/ /\ h.ordinary = Success
+       /\ LateCancel(FALSE)
+
+LateSkipNext ==
+    \/ CutNext
+    \/ /\ h.late
+       /\ h.ordinary = Success
+       /\ h.change = "none"
+       /\ db.next = 2
+       /\ Settle("ack", 2, TRUE, FALSE)
+
+CleanupGrantNext ==
+    \/ CutNext
+    \/ /\ h.first = "down"
+       /\ h.second = "down"
+       /\ h.change = "none"
+       /\ h.live
+       /\ Cleanup("ack", FALSE)
+
+FirstGrantSpec == Init /\ [][FirstGrantNext]_vars
+RecoveryGrantSpec == Init /\ [][RecoveryGrantNext]_vars
+NormalGrantSpec == Init /\ [][NormalGrantNext]_vars
+LateOverwriteSpec == Init /\ [][LateOverwriteNext]_vars
+LateSkipSpec == Init /\ [][LateSkipNext]_vars
+CleanupGrantSpec == Init /\ [][CleanupGrantNext]_vars
 
 ProgressSpec ==
     /\ Spec
@@ -358,6 +440,10 @@ TypeOK ==
     /\ dispatches \in Nat
     /\ db \in RowType
     /\ h.stage \in Stages
+    /\ h.live \in BOOLEAN
+    /\ h.ordinary \in {Success, Error, NoResult}
+    /\ h.late \in BOOLEAN
+    /\ h.cleanupAnswer \in Answers \cup {"none"}
     /\ h.first \in Answers \cup {"none"}
     /\ h.second \in Answers \cup {"none"}
     /\ h.releaseAnswer \in Answers \cup {"none"}
@@ -422,7 +508,7 @@ WinningChangePreserved ==
         => (Content(db) = Content(h.before) /\ Identity(db) = Identity(h.before))
 
 WinningSchedulePreserved ==
-    (DurableSettlement /\ h.requested /\
+    (DurableSettlement /\ (h.requested \/ h.late) /\
      h.change \in {"rename", "erase", "pause", "owner", "return", "new"})
         => Schedule(db) = Schedule(h.before)
 
@@ -460,8 +546,8 @@ ReturnedSlotNotRecorded ==
     (h.releaseAnswer \in {"ack", "lost"} /\ h.stage = "closed")
         => (db.next = 1 /\ h.writes = 0 /\ h.offers = 0)
 
-GrantExitPreservesInterruption ==
-    h.stage \in {"revoking", "cut", "revokeFailed", "grantExpired"} =>
+InterruptionPending ==
+    h.stage = "cut" =>
         /\ status = Pending
         /\ dispatches = 1
         /\ result = NoResult
@@ -470,6 +556,44 @@ GrantExitPreservesInterruption ==
         /\ h.offers = 0
         /\ Missing(db)
         /\ Moved(db)
+        /\ h.live
+
+FirstCommitRetiresGrant ==
+    h.first \in {"ack", "lost"} => ~h.live
+
+SettlementRetiresGrant ==
+    DurableSettlement => ~h.live
+
+NormalCommitRetiresGrant ==
+    h.ordinary \in {Success, Error} => ~h.live
+
+RecordedOutcomeRetiresGrant ==
+    h.writes > 0 => ~h.live
+
+ReturnedGrantRetired ==
+    h.releaseAnswer \in {"ack", "lost"} => ~h.live
+
+LateCancellationPreservesResult ==
+    h.late =>
+        /\ h.writes = 1
+        /\ h.offers = 0
+        /\ ~h.requested
+        /\ (h.change = "none" => Content(db) = Content(h.before))
+        /\ (h.stage = "closed" => result = h.ordinary)
+
+CleanupRetiresGrant ==
+    h.cleanupAnswer \in {"ack", "lost"} => ~h.live
+
+CleanupPreservesMissingFinish ==
+    (h.first = "down" /\ h.second = "down" /\ h.change = "none" /\
+     h.cleanupAnswer # "none") =>
+        /\ Missing(db)
+        /\ h.writes = 0
+        /\ h.offers = 0
+        /\ db = h.before
+
+NoUnexplainedLiveGrant ==
+    (h.stage = "closed" /\ h.live) => h.cleanupAnswer = "down"
 
 CommittedFallbackEnabled ==
     (h.stage = "fallback" /\ h.releaseAnswer = "down") =>
