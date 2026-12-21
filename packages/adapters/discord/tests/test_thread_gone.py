@@ -14,6 +14,7 @@ import asyncio
 import types
 import uuid
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
@@ -367,12 +368,11 @@ async def _run_mention(
             await mention
     finally:
         world.release_stream.set()
-        if event_task is not None and not event_task.done():
-            event_task.cancel()
-            await asyncio.gather(event_task, return_exceptions=True)
-        if not mention.done():
-            mention.cancel()
-            await asyncio.gather(mention, return_exceptions=True)
+        owned = [mention] if event_task is None else [event_task, mention]
+        for task in owned:
+            if not task.done():
+                task.cancel()
+        await asyncio.wait_for(asyncio.gather(*owned, return_exceptions=True), 5)
 
 
 def _arm(
@@ -1103,6 +1103,41 @@ class TestThreadStopsLifetime:
         assert stops.get(thread_id) is not None and new_cancel.is_set()
 
 
+@asynccontextmanager
+async def _suspended_operation(task, entered, release):
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+            assert not release.is_set(), "the dependency is still held at entry"
+            assert not task.done(), "the operation is suspended before the stop"
+            yield
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
+        assert task.done() and release.is_set()
+
+
+async def test_suspended_operation_cleans_up_after_controller_failure() -> None:
+    entered, release, exited = (asyncio.Event() for _ in range(3))
+
+    async def operation():
+        try:
+            entered.set()
+            await release.wait()
+        finally:
+            exited.set()
+
+    task = asyncio.create_task(operation())
+    failure = RuntimeError("controller failed")
+    with pytest.raises(RuntimeError) as caught:
+        async with _suspended_operation(task, entered, release):
+            raise failure
+    assert caught.value is failure
+    assert release.is_set() and exited.is_set() and task.done()
+
+
 async def test_a_stop_signalled_while_the_webhook_lookup_is_suspended_sends_nothing() -> None:
     stops, thread_id = _stale_world()
     stops.claim(thread_id)
@@ -1131,12 +1166,11 @@ async def test_a_stop_signalled_while_the_webhook_lookup_is_suspended_sends_noth
     monkeypatch_target = transport
     monkeypatch_target._webhook = slow_lookup  # type: ignore[method-assign]  # pyright: ignore[reportPrivateUsage]
     sending = asyncio.create_task(transport.send("answer"))
-    await lookup_started.wait()
-    stops.signal(thread_id, reason="gone", code=10003, phase="running")
-    lookup_may_finish.set()
-
-    with pytest.raises(ThreadStopped):
-        await sending
+    async with _suspended_operation(sending, lookup_started, lookup_may_finish):
+        stops.signal(thread_id, reason="gone", code=10003, phase="running")
+        lookup_may_finish.set()
+        with pytest.raises(ThreadStopped):
+            await sending
     hook.send.assert_not_awaited()
     thread.send.assert_not_awaited()
 
@@ -1170,15 +1204,12 @@ async def test_a_reaction_suspended_across_the_release_is_not_followed_by_a_remo
     queuing = asyncio.create_task(
         bot._queue_behind_inflight_turn(_THREAD_ID, message)  # pyright: ignore[reportPrivateUsage]
     )
-    await entered.wait()
-
-    stops.signal(_THREAD_ID, reason="gone", code=10003, phase="running")
-    await bot._release_and_clear(  # pyright: ignore[reportPrivateUsage]
-        _THREAD_ID, world.tenant_id, clear_reactions=True
-    )
-    assert _THREAD_ID not in bot._processing  # pyright: ignore[reportPrivateUsage]
-    finish.set()
-    await queuing
+    async with _suspended_operation(queuing, entered, finish):
+        stops.signal(_THREAD_ID, reason="gone", code=10003, phase="running")
+        await bot._release_and_clear(_THREAD_ID, world.tenant_id, clear_reactions=True)
+        assert _THREAD_ID not in bot._processing
+        finish.set()
+        await queuing
 
     message.remove_reaction.assert_not_awaited()
     assert await _admission_handled(world, "1004") == {}, "no claim row was ever made here"

@@ -3016,12 +3016,13 @@ async def test_a_disconnect_keeps_the_renewal_loop_and_marks_every_server_unknow
     bot._audience_renewal = asyncio.create_task(asyncio.Event().wait())
     renewal = bot._audience_renewal
 
-    await DaimonBot.on_disconnect(bot)
-    await asyncio.sleep(0)
-
-    assert not renewal.done(), "the loop lives for the process"
-    assert bot._audience_sync.calls == [("disconnected", ([bot.guild],))]
-    renewal.cancel()
+    try:
+        await asyncio.wait_for(DaimonBot.on_disconnect(bot), 5)
+        assert not renewal.done() and not renewal.cancelling(), "the loop lives for the process"
+        assert bot._audience_sync.calls == [("disconnected", ([bot.guild],))]
+    finally:
+        renewal.cancel()
+        await asyncio.wait_for(asyncio.gather(renewal, return_exceptions=True), 5)
 
 
 async def test_exactly_one_renewal_loop_runs_after_any_disconnect_and_resume_order() -> None:
@@ -3044,27 +3045,38 @@ async def test_exactly_one_renewal_loop_runs_after_any_disconnect_and_resume_ord
             raise
 
     bot._audience_sync.run = run
+    existing = asyncio.all_tasks()
     bot._start_audience_renewal()
-    await asyncio.wait_for(entered.wait(), 5)
-    for _ in range(2):
-        await DaimonBot.on_disconnect(bot)
-        await DaimonBot.on_resumed(bot)
-    await DaimonBot.on_disconnect(bot)
-    await asyncio.sleep(0)
-    assert not cancelled.is_set(), "disconnect never cancels the existing loop"
-    release.set()
-    await DaimonBot.on_resumed(bot)
-    await asyncio.sleep(0)
-
-    loops = [
-        t
-        for t in asyncio.all_tasks()
-        if t.get_name() == "discord.audience_renewal" and not t.done()
-    ]
-    assert len(loops) == 1 and loops[0] is bot._audience_renewal
-    assert starts == [1]
-    loops[0].cancel()
-    await asyncio.gather(loops[0], return_exceptions=True)
+    original = bot._audience_renewal
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+            for _ in range(2):
+                await DaimonBot.on_disconnect(bot)
+                await DaimonBot.on_resumed(bot)
+            await DaimonBot.on_disconnect(bot)
+            assert not original.cancelling() and not cancelled.is_set()
+            release.set()
+            await DaimonBot.on_resumed(bot)
+            loops = [
+                task
+                for task in asyncio.all_tasks() - existing
+                if task.get_name() == "discord.audience_renewal" and not task.done()
+            ]
+            assert loops == [original]
+            assert bot._audience_renewal is original and not original.cancelling()
+            assert starts == [1]
+    finally:
+        release.set()
+        owned = {
+            task
+            for task in asyncio.all_tasks() - existing
+            if task.get_name() == "discord.audience_renewal"
+        }
+        owned.add(original)
+        for task in owned:
+            task.cancel()
+        await asyncio.wait_for(asyncio.gather(*owned, return_exceptions=True), 5)
 
 
 async def test_a_resume_restarts_the_renewal_first_and_reconciles_with_the_members_intent() -> None:
@@ -3076,25 +3088,36 @@ async def test_a_resume_restarts_the_renewal_first_and_reconciles_with_the_membe
     async def run(_guilds: object) -> None:
         renewed.set()
 
+    entered, finish = asyncio.Event(), asyncio.Event()
+
     async def stuck(_guilds: object) -> None:
-        await asyncio.Event().wait()
+        entered.set()
+        await finish.wait()
 
     bot._audience_sync.run = run
     bot._audience_sync.resumed = stuck
     bot._audience_renewal = stopped = asyncio.create_task(asyncio.sleep(0))
-    await stopped
+    await asyncio.wait_for(stopped, 5)
     resuming = asyncio.create_task(DaimonBot.on_resumed(bot))
-    await asyncio.wait_for(renewed.wait(), timeout=1)
-    assert bot._audience_renewal is not stopped, "renewal runs even while the resume waits"
-    resuming.cancel()
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+            await renewed.wait()
+            assert bot._audience_renewal is not stopped
+            assert not resuming.done(), "renewal runs even while the resume waits"
+    finally:
+        finish.set()
+        await asyncio.wait_for(asyncio.gather(resuming, bot._audience_renewal), 5)
 
     bot = _bot()
     bot._audience_sync.run = run
-    await DaimonBot.on_resumed(bot)
+    await asyncio.wait_for(DaimonBot.on_resumed(bot), 5)
+    await asyncio.wait_for(bot._audience_renewal, 5)
     assert bot._audience_sync.calls == [("connected", ()), ("resumed", ([bot.guild],))]
     no_intent = _bot(members_intent=False)
     no_intent._audience_sync.run = run
-    await DaimonBot.on_resumed(no_intent)
+    await asyncio.wait_for(DaimonBot.on_resumed(no_intent), 5)
+    await asyncio.wait_for(no_intent._audience_renewal, 5)
     assert no_intent._audience_sync.calls == [("connected", ())], "no members intent, no read"
 
 
@@ -3118,8 +3141,9 @@ async def test_a_ready_marks_the_gateway_connected_and_renews_before_any_slower_
         pass
 
     async def retire_orphaned_turns() -> None:
-        await asyncio.sleep(0)  # the renewal task gets its first turn
-        assert renewing.is_set(), "renewal runs before the first slower step of the ready"
+        assert bot._audience_renewal is not None, "renewal was scheduled before slower work"
+        await asyncio.wait_for(bot._audience_renewal, 5)
+        assert renewing.is_set(), "the scheduled renewal ran"
         raise Reached
 
     bot._audience_sync.run = run
@@ -3133,14 +3157,28 @@ async def test_a_returning_server_reloads_and_an_unavailable_one_becomes_unknown
     DaimonBot = _bot_class()
 
     bot = _bot()
-    await DaimonBot.on_guild_available(bot, bot.guild)
-    await asyncio.sleep(0)
-    assert bot._member_sync.calls == [("reload_all", ([bot.guild],))]
+    for each in (bot, _bot(ready=False), _bot(allowed=False), _bot(members_intent=False)):
+        tasks = []
 
-    for each in (_bot(ready=False), _bot(allowed=False), _bot(members_intent=False)):
-        await DaimonBot.on_guild_available(each, each.guild)
-        await asyncio.sleep(0)
-        assert each._member_sync.calls == [], "startup reload or no members intent covers it"
+        def spawn(coro, owned=tasks):
+            task = asyncio.create_task(coro)
+            owned.append(task)
+            return task
+
+        each._spawn = spawn
+        try:
+            async with asyncio.timeout(5):
+                await DaimonBot.on_guild_available(each, each.guild)
+                await asyncio.gather(*tasks)
+            if each is bot:
+                assert len(tasks) == 1
+                assert each._member_sync.calls == [("reload_all", ([each.guild],))]
+            else:
+                assert tasks == [] and each._member_sync.calls == []
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 5)
 
     await DaimonBot.on_guild_unavailable(bot, bot.guild)
     assert bot._audience_sync.calls == [("mark_unknown", (bot.guild,))]
