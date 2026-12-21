@@ -393,7 +393,11 @@ def write_execution(
                 )
             )
             or not _proof_place_id(mapping.thread_id)
-            or (mapping.channel_id is not None and not _proof_place_id(mapping.channel_id))
+            or (
+                mapping.channel_id is not None
+                and not (type(mapping.channel_id) is str and mapping.channel_id == "")
+                and not _proof_place_id(mapping.channel_id)
+            )
             or not _proof_place_id(place.channel_id)
             or (place.thread_id is not None and not _proof_place_id(place.thread_id))
             or type(place.public_thread) is not bool

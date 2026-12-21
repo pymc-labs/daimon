@@ -115,12 +115,11 @@ def _valid_slot(value: object) -> bool:
     channel = cast(object, thread.channel)
     return (
         isinstance(channel, ChannelRef)
-        and _key_text(channel.tenant_id)
-        and _key_text(channel.platform)
+        and type(channel.tenant_id) is str
+        and type(channel.platform) is str
         and type(channel.channel_id) is str
-        and (channel.channel_id == "" or _key_text(channel.channel_id))
-        and _key_text(thread.thread_id)
-        and (value.account_id is None or _key_text(value.account_id))
+        and type(thread.thread_id) is str
+        and (value.account_id is None or type(value.account_id) is str)
     )
 
 
@@ -172,13 +171,21 @@ def acquire(
     checked_at = lease_instant(now)
     _validate_acquisition(slot, holder, state.last_fence + 1, turn_id)
     if active is not None:
-        if state.slot != slot or not _is_active(state, active):
-            raise _stale(active)
         try:
+            acquisition_key(active)
             expiry = lease_instant(active.expires_at)
         except ValueError:
             raise _stale(active) from None
-        if expiry > checked_at:
+        live = expiry > checked_at
+        if (
+            state.slot != slot
+            or active.slot != slot
+            or type(state.last_fence) is not int
+            or active.fence > state.last_fence
+            or (live and active.fence != state.last_fence)
+        ):
+            raise _stale(active)
+        if live:
             if active.holder == holder and active.turn_id == turn_id:
                 return state, active
             raise LeaseBusy(slot.describe(), active.holder)
