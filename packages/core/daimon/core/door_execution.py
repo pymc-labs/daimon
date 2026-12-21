@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import wraps
 from types import TracebackType
-from typing import TYPE_CHECKING, Literal, Never, Protocol, cast
+from typing import TYPE_CHECKING, Concatenate, Literal, Never, Protocol, cast
 from uuid import UUID
 
 import structlog
@@ -668,10 +668,15 @@ def _settled(task: asyncio.Future[bool]) -> None:
         _log.error("door_execution.cleanup_failed", **fields)
 
 
-async def _finish(attempt: _Attempt, original: BaseException | None = None) -> None:
+def _start_disposal(attempt: _Attempt) -> asyncio.Task[bool]:
     task = asyncio.create_task(attempt.dispose())
     _disposals[task] = attempt
     task.add_done_callback(_settled)
+    return task
+
+
+async def _finish(attempt: _Attempt, original: BaseException | None = None) -> None:
+    task = _start_disposal(attempt)
     cancelled: asyncio.CancelledError | None = None
     while not task.done():
         left = _remaining(attempt.deadline)
@@ -700,24 +705,72 @@ async def _finish(attempt: _Attempt, original: BaseException | None = None) -> N
         raise ExecutionRefused("unavailable")
 
 
-type _OwnedYield[T] = tuple[Callable[[], None], T]
+@dataclass
+class _Use:
+    transaction: _ProtectedTransaction | None = None
+    phase: Literal["new", "entering", "open", "exiting", "spent"] = "new"
+
+    def refuse(self) -> Never:
+        if self.phase == "entering":
+            self.phase = "spent"
+        if self.transaction is not None:
+            self.transaction.refuse_use()
+        raise ExecutionRefused("invalid")
+
+    def bind(self, transaction: _ProtectedTransaction) -> None:
+        self.transaction = transaction
+        if self.phase != "entering":
+            self.refuse()
+
+    def confirm_entry(self) -> _ProtectedTransaction:
+        tx = self.transaction
+        if tx is None or self.phase != "entering":
+            self.refuse()
+        state = tx.state
+        if state not in ("unused", "entered", "closed"):
+            tx.refuse_use()
+        tx.check_operation(state)
+        return tx
 
 
 class _OwnedContext[T](AbstractAsyncContextManager[T]):
-    """Check the transaction owner before resuming the suspended body."""
-
-    def __init__(self, body: AbstractAsyncContextManager[_OwnedYield[T]]) -> None:
+    def __init__(self, body: AbstractAsyncContextManager[T], use: _Use) -> None:
         self._body = body
-        self._check: Callable[[], None] | None = None
+        self._use = use
 
     async def __aenter__(self) -> T:
-        self._check, value = await self._body.__aenter__()
+        use = self._use
+        if use.phase != "new":
+            use.refuse()
+        use.phase = "entering"
+        try:
+            value = await self._body.__aenter__()
+            try:
+                tx = use.confirm_entry()
+                assert tx.owner is not None
+                tx.owner.add_done_callback(self._abandoned)
+                tx.attempt.permit.callback(tx.owner.remove_done_callback, self._abandoned)
+            except BaseException as error:
+                await self._body.__aexit__(type(error), error, error.__traceback__)
+                raise
+        except BaseException:
+            use.phase = "spent"
+            raise
+        use.phase = "open"
         return value
 
+    def _abandoned(self, _owner: asyncio.Future[object]) -> None:
+        tx = self._use.transaction
+        assert tx is not None
+        if tx.state != "retired":
+            tx.state = "retired"
+            _start_disposal(tx.attempt)
+
     def require_owner(self) -> None:
-        if self._check is None:
-            raise ExecutionRefused("invalid")
-        self._check()
+        use = self._use
+        if use.phase != "open" or use.transaction is None:
+            use.refuse()
+        use.transaction.require_owner()
 
     async def __aexit__(
         self,
@@ -725,22 +778,21 @@ class _OwnedContext[T](AbstractAsyncContextManager[T]):
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> bool | None:
-        # A refused exit must leave the owner's continuation intact.
         self.require_owner()
+        self._use.phase = "exiting"
         try:
             return await self._body.__aexit__(exc_type, exc, tb)
         finally:
-            self._check = None
+            self._use.phase = "spent"
 
 
 def _owned_context[**P, T](
-    body: Callable[P, AsyncGenerator[_OwnedYield[T], None]],
+    body: Callable[Concatenate[_Use, P], AbstractAsyncContextManager[T]],
 ) -> Callable[P, _OwnedContext[T]]:
-    factory = asynccontextmanager(body)
-
     @wraps(body)
     def create(*args: P.args, **kwargs: P.kwargs) -> _OwnedContext[T]:
-        return _OwnedContext(factory(*args, **kwargs))
+        use = _Use()
+        return _OwnedContext(body(use, *args, **kwargs), use)
 
     return create
 
@@ -828,8 +880,11 @@ class _ProtectedTransaction:
                 self.state = "failed"
             raise
 
-    @_owned_context
-    async def snapshot(self) -> AsyncGenerator[_OwnedYield[AsyncSession], None]:
+    def snapshot(self) -> _OwnedContext[AsyncSession]:
+        return _OwnedContext(self._snapshot_body(), _Use(self))
+
+    @asynccontextmanager
+    async def _snapshot_body(self) -> AsyncGenerator[AsyncSession, None]:
         # A refused entry never owns the reserved snapshot's cleanup.
         self.require_phase("unused")
         try:
@@ -844,7 +899,7 @@ class _ProtectedTransaction:
             self.require_phase("entered")
             self.active_snapshot = tx
             self.check_operation("entered")
-            yield self.require_owner, self.inner
+            yield self.inner
             # The outer context can retire a snapshot while it is yielded.
             if self.state == "retired":  # pyright: ignore[reportUnnecessaryComparison]
                 return
@@ -874,8 +929,9 @@ class _ProtectedTransaction:
             raise
 
 
-@_owned_context
-async def _protected_transaction[T](
+@asynccontextmanager
+async def _transaction_body[T](
+    use: _Use,
     sessions: Sessions,
     *,
     tenant_id: UUID,
@@ -883,7 +939,7 @@ async def _protected_transaction[T](
     principal_id: UUID,
     deadline: float,
     acquire_context: Callable[[AsyncSession, PlatformPrincipalRow], Awaitable[T]],
-) -> AsyncGenerator[_OwnedYield[tuple[_ProtectedTransaction, T]], None]:
+) -> AsyncGenerator[tuple[_ProtectedTransaction, T], None]:
     if not finite_number(deadline):
         raise ExecutionRefused("invalid")
     if not _remaining(deadline):
@@ -982,9 +1038,13 @@ async def _protected_transaction[T](
                 )
             try:
                 transaction.guard_connections()
-                yield transaction.require_owner, (transaction, context)
+                use.bind(transaction)
+                yield transaction, context
                 transaction.require_snapshot()
             except BaseException as error:
+                # A terminated owner's callback already started disposal.
+                if transaction.owner is not None and transaction.owner.done():
+                    raise
                 transaction.state = "retired"
                 if not timeout.expired():
                     timeout.reschedule(None)
@@ -1003,8 +1063,13 @@ async def _protected_transaction[T](
         raise
 
 
+_protected_transaction = _owned_context(_transaction_body)
+
+
 @_owned_context
+@asynccontextmanager
 async def locked_personal_read(
+    use: _Use,
     sessions: Sessions,
     *,
     tenant_id: UUID,
@@ -1012,7 +1077,7 @@ async def locked_personal_read(
     principal_id: UUID,
     platform_user_id: str,
     deadline: float,
-) -> AsyncGenerator[_OwnedYield[LockedPersonalRead], None]:
+) -> AsyncGenerator[LockedPersonalRead, None]:
     from daimon.core.personal_access import (
         PersonalEvidenceRequest,
         begin_personal_confirmation,
@@ -1039,7 +1104,8 @@ async def locked_personal_read(
         ):
             raise ExecutionRefused("unavailable")
 
-    async with _protected_transaction(
+    async with _transaction_body(
+        use,
         sessions,
         tenant_id=tenant_id,
         account_id=account_id,
@@ -1133,9 +1199,9 @@ async def locked_personal_read(
             check_live_settings = compare
             return confirmed
 
-        @_owned_context
-        async def snapshot() -> AsyncGenerator[_OwnedYield[PersonalSnapshot], None]:
-            async with transaction.snapshot() as db:
+        @asynccontextmanager
+        async def snapshot_body() -> AsyncGenerator[PersonalSnapshot, None]:
+            async with transaction._snapshot_body() as db:  # pyright: ignore[reportPrivateUsage]
 
                 async def role() -> Role:
                     with operation("entered"):
@@ -1159,9 +1225,12 @@ async def locked_personal_read(
                             platform_user_id=platform_user_id,
                         )
 
-                yield transaction.require_owner, PersonalSnapshot(role, email)
+                yield PersonalSnapshot(role, email)
 
-        yield transaction.require_owner, LockedPersonalRead(lock_identity, snapshot, evidence)
+        def snapshot() -> _OwnedContext[PersonalSnapshot]:
+            return _OwnedContext(snapshot_body(), _Use(transaction))
+
+        yield LockedPersonalRead(lock_identity, snapshot, evidence)
         with _execution_errors():
             transaction.check_operation("closed")
             check_exit()
@@ -1172,10 +1241,16 @@ async def locked_personal_read(
     check_exit()
 
 
-@_owned_context
-async def locked_execution(
-    sessions: Sessions, *, pin: ExecutionPin, principal_id: UUID, phase: Phase, deadline: float
-) -> AsyncGenerator[_OwnedYield[LockedExecution], None]:
+@asynccontextmanager
+async def _execution_body(
+    use: _Use,
+    sessions: Sessions,
+    *,
+    pin: ExecutionPin,
+    principal_id: UUID,
+    phase: Phase,
+    deadline: float,
+) -> AsyncGenerator[LockedExecution, None]:
     if phase not in ("dispatch", "release"):
         raise ExecutionRefused("invalid")
     try:
@@ -1189,7 +1264,8 @@ async def locked_execution(
         return await _compare_execution(outer, pin, lock=phase)
 
     loop = asyncio.get_running_loop()
-    async with _protected_transaction(
+    async with _transaction_body(
+        use,
         sessions,
         tenant_id=pin.tenant_id,
         account_id=pin.account_id,
@@ -1210,7 +1286,7 @@ async def locked_execution(
             return fresh
 
         locked = LockedExecution(outer, facts, transaction.snapshot, recheck)
-        yield transaction.require_owner, locked
+        yield locked
         transaction.require_snapshot()
         with _execution_errors():
             final = await locked.recheck()
@@ -1232,8 +1308,13 @@ async def locked_execution(
         raise ExecutionRefused("expired")
 
 
+locked_execution = _owned_context(_execution_body)
+
+
 @_owned_context
+@asynccontextmanager
 async def locked_read[T](
+    use: _Use,
     sessions: Sessions,
     *,
     pin: ReadPin,
@@ -1241,8 +1322,9 @@ async def locked_read[T](
     deadline: float,
     verified_hold: TurnHold | None,
     read_snapshot: Callable[[AsyncSession, ExecutionFacts, CallPlace], Awaitable[T]],
-) -> AsyncGenerator[_OwnedYield[tuple[LockedExecution, T]], None]:
-    execution = locked_execution(
+) -> AsyncGenerator[tuple[LockedExecution, T], None]:
+    execution = _execution_body(
+        use,
         sessions,
         pin=pin.execution,
         principal_id=pin.stamp.principal_id,
@@ -1265,4 +1347,4 @@ async def locked_read[T](
         fresh = await locked.recheck()
         await _confirm_stamp(locked.outer, facts=fresh, expected=pin.stamp)
 
-        yield execution.require_owner, (locked, result)
+        yield locked, result
