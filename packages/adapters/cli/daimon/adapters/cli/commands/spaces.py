@@ -39,16 +39,16 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Hashable, Mapping
-from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any, BinaryIO, Final, Literal, NamedTuple, Never, cast
+from typing import Annotated, Any, Final, Literal, NamedTuple, Never, cast
 
 import typer
 import yaml
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.flags import GUILD_OPTION, TENANT_OPTION
+from daimon.adapters.cli.output import write_all
 from daimon.adapters.cli.runtime import build_runtime
 from daimon.adapters.cli.tenant import TenantSelector, discover_tenant, resolve_tenant_override
 from daimon.core.access_policy import TenantAccessPolicy
@@ -1491,16 +1491,6 @@ def _publish_conversion(output: Path, data: bytes) -> None:
             # Keep the original refusal or I/O error when publication also failed.
 
 
-def _write_all(stream: BinaryIO, data: bytes) -> None:
-    remaining = memoryview(data)
-    while remaining:
-        written = stream.write(remaining)
-        if not written:
-            raise OSError("stdout write made no progress")
-        remaining = remaining[written:]
-    stream.flush()
-
-
 @spaces_app.command("convert")
 def spaces_convert_command(
     ctx: typer.Context,
@@ -1549,13 +1539,9 @@ def spaces_convert_command(
 
     destination = None if output is None else Path(output)
     if destination is None:
-        stdout = sys.stdout.buffer
         try:
-            _write_all(stdout, data)
+            write_all(sys.stdout.buffer, data)
         except OSError:
-            # A second failed flush during interpreter shutdown would replace the exit code.
-            with suppress(OSError):
-                stdout.close()
             _conversion_error("Cannot write the converted Spaces file to stdout.", 1)
     else:
         try:

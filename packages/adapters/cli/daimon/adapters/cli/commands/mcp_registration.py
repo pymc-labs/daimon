@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import json
 import sys
+from contextlib import redirect_stdout
 from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
-from typing import Annotated, cast
+from typing import Annotated, TextIO, cast
 from uuid import UUID
 
 import click
 import typer
 from daimon.adapters.cli.commands.cutover.names import tool_name
+from daimon.adapters.cli.output import write_all
 from daimon.core.config import (
     DoorServer,
     DoorSettings,
@@ -108,15 +111,51 @@ class ToolDifferences:
     order_changed: bool
 
 
+def _write(stream: TextIO | None, text: str) -> bool:
+    if stream is None:
+        return False
+    try:
+        write_all(stream.buffer, text.encode("utf-8"))
+    except (AttributeError, OSError, ValueError):
+        # Missing, closed or failed output streams cannot carry a complete report.
+        return False
+    return True
+
+
+def _emit(text: str, *, err: bool = False) -> None:
+    if _write(sys.stderr if err else sys.stdout, text):
+        return
+    if not err:
+        _write(sys.stderr, _INCOMPLETE + "\n")
+    raise typer.Exit(2) from None
+
+
+class _HelpBuffer(StringIO):
+    """Capture Typer's eager help output without changing terminal detection."""
+
+    def __init__(self, stream: TextIO | None) -> None:
+        super().__init__()
+        self._stream = stream
+
+    def isatty(self) -> bool:
+        return self._stream is not None and not self._stream.closed and self._stream.isatty()
+
+
 class RegistrationCommand(TyperCommand):
     def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        help_output = _HelpBuffer(sys.stdout)
         try:
-            return super().parse_args(ctx, args)
+            with redirect_stdout(help_output):
+                return super().parse_args(ctx, args)
+        except click.exceptions.Exit:
+            if text := help_output.getvalue():
+                _emit(text)
+            raise
         except click.UsageError:
             if self.name == "identity-entry":
-                typer.echo("Use daimon mcp identity-entry FILE", err=True)
+                _emit("Use daimon mcp identity-entry FILE\n", err=True)
             else:
-                typer.echo("Use daimon mcp identity-check-tools NAME FILE", err=True)
+                _emit("Use daimon mcp identity-check-tools NAME FILE\n", err=True)
             raise typer.Exit(2) from None
 
 
@@ -524,11 +563,11 @@ def _run_registration(file: Path, *, name: str | None = None) -> None:
         explanation, exit_code = _INCOMPLETE, 2
 
     for notice in notices:
-        typer.echo(notice, err=True)
+        _emit(notice + "\n", err=True)
     if output:
-        typer.echo(output)
+        _emit(output + "\n")
     if explanation:
-        typer.echo(explanation, err=True)
+        _emit(explanation + "\n", err=True)
     if exit_code:
         raise typer.Exit(exit_code) from None
 
