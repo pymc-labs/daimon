@@ -486,6 +486,31 @@ async def test_terminal_worker_cancels_gateway_service(production_start, termina
         handle.stop()
 
 
+async def test_runtime_detachment_rejects_queued_callbacks(production_start):
+    _, callbacks, launches = production_start
+    handle = _production_handle(production_start, Clock())
+    handle.start(state=_disconnected_state)
+    try:
+        ((daemon, _),) = launches
+        inbox = daemon.inbox
+        inbox.request_report()
+        (timer,) = callbacks.periodic
+        periodic, immediate = timer._callback, callbacks.immediate[0]._callback
+        handle._retire()
+        handle._end_scheduling()
+        issued, lost, armed = handle.issued, handle.lost_through, list(callbacks.periodic)
+        immediate()
+        assert handle.issued == issued, "a requested report cannot run after detachment"
+        periodic()
+        assert handle.issued == issued, "the periodic callback cannot report after detachment"
+        assert handle._timer is None and handle._loop is None, "detachment stays in force"
+        assert callbacks.periodic == armed, "no later timer is armed"
+        assert not handle.stopped and handle.lost_through == lost, "detachment is not stop or loss"
+        assert not (inbox.stopped or inbox.failed or inbox.exited), "the retired worker stays live"
+    finally:
+        handle.stop()
+
+
 @pytest.mark.parametrize(
     "order", ["unbound", "pre_bind_state", "sample", "reentrant", "bound", "running", "terminal"]
 )

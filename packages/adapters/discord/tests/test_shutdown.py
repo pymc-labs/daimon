@@ -142,6 +142,59 @@ async def test_drain_tells_the_cogs_to_answer_what_they_hold() -> None:
     assert call("drain") in bot.dispatch.call_args_list, "the DM cog's on_drain must fire"
 
 
+async def test_drain_entry_retires_a_live_production_producer(monkeypatch) -> None:
+    runtime = _make_runtime()
+    observer = SignedGateway(WorkerConfig("", (), False, runtime.owner_key))
+    stops = []
+
+    class Worker:
+        started = failed = exited = False
+
+        def __init__(self, _config, inbox, *, runner):
+            self.inbox = inbox
+
+        def start(self):
+            self.started = self.inbox.started = True
+
+        def stop(self):
+            stops.append("stop")
+            self.inbox.stop()
+
+    monkeypatch.setattr(gateway_module, "SignedWorker", Worker)
+    bot = make_bot(replace(runtime, signed_observer=observer))
+    bot.close = AsyncMock()  # type: ignore[method-assign]
+    observer.ownership_restored()
+    connected = GatewayState(frozenset({123456}), True, "999", True, True, True, 1)
+    observer.start(state=lambda: connected)
+    inbox = observer._inbox
+    assert inbox is not None and inbox.started and observer.gateway_state.connected
+    at_drain = []
+
+    def dispatch(name, *args):
+        if name == "drain":
+            issued = observer.issued
+            observer.frame('{"op":11}')
+            at_drain.append(
+                (
+                    observer._retired(),
+                    observer.gateway_state.connected,
+                    observer.issued == issued + 1 and observer.lost_through == 0,
+                    inbox.stopped,
+                    bot.close.await_count,
+                )
+            )
+
+    bot.dispatch = MagicMock(side_effect=dispatch)  # type: ignore[method-assign]
+    try:
+        await bot._drain_and_close()  # pyright: ignore[reportPrivateUsage]
+        assert at_drain == [(True, False, True, False, 0)], (
+            "drain entry retires and disconnects while the live inbox still accepts receipt"
+        )
+        assert not observer.stopped and stops == [], "drain alone never requests final stop"
+    finally:
+        observer.stop()
+
+
 async def test_drain_before_binding_permanently_retires(monkeypatch):
     from daimon.adapters.discord.__main__ import start_when_leased
 
