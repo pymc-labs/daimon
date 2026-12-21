@@ -4,6 +4,7 @@ import asyncio
 import json
 import time
 from contextlib import suppress
+from pathlib import Path
 
 import httpx
 import pytest
@@ -686,48 +687,53 @@ async def test_owner_outside_worker_has_bounded_supervision(
             await replacement.close()
 
 
-async def test_recovered_cleanup_records_release_contexts(tmp_path, monkeypatch):
+@pytest.mark.asyncio(loop_scope="function")
+async def test_recovered_cleanup_records_release_contexts(tmp_path: Path) -> None:
     import gc
     import weakref
 
-    from daimon_harness import service
     from daimon_harness.runtime import TurnContext
+    from daimon_harness.service import Supervisor
     from mux.drivers.selfhosted.wire import TurnRequest
+    from pydantic import JsonValue
 
-    monkeypatch.setattr(service, "CLEANUP_RETRY_DELAY", 0.01)
-    refs = []
-    failed = set()
-    original = TurnContext.stop_workers
+    from .conftest import first_cleanup_timeout
+
+    refs: list[weakref.ReferenceType[TurnContext]] = []
 
     class Model(FakeModelAdapter):
-        async def run(self, context, history):
+        async def run(self, context: TurnContext, history: list[JsonValue]) -> list[JsonValue]:
             refs.append(weakref.ref(context))
             return await super().run(context, history)
 
-    async def stop(context):
-        if context.request.turn_id not in failed:
-            failed.add(context.request.turn_id)
-            raise TimeoutError("transient verification failure")
-        await original(context)
+    supervisor = Supervisor(tmp_path, Model())
 
-    monkeypatch.setattr(TurnContext, "stop_workers", stop)
-    supervisor = service.Supervisor(tmp_path, Model())
+    async def recover(index: int) -> None:
+        request = TurnRequest.model_validate(
+            turn(turn_id=f"failed-{index}", key=f"key-{index}") | {"instructions": "x" * 1000000}
+        )
+        async with first_cleanup_timeout(supervisor, request.turn_id):
+            await supervisor.submit(request)
+            owner = supervisor.tasks[request.turn_id]
+            await asyncio.wait({owner})
+            assert isinstance(owner.exception(), TimeoutError)
+            count = supervisor.contexts[request.turn_id].disk_count
+        if count is not None:
+            await asyncio.wait({count})
+        assert not supervisor.contexts
+        assert not supervisor.cleanup_results
+        assert not supervisor.cleanups
+        assert not supervisor.cleanup_sessions
+        assert not supervisor.cleanup_verified
+        assert not supervisor.cleanup_failures
+        assert not supervisor.tasks
+
     try:
         for index in range(3):
-            request = TurnRequest.model_validate(
-                turn(turn_id=f"failed-{index}", key=f"key-{index}")
-                | {"instructions": "x" * 1000000}
-            )
-            await supervisor.submit(request)
-            await asyncio.gather(supervisor.tasks[request.turn_id], return_exceptions=True)
-            await supervisor.cleanups[request.turn_id]
-            await asyncio.sleep(0)  # Run task-done retirement callbacks.
-            assert not supervisor.contexts
-            assert not supervisor.cleanup_results
-            assert not supervisor.cleanups
-            assert not supervisor.cleanup_sessions
-            assert not supervisor.cleanup_verified
-            assert not supervisor.tasks
+            await recover(index)
+        # Verification runs in the loop's executor. Join its threads before
+        # collecting traceback cycles, with the supervisor still open.
+        await asyncio.get_running_loop().shutdown_default_executor()
         gc.collect()
         assert len(refs) == 3 and all(ref() is None for ref in refs)
     finally:
