@@ -278,6 +278,12 @@ class Edge:
         await request.aread()
         if request.url.host == "discord.com":
             return httpx.Response(200, json=self._discord(request.url.path), request=request)
+        if request.url.host == "oauth2.googleapis.com":
+            assert request.method == "POST" and request.url.path == "/token"
+            self.sent.append(("POST", "token", {}, None))
+            if self.before is not None:
+                await self.before("token")
+            return httpx.Response(200, json={"access_token": "refreshed"}, request=request)
         assert request.url.host == "gmail.googleapis.com", f"unexpected request {request.url}"
         path = request.url.path.removeprefix("/gmail/v1/users/me/")
         body = json.loads(request.content) if request.content else None
@@ -332,6 +338,13 @@ def edge(monkeypatch: pytest.MonkeyPatch) -> Edge:
     async def request(
         self: discord.http.HTTPClient, route: discord.http.Route, **kwargs: Any
     ) -> Any:
+        if (
+            route.method == "GET"
+            and route.path == "/channels/{channel_id}"
+            and str(route.channel_id) == A
+            and faked.before is not None
+        ):
+            await faked.before("channel")
         return await _discord(route, kwargs)
 
     async def static_login(self: discord.http.HTTPClient, token: str) -> dict[str, Any]:
@@ -1484,6 +1497,153 @@ async def test_a_step_s_registered_tools_reach_gmail_only_while_its_attempt_hold
     assert edge.sent == []
 
 
+@pytest.mark.parametrize(
+    ("tool", "during", "successor"),
+    [
+        pytest.param("read", "profile", "w2", id="read-reclaimed"),
+        pytest.param("decide", "profile", "w2", id="decide-reclaimed"),
+        pytest.param("read", "profile", "w1", id="read-same-owner"),
+        pytest.param("decide", "raw", "w2", id="decide-raw-reclaimed"),
+        pytest.param("decide", "raw", None, id="decide-raw-cancelled"),
+        pytest.param("read", "raw", None, id="read-raw-cancelled"),
+        pytest.param("read", "channel", "w2", id="before-refresh"),
+        pytest.param("read", "token", "w2", id="during-refresh"),
+    ],
+)
+async def test_a_saved_session_cannot_finish_an_old_mail_call(
+    sessions: async_sessionmaker[AsyncSession],
+    edge: Edge,
+    tool: str,
+    during: str,
+    successor: str | None,
+) -> None:
+    """Lose a claim during a real registered call, including a reattached session."""
+    from daimon.core.lead_intake_workflow import WORKFLOW_REFUSED
+    from daimon.core.stores import workflow_runs
+    from daimon.core.workflows import runs, step_tools
+    from daimon.testing.workflows import make_settings
+
+    world = await _world(sessions, reconfigure=False)
+    owner = world.accounts[BOTH]
+    flow_id = await _bind_flow(world, owner, DECIDES, None, "mails", "mail")
+    config, credentials = await world.store.configuration()
+    if during in {"channel", "token"}:
+        await world.store.configure(
+            config,
+            {
+                **credentials,
+                "gmail_refresh_token": "synthetic-refresh",
+                "gmail_client_id": "synthetic-client",
+                "gmail_client_secret": "synthetic-secret",
+            },
+        )
+    message = "18c2f0a1b2c3d4e5"
+    edge.messages[message] = NEWSLETTER
+    await world.store.record_discovered(config, [message], uuid.uuid4())
+    digest = world.store.source_digest(config, message)
+    inputs = {"mails": [{"mail": digest}]}
+    profile = ("GET", "profile", {}, None)
+    raw = ("GET", f"messages/{message}", {"format": "raw"}, None)
+    settings = make_settings()
+
+    async with _running_step(world, flow_id, owner, "saved", inputs) as (run, item, attempt):
+        first: workflow_runs.StepRow = item.step
+        run_id: uuid.UUID = run.id
+        attempt_id: uuid.UUID = attempt.id
+        assert first.lease_owner == "w1"
+        assert first.lease_expires_at is not None
+        expired = first.lease_expires_at + dt.timedelta(seconds=1)
+        async with sessions.begin() as session:
+            await workflow_runs.set_attempt_session(
+                session,
+                attempt_id=attempt_id,
+                session_id="session-saved",
+                now=dt.datetime.now(dt.UTC),
+            )
+
+        call: dict[str, object] = {"mail": digest, "step": str(attempt_id)}
+        if tool == "decide":
+            refused, text = await world.mcp("saved", "lead_intake_read_source", **call)
+            assert not refused, text
+            assert edge.sent == [profile, raw]
+            call["read"] = json.loads(text)["read"]
+            call["draft"] = NOT_A_LEAD
+            edge.sent.clear()
+
+        completed: list[str] = []
+        trigger = f"messages/{message}" if during == "raw" else during
+
+        async def lose(path: str) -> None:
+            if path != trigger:
+                return
+            edge.before = None
+            if successor is None:
+                cancelled = await runs.cancel_run(
+                    sessions,
+                    settings,
+                    run_id=run_id,
+                    account_id=owner,
+                    now=dt.datetime.now(dt.UTC),
+                )
+                if cancelled:
+                    completed.append("cancelled")
+                return
+            await runs.reclaim(sessions, settings, step_id=first.id, now=expired)
+            again = await runs.claim(
+                sessions,
+                step_id=first.id,
+                owner=successor,
+                lease=dt.timedelta(minutes=5),
+                now=expired,
+            )
+            if again is not None:
+                completed.append("reclaimed")
+
+        edge.before = lose
+        name = "lead_intake_decide" if tool == "decide" else "lead_intake_read_source"
+        refused, text = await world.mcp("saved", name, **call)
+        edge.before = None
+
+        # The tool translates exceptions. Prove the loss happened outside its callback.
+        async with sessions() as session:
+            current_run = await workflow_runs.get_run(session, run_id, tenant_id=world.tenant_id)
+            current = await workflow_runs.get_step(session, first.id)
+            running = await workflow_runs.running_attempt(session, first.id)
+            result = await step_tools.recorded(
+                session, run_id=run_id, key=runs.key_of(first), attempt_id=attempt_id
+            )
+        assert current_run is not None
+        if successor is None:
+            assert completed == ["cancelled"]
+            assert current_run.status == "cancelled"
+        else:
+            assert completed == ["reclaimed"]
+            assert current_run.status == "running"
+            assert current is not None and current.status == "running"
+            assert current.generation > first.generation
+            assert current.lease_owner == successor
+            assert running is not None and running.id == attempt_id
+            assert running.session_id == "session-saved"
+
+        if during == "channel":
+            assert edge.sent == []
+        elif during == "token":
+            assert edge.sent == [("POST", "token", {}, None)]
+        elif during == "profile":
+            assert edge.sent == [profile]
+        else:
+            assert edge.sent == [profile, raw]
+
+        assert await world.store.decided(digest) is None
+        assert await world.store.waiting(config, {digest}) == {digest}
+        assert await world.store.discovered_message(config, digest) == message
+        assert result is None, "the old call must not finish its successor's attempt"
+        words = refusal_words(WORKFLOW_REFUSED)
+        assert words is not None and refused and words in text, text
+        assert "This week's news" not in text
+        assert '"read"' not in text
+
+
 class _InProcess:
     """Daimon's own actions, run in this process as the scheduler's client runs them."""
 
@@ -1594,6 +1754,7 @@ async def test_the_published_workflow_reaches_gmail_only_while_each_attempt_hold
     )  # fmt: skip
     assert isinstance(run, workflow_runs.RunRow), run
     delivering: list[uuid.UUID] = []
+    replacements: list[runs.Claimed] = []
 
     async def lose(path: str) -> None:
         """The delivery's attempt loses its run, or its step, once Gmail answered."""
@@ -1615,7 +1776,8 @@ async def test_the_published_workflow_reaches_gmail_only_while_each_attempt_hold
         again = await runs.claim(
             sessions, step_id=step_id, owner="w2", lease=dt.timedelta(minutes=5), now=now
         )
-        assert again is not None and again.step.status == "running"
+        if again is not None:
+            replacements.append(again)
 
     edge.before = lose
     for _ in range(12):
@@ -1641,6 +1803,14 @@ async def test_the_published_workflow_reaches_gmail_only_while_each_attempt_hold
             break
     if lost is not None:
         assert edge.sent == [("GET", "profile", {}, None)], "nothing after the attempt lost"
+        if lost == "reclaimed":
+            assert len(replacements) == 1
+            replacement = replacements[0]
+            assert replacement.step.status == "running"
+            assert replacement.step.lease_owner == "w2"
+        config, _ = await world.store.configuration()
+        record = await world.store.decided(world.store.source_digest(config, mail))
+        assert record is not None and record.archive_due
         return
     async with sessions() as session:
         ended = await workflow_runs.get_run(session, run.id, tenant_id=world.tenant_id)
