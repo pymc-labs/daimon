@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import uuid
-from collections.abc import AsyncIterable, AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator, Coroutine
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import cast
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
 
+import httpx
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.adapters.cli.commands import cutover
 from daimon.adapters.cli.commands.cutover.names import parse_table
 from daimon.adapters.cli.commands.cutover.swap_report import (
     IncompleteSwapRead,
@@ -23,15 +29,25 @@ from daimon.adapters.cli.commands.cutover.swap_report import (
 )
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Subject
-from daimon.core.config import DoorServer, DoorSettings, SignedIdentityServer, load_settings
+from daimon.core.config import (
+    DoorServer,
+    DoorSettings,
+    Settings,
+    SignedIdentityServer,
+    load_settings,
+)
+from daimon.core.defaults.owned import owned_scope
 from daimon.core.mcp_personal_servers import visible_mcp_servers
 from daimon.core.permissions import SEALED_REFUSAL
+from daimon.core.scope import ChannelScopeRef
 from daimon.core.space_access import NoRoom, Place, Room, Spaces, Standing, server_rules
 from daimon.core.spaces import WORKSPACE
 from daimon.core.stores import agent_tool_rules as store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import TenantRow
-from daimon.core.stores.spaces import rule_rows, workspace_space_id
+from daimon.core.stores.scoped_config_write import set_fields
+from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+from daimon.core.stores.spaces import put_named_spaces, rule_rows, workspace_space_id
 from daimon.core.tool_safety import (
     ResolvedAgentToolRule,
     ToolSafetyPolicy,
@@ -44,11 +60,15 @@ from daimon.testing.ma_models import tenant_metadata
 from daimon.testing.migrations import load_migration
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
+from mux.contracts.ids import ModelRef
+from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
+from mux.testing.drivers.anthropic.ma import build_no_retry_anthropic, list_response
 from mux.testing.drivers.anthropic.ma_models import ma_agent
 from pydantic import ValidationError
 from sqlalchemy import Connection, event, inspect, text
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from typer.testing import CliRunner
 
 SOURCE = "https://source.example/mcp"
 PUBLIC = "https://deployment.example/mcp"
@@ -294,6 +314,7 @@ def _receiver(tenant: TenantRow, *, external_id: str | None = None) -> DoorServe
         audience="destination",
         workspaces=frozenset({f"{tenant.platform}:{external_id or tenant.external_id}"}),
         door=DECLARATIONS,
+        agents=("agent-one", "agent-two"),
     )
 
 
@@ -1000,3 +1021,524 @@ async def test_report_repeats_and_accounts_for_left_rows_and_literal_attachments
         collision.existing_url,
         collision.requested_url,
     ) == ("agent-one", "destination", binding, DESTINATION)
+
+
+TOTAL_ONE = "Would move 1 + already saved 0 + left 0 = 1 source rows"
+TOTAL_TWO = "Would move 2 + already saved 0 + left 0 = 2 source rows"
+TOTAL_LEFT = "Would move 0 + already saved 0 + left 1 = 1 source rows"
+TOTAL_SHARED = "Would move 0 + already saved 0 + left 2 = 2 source rows"
+FAILED = "Could not complete the swap report."
+MISSING_OWNER = "The saved rule owner is not an active workspace agent."
+EXCLUDED_OWNER = "The receiver does not list the saved rule owner."
+ROOM = "1300000000000000031"
+ROLE = "1300000000000000021"
+CANARY = "sk-live-4eC39HqLyjWDarjtT1zdp7dc"
+
+PREVIEWS = {
+    "clean": (0, TOTAL_ONE),
+    "merge": (1, "Clash agent agent-one room all source/send_note=ask/chat"),
+    "same": (0, TOTAL_TWO),
+    "scope": (1, "destination/post_note would save ask/chat"),
+    "held": (1, "destination/post_note already saved deny/chat"),
+    "blocked": (1, ADDRESS_BLOCKER),
+    "shared": (1, COMPETING_BLOCKER),
+    "gone": (1, "Remove notes by hand."),
+    "allow": (1, ALLOWANCE_REASON),
+    "missing": (1, "Expected one attached address for archive."),
+    "ambiguous": (1, "Expected one attached address for source."),
+    "drift": (1, "A saved source name has another address."),
+    "relay": (1, "Check the old address against the relay address."),
+    "upstream": (1, "Check the old address against the receiver address."),
+    "workspace": (1, "Expected one chat workspace."),
+    "wrong": (1, "The receiver belongs to another workspace."),
+    "unknown": (1, "Choose a configured signed receiver."),
+    "ineligible": (1, "Choose an eligible signed receiver."),
+    "archived": (1, "The workspace is not active."),
+    "retired": (1, "The workspace is not active."),
+    "failed": (1, FAILED),
+    "pair": (1, "expected one toolset for archive"),
+    "duplicate": (1, "expected one toolset for source"),
+    "disabled": (1, "toolset source default False always_allow"),
+    "ask": (1, "toolset source default True always_ask"),
+    "override": (1, "toolset source/send_note False always_ask"),
+    "prompt": (1, "prompt erase_note needs review. Remove notes by hand."),
+    "undeclared": (1, "prompt move_note needs review. Undeclared tool."),
+    "output": (0, "Agent safe name [redacted] (agent-two)"),
+    "collision": (1, "destination is at another address"),
+    "both": (1, "destination is at another address"),
+    "reserved": (1, "destination is at another address"),
+    "overlap": (1, "receiver endpoint already saved as alias"),
+    "direct": (1, "receiver endpoint already saved as alias"),
+    "path": (1, "receiver endpoint already saved as alias"),
+    "orphan-old": (1, "orphan toolset source"),
+    "orphan-new": (1, "orphan toolset destination"),
+    "absent": (1, MISSING_OWNER),
+    "detached": (1, EXCLUDED_OWNER),
+    "admitted": (0, TOTAL_ONE),
+    "standin": (0, TOTAL_ONE),
+    "local": (1, "connection source/send_note deny"),
+    "implicit": (1, "implicit toolset source default auto"),
+    "extension": (1, "toolset source/send_note False always_ask"),
+    "invalid": (1, FAILED),
+    "space": (1, "Space north old servers archive, source"),
+    "ready": (0, "Space north receiver destination present"),
+    "settings": (1, "Space north settings retained for source"),
+    "pin": (1, "Space north agent missing is missing or ambiguous"),
+    "unlisted": (1, "Space north agent agent-two is excluded"),
+    "stale": (1, "Space north has no stored row"),
+    "room": (1, "Room 1300000000000000031 has conflicting pins"),
+    "alias": (1, "Space north old servers alias"),
+    "excluded": (1, "destination does not list this agent"),
+    "local-clean": (0, "toolset source default True always_allow"),
+    "unknown-shape": (1, FAILED),
+    "archived-owner": (1, MISSING_OWNER),
+    "space-only": (1, "Space north receiver destination missing"),
+    "bad-policy": (1, FAILED),
+    "duplicate-config": (1, FAILED),
+}
+
+EARLY = {"unknown", "ineligible", "workspace", "wrong", "archived", "retired"}
+INCOMPLETE = EARLY | {
+    "missing",
+    "ambiguous",
+    "drift",
+    "relay",
+    "upstream",
+    "failed",
+    "invalid",
+    "unknown-shape",
+    "bad-policy",
+    "duplicate-config",
+}
+LOCAL = {"local", "implicit", "extension", "unknown-shape", "local-clean", "archived-owner"}
+SPACE_CASES = {
+    "space",
+    "ready",
+    "settings",
+    "pin",
+    "unlisted",
+    "stale",
+    "room",
+    "alias",
+    "space-only",
+    "bad-policy",
+}
+
+
+def _preview_tool(name: str, case: str) -> dict[str, object]:
+    policy = "always_ask" if case == "ask" else "always_allow"
+    override = {
+        "name": "send_note",
+        "enabled": False,
+        "permission_policy": {"type": "always_ask"},
+    }
+    overrides = [override] if case in {"override", "extension", "duplicate-config"} else []
+    if case == "duplicate-config":
+        overrides.append(override)
+    return {
+        "type": "mcp_toolset",
+        "mcp_server_name": name,
+        "default_config": {
+            "enabled": case != "disabled",
+            "permission_policy": {"type": policy},
+        },
+        "configs": overrides,
+    }
+
+
+def _preview_agents(tenant: TenantRow, case: str) -> list[BetaManagedAgentsAgent]:
+    bindings = {"source": SOURCE, "archive": OTHER}
+    if case == "missing":
+        del bindings["archive"]
+    if case == "relay":
+        bindings["archive"] = DESTINATION + "/"
+    if case == "upstream":
+        bindings["archive"] = RECEIVER
+    if case in {"collision", "both"}:
+        bindings["destination"] = "https://private-marker.example/mcp"
+    if case == "alias":
+        bindings["alias"] = SOURCE + "/"
+    if case == "invalid":
+        bindings["bad"] = "without-a-host"
+    if case in LOCAL - {"archived-owner"}:
+        del bindings["source"]
+    tools = [
+        _preview_tool(name, case if name == "source" else "")
+        for name in bindings
+        if case != "pair" or name != "archive"
+    ]
+    if case == "duplicate":
+        tools.append(_preview_tool("source", ""))
+    prompt = {"prompt": "erase_note", "undeclared": "move_note"}.get(case, "send_note")
+    first = ma_agent(
+        id="agent-one",
+        name="agent-one",
+        version=3,
+        metadata=tenant_metadata(tenant.id, "agent-one"),
+        system=f"private-marker {prompt}",
+        mcp_servers=[{"type": "url", "name": n, "url": u} for n, u in bindings.items()],
+        tools=tools,
+    )
+    other: dict[str, str] = {}
+    if case == "ambiguous":
+        other["source"] = OTHER
+    if case == "reserved":
+        other["destination"] = "https://private-marker.example/mcp"
+    if case == "overlap":
+        other["alias"] = DESTINATION
+    if case == "direct":
+        other["alias"] = RECEIVER
+    if case == "path":
+        other["alias"] = "https://deployment.example:443/MCP-IDENTITY/%64estination?x=1"
+    extra = [_preview_tool(name, "") for name in other]
+    if case in {"orphan-old", "orphan-new"}:
+        extra.append(_preview_tool("source" if case == "orphan-old" else "destination", ""))
+    second = ma_agent(
+        id="agent-two",
+        name=f"safe\nname {CANARY}" if case == "output" else "agent-two",
+        metadata=tenant_metadata(tenant.id, "agent-two"),
+        mcp_servers=[{"type": "url", "name": n, "url": u} for n, u in other.items()],
+        tools=extra,
+    )
+    return [second, first]
+
+
+async def _preview_local(
+    sessions: async_sessionmaker[AsyncSession], tenant: TenantRow, case: str
+) -> str:
+    scope = owned_scope(tenant.id, None)
+    agents = SelfHostedAgents(sessions)
+    connection = MCPConnection.model_validate(
+        {
+            "name": "source",
+            "url": SOURCE,
+            "tool_policy": {"send_note": "deny"} if case == "local" else {},
+        }
+    )
+    neutral = ToolSpec(name="source", kind="mcp_toolset", permission="auto")
+    spec = AgentSpec(
+        name="local",
+        model=ModelRef(provider="selfhosted", id="example"),
+        tools=(neutral,) if case in {"local", "local-clean"} else None,
+        mcp_servers=(connection,),
+    )
+    record = await agents.create(scope, spec, key="preview-local")
+    if case == "archived-owner":
+        await agents.archive(scope, record.ref, key="archive-local")
+    if case in {"extension", "unknown-shape"}:
+        native = _preview_tool("source", "extension")
+        if case == "unknown-shape":
+            native["unexpected"] = True
+        extensions = [
+            {
+                "namespace": "anthropic.agent_tools",
+                "version": 1,
+                "value": {"tools": [native]},
+            }
+        ]
+        # Deliberately seed a historical shape the current writer rejects.
+        async with sessions.begin() as session:
+            await session.execute(
+                text(
+                    "UPDATE selfhosted_agents SET spec = "
+                    "jsonb_set(spec, '{extensions}', CAST(:payload AS jsonb)) "
+                    "WHERE tenant_id = :tenant AND id = :agent"
+                ),
+                {
+                    "payload": json.dumps(extensions),
+                    "tenant": tenant.id,
+                    "agent": record.ref.id,
+                },
+            )
+    return record.ref.id
+
+
+async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -> None:
+    def install(sync: Connection) -> None:
+        with Operations.context(MigrationContext.configure(sync)):
+            load_migration("named_space_pins_stay").upgrade()
+
+    connection = await session.connection()
+    await connection.run_sync(install)
+    servers: dict[str, dict[str, object]] = {"destination": {}}
+    if case == "space":
+        servers = {"source": {}, "archive": {}}
+    if case == "settings":
+        servers["source"] = {"private-marker": CANARY}
+    if case == "space-only":
+        servers = {}
+    if case == "alias":
+        servers["alias"] = {}
+    pin = {"pin": "missing", "unlisted": "agent-two"}.get(case, "agent-one")
+    rooms = [ROOM] if case == "room" else []
+    policy = TenantAccessPolicy(
+        spaces={
+            "north": {
+                "member_roles": [ROLE],
+                "agent": pin,
+                "mcp_servers": servers,
+                "rooms": rooms,
+            }
+        }
+    )
+    await set_access_policy(session, tenant_id=tenant.id, policy=policy)
+    if case != "stale":
+        await put_named_spaces(session, tenant_id=tenant.id, rooms={"north": rooms})
+    if case == "room":
+        await set_fields(
+            session,
+            tenant_id=tenant.id,
+            scope=ChannelScopeRef(tenant_id=tenant.id, channel_id=ROOM),
+            agent_name="agent-two",
+        )
+    if case == "bad-policy":
+        await session.execute(
+            text("UPDATE tenant_access_policies SET policy = 'null'::jsonb WHERE tenant_id = :id"),
+            {"id": tenant.id},
+        )
+
+
+def _preview_rows(case: str, local_id: str) -> tuple[Saved, ...]:
+    if case == "merge":
+        return (
+            SEND_ASK,
+            Saved("archive/push_note", "deny", OTHER),
+            Saved("alias/erase_note", "ask", OTHER, room="side"),
+            Saved("source/clear_note", None),
+            Saved("ignored/look_note", "deny", RECEIVER),
+            OCCUPIED_ALLOW,
+        )
+    if case in {"same", "scope"}:
+        scope: store.Scope = "chat" if case == "same" else "chat_and_routines"
+        return SEND_ASK, Saved("archive/push_note", "ask", OTHER, scope=scope)
+    if case == "shared":
+        return SEND_ASK, Saved("archive/push_note", "deny", OTHER, agent="space")
+    if case == "held":
+        return SEND_ASK, OCCUPIED_DENY
+    if case == "blocked":
+        return SEND_ASK, Saved("destination/post_note", "deny", RECEIVER)
+    if case == "gone":
+        return (Saved("source/erase_note", "deny"),)
+    if case == "allow":
+        return (Saved("source/send_note", "allow"),)
+    if case == "drift":
+        return SEND_ASK, Saved("archive/look_note", "deny", SOURCE)
+    if case == "absent":
+        return (Saved("source/send_note", "ask", agent="removed"),)
+    if case in {"detached", "admitted"}:
+        return (Saved("source/send_note", "ask", agent="agent-two"),)
+    if case == "standin":
+        return (Saved("source/send_note", "ask", agent="space"),)
+    if case in LOCAL:
+        return (Saved("source/send_note", "ask", agent=local_id),)
+    if case == "space-only":
+        return ()
+    return (SEND_ASK,)
+
+
+@pytest.mark.fresh_schema
+@pytest.mark.parametrize("case", PREVIEWS)
+async def test_swap_preview(
+    db_session: AsyncSession,
+    migrated_rules: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    code, message = PREVIEWS[case]
+    tenant = await make_tenant(db_session)
+    await make_tenant(db_session, platform="cli", workspace_id="local")
+    if case == "workspace":
+        await make_tenant(db_session)
+    if case == "shared":
+        await _claim(db_session, tenant)
+    await db_session.commit()
+    engine = (await db_session.connection()).engine
+    await db_session.rollback()
+    sessions = async_sessionmaker(engine)
+    local_id = await _preview_local(sessions, tenant, case) if case in LOCAL else ""
+    for row in _preview_rows(case, local_id):
+        await _save(db_session, tenant, row)
+    if case in SPACE_CASES:
+        await _preview_spaces(db_session, tenant, case)
+    if case == "archived":
+        await db_session.execute(
+            text("UPDATE tenants SET archived_at = now() WHERE id = :id"), {"id": tenant.id}
+        )
+    if case == "retired":
+        await db_session.execute(
+            text("UPDATE tenants SET retired_at = now() WHERE id = :id"), {"id": tenant.id}
+        )
+    await db_session.commit()
+
+    declaration = _receiver(tenant).model_dump(mode="json")
+    allowed = ["agent-one", "local"]
+    if case in {"excluded", "both"}:
+        allowed = ["agent-two"]
+    if case == "admitted":
+        allowed.append("agent-two")
+    if case == "ineligible":
+        allowed = []
+    declaration["agents"] = allowed
+    if case == "wrong":
+        declaration["workspaces"] = ["discord:elsewhere"]
+    deployment = Settings.model_validate(
+        {
+            "database": {"url": "postgresql+asyncpg://example.invalid/example"},
+            "cli": {"local_user": "operator"},
+            "mcp": {"public_url": PUBLIC},
+            "mcp_identity": {"servers": [declaration]},
+        }
+    )
+    loop = asyncio.get_running_loop()
+    calls: list[tuple[str, str]] = []
+    remote = _preview_agents(tenant, case)
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        if case == "failed":
+            return httpx.Response(500, json={"error": {"message": "private-marker"}})
+        return list_response([agent.model_dump(mode="json") for agent in remote])
+
+    def run(coro: Coroutine[Any, Any, None], *, console: object) -> None:
+        asyncio.run_coroutine_threadsafe(coro, loop).result()
+
+    @asynccontextmanager
+    async def runtime(_: Settings) -> AsyncIterator[SimpleNamespace]:
+        async with build_no_retry_anthropic(serve) as client:
+            yield SimpleNamespace(settings=deployment, sessionmaker=sessions, anthropic=client)
+
+    monkeypatch.setattr(cutover, "run_cli", run)
+    monkeypatch.setattr(cutover, "load_settings", lambda: deployment)
+    monkeypatch.setattr(cutover, "build_runtime", runtime)
+    path = tmp_path / "names.yaml"
+    doc = NAMES.document()
+    doc["servers"] = {"source": "Use the new server.", "archive": "Use the new server."}
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    target = "absent" if case == "unknown" else "destination"
+    args = ["swap-server", "--from", "source", "--from", "archive", "--to", target]
+    with statements(engine) as sent:
+        result = await asyncio.to_thread(
+            CliRunner().invoke, cutover.cutover_app, [*args, "--names", str(path), "--dry-run"]
+        )
+    assert result.exit_code == code, (result.output, result.exception)
+    assert message in result.stdout, result.output
+    assert "private-marker" not in result.output
+    assert CANARY not in result.output
+    assert "https://" not in result.output
+    assert "Nothing was written." in result.stdout
+    assert_read_only(sent)
+    if case in EARLY:
+        assert not calls
+    else:
+        assert calls == [("GET", "/v1/agents")]
+    if case in INCOMPLETE:
+        assert "Would move" not in result.output
+        return
+
+    assert sum("REPEATABLE READ, READ ONLY" in sql for sql in sent) == 1
+    assert sum("FROM agent_tool_rules" in sql and "ORDER BY" in sql for sql in sent) == 1
+    assert any("FROM selfhosted_agents" in sql for sql in sent)
+    assert any("FROM spaces" in sql for sql in sent)
+    assert "Space workspace" in result.stdout
+    if case != "output":
+        assert "Agent agent-two (agent-two) v1 no old connection" in result.stdout
+    last = result.stdout.splitlines()[-1]
+    if case == "clean":
+        assert "Agent agent-one (agent-one) v3 would move archive, source" in result.stdout
+        assert "prompt send_note would become post_note" in result.stdout
+        assert "toolset source default True always_allow" in result.stdout
+        assert "expected revision 0" in result.stdout
+        assert last == TOTAL_ONE
+    if case == "merge":
+        assert "archive/push_note=deny/chat" in result.stdout
+        assert "destination/post_note=allow/chat" in result.stdout
+        assert "-> destination/post_note would save deny/chat" in result.stdout
+        assert "expected revision 2" in result.stdout
+        assert "room side alias/erase_note=ask/chat left (unmapped)" in result.stdout
+        assert "source/clear_note=cleared/chat left (cleared)" in result.stdout
+        assert "ignored/" not in result.stdout
+        assert result.stdout.index("Clash") < result.stdout.index("Agent agent-one")
+        assert last == "Would move 2 + already saved 0 + left 2 = 4 source rows"
+    if case == "scope":
+        assert "archive/push_note=ask/chat_and_routines" in result.stdout
+    if case == "same":
+        assert result.stdout.count("-> destination/post_note") == 1
+    if case == "held":
+        assert last == "Would move 0 + already saved 1 + left 0 = 1 source rows"
+    if case == "allow":
+        assert "Allowances left 1" in result.stdout
+        assert "would save" not in result.stdout
+    if case == "shared":
+        assert f"Space {workspace_space_id(tenant.id)} room all" in result.stdout
+        assert last == TOTAL_SHARED
+    if case in {"absent", "detached", "archived-owner", "excluded", "both"}:
+        assert "would save" not in result.stdout
+        assert last == TOTAL_LEFT
+    if case == "both":
+        assert "would move archive, source" in result.stdout
+        assert "destination does not list this agent" in result.stdout
+    if case == "output":
+        assert "safe\nname" not in result.stdout
+    if case in LOCAL - {"archived-owner"}:
+        assert f"Agent local ({local_id}) v1" in result.stdout
+        assert "expected one toolset for source" not in result.stdout
+    if case == "extension":
+        assert "toolset source default True always_allow" in result.stdout
+    if case == "archived-owner":
+        assert f"Agent local ({local_id})" not in result.stdout
+    if case in SPACE_CASES:
+        assert "Stored Space policy revision 1" in result.stdout
+    if case == "space":
+        assert "Space north receiver destination missing" in result.stdout
+    if case == "ready":
+        assert "Space north agent agent-one" in result.stdout
+        assert "Space north row " in result.stdout
+    if case == "room":
+        assert f"Room {ROOM} agent agent-two" in result.stdout
+    if case == "space-only":
+        assert last == "Would move 0 + already saved 0 + left 0 = 0 source rows"
+
+
+@pytest.mark.parametrize("case", ["apply", "duplicate", "two-targets", "unknown-source", "same"])
+def test_swap_usage(case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse() -> Settings:
+        raise AssertionError("opened runtime")
+
+    monkeypatch.setattr(cutover, "load_settings", refuse)
+    path = tmp_path / "names.json"
+    path.write_text(json.dumps(NAMES.document()), encoding="utf-8")
+    target = "source" if case == "same" else "destination"
+    args = ["swap-server", "--from", "source", "--to", target, "--names", str(path)]
+    if case != "apply":
+        args += ["--dry-run"]
+    if case == "duplicate":
+        args += ["--from", "source"]
+    if case == "two-targets":
+        args += ["--to=destination"]
+    if case == "unknown-source":
+        args += ["--from", "absent"]
+    result = CliRunner(env={"COLUMNS": "200"}).invoke(cutover.cutover_app, args)
+    assert result.exit_code == 2
+    expected = {
+        "apply": "Only a dry run is available",
+        "duplicate": "Name each old server once",
+        "two-targets": "Give one destination",
+        "unknown-source": "List each old server in the names file",
+        "same": "Give one destination",
+    }
+    assert expected[case] in result.output
+
+
+async def test_swap_empty_sources(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session)
+    with pytest.raises(ValueError, match=r"^Choose at least one source address\.$"):
+        await read_swap_report(
+            db_session,
+            tenant_id=tenant.id,
+            agents=_agents(tenant),
+            source_url=(),
+            destination=_receiver(tenant),
+            public_url=PUBLIC,
+            names=NAMES,
+        )
