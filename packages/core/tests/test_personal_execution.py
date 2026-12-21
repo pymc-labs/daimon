@@ -269,6 +269,7 @@ async def test_personal_read_preserves_caller_failure(
         "child-session",
         "child-connection",
         "child-exit",
+        "child-throw",
         "child-outer",
         "child-commit",
         "child-commit-outer",
@@ -296,6 +297,16 @@ async def test_personal_snapshot_has_one_owner_and_one_completed_entry(
     else:
         with pytest.raises(door_execution.ExecutionRefused) as refused:
             async with reader.read() as locked:
+                if use in {"child-first", "concurrent", "child-exit", "child-throw"}:
+                    owner = asyncio.current_task()
+                    end = door_execution._Side.end
+
+                    def checked_end(side):
+                        if side.db is locked.inner and side.sync.disposer is None:
+                            assert asyncio.current_task() is owner
+                        return end(side)
+
+                    monkeypatch.setattr(door_execution._Side, "end", checked_end)
                 if use == "second":
                     await _read_marker(locked, reader.account_id)
                     with pytest.raises(door_execution.ExecutionRefused) as entry:
@@ -324,20 +335,28 @@ async def test_personal_snapshot_has_one_owner_and_one_completed_entry(
                             db = snapshot if use == "child-session" else await snapshot.connection()
                             with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
                                 await asyncio.create_task(db.scalar(text("SELECT 43")))
-                if use == "child-exit":
-                    context = locked.snapshot()
+                if use in {"child-exit", "child-throw"}:
+                    context = locked.locked.snapshot()
                     await context.__aenter__()
 
-                    async def finish() -> None:
-                        await context.__aexit__(None, None, None)
+                    async def finish() -> str | None:
+                        try:
+                            if use == "child-throw":
+                                await context.__aexit__(ValueError, ValueError("child"), None)
+                            else:
+                                await context.__aexit__(None, None, None)
+                        except door_execution.ExecutionRefused as error:
+                            return error.reason
+                        return None
 
                     def no_probe(*_args: object) -> None:
-                        pytest.fail("A child must be refused before the probe")
+                        pytest.fail("A failed snapshot must not reach the probe")
 
                     with monkeypatch.context() as patch:
                         patch.setattr(AsyncSession, "execute", no_probe)
+                        assert await asyncio.create_task(finish()) == "invalid"
                         with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
-                            await asyncio.create_task(finish())
+                            await context.__aexit__(None, None, None)
                 if use.startswith("child-commit"):
                     await locked.outer.execute(
                         update(Tenant)
@@ -892,7 +911,7 @@ async def test_personal_identity_lock(personal_reader: PersonalReader) -> None:
         )
     async with reader.open() as locked:
         public = {name for name in dir(locked) if not name.startswith("_")}
-        assert public == {"lock_identity", "snapshot"}
+        assert public == {"lock_identity", "snapshot", "evidence"}
         await locked.lock_identity(_identity(reader))
         async with reader.sessions() as probe:
             account = select(Account.id).where(Account.id == reader.account_id)
@@ -949,9 +968,22 @@ async def test_personal_snapshot_surface(personal_reader, monkeypatch):
         assert await view.email() == address
 
 
-@pytest.mark.parametrize("name", ["lock_identity", "role", "email"])
+@pytest.mark.parametrize("name", ["lock_identity", "role", "email", "evidence"])
 async def test_personal_child_stops_before_query(personal_reader, monkeypatch, name):
+    from daimon.core.personal_access import PersonalEvidenceRequest
+
+    from .test_personal_access import _request_values
+
     reader = personal_reader
+    identity = _identity(reader)
+    async with reader.sessions.begin() as writer:
+        await replace_members(
+            writer,
+            tenant_id=reader.tenant_id,
+            members={"42": False},
+            workspace_name="Example",
+            now=datetime(2026, 12, 13, tzinfo=UTC),
+        )
 
     def unexpected(*_args, **_kwargs):
         pytest.fail("A child reached the database API")
@@ -961,16 +993,23 @@ async def test_personal_child_stops_before_query(personal_reader, monkeypatch, n
         assert callable(method), f"Missing owned operation {name}"
         with monkeypatch.context() as patch:
             patch.setattr(AsyncSession, "execute", unexpected)
+            patch.setattr(door_execution, "_begin", unexpected)
             with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
                 await asyncio.create_task(method(*args))
 
     with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
         async with reader.open() as locked:
-            if name == "lock_identity":
-                await child(locked, _identity(reader))
+            await locked.lock_identity(identity)
+            if name in ("lock_identity", "evidence"):
+                argument = (
+                    identity
+                    if name == "lock_identity"
+                    else PersonalEvidenceRequest(**_request_values(identity))
+                )
+                await child(locked, argument)
                 with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
                     async with locked.snapshot():
-                        pytest.fail("A refused identity lock must prevent snapshot entry")
+                        pytest.fail("Child misuse must prevent snapshot entry")
             else:
                 with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
                     async with locked.snapshot() as snapshot:

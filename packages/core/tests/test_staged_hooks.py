@@ -66,6 +66,14 @@ UNGATED: dict[str, Mention] = {
         "the access policy's `spaces` field, put in its `space_order`"
     ),
     "core/daimon/core/stores/access_policy.py": Mention("the access policy's `spaces` field"),
+    "core/daimon/core/personal_access.py": Mention(
+        "policy fields and the effective Spaces value from the fixed confirmation statement",
+        read_by="core/daimon/core/personal_access.py",
+    ),
+    "core/daimon/core/stores/personal_evidence.py": Mention(
+        "Space identities and the workspace switch inputs observed with the original proof",
+        read_by="core/daimon/core/personal_access.py",
+    ),
     "adapters/cli/daimon/adapters/cli/commands/spaces.py": Mention(
         "the Spaces file's `spaces:` key; the commands read the switch with `spaces_on`"
     ),
@@ -198,6 +206,37 @@ def test_every_staged_switch_is_read_through_switch_on() -> None:
     """Found from the code: a staged switch's key goes to `switch_on`, or its file is in
     `UNGATED` with its reason, and every file that reads a switch passes the hook test."""
     found = list(_staged_keys())
+    expected_personal = {
+        "core/daimon/core/personal_access.py": [
+            ("_placement", "spaces"),
+            ("_placement", "spaces"),
+            ("_policy_spaces", "spaces"),
+            ("_policy_spaces", "spaces"),
+            ("_switch_is_on", "spaces"),
+        ],
+        "core/daimon/core/stores/personal_evidence.py": [
+            ("", "spaces"),
+            ("_comparison", "spaces"),
+        ],
+    }
+    for path, expected in expected_personal.items():
+        tree = ast.parse((REPO_ROOT / "packages" / path).read_text())
+        actual = sorted(
+            (getattr(scope, "name", ""), node.value)
+            for scope in tree.body
+            for node in ast.walk(scope)
+            if isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and node.value in STAGED_SWITCHES
+        )
+        assert actual == expected, (path, actual)
+        if path.endswith("/personal_access.py"):
+            (reader,) = (
+                node
+                for node in tree.body
+                if isinstance(node, ast.FunctionDef) and node.name == "_switch_is_on"
+            )
+            assert not _on_problems(reader)
     ungated = {path for path, _, through in found if not through}
     stray = sorted(ungated - set(UNGATED))
     assert not stray, (

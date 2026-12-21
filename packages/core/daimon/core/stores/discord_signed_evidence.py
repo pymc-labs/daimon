@@ -16,6 +16,7 @@ from daimon.core.stores.discord_gateway_lease import DISCORD_GATEWAY_LOCK_KEY
 from daimon.core.stores.discord_raw_facts import Member
 from sqlalchemy import BigInteger, DateTime, Nullable, Text, bindparam, func, select, text
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncSession
 
 SIGNED_PROOF_S: Final = 20
@@ -39,8 +40,9 @@ class EvidenceRefusal(Enum):
 
 # pg_locks is live, while the lease row comes from the statement's MVCC snapshot.
 # A connection replacement advances the lease before retaking the advisory locks.
-_OWNER_LOCKS = text("""
-    SELECT current_setting('transaction_isolation') = 'read committed' AND EXISTS (
+_READ_COMMITTED = "current_setting('transaction_isolation') = 'read committed'"
+_OWNER_PAIR = """
+    EXISTS (
         SELECT pid FROM pg_locks
         WHERE pid IS NOT NULL AND locktype = 'advisory'
           AND mode = 'ExclusiveLock' AND granted AND objsubid = 1
@@ -51,7 +53,13 @@ _OWNER_LOCKS = text("""
           )
         GROUP BY pid HAVING count(DISTINCT (classid, objid)) = 2
     )
-""")
+"""
+_OWNER_LOCKS = text(f"SELECT {_READ_COMMITTED} AND {_OWNER_PAIR}")
+CONFIRMATION_OWNER_COLUMNS_SQL = f"""
+    ({_READ_COMMITTED} AND current_setting('transaction_read_only') = 'off') AS mode_ok,
+    {_OWNER_PAIR} AS locks_held
+"""
+_CONFIRMATION_OWNER = text(f"SELECT {CONFIRMATION_OWNER_COLUMNS_SQL}")
 
 _LEASE_CURRENT = """
     EXISTS (
@@ -80,18 +88,17 @@ _POSITIVE_DEADLINES = """
 """
 
 
+def owner_lock_parameters(owner_key: int) -> dict[str, int]:
+    return {
+        "gateway_high": DISCORD_GATEWAY_LOCK_KEY >> 32,
+        "gateway_low": DISCORD_GATEWAY_LOCK_KEY & 0xFFFFFFFF,
+        "owner_high": owner_key >> 32,
+        "owner_low": owner_key & 0xFFFFFFFF,
+    }
+
+
 async def _observe_owner(session: AsyncSession, owner_key: int) -> bool:
-    return bool(
-        await session.scalar(
-            _OWNER_LOCKS,
-            {
-                "gateway_high": DISCORD_GATEWAY_LOCK_KEY >> 32,
-                "gateway_low": DISCORD_GATEWAY_LOCK_KEY & 0xFFFFFFFF,
-                "owner_high": owner_key >> 32,
-                "owner_low": owner_key & 0xFFFFFFFF,
-            },
-        )
-    )
+    return bool(await session.scalar(_OWNER_LOCKS, owner_lock_parameters(owner_key)))
 
 
 async def sample(
@@ -323,6 +330,36 @@ class ProofReadRefusal(Enum):
     EXPIRED = "expired"
 
 
+@dataclass(frozen=True, slots=True)
+class ConfirmationOwner:
+    """The transaction mode and the live lock pair from one observation."""
+
+    mode_ok: bool
+    locks_held: bool
+
+    @classmethod
+    def from_row(cls, row: RowMapping) -> ConfirmationOwner:
+        mode = row["mode_ok"]
+        locks = row["locks_held"]
+        if type(mode) is not bool or type(locks) is not bool:
+            raise ValueError("invalid confirmation owner observation")
+        return cls(mode, locks)
+
+    def refusal(self) -> ProofReadRefusal | None:
+        if not self.mode_ok:
+            return ProofReadRefusal.INVALID
+        if not self.locks_held:
+            return ProofReadRefusal.OWNER
+        return None
+
+
+async def observe_confirmation_owner(session: AsyncSession, owner_key: int) -> ConfirmationOwner:
+    """Observe the original transaction and both locks without reading the lease."""
+    params = owner_lock_parameters(owner_key)
+    row = (await session.execute(_CONFIRMATION_OWNER, params)).mappings().one()
+    return ConfirmationOwner.from_row(row)
+
+
 async def read_proof_in(
     session: AsyncSession, *, tenant_id: UUID
 ) -> ProofSnapshot | ProofReadRefusal:
@@ -374,44 +411,43 @@ def _monotonic() -> float:
     return asyncio.get_running_loop().time()
 
 
-async def confirm_proof_in(
-    session: AsyncSession, *, proof: StoredProof
-) -> ProofConfirmation | ProofReadRefusal:
-    if not await _observe_owner(session, proof.holder_owner_key):
-        return ProofReadRefusal.OWNER
-    statement = text(
-        """
-        {clock}
-        SELECT db_time.checked_at,
-               current_state.fresh_until,
-               EXISTS (
-                   SELECT 1
-                   FROM discord_signed_evidence AS p
-                   WHERE p.tenant_id = :tenant
-                     AND p.certification = :certification
-                     AND p.generation = :generation
-                     AND p.holder_owner_key = :owner
-                     AND p.bot_user_id = :bot
-                     AND p.contents_sha256 = :digest
-                     AND CAST(p.scan_facts AS text) = :scan_facts_json
-                     AND p.scan_started_at = :scan_started_at
-                     AND p.confirmed_at = :confirmed_at
-               ) AS same_proof,
-               {lease_current} AS same_acquisition,
-               {generation_current} AS current_generation,
-               ({positive_deadlines}) AS current_time_ok
-        FROM db_time
-        LEFT JOIN discord_audience_state AS current_state ON current_state.tenant_id = :tenant
-    """.format_map(
-            {
-                "clock": _CLOCK,
-                "lease_current": _LEASE_CURRENT,
-                "generation_current": _GENERATION_CURRENT,
-                "positive_deadlines": _POSITIVE_DEADLINES,
-            }
-        )
-    ).bindparams(bindparam("scan_facts_json", type_=Text()))
-    params = {
+PROOF_CONFIRMATION_CLOCK_SQL = _CLOCK
+PROOF_CONFIRMATION_COLUMNS_SQL = f"""
+    db_time.checked_at,
+    current_state.fresh_until,
+    EXISTS (
+        SELECT 1
+        FROM discord_signed_evidence AS p
+        WHERE p.tenant_id = :tenant
+          AND p.certification = :certification
+          AND p.generation = :generation
+          AND p.holder_owner_key = :owner
+          AND p.bot_user_id = :bot
+          AND p.contents_sha256 = :digest
+          AND CAST(p.scan_facts AS text) = :scan_facts_json
+          AND p.scan_started_at = :scan_started_at
+          AND p.confirmed_at = :confirmed_at
+    ) AS same_proof,
+    {_LEASE_CURRENT} AS same_acquisition,
+    {_GENERATION_CURRENT} AS current_generation,
+    ({_POSITIVE_DEADLINES}) AS current_time_ok
+"""
+PROOF_CONFIRMATION_FROM_SQL = """
+    FROM db_time
+    LEFT JOIN (
+        SELECT fresh_until FROM discord_audience_state WHERE tenant_id = :tenant
+    ) AS current_state ON true
+"""
+_PROOF_CONFIRMATION = text(f"""
+    {PROOF_CONFIRMATION_CLOCK_SQL}
+    SELECT {PROOF_CONFIRMATION_COLUMNS_SQL}
+    {PROOF_CONFIRMATION_FROM_SQL}
+""").bindparams(bindparam("scan_facts_json", type_=Text()))
+
+
+def start_proof_confirmation(proof: StoredProof) -> tuple[dict[str, object], float]:
+    """Bind the original proof and sample the clock for the immediately following statement."""
+    params: dict[str, object] = {
         "tenant": proof.tenant_id,
         "certification": proof.certification,
         "generation": proof.generation,
@@ -424,16 +460,47 @@ async def confirm_proof_in(
         "scan_s": SIGNED_SCAN_S,
         "proof_s": SIGNED_PROOF_S,
     }
-    sampled_at = _monotonic()
-    row = (await session.execute(statement, params)).one()
-    if not row.same_acquisition:
+    return params, _monotonic()
+
+
+def proof_confirmation_result(
+    *,
+    proof: StoredProof,
+    sampled_at: float,
+    checked_at: datetime,
+    fresh_until: datetime,
+    same_proof: bool,
+    same_acquisition: bool,
+    current_generation: bool,
+    current_time_ok: bool,
+) -> ProofConfirmation | ProofReadRefusal:
+    if not same_acquisition:
         return ProofReadRefusal.OWNER
-    if not row.same_proof:
+    if not same_proof:
         return ProofReadRefusal.REPLACED
-    if not row.current_generation:
+    if not current_generation:
         return ProofReadRefusal.EXPIRED
-    if row.checked_at < proof.confirmed_at:
+    if checked_at < proof.confirmed_at:
         return ProofReadRefusal.INVALID
-    if not row.current_time_ok:
+    if not current_time_ok:
         return ProofReadRefusal.EXPIRED
-    return ProofConfirmation(row.checked_at, row.fresh_until, sampled_at)
+    return ProofConfirmation(checked_at, fresh_until, sampled_at)
+
+
+async def confirm_proof_in(
+    session: AsyncSession, *, proof: StoredProof
+) -> ProofConfirmation | ProofReadRefusal:
+    if not await _observe_owner(session, proof.holder_owner_key):
+        return ProofReadRefusal.OWNER
+    params, sampled_at = start_proof_confirmation(proof)
+    row = (await session.execute(_PROOF_CONFIRMATION, params)).one()
+    return proof_confirmation_result(
+        proof=proof,
+        sampled_at=sampled_at,
+        checked_at=row.checked_at,
+        fresh_until=row.fresh_until,
+        same_proof=row.same_proof,
+        same_acquisition=row.same_acquisition,
+        current_generation=row.current_generation,
+        current_time_ok=row.current_time_ok,
+    )

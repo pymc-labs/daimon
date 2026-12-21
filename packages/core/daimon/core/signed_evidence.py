@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Final, Literal, TypeGuard, cast
 from uuid import UUID
@@ -47,15 +48,24 @@ from daimon.core.signed_contents import (
 from daimon.core.spaces import WORKSPACE, signed_room_of, spaces_of
 from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
+    PolicyBase,
     load_access_policy_and_revision,
     spaces_on,
 )
 from daimon.core.stores.audience_facts import StoredChannelFact, list_channel_facts
-from daimon.core.stores.discord_raw_facts import Channel, Member, RawFacts, raw_facts_in
+from daimon.core.stores.discord_raw_facts import (
+    Channel,
+    Member,
+    RawFacts,
+    StoredRawFacts,
+    raw_facts_in,
+)
 from daimon.core.stores.discord_signed_evidence import (
     SIGNED_PROOF_S,
     SIGNED_SCAN_S,
+    ProofConfirmation,
     ProofReadRefusal,
+    ProofSnapshot,
     StoredProof,
     confirm_proof_in,
     mirror_matches,
@@ -131,6 +141,34 @@ class SignedEvidence(_RoomEvidence):
     deadline: float
 
 
+@dataclass(frozen=True, slots=True)
+class EvidenceBase:
+    tenant_id: UUID
+    guild_id: str
+    sampled_at: float
+    snapshot: ProofSnapshot
+    policy: TenantAccessPolicy
+    base: PolicyBase
+
+
+@dataclass(frozen=True, slots=True)
+class EvidencePublication:
+    raw: StoredRawFacts
+    rows: tuple[StoredChannelFact, ...]
+    members: tuple[Member, ...]
+    proof: StoredProof | None
+    scan: ScanFacts | None
+    valid_until: datetime | None
+    pending: bool
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceWindow:
+    checked_at: datetime
+    valid_until: datetime
+    deadline: float
+
+
 _PROOF_REASONS: Final[Mapping[ProofReadRefusal, EvidenceReason]] = {
     ProofReadRefusal.INVALID: "invalid",
     ProofReadRefusal.OWNER: "unavailable",
@@ -143,7 +181,7 @@ def _monotonic() -> float:
     return asyncio.get_running_loop().time()
 
 
-def _clean_transaction(session: AsyncSession) -> bool:
+def clean_evidence_transaction(session: AsyncSession) -> bool:
     return (
         session.in_transaction()
         and session.is_active
@@ -178,7 +216,7 @@ def _normalized_members(raw: RawFacts) -> tuple[Member, ...]:
     )
 
 
-def _confirmed_history(
+def confirmed_history(
     history: History, *, raw: RawFacts, rows: Sequence[StoredChannelFact]
 ) -> History:
     channels = {channel.id: channel for channel in raw.channels}
@@ -219,30 +257,281 @@ def _confirmed_history(
     )
 
 
-def _bot_can_read(
-    bot: DiscordMember,
+def finite_number(value: object) -> TypeGuard[int | float]:
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(cast("int | float", value))
+    except OverflowError:
+        return False
+
+
+def evidence_window_live(deadline: float) -> bool:
+    now = _monotonic()
+    return finite_number(now) and finite_number(deadline) and 0 <= now < deadline
+
+
+def valid_evidence_timestamp(value: object) -> TypeGuard[datetime]:
+    if not isinstance(value, datetime):
+        return False
+    try:
+        if value.utcoffset() is None:
+            return False
+        return value.replace(tzinfo=None) not in (datetime.min, datetime.max) and value.astimezone(
+            UTC
+        ).replace(tzinfo=None) not in (datetime.min, datetime.max)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _proof_bounds(proof: StoredProof) -> tuple[datetime, datetime] | EvidenceRefused:
+    if (
+        not valid_evidence_timestamp(proof.scan_started_at)
+        or not valid_evidence_timestamp(proof.confirmed_at)
+        or proof.scan_started_at > proof.confirmed_at
+    ):
+        return EvidenceRefused("invalid")
+    if any(
+        not finite_number(seconds) or seconds <= 0 for seconds in (SIGNED_SCAN_S, SIGNED_PROOF_S)
+    ):
+        return EvidenceRefused("unavailable")
+    try:
+        scan_bound = proof.scan_started_at + timedelta(seconds=SIGNED_SCAN_S)
+        proof_bound = proof.confirmed_at + timedelta(seconds=SIGNED_PROOF_S)
+    except OverflowError:
+        return EvidenceRefused("invalid")
+    if not valid_evidence_timestamp(scan_bound) or not valid_evidence_timestamp(proof_bound):
+        return EvidenceRefused("invalid")
+    return scan_bound, proof_bound
+
+
+def _window_deadline(
+    sampled_at: float, checked_at: datetime, valid_until: datetime
+) -> float | None:
+    if (
+        not finite_number(sampled_at)
+        or sampled_at < 0
+        or not valid_evidence_timestamp(checked_at)
+        or not valid_evidence_timestamp(valid_until)
+    ):
+        return None
+    remaining = (valid_until - checked_at).total_seconds()
+    if not finite_number(remaining) or remaining <= 0:
+        return None
+    deadline = sampled_at + remaining
+    return deadline if finite_number(deadline) and deadline > sampled_at else None
+
+
+def evidence_deadline(
+    *, sampled_at: float, checked_at: datetime, valid_until: datetime
+) -> float | None:
+    deadline = _window_deadline(sampled_at, checked_at, valid_until)
+    if deadline is None:
+        return None
+    now = _monotonic()
+    return deadline if finite_number(now) and sampled_at <= now < deadline else None
+
+
+def _permission_bits(value: object) -> bool:
+    return type(value) is int and 0 <= value < 1 << 63
+
+
+def certified_bot_can_read(
+    member: Member,
     *,
     raw: RawFacts,
-    channels: Mapping[str, Channel],
-    parent_id: str,
+    checked_at: datetime,
     history: History,
+    parent_id: str | None,
 ) -> bool:
-    base = discord_base_permissions(bot, guild_id=raw.guild_id, role_permissions=raw.roles)
-    required = DISCORD_VIEW_CHANNEL | DISCORD_READ_HISTORY
-    room_ids = {parent_id, *(key.rsplit(":", 1)[1] for key in history.rooms)}
-    for room_id in room_ids:
-        bits = discord_channel_permissions(
-            bot,
-            guild_id=raw.guild_id,
-            base_permissions=base,
-            overwrites=tuple(
-                DiscordOverwrite(o.target_id, o.target_type, o.allow, o.deny)
-                for o in channels[room_id].overwrites
-            ),
-        )
-        if not (bits & DISCORD_ADMINISTRATOR or bits & required == required):
+    try:
+        if (
+            member.is_bot is not True
+            or not is_canonical_id(member.id)
+            or not is_canonical_id(raw.guild_id)
+            or not is_canonical_id(raw.owner_id)
+            or not valid_evidence_timestamp(checked_at)
+            or not all(is_canonical_id(role) and role in raw.roles for role in member.role_ids)
+            or raw.guild_id not in raw.roles
+            or not all(
+                is_canonical_id(role) and _permission_bits(bits) for role, bits in raw.roles.items()
+            )
+        ):
             return False
+        timeout = member.timed_out_until
+        if timeout is not None and not valid_evidence_timestamp(timeout):
+            return False
+        bot = DiscordMember(
+            user_id=member.id,
+            role_ids=frozenset(member.role_ids),
+            is_owner=member.id == raw.owner_id,
+            timed_out=timeout is not None and timeout > checked_at,
+        )
+        channels: dict[str, Channel] = {}
+        for channel in raw.channels:
+            if not is_canonical_id(channel.id) or channel.id in channels:
+                return False
+            channels[channel.id] = channel
+        prefix = f"discord:{raw.guild_id}:"
+        room_ids: set[str] = set()
+        for key in history.rooms:
+            if (
+                type(cast(object, key)) is not str
+                or not key.startswith(prefix)
+                or not is_canonical_id(key[len(prefix) :])
+            ):
+                return False
+            room_ids.add(key[len(prefix) :])
+        if parent_id is not None:
+            if not is_canonical_id(parent_id):
+                return False
+            room_ids.add(parent_id)
+        base = discord_base_permissions(bot, guild_id=raw.guild_id, role_permissions=raw.roles)
+        required = DISCORD_VIEW_CHANNEL | DISCORD_READ_HISTORY
+        for room_id in room_ids:
+            channel = channels.get(room_id)
+            if (
+                channel is None
+                or type(channel.type) is not int
+                or channel.type not in SIGNED_ROOM_TYPES
+            ):
+                return False
+            overwrites: dict[tuple[int, str], DiscordOverwrite] = {}
+            for overwrite in channel.overwrites:
+                key = overwrite.target_type, overwrite.target_id
+                if (
+                    type(overwrite.target_type) is not int
+                    or overwrite.target_type not in (0, 1)
+                    or not is_canonical_id(overwrite.target_id)
+                    or key in overwrites
+                    or (overwrite.target_type == 0 and overwrite.target_id not in raw.roles)
+                    or not _permission_bits(overwrite.allow)
+                    or not _permission_bits(overwrite.deny)
+                ):
+                    return False
+                overwrites[key] = DiscordOverwrite(
+                    overwrite.target_id, overwrite.target_type, overwrite.allow, overwrite.deny
+                )
+            bits = discord_channel_permissions(
+                bot,
+                guild_id=raw.guild_id,
+                base_permissions=base,
+                overwrites=tuple(overwrites.values()),
+            )
+            if not (bits & DISCORD_ADMINISTRATOR or bits & required == required):
+                return False
+    except (TypeError, ValueError, AttributeError, LookupError, OverflowError):
+        return False
     return True
+
+
+def certified_platform_admin(member: Member, *, raw: RawFacts) -> bool:
+    bits = discord_base_permissions(
+        DiscordMember(
+            user_id=member.id,
+            role_ids=frozenset(member.role_ids),
+            is_owner=member.id == raw.owner_id,
+        ),
+        guild_id=raw.guild_id,
+        role_permissions=raw.roles,
+    )
+    return is_guild_admin_by_permissions(
+        user_id=int(member.id),
+        owner_id=int(raw.owner_id),
+        administrator=bool(bits & DISCORD_ADMINISTRATOR),
+        manage_guild=bool(bits & DISCORD_MANAGE_GUILD),
+    )
+
+
+async def evidence_base_in(
+    session: AsyncSession, *, tenant_id: UUID
+) -> EvidenceBase | EvidenceRefused:
+    if not clean_evidence_transaction(session):
+        return EvidenceRefused("invalid")
+    sampled_at = _monotonic()
+    if not finite_number(sampled_at) or sampled_at < 0:
+        return EvidenceRefused("unavailable")
+    snapshot = await read_proof_in(session, tenant_id=tenant_id)
+    if isinstance(snapshot, ProofReadRefusal):
+        return EvidenceRefused(_PROOF_REASONS[snapshot])
+    if not valid_evidence_timestamp(snapshot.checked_at):
+        return EvidenceRefused("invalid")
+    try:
+        tenant = await get_tenant(session, tenant_id)
+        if (
+            tenant is None
+            or tenant.id != tenant_id
+            or tenant.platform != "discord"
+            or tenant.archived_at is not None
+            or not is_canonical_id(tenant.external_id)
+            or derive_tenant_uuid(platform="discord", workspace_id=tenant.external_id) != tenant_id
+        ):
+            return EvidenceRefused("invalid")
+        guild_id = tenant.external_id
+        if not await spaces_on(session, tenant_id):
+            return EvidenceRefused("space_denied")
+        policy, base = await load_access_policy_and_revision(session, tenant_id=tenant_id)
+    except (AccessPolicyUnreadable, ValidationError) as error:
+        if is_database_io_failure(error):
+            raise
+        return EvidenceRefused("invalid")
+    return EvidenceBase(tenant_id, guild_id, sampled_at, snapshot, policy, base)
+
+
+async def evidence_publication_in(
+    session: AsyncSession, *, base: EvidenceBase
+) -> EvidencePublication | EvidenceRefused:
+    raw = await raw_facts_in(session, base.tenant_id)
+    checked_at = base.snapshot.checked_at
+    if raw is not None and raw.facts.guild_id != base.guild_id:
+        return EvidenceRefused("invalid")
+    if (
+        raw is not None
+        and raw.fresh_until is not None
+        and not valid_evidence_timestamp(raw.fresh_until)
+    ):
+        return EvidenceRefused("invalid")
+    if raw is None or raw.generation <= 0 or not raw.usable(checked_at):
+        return EvidenceRefused("unavailable")
+    rows = tuple(await list_channel_facts(session, tenant_id=base.tenant_id))
+    proof = base.snapshot.proof
+    if proof is not None and proof.generation > raw.generation:
+        return EvidenceRefused("invalid")
+    if proof is not None and proof.generation < raw.generation:
+        proof = None
+    pending = proof is None
+    valid_until = None
+    scan = None
+    if proof is not None:
+        bounds = _proof_bounds(proof)
+        if isinstance(bounds, EvidenceRefused):
+            return bounds
+        if proof.confirmed_at > checked_at:
+            return EvidenceRefused("invalid")
+        if raw.fresh_until is None:
+            return EvidenceRefused("unavailable")
+        valid_until = min(*bounds, raw.fresh_until)
+        if checked_at >= valid_until:
+            return EvidenceRefused("unavailable")
+        try:
+            scan, digest = await asyncio.to_thread(_contents_digest, raw.facts, rows, proof)
+        except (ValueError, RecursionError):
+            return EvidenceRefused("invalid")
+        if digest != proof.contents_sha256:
+            return EvidenceRefused("invalid")
+    elif any(
+        not is_canonical_id(member.id)
+        or not all(is_canonical_id(role_id) for role_id in member.role_ids)
+        for member in raw.facts.members
+    ):
+        # Without a matching proof the encoder has not validated IDs before normalization.
+        return EvidenceRefused("invalid")
+    members = _normalized_members(raw.facts)
+    if not await mirror_matches(session, base.tenant_id, members):
+        if base.tenant_id in await list_synced(session, tenant_ids=(base.tenant_id,)):
+            return EvidenceRefused("audience_changed")
+        pending = True
+    return EvidencePublication(raw, rows, members, proof, scan, valid_until, pending)
 
 
 async def signed_evidence_in(
@@ -253,7 +542,7 @@ async def signed_evidence_in(
     expected_viewers: frozenset[str] | None = None,
 ) -> EvidenceCandidate | EvidenceRefused:
     """Calculate room evidence in the caller's fresh read-only snapshot."""
-    if not _clean_transaction(session):
+    if not clean_evidence_transaction(session):
         return EvidenceRefused("invalid")
     if (
         caller.path != ("turn", "discord", "channel")
@@ -287,76 +576,20 @@ async def signed_evidence_in(
     if expected_viewers is not None and not _viewer_ids(expected_viewers):
         return EvidenceRefused("invalid")
 
-    tenant_id = caller.tenant_id
-    sampled_at = _monotonic()
-    snapshot = await read_proof_in(session, tenant_id=tenant_id)
-    if isinstance(snapshot, ProofReadRefusal):
-        return EvidenceRefused(_PROOF_REASONS[snapshot])
-    checked_at = snapshot.checked_at
-    try:
-        tenant = await get_tenant(session, tenant_id)
-        if (
-            tenant is None
-            or tenant.id != tenant_id
-            or tenant.platform != "discord"
-            or tenant.archived_at is not None
-            or not is_canonical_id(tenant.external_id)
-            or derive_tenant_uuid(platform="discord", workspace_id=tenant.external_id) != tenant_id
-        ):
-            return EvidenceRefused("invalid")
-        guild_id = tenant.external_id
-        if not await spaces_on(session, tenant_id):
-            return EvidenceRefused("space_denied")
-        policy, base = await load_access_policy_and_revision(session, tenant_id=tenant_id)
-    except (AccessPolicyUnreadable, ValidationError):
-        return EvidenceRefused("invalid")
+    evidence = await evidence_base_in(session, tenant_id=caller.tenant_id)
+    if isinstance(evidence, EvidenceRefused):
+        return evidence
+    policy = evidence.policy
     if not policy.internal_role_ids:
         return EvidenceRefused("not_internal")
 
-    raw = await raw_facts_in(session, tenant_id)
-    if raw is not None and raw.facts.guild_id != guild_id:
-        return EvidenceRefused("invalid")
-    if raw is None or raw.generation <= 0 or not raw.usable(checked_at):
-        return EvidenceRefused("unavailable")
-    rows = await list_channel_facts(session, tenant_id=tenant_id)
-    proof = snapshot.proof
-    if proof is not None and proof.generation > raw.generation:
-        return EvidenceRefused("invalid")
-    if proof is not None and proof.generation < raw.generation:
-        proof = None
-    pending = proof is None
-    valid_until = None
-    facts = None
-    if proof is not None:
-        if not proof.scan_started_at <= proof.confirmed_at <= checked_at:
-            return EvidenceRefused("invalid")
-        assert raw.fresh_until is not None  # usable publication
-        valid_until = min(
-            proof.scan_started_at + timedelta(seconds=SIGNED_SCAN_S),
-            proof.confirmed_at + timedelta(seconds=SIGNED_PROOF_S),
-            raw.fresh_until,
-        )
-        if checked_at >= valid_until:
-            return EvidenceRefused("unavailable")
-        try:
-            facts, digest = await asyncio.to_thread(_contents_digest, raw.facts, rows, proof)
-        except (ValueError, RecursionError):
-            return EvidenceRefused("invalid")
-        if digest != proof.contents_sha256:
-            return EvidenceRefused("invalid")
-    elif any(
-        not is_canonical_id(member.id)
-        or not all(is_canonical_id(role_id) for role_id in member.role_ids)
-        for member in raw.facts.members
-    ):
-        # Without a matching proof the encoder has not validated IDs before normalization.
-        return EvidenceRefused("invalid")
-
-    members = _normalized_members(raw.facts)
-    if not await mirror_matches(session, tenant_id, members):
-        if tenant_id in await list_synced(session, tenant_ids=(tenant_id,)):
-            return EvidenceRefused("audience_changed")
-        pending = True
+    publication = await evidence_publication_in(session, base=evidence)
+    if isinstance(publication, EvidenceRefused):
+        return publication
+    raw, rows, proof = publication.raw, publication.rows, publication.proof
+    members, facts, valid_until = publication.members, publication.scan, publication.valid_until
+    pending = publication.pending
+    checked_at = evidence.snapshot.checked_at
 
     channels = {channel.id: channel for channel in raw.facts.channels}
     ordinary = {row.channel_id: row for row in rows}
@@ -484,16 +717,10 @@ async def signed_evidence_in(
 
     history = None
     if proof is not None and facts is not None:
-        history = _confirmed_history(calculation.history(), raw=raw.facts, rows=rows)
+        history = confirmed_history(calculation.history(), raw=raw.facts, rows=rows)
         member = members_by_id[proof.bot_user_id]  # the encoder verified the certified bot
-        bot = DiscordMember(
-            user_id=member.id,
-            role_ids=frozenset(member.role_ids),
-            is_owner=member.id == raw.facts.owner_id,
-            timed_out=member.timed_out_until is not None and member.timed_out_until > checked_at,
-        )
-        if not _bot_can_read(
-            bot, raw=raw.facts, channels=channels, parent_id=parent_id, history=history
+        if not certified_bot_can_read(
+            member, raw=raw.facts, checked_at=checked_at, history=history, parent_id=parent_id
         ):
             return EvidenceRefused("policy_denied")
 
@@ -505,29 +732,16 @@ async def signed_evidence_in(
 
     assert proof is not None and valid_until is not None
     assert thread_type is not None and category_id is not None and history is not None
-    deadline = sampled_at + (valid_until - checked_at).total_seconds()
-    if _monotonic() >= deadline:
+    deadline = evidence_deadline(
+        sampled_at=evidence.sampled_at, checked_at=checked_at, valid_until=valid_until
+    )
+    if deadline is None:
         return EvidenceRefused("unavailable")
-    member = members_by_id[asker_id]
-    bits = discord_base_permissions(
-        DiscordMember(
-            user_id=member.id,
-            role_ids=frozenset(member.role_ids),
-            is_owner=member.id == raw.facts.owner_id,
-        ),
-        guild_id=raw.facts.guild_id,
-        role_permissions=raw.facts.roles,
-    )
-    asker_platform_admin = is_guild_admin_by_permissions(
-        user_id=int(member.id),
-        owner_id=int(raw.facts.owner_id),
-        administrator=bool(bits & DISCORD_ADMINISTRATOR),
-        manage_guild=bool(bits & DISCORD_MANAGE_GUILD),
-    )
+    asker_platform_admin = certified_platform_admin(members_by_id[asker_id], raw=raw.facts)
     return EvidenceCandidate(
         _RoomEvidence(
-            tenant_id,
-            guild_id,
+            evidence.tenant_id,
+            evidence.guild_id,
             thread_id,
             thread_type,
             parent_id,
@@ -543,8 +757,8 @@ async def signed_evidence_in(
             room,
             restrictions,
             effective,
-            base.rev,
-            base.digest,
+            evidence.base.rev,
+            evidence.base.digest,
             proof.generation,
             proof.certification,
         ),
@@ -555,36 +769,110 @@ async def signed_evidence_in(
     )
 
 
+def begin_evidence_confirmation(
+    session: AsyncSession, *, checked_at: datetime, valid_until: datetime, deadline: float
+) -> float | EvidenceRefused:
+    if (
+        not clean_evidence_transaction(session)
+        or not valid_evidence_timestamp(checked_at)
+        or not valid_evidence_timestamp(valid_until)
+    ):
+        return EvidenceRefused("invalid")
+    now = _monotonic()
+    if (
+        checked_at >= valid_until
+        or not finite_number(deadline)
+        or not finite_number(now)
+        or not 0 <= now < deadline
+    ):
+        return EvidenceRefused("unavailable")
+    return now
+
+
+def finish_evidence_confirmation(
+    *,
+    sampled_at: float,
+    proof: StoredProof,
+    checked_at: datetime,
+    valid_until: datetime,
+    deadline: float,
+    confirmation: ProofConfirmation | ProofReadRefusal,
+) -> EvidenceWindow | EvidenceRefused:
+    if isinstance(confirmation, ProofReadRefusal):
+        return EvidenceRefused(_PROOF_REASONS[confirmation])
+    if (
+        not finite_number(sampled_at)
+        or sampled_at < 0
+        or not finite_number(confirmation.sampled_at)
+        or confirmation.sampled_at < sampled_at
+        or not finite_number(deadline)
+        or deadline <= 0
+    ):
+        return EvidenceRefused("unavailable")
+    if (
+        not valid_evidence_timestamp(checked_at)
+        or not valid_evidence_timestamp(valid_until)
+        or not valid_evidence_timestamp(confirmation.checked_at)
+        or not valid_evidence_timestamp(confirmation.fresh_until)
+        or confirmation.checked_at < checked_at
+    ):
+        return EvidenceRefused("invalid")
+    bounds = _proof_bounds(proof)
+    if isinstance(bounds, EvidenceRefused):
+        return bounds
+    valid_until = min(valid_until, *bounds, confirmation.fresh_until)
+    observed_deadline = _window_deadline(
+        confirmation.sampled_at, confirmation.checked_at, valid_until
+    )
+    if observed_deadline is None:
+        return EvidenceRefused("unavailable")
+    deadline = min(deadline, observed_deadline)
+    now = _monotonic()
+    if not finite_number(now) or not confirmation.sampled_at <= now < deadline:
+        return EvidenceRefused("unavailable")
+    return EvidenceWindow(confirmation.checked_at, valid_until, deadline)
+
+
+async def confirm_evidence_window(
+    session: AsyncSession,
+    *,
+    proof: StoredProof,
+    checked_at: datetime,
+    valid_until: datetime,
+    deadline: float,
+) -> EvidenceWindow | EvidenceRefused:
+    sampled_at = begin_evidence_confirmation(
+        session, checked_at=checked_at, valid_until=valid_until, deadline=deadline
+    )
+    if isinstance(sampled_at, EvidenceRefused):
+        return sampled_at
+    confirmation = await confirm_proof_in(session, proof=proof)
+    return finish_evidence_confirmation(
+        sampled_at=sampled_at,
+        proof=proof,
+        checked_at=checked_at,
+        valid_until=valid_until,
+        deadline=deadline,
+        confirmation=confirmation,
+    )
+
+
 async def confirm_signed_evidence(
     session: AsyncSession, *, candidate: EvidenceCandidate
 ) -> SignedEvidence | EvidenceRefused:
     """Confirm the exact proof on the caller's lock-holding transaction."""
-    if not _clean_transaction(session):
-        return EvidenceRefused("invalid")
-    if _monotonic() >= candidate.deadline:
-        return EvidenceRefused("unavailable")
-
-    proof = candidate.proof
-    confirmation = await confirm_proof_in(session, proof=proof)
-    if isinstance(confirmation, ProofReadRefusal):
-        return EvidenceRefused(_PROOF_REASONS[confirmation])
-    if confirmation.checked_at < candidate.checked_at:
-        return EvidenceRefused("invalid")
-    valid_until = min(
-        candidate.valid_until,
-        proof.scan_started_at + timedelta(seconds=SIGNED_SCAN_S),
-        proof.confirmed_at + timedelta(seconds=SIGNED_PROOF_S),
-        confirmation.fresh_until,
+    window = await confirm_evidence_window(
+        session,
+        proof=candidate.proof,
+        checked_at=candidate.checked_at,
+        valid_until=candidate.valid_until,
+        deadline=candidate.deadline,
     )
-    deadline = min(
-        candidate.deadline,
-        confirmation.sampled_at + (valid_until - confirmation.checked_at).total_seconds(),
-    )
-    if confirmation.checked_at >= valid_until or _monotonic() >= deadline:
-        return EvidenceRefused("unavailable")
+    if isinstance(window, EvidenceRefused):
+        return window
     return SignedEvidence(
         **{field.name: getattr(candidate.facts, field.name) for field in fields(_RoomEvidence)},
-        checked_at=confirmation.checked_at,
-        valid_until=valid_until,
-        deadline=deadline,
+        checked_at=window.checked_at,
+        valid_until=window.valid_until,
+        deadline=window.deadline,
     )
