@@ -14,6 +14,7 @@ import {
 import { toast } from "sonner"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
+import { absolute } from "@/lib/format"
 import { json } from "@/test/render"
 
 import { CompanyDataKeys } from "./CompanyDataKeys"
@@ -394,8 +395,8 @@ describe("Company-data keys interactions", () => {
     await h.mount()
     expect(screen.getByText("Loading your keys…")).toBeVisible()
     await settle(get, json([A]))
-    expect(screen.getByText("2026-01-01 00:00:00 UTC")).toBeVisible()
-    expect(screen.getByText("2026-01-31 00:00:00 UTC")).toBeVisible()
+    expect(screen.getByText(absolute(A.created_at))).toBeVisible()
+    expect(screen.getByText(absolute(A.expires_at))).toBeVisible()
     expect(h.fetch).toHaveBeenCalledExactlyOnceWith(ROOT, {
       method: "GET",
       signal: expect.any(AbortSignal),
@@ -414,6 +415,11 @@ describe("Company-data keys interactions", () => {
     expect(screen.getByText("Read only. Rooms with outside guests are excluded.")).toBeVisible()
     expect(screen.getByText("Each key expires after 30 days. You can revoke it at any time.")).toBeVisible()
     expect(screen.getAllByRole("button", { name: createLabel })).toHaveLength(1)
+    expect(button(createLabel)).toHaveAttribute("data-variant", "default")
+    expect(
+      screen.getByRole("region", { name: "Company-data keys" }),
+      "phone buttons have a 44 px minimum",
+    ).toHaveClass("max-sm:[&_button]:min-h-11")
     expect(h.methods()).toEqual(["GET"])
   })
 
@@ -430,6 +436,10 @@ describe("Company-data keys interactions", () => {
     if (rows.length === 0) {
       expect(screen.getByText("You have no company-data keys.")).toBeVisible()
     } else {
+      const revoke = rowButton(1)
+      expect.soft(revoke, "row Revoke has a visible border").toHaveAttribute("data-variant", "outline")
+      expect.soft(revoke, "row Revoke uses destructive text").toHaveClass("text-destructive")
+      expect.soft(revoke, "row Revoke uses normal button size").toHaveAttribute("data-size", "default")
       await pressRow(1)
       expect(screen.getByRole("heading", { name: "Revoke this company-data key?" })).toBeVisible()
       h.answer({ ok: true })
@@ -497,6 +507,11 @@ describe("Company-data keys interactions", () => {
     h.answer(issued, 201)
     await press(createLabel)
     const field = visibleField()
+    expect(field.rows).toBe(5)
+    expect(field.wrap).toBe("soft")
+    expect.soft(field, "five complete scrolling lines").toHaveClass("block", "p-0", "break-all")
+    expect.soft(field.parentElement, "padding outside the scrolling field")
+      .toHaveClass("rounded-md", "border", "bg-muted", "p-3")
     expect(screen.getAllByRole("textbox")).toHaveLength(1)
     h.noLeak()
     h.answer([B, A])
@@ -517,24 +532,37 @@ describe("Company-data keys interactions", () => {
     const pending = deferred<void>()
     const write = clipboard(() => pending.promise)
     h.answer([])
-    h.answer(issued, 201)
+    const key = SECRET.padEnd(2_048, "x")
+    const guidance = "Scroll if needed. “Copy key” copies the full key."
+    h.answer({ ...issued, token: key }, 201)
     await h.mount()
     button(createLabel).focus()
     await keys.keyboard("{Enter}")
-    visibleField()
+    const field = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Company-data key" })
+    expect(field).toBeVisible()
+    expect(field.readOnly).toBe(true)
+    expect(field).toHaveValue(key)
+    expect(field.defaultValue).toBe("")
+    expect(field.textContent).toBe("")
     expect(screen.getByRole("heading", { name: "Copy your key now" })).toHaveFocus()
-    expect(screen.getByText("Expires 2026-02-01 00:00:00 UTC")).toBeVisible()
+    expect.soft(field, "full-copy guidance describes the key").toHaveAccessibleDescription(guidance)
+    expect.soft(screen.queryByText(guidance), "full-copy guidance is visible").toBeVisible()
+    expect.soft(screen.queryByText(`Expires ${absolute(B.expires_at)}`), "local reveal expiry").toBeVisible()
     const copy = button("Copy key")
     act(() => {
       copy.click()
       copy.click()
     })
-    expect(write).toHaveBeenCalledExactlyOnceWith(SECRET)
+    expect(write, "copies all 2,048 characters").toHaveBeenCalledExactlyOnceWith(key)
     expect(button("Copy key")).toBeDisabled()
     expect(screen.getByText("Copying…")).toBeVisible()
+    expect.soft(field, "guidance remains while copying").toHaveAccessibleDescription(guidance)
     await act(async () => { pending.resolve(undefined) })
     expect(screen.getByRole("status")).toHaveTextContent("Key copied.")
     expect(button("Done")).toHaveFocus()
+    expect(field, "copied key retains the scrolling cue").toHaveAccessibleDescription("Scroll if needed.")
+    expect(screen.queryByText(guidance)).not.toBeInTheDocument()
+    expect(field).toHaveValue(key)
     h.noLeak()
   })
 
@@ -555,6 +583,10 @@ describe("Company-data keys interactions", () => {
       await press("Copy key")
       expect(screen.getByRole("status")).toHaveTextContent("Select the key and copy it manually.")
       expect(field).toHaveFocus()
+      expect(field, "manual selection retains the scrolling cue")
+        .toHaveAccessibleDescription("Scroll if needed.")
+      expect(screen.getByText("Scroll if needed.")).toBeVisible()
+      noButton("Copy key")
       expect(field.selectionStart).toBe(0)
       expect(field.selectionEnd).toBe(SECRET.length)
       expect(write).toHaveBeenCalledTimes(mode === "missing" ? 0 : 1)
@@ -699,7 +731,7 @@ describe("Company-data keys interactions", () => {
       const parsed = { ...issued }
       await settle(post, retainedAnswer(parsed))
       expect(parsed).not.toHaveProperty("token")
-      expect(screen.getByText("2026-01-31 00:00:00 UTC")).toBeVisible()
+      expect(screen.getByText(absolute(A.expires_at))).toBeVisible()
       noReveal()
       expect(write).not.toHaveBeenCalled()
       expect(toast).not.toHaveBeenCalled()
@@ -717,6 +749,18 @@ describe("Company-data keys interactions", () => {
     await press(createLabel)
     expect(screen.getByText(text, { exact: true })).toBeVisible()
     expect(button("Try again")).toBeVisible()
+    if (name === "workspace account") {
+      const action = button(text)
+      expect(action).toHaveAttribute("data-variant", "link")
+      expect.soft(action, "workspace sign-in is underlined without hover")
+        .toHaveClass("underline", "px-0", "text-left")
+      expect.soft(action, "workspace sign-in can wrap")
+        .toHaveClass("h-auto", "min-h-8", "max-w-full", "whitespace-normal")
+      expect.soft(button("Try again"), "sign-in takes priority over retry")
+        .toHaveAttribute("data-variant", "outline")
+    } else {
+      expect(button("Try again")).toHaveAttribute("data-variant", "default")
+    }
     noButton(createLabel)
     expect(h.methods()).toEqual(["GET", "POST"])
     h.noLeak()
@@ -763,8 +807,11 @@ describe("Company-data keys interactions", () => {
     await settle(refresh, json(rows))
     expect(screen.getByText(text, { exact: true })).toBeVisible()
     expect(screen.getAllByRole("group")).toHaveLength(rows.length)
-    expect(screen.getByText("2026-01-31 00:00:00 UTC")).toBeVisible()
+    expect.soft(button(createLabel), "uncertain creation does not promote another key")
+      .toHaveAttribute("data-variant", "outline")
+    expect(screen.getByText(absolute(A.expires_at))).toBeVisible()
     expect(button(createLabel)).toBeVisible()
+    noButton("Try again")
     noReveal()
     expect(h.methods()).toEqual(["GET", "POST", "GET"])
     h.noLeak()
@@ -790,22 +837,40 @@ describe("Company-data keys interactions", () => {
   })
 
   it.each([
-    { name: "different creation times", first: A },
-    { name: "identical creation times", first: { ...A, created_at: B.created_at } },
-  ])("permits a second key without replacing the first ($name)", async ({ first, name }) => {
+    { name: "different creation times", first: A, second: B, tied: false },
+    {
+      name: "identical creation times",
+      first: { ...B, id: A.id },
+      second: B,
+      tied: true,
+    },
+    {
+      name: "different seconds in the same displayed minute",
+      first: { ...B, id: A.id },
+      second: {
+        ...B,
+        created_at: "2026-01-02T00:00:39+00:00",
+        expires_at: "2026-02-01T00:00:39+00:00",
+      },
+      tied: true,
+    },
+  ])("permits a second key without replacing the first ($name)", async ({ first, second, tied }) => {
     const h = harness()
     h.answer([first])
-    h.answer(issued, 201)
-    h.answer([B, first])
+    h.answer({ ...second, token: SECRET }, 201)
+    h.answer([second, first])
     await h.mount()
     await press(createLabel)
     visibleField()
     await press("Done")
     expect(rowButton(1)).toBeVisible()
     expect(rowButton(2)).toBeVisible()
-    if (name === "identical creation times") {
-      expect(within(screen.getByRole("group", { name: "Key 1" })).getByText("Key 1")).toBeVisible()
-      expect(within(screen.getByRole("group", { name: "Key 2" })).getByText("Key 2")).toBeVisible()
+    for (const ordinal of [1, 2]) {
+      const label = `Key ${ordinal}`
+      const group = screen.getByRole("group", { name: label })
+      const shown = within(group).queryByText(label)
+      expect(shown !== null, `visible ordinal for ${label} follows the displayed minute`).toBe(tied)
+      if (tied) expect(shown).toBeVisible()
     }
     await pressRow(2)
     expect(screen.getByText("Key 2", { exact: true })).toBeVisible()
@@ -822,7 +887,10 @@ describe("Company-data keys interactions", () => {
     h.answer([B])
     await h.mount()
     await pressRow(2)
-    expect(screen.getByText("Created 2026-01-01 00:00:00 UTC")).toBeVisible()
+    expect.soft(screen.queryByText(`Created ${absolute(A.created_at)}`), "local confirmation creation").toBeVisible()
+    expect.soft(screen.queryByText(`Expires ${absolute(A.expires_at)}`), "local confirmation expiry").toBeVisible()
+    expect(button("Cancel")).toHaveAttribute("data-variant", "outline")
+    expect(button("Revoke")).toHaveAttribute("data-variant", "destructive")
     expect(button("Cancel")).toHaveFocus()
     await press("Cancel")
     expect(rowButton(2)).toHaveFocus()
@@ -849,7 +917,7 @@ describe("Company-data keys interactions", () => {
     noWrites()
     await settle(remove, json({ ok: true }))
     expect(screen.getByText(revoked)).toBeVisible()
-    expect(screen.getByText("2026-02-01 00:00:00 UTC")).toBeVisible()
+    expect(screen.getByText(absolute(B.expires_at))).toBeVisible()
     expect(screen.getAllByRole("group")).toHaveLength(1)
     expect(h.methods()).toEqual(["GET", "DELETE", "GET"])
   })
@@ -870,6 +938,14 @@ describe("Company-data keys interactions", () => {
     await press("Revoke")
     expect(screen.getByText(text, { exact: true })).toBeVisible()
     expect(screen.getAllByRole("group")).toHaveLength(rows.length)
+    if (text === revokeUnknown) {
+      expect(button("Try again")).toHaveAttribute("data-variant", "default")
+      expect(button(createLabel), "retry takes priority over creating another key")
+        .toHaveAttribute("data-variant", "outline")
+    } else {
+      expect(button(createLabel)).toHaveAttribute("data-variant", "default")
+      noButton("Try again")
+    }
     expect(screen.queryByText(revoked)).not.toBeInTheDocument()
     expect(h.methods()).toEqual(["GET", "DELETE", "GET"])
   })
@@ -882,14 +958,14 @@ describe("Company-data keys interactions", () => {
       const expired = { ...C, created_at: "2025-11-01T00:00:00Z", expires_at: "2025-12-01T00:00:00Z" }
       h.answer(phase === "confirmation" ? [B, A, expired] : [expired])
       await h.mount()
-      expect(screen.queryByText("2025-12-01 00:00:00 UTC")).not.toBeInTheDocument()
+      expect(screen.queryByText(absolute(expired.expires_at))).not.toBeInTheDocument()
       if (phase === "confirmation") {
         await pressRow(2)
         await tick(Date.parse("2026-01-31T00:00:00Z") - Date.now() - 1)
         expect(screen.getByRole("heading", { name: "Revoke this company-data key?" })).toBeVisible()
         await tick(1)
-        expect(screen.queryByText("2026-01-31 00:00:00 UTC")).not.toBeInTheDocument()
-        expect(screen.getByText("2026-02-01 00:00:00 UTC")).toBeVisible()
+        expect(screen.queryByText(absolute(A.expires_at))).not.toBeInTheDocument()
+        expect(screen.getByText(absolute(B.expires_at))).toBeVisible()
         expect(screen.getByText(gone)).toBeVisible()
         expect(heading()).toHaveFocus()
         expect(h.methods()).toEqual(["GET"])
@@ -983,8 +1059,8 @@ describe("Company-data keys interactions", () => {
         method === "POST" ? retainedAnswer(late) : json({ ok: true }))
       if (method === "POST") expect(late).not.toHaveProperty("token")
     }
-    expect(screen.getByText("2026-01-31 00:00:00 UTC")).toBeVisible()
-    expect(screen.getByText("2026-02-01 00:00:00 UTC")).toBeVisible()
+    expect(screen.getByText(absolute(A.expires_at))).toBeVisible()
+    expect(screen.getByText(absolute(B.expires_at))).toBeVisible()
     expect(screen.queryByText(revoked)).not.toBeInTheDocument()
     noReveal()
     expect(h.methods()).toEqual(method === "GET" ? ["GET", "GET"] : ["GET", method, "GET"])
@@ -1014,7 +1090,7 @@ describe("Company-data keys interactions", () => {
     await press(createLabel)
     await settle(post, json(issued, 201))
     const field = visibleField()
-    expect(screen.getByText("Expires 2026-02-01 00:00:00 UTC")).toBeVisible()
+    expect(screen.getByText(`Expires ${absolute(B.expires_at)}`)).toBeVisible()
     expect(screen.getByRole("heading", { name: "Copy your key now" })).toHaveFocus()
     expect(h.methods()).toEqual(["GET", "GET", "POST"])
     await press("Copy key")
@@ -1334,7 +1410,7 @@ describe("Company-data keys interactions", () => {
       } else {
         ui.update({ ...identity, canCreate: false })
         await act(async () => {})
-        expect(screen.getByText("2026-02-01 00:00:00 UTC")).toBeVisible()
+        expect(screen.getByText(absolute(B.expires_at))).toBeVisible()
       }
       expect(screen.queryByText(revokeUnknown)).not.toBeInTheDocument()
     } else {
