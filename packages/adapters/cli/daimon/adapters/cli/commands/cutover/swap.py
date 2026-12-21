@@ -24,9 +24,11 @@ from daimon.core.stores.agent_tool_rules import StoredAgentToolRule
 from daimon.core.stores.selfhosted_resources import list_live_agent_records
 from daimon.core.stores.tenants import tenant_by_workspace
 from daimon.core.tool_safety import ToolSafetyPolicy, operator_denied_key
+from mux.contracts.ids import Provider
 from mux.contracts.resources import Agent, MCPConnection
 from mux.drivers.anthropic import AGENT_TOOLS_NAMESPACE, MCPToolset, agent_tools
 from mux.drivers.selfhosted import agent_tool_policy
+from mux.profiles import MANAGED_AGENTS, backend_profile, get_profile
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .names import Hit, Table, tool_name
@@ -326,23 +328,26 @@ class SwapPlan:
     review: bool
 
 
+def _mcp_policy_keys(provider: Provider) -> frozenset[str]:
+    """The connection settings the provider's own MCP tool takes, as its profile declares."""
+    return frozenset(get_profile(backend_profile(provider)).mcp_policy_keys)
+
+
 def _provider_permissions(
-    provider: str, connection: MCPConnection, prefix: str
+    provider: Provider, connection: MCPConnection, prefix: str
 ) -> tuple[list[str], list[tuple[str, str]]]:
     """Describe neutral provider settings without invoking the harness compiler."""
     policy = connection.tool_policy
     lines: list[str] = []
     permissions: list[tuple[str, str]] = []
     name = connection.name
-    recognized: set[str] = {"allowed_tools"} if provider in {"openai", "gemini"} else set()
-    if provider == "openai":
-        recognized.add("required")
-        if "required" in policy:
-            required = policy["required"]
-            if isinstance(required, bool):
-                lines.append(f"{prefix} required {required}")
-            else:
-                lines.append(f"{prefix} has an invalid required flag")
+    recognized = _mcp_policy_keys(provider)
+    if "required" in recognized and "required" in policy:
+        required = policy["required"]
+        if isinstance(required, bool):
+            lines.append(f"{prefix} required {required}")
+        else:
+            lines.append(f"{prefix} has an invalid required flag")
     if "allowed_tools" in policy and "allowed_tools" in recognized:
         allowed = policy["allowed_tools"]
         lines.append(f"{prefix} has a tool allowlist")
@@ -440,10 +445,11 @@ def _plan_alias(
                 lines.append(f"{who} connection {key} {value}")
 
     if url is not None and len(tools) != 1 and not implicit:
-        # For provider-owned records the connection can itself define the toolset.
+        # A provider whose own MCP tool carries the connection's settings compiles the
+        # connection as the toolset, so such a record needs no separate toolset.
         native_connection = (
             record is not None
-            and record.spec.model.provider in {"openai", "gemini"}
+            and bool(_mcp_policy_keys(record.spec.model.provider))
             and connection is not None
             and not tools
         )
@@ -537,7 +543,8 @@ def _plan_agent(
         review |= alias.review
     return AgentPlan(
         saved,
-        "anthropic" if record is None else record.spec.model.provider,
+        # Without a Daimon-held record the agent came from the Managed Agents index.
+        MANAGED_AGENTS.provider if record is None else record.spec.model.provider,
         qualifiers,
         tuple(aliases),
         prompts,

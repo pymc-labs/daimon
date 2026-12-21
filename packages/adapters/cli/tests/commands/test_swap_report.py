@@ -20,6 +20,9 @@ from alembic.operations import Operations
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.cli.commands import cutover
 from daimon.adapters.cli.commands.cutover.names import parse_table
+from daimon.adapters.cli.commands.cutover.swap import (
+    _plan_alias,  # pyright: ignore[reportPrivateUsage]
+)
 from daimon.adapters.cli.commands.cutover.swap_report import (
     IncompleteSwapRead,
     Status,
@@ -74,8 +77,8 @@ from daimon.testing.ma_models import tenant_metadata
 from daimon.testing.migrations import load_migration
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
-from mux.contracts.ids import ModelRef
-from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
+from mux.contracts.ids import ModelRef, Provider, ResourceRef, Revision
+from mux.contracts.resources import Agent, AgentSpec, MCPConnection, ToolSpec
 from mux.drivers.openai import Context, SDKTransport
 from mux.drivers.openai.agents import agent_body
 from mux.testing.drivers.anthropic.ma import build_no_retry_anthropic, list_response
@@ -2224,6 +2227,34 @@ def test_swap_usage(case: str, tmp_path: Path) -> None:
         "same": "Give one destination",
     }
     assert expected[case] in result.output
+
+
+@pytest.mark.parametrize(
+    ("provider", "allowlist", "required"),
+    [("anthropic", False, False), ("openai", True, True), ("gemini", True, False)],
+)
+def test_swap_reads_the_connection_settings_the_model_profile_declares(
+    provider: Provider, allowlist: bool, required: bool
+) -> None:
+    policy: dict[str, object] = {"allowed_tools": ["send_note"], "required": True}
+    connection = MCPConnection.model_validate(
+        {"name": "source", "url": SOURCE, "tool_policy": policy}
+    )
+    spec = AgentSpec(
+        name="a", model=ModelRef(provider=provider, id="example"), mcp_servers=(connection,)
+    )
+    ref = ResourceRef(id="a", kind="agent", provider=provider, account_scope_id="scope")
+    record = Agent(ref=ref, revision=Revision(local=1), spec=spec, created_at=datetime.now(UTC))
+    alias = _plan_alias(
+        who="A", name="source", url=SOURCE, source=True, destination=False, tools=(), record=record
+    )
+    lines = set(alias.lines)
+    assert ("A connection source has a tool allowlist" in lines) is allowlist
+    assert ("A connection source required True" in lines) is required
+    assert ("A connection source has unsupported provider settings" in lines) is not required
+    # Only a provider whose MCP tool carries the settings lets the connection be the toolset.
+    assert ("A expected one toolset for source" in lines) is not allowlist
+    assert bool(alias.permissions) is allowlist
 
 
 async def test_swap_empty_sources(db_session: AsyncSession) -> None:
