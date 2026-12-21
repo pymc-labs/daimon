@@ -472,10 +472,24 @@ async def test_personal_read_rejects_missing_or_inconsistent_space_identity(
     assert await _observe(room, request) == "invalid"
 
 
+def _settings_without_agents():
+    receiver = _personal_receiver(
+        "tools",
+        "https://receiver.example/mcp",
+        workspace=f"discord:{GUILD}",
+        agents=[],
+    )
+    settings = _personal_registration_settings([receiver])
+    (declaration,) = settings.mcp_identity.doors
+    assert declaration.agents == ()
+    return settings
+
+
 @pytest.mark.parametrize(
     ("fault", "expected"),
     [
         ("disabled claims", "connection"),
+        ("no agents", "connection"),
         ("endpoint", "connection"),
         ("digest", "connection"),
         ("workspace", "membership"),
@@ -499,7 +513,9 @@ async def test_personal_read_requires_current_registration_and_spaces(
         return real_select(settings, **keys)
 
     monkeypatch.setattr(personal_access, "personal_registration", select)
-    if fault in ("disabled claims", "endpoint"):
+    if fault == "no agents":
+        request = replace(request, settings=_settings_without_agents())
+    elif fault in ("disabled claims", "endpoint"):
         receiver = _personal_receiver(
             "tools",
             "https://changed.example/mcp"
@@ -661,11 +677,107 @@ async def _tool_rule(room, request, space, key, rule, *, agent="agent-a", url=No
         return record.id
 
 
-@pytest.mark.parametrize("case", ["combined", "operator", "renamed key"])
+async def _assert_bound_rule(room, *, mapped, saved="researcher", current="researcher"):
+    async with room.sessions() as observer:
+        row = (
+            await observer.execute(
+                text("""
+                    SELECT m.space_id, m.agent_name, r.space_id, r.agent_name, r.revision
+                    FROM space_agents AS m
+                    JOIN agent_tool_rules AS r
+                      ON r.tenant_id = m.tenant_id AND r.agent_id = m.ma_agent_id
+                    WHERE m.tenant_id = :tenant AND m.ma_agent_id = 'agent-b'
+                """),
+                {"tenant": room.tenant_id},
+            )
+        ).one()
+    assert tuple(row) == (mapped, saved, workspace_space_id(room.tenant_id), current, 1)
+
+
+async def _bound_rule(room, key, url):
+    from daimon.core.ma_identity import derive_agent_uuid
+
+    tenant = room.tenant_id
+    workspace = workspace_space_id(tenant)
+    async with room.sessions.begin() as writer:
+        await writer.execute(
+            text("""
+                INSERT INTO space_agents
+                    (tenant_id, agent_uuid, ma_agent_id, agent_name, space_id)
+                VALUES (:tenant, :agent, 'agent-b', 'researcher', :space)
+            """),
+            {
+                "tenant": tenant,
+                "agent": derive_agent_uuid(tenant_id=tenant, ma_agent_id="agent-b"),
+                "space": workspace,
+            },
+        )
+        record = _rule(tenant, workspace, key, "deny", url=url)
+        record.agent_id = "agent-b"
+        record.agent_name = "researcher"
+        writer.add(record)
+    await _assert_bound_rule(room, mapped=workspace)
+
+
+async def _rename_bound_agent(room):
+    from daimon.core.stores.agent_rename import rename_agent_references
+
+    async with room.sessions.begin() as writer:
+        await rename_agent_references(
+            writer, tenant_id=room.tenant_id, old="researcher", new="analyst"
+        )
+    await _assert_bound_rule(room, mapped=workspace_space_id(room.tenant_id), current="analyst")
+
+
+async def _move_bound_agent(room):
+    north = named_space_id(room.tenant_id, "north")
+    await room.write(
+        "UPDATE space_agents SET space_id=:space WHERE tenant_id=:tenant AND ma_agent_id='agent-b'",
+        space=north,
+    )
+    await _assert_bound_rule(room, mapped=north)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "combined",
+        "operator",
+        "renamed key",
+        "renamed owner",
+        "unrelated rename",
+        "wrong owner",
+        "discovery",
+    ],
+)
 async def test_personal_restrictions_use_the_whole_private_placement(
     certified_room, pinned_identity, owned_clock, case
 ):
     room = certified_room
+    if case in ("renamed owner", "unrelated rename", "wrong owner"):
+        request = _request(pinned_identity)
+        key, url, denied = (
+            ("other/summary", "https://other.example/mcp", frozenset())
+            if case == "unrelated rename"
+            else (
+                "tools/summary",
+                request.registration.registration.local_url,
+                frozenset({"summary"}),
+            )
+        )
+        await _bound_rule(room, key, url)
+        before = _confirmed(await _owned(room, request)).scope.tools
+        assert before.agents == ("agent-a",)
+        assert before.denied == denied
+        assert before.asks == before.operator_writes == frozenset()
+        if case == "wrong owner":
+            await _move_bound_agent(room)
+            assert await _owned(room, request) == "invalid"
+            return
+        await _rename_bound_agent(room)
+        after = _confirmed(await _owned(room, request)).scope.tools
+        assert after == before
+        return
     if case == "operator":
         from daimon.core.tool_safety import ToolSafetyPolicy
 
@@ -705,6 +817,8 @@ async def test_personal_restrictions_use_the_whole_private_placement(
         settings, platform="discord", workspace_id=GUILD, server="tools"
     )
     request = _request(pinned_identity, settings=settings, registration=selected)
+    if case == "discovery":
+        request = replace(request, tool=None, arguments=None)
     request = replace(
         request,
         agents=(
@@ -736,6 +850,7 @@ async def test_personal_restrictions_use_the_whole_private_placement(
     result = _confirmed(await _owned(room, request))
     assert result.scope.tools.agents == ("agent-a", "agent-b")
     assert result.scope.tools.denied == result.scope.tools.asks == frozenset({"summary"})
+    assert result.scope.tools.operator_writes == frozenset()
     document = personal_access.personal_read_document(result)
     assert isinstance(document, Document)
     assert tuple(space.name for space in document.place.spaces) == ("north",)
@@ -1414,6 +1529,7 @@ async def test_personal_request_is_validated_and_detached_before_await(
         ("duplicate", "connection"),
         ("stale", "connection"),
         ("empty agent", "invalid"),
+        ("agent list", "invalid"),
         ("malformed pair", "invalid"),
         ("invalid second tool", "invalid"),
         ("rule key", "invalid"),
@@ -1446,6 +1562,9 @@ async def test_personal_registration_and_rule_inputs_cannot_disappear(
         )
     elif fault == "empty agent":
         object.__setattr__(declaration, "agents", ("",))
+    elif fault == "agent list":
+        object.__setattr__(declaration, "agents", [])
+        _forbid_personal_call(monkeypatch, "personal_registration")
     elif fault == "malformed pair":
         object.__setattr__(declaration.door, "tools", (("summary", "read"), ("item",)))
     elif fault == "invalid second tool":
@@ -1771,6 +1890,11 @@ async def test_personal_confirmation_detects_identity_and_email_writers(
             ("policy", "invalid"),
             ("agent", "unavailable"),
             ("rule", "invalid"),
+            ("spaces", "invalid"),
+            ("pins", "invalid"),
+            ("binding name", "invalid"),
+            ("binding move", "invalid"),
+            ("rule rename", "invalid"),
             ("switch off", "spaces_off"),
             ("switch shadow", "spaces_off"),
             ("switch lock", "invalid"),
@@ -1885,6 +2009,45 @@ async def test_personal_confirmation_detects_policy_responder_agent_and_rule_wri
             )
             == expected
         )
+        return
+    if change in ("spaces", "pins", "binding name", "binding move", "rule rename"):
+        await _bound_rule(room, "tools/summary", request.registration.registration.local_url)
+        baseline = _confirmed(await _owned(room, request))
+        assert baseline.scope.tools.denied == frozenset({"summary"})
+
+        async def change_space():
+            if change == "spaces":
+                await room.write(
+                    "UPDATE spaces SET label='renamed' WHERE tenant_id=:tenant AND id=:space",
+                    space=named_space_id(room.tenant_id, "north"),
+                )
+            elif change == "pins":
+                await room.write(
+                    "DELETE FROM space_rooms WHERE tenant_id=:tenant AND channel_id=:room",
+                    room=GENERAL,
+                )
+            elif change == "binding name":
+                await room.write(
+                    "UPDATE space_agents SET agent_name='analyst' "
+                    "WHERE tenant_id=:tenant AND ma_agent_id='agent-b'"
+                )
+                await _assert_bound_rule(
+                    room, mapped=workspace_space_id(room.tenant_id), saved="analyst"
+                )
+            elif change == "binding move":
+                await _move_bound_agent(room)
+            else:
+                await _rename_bound_agent(room)
+
+        family = {
+            "spaces": "spaces",
+            "pins": "pins",
+            "binding name": "space_agents",
+            "binding move": "space_agents",
+            "rule rename": "rules",
+        }[change]
+        result = await _race(room, request, monkeypatch, placement, change_space, families={family})
+        assert result == expected
         return
     if change == "responder":
         await room.write(
@@ -2214,7 +2377,12 @@ async def test_personal_window_rejects_every_invalid_operand(
         for at in ("B begin", "calculate", "digest", "probe", "B close", "owner", "final", "commit")
         for fault in ("cancel", "child", "root", "retired")
     ]
-    + [("disposal", "cancel"), ("disposal", "child")],
+    + [
+        ("probe", "snapshot root"),
+        ("closing", "cancel"),
+        ("disposal", "cancel"),
+        ("disposal", "child"),
+    ],
 )
 async def test_personal_operation_cannot_recover_after_failure_or_retirement(
     certified_room,
@@ -2253,6 +2421,21 @@ async def test_personal_operation_cannot_recover_after_failure_or_retirement(
             await transaction.original.db.rollback()
             replacement = await transaction.original.db.begin()
             assert replacement is not transaction.original.session_tx
+        elif fault == "snapshot root":
+            snapshot = transaction.active_snapshot
+            assert snapshot is not None
+            assert snapshot.db is transaction.inner
+            transaction.original.check()
+            snapshot.check()
+            await snapshot.db.rollback()
+            replacement = await snapshot.db.begin()
+            connection = await snapshot.db.connection()
+            assert replacement is not snapshot.session_tx
+            assert snapshot.db.get_transaction() is replacement
+            assert connection is snapshot.conn
+            assert connection.get_transaction() is not None
+            assert connection.get_transaction() is not snapshot.connection_tx
+            transaction.original.check()
         elif fault == "retired":
             transaction.state = "retired"
         else:
@@ -2306,6 +2489,12 @@ async def test_personal_operation_cannot_recover_after_failure_or_retirement(
                     else "same_acquisition" in str(args[1])
                 ),
             )
+            if fault == "snapshot root":
+
+                async def no_disposal(*args, **kwargs):
+                    pytest.fail("the replaced snapshot reached normal B disposal")
+
+                patch.setattr(door_execution._Attempt, "wait_for_end", no_disposal)
         elif at == "B close":
             wrap(patch, door_execution._Attempt, "wait_for_end")
             _forbid_personal_call(patch, "begin_personal_confirmation")
@@ -2322,6 +2511,23 @@ async def test_personal_operation_cannot_recover_after_failure_or_retirement(
             patch.setattr(door_execution._ProtectedTransaction, "commit", checked_commit)
         elif at == "commit":
             wrap(patch, door_execution._ProtectedTransaction, "commit")
+        elif at == "closing":
+            close_session = door_execution._Side.close_session
+
+            async def close_during_disposal(side):
+                (transaction,) = actual
+                if side.db is transaction.original.db:
+                    assert transaction.state == "retired"
+                    assert side.sync.disposer is not None
+                    assert not side.returned()
+                    assert not transaction.attempt.released
+                    assert transaction.owner is not None
+                    assert transaction.owner is not asyncio.current_task()
+                    fired.append(transaction.state)
+                    assert transaction.owner.cancel()
+                await close_session(side)
+
+            patch.setattr(door_execution._Side, "close_session", close_during_disposal)
         else:
             wrap(patch, door_execution, "_finish")
 
@@ -2341,7 +2547,17 @@ async def test_personal_operation_cannot_recover_after_failure_or_retirement(
                     pytest.fail("evidence returned after interrupted final confirmation")
                 _confirmed(result)
 
-        if fault == "cancel":
+        if at == "closing":
+            owner = asyncio.create_task(protected())
+            with pytest.raises(asyncio.CancelledError):
+                await owner
+            assert owner.cancelled()
+            assert fired == ["retired"]
+            (transaction,) = actual
+            assert transaction.attempt.released
+            assert len(transaction.attempt.sides) == 2
+            assert all(side.returned() for side in transaction.attempt.sides)
+        elif fault == "cancel":
             with pytest.raises(asyncio.CancelledError) as caught:
                 await protected()
             assert caught.value is cancellation
@@ -2370,6 +2586,9 @@ async def test_personal_operation_cannot_recover_after_failure_or_retirement(
         "after owner",
         "deny after owner",
         "before commit",
+        "no agents after owner",
+        "no agents before commit",
+        "malformed before commit",
         "during commit",
         "after cleanup",
         "evidence before commit",
@@ -2444,7 +2663,13 @@ async def test_personal_result_survives_only_a_complete_current_exit(
             return await real_tools(session, **kwargs)
 
         monkeypatch.setattr(personal_access, "personal_tools_in", tools)
-    if change in ("after owner", "deny after owner", "cancel"):
+    early = {
+        "during B": "unavailable",
+        "after owner": "unavailable",
+        "deny after owner": "unavailable",
+        "no agents after owner": "connection",
+    }
+    if change in ("after owner", "deny after owner", "no agents after owner", "cancel"):
         real_owner = discord_signed_evidence.observe_confirmation_owner
 
         async def owner(*args, **kwargs):
@@ -2452,7 +2677,9 @@ async def test_personal_result_survives_only_a_complete_current_exit(
             assert result.mode_ok and result.locks_held
             if change == "cancel":
                 raise asyncio.CancelledError
-            if change == "deny after owner":
+            if change == "no agents after owner":
+                request.settings.mcp_identity = _settings_without_agents().mcp_identity
+            elif change == "deny after owner":
                 safety = request.settings.tool_safety
                 request.settings.tool_safety = safety.model_copy(
                     update={"denied": ("another-server",)}
@@ -2468,14 +2695,19 @@ async def test_personal_result_survives_only_a_complete_current_exit(
         async with _locked(room, identity, deadline=outer_deadline) as locked:
             await locked.lock_identity(identity)
             result = await locked.evidence(request)
-            if change in ("during B", "after owner", "deny after owner"):
-                assert result == "unavailable"
+            if change in early:
+                assert result == early[change]
                 return
             evidence_deadline = _confirmed(result).deadline
             if change.startswith("evidence "):
                 assert now < evidence_deadline < outer_deadline
             if change == "before commit":
                 request.settings.mcp.public_url = None
+            if change == "no agents before commit":
+                request.settings.mcp_identity = _settings_without_agents().mcp_identity
+            if change == "malformed before commit":
+                (declaration,) = request.settings.mcp_identity.doors
+                object.__setattr__(declaration, "agents", ("",))
             if change == "evidence before commit":
                 now = evidence_deadline
             if change == "outer before commit":
@@ -2491,15 +2723,15 @@ async def test_personal_result_survives_only_a_complete_current_exit(
         with pytest.raises(RuntimeError) as raised:
             await attempt()
         assert raised.value is caller_error
-    elif change in ("during B", "after owner", "deny after owner"):
+    elif change in early:
         await attempt()
         if change == "during B":
             assert seen == [{}]
     else:
         with pytest.raises(door_execution.ExecutionRefused) as refused:
             await attempt()
-        if change.startswith("evidence ") or change == "outer before commit":
-            assert refused.value.reason == "unavailable"
+        expected = "invalid" if change == "malformed before commit" else "unavailable"
+        assert refused.value.reason == expected
         assert bool(committed) == (
             change in ("during commit", "after cleanup", "evidence after cleanup")
         )
