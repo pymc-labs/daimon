@@ -32,6 +32,7 @@ async def record_fire_error(
     reason: TerminationReason | None,
     *,
     error_class: str | None = None,
+    deadline: float | None = None,
 ) -> bool:
     """Record a failure on a fresh session and tell the owner after commit.
 
@@ -48,7 +49,12 @@ async def record_fire_error(
         routine_id=subject.id,
     )
     try:
-        async with asyncio.timeout(1), sm() as s, s.begin():
+        # A cancelled turn has already spent part of this allowance revoking
+        # its execution grant. Never start another interval after that cleanup.
+        if deadline is not None and deadline <= asyncio.get_running_loop().time():
+            raise TimeoutError
+        budget = asyncio.timeout(1) if deadline is None else asyncio.timeout_at(deadline)
+        async with budget, sm() as s, s.begin():
             told = await store.fail(s, error=msg, reason=reason)
     except Exception:
         log.exception("record_result(error) failed", routine_id=str(subject.id))
