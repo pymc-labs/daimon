@@ -107,6 +107,7 @@ class Table:
         renames: Mapping[str, str],
         gone: Mapping[str, str],
         after_server: frozenset[str] = frozenset(),
+        qualifiers: Iterable[str] = (),
     ) -> None:
         self.servers = dict(servers)
         self.renames = dict(renames)
@@ -118,10 +119,11 @@ class Table:
         }
         alone = {n for n in self._tools if n not in self.after_server and not ordinary(n)}
         servers_alt, tools_alt = _alternatives(self.servers), _alternatives(self._tools)
+        qualified = _alternatives((*self.servers, *qualifiers))
         self._pattern = re.compile(
             _BEFORE
             + "(?:"
-            + rf"(?:mcp__)?(?P<server>{servers_alt}){_SEPARATOR}(?P<tool>{tools_alt}){_AFTER}"
+            + rf"(?:mcp__)?(?P<server>{qualified}){_SEPARATOR}(?P<tool>{tools_alt}){_AFTER}"
             + rf"|(?:mcp__)?(?P<mention>{servers_alt})(?![A-Za-z0-9\-]|_(?!_))"
             + rf"|(?P<alone>{_alternatives(alone)}){_AFTER}"
             + ")"

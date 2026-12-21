@@ -175,9 +175,10 @@ def _inventory(
     return AgentInventory(tuple(snapshots), tuple(collisions))
 
 
-def _successor(row: StoredAgentToolRule, names: Table) -> Name:
-    current = current_tool_key(row.tool_key).partition("/")[2]
-    saved = row.tool_key.partition("/")[2]
+def successor_for(key: str, names: Table) -> Name:
+    """Use the same current and historical names for saved rules and operator keys."""
+    current = current_tool_key(key).partition("/")[2]
+    saved = key.partition("/")[2]
     renamed = names.renamed(current)
     if current != saved and renamed.new == current:
         explicit = names.renamed(saved)
@@ -201,7 +202,7 @@ def _groups(
         if not any(same_mcp_url(row.server_url, url) for url in source_urls):
             continue
         key = _identity(row)
-        successor = _successor(row, names)
+        successor = successor_for(row.tool_key, names)
         if successor.new not in tools and not successor.say:
             successor = Name(successor.new, "The new server does not declare this tool.")
         status: Status
@@ -317,6 +318,7 @@ async def _report(
             tool = current_tool_key(row.tool_key).partition("/")[2]
             holders.aliases[row.space_id or row.agent_id, row.channel_id, tool].append(row)
     by_agent = {agent.id: agent.name for agent in inventory.agents}
+    counts = Counter(by_agent.values())
     checked: list[RuleMove] = []
     for placement, sources in groups.items():
         agent = placement[0]
@@ -341,6 +343,12 @@ async def _report(
                 move,
                 target=None,
                 reason="The receiver does not list the saved rule owner.",
+            )
+        elif owner is not None and counts[owner] != 1:
+            move = replace(
+                move,
+                target=None,
+                reason="The saved rule owner has an ambiguous registered name.",
             )
         checked.append(move)
 
@@ -379,6 +387,53 @@ async def _report(
         tuple(outcomes.values()),
         tuple(moves),
     )
+
+
+def effective_rules(
+    report: SwapReport, move: RuleMove
+) -> tuple[tuple[StoredAgentToolRule, ...], dict[str | None, ResolvedAgentToolRule]]:
+    """Resolve saved restrictions at this placement after all unblocked edits."""
+    if move.reason is not None:
+        return (), {}
+    source = move.sources[0]
+    tool = move.tool_key.partition("/")[2]
+
+    def applies(agent: str, space: uuid.UUID | None, room: str | None) -> bool:
+        if source.channel_id is not None and room not in (None, source.channel_id):
+            return False
+        if space is None:
+            return agent == source.agent_id
+        return space == source.space_id
+
+    rows = tuple(
+        row
+        for row in current_space_rows(report.saved_rules)
+        if applies(row.agent_id, row.space_id, row.channel_id)
+        and row.rule is not None
+        and same_mcp_url(row.server_url, report.destination_url)
+        and current_tool_key(row.tool_key).partition("/")[2] in (tool, "*")
+    )
+    targets = [
+        target
+        for other in report.moves
+        if (target := other.target) is not None
+        and target.tool_key == move.tool_key
+        and applies(target.agent_id, target.space_id, target.channel_id)
+    ]
+    rooms = {source.channel_id}
+    if source.channel_id is None:
+        rooms.update(row.channel_id for row in rows)
+        rooms.update(target.channel_id for target in targets)
+    effective: dict[str | None, ResolvedAgentToolRule] = {}
+    for room in sorted(rooms, key=lambda value: value or ""):
+        winner = resolve_call(row for row in rows if row.channel_id in (None, room))
+        for target in targets:
+            if target.channel_id in (None, room):
+                winner = stricter_agent_tool_rule(winner, target.rule)
+        if winner is None:
+            raise IncompleteSwapRead("A proposed restriction has no destination rule.")
+        effective[room] = winner
+    return rows, effective
 
 
 def prepare_swap(

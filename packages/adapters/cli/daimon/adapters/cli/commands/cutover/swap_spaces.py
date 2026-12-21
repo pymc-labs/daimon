@@ -5,16 +5,27 @@ from __future__ import annotations
 from collections import Counter
 
 from daimon.core.config import DoorServer
-from daimon.core.spaces import spaces_of
+from daimon.core.spaces import carried_added_or_changed, spaces_of
 from daimon.core.stores.access_policy import load_access_policy_and_revision, spaces_on
-from daimon.core.stores.spaces import agent_pins, space_bindings, space_ids
+from daimon.core.stores.spaces import (
+    agent_pins,
+    competing_pin,
+    pin_default,
+    space_bindings,
+    space_ids,
+    status_of,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .swap_report import SwapReport
 
 
 async def review_spaces(
-    session: AsyncSession, report: SwapReport, door: DoorServer, sources: set[str]
+    session: AsyncSession,
+    report: SwapReport,
+    door: DoorServer,
+    sources: set[str],
+    deployment_default: str | None = None,
 ) -> tuple[list[str], bool]:
     tenant_id = report.tenant_id
     policy, base = await load_access_policy_and_revision(session, tenant_id=tenant_id)
@@ -23,6 +34,8 @@ async def review_spaces(
     ids = await space_ids(session, tenant_id=tenant_id)
     bindings = await space_bindings(session, tenant_id=tenant_id)
     pins = await agent_pins(session, tenant_id=tenant_id)
+    status_record = await status_of(session, tenant_id=tenant_id)
+    default_agent = pin_default(status_record, deployment_default)
     state = "on" if enabled else "off or report only"
     lines = [f"Stored Space policy revision {base.rev}. Spaces {state}."]
     review = False
@@ -58,6 +71,13 @@ async def review_spaces(
         if space_id is None:
             lines.append(f"{prefix} has no stored row")
             review = True
+        carried = carried_added_or_changed(
+            {"meetings": [], "drive": {}, "integrations": []},
+            {key: value for key, value in spec.carried_settings.items() if value is not None},
+        )
+        for key in sorted(carried):
+            lines.append(f"{prefix} carried setting {key} needs conversion")
+            review = True
         old = sorted(sources.intersection(spec.mcp_servers))
         if old:
             lines.append(f"{prefix} old servers {', '.join(old)}")
@@ -68,7 +88,6 @@ async def review_spaces(
                 review = True
             if block and server == door.name:
                 lines.append(f"{prefix} receiver settings already present")
-                review = True
         present = door.name in spec.mcp_servers
         status = "present" if present else "missing"
         lines.append(f"{prefix} receiver {door.name} {status}")
@@ -95,7 +114,8 @@ async def review_spaces(
             if space_id is None or ids.pinned.get(room) != space_id:
                 lines.append(f"Room {room} has a different stored Space")
                 review = True
-            if room in pins:
+            held = rows.get(ids.pinned[room]) if room in ids.pinned else None
+            if competing_pin(pins.get(room), default_agent, held.kind if held else None):
                 lines.append(f"Room {room} has conflicting pins")
                 review = True
 

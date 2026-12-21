@@ -580,7 +580,7 @@ def _two_pins(
     for room in sorted({*want, *now}):
         agent = agents.get(room)
         pin = pins.get(room)
-        if agent is None or agent == default_agent or (pin and pin.kind == "room_set"):
+        if not space_store.competing_pin(agent, default_agent, pin.kind if pin else None):
             continue
         if room in want:
             conflicts.append(
@@ -715,13 +715,13 @@ async def _plan(
     problems += _everyone_problems(after, guild) + carried_problems
     missing, facts_checked = _not_found(after, policy.excluded_room_ids, raw, now, names)
     status = await space_store.status_of(session, tenant_id=tenant_id)
-    prepared = status is not None and status.prepared_at is not None
+    default_agent = space_store.pin_default(status, default_agent)
     conflicts, leaving = _two_pins(
         after,
         before,
         pins,
         await space_store.agent_pins(session, tenant_id=tenant_id),
-        status.default_agent_name if status is not None and prepared else default_agent,
+        default_agent,
         names,
     )
     return _Plan(
