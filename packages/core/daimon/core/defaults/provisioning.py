@@ -30,7 +30,7 @@ from daimon.core.stores.slack_event_dedup import delete_event_dedup_for_team
 from daimon.core.stores.tenants import drop_retirement_queue
 from daimon.core.stores.workspace_members import clear_members
 from pydantic import BaseModel
-from sqlalchemy import case, func, null, select, update
+from sqlalchemy import case, func, null, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -112,7 +112,14 @@ async def provision_tenant(
                     index_elements=[Tenant.id],
                     set_={
                         "archived_at": case(
-                            (Tenant.archived_at.is_not(None), func.now()), else_=null()
+                            (
+                                Tenant.archived_at.is_not(None),
+                                func.greatest(
+                                    func.clock_timestamp(),
+                                    Tenant.archived_at + text("interval '1 microsecond'"),
+                                ),
+                            ),
+                            else_=null(),
                         ),
                         # A retired tenant comes back with its balance; the trial stays spent.
                         "retired_at": null(),
@@ -256,7 +263,16 @@ async def archive_tenant(
     (architecture guideline: pure-logic functions take clocks as parameters).
     """
     async with session_factory() as s, s.begin():
-        await s.execute(update(Tenant).where(Tenant.id == tenant_id).values(archived_at=now))
+        await s.execute(
+            update(Tenant)
+            .where(Tenant.id == tenant_id)
+            .values(
+                archived_at=func.greatest(
+                    now, Tenant.archived_at + text("interval '1 microsecond'")
+                ),
+                retired_at=None,
+            )
+        )
 
 
 async def teardown_slack_install(
@@ -290,7 +306,16 @@ async def teardown_slack_install(
             if stored is not None and stored.updated_at > event_time:
                 _log.info("slack.teardown_skipped_stale_event", team_id=team_id)
                 return
-        await s.execute(update(Tenant).where(Tenant.id == tenant_id).values(archived_at=now))
+        await s.execute(
+            update(Tenant)
+            .where(Tenant.id == tenant_id)
+            .values(
+                archived_at=func.greatest(
+                    now, Tenant.archived_at + text("interval '1 microsecond'")
+                ),
+                retired_at=None,
+            )
+        )
         await delete_slack_bot_token(s, team_id=team_id, stored_at_or_before=event_time)
         await delete_connect_prompts_for_team(s, team_id=team_id)
         await delete_event_dedup_for_team(s, team_id=team_id)

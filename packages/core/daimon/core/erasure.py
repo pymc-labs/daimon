@@ -13,13 +13,17 @@ from __future__ import annotations
 
 import asyncio
 import random
+import re
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Literal
 
-from daimon.core.db_transient import sqlstate
+import structlog
+from daimon.core.db_transient import is_database_io_failure, sqlstate
+from daimon.core.errors import DaimonError, StoreError
 from daimon.core.stores import (
     access_policy,
     account_records,
@@ -69,8 +73,11 @@ from daimon.core.stores import support_escalation as escalations
 from daimon.core.stores import teams_message_admissions as teams_messages
 from daimon.core.stores.account_records import AccountTable
 from daimon.core.stores.domain import CliPrincipalRow, PlatformPrincipalRow
+from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+log = structlog.get_logger(__name__)
 
 PURGE_LOCK_TIMEOUT: str = "5s"
 PURGE_ATTEMPTS: int = 5
@@ -86,6 +93,95 @@ def retryable_purge_error(error: DBAPIError) -> bool:
 
 async def pause_before_purge_retry(attempt: int) -> None:
     await asyncio.sleep(random.uniform(0.1, 0.4) * attempt)
+
+
+async def set_purge_lock_timeout(session: AsyncSession, *, timeout: str) -> None:
+    policy = re.fullmatch(r"([0-9]+)(ms|s)", timeout)
+    if policy is None or int(policy[1]) <= 0:
+        raise ValueError("Invalid purge lock timeout")
+    requested = int(policy[1]) * (1000 if policy[2] == "s" else 1)
+    current = (
+        await session.execute(
+            text("SELECT setting::bigint FROM pg_settings WHERE name = 'lock_timeout'")
+        )
+    ).scalar_one()
+    if current == 0 or current > requested:
+        await session.execute(
+            text("SELECT set_config('lock_timeout', :timeout, true)"),
+            {"timeout": f"{requested}ms"},
+        )
+
+
+@asynccontextmanager
+async def recording_boundary(failure: DaimonError, *, event: str) -> AsyncIterator[None]:
+    try:
+        yield
+    except Exception as error:
+        if isinstance(error, DBAPIError) and retryable_purge_error(error):
+            raise
+        if not isinstance(error, (StoreError, ValueError)) and not is_database_io_failure(error):
+            raise
+        log.warning(event, phase="recording", error_type=type(error).__name__)
+        raise failure from error
+
+
+@asynccontextmanager
+async def purge_attempt(
+    sm: async_sessionmaker[AsyncSession],
+    *,
+    lock_timeout: str,
+    uncertain: DaimonError,
+    commit_event: str,
+    rollback_event: str,
+    close_event: str,
+) -> AsyncIterator[AsyncSession]:
+    session = sm()
+
+    async def close() -> None:
+        try:
+            await session.close()
+        except Exception as error:
+            log.warning(close_event, phase="close", error_type=type(error).__name__)
+
+    try:
+        await session.begin()
+        await set_purge_lock_timeout(session, timeout=lock_timeout)
+        yield session
+        await session.flush()
+        try:
+            await session.commit()
+        except Exception as error:
+            state = sqlstate(error)
+            if (
+                isinstance(error, DBAPIError)
+                and not error.connection_invalidated
+                and (
+                    retryable_purge_error(error)
+                    or state is not None
+                    and (state.startswith("23") or state in {"40000", "40001", "40002"})
+                )
+            ):
+                raise
+            if not is_database_io_failure(error):
+                raise
+            log.warning(commit_event, phase="commit", error_type=type(error).__name__)
+            raise uncertain from error
+    except BaseException:
+        if session.in_transaction():
+            try:
+                await session.rollback()
+            except Exception as error:
+                log.warning(rollback_event, phase="rollback", error_type=type(error).__name__)
+        raise
+    finally:
+        cleanup = asyncio.create_task(close())
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            while not cleanup.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.shield(cleanup)
+            raise
 
 
 Principal = CliPrincipalRow | PlatformPrincipalRow
@@ -379,7 +475,10 @@ async def _count_tenant_contexts(session: AsyncSession, subject: Subject) -> int
 async def _erase_tenant_contexts(session: AsyncSession, subject: Subject) -> int:
     fn = slack_turn_contexts.delete_turn_contexts_for_account
     return sum(
-        [await fn(session, tenant_id=t, account_id=subject.account_id) for t in subject.tenant_ids]
+        [
+            await fn(session, tenant_id=t, account_id=subject.account_id)
+            for t in sorted(subject.tenant_ids)
+        ]
     )
 
 

@@ -248,32 +248,23 @@ daimon mcp identity-check-tools records reviewed.json
 
 ### Review outstanding account erasure
 
-Removing a linked identity preserves its workspace's receiver work. The scheduler
-retries requests after account deletion with its existing signing key. Limited startup
-can process enrolled or outstanding receiver work when routine dispatch is unavailable.
-It skips regular retention.
+Unlinking an identity, retiring a workspace or deleting it preserves applicable account deletion requests. The scheduler retries delivery after account deletion with its existing signing key. Limited startup can process enrolled or outstanding receiver work but skips regular retention.
 
-List outstanding requests using valid deployment configuration and PostgreSQL read
-access to `accounts` and `erasure_work`.
+Tenant commands warn about outstanding requests for that workspace. List pending requests with valid deployment configuration and PostgreSQL read access to `accounts` and `erasure_work`.
 
 ```bash
 daimon mcp identity-erasure-pending
 ```
 
-Use the request ID to find failures in scheduler logs. Restore the original workspace,
-name, issuer, HTTPS origin and `erasure` setting, or the approved signing key. Then restart
-the scheduler.
+Find failures by request ID in scheduler logs. Restore the original workspace, name, issuer, HTTPS origin and `erasure` setting, or the approved signing key. Restart the scheduler.
 
-If you accept that deletion remains unconfirmed, close one reviewed request.
-You need an interactive terminal and update access to `erasure_work`.
+To close one reviewed request despite unconfirmed deletion, use an interactive terminal with update access to `erasure_work`.
 
 ```bash
 daimon mcp identity-erasure-acknowledge <request-id>
 ```
 
-The acknowledgement records the database login, local operator label and database time
-under security audit retention. A shared login cannot identify the operator. An empty
-list cannot prove receiver deletion.
+Security audit retention covers the database login, local operator label and database time recorded at acknowledgement. Shared logins cannot identify operators. An empty list cannot prove deletion.
 
 ### Servers that attribute writes to the requester
 

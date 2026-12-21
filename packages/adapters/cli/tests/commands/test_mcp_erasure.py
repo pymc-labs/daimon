@@ -15,7 +15,7 @@ from daimon.adapters.cli.commands import mcp_erasure
 from daimon.adapters.cli.main import app
 from daimon.core.config import Settings
 from daimon.core.stores import accounts, erasure_work, tenants
-from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.factories import make_account, make_erasure_receiver, make_tenant
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from typer.testing import CliRunner
@@ -83,7 +83,7 @@ async def _seed(
         if not live:
             await accounts.delete_account(session, account_id=identity.id)
         if remove_tenant:
-            await tenants.delete_tenant(session, tenant_id=tenant.id)
+            await tenants.delete_tenant(session, tenant_id=tenant.id, doors=())
         if op == "erase":
             assert await erasure_work.apply_answer(session, work=work, body=_PREVIEW)
             work = await erasure_work.get_pending(session, request_id=work.request_id)
@@ -125,7 +125,18 @@ def test_pending_lists_every_outstanding_request(operator, monkeypatch):
 
     async def seed():
         await _seed(sessions, 2, op="erase", remove_tenant=True)
-        first = await _seed(sessions, remove_tenant=True)
+        async with sessions.begin() as writer:
+            target = await make_tenant(writer, workspace_id="1")
+            account = await make_account(writer, id=UUID(int=1), tenant=target)
+            await tenants.delete_tenant(
+                writer, tenant_id=target.id, doors=(make_erasure_receiver(),)
+            )
+        async with sessions() as reader:
+            pending = await erasure_work.for_account(reader, account_id=account.id)
+            assert tuple(str(item.request_id) for item in pending) == (_REQUEST,), (
+                "the pending command lists a request saved by actual tenant deletion"
+            )
+            (first,) = pending
         await _seed(sessions, 3, server="records-other", origin="https://other.example:9443")
         await _seed(sessions, 4, live=True)
         await _seed(sessions, 5, server="missing", origin="https://missing.example:443")

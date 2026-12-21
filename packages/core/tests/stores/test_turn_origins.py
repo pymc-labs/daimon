@@ -3447,7 +3447,7 @@ async def test_tenant_deletion_removes_its_withheld_origins(
             for origin in (local, cross_tenant, survivor):
                 await _set_withheld(db, origin.id, True)
         async with sessions.begin() as db:
-            await tenants.delete_tenant(db, tenant_id=departing.id)
+            await tenants.delete_tenant(db, tenant_id=departing.id, doors=())
         async with sessions() as db:
             assert await db.get(Account, remaining_account.id) is not None
             assert await _withheld_row(db, local.id) is None

@@ -2736,8 +2736,9 @@ class McpIdentitySettings(BaseModel):
     requests, `personal_claims` covers reads from a person's own coding
     tools, and `private_answers` covers comparison with what the asker
     can read privately. Each takes true or false and defaults to false.
-    With `erasure` enabled, deleting an account records a request for the receiver.
-    Removing a linked identity preserves work for eventual account deletion.
+    With `erasure` enabled, account deletion records a request for the receiver.
+    Removing a linked identity, retiring a workspace or deleting it preserves
+    applicable requests until the person's account is deleted.
     The scheduler authorizes delivery separately against the original declaration.
     """
 

@@ -380,7 +380,7 @@ async def test_deleting_a_tenant_deletes_its_names(db_session: AsyncSession) -> 
     )
     await upsert_channel_names(db_session, tenant_id=tenant.id, platform="teams", names={"c": "C"})
 
-    await delete_tenant(db_session, tenant_id=tenant.id)
+    await delete_tenant(db_session, tenant_id=tenant.id, doors=())
 
     for table in ("platform_user_names", "platform_channel_names"):
         count = await db_session.scalar(

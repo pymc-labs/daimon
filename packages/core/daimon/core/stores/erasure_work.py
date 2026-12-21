@@ -48,6 +48,8 @@ _LIVE_ACCOUNT = (
     .exists()
 )
 
+_OUTSTANDING = sa.and_(ErasureWork.account_id.is_not(None), _UNACKNOWLEDGED, ~_LIVE_ACCOUNT)
+
 
 def _check_identity(work: ErasureWorkRow) -> None:
     try:
@@ -153,12 +155,18 @@ async def for_account(session: AsyncSession, *, account_id: UUID) -> tuple[Erasu
     return tuple(_read_work(row) for row in rows.tuples())
 
 
+async def has_pending_for_workspace(session: AsyncSession, *, workspace: str) -> bool:
+    return bool(
+        await session.scalar(
+            sa.select(sa.exists().where(_OUTSTANDING, ErasureWork.workspace == workspace))
+        )
+    )
+
+
 async def pending_ids(session: AsyncSession) -> tuple[UUID, ...]:
     return tuple(
         await session.scalars(
-            sa.select(ErasureWork.request_id)
-            .where(ErasureWork.account_id.is_not(None), _UNACKNOWLEDGED, ~_LIVE_ACCOUNT)
-            .order_by(ErasureWork.request_id)
+            sa.select(ErasureWork.request_id).where(_OUTSTANDING).order_by(ErasureWork.request_id)
         )
     )
 

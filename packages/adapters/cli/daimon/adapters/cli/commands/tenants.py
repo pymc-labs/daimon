@@ -10,6 +10,7 @@ from types import EllipsisType
 from typing import Annotated, Literal
 
 import httpx
+import structlog
 import typer
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.flags import JSON_OPTION, YES_OPTION
@@ -24,6 +25,8 @@ from daimon.core.access_policy import (
 )
 from daimon.core.billing import credit_note_slug, manual_credit
 from daimon.core.config import load_settings
+from daimon.core.db import read_only_snapshot
+from daimon.core.db_transient import is_database_io_failure
 from daimon.core.errors import SettlePending, StoreError
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.native_admins import verify_backend_actor
@@ -46,12 +49,22 @@ from daimon.core.stores.access_policy import (
     selfhosted_allowlist,
     set_access_policy,
 )
-from daimon.core.stores.domain import Platform, TenantBackendPolicy
+from daimon.core.stores.domain import Platform, TenantBackendPolicy, TenantDependentCounts
+from daimon.core.stores.erasure_capture import capture_workspace
+from daimon.core.stores.tenant_erasure import (
+    OperatorReview,
+    Retirement,
+    TenantDependentsError,
+    TenantMissingError,
+    has_preserved_receiver_work,
+    is_completed,
+    matches_retirement,
+)
 from daimon.core.stores.tenants import (
-    delete_tenant,
     get_tenant,
     get_tenant_dependent_counts,
     list_tenants_by_platform,
+    read_tenant_target,
     set_funding_mode,
     set_turn_cap,
 )
@@ -61,6 +74,8 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
+
+log = structlog.get_logger(__name__)
 
 tenants_app = typer.Typer(help="Tenants: list, credit, caps, funding and access policy, delete.")
 access_policy_app = typer.Typer(
@@ -384,95 +399,210 @@ async def tenants_delete(
 ) -> None:
     validated_platform = _validate_platform(platform)
     tenant_id = derive_tenant_uuid(platform=validated_platform, workspace_id=external_id)
-
-    async with rt.sessionmaker() as session, session.begin():
-        counts = await get_tenant_dependent_counts(session, tenant_id=tenant_id)
-
-    if counts.total > 0 and not cascade:
-        raise StoreError(
-            f"tenant has dependents (use --cascade to force): "
-            f"routines={counts.routines}, "
-            f"usage_events={counts.usage_events}, "
-            f"payment_events={counts.payment_events}, "
-            f"tenant_ledger={counts.tenant_ledger}, "
-            f"tenant_user_caps={counts.tenant_user_caps}, "
-            f"agent_files={counts.agent_files}, "
-            f"agent_github_grants={counts.agent_github_grants}, "
-            f"tenant_config={counts.tenant_config}, "
-            f"channel_config={counts.channel_config}"
+    review = await _warn_before_retiring(
+        rt,
+        console,
+        tenant_id,
+        platform=platform,
+        external_id=external_id,
+        force=force,
+        kept=False,
+        cascade=cascade,
+    )
+    confirm_or_abort(console, f"Delete tenant {platform}:{external_id}?", yes=yes)
+    retirement, left = await _retire_and_clean(rt, review)
+    try:
+        await tenant_retirement.delete_after_retirement(
+            rt.sessionmaker,
+            retirement=retirement,
+            review=review,
+            doors=rt.settings.mcp_identity.doors,
         )
+    except tenant_retirement.TenantCommitUncertainError:
+        raise
+    except StoreError as error:
+        console.print("Retirement finished. The tenant was not deleted by this step.", markup=False)
+        if isinstance(error, TenantDependentsError):
+            raise StoreError(
+                f"tenant has dependents (use --cascade to force): {_count_string(error.counts)}"
+            ) from error
+        raise
 
-    if counts.total > 0:
-        console.print(
-            f"[yellow]blast radius for {platform}:{external_id}:[/yellow]\n"
-            f"  routines={counts.routines}, "
-            f"usage_events={counts.usage_events}, "
-            f"payment_events={counts.payment_events}, "
-            f"tenant_ledger={counts.tenant_ledger}, "
-            f"tenant_user_caps={counts.tenant_user_caps}, "
-            f"agent_files={counts.agent_files}, "
-            f"agent_github_grants={counts.agent_github_grants}, "
-            f"tenant_config={counts.tenant_config}, "
-            f"channel_config={counts.channel_config}"
-        )
-
-    await _warn_before_retiring(rt, console, tenant_id, force=force, kept=False)
-    confirm_or_abort(console, f"delete tenant {platform}:{external_id}?", yes=yes)
-
-    left = await _retire_and_clean(rt, tenant_id, force=force)
-    async with rt.sessionmaker() as session, session.begin():
-        await delete_tenant(session, tenant_id=tenant_id)
-
-    console.print(f"[green]✓ deleted tenant {platform}:{external_id}[/green]")
+    console.print(f"✓ deleted tenant {platform}:{external_id}", style="green", markup=False)
     _report_left(console, left)
+    await _report_erasure(rt, console, workspace=retirement.workspace)
+
+
+def _count_string(counts: TenantDependentCounts) -> str:
+    return (
+        f"routines={counts.routines}, "
+        f"usage_events={counts.usage_events}, "
+        f"payment_events={counts.payment_events}, "
+        f"tenant_ledger={counts.tenant_ledger}, "
+        f"tenant_user_caps={counts.tenant_user_caps}, "
+        f"agent_files={counts.agent_files}, "
+        f"agent_github_grants={counts.agent_github_grants}, "
+        f"tenant_config={counts.tenant_config}, "
+        f"channel_config={counts.channel_config}"
+    )
 
 
 async def _warn_before_retiring(
-    rt: CliRuntime, console: Console, tenant_id: uuid.UUID, *, force: bool, kept: bool
-) -> None:
-    """Refuse while usage is settling (unless forced) and show the balance at stake."""
-    async with rt.sessionmaker() as session:
-        settling = await tenant_retirement_store.has_pending_settle(session, tenant_id=tenant_id)
-        balance = await tenant_ledger.get_balance(session, tenant_id=tenant_id)
+    rt: CliRuntime,
+    console: Console,
+    tenant_id: uuid.UUID,
+    *,
+    platform: str,
+    external_id: str,
+    force: bool,
+    kept: bool,
+    cascade: bool,
+) -> OperatorReview:
+    try:
+        async with read_only_snapshot(rt.sessionmaker) as session:
+            target = await read_tenant_target(session, tenant_id=tenant_id)
+            if target is None:
+                raise TenantMissingError(f"tenant {tenant_id} not found")
+            if target.platform != platform or target.external_id != external_id:
+                raise StoreError("I couldn't verify this tenant. Nothing was changed.")
+            capture_workspace(target.platform, target.external_id)
+            settling = await tenant_retirement_store.has_pending_settle(
+                session, tenant_id=tenant_id
+            )
+            balance = await tenant_ledger.get_balance(session, tenant_id=tenant_id)
+            counts = (
+                None if kept else await get_tenant_dependent_counts(session, tenant_id=tenant_id)
+            )
+    except TenantMissingError:
+        raise
+    except Exception as error:
+        if not isinstance(error, StoreError) and not is_database_io_failure(error):
+            raise
+        raise StoreError("I couldn't verify this tenant. Nothing was changed.") from error
+
+    if counts is not None and counts.total:
+        count_string = _count_string(counts)
+        if not cascade:
+            raise StoreError(f"tenant has dependents (use --cascade to force): {count_string}")
+        console.print(f"blast radius for {platform}:{external_id}:", style="yellow", markup=False)
+        console.print(f"  {count_string}", markup=False)
     if settling and not force:
         raise SettlePending(
             f"tenant {tenant_id} has usage waiting to settle; retry once it settles, "
             "or pass --force to go ahead and leave it unbilled"
         )
     if settling:
-        console.print("[yellow]usage still settling will go unbilled[/yellow]")
+        console.print("usage still settling will go unbilled", style="yellow", markup=False)
     if balance:
         fate = "is kept with the retired tenant" if kept else "is lost with the tenant"
-        console.print(f"[yellow]balance ${balance:.2f} {fate}[/yellow]")
+        console.print(f"balance ${balance:.2f} {fate}", style="yellow", markup=False)
 
-
-async def _retire_and_clean(rt: CliRuntime, tenant_id: uuid.UUID, *, force: bool) -> int:
-    """Retire the tenant, then try its upstream cleanup once. Returns what is left."""
-    if not await tenant_retirement.retire(rt.sessionmaker, tenant_id=tenant_id, force=force):
-        async with rt.sessionmaker() as session:
-            found = await get_tenant(session, tenant_id) is not None
-        raise StoreError(
-            f"tenant {tenant_id} was reinstalled, so it was not retired"
-            if found
-            else f"tenant {tenant_id} not found"
-        )
-    async with httpx.AsyncClient() as http:
-        deleters = tenant_retirement.deleters(
-            rt.anthropic, rt.settings, http, tenant_id, legacy_anthropic=rt.legacy_anthropic
-        )
-        await tenant_retirement.clean_upstream(
-            rt.sessionmaker, tenant_id=tenant_id, deleters=deleters
-        )
-    async with rt.sessionmaker() as session:
-        pending = await tenant_retirement_store.get_work(session, tenant_id=tenant_id)
-    return sum(len(items) for items in (pending or {}).values())
-
-
-def _report_left(console: Console, left: int) -> None:
-    if left:
+    console.print(
+        "This deletes the tenant's data in steps. Billing records and the balance stay."
+        if kept
+        else "This deletes the tenant and its data, including billing records and the balance.",
+        style="yellow",
+        markup=False,
+    )
+    warn = any(server.door.erasure is True for server in rt.settings.mcp_identity.doors)
+    if not warn:
+        try:
+            async with read_only_snapshot(rt.sessionmaker) as session:
+                warn = await has_preserved_receiver_work(session, target=target)
+        except Exception:
+            warn = True
+    if warn:
         console.print(
-            f"[yellow]{left} provider or host resources are still to delete; "
-            "the scheduler retries them.[/yellow]"
+            "Connected servers may also delete records belonging to the accounts removed.",
+            style="yellow",
+            markup=False,
+        )
+    return OperatorReview(
+        target=target, balance=balance, counts=counts, cascade=cascade, force=force
+    )
+
+
+async def _retire_and_clean(
+    rt: CliRuntime, review: OperatorReview
+) -> tuple[Retirement, int | None]:
+    tenant_id = review.target.tenant_id
+    try:
+        retirement = await tenant_retirement.retire_with_result(
+            rt.sessionmaker,
+            tenant_id=tenant_id,
+            doors=rt.settings.mcp_identity.doors,
+            force=review.force,
+            expected=review,
+        )
+    except TenantDependentsError as error:
+        raise StoreError(
+            f"tenant has dependents (use --cascade to force): {_count_string(error.counts)}"
+        ) from error
+    if retirement is None:
+        raise StoreError("This tenant changed during cleanup. This command stopped.")
+
+    try:
+        async with rt.sessionmaker() as session, session.begin():
+            batch = await tenant_retirement_store.read_provider_batch(
+                session,
+                tenant_id=tenant_id,
+                expected=retirement,
+            )
+        async with httpx.AsyncClient() as http:
+            deleters = tenant_retirement.deleters(
+                rt.anthropic, rt.settings, http, tenant_id, legacy_anthropic=rt.legacy_anthropic
+            )
+            await tenant_retirement.clean_upstream(
+                rt.sessionmaker,
+                tenant_id=tenant_id,
+                deleters=deleters,
+                expected=retirement,
+                batch=batch,
+            )
+        async with rt.sessionmaker() as session, session.begin():
+            left = await tenant_retirement_store.provider_count(
+                session, expected=retirement, batch=batch
+            )
+    except Exception as error:
+        log.warning(
+            "tenant_retirement.provider_status_unavailable",
+            phase="provider_cleanup",
+            error_type=type(error).__name__,
+        )
+        return retirement, None
+    return retirement, left
+
+
+def _report_left(console: Console, left: int | None) -> None:
+    if left is None:
+        console.print(
+            "I couldn't check provider cleanup. Check the tenant's cleanup queue.",
+            style="yellow",
+            markup=False,
+        )
+    elif left:
+        console.print(
+            f"{left} provider or host resources are still to delete; the scheduler retries them.",
+            style="yellow",
+            markup=False,
+        )
+
+
+async def _report_erasure(rt: CliRuntime, console: Console, *, workspace: str | None) -> None:
+    pending = await tenant_retirement.outstanding_erasure(rt.sessionmaker, workspace=workspace)
+    if pending is None:
+        console.print(
+            "I couldn't check connected-server deletions. "
+            "Run `daimon mcp identity-erasure-pending` to review them.",
+            style="yellow",
+            markup=False,
+        )
+    elif pending:
+        console.print(
+            "Connected servers still owe account deletions. "
+            "Run `daimon mcp identity-erasure-pending` to review them.",
+            style="yellow",
+            markup=False,
         )
 
 
@@ -511,13 +641,25 @@ async def tenants_retire(
     force: bool = False,
 ) -> None:
     tenant_id = derive_tenant_uuid(platform=_validate_platform(platform), workspace_id=external_id)
-    await _warn_before_retiring(rt, console, tenant_id, force=force, kept=True)
-    confirm_or_abort(
-        console, f"retire tenant {platform}:{external_id}? Its data is deleted.", yes=yes
+    review = await _warn_before_retiring(
+        rt,
+        console,
+        tenant_id,
+        platform=platform,
+        external_id=external_id,
+        force=force,
+        kept=True,
+        cascade=False,
     )
-    left = await _retire_and_clean(rt, tenant_id, force=force)
-    console.print(f"[green]✓ retired tenant {platform}:{external_id}[/green]")
+    confirm_or_abort(console, f"Retire tenant {platform}:{external_id}?", yes=yes)
+    retirement, left = await _retire_and_clean(rt, review)
+    label = f"{platform}:{external_id}"
+    if is_completed(review.target) and matches_retirement(review.target, retirement):
+        console.print(f"✓ tenant {label} is already retired", style="green", markup=False)
+    else:
+        console.print(f"✓ retired tenant {label}", style="green", markup=False)
     _report_left(console, left)
+    await _report_erasure(rt, console, workspace=retirement.workspace)
 
 
 @tenants_app.command("funding-mode")
