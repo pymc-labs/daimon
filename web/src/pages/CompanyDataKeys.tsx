@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useId,
   useLayoutEffect,
   useRef,
@@ -150,7 +151,7 @@ function denial(method: Method, status: number, value: unknown) {
   const text = detail(value)
   if (text === SUSPENDED) return SUSPENDED
   if (text === LEFT) return LEFT
-  return method === "POST" ? undefined : ACCESS
+  return method === "POST" && text.trim() !== "" ? undefined : ACCESS
 }
 
 function refusal(status: number, value: unknown) {
@@ -169,11 +170,28 @@ function refusal(status: number, value: unknown) {
   return undefined
 }
 
+function needsBody(method: Method, status: number): boolean {
+  if (status === 403) return true
+  switch (method) {
+    case "GET":
+      return status === 200
+    case "POST":
+      return status === 201 || status === 503
+    case "DELETE":
+      return status === 200 || status === 404
+  }
+}
+
+function discardToken(value: unknown) {
+  if (object(value)) delete value.token
+}
+
 async function request(
   method: Method,
   signal: AbortSignal,
   id: string | undefined,
   receive: (status: number, value: unknown) => void,
+  receivedHeaders: (status: number) => void,
 ) {
   const path = id === undefined ? ROOT : `${ROOT}/${id}`
   let response: Response
@@ -191,6 +209,13 @@ async function request(
     return
   }
 
+  receivedHeaders(response.status)
+  if (!needsBody(method, response.status)) {
+    receive(response.status, null)
+    void response.body?.cancel().catch(() => {})
+    return
+  }
+
   let value: unknown
   try {
     value = await response.json()
@@ -201,7 +226,11 @@ async function request(
   try {
     receive(response.status, value)
   } finally {
-    if (object(value)) delete value.token
+    if (Array.isArray(value)) {
+      for (const item of value as unknown[]) discardToken(item)
+    } else {
+      discardToken(value)
+    }
   }
 }
 
@@ -260,7 +289,30 @@ function createSession(render: (next: Model) => void) {
     old?.abort()
   }
 
-  function publish(next: Model) {
+  function withActiveRows(next: Model): Model {
+    if (next.phase !== "ready" && next.phase !== "confirm") return next
+
+    const now = Date.now()
+    const rows = next.rows.filter((key) => Date.parse(key.expires_at) > now)
+    if (rows.length === next.rows.length) return next
+
+    const selectedExpired = next.selected !== undefined &&
+      !rows.some((key) => key.id === next.selected)
+
+    if (selectedExpired) {
+      return {
+        phase: "ready",
+        rows,
+        notes: { ...next.notes, receipt: GONE },
+        focus: "heading",
+      }
+    }
+
+    return { ...next, rows }
+  }
+
+  function publish(update: Model) {
+    const next = withActiveRows(update)
     clearExpiry()
     if (current.phase === "reveal" || next.phase !== "reveal") {
       clearField(field)
@@ -297,20 +349,7 @@ function createSession(render: (next: Model) => void) {
         return
       }
 
-      const rows = owner.rows.filter((key) => Date.parse(key.expires_at) > now)
-      const lost = owner.selected !== undefined &&
-        !rows.some((key) => key.id === owner.selected)
-
-      if (lost) {
-        publish({
-          phase: "ready",
-          rows,
-          notes: { ...owner.notes, receipt: GONE },
-          focus: "heading",
-        })
-      } else {
-        publish({ ...owner, rows, focus: undefined })
-      }
+      publish({ ...owner, focus: undefined })
     }
 
     expire()
@@ -456,19 +495,12 @@ function createSession(render: (next: Model) => void) {
       return live && active === controller
     }
 
+    let receivedStatus = 0
+
     deadline = window.setTimeout(() => {
       if (!owns()) return
       invalidate()
-      if (method === "GET") {
-        publish({
-          phase: "failed",
-          rows: [],
-          notes: before.notes,
-          focus: "heading",
-        })
-      } else {
-        recover(before)
-      }
+      finish(method, before, receivedStatus, null, explicit)
     }, LIMIT)
 
     function receive(status: number, value: unknown) {
@@ -479,7 +511,9 @@ function createSession(render: (next: Model) => void) {
       finish(method, before, status, value, explicit)
     }
 
-    void request(method, controller.signal, before.selected, receive)
+    void request(method, controller.signal, before.selected, receive, (status) => {
+      if (owns()) receivedStatus = status
+    })
   }
 
   function create(owner: Model) {
@@ -666,6 +700,9 @@ function Reveal({
   const done = useRef<HTMLButtonElement>(null)
   const copying = useRef(false)
   const id = useId()
+  const attachField = useCallback((node: HTMLTextAreaElement | null) => {
+    session.attach(node)
+  }, [session])
   const [feedback, setFeedback] = useState<
     "idle" | "copying" | "copied" | "manual"
   >("idle")
@@ -675,7 +712,7 @@ function Reveal({
   }, [])
 
   useLayoutEffect(() => {
-    if (feedback === "copied") done.current?.focus()
+    if (feedback === "copying" || feedback === "copied") done.current?.focus()
     if (feedback === "manual") session.select(model)
   }, [feedback, model, session])
 
@@ -734,7 +771,7 @@ function Reveal({
       </p>
       <div className="rounded-md border bg-muted p-3">
         <textarea
-          ref={session.attach}
+          ref={attachField}
           id={id}
           aria-describedby={`${id}-help`}
           readOnly
