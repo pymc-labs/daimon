@@ -1019,3 +1019,48 @@ async def test_a_labels_answer_that_is_not_the_message_s_records_nothing(
         with pytest.raises(ReviewRequired, match="message_mismatch"):
             await ports.recover(config(), archive)
     assert [method for method, *_ in replay.sent] == ["GET", "GET"], "no change was asked"
+
+
+async def test_a_scan_from_the_start_of_unix_time_lists_its_whole_window() -> None:
+    """An intake set to read all history (from 1970-01-01) lists from `after:-1`: Gmail is
+    asked for the window lead intake's own scan builds, never refused for its sign."""
+    replay = MailboxReplay()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(replay.handle)) as client:
+        ports = HttpIntakePorts(
+            client, gmail_token="synthetic", hubspot_token="synthetic", discord_token="synthetic"
+        )
+        start, end = datetime(1970, 1, 1, tzinfo=UTC), datetime(1970, 1, 8, tzinfo=UTC)
+        assert await ports.scan(config(), start, end, None) == ([_MESSAGE], None)
+    assert replay.sent == [
+        ("GET", "profile", {}, None),
+        (
+            "GET",
+            "messages",
+            {
+                "q": "in:anywhere after:-1 before:604800",
+                "includeSpamTrash": "true",
+                "maxResults": "100",
+            },
+            None,
+        ),
+    ]
+
+
+async def test_a_message_gmail_lists_no_labels_for_counts_as_archived() -> None:
+    """Gmail omits `labelIds` for a message with no labels (API v1 reference): recovery
+    takes it as read and archived already, and asks Gmail for no change."""
+    replay = MailboxReplay()
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("format") == "minimal":
+            replay.sent.append((request.method, "minimal", {}, None))
+            return httpx.Response(200, json={"id": _MESSAGE, "threadId": _MESSAGE})
+        return replay.handle(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        ports = HttpIntakePorts(
+            client, gmail_token="synthetic", hubspot_token="synthetic", discord_token="synthetic"
+        )
+        archive = EffectRequest(step="archive", key="k", payload={"message": _MESSAGE})
+        assert await ports.recover(config(), archive) == _MESSAGE
+    assert [path for _, path, *_ in replay.sent] == ["profile", "minimal"]

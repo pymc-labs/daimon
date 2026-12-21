@@ -1,4 +1,5 @@
-"""Offline credential-selection and secret-redaction tests for Google tokens."""
+"""Credential-selection and secret-redaction tests for Google tokens, on the real store with
+no network."""
 
 from __future__ import annotations
 
@@ -6,16 +7,13 @@ import json
 import logging
 import traceback
 import uuid
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-from datetime import UTC, datetime
-from typing import Any, cast
+from typing import Any
 
 import pytest
+from daimon.core._models import AgentGoogleBinding
 from daimon.core.broker import dispatch_mint_token
 from daimon.core.broker.errors import NoBindingError, ProviderConfigError
 from daimon.core.config import CredentialsSettings, Settings
-from daimon.core.stores.domain import AgentGoogleBindingRow
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -32,19 +30,14 @@ _SCOPES = ("https://www.googleapis.com/auth/drive", "https://www.googleapis.com/
 
 
 @pytest.fixture
-def mint(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> Any:
-    """Fake only the store boundary; no database or network is used."""
+def mint(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    caplog: pytest.LogCaptureFixture,
+) -> Any:
+    """Mint through the broker against the real store, the agent's binding saved there; no
+    network is used."""
     caplog.set_level(logging.DEBUG)
-
-    class NoLeadIntake:
-        """The store as a deployment without lead intake answers it: no intake setting."""
-
-        async def scalars(self, _statement: object) -> list[object]:
-            return []
-
-    @asynccontextmanager
-    async def sessions() -> AsyncIterator[NoLeadIntake]:
-        yield NoLeadIntake()
 
     async def run(
         settings: Settings,
@@ -53,23 +46,18 @@ def mint(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> A
         agent_id: uuid.UUID | None = _AGENT_ID,
         scopes: tuple[str, ...] = _SCOPES,
     ) -> str:
-        async def binding(session: object, *, agent_id: uuid.UUID) -> AgentGoogleBindingRow | None:
-            if email is None:
-                return None
-            return AgentGoogleBindingRow(
-                agent_id=agent_id,
-                email=email,
-                scopes=scopes,
-                created_at=datetime.now(UTC),
-                updated_at=datetime.now(UTC),
-            )
-
-        monkeypatch.setattr("daimon.core.broker.providers.gcloud.get_agent_google_binding", binding)
+        bound = agent_id if agent_id is not None else uuid.uuid4()
+        saved = await db_session.get(AgentGoogleBinding, bound)
+        if saved is not None:  # this call's binding, or none, replaces the last call's
+            await db_session.delete(saved)
+        if email is not None:
+            db_session.add(AgentGoogleBinding(agent_id=bound, email=email, scopes=list(scopes)))
+        await db_session.flush()
         return await dispatch_mint_token(
             service="gcloud",
             account_id=uuid.uuid4(),
             agent_id=agent_id,
-            sessionmaker=cast(async_sessionmaker[AsyncSession], sessions),
+            sessionmaker=db_session_factory,
             settings=settings,
         )
 

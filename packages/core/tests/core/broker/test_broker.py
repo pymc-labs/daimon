@@ -369,7 +369,20 @@ def _user_sign_in(settings: Settings, email: str) -> None:
 @pytest.mark.parametrize("route", ["service_account", "user_sign_in"])
 @pytest.mark.parametrize(
     "setting",
-    [{"gmail_mailbox": 7}, ["mailbox@example.test"], {"gmail_mailbox": "   ", "recipients": []}],
+    [
+        {"gmail_mailbox": 7},
+        ["mailbox@example.test"],
+        IntakeConfig(
+            agent_id=uuid.uuid4(),
+            guild_id="1",
+            channel_id="2",
+            gmail_mailbox="   ",
+            source_connection_id="gmail-1",
+            crm_connection_id="crm-1",
+            portal_id="3",
+            reconciliation_start=datetime.now(UTC),
+        ).model_dump(mode="json"),
+    ],
     ids=["mailbox-not-text", "a-list", "blank-mailbox"],
 )
 async def test_an_unreadable_lead_intake_setting_mints_no_google_token(

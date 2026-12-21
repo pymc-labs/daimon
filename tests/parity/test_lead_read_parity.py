@@ -9,12 +9,14 @@ Discord or Gmail request leaves the process.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import dataclasses
 import datetime as dt
 import json
 import re
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import Any
@@ -44,7 +46,6 @@ from daimon.core.config import (
 )
 from daimon.core.confirmation import prompt_for_tool_call
 from daimon.core.discord_card import component_text
-from daimon.core.discord_membership import DiscordRestMembershipResolver
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.lead_intake import (
     IntakeConfig,
@@ -157,7 +158,10 @@ def _member(user: str) -> dict[str, Any]:
             "bot": False,
             "flags": 0,
         },
-        "roles": [ROLE, *({ADMIN: [ADMIN_ROLE], MANAGER: [MANAGER_ROLE]}.get(user, []))],
+        # A member whose roles were taken away (`Edge.withdrawn`) keeps none.
+        "roles": []
+        if _EDGES and user in _EDGES[0].withdrawn
+        else [ROLE, *({ADMIN: [ADMIN_ROLE], MANAGER: [MANAGER_ROLE]}.get(user, []))],
         "communication_disabled_until": "2999-01-01T00:00:00+00:00" if user == TIMED else None,
         "joined_at": "2024-01-01T00:00:00+00:00",
         "deaf": False,
@@ -244,8 +248,87 @@ async def _discord(route: discord.http.Route, _kwargs: dict[str, Any]) -> Any:
     raise AssertionError(f"unexpected Discord request {route.method} {route.path}")
 
 
+#: A mail lead intake's mailbox holds, in Gmail's raw form's text.
+NEWSLETTER = "From: News <news@vendor.example>\nTo: intake@example.test\n\nThis week's news."
+
+
+@dataclass
+class Edge:
+    """Gmail's and Discord's REST APIs at the network edge: every request this process's
+    HTTP clients send out arrives here. Gmail's answers keep the fields of Gmail API v1's
+    reference, values made up (shape not observed); Discord's member, guild and roles answers
+    make every member a member with the invoker role, nothing more."""
+
+    #: The intake mailbox the profile names (`_world` sets it).
+    mailbox: str = ""
+    #: The mail the mailbox holds, by Gmail message id.
+    messages: dict[str, str] = dataclasses.field(default_factory=dict[str, str])
+    #: The message ids a listing lists.
+    listed: list[str] = dataclasses.field(default_factory=list[str])
+    #: Every Gmail request, in order: method, path under the user, query and body.
+    sent: list[tuple[str, str, dict[str, str], object]] = dataclasses.field(
+        default_factory=list[tuple[str, str, dict[str, str], object]]
+    )
+    #: Run as a Gmail request arrives, before it is answered.
+    before: Callable[[str], Awaitable[None]] | None = None
+    #: Members whose roles were taken away: Discord answers them with none.
+    withdrawn: set[str] = dataclasses.field(default_factory=set[str])
+
+    async def handle(self, request: httpx.Request) -> httpx.Response:
+        await request.aread()
+        if request.url.host == "discord.com":
+            return httpx.Response(200, json=self._discord(request.url.path), request=request)
+        assert request.url.host == "gmail.googleapis.com", f"unexpected request {request.url}"
+        path = request.url.path.removeprefix("/gmail/v1/users/me/")
+        body = json.loads(request.content) if request.content else None
+        self.sent.append((request.method, path, dict(request.url.params), body))
+        if self.before is not None:
+            await self.before(path)
+        mail = path.removeprefix("messages/").removesuffix("/modify")
+        answer: dict[str, object]
+        if path == "profile":
+            answer = {"emailAddress": self.mailbox, "historyId": "1"}
+        elif path == "messages":
+            found = [{"id": listed, "threadId": listed} for listed in self.listed]
+            answer = (
+                {"messages": found, "resultSizeEstimate": len(found)}
+                if found
+                else {"resultSizeEstimate": 0}
+            )
+        elif path.endswith("/modify"):
+            answer = {"id": mail, "threadId": mail, "labelIds": []}
+        else:
+            answer = {
+                "id": mail,
+                "threadId": mail,
+                "labelIds": ["INBOX", "UNREAD"],
+                "internalDate": str(int(dt.datetime.now(dt.UTC).timestamp() * 1000)),
+                "raw": base64.urlsafe_b64encode(self.messages[mail].encode()).decode(),
+            }
+        return httpx.Response(200, json=answer, request=request)
+
+    def _discord(self, path: str) -> object:
+        """The same server, channels and members Discord's own client library is answered
+        from (`_discord`), as its REST API sends them."""
+        parts = path.removeprefix("/api/v10/").split("/")
+        match parts:
+            case ["guilds", _]:
+                return _guild()
+            case ["guilds", _, "roles"]:
+                return _guild()["roles"]
+            case ["guilds", _, "members", member]:
+                return _member(member)
+            case ["channels", channel]:
+                return CHANNELS[channel]
+            case _:
+                raise AssertionError(f"unexpected Discord request {path}")
+
+
 @pytest.fixture(autouse=True)
-def _transports(monkeypatch: pytest.MonkeyPatch) -> None:
+def edge(monkeypatch: pytest.MonkeyPatch) -> Edge:
+    """Gmail and Discord for this test, at the network edge (`Edge`); Discord's own client
+    library, which the bot's channel reads use, answers from `CHANNELS`."""
+
     async def request(
         self: discord.http.HTTPClient, route: discord.http.Route, **kwargs: Any
     ) -> Any:
@@ -254,18 +337,20 @@ def _transports(monkeypatch: pytest.MonkeyPatch) -> None:
     async def static_login(self: discord.http.HTTPClient, token: str) -> dict[str, Any]:
         return {"id": "1", "username": "bot", "discriminator": "0001", "avatar": None, "bot": True}
 
-    async def membership(
-        self: DiscordRestMembershipResolver, tenant_id: uuid.UUID, guild_id: str, user_id: str
-    ) -> Membership:
-        return Membership(is_member=True, role_ids=(ROLE,))
+    faked = Edge()
+    _EDGES[:] = [faked]
 
-    async def no_mail(*_args: object) -> tuple[list[str], str | None]:
-        return [], None
+    async def out(_transport: httpx.AsyncHTTPTransport, sent: httpx.Request) -> httpx.Response:
+        return await faked.handle(sent)
 
     monkeypatch.setattr(discord.http.HTTPClient, "request", request)
     monkeypatch.setattr(discord.http.HTTPClient, "static_login", static_login)
-    monkeypatch.setattr(DiscordRestMembershipResolver, "_fetch_member", membership)
-    monkeypatch.setattr(HttpIntakePorts, "scan", no_mail)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", out)
+    return faked
+
+
+#: The test's own edge, for `_world` to name the mailbox it configures.
+_EDGES: list[Edge] = []
 
 
 @pytest_asyncio.fixture
@@ -443,6 +528,8 @@ async def _world(
     # by the tenant (derived from GUILD, so equal in every xdist worker) and the
     # mailbox. A mailbox per test keeps two workers' scans from seeing ``intake_busy``.
     mailbox = f"owner-{uuid.uuid4().hex[:8]}@example.test"
+    for faked in _EDGES:
+        faked.mailbox = mailbox
     config = IntakeConfig(
         agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_x"),
         guild_id=GUILD,
@@ -779,13 +866,11 @@ async def test_a_submit_through_mcp_cannot_fail_on_its_shape_and_a_refusal_is_re
 
 
 async def test_a_submit_in_lead_intakes_own_chat_reaches_gmail_only_through_its_own_requests(
-    sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+    sessions: async_sessionmaker[AsyncSession], edge: Edge
 ) -> None:
     """The registered tool, as a member submits a mail in lead intake's own chat today, with
-    the real ports as far as Gmail's own edge: a mail that is not a lead is read whole once,
-    then marked read and archived, and Gmail is asked nothing else."""
-    import base64
-
+    Gmail at the network edge: a mail that is not a lead is read whole once, then marked read
+    and archived, and Gmail is asked nothing else."""
     world = await _world(sessions)
     config, _ = await world.store.configuration()
     await world.store.configure(
@@ -793,38 +878,14 @@ async def test_a_submit_in_lead_intakes_own_chat_reaches_gmail_only_through_its_
         {"hubspot_access_token": "synthetic", "gmail_access_token": "synthetic"},
     )
     message_id = "18c2f0a1b2c3d4e5"
-    mail = "From: Pat <pat@vendor.example>\nTo: intake@example.test\n\nA link-building offer"
-    sent: list[tuple[str, str, dict[str, str], object]] = []
-
-    async def gmail(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
-        """Gmail's own edge: every request any client of the process sends out."""
-        await request.aread()
-        assert request.url.host == "gmail.googleapis.com", f"only Gmail is asked: {request.url}"
-        path = request.url.path.removeprefix("/gmail/v1/users/me/")
-        body = json.loads(request.content) if request.content else None
-        sent.append((request.method, path, dict(request.url.params), body))
-        # Gmail API v1 reference fields, values made up (shape not observed).
-        answers: dict[str, dict[str, object]] = {
-            "profile": {"emailAddress": config.gmail_mailbox, "historyId": "1"},
-            f"messages/{message_id}": {
-                "id": message_id,
-                "threadId": message_id,
-                "labelIds": ["INBOX", "UNREAD"],
-                "internalDate": str(int(dt.datetime.now(dt.UTC).timestamp() * 1000)),
-                "raw": base64.urlsafe_b64encode(mail.encode()).decode(),
-            },
-            f"messages/{message_id}/modify": {"id": message_id, "labelIds": []},
-        }
-        return httpx.Response(200, json=answers[path], request=request)
-
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", gmail)
+    edge.messages[message_id] = NEWSLETTER
     refused, text = await world.mcp(
         BOTH,
         "lead_intake_submit",
         draft={"message_id": message_id, "classification": "other", "reason": "an offer"},
     )
     assert not refused, text
-    assert sent == [
+    assert edge.sent == [
         ("GET", "profile", {}, None),
         ("GET", f"messages/{message_id}", {"format": "raw"}, None),
         ("GET", "profile", {}, None),
@@ -1307,3 +1368,292 @@ async def test_a_research_step_gets_only_its_leads_domain_and_stores_only_lines(
         )
         assert refused and "No research for this lead" in text and "acme" not in text, text
     assert (await world.store.get(hidden.id)).research_state is None
+
+
+@contextlib.asynccontextmanager
+async def _step_credential(
+    world: World, run_id: uuid.UUID, lane: str, owner: uuid.UUID, name: str
+) -> AsyncIterator[None]:
+    """A step credential for the claimed step in `lane`, as `name`: what the scheduler hands
+    the step's session."""
+    from daimon.core.lead_intake_execution import current_intake_execution
+    from daimon.core.stores.lead_intake import workflow_execution
+
+    async with workflow_execution(
+        world.sessions, world.tenant_id, run_id, lane=lane, lifetime_s=60
+    ):
+        async with world.sessions() as session:
+            token, _, _ = await mint_chat_mcp_token(
+                session,
+                account_id=owner,
+                agent_id=derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id="agent_x"),
+                secret=SECRET,
+                chat_session_id=f"session-{name}",
+                now=dt.datetime.now(dt.UTC),
+                routine_execution=current_intake_execution.get(),
+            )
+            await session.commit()
+        world.tokens[name] = token
+        yield
+
+
+#: A decide step's draft for a mail that is not a lead.
+NOT_A_LEAD = {"classification": "other", "reason": "A newsletter."}
+DECIDES = {
+    "kind": "agent",
+    "agent": "helper",
+    "instructions": "Decide this mail.",
+    "tools": ["daimon-mcp/lead_intake_read_source", "daimon-mcp/lead_intake_decide"],
+    "session": "fresh",
+    "skills": ["lead-intake"],
+    "untrusted_waiver": "Each mail is decided alone.",
+}
+
+
+async def test_a_step_s_registered_tools_reach_gmail_only_while_its_attempt_holds(
+    sessions: async_sessionmaker[AsyncSession], edge: Edge
+) -> None:
+    """A decide step's registered read and decide tools, with Gmail at the network edge: the
+    profile and the step's one mail whole, for each; nothing once the run is cancelled after
+    Gmail answered the profile, nothing once the owner's roles are taken away, and nothing
+    once the workflow is paused."""
+    from daimon.core.stores import workflows
+    from daimon.core.workflows import runs
+    from daimon.testing.workflows import make_settings
+
+    world = await _world(sessions, reconfigure=False)
+    owner = world.accounts[BOTH]
+    flow_id = await _bind_flow(world, owner, DECIDES, None, "mails", "mail")
+    config, _ = await world.store.configuration()
+    mails = ["18c2f0a1b2c3d4e5", "18c2f0a1b2c3d4e6", "18c2f0a1b2c3d4e7", "18c2f0a1b2c3d4e8"]
+    edge.messages.update(dict.fromkeys(mails, NEWSLETTER))
+    await world.store.record_discovered(config, mails, uuid.uuid4())
+    digests = [world.store.source_digest(config, mail) for mail in mails]
+    read = [("GET", "profile", {}, None), ("GET", f"messages/{mails[0]}", {"format": "raw"}, None)]
+
+    def step(name: str, digest: str) -> AbstractAsyncContextManager[tuple[Any, Any, Any]]:
+        return _running_step(world, flow_id, owner, name, {"mails": [{"mail": digest}]})
+
+    async with step("decides", digests[0]) as (_, _, attempt):
+        call: dict[str, object] = {"mail": digests[0], "step": str(attempt.id)}
+        refused, text = await world.mcp("decides", "lead_intake_read_source", **call)
+        assert not refused, text
+        assert edge.sent == read
+        call["read"] = json.loads(text)["read"]
+        refused, text = await world.mcp("decides", "lead_intake_decide", **call, draft=NOT_A_LEAD)
+        assert not refused, text
+    assert edge.sent == read + read, "the decision checks the same mail again, nothing else"
+
+    # The run is cancelled once Gmail answered the profile: the mail is never read.
+    edge.sent.clear()
+    async with step("cancelled", digests[1]) as (run, _, attempt):
+
+        async def cancel(path: str) -> None:
+            if path == "profile":
+                await runs.cancel_run(
+                    sessions, make_settings(), run_id=run.id, account_id=owner,
+                    now=dt.datetime.now(dt.UTC),
+                )  # fmt: skip
+
+        edge.before = cancel
+        call = {"mail": digests[1], "step": str(attempt.id)}
+        refused, text = await world.mcp("cancelled", "lead_intake_read_source", **call)
+        edge.before = None
+        assert refused, text
+    assert edge.sent == [("GET", "profile", {}, None)], "nothing after the attempt lost its run"
+
+    # The owner's roles are taken away before the step reads: refused, Gmail asked nothing.
+    edge.sent.clear()
+    edge.withdrawn.add(BOTH)
+    async with step("withdrawn", digests[3]) as (_, _, attempt):
+        call = {"mail": digests[3], "step": str(attempt.id)}
+        refused, text = await world.mcp("withdrawn", "lead_intake_read_source", **call)
+        assert refused and "may not use Daimon in this server" in text, text
+    edge.withdrawn.clear()
+    assert edge.sent == []
+
+    # The workflow is paused before the step reads: refused, and Gmail is asked nothing.
+    edge.sent.clear()
+    async with step("paused", digests[2]) as (_, _, attempt):
+        async with sessions() as session:
+            assert await workflows.pause_active(session, workflow_id=flow_id)
+            await session.commit()
+        call = {"mail": digests[2], "step": str(attempt.id)}
+        refused, text = await world.mcp("paused", "lead_intake_read_source", **call)
+        assert refused, text
+    assert edge.sent == []
+
+
+class _InProcess:
+    """Daimon's own actions, run in this process as the scheduler's client runs them."""
+
+    def __init__(self, handlers: dict[str, Any]) -> None:
+        self.handlers = handlers
+
+    async def server_url(self, work: Any, server: str, /) -> str | None:
+        return "daimon-actions:"
+
+    async def call(self, work: Any, url: str, tool: str, *_a: Any, **_k: Any) -> Any:
+        return await self.handlers[tool](work)
+
+
+@pytest.mark.parametrize("lost", [None, "cancelled", "reclaimed"])
+async def test_the_published_workflow_reaches_gmail_only_while_each_attempt_holds(
+    sessions: async_sessionmaker[AsyncSession], edge: Edge, lost: str | None
+) -> None:
+    """The published template as the scheduler runs it, its decide step through the
+    registered read and decide tools, Gmail at the network edge: the scan lists its window,
+    the step reads the one mail whole, and delivery marks it read and archives it. A delivery
+    whose run is cancelled, or whose step is reclaimed, once Gmail answered its first profile
+    asks Gmail nothing more."""
+    from pathlib import Path
+
+    import yaml
+    from daimon.core._models import LeadMailboxScanRecord, WorkflowStep
+    from daimon.core.authz import AgentRef
+    from daimon.core.lead_intake_workflow import lead_intake_handlers
+    from daimon.core.stores import workflow_publish_requests as publish_requests
+    from daimon.core.stores import workflow_runs
+    from daimon.core.workflows import engine, runs
+    from daimon.core.workflows.action_step import ActionStepExecutor
+    from daimon.core.workflows.spec import parse_spec
+    from daimon.core.workflows.validate import grant_pins, validate_spec
+    from daimon.testing.workflows import (
+        _publish,  # pyright: ignore[reportPrivateUsage]
+        make_settings,
+    )
+    from sqlalchemy import select, update
+
+    world = await _world(sessions, reconfigure=False)
+    owner = world.accounts[BOTH]
+    root = Path(__file__).resolve().parents[2]
+    text = (root / "defaults/workflows/lead_intake.yaml").read_text()
+    spec = yaml.safe_load(text.replace("<AGENT>", "helper").replace("<DECIDE>", "Decide it."))
+    spec.pop("triggers")
+    async with sessions() as session:
+        from daimon.core.stores.tenants import set_funding_mode
+
+        await set_funding_mode(session, tenant_id=world.tenant_id, funding_mode="operator_funded")
+        flow_id = await _publish(session, world.tenant_id, owner, spec, None)
+        # The owner approves, at publish, every grant the version needs.
+        parsed = parse_spec(spec)
+        await publish_requests.add_grants(
+            session,
+            tenant_id=world.tenant_id,
+            workflow_id=flow_id,
+            version=1,
+            grants=[
+                {"kind": g.kind, "node_id": g.node, "pins": grant_pins(parsed, g.node, g.pin)}
+                for g in validate_spec(parsed).grants
+            ],
+            approved_by=owner,
+            now=dt.datetime.now(dt.UTC),
+        )
+        await session.commit()
+    config, _ = await world.store.configuration()
+    await world.store.configure(
+        config.model_copy(
+            update={"workflow_id": flow_id, "revision": config.revision + 1, "mode": "crm_paused"}
+        ),
+        {"hubspot_access_token": "synthetic", "gmail_access_token": "synthetic"},
+    )
+    mail = "18c2f0a1b2c3d4e5"
+    edge.messages[mail] = NEWSLETTER
+    edge.listed.append(mail)
+    settings = make_settings()
+    settings.discord = DiscordSettings(bot_token=SecretStr("parity-bot-token"))  # pyright: ignore[reportAttributeAccessIssue]
+
+    async def no_agent(*_args: object) -> AgentRef:
+        return AgentRef.none()
+
+    handlers = lead_intake_handlers(sessions, settings, build_multifernet((FERNET_KEY,)), no_agent)
+    action = ActionStepExecutor(sessions, settings, _InProcess(handlers))
+
+    async def agent(work: runs.StepWork) -> engine.Outcome:
+        """The decide step's agent: it reads its mail and decides it is not a lead."""
+        assert work.step.lane is not None
+        async with sessions() as session:
+            attempt = await workflow_runs.running_attempt(session, work.step.id)
+        assert attempt is not None
+        item = work.step.inputs["item"]
+        async with _step_credential(world, work.run.id, work.step.lane, owner, "decide"):
+            call: dict[str, object] = {"mail": item["mail"], "step": str(attempt.id)}
+            refused, said = await world.mcp("decide", "lead_intake_read_source", **call)
+            assert not refused, said
+            call["read"] = json.loads(said)["read"]
+            refused, said = await world.mcp(
+                "decide", "lead_intake_decide", **call, draft=NOT_A_LEAD
+            )
+            assert not refused, said
+        return engine.Succeeded(summary="Decided.")
+
+    run = await runs.start_run(
+        sessions, settings, tenant_id=world.tenant_id,
+        start=runs.Start(flow_id, run_as_account_id=owner, triggered_by={"kind": "person"}),
+        now=dt.datetime.now(dt.UTC),
+    )  # fmt: skip
+    assert isinstance(run, workflow_runs.RunRow), run
+    delivering: list[uuid.UUID] = []
+
+    async def lose(path: str) -> None:
+        """The delivery's attempt loses its run, or its step, once Gmail answered."""
+        if not delivering or path != "profile" or lost is None:
+            return
+        step_id = delivering.pop()
+        now = dt.datetime.now(dt.UTC)
+        if lost == "cancelled":
+            await runs.cancel_run(sessions, settings, run_id=run.id, account_id=owner, now=now)
+            return
+        async with sessions.begin() as session:  # the worker's lease ran out unrenewed
+            await session.execute(
+                update(WorkflowStep)
+                .where(WorkflowStep.id == step_id)
+                .values(lease_expires_at=now - dt.timedelta(minutes=1))
+            )
+        await runs.reclaim(sessions, settings, step_id=step_id, now=now)
+
+    edge.before = lose
+    for _ in range(12):
+        async with sessions() as session:
+            steps = [
+                *await workflow_runs.list_steps(session, run.id),
+                *await workflow_runs.list_items(session, run_id=run.id),
+            ]
+        ready = [s for s in steps if s.status == "ready"]
+        if not ready:
+            break
+        claimed = await runs.claim(
+            sessions, step_id=ready[0].id, owner="w1", lease=dt.timedelta(minutes=5),
+            now=dt.datetime.now(dt.UTC),
+        )  # fmt: skip
+        assert claimed is not None
+        if claimed.step.node_id == "apply":
+            delivering.append(claimed.step.id)
+            if lost is not None:
+                edge.sent.clear()
+        await runs.execute(sessions, settings, {"action": action, "agent": agent}, claimed)
+        if claimed.step.node_id == "apply" and lost is not None:
+            break
+    if lost is not None:
+        assert edge.sent == [("GET", "profile", {}, None)], "nothing after the attempt lost"
+        return
+    async with sessions() as session:
+        ended = await workflow_runs.get_run(session, run.id, tenant_id=world.tenant_id)
+        [(start, end)] = (
+            await session.execute(
+                select(LeadMailboxScanRecord.window_start, LeadMailboxScanRecord.window_end)
+            )
+        ).all()
+    assert ended is not None and ended.status == "succeeded", ended
+    window = f"in:anywhere after:{int(start.timestamp()) - 1} before:{int(end.timestamp())}"
+    read = [("GET", "profile", {}, None), ("GET", f"messages/{mail}", {"format": "raw"}, None)]
+    assert edge.sent == [
+        ("GET", "profile", {}, None),
+        ("GET", "messages", {"q": window, "includeSpamTrash": "true", "maxResults": "100"}, None),
+        *read,
+        *read,
+        ("GET", "profile", {}, None),
+        ("GET", f"messages/{mail}", {"format": "minimal"}, None),
+        ("GET", "profile", {}, None),
+        ("POST", f"messages/{mail}/modify", {}, {"removeLabelIds": ["INBOX", "UNREAD"]}),
+    ]
