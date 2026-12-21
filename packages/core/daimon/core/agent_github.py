@@ -478,9 +478,7 @@ async def github_authority(
         return refused
     key = (actor.tenant_id, actor.account_id)
     standing = (await list_chat_standings(session, people={key})).get(key)
-    if standing is not None and (
-        standing.foreign_home_id is not None or not standing.admitted
-    ):
+    if standing is not None and (standing.foreign_home_id is not None or not standing.admitted):
         return refused
     user_id = standing.platform_user_id if standing is not None else None
     if target.owned and target.agent.metadata.get(MA_METADATA_KEY_MANAGED) != "true":

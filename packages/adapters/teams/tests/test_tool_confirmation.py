@@ -458,9 +458,7 @@ async def test_always_checks_the_clicker_in_the_current_workspace(
                 raise GroupLookupFailed("unavailable")
             if case == "marked-during-save":
                 async with factory.begin() as db:
-                    await mark_principal_foreign(
-                        db, principal_id=principal.id, home_id=foreign_id
-                    )
+                    await mark_principal_foreign(db, principal_id=principal.id, home_id=foreign_id)
         return frozenset({user})
 
     async def member(

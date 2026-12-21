@@ -178,7 +178,6 @@ class ApprovalRace:
             await intervening_rule(self.factory, reference)
 
         build: Callable[..., ConfirmationCard] = vars(module)["build_confirmation_card"]
-        write: Callable[..., Awaitable[object]] = agent_tool_rules.set_rule
 
         def register(
             operation: Coroutine[Any, Any, rules.SaveResult],
@@ -194,11 +193,16 @@ class ApprovalRace:
                     raise RuntimeError("answer edit construction failed")
             return build(*args, **kwargs)
 
-        async def blocked(*args: object, **kwargs: object) -> object:
-            self.writes += 1
-            self.entered.set()
-            await self.release.wait()
-            return await write(*args, **kwargs)
+        def pause_write[**P, R](write: Callable[P, Awaitable[R]]) -> Callable[P, Awaitable[R]]:
+            async def paused(*args: P.args, **kwargs: P.kwargs) -> R:
+                self.writes += 1
+                self.entered.set()
+                await self.release.wait()
+                return await write(*args, **kwargs)
+
+            return paused
+
+        blocked = pause_write(agent_tool_rules.set_rule)
 
         monkeypatch.setattr(module, "start_rule_save", register)
         monkeypatch.setattr(module, "build_confirmation_card", observe)
