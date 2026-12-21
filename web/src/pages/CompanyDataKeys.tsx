@@ -8,6 +8,7 @@ import { flushSync } from "react-dom"
 import { useLocation, useNavigate } from "react-router"
 
 import { Button } from "@/components/ui/button"
+import { absolute } from "@/lib/format"
 
 type KeyRow = {
   id: string
@@ -129,10 +130,6 @@ function validIssue(value: unknown): value is IssuedKey {
     Date.parse(key.expires_at) > Date.now() &&
     Date.parse(key.expires_at) - Date.parse(key.created_at) === 30 * 86_400_000
   )
-}
-
-function display(value: string) {
-  return new Date(value).toISOString().slice(0, 19).replace("T", " ") + " UTC"
 }
 
 function detail(value: unknown) {
@@ -713,6 +710,7 @@ function Reveal({
   }
 
   if (!model.shown) return null
+  const showCopy = feedback === "idle" || feedback === "copying"
 
   return (
     <div
@@ -731,24 +729,30 @@ function Reveal({
       <label htmlFor={id} className="block font-medium">
         Company-data key
       </label>
-      <textarea
-        ref={session.attach}
-        id={id}
-        readOnly
-        autoComplete="off"
-        spellCheck={false}
-        rows={5}
-        wrap="soft"
-        className="w-full min-w-0 max-w-full resize-none rounded-md border bg-muted p-3 font-mono text-xs break-all"
-      />
-      <p>Expires {display(model.shown.expires_at)}</p>
+      <p id={`${id}-help`} className="text-xs text-muted-foreground">
+        Scroll if needed.{showCopy && " “Copy key” copies the full key."}
+      </p>
+      <div className="rounded-md border bg-muted p-3">
+        <textarea
+          ref={session.attach}
+          id={id}
+          aria-describedby={`${id}-help`}
+          readOnly
+          autoComplete="off"
+          spellCheck={false}
+          rows={5}
+          wrap="soft"
+          className="block w-full min-w-0 max-w-full resize-none bg-transparent p-0 font-mono text-xs break-all"
+        />
+      </div>
+      <p>Expires {absolute(model.shown.expires_at)}</p>
       <p role="status" aria-live="polite">
         {feedback === "copied" && "Key copied."}
         {feedback === "manual" && "Select the key and copy it manually."}
         {feedback === "copying" && "Copying…"}
       </p>
       <div className="flex flex-wrap gap-2">
-        {(feedback === "idle" || feedback === "copying") && (
+        {showCopy && (
           <Button
             type="button"
             disabled={feedback === "copying"}
@@ -809,8 +813,12 @@ function KeySection({ canCreate }: { canCreate: boolean }) {
     model.phase === "denied" ||
     (ready && Boolean(notes.refusal || notes.risks.length))
 
+  const created = ready ? model.rows.map((key) => absolute(key.created_at)) : []
+  const counts = new Map<string, number>()
+  for (const date of created) counts.set(date, (counts.get(date) ?? 0) + 1)
+
   return (
-    <section aria-label="Company-data keys" className="min-w-0">
+    <section aria-label="Company-data keys" className="min-w-0 max-sm:[&_button]:min-h-11">
       <h2
         ref={heading}
         tabIndex={-1}
@@ -830,7 +838,12 @@ function KeySection({ canCreate }: { canCreate: boolean }) {
             {notes.denied && <p>{notes.denied}</p>}
             {notes.refusal && notes.refusal !== notes.denied && (
               notes.refusal === LINK && ready ? (
-                <Button type="button" variant="link" onClick={signIn}>
+                <Button
+                  type="button"
+                  variant="link"
+                  className="h-auto min-h-8 max-w-full px-0 text-left whitespace-normal underline"
+                  onClick={signIn}
+                >
                   {LINK}
                 </Button>
               ) : (
@@ -880,8 +893,8 @@ function KeySection({ canCreate }: { canCreate: boolean }) {
             <h3 className="font-semibold">Revoke this company-data key?</h3>
             <p>Anything using it will stop working.</p>
             <p>Key {selectedIndex + 1}</p>
-            <p>Created {display(selected.created_at)}</p>
-            <p>Expires {display(selected.expires_at)}</p>
+            <p>Created {absolute(selected.created_at)}</p>
+            <p>Expires {absolute(selected.expires_at)}</p>
             <div className="flex flex-wrap gap-2">
               <Button
                 ref={cancel}
@@ -917,11 +930,7 @@ function KeySection({ canCreate }: { canCreate: boolean }) {
 
         {ready && model.rows.map((key, index) => {
           const label = `Key ${index + 1}`
-          const tied = model.rows.some(
-            (other) =>
-              other.id !== key.id &&
-              Date.parse(other.created_at) === Date.parse(key.created_at),
-          )
+          const tied = (counts.get(created[index]) ?? 0) > 1
 
           return (
             <div
@@ -934,9 +943,9 @@ function KeySection({ canCreate }: { canCreate: boolean }) {
                 {tied && <div className="font-medium">{label}</div>}
                 <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
                   <dt className="text-muted-foreground">Created</dt>
-                  <dd>{display(key.created_at)}</dd>
+                  <dd>{created[index]}</dd>
                   <dt className="text-muted-foreground">Expires</dt>
-                  <dd>{display(key.expires_at)}</dd>
+                  <dd>{absolute(key.expires_at)}</dd>
                 </dl>
               </div>
               <Button
@@ -945,8 +954,8 @@ function KeySection({ canCreate }: { canCreate: boolean }) {
                   else rowButtons.current.delete(key.id)
                 }}
                 type="button"
-                variant="ghost"
-                size="sm"
+                variant="outline"
+                className="text-destructive"
                 aria-label={`Revoke key ${index + 1}`}
                 onClick={() => session.ask(model, key.id)}
               >
@@ -964,7 +973,11 @@ function KeySection({ canCreate }: { canCreate: boolean }) {
 
         {canRetry && (
           <div className="flex flex-wrap gap-2 p-4">
-            <Button type="button" onClick={() => session.retry(model)}>
+            <Button
+              type="button"
+              variant={ready && notes.refusal === LINK ? "outline" : "default"}
+              onClick={() => session.retry(model)}
+            >
               Try again
             </Button>
             {model.phase === "denied" && (
@@ -980,6 +993,7 @@ function KeySection({ canCreate }: { canCreate: boolean }) {
             <Button
               ref={create}
               type="button"
+              variant={notes.uncertain || canRetry ? "outline" : "default"}
               className="h-auto min-h-8 max-w-full whitespace-normal"
               onClick={() => session.create(model)}
             >
