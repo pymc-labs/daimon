@@ -71,9 +71,16 @@ class IntakeStore:
     """One tenant per instance; all queries retain the tenant predicate."""
 
     def __init__(
-        self, sessions: async_sessionmaker[AsyncSession], fernet: MultiFernet, tenant_id: UUID
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        fernet: MultiFernet,
+        tenant_id: UUID,
+        *,
+        before_decision: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> None:
         self.sessions, self.fernet, self.tenant_id = sessions, fernet, tenant_id
+        # A workflow checks its claim in the transaction that settles the mail.
+        self._before_decision = before_decision
 
     def seal(self, value: str) -> bytes:
         return encrypt_token(self.fernet, value)
@@ -293,6 +300,8 @@ class IntakeStore:
             research_state="skipped" if submission.follow_up_of is not None else None,
         )
         async with self.sessions() as session, session.begin():
+            if self._before_decision is not None:
+                await self._before_decision(session)
             await session.execute(
                 insert(LeadIntakeRecord)
                 .values(
@@ -389,6 +398,8 @@ class IntakeStore:
             ).first()
             if row is None:
                 return None
+            if self._before_decision is not None:
+                await self._before_decision(session)
             await self._settle(session, digest, row.id, row.status)
         return await self.get(row.id)
 
