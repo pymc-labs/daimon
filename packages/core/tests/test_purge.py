@@ -486,18 +486,44 @@ async def test_recording_failure_keeps_account_and_every_local_row(
         "before-response-close",
         "lost-response-close",
         "pre-commit-rollback-close",
+        "known-40P01",
+        "known-55P03",
+        "invalidated-40P01",
+        "invalidated-55P03",
     ],
 )
+@pytest.mark.parametrize("entry", ["account", "cli", "platform"])
 async def test_purge_commit_failure_reports_the_correct_outcome(
     db_clean: None,
     db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
     phase: str,
+    entry: str,
 ) -> None:
+    from daimon.core.db_transient import sqlstate
+    from structlog.testing import capture_logs
+
     sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     async with sm.begin() as session:
         tenant = await make_tenant(session, workspace_id="1")
-        account = await make_account(session, id=uuid.UUID(int=1), tenant=tenant)
+        home = tenant if entry == "account" else await make_tenant(session, workspace_id="2")
+        account = await make_account(session, id=uuid.UUID(int=1), tenant=home)
+        if entry == "platform":
+            principal = await make_platform_principal(
+                session,
+                tenant=tenant,
+                account=account,
+                platform=tenant.platform,
+                external_id="user-1",
+            )
+        elif entry == "cli":
+            principal = await make_cli_principal(session, tenant=tenant, account=account)
+    entry_model = {"account": Account, "cli": CliPrincipal, "platform": PlatformPrincipal}[entry]
+    removed_id = account.id if entry == "account" else principal.id
+    primary = []
     commits = 0
+    pause = AsyncMock()
+    monkeypatch.setattr(purge_module, "pause_before_purge_retry", pause)
     close = phase.endswith("close")
     rollback = "rollback" in phase
     failure_phase = phase.removesuffix("-close").removesuffix("-rollback")
@@ -507,17 +533,39 @@ async def test_purge_commit_failure_reports_the_correct_outcome(
             nonlocal commits
             commits += 1
             if failure_phase == "before-response":
-                raise OSError("connection lost before commit")
+                primary.append(ConnectionResetError("connection lost before commit"))
+                raise primary[0]
+            if commits == 1 and failure_phase.startswith(("known-", "invalidated-")):
+                state = failure_phase.split("-", 1)[1]
+                try:
+                    await self.execute(
+                        text(
+                            f"DO $$ BEGIN RAISE EXCEPTION 'injected' USING ERRCODE='{state}'; END $$"
+                        )
+                    )
+                except DBAPIError as error:
+                    error.connection_invalidated = failure_phase.startswith("invalidated-")
+                    primary.append(error)
+                    raise
             await super().commit()
             if failure_phase == "lost-response":
-                raise OSError("connection lost after commit")
+                primary.append(ConnectionResetError("connection lost after commit"))
+                raise primary[0]
 
         async def flush(self, objects=None):
-            if (
-                failure_phase == "pre-commit"
-                and await self.get(ErasedAccount, account.id) is not None
-            ):
-                await self.execute(text("SELECT 1 / 0"))
+            if failure_phase == "pre-commit":
+                deleted = await self.scalar(
+                    text(
+                        f"SELECT NOT EXISTS (SELECT 1 FROM {entry_model.__tablename__} WHERE id = :id)"
+                    ),
+                    {"id": removed_id},
+                )
+                if deleted:
+                    try:
+                        await self.execute(text("SELECT 1 / 0"))
+                    except DBAPIError as error:
+                        primary.append(error)
+                        raise
             await super().flush(objects)
 
         async def rollback(self):
@@ -533,44 +581,73 @@ async def test_purge_commit_failure_reports_the_correct_outcome(
     interrupted = async_sessionmaker(
         db_committing_engine, class_=InterruptedSession, expire_on_commit=False
     )
-    if phase == "close":
-        (result,) = await asyncio.gather(
-            purge_account(
-                sm=interrupted,
-                account_id=account.id,
-                doors=(make_erasure_receiver(),),
-                confirmation=None,
-            ),
-            return_exceptions=True,
+    doors = (make_erasure_receiver(),)
+    operation = (
+        purge_account(
+            sm=interrupted,
+            account_id=account.id,
+            doors=doors,
+            confirmation=None,
         )
-        assert isinstance(result, AccountPurgeResult), result
-        assert result.receiver_cleanup_queued is True
-    else:
-        expected = DBAPIError if failure_phase == "pre-commit" else AccountPurgeUncertain
-        (error,) = await asyncio.gather(
-            purge_account(
-                sm=interrupted,
-                account_id=account.id,
-                doors=(make_erasure_receiver(),),
-                confirmation=None,
-            ),
-            return_exceptions=True,
-        )
-        assert isinstance(error, expected), (
-            "ordinary cleanup failure must preserve the primary outcome"
-        )
-        if failure_phase != "pre-commit":
-            assert str(error) == (
-                "I couldn't confirm whether your account was deleted. "
-                "Please check with the person who runs this service before trying again."
+        if entry == "account"
+        else purge_principal(sm=interrupted, principal_id=principal.id, kind=entry, doors=doors)
+    )
+    with capture_logs() as logs:
+        (outcome,) = await asyncio.gather(operation, return_exceptions=True)
+    succeeds = phase == "close" or phase.startswith("known-")
+    if succeeds:
+        if entry == "account":
+            assert isinstance(outcome, AccountPurgeResult), outcome
+            assert outcome.receiver_cleanup_queued is True and outcome.db.accounts == 1
+        else:
+            assert isinstance(outcome, PrincipalPurgeResult), outcome
+            assert (outcome.db.cli_principals, outcome.db.platform_principals) == (
+                (1, 0) if entry == "cli" else (0, 1)
             )
-    assert commits == (0 if failure_phase == "pre-commit" else 1)
+    elif failure_phase == "pre-commit":
+        assert outcome is primary[0] and sqlstate(outcome) == "22012"
+    elif entry == "account":
+        assert type(outcome) is AccountPurgeUncertain
+        assert str(outcome) == (
+            "I couldn't confirm whether your account was deleted. "
+            "Please check with the person who runs this service before trying again."
+        )
+        assert outcome.__cause__ is primary[0]
+    else:
+        assert type(outcome) is StoreError
+        assert str(outcome) == (
+            "I couldn't confirm whether the identity was removed. "
+            "Check its current state before retrying."
+        )
+        uncertainty = outcome.__cause__
+        assert type(uncertainty) is AccountPurgeUncertain and uncertainty.__cause__ is primary[0]
+    if phase.startswith(("known-", "invalidated-")):
+        assert sqlstate(primary[0]) == phase.split("-", 1)[1]
+    if phase.startswith("known-"):
+        assert commits == 2, "a known rejected commit retries once"
+        pause.assert_awaited_once_with(1)
+    else:
+        assert commits == (0 if failure_phase == "pre-commit" else 1)
+        pause.assert_not_awaited()
+    for stage, expected in (("rollback", rollback), ("close", close)):
+        assert [
+            (line["phase"], line["error_type"])
+            for line in logs
+            if line["event"] == f"purge.{stage}_failed"
+        ] == ([(stage, "OSError")] if expected else [])
     async with sm() as session:
-        committed = failure_phase in ("lost-response", "close")
-        assert (await session.get(Account, account.id) is None) is committed
+        committed = failure_phase == "lost-response" or succeeds
+        assert (await session.get(entry_model, removed_id) is None) is committed
+        assert (await session.get(Account, account.id) is None) is (
+            committed and entry == "account"
+        )
+        assert (await session.get(ErasedAccount, account.id) is not None) is (
+            committed and entry == "account"
+        )
         assert tuple(await session.scalars(select(ErasureWork.request_id))) == (
             (uuid.UUID("3732b570-4f02-562a-86b0-cf1b31cef65b"),) if committed else ()
         )
+        assert len(await erasure_work.pending_ids(session)) == int(committed and entry == "account")
 
 
 _PERSONAL_MEMORY_WARNING = (
@@ -3027,22 +3104,390 @@ async def test_purge_clears_where_the_accounts_agent_chat_sessions_came_from(
         ) == settle.AgentChatSession(managed_session_id="sesn-other", channel_id="chan-k")
 
 
-@pytest.mark.parametrize("selection", ["routes", "tenants", "accounts", "browser"])
+@pytest.mark.parametrize("reverse_encounter", [True, False], ids=["descending", "ascending"])
+async def test_destructive_iteration_is_ordered(
+    db_clean, db_committing_engine, monkeypatch, reverse_encounter
+):
+    from cryptography.fernet import Fernet, MultiFernet
+    from daimon.core._models import AccountGitHubLink, GitHubUserLink
+    from daimon.core.stores import dm_access, github_links
+
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    tenant_ids = (
+        uuid.UUID("10000000-0000-0000-0000-000000000001"),
+        uuid.UUID("20000000-0000-0000-0000-000000000001"),
+    )
+    link_tenant_id = uuid.UUID("30000000-0000-0000-0000-000000000001")
+    link_account_ids = (uuid.UUID(int=301), uuid.UUID(int=302))
+    platform_ids = (uuid.UUID(int=101), uuid.UUID(int=102))
+    cli_ids = (uuid.UUID(int=201), uuid.UUID(int=202))
+    users = (101, 102)
+    agent_names = ("item-a", "item-b")
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    indices = (1, 0) if reverse_encounter else (0, 1)
+    name_order = ("item-b", "item-a") if reverse_encounter else agent_names
+    cipher = MultiFernet([Fernet(Fernet.generate_key())])
+    async with sm.begin() as writer:
+        linking_tenant = await make_tenant(writer, id=link_tenant_id, workspace_id="3")
+        purged_account = await make_account(writer, tenant=linking_tenant)
+        workspaces = {}
+        for index in indices:
+            tenant = await make_tenant(writer, id=tenant_ids[index], workspace_id=str(index + 1))
+            workspaces[index] = tenant
+            platform_principal = await make_platform_principal(
+                writer,
+                tenant=tenant,
+                platform=tenant.platform,
+                external_id="101",
+                account=purged_account,
+            )
+            cli_principal = await make_cli_principal(writer, tenant=tenant, account=purged_account)
+            await writer.execute(
+                update(PlatformPrincipal)
+                .where(PlatformPrincipal.id == platform_principal.id)
+                .values(id=platform_ids[index])
+            )
+            await writer.execute(
+                update(CliPrincipal)
+                .where(CliPrincipal.id == cli_principal.id)
+                .values(id=cli_ids[index])
+            )
+            for name in name_order:
+                await audit_store.append_event(
+                    writer,
+                    tenant_id=tenant.id,
+                    account_id=purged_account.id,
+                    agent_id=None,
+                    platform=tenant.platform,
+                    platform_user_id="101",
+                    tool_name="item",
+                    operation=None,
+                    outcome="allowed",
+                    reason=name,
+                    occurred_at=now,
+                )
+                await dm_access.set_grant(
+                    writer,
+                    tenant_id=tenant.id,
+                    agent_name=name,
+                    who="listed",
+                    user_ids=["101", "102"],
+                    group_ids=[],
+                    set_by=None,
+                    now=now,
+                )
+            await dm_access.add_rule(
+                writer,
+                tenant_id=tenant.id,
+                subject="user",
+                subject_id="101",
+                agent_name="item-a",
+                locked=False,
+                set_by=None,
+                now=now,
+            )
+            await slack_turn_contexts_store.create_slack_turn_context(
+                writer,
+                tenant_id=tenant.id,
+                account_id=purged_account.id,
+                channel_id="C1",
+                thread_ts=f"1.{index}",
+                started_at=now,
+            )
+        for index in indices:
+            account = await make_account(writer, id=link_account_ids[index], tenant=linking_tenant)
+            await make_platform_principal(
+                writer,
+                tenant=workspaces[index],
+                platform="discord",
+                external_id="102",
+                account=account,
+            )
+            writer.add(
+                GitHubUserLink(
+                    github_user_id=users[index],
+                    login=f"item-{index}",
+                    encrypted_access_token=b"ciphertext",
+                    access_expires_at=now + timedelta(days=1),
+                    status="active",
+                    token_generation=1,
+                    link_generation=1,
+                )
+            )
+            await writer.flush()
+            writer.add(
+                AccountGitHubLink(
+                    account_id=account.id,
+                    github_user_id=users[index],
+                    platform="discord",
+                    platform_user_id="102",
+                    verified_via="discord_oauth",
+                )
+            )
+        await make_platform_principal(
+            writer,
+            tenant=linking_tenant,
+            platform="discord",
+            external_id="102",
+            account=await writer.get(Account, link_account_ids[indices[0]]),
+        )
+
+    audit_writes, dm_locks, grant_writes, principal_writes, slack_writes = [], [], [], [], []
+    mux_principals, github_sql, link_locks, unlink_writes = [], [], [], []
+    real_audit = audit_store.erase_account
+    real_dm_lock = dm_access.list_rules_for_update
+    real_grant = dm_access.set_grant
+    real_grants = dm_access.list_grants
+    real_delete = identity_store.delete_for_principal
+    real_context = slack_turn_contexts_store.delete_turn_contexts_for_account
+    real_mark = mux_erasure_store.mark_erased
+    real_unlink = github_links.unlink_account
+    real_subject = purge_module.subject_of
+
+    async def audit(session, **kwargs):
+        audit_writes.append(kwargs["tenant_id"])
+        return await real_audit(session, **kwargs)
+
+    async def dm_lock(session, **kwargs):
+        dm_locks.append(kwargs["tenant_id"])
+        return await real_dm_lock(session, **kwargs)
+
+    async def grant(session, **kwargs):
+        grant_writes.append((kwargs["tenant_id"], kwargs["agent_name"]))
+        return await real_grant(session, **kwargs)
+
+    async def grants(session, **kwargs):
+        returned = await real_grants(session, **kwargs)
+        return {name: returned[name] for name in name_order}
+
+    async def remove_principal(session, **kwargs):
+        principal_writes.append((kwargs["kind"], kwargs["principal_id"]))
+        return await real_delete(session, **kwargs)
+
+    async def contexts(session, **kwargs):
+        slack_writes.append(kwargs["tenant_id"])
+        return await real_context(session, **kwargs)
+
+    async def mark(session, **kwargs):
+        mux_principals.append(tuple(kwargs["principal_ids"]))
+        return await real_mark(session, **kwargs)
+
+    async def unlink(session, **kwargs):
+        unlink_writes.append(kwargs["account_id"])
+        return await real_unlink(session, **kwargs)
+
+    async def subject(session, account_id):
+        from dataclasses import replace
+
+        found = await real_subject(session, account_id)
+        return replace(
+            found,
+            cli=tuple(
+                sorted(found.cli, key=lambda principal: principal.id, reverse=reverse_encounter)
+            ),
+            platform=tuple(
+                sorted(
+                    found.platform, key=lambda principal: principal.id, reverse=reverse_encounter
+                )
+            ),
+        )
+
+    def sql(conn, cursor, statement, params, context, executemany):
+        if "FROM github_user_links" in statement and "FOR UPDATE NOWAIT" in statement:
+            github_sql.append((statement, params))
+        if "FROM account_github_links" in statement and "FOR UPDATE" in statement:
+            link_locks.append((statement, params))
+
+    monkeypatch.setattr(audit_store, "erase_account", audit)
+    monkeypatch.setattr(dm_access, "list_rules_for_update", dm_lock)
+    monkeypatch.setattr(dm_access, "set_grant", grant)
+    monkeypatch.setattr(dm_access, "list_grants", grants)
+    monkeypatch.setattr(identity_store, "delete_for_principal", remove_principal)
+    monkeypatch.setattr(slack_turn_contexts_store, "delete_turn_contexts_for_account", contexts)
+    monkeypatch.setattr(mux_erasure_store, "mark_erased", mark)
+    monkeypatch.setattr(github_links, "unlink_account", unlink)
+    monkeypatch.setattr(purge_module, "subject_of", subject)
+    engine = db_committing_engine.sync_engine
+    event.listen(engine, "before_cursor_execute", sql)
+    try:
+        offered = [link_account_ids[index] for index in indices]
+        async with sm.begin() as writer:
+            locked = await github_links.lock_departing_github_links(
+                writer, account_ids=(*offered, offered[0]), tenant_id=link_tenant_id
+            )
+        assert locked == users, "the credential prelock returns each user in ascending order"
+        [(statement, params)] = github_sql
+        assert (
+            "ORDER BY github_user_links.github_user_id" in statement and tuple(params[0]) == users
+        )
+        [(statement, _)] = link_locks
+        assert "ORDER BY account_github_links.account_id" in statement and "NOWAIT" in statement
+        link_locks.clear()
+        async with sm.begin() as writer:
+            await github_links.save_verified_link(
+                writer,
+                intent_account_id=offered[0],
+                platform="discord",
+                platform_user_id="102",
+                github_user_id=103,
+                login="item-3",
+                access_token="test-access",
+                refresh_token="test-refresh",
+                expires_in=600,
+                refresh_expires_in=1200,
+                fernet=cipher,
+            )
+            visited = list(dict.fromkeys(params[0] for _, params in link_locks))
+            assert tuple(visited) == link_account_ids, (
+                "verified linking visits accounts in UUID order"
+            )
+            assert unlink_writes == list(link_account_ids), (
+                "replacement unlinks each previous account once"
+            )
+            unlink_writes.clear()
+            assert (
+                await github_links.unlink_verified_identity(
+                    writer,
+                    tenant_id=link_tenant_id,
+                    platform="discord",
+                    platform_user_id="102",
+                    account_id=offered[0],
+                )
+                == 2
+            )
+            assert unlink_writes == list(link_account_ids), (
+                "verified unlink follows ascending unique accounts"
+            )
+    finally:
+        event.remove(engine, "before_cursor_execute", sql)
+
+    keys = [(tenant_ids[index], "101") for index in indices]
+    async with sm.begin() as writer:
+        assert await dm_access.delete_user_rules(writer, keys=[*keys, keys[0]], now=now) == 2
+        assert await dm_access.scrub_user_from_grants(writer, keys=[*keys, keys[0]], now=now) == 4
+    assert dm_locks == list(tenant_ids), (
+        "duplicate DM targets take one write lock per tenant in UUID order"
+    )
+    assert grant_writes == [
+        (tenant_id, agent) for tenant_id in tenant_ids for agent in agent_names
+    ], "grant rewrites are ordered by tenant ID then agent name"
+    dm_locks.clear()
+    result = await purge_account(sm=sm, account_id=purged_account.id, doors=(), confirmation=None)
+    assert result.db.accounts == 1
+    assert audit_writes == list(tenant_ids), (
+        "account audit erasure visits distinct tenant IDs in order"
+    )
+    assert dm_locks[:2] == list(tenant_ids), "purge acquires DM tenant fences in order"
+    assert principal_writes == [
+        ("cli", cli_ids[0]),
+        ("cli", cli_ids[1]),
+        ("platform", platform_ids[0]),
+        ("platform", platform_ids[1]),
+    ], "purge orders the principal IDs within each kind"
+    assert mux_principals == [(*platform_ids, *cli_ids)], (
+        "mux markers receive ordered distinct principal IDs"
+    )
+    assert slack_writes == list(tenant_ids), (
+        "Slack context erasure visits each tenant in UUID order"
+    )
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        "routes",
+        "routes_present",
+        "tenants",
+        "tenant_rows",
+        "accounts",
+        "account_rows",
+        "browser",
+        "browser_tenant",
+        "browser_tenant_empty",
+        "github",
+    ],
+)
 async def test_capture_collections_use_bounded_binds(
     db_clean: None,
     db_committing_engine: AsyncEngine,
     selection: str,
 ) -> None:
+    from daimon.core.stores import github_links, web_sessions
+    from daimon.testing.factories import make_web_person
+
     sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     identifiers = [uuid.UUID(int=index << 96) for index in range(1, 33001)]
+    people_ids = set()
+    session_ids = set()
     async with sm.begin() as writer:
         tenant = await make_tenant(writer, id=identifiers[0], workspace_id="1")
         account = await make_account(writer, id=identifiers[0], tenant=tenant)
+        if selection in ("routes_present", "tenant_rows"):
+            await writer.execute(
+                text(
+                    "INSERT INTO tenants (id, platform, external_id) "
+                    "SELECT id, :platform, (position + 1)::text "
+                    "FROM unnest(CAST(:ids AS uuid[])) WITH ORDINALITY AS entries(id, position)"
+                ),
+                {"ids": identifiers[1:], "platform": tenant.platform},
+            )
+        if selection in ("browser", "browser_tenant", "browser_tenant_empty"):
+            neighbor = await make_tenant(writer, id=identifiers[-1], workspace_id="2")
+            locations = (
+                [neighbor]
+                if selection == "browser"
+                else [neighbor, tenant]
+                if selection == "browser_tenant"
+                else [tenant]
+            )
+            for location in locations:
+                owner = (
+                    account if location == neighbor else await make_account(writer, tenant=neighbor)
+                )
+                person = await make_web_person(writer, tenant=location, account=owner)
+                current = await web_sessions.create_session(
+                    writer,
+                    token_sha256=location.id.bytes * 2,
+                    provider="discord",
+                    issuer="",
+                    subject=str(location.id),
+                    people=[person],
+                    ttl=timedelta(days=1),
+                    now=datetime(2026, 1, 1, tzinfo=UTC),
+                )
+                people_ids.add(person.id)
+                session_ids.add(current.id)
+        if selection in ("account_rows", "github"):
+            await writer.execute(
+                text(
+                    "INSERT INTO accounts (id, tenant_id) "
+                    "SELECT id, :tenant FROM unnest(CAST(:ids AS uuid[])) AS id"
+                ),
+                {"tenant": tenant.id, "ids": identifiers[1:]},
+            )
+        if selection == "github":
+            await writer.execute(
+                text(
+                    "INSERT INTO github_user_links (github_user_id, login, status, encrypted_access_token, access_expires_at) "
+                    "SELECT i, 'item-' || i, 'active', :ciphertext, :expires "
+                    "FROM generate_series(1, 33000) AS i"
+                ),
+                {"ciphertext": b"ciphertext", "expires": datetime(2099, 1, 1, tzinfo=UTC)},
+            )
+            await writer.execute(
+                text(
+                    "INSERT INTO account_github_links (account_id, github_user_id, platform, platform_user_id, verified_via) "
+                    "SELECT id, i, :platform, 'user-' || i, 'discord_oauth' "
+                    "FROM unnest(CAST(:ids AS uuid[])) WITH ORDINALITY AS entries(id, i)"
+                ),
+                {"ids": identifiers, "platform": tenant.platform},
+            )
     statements: list[str] = []
 
     def bounded(conn, cursor, statement, params, context, executemany):
         statements.append(statement)
-        assert len(params) <= 2, "the collection must use a bounded number of driver binds"
+        bound = 4 if selection in ("browser_tenant", "browser_tenant_empty") else 2
+        assert len(params) <= bound, "the collection must use a bounded number of driver binds"
 
     event.listen(db_committing_engine.sync_engine, "before_cursor_execute", bounded)
     try:
@@ -3056,27 +3501,67 @@ async def test_capture_collections_use_bounded_binds(
                         tenant_ids=identifiers,
                         doors=(),
                     )
-            elif selection == "tenants":
-                assert await erasure_capture.lock_capture_tenants(
+            elif selection == "routes_present":
+                routes = await erasure_capture.routes_for_tenants(
+                    session, tenant_ids=identifiers, doors=(make_erasure_receiver(),)
+                )
+                assert routes.keys() == set(identifiers)
+                assert routes[tenant.id] == (
+                    ("discord:1", "records", "daimon", "https://records.example:443"),
+                )
+                assert sum(len(items) for items in routes.values()) == 1
+            elif selection in ("tenants", "tenant_rows"):
+                result = await erasure_capture.lock_capture_tenants(
                     session,
                     tenant_ids=identifiers,
-                ) == {tenant.id}
-            elif selection == "accounts":
-                assert await erasure_capture.lock_capture_accounts(
+                )
+                assert result == (set(identifiers) if selection == "tenant_rows" else {tenant.id})
+            elif selection in ("accounts", "account_rows"):
+                result = await erasure_capture.lock_capture_accounts(
                     session,
                     account_ids=identifiers,
-                ) == {account.id: tenant.id}
-            else:
+                )
+                assert result == (
+                    dict.fromkeys(identifiers, tenant.id)
+                    if selection == "account_rows"
+                    else {account.id: tenant.id}
+                )
+            elif selection == "browser":
                 assert await erasure_capture.lock_erasure_web_rows(
                     session,
                     account_ids=identifiers,
-                ) == (frozenset(), frozenset())
+                ) == (session_ids, people_ids)
+            elif selection in ("browser_tenant", "browser_tenant_empty"):
+                assert await erasure_capture.lock_tenant_erasure_web_rows(
+                    session,
+                    tenant_id=tenant.id,
+                    account_ids=identifiers if selection == "browser_tenant" else (),
+                ) == (session_ids, people_ids)
+            else:
+                assert selection == "github"
+                assert await github_links.lock_departing_github_links(
+                    session, account_ids=identifiers, tenant_id=tenant.id
+                ) == tuple(range(1, 33001))
     finally:
         event.remove(db_committing_engine.sync_engine, "before_cursor_execute", bounded)
     assert any("ANY" in sql and "UUID[]" in sql for sql in statements), "use a typed UUID array"
-    if selection in ("tenants", "accounts"):
-        clause = "FOR KEY SHARE" if selection == "tenants" else "FOR UPDATE NOWAIT"
+    if selection in ("tenants", "tenant_rows", "accounts", "account_rows"):
+        clause = "FOR KEY SHARE" if selection in ("tenants", "tenant_rows") else "FOR UPDATE NOWAIT"
         assert any("ORDER BY" in sql and clause in sql for sql in statements)
+    if selection in ("browser", "browser_tenant", "browser_tenant_empty", "github"):
+        expected = (
+            [
+                "github_personal_link_intents.token_hash",
+                "github_user_links.github_user_id",
+                "account_github_links.account_id",
+            ]
+            if selection == "github"
+            else ["web_sessions.id", "web_people.id"]
+        )
+        locks = [sql for sql in statements if "FOR UPDATE NOWAIT" in sql]
+        assert len(locks) == len(expected) and all(
+            f"ORDER BY {field}" in sql for field, sql in zip(expected, locks, strict=True)
+        ), "the oversized projection submits ordered nonblocking row locks"
 
 
 async def test_receiver_preservation_order_is_stable(
@@ -3118,38 +3603,194 @@ async def test_receiver_preservation_order_is_stable(
     ]
 
 
-@pytest.mark.parametrize("owner", ["account", "principal", "tenant"])
 @pytest.mark.parametrize(
-    "kind", ["retryable", "store", "value", "membership", "cancelled", "mixed"]
+    ("owner", "kind"),
+    [
+        *(
+            pytest.param(owner, kind, id=f"{kind}-{owner}")
+            for owner in ("account", "principal", "tenant")
+            for kind in (
+                "retryable",
+                "40P01",
+                "permanent_database",
+                "store",
+                "value",
+                "membership",
+                "movement",
+                "cancelled",
+                "programming",
+                "mixed",
+            )
+        ),
+        ("account", "missing_parent"),
+        ("account", "invalid_workspace"),
+        ("principal", "invalid_workspace"),
+        ("account", "browser_reach"),
+    ],
 )
 async def test_shared_recording_boundary_preserves_failure_categories(
     db_clean: None,
     db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
     owner: str,
     kind: str,
 ) -> None:
+    from daimon.core._models import WebPerson, WebSession
     from daimon.core.erasure import ErasureMembershipChanged, recording_boundary
+    from daimon.core.stores import web_sessions
+    from daimon.core.stores.tenant_erasure import RetirementNeedsPass
+    from daimon.testing.factories import make_web_person
     from structlog.testing import capture_logs
 
     sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    if kind == "missing_parent":
+        async with sm.begin() as writer:
+            tenant = await make_tenant(writer, workspace_id="1")
+        with pytest.raises(StalePurgeConfirmation):
+            await purge_account(
+                sm=sm,
+                account_id=uuid.UUID(int=1),
+                doors=(make_erasure_receiver(),),
+                confirmation=ChatConfirmation(tenant.id, "discord", "101"),
+            )
+        async with sm() as observer:
+            assert await erasure_work.pending_ids(observer) == ()
+            assert await observer.get(ErasedAccount, uuid.UUID(int=1)) is None
+        return
+    if kind == "invalid_workspace":
+        async with sm.begin() as writer:
+            invalid = await make_tenant(writer, workspace_id="item 1")
+            home = await make_tenant(writer, workspace_id="2")
+            account = await make_account(writer, tenant=home if owner == "principal" else invalid)
+            principal = await make_platform_principal(
+                writer,
+                tenant=invalid,
+                account=account,
+                platform=invalid.platform,
+                external_id="101",
+            )
+        doors = (make_erasure_receiver(),)
+        operation = (
+            purge_account(sm=sm, account_id=account.id, doors=doors, confirmation=None)
+            if owner == "account"
+            else purge_principal(sm=sm, principal_id=principal.id, kind="platform", doors=doors)
+        )
+        with capture_logs() as logs:
+            (result,) = await asyncio.gather(operation, return_exceptions=True)
+        assert type(result) is (ErasureRecordingFailed if owner == "account" else StoreError)
+        assert isinstance(result.__cause__, StoreError)
+        assert str(result.__cause__) == "Invalid tenant identity for connected-server deletion."
+        assert [line["phase"] for line in logs if line["event"] == "purge.recording_failed"] == [
+            "recording"
+        ]
+        async with sm() as observer:
+            assert await observer.get(Account, account.id) is not None
+            assert await observer.get(PlatformPrincipal, principal.id) is not None
+            assert await erasure_work.for_account(observer, account_id=account.id) == ()
+        return
+    if kind == "browser_reach":
+        async with sm.begin() as writer:
+            home = await make_tenant(writer, workspace_id="1")
+            outside = await make_tenant(writer, workspace_id="2")
+            account = await make_account(writer, id=uuid.UUID(int=1), tenant=home)
+            person = await make_web_person(writer, tenant=outside, account=account)
+        observed, release = asyncio.Event(), asyncio.Event()
+        selected_session = None
+        deleting_pid = None
+        changes = []
+        recorded = []
+        real_lock = erasure_capture.lock_erasure_web_rows
+        real_scalars = AsyncSession.scalars
+        real_ensure = erasure_work.ensure_work
+
+        async def hold_initial_projection(session, statement, *args, **kwargs):
+            nonlocal deleting_pid
+            result = await real_scalars(session, statement, *args, **kwargs)
+            if session is selected_session and not observed.is_set():
+                sql = str(statement)
+                if sql.startswith("SELECT web_sessions.id") and "FOR UPDATE" not in sql:
+                    deleting_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+                    observed.set()
+                    await release.wait()
+            return result
+
+        async def lock(session, **kwargs):
+            nonlocal selected_session
+            selected_session = session
+            try:
+                return await real_lock(session, **kwargs)
+            except ErasureMembershipChanged:
+                changes.append(session)
+                raise
+
+        async def record(session, **kwargs):
+            recorded.append(session)
+            return await real_ensure(session, **kwargs)
+
+        monkeypatch.setattr(AsyncSession, "scalars", hold_initial_projection)
+        monkeypatch.setattr(erasure_capture, "lock_erasure_web_rows", lock)
+        monkeypatch.setattr(erasure_work, "ensure_work", record)
+        pause = AsyncMock()
+        monkeypatch.setattr(purge_module, "pause_before_purge_retry", pause)
+        async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+            deleting = tasks.create_task(
+                purge_account(
+                    sm=sm,
+                    account_id=account.id,
+                    doors=(make_erasure_receiver(),),
+                    confirmation=None,
+                )
+            )
+            await observed.wait()
+            async with sm.begin() as writer:
+                assert await writer.scalar(text("SELECT pg_backend_pid()")) != deleting_pid
+                late = await web_sessions.create_session(
+                    writer,
+                    token_sha256=b"1" * 32,
+                    provider="discord",
+                    issuer="",
+                    subject="101",
+                    people=[person],
+                    ttl=timedelta(days=1),
+                    now=datetime(2026, 1, 1, tzinfo=UTC),
+                )
+            release.set()
+        assert len(changes) == len(recorded) == 1 and changes[0] is not recorded[0], (
+            "a newly reachable session restarts A before creating receiver work"
+        )
+        assert deleting.result().receiver_cleanup_queued is True
+        pause.assert_not_awaited()
+        async with sm() as observer:
+            assert await observer.get(WebSession, late.id) is None
+            assert await observer.get(WebPerson, person.id) is None
+            assert await erasure_work.pending_ids(observer) == (
+                uuid.UUID("3732b570-4f02-562a-86b0-cf1b31cef65b"),
+            )
+        return
+
     provided = (
         ErasureRecordingFailed("could not save requests")
         if owner == "account"
         else StoreError("could not save requests")
     )
-    if kind == "retryable":
+    if kind in ("retryable", "40P01", "permanent_database"):
+        statement = {
+            "retryable": "DO $$ BEGIN RAISE EXCEPTION 'injected' USING ERRCODE='55P03'; END $$",
+            "40P01": "DO $$ BEGIN RAISE EXCEPTION 'injected' USING ERRCODE='40P01'; END $$",
+            "permanent_database": "SELECT 1 / 0",
+        }[kind]
         with pytest.raises(DBAPIError) as rejected:
             async with sm.begin() as session:
-                await session.execute(
-                    text("DO $$ BEGIN RAISE EXCEPTION 'injected' USING ERRCODE='55P03'; END $$")
-                )
+                await session.execute(text(statement))
         failure = rejected.value
     else:
         failure = {
             "store": StoreError("malformed work"),
             "value": ValueError("invalid origin"),
             "membership": ErasureMembershipChanged(),
+            "movement": RetirementNeedsPass(),
             "cancelled": asyncio.CancelledError(),
+            "programming": RuntimeError("application error"),
             "mixed": ExceptionGroup(
                 "mixed", [OSError("database unavailable"), RuntimeError("application error")]
             ),
@@ -3160,7 +3801,7 @@ async def test_shared_recording_boundary_preserves_failure_categories(
     with capture_logs() as logs, pytest.raises(BaseException) as outcome:
         async with recording_boundary(provided, event=event_name):
             raise failure
-    if kind in ("store", "value"):
+    if kind in ("store", "value", "permanent_database"):
         assert outcome.value is provided and outcome.value.__cause__ is failure
         assert logs == [
             {
