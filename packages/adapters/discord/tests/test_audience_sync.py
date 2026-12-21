@@ -7,8 +7,9 @@ from __future__ import annotations
 import asyncio
 import threading
 import types
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -43,7 +44,7 @@ from structlog.testing import capture_logs
 
 from . import audience_fakes as fake
 from . import test_audience_fold as model
-from .signed_support import OWNER, ActiveHandle, Probe, connect, drain
+from .signed_support import OWNER, ActiveHandle, Probe, connect, controlled_waits, drain
 from .signed_support import Clock as ElapsedClock
 
 START = datetime(2026, 5, 1, tzinfo=UTC)
@@ -125,18 +126,21 @@ class World:
         return AudienceSync(factory, reader=self.discord.reader(**reader_options), **options)
 
 
+class ReadGate(asyncio.Event):
+    def __init__(self, entered: asyncio.Event | None = None) -> None:
+        super().__init__()
+        self.entered = asyncio.Event() if entered is None else entered
+
+    async def hold(self, _request: httpx.Request) -> None:
+        self.entered.set()
+        await self.wait()
+
+
 def _gate(
     server: fake.RestServer, route: str = "members", *, entered: asyncio.Event | None = None
-) -> asyncio.Event:
-    """Hold every read of `route` until the event is set."""
-    gate = asyncio.Event()
-
-    async def wait(_request: httpx.Request) -> None:
-        if entered is not None:
-            entered.set()
-        await gate.wait()
-
-    server.hooks[route] = wait
+) -> ReadGate:
+    gate = ReadGate(entered)
+    server.hooks[route] = gate.hold
     return gate
 
 
@@ -150,16 +154,6 @@ async def pooled(
     async with factory() as session:
         await _setup(session)
     return factory
-
-
-async def _eventually(check: Callable[[], Awaitable[bool]]) -> None:
-    async with asyncio.timeout(1):
-        while not await check():
-            await asyncio.sleep(0.001)
-
-
-async def _members_read(world: World, count: int) -> bool:
-    return world.server.reads["members"] == count
 
 
 def _open_room_one(server: fake.RestServer) -> None:
@@ -212,134 +206,335 @@ async def test_a_reconcile_publishes_what_discord_says_and_a_disconnect_withdraw
 
 
 @pytest.mark.parametrize(
-    "outcome", ["raw_success", "raw_commit_error", "cancelled_direct_retirement_commit"]
+    "outcome, sequence, stored",
+    [
+        ("no_reader", "", None),
+        ("unavailable_guild", "", None),
+        ("missing_tenant", "take read parsed enter commit abandon", None),
+        ("archived_tenant", "take read parsed enter commit abandon", None),
+        ("no_internal_roles", "take read parsed enter retirement T+ commit T- abandon", (2, False)),
+        ("busy_policy_fence", "take read parsed enter retirement T+ commit T- abandon", (2, False)),
+        (
+            "changed_policy_roles",
+            "take read parsed enter retirement T+ commit T- abandon",
+            (3, False),
+        ),
+        ("absent_ticket", "read enter R+ commit R- R0 ordinary", (1, True)),
+        ("missing_parsed_callback", "take read enter R+ commit R- R0 abandon ordinary", (1, True)),
+        ("failed_parsed_callback", "take read enter R+ commit R- R0", (1, True)),
+        (
+            "duplicate_callback",
+            "take read parsed enter R+ commit R- R0 abandon ordinary",
+            (1, True),
+        ),
+        (
+            "mismatched_snapshot",
+            "take read parsed enter R+ commit R- R0 abandon ordinary",
+            (1, True),
+        ),
+        ("reservation_exhaustion", "take read enter R+ commit R- R0 abandon ordinary", (1, True)),
+        ("raw_switch_off", "take read parsed enter commit R0 abandon ordinary", (1, True)),
+        ("raw_replay_refusal", "take read parsed enter commit R0 abandon ordinary", (1, True)),
+        ("pre_commit_crossing", "take read parsed enter R+ rollback R- abandon", None),
+        (
+            "cancelled_before_transaction",
+            "take read parsed rollback commit_uncertain abandon",
+            None,
+        ),
+        (
+            "cancelled_raw_replacement",
+            "take read parsed enter R+ rollback commit_uncertain R- abandon",
+            None,
+        ),
+        (
+            "cancelled_direct_retirement_commit",
+            "take read parsed enter retirement T+ rollback commit_uncertain T- abandon",
+            (2, False),
+        ),
+        (
+            "commit_failure",
+            "take read parsed enter R+ rollback commit_uncertain T0 R- abandon",
+            None,
+        ),
+        (
+            "raw_commit_error",
+            "take read parsed enter R+ commit commit_uncertain T0 R- abandon",
+            (1, True),
+        ),
+        (
+            "post_commit_crossing",
+            "take read parsed enter R+ commit R- R0 commit_uncertain retirement T0 abandon",
+            (1, True),
+        ),
+        (
+            "post_commit_processing_failure",
+            "take read parsed enter R+ commit R- R0 commit_uncertain abandon",
+            (1, True),
+        ),
+        ("without_renewal_record", "take read parsed enter R+ commit R- R0 published", (1, True)),
+        ("untracked_tenant", "read enter R+ commit R- R0 ordinary", (1, True)),
+        ("raw_success", "take read parsed enter R+ commit R- R0 published", (1, True)),
+    ],
 )
 async def test_signed_observations_cover_each_ordinary_publication_exit(
-    pooled, monkeypatch, outcome
+    pooled, monkeypatch, outcome, sequence, stored
 ):
-    clock, world = Clock(), World()
-    observer = ActiveHandle(OWNER, clock=ElapsedClock(), guilds=(fake.GUILD,))
+    from daimon.adapters.discord import signed_worker
+    from daimon.adapters.discord.signed_events import ScanTicket, WriterState
+    from daimon.core.session_fence_retry import FenceUnavailable
+    from daimon.core.stores.tenants import set_provision_status
+
+    clock = Clock()
+    guild_id = fake.GUILD + 1 if outcome == "missing_tenant" else fake.GUILD
+    world = World(guild_id)
+    tenant = tenant_of(guild_id)
+    observer = ActiveHandle(
+        OWNER, clock=ElapsedClock(), guilds=() if outcome == "untracked_tenant" else (guild_id,)
+    )
     client, _, _ = await connect(observer, bot_user_id=str(fake.BOT))
     observer.ownership_restored()
     inbox = observer.bind(asyncio.get_running_loop())
     Probe().drain(inbox)
     inbox.worker_at = 0.0
-    ready = ReadyAllocation(TENANT, 1, START, 1, observer.socket_epoch, OWNER, str(fake.BOT))
-    assert inbox.put_ready(fake.GUILD, Offered(ready, 0.0)), "the actual mailbox has an allocation"
-    audience = world.sync(pooled, clock, signed_observer=observer, reader={"retry_backoff_s": 0})
-    timeline = []
-    offer = inbox.offer
-    step = audience._step
-    original_publish = store.publish_facts
-    published_rooms = []
-    publishing = True
+    ready = ReadyAllocation(tenant, 1, START, 1, observer.socket_epoch, OWNER, str(fake.BOT))
+    if outcome not in {"absent_ticket", "untracked_tenant"}:
+        assert inbox.put_ready(guild_id, Offered(ready, 0.0)), (
+            "the actual mailbox has an allocation"
+        )
+    held = None
+    if outcome == "reservation_exhaustion":
+        monkeypatch.setattr(signed_worker, "SIGNED_SCAN_SLOTS", 1)
+        other = replace(ready, t=tenant_of(guild_id + 1))
+        held = ScanTicket(1, guild_id + 1, other.t, other)
+        assert inbox.reserve_scan(held), "another tenant owns the sole reservation"
 
-    def observe(notice):
-        state = observer.writers[TENANT]
-        accepted = offer(notice)
-        timeline.append((notice, state, accepted))
-        return accepted
-
-    @asynccontextmanager
-    async def transaction(tenant):
-        nonlocal publishing
-        if not publishing:
-            async with step(tenant) as session:
-                yield session
-            return
-        publishing = False
-        try:
-            async with step(tenant) as session:
-                timeline.append("enter")
-                yield session
-                if outcome == "cancelled_direct_retirement_commit":
-                    raise asyncio.CancelledError
-        except asyncio.CancelledError:
-            timeline.append("cancelled")
-            raise
-        timeline.append("committed")
-        if outcome == "raw_commit_error":
-            raise SQLAlchemyError("commit acknowledgement lost")
-
-    async def publish(session, **kwargs):
-        published_rooms.append(kwargs["rooms"])
-        return await original_publish(session, **kwargs)
-
-    async def observe_read(_request):
-        timeline.append("read")
-
+    seed = outcome in {
+        "no_internal_roles",
+        "busy_policy_fence",
+        "changed_policy_roles",
+        "cancelled_direct_retirement_commit",
+    }
+    if seed:
+        assert await world.sync(pooled, clock).reconcile(world.guild), (
+            "there is a generation to retire"
+        )
+        world.discord.log.clear()
+    if outcome == "archived_tenant":
+        await set_provision_status(pooled, tenant_id=tenant, archive=True)
     async with pooled.begin() as session:
-        if outcome == "cancelled_direct_retirement_commit":
-            await set_access_policy(session, tenant_id=TENANT, policy=TenantAccessPolicy())
-        else:
+        if outcome in {"no_internal_roles", "cancelled_direct_retirement_commit"}:
+            await set_access_policy(session, tenant_id=tenant, policy=TenantAccessPolicy())
+        elif outcome not in {"raw_switch_off", "missing_tenant"}:
             await set_feature_value(
                 session,
-                tenant_id=TENANT,
+                tenant_id=tenant,
                 target=FeatureTarget("workspace"),
                 key="spaces",
                 value="on",
                 set_by=None,
                 surface="chat",
             )
-    world.server.hooks["guild"] = observe_read
-    monkeypatch.setattr(inbox, "offer", observe)
-    monkeypatch.setattr(audience, "_step", transaction)
-    monkeypatch.setattr(store, "publish_facts", publish)
-    try:
-        if outcome == "cancelled_direct_retirement_commit":
-            audience._request(world.guild, fresh=True)
-            task = audience._slots[TENANT].task
-            assert task is not None, "the real reconcile task owns the transaction"
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(task, 5)
-        else:
-            assert await asyncio.wait_for(audience.reconcile(world.guild), 5) is (
-                outcome == "raw_success"
-            ), "the observation does not determine the ordinary return"
-        notice_items = [entry for entry in timeline if isinstance(entry, tuple)]
-        assert isinstance(timeline[0], tuple) and timeline[0][0].kind == "take", (
-            "the take precedes the original REST read"
-        )
-        assert timeline[1] == "read" and notice_items[1][0].kind == "parsed"
-        assert notice_items[1][0].payload is notice_items[0][0].payload.ticket
-        assert world.server.reads["members"] == 1, "the reader ran once"
 
-        if outcome == "raw_success":
-            take, parsed, active, finished, pruned, publication = notice_items
-            assert [
-                item[0].kind for item in (take, parsed, active, finished, pruned, publication)
-            ] == [
-                "take",
-                "parsed",
-                "writers_changed",
-                "writers_changed",
-                "writers_changed",
-                "published",
-            ]
-            assert [item[1].raw_active for item in (active, finished, pruned)] == [1, 0, 0]
-            assert timeline.index(active) < timeline.index("committed") < timeline.index(finished)
-            assert publication[2] is True and publication[0].payload.rooms is published_rooms[0]
-            status = await _status(pooled, clock)
-            assert status is not None and status.generation == publication[0].payload.generation
-        else:
-            uncertainty = next(
-                item for item in notice_items if item[0].payload == "commit_uncertain"
-            )
-            if outcome == "raw_commit_error":
-                assert uncertainty[1].raw_active == 1, "raw work is active at commit uncertainty"
-            else:
-                assert uncertainty[1].retirement_active == 1, (
-                    "retirement remains active at uncertainty"
+    audience = world.sync(pooled, clock, signed_observer=observer)
+    reader = audience._reader
+    timeline, notifications = [], []
+    attempt = None
+    writer_release = asyncio.Event()
+    error = RuntimeError("post-commit processing failed")
+    cancelled = asyncio.CancelledError("publication cancelled")
+    offer = inbox.offer
+    step, read, run_slot = audience._step, reader.read, audience._run_slot
+    raw_replace = audience_sync.raw_store.replace_raw_facts
+    raw_published = audience._raw_published
+    previous = observer.writers.get(tenant, WriterState(0, 0, 0, False, 0, 0, False, 0, False, 0))
+
+    def observe(notice):
+        nonlocal previous
+        accepted = offer(notice)
+        if asyncio.current_task() is not attempt or attempt is None:
+            return accepted
+        notifications.append((notice, accepted))
+        if notice.kind == "writers_changed":
+            state = notice.payload
+            if state.raw_version != previous.raw_version:
+                label = (
+                    "R+"
+                    if state.raw_active > previous.raw_active
+                    else ("R-" if state.raw_active < previous.raw_active else "R0")
                 )
-            (abandoned,) = [item for item in notice_items if item[0].kind == "abandon"]
-            assert abandoned[1].raw_active == abandoned[1].retirement_active == 0, (
-                "abandon follows activity completion"
+            else:
+                label = (
+                    "T+"
+                    if state.retirement_active > previous.retirement_active
+                    else ("T-" if state.retirement_active < previous.retirement_active else "T0")
+                )
+            previous = state
+        elif notice.kind == "invalidate":
+            label = notice.payload
+        elif notice.kind == "published" and notice.payload.ticket is None:
+            label = "ordinary"
+        else:
+            label = notice.kind
+        timeline.append(label)
+        return accepted
+
+    async def observe_slot(*args):
+        nonlocal attempt
+        attempt = asyncio.current_task()
+        await run_slot(*args)
+
+    async def read_at_boundary(*args, **kwargs):
+        callback = kwargs.pop("on_parsed", None)
+        if callback is not None and outcome != "missing_parsed_callback":
+
+            def parsed(scan):
+                callback(scan)
+                if outcome == "duplicate_callback":
+                    callback(scan)
+
+            kwargs["on_parsed"] = parsed
+        snapshot = await read(*args, **kwargs)
+        if outcome == "raw_replay_refusal":
+            assert audience._note(tenant, "GUILD_MEMBER_UPDATE", world.server.members[0])
+        return replace(snapshot) if outcome == "mismatched_snapshot" else snapshot
+
+    async def observe_read(_request):
+        timeline.append("read")
+
+    def reject_parsed(*args):
+        raise error
+
+    @asynccontextmanager
+    async def transaction(actual):
+        if asyncio.current_task() is not attempt:
+            await writer_release.wait()
+            async with step(actual) as session:
+                yield session
+            return
+        try:
+            if outcome == "cancelled_before_transaction":
+                raise cancelled
+            async with step(actual) as session:
+                timeline.append("enter")
+                yield session
+                if outcome == "cancelled_direct_retirement_commit":
+                    raise cancelled
+                if outcome == "commit_failure":
+                    raise SQLAlchemyError("commit failed")
+                if outcome == "post_commit_crossing":
+                    audience._note(tenant, "CHANNEL_DELETE", {})
+                if outcome == "without_renewal_record":
+                    audience._changes[tenant] += 1
+        except BaseException:
+            timeline.append("rollback")
+            raise
+        timeline.append("commit")
+        if outcome == "raw_commit_error":
+            raise SQLAlchemyError("commit acknowledgement lost")
+
+    async def replace_raw(*args, **kwargs):
+        if outcome == "cancelled_raw_replacement":
+            raise cancelled
+        await raw_replace(*args, **kwargs)
+        if outcome == "pre_commit_crossing":
+            audience._note(tenant, "CHANNEL_DELETE", {})
+
+    def prune(*args, **kwargs):
+        raw_published(*args, **kwargs)
+        if outcome == "post_commit_processing_failure":
+            raise error
+
+    async def policy_fence(*args, **kwargs):
+        if outcome == "busy_policy_fence":
+            raise FenceUnavailable(0.0, "advisory")
+        async with pooled.begin() as session:
+            await set_access_policy(
+                session, tenant_id=tenant, policy=TenantAccessPolicy(internal_role_ids=(ROLES[0],))
             )
-            assert notice_items.index(uncertainty) < notice_items.index(abandoned)
-            assert not any(item[0].kind == "published" for item in notice_items)
-            assert TENANT not in inbox._reservations, "no gateway reservation survives a failure"
+        await real_fence(*args, **kwargs)
+
+    monkeypatch.setattr(inbox, "offer", observe)
+    monkeypatch.setattr(reader, "read", read_at_boundary)
+    monkeypatch.setattr(audience, "_run_slot", observe_slot)
+    monkeypatch.setattr(audience, "_step", transaction)
+    monkeypatch.setattr(audience_sync.raw_store, "replace_raw_facts", replace_raw)
+    monkeypatch.setattr(audience, "_raw_published", prune)
+    if outcome in {"busy_policy_fence", "changed_policy_roles"}:
+        real_fence = audience_sync.lock_policy_writes_shared
+        monkeypatch.setattr(audience_sync, "lock_policy_writes_shared", policy_fence)
+    if outcome == "failed_parsed_callback":
+        monkeypatch.setattr(observer, "parsed", reject_parsed)
+    if outcome == "raw_replay_refusal":
+
+        def malformed_change(*args):
+            raise audience_sync.ReadFailed("raw replay refused")
+
+        monkeypatch.setattr(audience_sync, "raw_change", malformed_change)
+    if outcome == "no_reader":
+        audience._reader = None
+    if outcome == "unavailable_guild":
+        world.guild.unavailable = True
+    world.server.hooks["guild"] = observe_read
+    try:
+        if outcome.startswith("cancelled_") or outcome == "post_commit_processing_failure":
+            # The public waiter returns False after a failed slot. Inspect the
+            # actual worker task for the separate exception identity assertion.
+            audience._request(world.guild, fresh=True)
+            task = audience._slots[tenant].task
+            assert task is not None, "the reconcile task owns the attempt"
+            expected = error if outcome == "post_commit_processing_failure" else cancelled
+            with pytest.raises(type(expected)) as caught:
+                await asyncio.wait_for(task, 5)
+            assert caught.value is expected, "the ordinary exception propagates intact"
+        else:
+            ordinary = await asyncio.wait_for(audience.reconcile(world.guild), 5)
+            assert ordinary is (
+                "published" in sequence
+                or "ordinary" in sequence
+                or outcome == "failed_parsed_callback"
+            ), "the signed path does not choose the ordinary return"
+
+        assert timeline == sequence.split(), (
+            "publication keeps the exact observation and commit order"
+        )
+        assert world.discord.log == (
+            []
+            if outcome in {"no_reader", "unavailable_guild"}
+            else [f"{guild_id}:{route}" for route in ("guild", "channels", "threads", "members")]
+        ), "the ordinary REST request inventory is unchanged"
+        status = await _status(pooled, clock, guild_id)
+        assert (None if status is None else (status.generation, status.complete)) == stored
+        assert not observer._reads, "no gateway-owned record survives the attempt"
+        published = [
+            notice.payload
+            for notice, accepted in notifications
+            if notice.kind == "published" and accepted
+        ]
+        for publication in published:
+            assert publication.generation == stored[0]
+            assert publication.raw is (outcome not in {"raw_switch_off", "raw_replay_refusal"})
+            if publication.ticket is not None:
+                ticket = publication.ticket
+                assert inbox._reservations[tenant].ticket is ticket, (
+                    "only the accepted worker owns it"
+                )
+                inbox.release_scan(ticket)
+        assert set(inbox._reservations) == (set() if held is None else {held.tenant_id})
+        if outcome == "without_renewal_record":
+            assert tenant not in audience._published, "publication does not depend on renewal"
+        if outcome == "failed_parsed_callback":
+            assert observer.lost_through > inbox.base_issued, "the callback failure is numbered"
+        if outcome in {"raw_commit_error", "post_commit_crossing", "commit_failure"}:
+            writer_release.set()
+            await asyncio.wait_for(_writes_done(audience), 5)
+            retired = await _status(pooled, clock, guild_id)
+            assert (None if retired is None else (retired.generation, retired.complete)) == (
+                None if outcome == "commit_failure" else (2, False)
+            ), "a committed generation retires and a rolled-back generation never appears"
     finally:
-        monkeypatch.setattr(audience, "_step", step)
+        writer_release.set()
+        if held is not None:
+            inbox.release_scan(held)
         await asyncio.wait_for(_writes_done(audience), 5)
         observer.stop()
         await client.close()
@@ -347,8 +542,14 @@ async def test_signed_observations_cover_each_ordinary_publication_exit(
 
 @pytest.mark.parametrize(
     "failure,repopulate",
-    [("cancelled", True), ("cancelled", False), ("unexpected", True), ("unexpected", False)],
-    ids=["cancelled_repopulated", "cancelled", "unexpected_repopulated", "unexpected"],
+    [
+        ("cancelled", True),
+        ("cancelled", False),
+        ("unexpected", True),
+        ("unexpected", False),
+        ("sql", False),
+    ],
+    ids=["cancelled_repopulated", "cancelled", "unexpected_repopulated", "unexpected", "sql_retry"],
 )
 async def test_unknown_retry_remains_observed_between_writer_tasks(
     pooled, monkeypatch, failure, repopulate
@@ -358,10 +559,17 @@ async def test_unknown_retry_remains_observed_between_writer_tasks(
     inbox = observer.bind(asyncio.get_running_loop())
     drain(inbox)
     audience = world.sync(pooled, clock, signed_observer=observer, reader={"retry_backoff_s": 0})
+    if failure == "sql":
+        assert await audience.reconcile(world.guild), (
+            "there is a generation for the retry to retire"
+        )
     entered, finish = asyncio.Event(), asyncio.Event()
+    retry_entered, retry_finished = asyncio.Event(), asyncio.Event()
     error = RuntimeError("retire failed")
     completions = []
     offer = inbox.offer
+    retire = store.retire_facts
+    attempts = 0
 
     def observe(notice):
         if notice.kind == "writers_changed" and notice.payload.retirement_active == 0:
@@ -369,8 +577,17 @@ async def test_unknown_retry_remains_observed_between_writer_tasks(
         return offer(notice)
 
     async def fail(session, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            retired = await retire(session, **kwargs)
+            retry_entered.set()
+            await retry_finished.wait()
+            return retired
         entered.set()
         await finish.wait()
+        if failure == "sql":
+            raise SQLAlchemyError("retire transaction failed")
         raise error
 
     monkeypatch.setattr(inbox, "offer", observe)
@@ -389,6 +606,28 @@ async def test_unknown_retry_remains_observed_between_writer_tasks(
             task.cancel()
         else:
             finish.set()
+        if failure == "sql":
+            await asyncio.wait_for(task, 5)
+            state = observer.writers[TENANT]
+            assert state.retirement_due and state.retirement_active == 0
+            assert audience._withdraw_cause[TENANT] == (fake.GUILD, "channel_changed")
+            assert TENANT in audience._unknown_failed and TENANT not in audience._writers
+            assert observer.lost_through == 0, "ordinary retry retains responsibility without loss"
+            clock.now += timedelta(seconds=60)
+            await asyncio.wait_for(audience.tick([]), 5)
+            retry = audience._writers[TENANT]
+            await asyncio.wait_for(retry_entered.wait(), 5)
+            assert observer.writers[TENANT].retirement_active == 1
+            assert (await _status(pooled, clock)).complete, (
+                "the reader still sees the previous commit"
+            )
+            retry_finished.set()
+            await asyncio.wait_for(retry, 5)
+            state = observer.writers[TENANT]
+            assert not state.retirement_due and state.retirement_active == 0
+            assert observer.lost_through == 0 and attempts == 2
+            assert not (await _status(pooled, clock)).complete, "the retry committed the retirement"
+            return
         with pytest.raises(
             asyncio.CancelledError if failure == "cancelled" else RuntimeError
         ) as raised:
@@ -400,7 +639,9 @@ async def test_unknown_retry_remains_observed_between_writer_tasks(
         assert (TENANT in audience._unknown_due) is repopulate and TENANT not in audience._writers
     finally:
         finish.set()
+        retry_finished.set()
         await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
+        await asyncio.wait_for(_writes_done(audience), 5)
         observer.stop()
 
 
@@ -510,10 +751,8 @@ async def test_with_in_place_off_an_event_makes_the_whole_server_unknown_and_one
     _open_room_one(world.server)
     _burst(state, world.server)
 
-    async def withdrawn() -> bool:
-        return await _fact(pooled, clock, "2") == UNKNOWN_FACTS
-
-    await _eventually(withdrawn)
+    await _writes_done(audience)
+    assert await _fact(pooled, clock, "2") == UNKNOWN_FACTS
     assert await _fact(pooled, clock, "1") == UNKNOWN_FACTS, "every room"
     gate.set()
     await audience.settle()
@@ -571,7 +810,17 @@ async def test_an_opening_event_withdraws_the_server_and_a_reader_waits_for_the_
     await audience.settle()
     assert await _fact(pooled, clock, "2") == RoomFacts(True, False)
     closes = _spy(monkeypatch, "close_rooms")
-    monkeypatch.setattr(store, "FACTS_WAIT_POLL_S", 0.005)
+    reader_paused, reader_released = asyncio.Event(), asyncio.Event()
+    reader_clock = ElapsedClock()
+
+    async def pause(delay):
+        assert delay == store.FACTS_WAIT_POLL_S, "the real reader reached its poll"
+        reader_paused.set()
+        await reader_released.wait()
+        reader_clock.now += delay
+
+    monkeypatch.setattr(store, "_pause", pause)
+    monkeypatch.setattr(store, "_clock", reader_clock)
 
     gate, reading = asyncio.Event(), threading.Event()
 
@@ -609,11 +858,21 @@ async def test_an_opening_event_withdraws_the_server_and_a_reader_waits_for_the_
         assert await _fact(pooled, clock, "2") == UNKNOWN_FACTS, "it waits for the read"
         assert await _fact(pooled, clock, "1") == UNKNOWN_FACTS, "and so does every room"
         answer = asyncio.create_task(reader())
-        await asyncio.sleep(0.05)
-        assert not answer.done(), "the reader waits"
-        gate.set()
-        await audience.settle()
-        assert await answer == (True, False), "and gets the read's open answer"
+        try:
+            await asyncio.wait_for(reader_paused.wait(), 5)
+            assert not answer.done(), "the reader waits"
+            gate.set()
+            await asyncio.wait_for(audience.settle(), 5)
+            reader_released.set()
+            assert await asyncio.wait_for(answer, 5) == (True, False), (
+                "the reader sees the open answer"
+            )
+        finally:
+            gate.set()
+            reader_released.set()
+            if not answer.done():
+                answer.cancel()
+                await asyncio.gather(answer, return_exceptions=True)
     [withdrawn] = [e for e in logs if e["event"] == "discord.audience.withdrawn"]
     assert (withdrawn["guild_id"], withdrawn["cause"]) == (str(fake.GUILD), "opens_a_room")
     assert _outcomes(logs) == ["discord.audience.read_crossed", "discord.audience.published"]
@@ -1018,15 +1277,14 @@ async def test_a_failed_close_withdraws_the_whole_server_and_a_fresh_read_follow
     """The read the event asked for may be running when the close fails. The withdrawal
     blocks it, so one more read follows without waiting for a tick, and it publishes."""
     clock, world = Clock(), World()
-    audience = world.sync(pooled, clock, db_wait_s=0.2)
+    audience = world.sync(pooled, clock)
     state = _watched(audience, world)
     gate = await _held_read(audience, world)
 
     async def broken(*_args: Any, **_kwargs: Any) -> bool:
         if failure == "database":
             raise SQLAlchemyError("down")
-        await asyncio.Event().wait()  # the step's own bound ends it
-        return True
+        raise TimeoutError("closure deadline expired")
 
     monkeypatch.setattr(store, "close_rooms", broken)
     _open_room_one(world.server)
@@ -1107,7 +1365,7 @@ async def test_a_read_that_fetched_older_data_never_publishes_over_a_close(
 
     gate = _gate(world.server)
     audience.refresh(world.guild)  # a read, while the facts are fresh
-    await _eventually(lambda: _members_read(world, 2))  # it has the old channels
+    await asyncio.wait_for(gate.entered.wait(), 5)  # it has the old channels
     _open_room_one(world.server)
     state.parsers["CHANNEL_UPDATE"](_raw_channel(world.server, 0))
     await _writes_done(audience)
@@ -1136,7 +1394,8 @@ async def test_an_event_during_the_commit_that_contradicts_the_read_withdraws_it
         *world.server.channels[0]["permission_overwrites"],
         fake.rest_overwrite(20, member=True, deny=fake.VIEW_BIT),
     ]
-    armed, gates = [False], list[asyncio.Event]()
+    armed, gates = [False], list[ReadGate]()
+    crossing = asyncio.Event()
     real = store.publish_facts
 
     async def publish_then_arm(*args: Any, **kwargs: Any) -> Any:
@@ -1149,6 +1408,7 @@ async def test_an_event_during_the_commit_that_contradicts_the_read_withdraws_it
             armed[0] = False
             monkeypatch.setattr(store, "publish_facts", real)  # only the first publish
             gates.append(_gate(world.server))  # the read the event asks for waits
+            crossing.set()
             world.server.channels[0]["permission_overwrites"] = blocked  # Discord has it
             state.parsers["CHANNEL_UPDATE"](_raw_channel(world.server, 0))
 
@@ -1157,11 +1417,9 @@ async def test_an_event_during_the_commit_that_contradicts_the_read_withdraws_it
     try:
         with capture_logs() as logs:
             audience.refresh(world.guild)  # a read, while the facts are fresh
-
-            async def withdrawn() -> bool:
-                return await _fact(pooled, clock, "1") == UNKNOWN_FACTS
-
-            await _eventually(withdrawn)
+            await asyncio.wait_for(crossing.wait(), 5)
+            await asyncio.wait_for(_writes_done(audience), 5)
+            assert await _fact(pooled, clock, "1") == UNKNOWN_FACTS
         assert gates, "the event came during the commit"
         assert "discord.audience.read_crossed" in [e["event"] for e in logs]
         clock.now += timedelta(seconds=60)
@@ -1458,14 +1716,11 @@ async def test_events_during_a_read_cross_it_and_one_more_read_follows(
     clock.now += timedelta(seconds=300)
     await audience.tick([world.guild])  # the periodic read starts and waits for members
 
-    async def reading() -> bool:
-        return world.server.reads["members"] == 2
-
-    await _eventually(reading)
+    await asyncio.wait_for(gate.entered.wait(), 5)
     _open_room_one(world.server)
     for _ in range(3):
         audience.schedule(world.guild)
-    await asyncio.sleep(0.01)
+    await _writes_done(audience)
     assert world.server.reads["members"] == 2, "one read at a time: none starts beside it"
     with capture_logs() as logs:
         gate.set()
@@ -1538,10 +1793,7 @@ async def test_an_unavailable_server_stays_unknown_and_a_late_read_never_lands(
     clock.now += timedelta(seconds=300)
     await audience.tick([world.guild])
 
-    async def reading() -> bool:
-        return world.server.reads["members"] == 2
-
-    await _eventually(reading)
+    await asyncio.wait_for(gate.entered.wait(), 5)
     world.guild.unavailable = True
     await audience.mark_unknown(world.guild)
     assert await _fact(db_session_factory, clock, "1") == UNKNOWN_FACTS
@@ -1563,7 +1815,7 @@ async def test_an_unavailable_server_stays_unknown_and_a_late_read_never_lands(
     # the read finishes, but the read spans the outage, so its result is void.
     gate = _gate(world.server)
     audience.request_reconcile(world.guild)
-    await _eventually(lambda: _members_read(world, 4))
+    await asyncio.wait_for(gate.entered.wait(), 5)
     world.guild.unavailable = True
     await audience.mark_unknown(world.guild)
     world.guild.unavailable = False
@@ -1585,10 +1837,7 @@ async def test_a_read_crossing_a_disconnect_never_lands(
     gate = _gate(world.server)
     audience.request_reconcile(world.guild)
 
-    async def reading() -> bool:
-        return world.server.reads["members"] == 1
-
-    await _eventually(reading)
+    await asyncio.wait_for(gate.entered.wait(), 5)
     await audience.disconnected([world.guild])
     gate.set()
     await audience.settle()
@@ -1663,63 +1912,79 @@ async def test_one_stuck_server_does_not_stop_the_others_renewing(
         await _setup(session)
         await _setup(session, guild_id=4001)
     clock, world = Clock(), World(fake.GUILD, 4001)
-    # The wait is real time and bounds every database step, healthy ones too: 0.05 s
-    # let a slow runner time out server one's publish, which then read a third time.
-    # Only server two's step is meant to run into it, once per tick.
-    audience = world.sync(factory, clock, db_wait_s=0.25)
+    audience = world.sync(factory, clock)
     await audience.tick(world.guilds)
     await audience.settle()
     assert (await _fact(factory, clock, "2", guild_id=4001)).contained
 
-    _gate(world.servers[1], "guild")
+    stuck = _gate(world.servers[1], "guild")
+    healthy = _gate(world.servers[0], "guild")
+    healthy.set()
     real = store.renew_fresh_until
+    deadlines = {}
+
+    def timeout(delay):
+        bound = asyncio.timeout(delay)
+        if delay == audience._db_wait_s:
+            deadlines[asyncio.current_task()] = bound
+        return bound
 
     async def renew(session: AsyncSession, **kwargs: Any) -> bool:
         if kwargs["tenant_id"] == tenant_of(4001):
-            await asyncio.Event().wait()
+            deadlines[asyncio.current_task()].reschedule(asyncio.get_running_loop().time())
+            await stuck.wait()
         return await real(session, **kwargs)
 
+    monkeypatch.setattr(
+        audience_sync, "asyncio", types.SimpleNamespace(**(vars(asyncio) | {"timeout": timeout}))
+    )
     monkeypatch.setattr(store, "renew_fresh_until", renew)
-    loop = asyncio.get_running_loop()
-    for _ in range(6):
-        clock.now += timedelta(seconds=60)
-        started = loop.time()
-        await audience.tick(world.guilds)
-        assert loop.time() - started < 2, "a tick never waits for a read"
-        await asyncio.sleep(0.005)
-    assert (await _fact(factory, clock, "2")).contained, "server one renewed throughout"
-    assert world.servers[0].reads["guild"] == 2, "and got its 300 s reconcile"
-    assert await _fact(factory, clock, "2", guild_id=4001) == UNKNOWN_FACTS, "two lapsed"
-
-    started = loop.time()
-    await audience.disconnected(world.guilds)  # cancels our own stuck read
-    assert loop.time() - started < 2
+    try:
+        for _ in range(6):
+            clock.now += timedelta(seconds=60)
+            await asyncio.wait_for(audience.tick(world.guilds), 5)
+        await asyncio.wait_for(healthy.entered.wait(), 5)
+        await asyncio.wait_for(stuck.entered.wait(), 5)
+        assert (await _fact(factory, clock, "2")).contained, "server one renewed throughout"
+        assert world.servers[0].reads["guild"] == 2, "and got its 300 s reconcile"
+        assert await _fact(factory, clock, "2", guild_id=4001) == UNKNOWN_FACTS, "two lapsed"
+        assert not stuck.is_set(), "the healthy ticks completed before release of the stuck read"
+        await asyncio.wait_for(audience.disconnected(world.guilds), 5)
+    finally:
+        stuck.set()
     assert all(slot.task is None for slot in audience._slots.values())  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_renewal_starts_at_once_and_a_tick_never_waits_for_a_read(
     pooled: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock, world = Clock(), World()
     audience = world.sync(pooled, clock, renew_every_s=3600)
     assert await audience.reconcile(world.guild)
-    _gate(world.server, "guild")
+    gate = _gate(world.server, "guild")
     audience.refresh(world.guild)  # a thread event: this read sticks
     clock.now += timedelta(seconds=120)
 
+    idle = controlled_waits(monkeypatch, audience_sync)
     running = asyncio.create_task(audience.run(lambda: [world.guild]))
-
-    async def renewed() -> bool:
+    try:
+        await idle(3600)
+        await asyncio.wait_for(gate.entered.wait(), 5)
         status = await _status(pooled, clock)
-        return status is not None and status.fresh_until == clock.now + timedelta(seconds=180)
-
-    await _eventually(renewed)  # the first tick runs without waiting `renew_every_s`
-    assert world.server.reads["guild"] == 2, "its reconcile started and is stuck"
-    clock.now += timedelta(seconds=60)
-    await asyncio.wait_for(audience.tick([world.guild]), 0.5)
-    await _eventually(renewed)
-    running.cancel()
-    await audience.disconnected([world.guild])
+        assert status is not None and status.fresh_until == clock.now + timedelta(seconds=180)
+        clock.now += timedelta(seconds=60)
+        await asyncio.wait_for(audience.tick([world.guild]), 0.5)
+        status = await _status(pooled, clock)
+        assert status is not None and status.fresh_until == clock.now + timedelta(seconds=180)
+        assert world.server.reads["guild"] == 2 and not gate.is_set(), "the read remains held"
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+        try:
+            await asyncio.wait_for(audience.disconnected([world.guild]), 5)
+        finally:
+            gate.set()
 
 
 async def test_a_failed_publish_on_reconnect_recovers_at_the_next_tick(
@@ -2034,7 +2299,7 @@ async def test_raw_gateway_events_withdraw_the_facts_even_for_a_member_not_in_th
     with capture_logs() as quiet:
         for event, data in unchanged:
             state.parsers[event](data)
-            await asyncio.sleep(0.005)
+            await asyncio.wait_for(_writes_done(audience), 5)
             assert (await _fact(pooled, clock, "1")).known, event
     assert world.server.reads["guild"] == reads, "nothing moved, nothing read"
     assert not [e for e in quiet if e["event"] == "discord.audience.withdrawn"]
@@ -2055,14 +2320,12 @@ async def test_raw_gateway_events_withdraw_the_facts_even_for_a_member_not_in_th
         ("GUILD_UPDATE", _raw_guild(20)),
     ]
 
-    async def withdrawn() -> bool:
-        return await _fact(pooled, clock, "1") == UNKNOWN_FACTS
-
     with capture_logs() as logs:
         for event, data in changed:
             gate = _gate(world.server)
             state.parsers[event](data)
-            await _eventually(withdrawn)
+            await asyncio.wait_for(_writes_done(audience), 5)
+            assert await _fact(pooled, clock, "1") == UNKNOWN_FACTS
             gate.set()
             await audience.settle()
             assert (await _fact(pooled, clock, "1")).known, f"{event}: read again"
@@ -2158,7 +2421,7 @@ async def test_a_disconnect_keeps_the_renewal_loop_and_marks_every_server_unknow
     DaimonBot = _bot_class()
 
     bot = _bot()
-    bot._audience_renewal = asyncio.create_task(asyncio.sleep(3600))
+    bot._audience_renewal = asyncio.create_task(asyncio.Event().wait())
     renewal = bot._audience_renewal
 
     await DaimonBot.on_disconnect(bot)
@@ -2175,27 +2438,29 @@ async def test_exactly_one_renewal_loop_runs_after_any_disconnect_and_resume_ord
     DaimonBot = _bot_class()
 
     bot = _bot()
-    release = asyncio.Event()
+    release, entered, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
     starts: list[int] = []
 
     async def run(_guilds: object) -> None:
         starts.append(1)
+        entered.set()
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
+            cancelled.set()
             await release.wait()  # cleanup of a database step that has not ended yet
             raise
 
     bot._audience_sync.run = run
     bot._start_audience_renewal()
-    await asyncio.sleep(0)
+    await asyncio.wait_for(entered.wait(), 5)
     for _ in range(2):
         await DaimonBot.on_disconnect(bot)
         await DaimonBot.on_resumed(bot)
     await DaimonBot.on_disconnect(bot)
     await asyncio.sleep(0)
+    assert not cancelled.is_set(), "disconnect never cancels the existing loop"
     release.set()
-    await asyncio.sleep(0.01)
     await DaimonBot.on_resumed(bot)
     await asyncio.sleep(0)
 
@@ -2207,7 +2472,7 @@ async def test_exactly_one_renewal_loop_runs_after_any_disconnect_and_resume_ord
     assert len(loops) == 1 and loops[0] is bot._audience_renewal
     assert starts == [1]
     loops[0].cancel()
-    release.set()
+    await asyncio.gather(loops[0], return_exceptions=True)
 
 
 async def test_a_resume_restarts_the_renewal_first_and_reconciles_with_the_members_intent() -> None:
@@ -2431,7 +2696,7 @@ async def test_nickname_events_during_every_read_after_a_real_change_never_starv
     state.parsers["GUILD_ROLE_UPDATE"](_raw_role(fake.FRIEND, fake.VIEW_BIT))
     for n in range(4):
         reading = asyncio.create_task(audience.reconcile(world.guild)) if n else None
-        await _eventually(lambda n=n: _members_read(world, n + 2))
+        await asyncio.wait_for(gate.entered.wait(), 5)
         nick = {**_raw_member(fake.OUTSIDER), "nick": f"nickname {n}"}
         state.parsers["GUILD_MEMBER_UPDATE"](nick)
         gate.set()
@@ -2460,7 +2725,7 @@ async def test_a_real_change_during_a_read_prevents_its_publication(
     gate = _gate(world.server)
     clock.now += timedelta(seconds=300)
     await audience.tick([world.guild])
-    await _eventually(lambda: _members_read(world, 2))
+    await asyncio.wait_for(gate.entered.wait(), 5)
     state.parsers["GUILD_MEMBER_UPDATE"](_raw_member(fake.OUTSIDER, fake.FRIEND))  # not read yet
     with capture_logs() as logs:
         gate.set()
@@ -2485,7 +2750,7 @@ async def test_an_event_that_states_what_the_read_saw_does_not_cross_it(
     gate = _gate(world.server)
     clock.now += timedelta(seconds=300)
     await audience.tick([world.guild])
-    await _eventually(lambda: _members_read(world, 2))
+    await asyncio.wait_for(gate.entered.wait(), 5)
     # The read already has the new bits; the event for them arrives after it began.
     state.parsers["GUILD_ROLE_UPDATE"](_raw_role(fake.FRIEND, fake.VIEW_BIT))
     with capture_logs() as logs:
@@ -2506,7 +2771,8 @@ async def test_a_change_during_the_commit_leaves_the_facts_unknown_and_nothing_r
     await audience.tick([world.guild])
     await audience.settle()
     armed = [False]
-    gates: list[asyncio.Event] = []
+    gates: list[ReadGate] = []
+    crossing = asyncio.Event()
     real = store.publish_facts
 
     async def publish_then_arm(*args: Any, **kwargs: Any) -> Any:
@@ -2519,6 +2785,7 @@ async def test_a_change_during_the_commit_leaves_the_facts_unknown_and_nothing_r
             armed[0] = False
             monkeypatch.setattr(store, "publish_facts", real)  # only the first publish
             gates.append(_gate(world.server))  # the re-read the event asks for waits
+            crossing.set()
             audience.schedule(world.guild)
 
     monkeypatch.setattr(store, "publish_facts", publish_then_arm)
@@ -2526,12 +2793,11 @@ async def test_a_change_during_the_commit_leaves_the_facts_unknown_and_nothing_r
     try:
         clock.now += timedelta(seconds=300)
         await audience.tick([world.guild])
-        await _eventually(lambda: _members_read(world, 3))  # the periodic read, then the re-read
-
-        async def withdrawn() -> bool:
-            return await _fact(pooled, clock, "1") == UNKNOWN_FACTS
-
-        await _eventually(withdrawn)
+        await asyncio.wait_for(crossing.wait(), 5)
+        await asyncio.wait_for(gates[0].entered.wait(), 5)
+        assert world.server.reads["members"] == 3, "the periodic read and its replacement"
+        await asyncio.wait_for(_writes_done(audience), 5)
+        assert await _fact(pooled, clock, "1") == UNKNOWN_FACTS
         clock.now += timedelta(seconds=60)
         await audience.tick([world.guild])
         assert await _fact(pooled, clock, "1") == UNKNOWN_FACTS, "no renewal extends them"
@@ -2559,7 +2825,6 @@ async def test_a_reconcile_asked_while_disconnected_reads_and_publishes_nothing(
     audience.schedule(world.guild)
     assert not await audience.reconcile(world.guild)
     await audience.tick([world.guild])
-    await asyncio.sleep(0.01)
     await audience.settle()
     assert world.server.reads == reads, "nothing was read"
     assert await _fact(db_session_factory, clock, "1") == UNKNOWN_FACTS
@@ -2663,7 +2928,7 @@ async def test_a_suppressed_event_still_constrains_the_read_that_is_running(
     state.parsers["CHANNEL_UPDATE"](
         _raw_channel(world.server, 0, permission_overwrites=granted)
     )  # a real change; Discord's REST has not caught up
-    await _eventually(lambda: _members_read(world, 2))
+    await asyncio.wait_for(gate.entered.wait(), 5)
     state.parsers["CHANNEL_UPDATE"](
         _raw_channel(world.server, 0, permission_overwrites=granted, topic="a new topic")
     )
@@ -2698,7 +2963,7 @@ async def test_an_event_that_states_the_basis_does_not_vouch_for_a_read_that_dif
     gate = _gate(world.server)
     clock.now += timedelta(seconds=300)
     await audience.tick([world.guild])
-    await _eventually(lambda: _members_read(world, 2))
+    await asyncio.wait_for(gate.entered.wait(), 5)
     state.parsers["CHANNEL_UPDATE"](
         _raw_channel(world.server, 0, permission_overwrites=old, topic="a new topic")
     )  # equals the basis
@@ -2719,7 +2984,7 @@ async def test_many_harmless_events_in_every_read_cannot_keep_a_server_without_a
     state = _watched(audience, world)
     gate = _gate(world.server)
     await audience.tick([world.guild])  # no basis: nothing has been published
-    await _eventually(lambda: _members_read(world, 1))
+    await asyncio.wait_for(gate.entered.wait(), 5)
     for n in range(200):
         state.parsers["GUILD_MEMBER_UPDATE"]({**_raw_member(fake.OUTSIDER), "nick": f"nick {n}"})
     with capture_logs() as logs:
@@ -2747,7 +3012,7 @@ async def test_only_the_last_event_per_entity_decides_whether_a_read_stands(
     gate = _gate(world.server)
     clock.now += timedelta(seconds=300)
     await audience.tick([world.guild])
-    await _eventually(lambda: _members_read(world, 2))
+    await asyncio.wait_for(gate.entered.wait(), 5)
     # The read saw the outsider with no role.
     for data in [gained, same] if last_matches else [same, gained]:
         state.parsers["GUILD_MEMBER_UPDATE"](data)
@@ -2769,7 +3034,7 @@ async def test_an_event_that_is_not_an_update_blocks_the_read_that_is_running(
     gate = _gate(world.server)
     clock.now += timedelta(seconds=300)
     await audience.tick([world.guild])
-    await _eventually(lambda: _members_read(world, 2))
+    await asyncio.wait_for(gate.entered.wait(), 5)
     state.parsers["GUILD_MEMBER_UPDATE"](_raw_member(fake.OUTSIDER))  # equals the read
     state.parsers["GUILD_MEMBER_ADD"](_raw_member(fake.OUTSIDER + 1))
     with capture_logs() as logs:
@@ -2849,10 +3114,10 @@ async def _scripted(
             ("GUILD_MEMBER_UPDATE", {**_raw_member(fake.OUTSIDER, fake.FRIEND), "nick": "m"}),
             ("GUILD_MEMBER_ADD", _raw_member(51)),  # never at Discord: it blocks the read
         ]:
-            gate, reads = _gate(server), server.reads["members"]
+            gate = _gate(server)
             clock.now += timedelta(seconds=300)
             await audience.tick([world.guild])
-            await _eventually(lambda reads=reads: _members_read(world, reads + 1))
+            await asyncio.wait_for(gate.entered.wait(), 5)
             state.parsers[event](data)
             gate.set()
             await audience.settle()

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import signal
 from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import discord
 import pytest
 from daimon.adapters.discord import bot as bot_module
+from daimon.adapters.discord import signed_gateway as gateway_module
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.adapters.discord.signed_events import GatewayState
@@ -29,6 +31,7 @@ from daimon.core.confirmation import prompt_for_tool_call
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.scope import DeploymentDefault
+from daimon.core.stores.discord_gateway_lease import GatewayLease
 from daimon.core.tool_safety import ToolCall
 from daimon.core.turn.running import RunningTurns
 from daimon.testing.turn_fakes import deps_for
@@ -140,12 +143,23 @@ async def test_drain_tells_the_cogs_to_answer_what_they_hold() -> None:
 
 
 async def test_drain_before_binding_permanently_retires(monkeypatch):
-    from daimon.adapters.discord import signed_gateway
+    from daimon.adapters.discord.__main__ import start_when_leased
 
     runtime = _make_runtime()
     handle = SignedGateway(WorkerConfig("", (), False, runtime.owner_key))
-    bot = make_bot(replace(runtime, signed_observer=handle))
+    lease = MagicMock(spec=GatewayLease)
+    lease.held = False
+
+    async def acquire(_lost):
+        lease.held = True
+        return 0
+
+    lease.acquire = acquire
+    bot = make_bot(replace(runtime, signed_observer=handle, gateway_lease=lease))
     monkeypatch.setattr(bot, "close", AsyncMock())
+    connect = AsyncMock()
+    monkeypatch.setattr(bot, "start", connect)
+    monkeypatch.setattr(bot, "is_closed", lambda: False)
     sampled = []
     launches = []
 
@@ -153,20 +167,141 @@ async def test_drain_before_binding_permanently_retires(monkeypatch):
         launches.append("constructed")
         raise RuntimeError("unexpected worker")
 
-    monkeypatch.setattr(signed_gateway, "SignedWorker", worker)
+    monkeypatch.setattr(gateway_module, "SignedWorker", worker)
 
     def state():
         sampled.append("sampled")
         return GatewayState(frozenset(), False, None, False, True, False, 0)
 
+    monkeypatch.setattr(bot, "_signed_state", state)
     try:
         await bot._drain_and_close()
-        handle.start(state=state)
+        await start_when_leased(bot, "example", stop=asyncio.Event(), started=asyncio.Event())
+        connect.assert_awaited_once_with("example")
         assert handle._retired(), "direct drain closes the installation before binding"
         assert sampled == [] and handle._inbox is None, "later startup cannot sample or bind"
         assert handle._timer is None and launches == [], "no service was launched"
     finally:
         handle.stop()
+
+
+@pytest.mark.parametrize("phase", ["running", "standby", "acquisition_race"])
+async def test_signal_retires_before_scheduling_drain(monkeypatch, phase):
+    from daimon.adapters.discord import __main__ as entry
+
+    events = []
+    callbacks = {}
+    acquisition, connected, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    runtime = _make_runtime()
+    runtime.sessionmaker.kw = {"bind": MagicMock()}
+    observer = SignedGateway(WorkerConfig("", (), False, runtime.owner_key))
+    lease = MagicMock(spec=GatewayLease)
+    lease.held = False
+
+    class Worker:
+        started = failed = exited = False
+
+        def __init__(self, _config, inbox, *, runner):
+            self.inbox = inbox
+
+        def start(self):
+            self.started = self.inbox.started = True
+            events.append("launch")
+
+        def stop(self):
+            events.append("stop")
+            self.inbox.stop()
+
+    class Bot(DaimonBot):
+        async def start(self, _token):
+            connected.set()
+            await closed.wait()
+
+        async def close(self):
+            closed.set()
+
+        def is_closed(self):
+            return closed.is_set()
+
+        async def _drain_and_close(self):
+            events.append("drain entry")
+            await super()._drain_and_close()
+
+    async def acquire(_lost):
+        acquisition.set()
+        if phase == "standby":
+            await asyncio.Event().wait()
+        lease.held = True
+        if phase == "acquisition_race":
+            callbacks[signal.SIGTERM]()
+        return 0
+
+    async def release():
+        events.append("release")
+        lease.held = False
+
+    lease.acquire = acquire
+    lease.release = release
+    runtime = replace(runtime, signed_observer=observer, gateway_lease=lease)
+
+    @contextlib.asynccontextmanager
+    async def installed(_settings):
+        yield runtime
+
+    @contextlib.asynccontextmanager
+    async def health(*args):
+        yield
+
+    def create_task(coro, **kwargs):
+        if coro.__name__ == "_drain_and_close":
+            assert observer._retired() and observer._inbox.started and not observer.stopped, (
+                "signal retirement precedes task creation while receipt stays live"
+            )
+            events.append("schedule drain")
+        return asyncio.create_task(coro, **kwargs)
+
+    monkeypatch.setattr(gateway_module, "SignedWorker", Worker)
+    monkeypatch.setattr(entry, "DaimonBot", Bot)
+    monkeypatch.setattr(
+        entry, "asyncio", SimpleNamespace(**(vars(asyncio) | {"create_task": create_task}))
+    )
+    monkeypatch.setattr(entry, "load_settings", lambda: runtime.settings)
+    monkeypatch.setattr(entry, "build_runtime", installed)
+    monkeypatch.setattr(entry, "runtime_health", health)
+    monkeypatch.setattr(entry, "configure_logging", MagicMock())
+    monkeypatch.setattr(entry, "init_sentry", MagicMock())
+    monkeypatch.setattr(entry, "mark_shutting_down", MagicMock())
+    monkeypatch.setattr(
+        entry,
+        "start_liveness_responder",
+        AsyncMock(return_value=MagicMock(wait_closed=AsyncMock())),
+    )
+    monkeypatch.setattr(entry, "start_confirm_click_server", AsyncMock(return_value=None))
+    monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", callbacks.__setitem__)
+    main = asyncio.create_task(entry.main())
+    try:
+        await asyncio.wait_for(acquisition.wait(), 5)
+        if phase == "running":
+            await asyncio.wait_for(connected.wait(), 5)
+            callbacks[signal.SIGTERM]()
+            assert events == ["launch", "schedule drain"], "no drain instruction has run"
+            assert observer._inbox is not None and not observer._inbox.stopped
+        if phase == "standby":
+            callbacks[signal.SIGTERM]()
+            assert not connected.is_set()
+        await asyncio.wait_for(main, 5)
+        if phase == "running":
+            assert events == ["launch", "schedule drain", "drain entry", "release", "stop"]
+        else:
+            assert observer._retired() and observer.stopped and not connected.is_set()
+            assert observer._inbox is None and observer._timer is None
+            assert events == (["release"] if phase == "acquisition_race" else [])
+    finally:
+        closed.set()
+        if not main.done():
+            main.cancel()
+            await asyncio.gather(main, return_exceptions=True)
+        observer.stop()
 
 
 @pytest.mark.asyncio

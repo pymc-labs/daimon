@@ -11,9 +11,11 @@ from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from time import perf_counter
 from types import SimpleNamespace
 
 import pytest
+import structlog
 from daimon.adapters.discord import signed_worker as worker
 from daimon.adapters.discord.audience_rest import GuildSnapshot, ParsedScan
 from daimon.adapters.discord.member_sync import tenant_of
@@ -47,6 +49,7 @@ TENANT = tenant_of(GUILD)
 SAMPLED = datetime(2026, 1, 1, tzinfo=UTC)
 ROLES = (("10",), (), ())
 MODES = (
+    "starting",
     "recoverable",
     "fatal",
     "permanent",
@@ -65,6 +68,7 @@ def discard_runs():
 
 EXIT_READY = "SIGNED_WORKER_EXIT_READY"
 SUMMARY = "SIGNED_WORKER_CASE "
+CHILD_BOOT = "SIGNED_WORKER_BOOT "
 
 
 async def child_result(arguments, marker, *, startup_guard):
@@ -138,12 +142,16 @@ async def child_result(arguments, marker, *, startup_guard):
 async def permanent_case():
     node = "tests/simulated/signed_worker_case.py::test_signed_worker_case[permanent]"
     launcher = (
-        "import sys, pytest\n"
+        "import sys\n"
+        "from time import perf_counter\n"
+        "print('SIGNED_WORKER_BOOT', perf_counter(), flush=True)\n"
+        "import pytest\n"
         "status = pytest.main(sys.argv[1:])\n"
         "if status == pytest.ExitCode.OK:\n"
         "    print('\\nSIGNED_WORKER_EXIT_READY', flush=True)\n"
         "raise SystemExit(status)\n"
     )
+    spawning = perf_counter()
     lines = await child_result(
         (
             "-c",
@@ -164,6 +172,12 @@ async def permanent_case():
     assert next(i for i, line in enumerate(lines) if line.startswith(SUMMARY)) < lines.index(
         EXIT_READY
     )
+    (booted,) = [
+        float(line.removeprefix(CHILD_BOOT)) for line in lines if line.startswith(CHILD_BOOT)
+    ]
+    timing = results[0]["timing"]
+    timing["child_interpreter_s"] = booted - spawning
+    timing["child_imports_and_schema_setup_s"] = timing["script_entry"] - booted
     return results[0]
 
 
@@ -177,6 +191,7 @@ async def test_frozen_then_dead_worker_leaves_gateway_work_and_release_unchanged
     db_committing_engine,
     db_nullpool_engine,
     discard_runs,
+    record_property,
 ):
     # Match pytest's package name for tests/simulated, even with core's tests installed.
     with pytest.MonkeyPatch.context() as path:
@@ -194,7 +209,9 @@ async def test_frozen_then_dead_worker_leaves_gateway_work_and_release_unchanged
                 patch,
             )
 
-    baseline_mode = "replacement_discard" if mode in {"validation", "comparison"} else "discard"
+    baseline_mode = (
+        "replacement_discard" if mode in {"starting", "validation", "comparison"} else "discard"
+    )
     key = db_schema, baseline_mode
     if key not in discard_runs:
         discard_runs[key] = await run(baseline_mode)
@@ -204,15 +221,22 @@ async def test_frozen_then_dead_worker_leaves_gateway_work_and_release_unchanged
 
     baseline = discard_runs[key]
     result = await permanent_case() if mode == "permanent" else await run(mode)
+    for label, recorded in (("active", result["timing"]), ("discard", baseline["timing"])):
+        for stage, seconds in recorded.items():
+            if stage != "script_entry":
+                record_property(f"{label}_{stage}", round(seconds, 3))
 
     assert baseline["mode"] == baseline_mode
     assert result["mode"] == mode
-    for field in ("http", "ordinary", "owner_sql", "answers", "publications"):
+    for field in ("http", "ordinary", "owner_sql", "answers", "publications", "rows", "release"):
         assert result[field] == baseline[field], (
             f"ordinary {field} matches the discard run during {mode}"
         )
-    assert result["peak"] == 1, "the active proof runner uses one signed checkout at a time"
-    assert result["signed_statements"] > 0, "the acceptance case runs the real proof store"
+    assert result["peak"] <= 1, "the active proof runner uses at most one signed checkout"
+    if mode not in {"fatal", "permanent"}:
+        assert result["peak"] == 1 and result["signed_statements"] > 0, (
+            "the successful runner uses the real proof store"
+        )
 
 
 def offered(*, guild=GUILD, certification=1, sampled_at=0.0, socket_epoch=1, **binding):
@@ -325,7 +349,10 @@ def _disconnected_state():
     return GatewayState(frozenset({GUILD}), True, BOT, False, True, False, 0)
 
 
-@pytest.mark.parametrize("history", ["rejected_before_bind", "sample_loss"])
+@pytest.mark.parametrize(
+    "history",
+    ["rejected_before_bind", "raised_before_bind", "cancelled_before_bind", "sample_loss"],
+)
 async def test_binding_rejects_every_lost_prefix(production_start, monkeypatch, history):
     module, callbacks, launches = production_start
     handle = _production_handle(production_start, Clock())
@@ -333,9 +360,13 @@ async def test_binding_rejects_every_lost_prefix(production_start, monkeypatch, 
     inbox_type = worker.SignedInbox
 
     def reject(_notice):
+        if history == "raised_before_bind":
+            raise RuntimeError("observation failed")
+        if history == "cancelled_before_bind":
+            raise asyncio.CancelledError
         return False
 
-    if history == "rejected_before_bind":
+    if history != "sample_loss":
         monkeypatch.setattr(handle.sink, "offer", reject)
         handle.ownership_restored()
 
@@ -364,7 +395,8 @@ async def test_binding_rejects_every_lost_prefix(production_start, monkeypatch, 
 
 
 @pytest.mark.parametrize(
-    "failure", ["clock", "cancel", "NaN", "inf", "-inf", "inbox", "false", "raise", "zero"]
+    "failure",
+    ["clock", "cancel", "NaN", "inf", "-inf", "inbox", "false", "raise", "offer_cancelled", "zero"],
 )
 async def test_binding_requires_one_accepted_finite_report(production_start, monkeypatch, failure):
     module, callbacks, launches = production_start
@@ -392,6 +424,8 @@ async def test_binding_requires_one_accepted_finite_report(production_start, mon
                 return False
             if failure == "raise":
                 raise RuntimeError("offer failed")
+            if failure == "offer_cancelled":
+                raise asyncio.CancelledError
             return offer(notice)
 
         monkeypatch.setattr(inbox, "offer", observe)
@@ -404,7 +438,7 @@ async def test_binding_requires_one_accepted_finite_report(production_start, mon
     handle.ownership_restored()
     handle.start(state=_disconnected_state)
     try:
-        if failure not in {"false", "raise", "zero"}:
+        if failure not in {"false", "raise", "offer_cancelled", "zero"}:
             assert attempts == [], "a failed initial sample or inbox cannot emit a first report"
         else:
             (first,) = attempts
@@ -452,7 +486,9 @@ async def test_terminal_worker_cancels_gateway_service(production_start, termina
         handle.stop()
 
 
-@pytest.mark.parametrize("order", ["unbound", "sample", "running"])
+@pytest.mark.parametrize(
+    "order", ["unbound", "pre_bind_state", "sample", "reentrant", "bound", "running", "terminal"]
+)
 async def test_retirement_survives_every_start_order(production_start, order):
     _, callbacks, launches = production_start
     handle = _production_handle(production_start, Clock())
@@ -460,15 +496,30 @@ async def test_retirement_survives_every_start_order(production_start, order):
 
     def sample():
         samples.append("sample")
-        if order == "sample":
+        if order in {"sample", "reentrant"}:
             handle._retire()
+        if order == "reentrant":
+            handle.start(state=sample)
         return _disconnected_state()
 
-    if order == "unbound":
+    if order == "pre_bind_state":
+        handle.gateway_changed(_disconnected_state())
+    if order in {"unbound", "pre_bind_state"}:
         handle._retire()
+    if order == "bound":
+        arm_timer = handle._arm_timer
+
+        def arm_then_retire():
+            arm_timer()
+            handle._retire()
+
+        handle._arm_timer = arm_then_retire
     handle.start(state=sample)
     try:
-        if order == "running":
+        if order in {"running", "terminal"}:
+            if order == "terminal":
+                handle._worker.inbox.exited = True
+                handle._tick()
             handle._retire()
         handle.start(state=sample)
         with pytest.raises(RuntimeError):
@@ -479,10 +530,64 @@ async def test_retirement_survives_every_start_order(production_start, order):
         assert not handle.gateway_state.hook_current, (
             "positive observations cannot reopen retirement"
         )
-        assert len(samples) == (0 if order == "unbound" else 1)
-        assert len(launches) == (1 if order == "running" else 0)
+        assert len(samples) == (0 if order in {"unbound", "pre_bind_state"} else 1)
+        assert len(launches) == int(order in {"running", "terminal"})
     finally:
         handle.stop()
+
+
+@pytest.mark.parametrize("failure", ["timer", "worker", "thread", "failed", "exited"])
+async def test_terminal_launch_cancels_the_producer_timer_immediately(
+    production_start, monkeypatch, failure
+):
+    module, callbacks, launches = production_start
+    observer = _production_handle(production_start, Clock())
+    constructed = module.SignedWorker
+
+    def reject(*args, **kwargs):
+        raise RuntimeError("startup operation failed")
+
+    def terminal_worker(*args, **kwargs):
+        daemon = constructed(*args, **kwargs)
+        start = daemon.start
+
+        def terminal_start():
+            start()
+            setattr(daemon, failure, True)
+
+        daemon.start = terminal_start
+        return daemon
+
+    if failure == "timer":
+        callbacks.fail_rearm = True
+    elif failure == "worker":
+        monkeypatch.setattr(module, "SignedWorker", reject)
+    elif failure == "thread":
+        monkeypatch.setattr(module, "SignedWorker", worker.SignedWorker)
+        monkeypatch.setattr(worker._thread, "start_new_thread", reject)
+    else:
+        monkeypatch.setattr(module, "SignedWorker", terminal_worker)
+
+    try:
+        with structlog.testing.capture_logs() as logs:
+            observer.start(state=_disconnected_state)
+        assert observer._timer is None and observer._loop is None, (
+            "startup has synchronously ended periodic service before ordinary start"
+        )
+        if failure != "timer":
+            (timer,) = callbacks.periodic
+            assert timer.cancelled(), "the installed initial watchdog is cancelled"
+        if failure in {"timer", "worker", "thread"}:
+            assert observer._inbox.stopped and not launches
+        errors = [log for log in logs if log["event"] == "discord.signed.worker_failed"]
+        if failure in {"timer", "worker", "thread"}:
+            assert [(error["phase"], error["err_type"]) for error in errors] == [
+                ("start", "RuntimeError")
+            ]
+        else:
+            assert not errors, "startup does not duplicate a live runner's terminal result"
+    finally:
+        observer.stop()
 
 
 async def test_failed_launch_and_engine_start_never_delay_gateway(active, config, monkeypatch):

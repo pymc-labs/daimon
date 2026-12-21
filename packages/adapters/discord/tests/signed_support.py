@@ -45,6 +45,24 @@ HANG_S = 30
 SCRIPT_HANG_S = 90
 
 
+def controlled_waits(monkeypatch, module):
+    """Park a module's scheduled pauses until the test releases each one."""
+    waits = asyncio.Queue()
+
+    async def sleep(delay):
+        release = asyncio.Event()
+        waits.put_nowait((delay, release))
+        await release.wait()
+
+    async def next_wait(delay):
+        actual, release = await asyncio.wait_for(waits.get(), 5)
+        assert actual == delay, "the expected phase reached its scheduled pause"
+        return release
+
+    monkeypatch.setattr(module, "asyncio", SimpleNamespace(**(vars(asyncio) | {"sleep": sleep})))
+    return next_wait
+
+
 async def private_gateway_key(engine, schema, monkeypatch):
     require_owned_sessionmaker(engine)
     async with engine.connect() as conn:
@@ -61,9 +79,10 @@ async def private_gateway_key(engine, schema, monkeypatch):
 class WorkerSteps:
     """Acknowledge work started after a numbered gateway wake."""
 
-    def __init__(self, monkeypatch, handle, proof, signal):
+    def __init__(self, monkeypatch, handle, proof, signal, *, clock=None):
         self.gateway = asyncio.get_running_loop()
         self.handle = handle
+        self.clock = handle.clock if clock is None else clock
         self.signal = signal
         self.loop = None
         self.driver = None
@@ -91,6 +110,8 @@ class WorkerSteps:
                 self.wake()
 
         def service(driver):
+            if driver.inbox is not handle._inbox:
+                return watchdog(driver)
             self.driver = driver
             self.loop = asyncio.get_running_loop()
             watchdog(driver)
@@ -98,10 +119,13 @@ class WorkerSteps:
                 driver._watchdog_handle.cancel()
 
         async def observed_qualify(driver, guild):
-            self.qualified = True
+            if driver.inbox is handle._inbox:
+                self.qualified = True
             return await qualify(driver, guild)
 
         async def observed_maintain(driver):
+            if driver.inbox is not handle._inbox:
+                return await maintain(driver)
             self.qualified = False
             delay = await maintain(driver)
             if (
@@ -170,7 +194,7 @@ class WorkerSteps:
         future = asyncio.run_coroutine_threadsafe(service(), self.loop)
         async with asyncio.timeout(HANG_S):
             observed = await asyncio.wrap_future(future)
-        assert observed == self.handle.clock.now, "worker serviced this clock step"
+        assert observed == self.clock.now, "worker serviced this clock step"
 
     async def idle(self):
         assert self.loop is not None

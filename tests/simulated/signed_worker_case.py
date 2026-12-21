@@ -5,27 +5,32 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-from collections import defaultdict
+from collections import defaultdict, deque
+from dataclasses import asdict
 from datetime import timedelta
 from functools import partial
 from secrets import randbits
+from time import perf_counter
 from types import SimpleNamespace
 
 import aiohttp
 import discord
 import pytest
-from daimon.adapters.discord import audience_sync, runtime, signed_proof
 from daimon.adapters.discord import bot as discord_bot
+from daimon.adapters.discord import runtime, signed_gateway, signed_proof
 from daimon.adapters.discord import signed_worker as worker
 from daimon.adapters.discord.__main__ import start_when_leased
 from daimon.adapters.discord.member_sync import member_states
 from daimon.adapters.discord.signed_events import (
-    GatewayState,
     SignedObservationHandle,
     signed_hook_current,
 )
+from daimon.adapters.discord.signed_gateway import SignedGateway
+from daimon.core.db import read_only_snapshot
 from daimon.core.skills import rate_limit
+from daimon.core.stores import discord_signed_evidence as evidence_store
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.discord_raw_facts import raw_facts_in
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.workspace_members import replace_members
@@ -41,7 +46,6 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from packages.adapters.discord.tests.signed_support import (
     HANG_S,
     SCRIPT_HANG_S,
-    ActiveHandle,
     Clock,
     ObservedWorker,
     PrimaryClock,
@@ -58,6 +62,7 @@ from .discord import (
     PERSON,
     Discord,
     _Bot,
+    _guild,
     _user,
     answer_of,
 )
@@ -72,7 +77,7 @@ HELLO = '{"op":10,"d":{"heartbeat_interval":45000}}'
 DISCARD = {"discard", "replacement_discard"}
 PHASE = {"recoverable": "classification", "fatal": "classification", "permanent": "classification"}
 RENEWAL = {"checkout", "submission", "cleanup"}
-REPLACEMENT = {"replacement_discard", "validation", "comparison"}
+REPLACEMENT = {"replacement_discard", "starting", "validation", "comparison"}
 RECOVERABLE = {"recoverable", "validation", "comparison", *RENEWAL}
 HOLDS_CHECKOUT = {"checkout", "submission", "cleanup", "comparison"}
 
@@ -238,115 +243,11 @@ class _Transport:
         self.closed = True
 
 
-def _observe_publication(monkeypatch, bot, observer):
-    sync = bot._audience_sync
-    reader = sync._reader
-    actual_read = reader.read
-    actual_publish = sync._publish
-    actual_rooms = audience_sync.rooms_from_snapshot
-    actual_facts = audience_sync.facts_store.publish_facts
-    actual_raw = sync._raw_published
-    actual_invalidate = sync._invalidate
-    actual_start_writer = sync._start_writer
-    records = {}
-    results = []
-
-    async def read(G, *, now):
-        ticket = observer.take_ready_allocation(G, bot.fixture_tenant)
-        task = asyncio.current_task()
-        records[task] = {"ticket": ticket}
-        try:
-            if isinstance(observer, ActiveHandle) and ticket is not None:
-                snapshot = await actual_read(G, now=now, on_parsed=observer.on_parsed(ticket))
-            else:
-                snapshot = await actual_read(G, now=now)
-            records[task]["snapshot"] = snapshot
-            return snapshot
-        except BaseException:
-            records.pop(task, None)
-            if ticket is not None:
-                observer.abandon(ticket)
-            raise
-
-    def rooms(snapshot, **kwargs):
-        result = actual_rooms(snapshot, **kwargs)
-        found = records.get(asyncio.current_task())
-        if found is not None and found["snapshot"] is snapshot:
-            found["rooms"] = result
-        return result
-
-    async def facts(session, **kwargs):
-        generation = await actual_facts(session, **kwargs)
-        found = records.get(asyncio.current_task())
-        if found is not None:
-            assert found["rooms"] is kwargs["rooms"], "the publisher writes the observed room map"
-            found["generation"] = generation
-        return generation
-
-    def raw(tenant, *, wrote, generation, since):
-        actual_raw(tenant, wrote=wrote, generation=generation, since=since)
-        found = records.get(asyncio.current_task())
-        if found is not None:
-            assert found["generation"] == generation, (
-                "raw publication matches the ordinary generation"
-            )
-            found["raw"] = wrote
-
-    def invalidate(tenant, **kwargs):
-        observer.invalidate(tenant, "commit_uncertain")
-        return actual_invalidate(tenant, **kwargs)
-
-    def start_writer(tenant):
-        if tenant in sync._unknown_due:
-            observer.invalidate(tenant, "retirement")
-        return actual_start_writer(tenant)
-
-    actual_retire = audience_sync.facts_store.retire_facts
-
-    async def retire(session, *, tenant_id, **kwargs):
-        observer.invalidate(tenant_id, "retirement")
-        return await actual_retire(session, tenant_id=tenant_id, **kwargs)
-
-    async def publish(guild, tenant, snapshot, **kwargs):
-        task = asyncio.current_task()
-        found = records[task]
-        ticket = found["ticket"]
-        try:
-            result = await actual_publish(guild, tenant, snapshot, **kwargs)
-            if result:
-                assert found["snapshot"] is snapshot, "the publication belongs to the exact scan"
-                roles = sync._stored[tenant].roles
-                generation, wrote = found["generation"], found["raw"]
-                observer.published(
-                    tenant, ticket, generation, wrote, roles, found["rooms"], snapshot
-                )
-                results.append((generation, wrote))
-            elif ticket is not None:
-                observer.abandon(ticket)
-            return result
-        except BaseException:
-            observer.invalidate(tenant, "commit_uncertain")
-            if ticket is not None:
-                observer.abandon(ticket)
-            raise
-        finally:
-            records.pop(task, None)
-
-    monkeypatch.setattr(reader, "read", read)
-    monkeypatch.setattr(sync, "_publish", publish)
-    monkeypatch.setattr(sync, "_raw_published", raw)
-    monkeypatch.setattr(sync, "_invalidate", invalidate)
-    monkeypatch.setattr(sync, "_start_writer", start_writer)
-    monkeypatch.setattr(audience_sync, "rooms_from_snapshot", rooms)
-    monkeypatch.setattr(audience_sync.facts_store, "publish_facts", facts)
-    monkeypatch.setattr(audience_sync.facts_store, "retire_facts", retire)
-    return results
-
-
 @pytest.mark.parametrize(
     "mode",
     [
         "discard",
+        "starting",
         "recoverable",
         "fatal",
         "permanent",
@@ -384,6 +285,7 @@ async def test_signed_worker_case(
 async def run_case(
     mode, db_preflight, db_schema, db_committing_engine, db_nullpool_engine, monkeypatch
 ):
+    timing = {"script_entry": perf_counter()}
     for engine in (db_committing_engine, db_nullpool_engine):
         require_owned_sessionmaker(engine)
     owner_key = randbits(62)
@@ -403,21 +305,21 @@ async def run_case(
         partial(discord_bot.deliver_session_outputs, sleep=yield_only),
     )
     monkeypatch.setattr(LATE_USAGE, "_sleep", yield_only)
-    observer = (
-        SignedObservationHandle()
-        if mode in DISCARD
-        else ActiveHandle(owner_key, clock=Clock(), guilds=(GUILD,))
-    )
+    clock = Clock()
+    config = worker.WorkerConfig(db_preflight.url, (), True, owner_key)
+    observer = SignedObservationHandle() if mode in DISCARD else SignedGateway(config, clock=clock)
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     primary = PrimaryClock(db_schema, db_nullpool_engine)
     lost, heartbeat = asyncio.Event(), asyncio.Event()
     entered, ready, changed = (asyncio.Event() for _ in range(3))
     freeze, resume, renewing = threading.Event(), threading.Event(), threading.Event()
+    runner_entered, runner_released = asyncio.Event(), threading.Event()
+    watchdogs = deque()
     phase = PHASE.get(mode, mode)
     loop = asyncio.get_running_loop()
     daemon = None
     leave_stalled = False
-    ordinary = defaultdict(lambda: [0, 0, 0])
+    ordinary = defaultdict(lambda: [0, 0, 0, 0, 0, 0])
     operation = None
     transport = _Transport()
     owner_sql = []
@@ -426,6 +328,7 @@ async def run_case(
     signed_checkouts = 0
     peak = 0
     renewed_at = []
+    started_publications = []
 
     heartbeat_finished = asyncio.Event()
     heartbeat_entries = 0
@@ -444,10 +347,35 @@ async def run_case(
         runtime, "asyncio", SimpleNamespace(**(vars(asyncio) | {"sleep": probe_sleep}))
     )
     steps = (
-        WorkerSteps(monkeypatch, observer, signed_proof, changed)
-        if isinstance(observer, ActiveHandle)
+        WorkerSteps(monkeypatch, observer, signed_proof, changed, clock=clock)
+        if isinstance(observer, SignedGateway)
         else None
     )
+    ordinary_call_later = loop.call_later
+
+    def capture_watchdog(delay, callback, *args, **kwargs):
+        if isinstance(observer, SignedGateway) and callback == observer._tick:
+            assert delay == 1, "the producer owns one periodic cadence"
+            from asyncio import TimerHandle
+
+            handle = TimerHandle(loop.time() + delay, callback, args, loop)
+            watchdogs.append(handle)
+            return handle
+        return ordinary_call_later(delay, callback, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "call_later", capture_watchdog)
+
+    def signed_tick(at):
+        clock.now = at
+        if observer._timer is not None:
+            timer = watchdogs.pop()
+            assert observer._timer is timer and not watchdogs, (
+                "the current watchdog is the only one"
+            )
+            timer._run()
+        else:
+            assert observer.lost_through or observer.stopped or daemon.exited or daemon.failed
+
     monkeypatch.setattr(KeepAliveHandler, "start", lambda self: None)
     classify = signed_proof.classify_frame
 
@@ -470,10 +398,10 @@ async def run_case(
         hold("validation")
         return validate(guild_id, **payloads)
 
-    raw_facts_in = signed_proof.raw_facts_in
+    read_raw_for_comparison = signed_proof.raw_facts_in
 
     async def compare_then_freeze(session, tenant_id):
-        stored = await raw_facts_in(session, tenant_id)
+        stored = await read_raw_for_comparison(session, tenant_id)
         hold("comparison")
         return stored
 
@@ -528,12 +456,24 @@ async def run_case(
         if checked_out_for is not None:
             ordinary[checked_out_for][2] += 1
 
+    def transaction_event(index):
+        def observe(conn):
+            checked_out_for = conn.info.get("observed_operation", operation)
+            if checked_out_for is not None:
+                ordinary[checked_out_for][index] += 1
+
+        return observe
+
     def owner_statement(conn, cursor, statement, params, context, executemany):
         nonlocal gateway_attempts
+        assert "discord_signed_evidence" not in statement, (
+            "signed statements stay off the owner pool"
+        )
         if "pg_try_advisory_lock" in statement and params[0] == gateway_key:
             gateway_attempts += 1
         if (
             "pg_try_advisory_lock" in statement
+            or "pg_advisory_unlock" in statement
             or "discord_worker_heartbeats" in statement
             or "discord_gateway_lease" in statement
         ):
@@ -544,6 +484,9 @@ async def run_case(
         (db_committing_engine.sync_engine, "before_cursor_execute", statement),
         (db_committing_engine.sync_engine, "checkout", take),
         (db_committing_engine.sync_engine, "checkin", give),
+        (db_committing_engine.sync_engine, "begin", transaction_event(3)),
+        (db_committing_engine.sync_engine, "commit", transaction_event(4)),
+        (db_committing_engine.sync_engine, "rollback", transaction_event(5)),
         (db_nullpool_engine.sync_engine, "before_cursor_execute", owner_statement),
     ]
     for target, name, listener in listeners:
@@ -572,6 +515,34 @@ async def run_case(
 
         return engine
 
+    def construct(actual_config, inbox, *, runner):
+        nonlocal daemon
+        assert actual_config is config and runner is signed_proof.run_proof, (
+            "leased startup constructs the actual proof runner with its configured owner"
+        )
+        put_ready = inbox.put_ready
+
+        def offered(guild_id, allocation):
+            result = put_ready(guild_id, allocation)
+            if result:
+                loop.call_soon_threadsafe(ready.set)
+            return result
+
+        daemon = ObservedWorker(actual_config, inbox, runner=runner, engine_factory=build)
+        enter_proof_runner = daemon._run_runner
+
+        async def run(sessions):
+            loop.call_soon_threadsafe(runner_entered.set)
+            runner_released.wait()
+            await enter_proof_runner(sessions)
+
+        monkeypatch.setattr(inbox, "put_ready", offered)
+        monkeypatch.setattr(daemon, "_run_runner", run)
+        return daemon
+
+    monkeypatch.setattr(signed_gateway, "SignedWorker", construct)
+    reader_engine = primary.engine(config, HANG_S)
+    readers = async_sessionmaker(reader_engine, expire_on_commit=False)
     try:
         async with (
             world(sessions) as w,
@@ -584,18 +555,52 @@ async def run_case(
                 signed_observer=observer,
             ) as lease,
         ):
-            lease._poll_interval_s = 0.001
             lease._op_timeout_s = HANG_S
             d = _Discord(w, lease, owner_key, lost, observer)
             bot = d.bot
             bot._audience_sync._db_wait_s = HANG_S
             bot._audience_sync._switch_wait_s = HANG_S
-            bot._audience_sync._reader._retry_backoff_s = 0.001
+            bot._audience_sync._reader._retry_backoff_s = 0.0
             bot._audience_sync._reader._request_timeout_s = HANG_S
-            posts = []
+            posts, publications = [], []
+            ready_work, park_ready = asyncio.Event(), asyncio.Event()
+            sync = bot._audience_sync
+            actual_publish = sync._publish
+            actual_signed = observer.published
+            ready_task = None
+            main_succeeded = False
+
+            async def hold_ready_work():
+                nonlocal ready_task
+                ready_task = asyncio.current_task()
+                ready_work.set()
+                await park_ready.wait()
+
+            async def hold_periodic_read(guilds):
+                await park_ready.wait()
+                await actual_renewal(guilds)
+
+            async def publish(guild, tenant, snapshot, **kwargs):
+                accepted = await actual_publish(guild, tenant, snapshot, **kwargs)
+                if accepted:
+                    stored = sync._stored[tenant]
+                    publications.append(
+                        (stored.generation, sync._raw.get(tenant) == stored.generation)
+                    )
+                return accepted
+
+            def observe_signed(tenant, ticket, *args):
+                started_publications.append(ticket)
+                return actual_signed(tenant, ticket, *args)
+
+            actual_renewal = sync.run
+            monkeypatch.setattr(bot, "_retire_orphaned_turns", hold_ready_work)
+            monkeypatch.setattr(sync, "run", hold_periodic_read)
+            monkeypatch.setattr(sync, "_publish", publish)
+            monkeypatch.setattr(observer, "published", observe_signed)
 
             async def evidence():
-                async with db_nullpool_engine.connect() as control:
+                async with reader_engine.connect() as control:
                     return (
                         await control.execute(
                             text("""
@@ -612,6 +617,17 @@ async def run_case(
                 await steps.idle()
                 row = await evidence()
                 assert row is not None and row.confirmed_at is not None
+                async with read_only_snapshot(readers) as session:
+                    snapshot = await evidence_store.read_proof_in(session, tenant_id=d.tenant_id)
+                assert (
+                    isinstance(snapshot, evidence_store.ProofSnapshot)
+                    and snapshot.proof is not None
+                )
+                async with readers.begin() as session:
+                    verified = await evidence_store.confirm_proof_in(session, proof=snapshot.proof)
+                assert isinstance(verified, evidence_store.ProofConfirmation), (
+                    "the independent reader confirms"
+                )
                 if after is not None:
                     assert row.confirmed_at > after
                 if generation is not None:
@@ -621,41 +637,28 @@ async def run_case(
             async def withdrawn():
                 assert steps is not None
                 await steps.idle()
-                assert not observer.inbox.lost, "a service gap must be recoverable"
+                assert not daemon.inbox.lost, "a service gap must be recoverable"
                 row = await evidence()
                 assert row is not None and row.confirmed_at is None
                 return row
 
             async def offline_start(token):
-                nonlocal operation, daemon, leave_stalled
-                await d.install()
-                guild = bot.get_guild(GUILD)
-                assert guild is not None, "the SDK installed the scripted guild"
-                bot.fixture_tenant = d.tenant_id
+                nonlocal operation, leave_stalled
+                if isinstance(observer, SignedGateway):
+                    assert type(observer) is SignedGateway, "startup uses the production producer"
+                    assert observer._worker is daemon and daemon is not None, (
+                        "leased startup already launched the worker"
+                    )
+                    assert observer._timer is not None and len(watchdogs) == 1, (
+                        "ordinary start follows the first report and timer"
+                    )
+                    await asyncio.wait_for(runner_entered.wait(), HANG_S)
+                before_clock = perf_counter()
                 started = await primary.install()
-                async with sessions.begin() as session:
-                    policy = await load_access_policy(session, tenant_id=d.tenant_id)
-                    await set_access_policy(
-                        session,
-                        tenant_id=d.tenant_id,
-                        policy=policy.model_copy(update={"internal_role_ids": (ROLE,)}),
-                    )
-                    await set_feature_value(
-                        session,
-                        tenant_id=d.tenant_id,
-                        target=FeatureTarget("workspace"),
-                        key="spaces",
-                        value="on",
-                        set_by=None,
-                        surface="chat",
-                    )
-                    await replace_members(
-                        session,
-                        tenant_id=d.tenant_id,
-                        members=member_states(guild, guild.members),
-                        workspace_name="example",
-                        now=started,
-                    )
+                timing["database_clock_setup_s"] = perf_counter() - before_clock
+                sync._clock = lambda: started
+                if mode != "starting":
+                    runner_released.set()
 
                 async def socket_connect(url):
                     return transport
@@ -665,46 +668,64 @@ async def run_case(
                 socket = await DiscordWebSocket.from_client(bot, initial=True)
                 bot.ws = socket
                 assert signed_hook_current(bot, observer), "the real SDK receipt hook is installed"
-                assert observer.issued >= 1, "HELLO crossed the installed receive hook"
 
-                sync = bot._audience_sync
-                sync._clock = lambda: started
-                sync.connected()
-                publications = _observe_publication(monkeypatch, bot, observer)
-                if isinstance(observer, ActiveHandle):
-                    observer.bot = bot
-                    observer.gateway_changed(
-                        GatewayState(
-                            frozenset({GUILD}),
-                            True,
-                            str(BOT),
-                            True,
-                            True,
-                            True,
-                            observer.socket_epoch,
-                        )
+                state = bot._connection
+
+                async def ready_wait(awaitable, timeout):
+                    if asyncio.current_task() is state._ready_task and state._ready_state.empty():
+                        awaitable.close()
+                        await asyncio.gather(*bot.tasks)
+                        raise TimeoutError("scripted ready inventory is complete")
+                    return await asyncio.wait_for(awaitable, timeout)
+
+                monkeypatch.setattr(
+                    discord.state,
+                    "asyncio",
+                    SimpleNamespace(**(vars(asyncio) | {"wait_for": ready_wait})),
+                )
+                for sequence, kind, payload in (
+                    (
+                        1,
+                        "READY",
+                        {
+                            "v": 10,
+                            "user": _user(BOT, bot=True),
+                            "guilds": [{"id": str(GUILD), "unavailable": True}],
+                            "session_id": "example",
+                            "resume_gateway_url": "wss://example.test",
+                        },
+                    ),
+                    (
+                        2,
+                        "GUILD_CREATE",
+                        {
+                            **_guild(),
+                            "unavailable": False,
+                            "member_count": 2,
+                            "roles": [
+                                _role(str(GUILD), VIEW_HISTORY),
+                                _role(ROLE, VIEW_HISTORY, 1),
+                            ],
+                            "channels": d.api.channels,
+                            "members": [_member(PERSON), _member(BOT)],
+                        },
+                    ),
+                ):
+                    await socket.received_message(
+                        json.dumps({"op": 0, "t": kind, "s": sequence, "d": payload})
                     )
-                    inbox = observer.bind(loop)
-                    put_ready = inbox.put_ready
-
-                    def offered(guild_id, allocation):
-                        result = put_ready(guild_id, allocation)
-                        if result:
-                            loop.call_soon_threadsafe(ready.set)
-                        return result
-
-                    monkeypatch.setattr(inbox, "put_ready", offered)
-                    daemon = ObservedWorker(
-                        worker.WorkerConfig(db_preflight.url, (), True, owner_key),
-                        inbox,
-                        runner=signed_proof.run_proof,
-                        engine_factory=build,
+                await asyncio.wait_for(ready_work.wait(), HANG_S)
+                guild = bot.get_guild(GUILD)
+                assert guild is not None and guild.chunked, (
+                    "the SDK received the actual member list"
+                )
+                if steps is not None:
+                    assert observer.gateway_state.connected, (
+                        "ready belongs to the actual SDK socket"
                     )
-                    daemon.start()
-                    async with asyncio.timeout(HANG_S):
-                        await ready.wait()
-                    assert steps is not None
-                    await steps.idle()
+                    if mode != "starting":
+                        await asyncio.wait_for(ready.wait(), HANG_S)
+                        await steps.idle()
                 before_heartbeat = len(owner_sql)
                 heartbeat.set()
                 async with asyncio.timeout(HANG_S):
@@ -725,7 +746,23 @@ async def run_case(
                 await sync.settle()
                 operation = None
                 initial = None
-                if daemon is not None:
+                if mode == "starting":
+                    assert publications == [(1, True)] and started_publications == [None], (
+                        "ordinary publication commits without a ticket while runner entry is held"
+                    )
+                    assert not runner_released.is_set(), (
+                        "ordinary publication did not wait for service"
+                    )
+                    runner_released.set()
+                    await asyncio.wait_for(ready.wait(), HANG_S)
+                    await steps.idle()
+                    assert await evidence() is None, "running service cannot allocate a past scan"
+                    operation = "replacement scan"
+                    assert await sync.reconcile(guild), "a fresh scripted scan can publish"
+                    await sync.settle()
+                    operation = None
+                    initial = await confirmation(generation=2)
+                elif daemon is not None:
                     initial = await confirmation()
                     assert initial.scan_started_at == initial.confirmed_at == started, (
                         "pre-read scan and first grant use controlled primary time"
@@ -734,13 +771,11 @@ async def run_case(
                         "independent connection sees the real grant"
                     )
                     assert steps is not None
-                    observer.clock.now = 3.0
-                    observer._emit_report()
+                    signed_tick(3.0)
                     await steps.tick()
                     await steps.idle()
                     await primary.set(started + timedelta(seconds=5))
-                    observer.clock.now = 5.0
-                    observer._emit_report()
+                    signed_tick(5.0)
                     await steps.tick()
                     renewed = await confirmation(initial.confirmed_at)
                     assert (
@@ -758,20 +793,18 @@ async def run_case(
                     freeze.set()
                     if mode in RENEWAL:
                         # The next renewal of the acknowledged proof freezes.
-                        observer.clock.now = 8.0
-                        observer._emit_report()
+                        signed_tick(8.0)
                         await steps.tick()
                         await steps.idle()
-                        assert observer.inbox.worker_at == 8.0
+                        assert daemon.inbox.worker_at == 8.0
                         await primary.set(started + timedelta(seconds=10))
-                        observer.clock.now = 10.0
-                        observer._emit_report()
+                        signed_tick(10.0)
 
-                if mode in REPLACEMENT:
+                if mode in REPLACEMENT and mode != "starting":
                     operation = "replacement scan"
                     assert await sync.reconcile(guild), "a replacement scan publishes"
                     await sync.settle()
-                if mode in RENEWAL | REPLACEMENT - DISCARD:
+                if mode in RENEWAL | (REPLACEMENT - DISCARD - {"starting"}):
                     async with asyncio.timeout(HANG_S):
                         await entered.wait()
 
@@ -788,21 +821,15 @@ async def run_case(
                 await sync.settle()
                 operation = "message while stalled"
                 w.script.add(Turn("Here is the first result."))
+                before_turn = perf_counter()
                 posts.append(await d.message(socket, 5001, "find the first result"))
+                timing["first_turn_s"] = perf_counter() - before_turn
                 await sync.settle()
                 if mode in ("fatal", "permanent"):
-                    assert observer.inbox.lost, "the bounded inbox refused the stalled backlog"
+                    assert daemon.inbox.lost, "the bounded inbox refused the stalled backlog"
                 operation = "member replacement"
-                observer.mirror_started(d.tenant_id)
-                async with sessions.begin() as session:
-                    await replace_members(
-                        session,
-                        tenant_id=d.tenant_id,
-                        members=member_states(guild, guild.members),
-                        workspace_name="example",
-                        now=started,
-                    )
-                observer.mirror_finished(d.tenant_id, ok=True, is_reload=True)
+                await bot._member_sync.reload(guild)
+                await sync.settle()
 
                 operation = "repair while stalled"
                 assert await sync.reconcile(guild), (
@@ -810,10 +837,9 @@ async def run_case(
                 )
                 await sync.settle()
                 operation = None
-                if daemon is not None:
+                if daemon is not None and mode != "starting":
                     await primary.set(started + timedelta(seconds=30))
-                    observer.clock.now = 30.0
-                    observer._emit_report()
+                    signed_tick(30.0)
                     held = await evidence()
                     assert held is not None and initial is not None
                     if mode in REPLACEMENT and held.confirmed_at is None:
@@ -852,7 +878,9 @@ async def run_case(
 
                 operation = "message after failure"
                 w.script.add(Turn("Here is the second result."))
+                before_turn = perf_counter()
                 posts.append(await d.message(socket, 5002, "find the second result"))
+                timing["second_turn_s"] = perf_counter() - before_turn
                 await sync.settle()
                 if mode in RECOVERABLE:
                     assert steps is not None
@@ -874,16 +902,41 @@ async def run_case(
                 assert not bot.errors, "gateway handlers completed without errors"
                 w.network.assert_clean()
                 operation = "shutdown"
-                observer.stop()
-                if daemon is not None:
-                    daemon.stop()
                 async with asyncio.timeout(HANG_S):
                     await bot._drain_and_close()
                 assert transport.closed, "the SDK transport closed cleanly"
                 leave_stalled = mode == "permanent"
                 operation = None
-                summary["publications"] = publications
 
+            before_install = perf_counter()
+            await d.install()
+            installed_guild = bot.get_guild(GUILD)
+            assert installed_guild is not None
+            async with sessions.begin() as session:
+                policy = await load_access_policy(session, tenant_id=d.tenant_id)
+                await set_access_policy(
+                    session,
+                    tenant_id=d.tenant_id,
+                    policy=policy.model_copy(update={"internal_role_ids": (ROLE,)}),
+                )
+                await set_feature_value(
+                    session,
+                    tenant_id=d.tenant_id,
+                    target=FeatureTarget("workspace"),
+                    key="spaces",
+                    value="on",
+                    set_by=None,
+                    surface="chat",
+                )
+                await replace_members(
+                    session,
+                    tenant_id=d.tenant_id,
+                    members=member_states(installed_guild, installed_guild.members),
+                    workspace_name="example",
+                    now=sync._clock(),
+                )
+            bot.fixture_tenant = d.tenant_id
+            timing["world_installation_s"] = perf_counter() - before_install
             summary = {}
             monkeypatch.setattr(bot, "start", offline_start)
             try:
@@ -891,19 +944,67 @@ async def run_case(
                     await start_when_leased(
                         bot, "example", stop=asyncio.Event(), started=asyncio.Event()
                     )
-            finally:
-                observer.stop()
                 if daemon is not None:
-                    daemon.stop()
-                    if not leave_stalled:
+                    assert observer.stopped and observer._timer is None, (
+                        "ordinary shutdown acknowledged release and requested signed stop"
+                    )
+                main_succeeded = True
+            finally:
+                if ready_task is not None:
+                    ready_task.cancel()
+                    await asyncio.gather(ready_task, return_exceptions=True)
+                renewal = bot._audience_renewal
+                if renewal is not None:
+                    renewal.cancel()
+                    await asyncio.gather(renewal, return_exceptions=True)
+                if daemon is not None:
+                    if not main_succeeded:
+                        observer.stop()
+                    if not leave_stalled or not main_succeeded:
+                        runner_released.set()
                         resume.set()
+                        steps.wake()
                         await wait_thread(daemon)
 
             async with db_nullpool_engine.connect() as control:
                 release = await control.scalar(
                     text("SELECT released_at FROM discord_gateway_lease WHERE id=1")
                 )
-            assert release is not None, "the real lease is released after transport close"
+            assert release is not None and not lease.held, (
+                "the real lease is released after transport close"
+            )
+            async with sessions() as session:
+                ordinary_rows = {}
+                for name, query in (
+                    (
+                        "state",
+                        "SELECT generation, complete FROM discord_audience_state WHERE tenant_id=:tenant",
+                    ),
+                    (
+                        "rooms",
+                        """SELECT channel_id, parent_id, contained, narrow, team_by_mark, public_thread, generation
+                                FROM discord_channel_audience WHERE tenant_id=:tenant ORDER BY channel_id""",
+                    ),
+                    (
+                        "members",
+                        """SELECT platform_user_id, is_admin, role_ids FROM workspace_members
+                                  WHERE tenant_id=:tenant ORDER BY platform_user_id""",
+                    ),
+                    (
+                        "member_list",
+                        "SELECT workspace_name FROM workspace_member_syncs WHERE tenant_id=:tenant",
+                    ),
+                ):
+                    rows = await session.execute(text(query), {"tenant": d.tenant_id})
+                    ordinary_rows[name] = [tuple(row) for row in rows]
+                raw = await raw_facts_in(session, d.tenant_id)
+                assert raw is not None, "the real raw rows are independently readable"
+                ordinary_rows["raw"] = [
+                    raw.generation,
+                    raw.complete,
+                    raw.state_generation,
+                    asdict(raw.facts),
+                ]
             if mode == "permanent":
                 assert daemon is not None and not daemon.exited, (
                     "shutdown leaves the blocked daemon behind"
@@ -914,14 +1015,19 @@ async def run_case(
                 {
                     "mode": mode,
                     "ordinary": dict(ordinary),
+                    "publications": publications,
+                    "rows": ordinary_rows,
+                    "release": [transport.close_code, lease.held, release is not None],
                     "owner_sql": owner_sql,
                     "http": [(r.method, r.path, r.query) for r in d.api.seen],
                     "answers": posts,
                     "peak": peak,
                     "signed_statements": len(signed_sql),
+                    "timing": timing,
                 }
             )
     finally:
+        await reader_engine.dispose()
         for target, name, listener in listeners:
             event.remove(target, name, listener)
     return json.loads(json.dumps(summary, sort_keys=True))

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from contextlib import suppress
 from dataclasses import replace
 from decimal import Decimal
 from functools import partial
@@ -2353,6 +2352,8 @@ class TestGuildInstallLifecycle:
         import asyncio
 
         from daimon.adapters.discord import bot as bot_module
+        from daimon.adapters.discord.signed_gateway import SignedGateway
+        from daimon.adapters.discord.signed_worker import WorkerConfig
         from daimon.core.defaults.provisioning import provision_tenant
         from daimon.core.ma_identity import derive_tenant_uuid
         from daimon.core.stores.tenants import get_tenant, set_provision_status
@@ -2361,14 +2362,34 @@ class TestGuildInstallLifecycle:
         guild = MagicMock(spec=discord.Guild)
         guild.id = guild_id
         guild.name = "Rejoined Guild"
+        guild.unavailable = False
         runtime = _make_runtime(db_session_factory)
         runtime.settings.billing = BillingSettings(signup_credit=Decimal("0"))
+        signed = SignedGateway(WorkerConfig("", (), False, runtime.owner_key))
+        runtime = replace(runtime, signed_observer=signed)
         bot = make_bot(runtime)
+        await bot._async_setup_hook()
         await provision_tenant(db_session_factory, platform="discord", workspace_id=str(guild_id))
 
         remove_entered = asyncio.Event()
         release_remove = asyncio.Event()
         join_unarchived = asyncio.Event()
+        join_waiting = asyncio.Event()
+
+        class ObservedLock(asyncio.Lock):
+            async def acquire(self) -> bool:
+                if self.locked():
+                    join_waiting.set()
+                return await super().acquire()
+
+        bot._guild_lifecycle_locks[guild_id] = ObservedLock()
+        tasks = []
+        schedule_event = bot._schedule_event
+
+        def capture(*args, **kwargs):
+            task = schedule_event(*args, **kwargs)
+            tasks.append(task)
+            return task
 
         async def delayed_status(
             session_factory: async_sessionmaker[AsyncSession],
@@ -2400,22 +2421,23 @@ class TestGuildInstallLifecycle:
             patch.object(bot, "_post_to_guild", new_callable=AsyncMock),
             patch.object(bot, "_seed_tenant_defaults", new_callable=AsyncMock),
             patch.object(bot.tree, "sync", new_callable=AsyncMock),
+            patch.object(bot, "_schedule_event", capture),
         ):
             # discord.py removes the old guild from its cache before dispatching
             # guild_remove, so the old callback enters its archive write now.
-            remove_task = asyncio.create_task(bot.on_guild_remove(guild))
-            await remove_entered.wait()
-
-            # parse_guild_create adds the rejoined guild before dispatching join.
-            bot._connection._guilds[guild_id] = guild  # pyright: ignore[reportPrivateUsage]
-            join_task = asyncio.create_task(bot.on_guild_join(guild))
-            # Let an unguarded join finish its unarchive write while the older
-            # remove write is still paused. With the lifecycle lock, join waits
-            # until remove is released, so the bounded wait expires instead.
-            with suppress(TimeoutError):
-                await asyncio.wait_for(join_unarchived.wait(), timeout=2.0)
-            release_remove.set()
-            await asyncio.gather(remove_task, join_task)
+            bot.dispatch("guild_remove", guild)
+            try:
+                await asyncio.wait_for(remove_entered.wait(), 5)
+                assert signed.gateway_state.allowed_available == frozenset()
+                # The SDK caches the returning guild before dispatching its join.
+                bot._connection._guilds[guild_id] = guild  # pyright: ignore[reportPrivateUsage]
+                bot.dispatch("guild_join", guild)
+                assert signed.gateway_state.allowed_available == {guild_id}
+                await asyncio.wait_for(join_waiting.wait(), 5)
+                assert not join_unarchived.is_set(), "the rejoin waits while the old write is held"
+            finally:
+                release_remove.set()
+                await asyncio.wait_for(asyncio.gather(*tasks), 5)
             for task in tuple(bot._bg_tasks):  # pyright: ignore[reportPrivateUsage]
                 await task
 
@@ -2425,6 +2447,7 @@ class TestGuildInstallLifecycle:
         assert tenant is not None and tenant.archived_at is None, (
             "a completed rejoin must remain live after an earlier remove callback"
         )
+        assert signed.gateway_state.allowed_available == {guild_id}
 
     async def test_on_ready_revives_archived_known_guild_without_welcome_or_credit(
         self,

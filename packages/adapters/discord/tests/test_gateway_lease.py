@@ -8,27 +8,32 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from secrets import randbits
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import discord
 import pytest
+from daimon.adapters.discord import runtime as runtime_module
 from daimon.adapters.discord.__main__ import connect_gateway, start_when_leased
 from daimon.adapters.discord.runtime import DiscordRuntime, hold_worker_owner
 from daimon.adapters.discord.signed_gateway import SignedGateway
 from daimon.adapters.discord.signed_worker import WorkerConfig
 from daimon.core.config import McpSettings
+from daimon.core.stores import discord_gateway_lease
 from daimon.core.stores.discord_gateway_lease import GatewayLease
 from daimon.core.stores.worker_ownership import OWNER_LOSS_GRACE_S
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.db import wipe_schema
 from daimon.testing.discord_builders import discord_runtime
 from discord.ext import commands
+from discord.gateway import DiscordWebSocket, KeepAliveHandler
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker
 
 from .harness import make_bot
-from .signed_support import Clock, drain
+from .signed_support import Clock, controlled_waits, drain
 
 
 @pytest.fixture
@@ -36,6 +41,18 @@ async def lock_key(db_clean: None, db_engine: AsyncEngine, db_schema: str) -> As
     """Advisory locks are database-wide, even with separate xdist schemas."""
     yield randbits(30)
     await wipe_schema(db_engine, db_schema)
+
+
+@pytest.fixture
+def lease_poll(monkeypatch):
+    wait = controlled_waits(monkeypatch, discord_gateway_lease)
+    clock = Clock()
+    monkeypatch.setattr(discord_gateway_lease, "time", SimpleNamespace(monotonic=clock))
+
+    async def next_poll():
+        return await wait(discord_gateway_lease.GATEWAY_POLL_INTERVAL_S)
+
+    return next_poll, clock
 
 
 @asynccontextmanager
@@ -75,11 +92,11 @@ async def _lock_granted(engine: AsyncEngine, lock_key: int) -> bool:
 
 
 async def test_first_process_takes_the_lease_immediately(
-    db_nullpool_engine: AsyncEngine, lock_key: int
+    db_nullpool_engine: AsyncEngine, lock_key: int, lease_poll
 ) -> None:
     async with _process(db_nullpool_engine, lock_key) as (lease, _):
         waited_ms = await asyncio.wait_for(lease.acquire(asyncio.Event()), timeout=3)
-        assert waited_ms < 1000
+        assert waited_ms == 0, "the uncontended acquisition needs no poll"
         assert lease.held
         row = await _row(db_nullpool_engine)
         assert row.holder_owner_key == lease.owner_key
@@ -92,33 +109,37 @@ async def test_first_process_takes_the_lease_immediately(
 
 
 async def test_second_process_waits_for_a_clean_release_then_goes_at_once(
-    db_nullpool_engine: AsyncEngine, lock_key: int
+    db_nullpool_engine: AsyncEngine, lock_key: int, lease_poll
 ) -> None:
+    next_poll, clock = lease_poll
     async with (
         _process(db_nullpool_engine, lock_key) as (old, _),
         _process(db_nullpool_engine, lock_key) as (new, _),
     ):
         await old.acquire(asyncio.Event())
         waiter = asyncio.create_task(new.acquire(asyncio.Event()))
-        await asyncio.sleep(0.6)
+        poll = await next_poll()
         assert not waiter.done(), "the standby must not connect while the old holder holds"
         assert not new.held
 
         await old.release()
+        clock.now = 0.125
+        poll.set()
 
         # The old process's owner connection is still alive: a clean release
         # must not make the successor wait out its liveness.
         waited_ms = await asyncio.wait_for(waiter, timeout=2)
-        assert waited_ms >= 500
+        assert waited_ms == 125, "one controlled pause elapsed before acquisition"
         assert new.held
         assert (await _row(db_nullpool_engine)).holder_owner_key == new.owner_key
         await new.release()
 
 
 async def test_unclean_holder_loss_makes_the_successor_wait_for_liveness_to_expire(
-    db_nullpool_engine: AsyncEngine, lock_key: int
+    db_nullpool_engine: AsyncEngine, lock_key: int, lease_poll
 ) -> None:
     dead_key = randbits(30)
+    next_poll, _ = lease_poll
     factory = async_sessionmaker(db_nullpool_engine)
     async with factory() as session:
         # The previous holder's connection died (its lock is gone) without a
@@ -138,7 +159,7 @@ async def test_unclean_holder_loss_makes_the_successor_wait_for_liveness_to_expi
     try:
         async with _process(db_nullpool_engine, lock_key) as (new, _):
             waiter = asyncio.create_task(new.acquire(asyncio.Event()))
-            await asyncio.sleep(0.8)
+            poll = await next_poll()
             assert not waiter.done(), "the lock is free but the old holder may still be connected"
             assert (await _row(db_nullpool_engine)).holder_owner_key == dead_key
 
@@ -150,6 +171,7 @@ async def test_unclean_holder_loss_makes_the_successor_wait_for_liveness_to_expi
                     {"key": dead_key, "age": OWNER_LOSS_GRACE_S + 1},
                 )
                 await session.commit()
+            poll.set()
             await asyncio.wait_for(waiter, timeout=3)
             assert new.held
             assert (await _row(db_nullpool_engine)).holder_owner_key == new.owner_key
@@ -163,9 +185,10 @@ async def test_unclean_holder_loss_makes_the_successor_wait_for_liveness_to_expi
 
 
 async def test_cancelled_wait_leaves_the_lease_alone(
-    db_nullpool_engine: AsyncEngine, lock_key: int
+    db_nullpool_engine: AsyncEngine, lock_key: int, lease_poll
 ) -> None:
     dead_key = randbits(30)
+    next_poll, _ = lease_poll
     factory = async_sessionmaker(db_nullpool_engine)
     async with factory() as session:
         await session.execute(
@@ -183,7 +206,7 @@ async def test_cancelled_wait_leaves_the_lease_alone(
     try:
         async with _process(db_nullpool_engine, lock_key) as (new, _):
             waiter = asyncio.create_task(new.acquire(asyncio.Event()))
-            await asyncio.sleep(0.6)
+            await next_poll()
             assert await _lock_granted(db_nullpool_engine, lock_key)
             waiter.cancel()
             await asyncio.gather(waiter, return_exceptions=True)
@@ -208,28 +231,24 @@ async def _kill_owner_backend(engine: AsyncEngine, owner_key: int) -> None:
             {"key": owner_key},
         )
         assert pid is not None
-        await session.scalar(text("SELECT pg_terminate_backend(:pid)"), {"pid": pid})
+        assert await session.scalar(
+            text("SELECT pg_terminate_backend(:pid, 2000)"), {"pid": pid}
+        ), "the actual owner backend has shut down"
         await session.commit()
-        # Termination signals the backend before shutdown releases its locks.
-        # Synchronize with that shutdown, not with a retry of the thief's take.
-        async with asyncio.timeout(3):
-            while await session.scalar(
-                text("""SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = :pid)
-                     OR EXISTS (SELECT 1 FROM pg_locks WHERE pid = :pid)"""),
-                {"pid": pid},
-            ):
-                # A new transaction refreshes PostgreSQL's activity snapshot.
-                await session.commit()
-                await asyncio.sleep(0.01)
+        assert not await session.scalar(
+            text("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = :pid)"), {"pid": pid}
+        ), "the old backend released its locks"
 
 
 async def test_holder_keeps_the_lease_across_a_brief_connection_loss(
-    db_nullpool_engine: AsyncEngine, lock_key: int
+    db_nullpool_engine: AsyncEngine, lock_key: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async with _process(db_nullpool_engine, lock_key, probe_interval_s=0.2) as (lease, lost):
+    wait = controlled_waits(monkeypatch, runtime_module)
+    async with _process(db_nullpool_engine, lock_key, probe_interval_s=0) as (lease, lost):
         await lease.acquire(asyncio.Event())
         await _kill_owner_backend(db_nullpool_engine, lease.owner_key)
-        await asyncio.sleep(1.5)
+        (await wait(0)).set()
+        await wait(0)
         assert not lost.is_set()
         assert await _lock_granted(db_nullpool_engine, lock_key)
         await lease.release()
@@ -239,6 +258,7 @@ async def test_lease_taken_during_a_connection_loss_fails_the_old_holder_stop(
     db_nullpool_engine: AsyncEngine, lock_key: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     thief_acquired = asyncio.Event()
+    wait = controlled_waits(monkeypatch, runtime_module)
     original_confirm = GatewayLease.confirm_after_reconnect
 
     async def confirm_after_thief(lease: GatewayLease, connection: AsyncConnection) -> bool:
@@ -247,13 +267,14 @@ async def test_lease_taken_during_a_connection_loss_fails_the_old_holder_stop(
         return await original_confirm(lease, connection)
 
     monkeypatch.setattr(GatewayLease, "confirm_after_reconnect", confirm_after_thief)
-    async with _process(db_nullpool_engine, lock_key, probe_interval_s=0.3) as (lease, lost):
+    async with _process(db_nullpool_engine, lock_key, probe_interval_s=0) as (lease, lost):
         await lease.acquire(asyncio.Event())
         await _kill_owner_backend(db_nullpool_engine, lease.owner_key)
         async with db_nullpool_engine.connect() as thief:
             assert await thief.scalar(text("SELECT pg_try_advisory_lock(:key)"), {"key": lock_key})
             await thief.commit()
             thief_acquired.set()
+            (await wait(0)).set()
             await asyncio.wait_for(lost.wait(), timeout=5)
 
 
@@ -296,8 +317,8 @@ def _runtime(lease: GatewayLease) -> DiscordRuntime:
     )
 
 
-@pytest.mark.parametrize("with_lease", [False, True])
-async def test_no_lease_never_launches_signed_worker(monkeypatch, with_lease):
+@pytest.mark.parametrize("prefix", ["no_lease", "verified", "restored", "unverified", "lost"])
+async def test_no_lease_never_launches_signed_worker(monkeypatch, prefix):
     from daimon.adapters.discord import signed_gateway
 
     events = []
@@ -312,11 +333,41 @@ async def test_no_lease_never_launches_signed_worker(monkeypatch, with_lease):
     runtime = _runtime(lease)
     handle = SignedGateway(WorkerConfig("", (), False, runtime.owner_key), clock=Clock())
     handle.ownership_restored()
+    if prefix in {"restored", "unverified"}:
+        handle.ownership_probe_failed()
+        handle.ownership_discarding()
+    if prefix == "restored":
+        handle.ownership_restored()
+    if prefix == "lost":
+        handle._record_loss()
+    initial_notice = {"no_lease": 2, "verified": 2, "restored": 5, "unverified": 4, "lost": 3}
+    with_lease = prefix != "no_lease"
+    launches = prefix in {"verified", "restored", "unverified"}
     runtime = dataclasses.replace(
         runtime, gateway_lease=lease if with_lease else None, signed_observer=handle
     )
     bot = make_bot(runtime)
     started = asyncio.Event()
+    inbox_type = signed_gateway.SignedInbox
+    arm_timer = handle._arm_timer
+
+    def make_inbox(**kwargs):
+        inbox = inbox_type(**kwargs)
+        offer = inbox.offer
+
+        def accepted_offer(notice):
+            accepted = offer(notice)
+            if notice.kind == "report" and not started.is_set():
+                assert accepted, "the report is actually in the production inbox"
+                events.append((notice.kind, notice.n))
+            return accepted
+
+        inbox.offer = accepted_offer
+        return inbox
+
+    def arm():
+        events.append("timer")
+        arm_timer()
 
     class Worker:
         started = failed = exited = False
@@ -324,7 +375,12 @@ async def test_no_lease_never_launches_signed_worker(monkeypatch, with_lease):
         def __init__(self, _config, inbox, *, runner):
             self.inbox = inbox
             (report,) = drain(inbox)
-            events.append((report.kind, report.n))
+            assert report.payload.verified_owner_key == (
+                None if prefix == "unverified" else runtime.owner_key
+            ), "the first accepted report preserves the last observed verification"
+            assert report.payload.at == 0.0, "the initial zero clock sample is valid"
+            assert not report.payload.gateway.connected, "the first report precedes the socket"
+            assert handle._timer is not None, "worker construction follows timer installation"
 
         def start(self):
             self.started = self.inbox.started = True
@@ -339,20 +395,22 @@ async def test_no_lease_never_launches_signed_worker(monkeypatch, with_lease):
     async def connect(_token):
         assert started.is_set(), "ordinary startup owns the started event"
         assert start.call_count == int(with_lease), "only a held lease starts signed service"
-        if with_lease:
+        if launches:
             assert handle._inbox is not None and handle._inbox.started
-            assert events == ["acquired", ("report", 2), "launch"]
+            assert events == ["acquired", ("report", initial_notice[prefix]), "timer", "launch"]
         else:
-            assert handle._inbox is None and handle._worker is None
+            assert handle._inbox is None and handle._worker is None and handle._timer is None
+        if prefix == "lost":
+            assert handle.lost_through == 2, "startup preserves the rejected prefix"
         events.append("connect")
 
     monkeypatch.setattr(signed_gateway, "SignedWorker", Worker)
+    monkeypatch.setattr(signed_gateway, "SignedInbox", make_inbox)
+    monkeypatch.setattr(handle, "_arm_timer", arm)
     monkeypatch.setattr(bot, "start", connect)
     try:
         await start_when_leased(bot, "token", stop=asyncio.Event(), started=started)
-        assert events == (
-            ["acquired", ("report", 2), "launch", "connect"] if with_lease else ["connect"]
-        )
+        assert events[-1] == "connect", "ordinary startup proceeds for every prefix"
     finally:
         handle.stop()
 
@@ -389,6 +447,8 @@ async def test_release_failure_does_not_stop_observation(monkeypatch, outcome, w
     handle = SignedGateway(WorkerConfig("", (), False, runtime.owner_key), clock=Clock())
     handle.ownership_restored()
     bot = make_bot(dataclasses.replace(runtime, signed_observer=handle))
+    closing, closed = asyncio.Event(), asyncio.Event()
+    releasing, released = asyncio.Event(), asyncio.Event()
 
     async def acquire(_lost):
         lease.held = True
@@ -402,9 +462,13 @@ async def test_release_failure_does_not_stop_observation(monkeypatch, outcome, w
 
     async def close():
         events.append(("close", handle._retired()))
+        closing.set()
+        await closed.wait()
 
     async def release():
         events.append(("release", handle.stopped))
+        releasing.set()
+        await released.wait()
         if outcome == "released":
             lease.held = False
         elif outcome == "error":
@@ -417,12 +481,25 @@ async def test_release_failure_does_not_stop_observation(monkeypatch, outcome, w
     monkeypatch.setattr(bot, "start", connect)
     monkeypatch.setattr(bot, "is_closed", lambda: True)
     monkeypatch.setattr(bot, "close", close)
+    task = asyncio.create_task(
+        start_when_leased(bot, "token", stop=asyncio.Event(), started=asyncio.Event())
+    )
     try:
+        await asyncio.wait_for(closing.wait(), 5)
+        assert handle._retired() and not handle.stopped and not releasing.is_set(), (
+            "retirement precedes close acknowledgement and release"
+        )
+        closed.set()
+        await asyncio.wait_for(releasing.wait(), 5)
+        assert handle._inbox is not None and not handle._inbox.stopped and lease.held, (
+            "the runner stays live until the release is acknowledged"
+        )
+        released.set()
         if outcome in {"error", "cancelled"}:
             with pytest.raises(RuntimeError if outcome == "error" else asyncio.CancelledError):
-                await start_when_leased(bot, "token", stop=asyncio.Event(), started=asyncio.Event())
+                await asyncio.wait_for(task, 5)
         else:
-            await start_when_leased(bot, "token", stop=asyncio.Event(), started=asyncio.Event())
+            await asyncio.wait_for(task, 5)
         assert events[-3 if outcome == "released" else -2] == ("close", True), (
             "retirement precedes ordinary close confirmation"
         )
@@ -430,6 +507,11 @@ async def test_release_failure_does_not_stop_observation(monkeypatch, outcome, w
         assert handle._inbox.stopped is (outcome == "released"), "only acknowledged release stops"
         assert events[-1] == ("stop" if outcome == "released" else ("release", False))
     finally:
+        closed.set()
+        released.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         handle.stop()
 
 
@@ -563,10 +645,11 @@ def test_runtime_fields_include_the_lease() -> None:
 
 
 async def test_empty_lease_row_waits_for_an_unrecorded_live_owner(
-    db_nullpool_engine: AsyncEngine, lock_key: int
+    db_nullpool_engine: AsyncEngine, lock_key: int, lease_poll
 ) -> None:
     """A process from before the lease is connected without ever recording itself."""
     legacy_key = randbits(30)
+    next_poll, _ = lease_poll
     factory = async_sessionmaker(db_nullpool_engine)
     async with factory() as session:
         await session.execute(
@@ -580,7 +663,7 @@ async def test_empty_lease_row_waits_for_an_unrecorded_live_owner(
     try:
         async with _process(db_nullpool_engine, lock_key) as (new, _):
             waiter = asyncio.create_task(new.acquire(asyncio.Event()))
-            await asyncio.sleep(0.8)
+            poll = await next_poll()
             assert not waiter.done(), "the legacy process is still connected"
             async with factory() as session:  # it exits gracefully: its row goes
                 await session.execute(
@@ -588,6 +671,7 @@ async def test_empty_lease_row_waits_for_an_unrecorded_live_owner(
                     {"key": legacy_key},
                 )
                 await session.commit()
+            poll.set()
             await asyncio.wait_for(waiter, timeout=3)
             assert new.held
     finally:
@@ -600,10 +684,11 @@ async def test_empty_lease_row_waits_for_an_unrecorded_live_owner(
 
 
 async def test_recorded_lease_still_waits_for_a_live_pre_lease_owner(
-    db_nullpool_engine: AsyncEngine, lock_key: int
+    db_nullpool_engine: AsyncEngine, lock_key: int, lease_poll
 ) -> None:
     """After a rollback to pre-lease code, a cleanly released row is left behind."""
     legacy_key = randbits(30)
+    next_poll, _ = lease_poll
     factory = async_sessionmaker(db_nullpool_engine)
     async with factory() as session:
         await session.execute(
@@ -623,7 +708,7 @@ async def test_recorded_lease_still_waits_for_a_live_pre_lease_owner(
     try:
         async with _process(db_nullpool_engine, lock_key) as (new, _):
             waiter = asyncio.create_task(new.acquire(asyncio.Event()))
-            await asyncio.sleep(0.8)
+            await next_poll()
             assert not waiter.done(), "the rolled-back process is still connected"
             waiter.cancel()
             await asyncio.gather(waiter, return_exceptions=True)
@@ -654,20 +739,21 @@ async def test_own_unreleased_row_is_retaken_at_once(
 
 
 async def test_leaving_the_runtime_without_release_frees_the_successor_at_once(
-    db_nullpool_engine: AsyncEngine, lock_key: int
+    db_nullpool_engine: AsyncEngine, lock_key: int, lease_poll
 ) -> None:
     """bot.start raising or any runtime exit: the heartbeat row goes, so no liveness wait."""
     async with _process(db_nullpool_engine, lock_key) as (old, _):
         await old.acquire(asyncio.Event())
     async with _process(db_nullpool_engine, lock_key) as (new, _):
         waited_ms = await asyncio.wait_for(new.acquire(asyncio.Event()), timeout=2)
-        assert waited_ms < 1000
+        assert waited_ms == 0, "the uncontended acquisition needs no poll"
 
 
 async def test_taking_the_lease_overwrites_an_earlier_holders_clean_release(
-    db_nullpool_engine: AsyncEngine, lock_key: int
+    db_nullpool_engine: AsyncEngine, lock_key: int, lease_poll
 ) -> None:
     """A stale released_at must not let a third process connect beside the holder."""
+    next_poll, _ = lease_poll
     factory = async_sessionmaker(db_nullpool_engine)
     async with factory() as session:
         await session.execute(
@@ -690,7 +776,7 @@ async def test_taking_the_lease_overwrites_an_earlier_holders_clean_release(
         # The first holder's connection dies uncleanly; it may still be on Discord.
         await _kill_owner_backend(db_nullpool_engine, first.owner_key)
         waiter = asyncio.create_task(third.acquire(asyncio.Event()))
-        await asyncio.sleep(0.8)
+        await next_poll()
         assert not waiter.done()
         waiter.cancel()
         await asyncio.gather(waiter, return_exceptions=True)
@@ -768,8 +854,21 @@ async def test_the_members_intent_swap_reaches_a_real_bots_intents() -> None:
     bot.connect.assert_awaited_once()
 
 
+@pytest.mark.parametrize(
+    "fail_at,cancelled",
+    [
+        (None, False),
+        ("clear", False),
+        ("clear", True),
+        ("unknown", False),
+        ("unknown", True),
+        ("exit", False),
+        ("exit", True),
+        ("assign", False),
+    ],
+)
 async def test_production_intent_fallback_keeps_replacement_through_commit(
-    monkeypatch, worker_events
+    monkeypatch, worker_events, fail_at, cancelled
 ):
     from daimon.adapters.discord import __main__ as entry
 
@@ -779,12 +878,21 @@ async def test_production_intent_fallback_keeps_replacement_through_commit(
     handle = SignedGateway(WorkerConfig("", (), False, runtime.owner_key), clock=Clock())
     handle.ownership_restored()
     bot = make_bot(dataclasses.replace(runtime, signed_observer=handle))
+    await bot._async_setup_hook()
     bot._connection._intents.members = True
     original = bot._connection._intents
     session = MagicMock()
     writing, written = asyncio.Event(), asyncio.Event()
     committing, committed = asyncio.Event(), asyncio.Event()
     observations = []
+    failure = (
+        asyncio.CancelledError("fallback cancelled") if cancelled else OSError("fallback failed")
+    )
+    frame = '{"op":10,"d":{"heartbeat_interval":45000}}'
+
+    def fail(step):
+        if fail_at == step:
+            raise failure
 
     def observe():
         observations.append(
@@ -804,20 +912,46 @@ async def test_production_intent_fallback_keeps_replacement_through_commit(
         observe()
         committing.set()
         await committed.wait()
+        fail("exit")
 
     async def clear(actual, *, platform):
         assert actual is session and platform == "discord"
         observe()
         writing.set()
         await written.wait()
+        fail("clear")
 
     async def unknown(actual, *, now):
         assert actual is session and now.tzinfo is not None
         observe()
+        fail("unknown")
+
+    class Transport:
+        async def receive(self, *, timeout):
+            return aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, frame, "")
+
+        async def send_str(self, _message):
+            pass
+
+    async def open_socket(_url):
+        return Transport()
+
+    original_setattr = type(bot._connection).__setattr__
+
+    def assign(state, name, value):
+        if state is bot._connection and name == "_intents":
+            observe()
+            fail("assign")
+        original_setattr(state, name, value)
 
     async def reconnect():
         observe()
         worker_events.append("fallback")
+        lost = handle.lost_through
+        sock = await DiscordWebSocket.from_client(bot)
+        bot.ws = sock
+        receipt.assert_called_once_with(frame)
+        assert handle.lost_through == lost, "the fallback HELLO crossed the discard sink"
 
     monkeypatch.setattr(bot.runtime.sessionmaker, "begin", transaction)
     monkeypatch.setattr(entry.members_store, "clear_platform_lists", clear)
@@ -826,6 +960,12 @@ async def test_production_intent_fallback_keeps_replacement_through_commit(
         bot, "start", AsyncMock(side_effect=discord.PrivilegedIntentsRequired(None))
     )
     monkeypatch.setattr(bot, "connect", reconnect)
+    monkeypatch.setattr(bot.http, "ws_connect", open_socket)
+    monkeypatch.setattr(bot, "before_identify_hook", AsyncMock())
+    monkeypatch.setattr(KeepAliveHandler, "start", lambda self: None)
+    monkeypatch.setattr(type(bot._connection), "__setattr__", assign)
+    receipt = MagicMock(wraps=handle.frame)
+    monkeypatch.setattr(handle, "frame", receipt)
     handle.start(state=bot._signed_state)
     task = asyncio.create_task(connect_gateway(bot, "token"))
     try:
@@ -836,6 +976,13 @@ async def test_production_intent_fallback_keeps_replacement_through_commit(
         assert handle._retired() and not handle.stopped
         assert handle._inbox is not None and not handle._inbox.stopped
         written.set()
+        if fail_at in {"clear", "unknown"}:
+            with pytest.raises(type(failure)) as caught:
+                await asyncio.wait_for(task, 5)
+            assert caught.value is failure, "the failed ordinary write propagates intact"
+            assert bot._signed_replacement_intents is None and bot._connection._intents is original
+            assert handle._retired() and not handle.stopped and worker_events == []
+            return
         await asyncio.wait_for(committing.wait(), 5)
         assert bot._signed_replacement_intents is replacement
         assert bot._signed_state().members_intent is False
@@ -847,10 +994,20 @@ async def test_production_intent_fallback_keeps_replacement_through_commit(
             for ref, sampled, sdk, retired, stopped in observations
         )
         committed.set()
+        if fail_at is not None:
+            with pytest.raises(type(failure)) as caught:
+                await asyncio.wait_for(task, 5)
+            assert caught.value is failure, "transaction exit or SDK assignment propagates intact"
+            assert bot._signed_replacement_intents is None and bot._connection._intents is original
+            assert handle._retired() and not handle.stopped and worker_events == []
+            return
         await asyncio.wait_for(task, 5)
         assert bot._connection._intents is replacement
         assert observations[-1] == (None, False, False, True, True)
         assert worker_events == ["stop", "fallback"]
+        assert observations[-2] == (replacement, False, True, True, False), (
+            "the same replacement is retained through SDK assignment"
+        )
     finally:
         written.set()
         committed.set()
