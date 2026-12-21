@@ -583,7 +583,7 @@ def test_write_execution_rejects_foreign_installation(settings, execution, token
 
 
 _MIXED_PROOF_VALUES = {
-    (*_PIN, "agent_id"): _NEW_UUID,
+    (*_PIN, "agent_id"): derive_agent_uuid(tenant_id=TENANT, ma_agent_id="agent-2"),
     (*_PIN, "slot", "account_id"): str(_NEW_UUID),
     (*_PIN, "slot", "thread", "thread_id"): "301",
     (*_PIN, "slot", "thread", "channel", "tenant_id"): str(_NEW_UUID),
@@ -662,6 +662,9 @@ def test_write_execution_rejects_mixed_facts(settings, execution, token, path):
         inputs = _with_proof_value(inputs, path, value)
         if path[:3] == (*_PIN, "slot"):
             inputs = _with_proof_value(inputs, (*_LEASE, *path[2:]), value)
+        elif path == (*_PIN, "agent_id"):
+            assert value != execution.pin.agent_id
+            inputs = _with_proof_value(inputs, (*_AUTHORITY, "agent_id"), value)
         _refused_proof(inputs, "changed")
 
 
@@ -900,7 +903,10 @@ def test_write_execution_rejects_malformed_facts(settings, execution, token, pat
         slot = execution.mapping.effective_config.door_mount.slots[0]
         value = (slot, slot)
     inputs = _proof_inputs(settings, execution, token)
-    inputs = _with_proof_value(inputs, _AUTHORITY, replace(token.authority, tenant_id=_NEW_UUID))
+    if path in (("credential",), _AUTHORITY, (*_AUTHORITY, "tenant_id")):
+        inputs = _with_proof_value(inputs, (*_MAPPING, "status"), "closed")
+    else:
+        inputs = _with_proof_value(inputs, (*_AUTHORITY, "tenant_id"), _NEW_UUID)
     _refused_proof(_with_proof_value(inputs, path, value), "invalid")
 
 
