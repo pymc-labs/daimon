@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -26,6 +27,7 @@ from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.state import TurnState
 from daimon.core.turn.unattended import SHELL_UNATTENDED
+from daimon.testing.coordination import wait_parked
 from daimon.testing.factories import make_account
 from daimon.testing.images import png_bytes
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -47,16 +49,19 @@ def revision(backend: str, profile: str, model: str = "gpt-6-luna") -> ConfigRev
 
 
 class Harness:
-    """A scripted provider: each turn waits for `release`, steered texts are taken while
-    `take` says so, and every request is kept."""
+    """Keep requests and signal each turn after its session and reply are ready."""
 
     def __init__(self) -> None:
         self.requests: list[DriveRequest] = []
         self.release = asyncio.Event()
-        self.started = asyncio.Event()
+        self.ready: dict[str, asyncio.Event] = {}
+        self.waiters: set[asyncio.Task[bool]] = set()
         self.take = True
         self.steered: list[str] = []
         self.outputs: SessionOutputs | None = None
+
+    def boundary(self, operation_key: str) -> asyncio.Event:
+        return self.ready.setdefault(operation_key, asyncio.Event())
 
     async def __call__(self, deps: TurnDeps, request: DriveRequest) -> TurnState:
         self.requests.append(request)
@@ -74,14 +79,19 @@ class Harness:
 
         assert reply is not None, "the runner begins a reply for each turn"
         reply.open("session-1", steer, end)
-        self.started.set()
         cancelled = asyncio.create_task(request.cancel.wait())
         released = asyncio.create_task(self.release.wait())
-        await asyncio.wait({cancelled, released}, return_when=asyncio.FIRST_COMPLETED)
-        cancelled.cancel()
-        released.cancel()
+        waiting = (cancelled, released)
+        self.waiters.update(waiting)
+        self.boundary(request.operation_key).set()
+        try:
+            await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in waiting:
+                task.cancel()
+            await asyncio.gather(*waiting, return_exceptions=True)
+            self.waiters.difference_update(waiting)
         await steering.settle(reply)
-        self.started.clear()
         await request.on_outputs(self.outputs)
         return TurnState()
 
@@ -133,6 +143,109 @@ async def world(
     return SimpleNamespace(
         account=account, current=current, deps=deps, caller=caller, debits=debits
     )
+
+
+class ChatWork:
+    """Own the processes, provider gates and heartbeat steps in one test."""
+
+    def __init__(self, world):
+        self.world = world
+        self.processes = []
+        self.harnesses = []
+        self.runners = []
+        self.beats = []
+        self.tick = asyncio.Queue()
+        self.sleeping = asyncio.Event()
+        self.heartbeat_count = 0
+
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+    def create_task(self, coro, **kwargs):
+        task = asyncio.create_task(coro, **kwargs)
+        if coro.cr_code is AgentChats._run.__code__:
+            self.runners.append(task)
+        elif coro.cr_code is AgentChats._beat.__code__:
+            self.beats.append(task)
+        return task
+
+    async def sleep(self, delay):
+        assert delay == chats.HEARTBEAT_S
+        self.heartbeat_count += 1
+        self.sleeping.set()
+        await self.tick.get()
+
+    def process(self, harness):
+        process = AgentChats(self.world.deps, drive=harness, clock=lambda: NOW)
+        self.processes.append(process)
+        self.harnesses.append(harness)
+        return process
+
+    async def ready(self, process, harness, row):
+        assert row.turn_id is not None
+        task = process._tasks.get(row.id)
+        if task is None:
+            for runner in self.runners:
+                if runner.done() and not runner.cancelled():
+                    runner.result()
+            raise AssertionError(f"turn {row.turn_id} ended before readiness")
+        await wait_parked(
+            harness.boundary(row.turn_id),
+            task,
+            f"conversation {row.id}, turn {row.turn_id}",
+        )
+        requests = [r for r in harness.requests if r.operation_key == row.turn_id]
+        assert len(requests) == 1
+        assert not requests[0].cancel.is_set()
+        assert not harness.release.is_set()
+
+    async def join(self, process):
+        await process.wait()
+        assert not process._tasks
+        for task in self.runners:
+            if task.done():
+                assert not task.cancelled(), "a chat runner was unexpectedly cancelled"
+                task.result()
+
+    async def close(self):
+        for harness in self.harnesses:
+            harness.release.set()
+        await asyncio.gather(*(process.wait() for process in reversed(self.processes)))
+        results = await asyncio.gather(*self.runners, return_exceptions=True)
+        for beat in self.beats:
+            if not beat.done():
+                beat.cancel()
+        beat_results = await asyncio.gather(*self.beats, return_exceptions=True)
+        for harness in self.harnesses:
+            assert not harness.waiters
+        for process in self.processes:
+            assert not process._tasks
+            assert not process._runners
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        for result in beat_results:
+            if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+                raise result
+
+
+@asynccontextmanager
+async def owned_chats(world, engine, monkeypatch):
+    work = ChatWork(world)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(world.deps, "sessionmaker", sessions)
+        patch.setattr(chats, "asyncio", work)
+        try:
+            yield work
+        finally:
+            await work.close()
+
+
+@pytest_asyncio.fixture
+async def turns(world, db_committing_engine, monkeypatch):
+    async with owned_chats(world, db_committing_engine, monkeypatch) as work:
+        yield work
 
 
 async def test_a_conversation_runs_its_turns_on_one_session_and_keeps_their_cost(world) -> None:
@@ -236,11 +349,11 @@ async def test_a_report_bundle_rides_with_the_turns_until_one_ends(world) -> Non
     )
 
 
-async def test_a_message_sent_meanwhile_is_steered_or_runs_next(world) -> None:
+async def test_a_message_sent_meanwhile_is_steered_or_runs_next(world, turns) -> None:
     harness = Harness()
-    agent_chats = AgentChats(world.deps, drive=harness)
+    agent_chats = turns.process(harness)
     row = await agent_chats.start(world.caller, agent_name="helper", message="first")
-    await harness.started.wait()
+    await turns.ready(agent_chats, harness, row)
     key = {"account_id": world.account.id}
     await agent_chats.continue_(row.tenant_id, row.id, **key, message="steered")
     harness.take = False
@@ -248,14 +361,16 @@ async def test_a_message_sent_meanwhile_is_steered_or_runs_next(world) -> None:
     assert harness.steered == ["steered"], "the running turn took the first"
     assert queued.status == "running" and queued.next_message is None, "held by the reply"
     harness.release.set()
-    await agent_chats.wait()
+    await turns.join(agent_chats)
     messages = [request.message for request in harness.requests]
     assert messages == ["first", "later"], "the one it never took runs next"
     done = await agent_chats.get(row.tenant_id, row.id)
     assert done is not None and done.status == "idle", "then the conversation rests"
 
 
-async def test_each_message_is_admitted_with_its_own_senders_role(world, monkeypatch) -> None:
+async def test_each_message_is_admitted_with_its_own_senders_role(
+    world, turns, monkeypatch
+) -> None:
     async def admit(deps: Any, **facts: Any) -> Admission:
         if "R1" not in facts["role_ids"]:
             raise AdmissionDenied(reason="invoker_not_allowed")
@@ -264,32 +379,41 @@ async def test_each_message_is_admitted_with_its_own_senders_role(world, monkeyp
     monkeypatch.setattr(chats, "admit", admit)
     harness = Harness()
     harness.take = False
-    agent_chats = AgentChats(world.deps, drive=harness)
+    agent_chats = turns.process(harness)
     member = replace(world.caller, role_ids=("R1",))
     row = await agent_chats.start(member, agent_name="helper", message="first")
-    await harness.started.wait()
+    await turns.ready(agent_chats, harness, row)
     key = {"account_id": world.account.id}
     await agent_chats.continue_(row.tenant_id, row.id, **key, message="later", role_ids=("R1",))
     with pytest.raises(AdmissionDenied):
         await agent_chats.continue_(row.tenant_id, row.id, **key, message="no role")
     harness.release.set()
-    await agent_chats.wait()
+    await turns.join(agent_chats)
     assert [r.message for r in harness.requests] == ["first", "later"], (
         "the queued message is admitted with the role its sender had"
     )
     assert [r.caller.role_ids for r in harness.requests] == [("R1",), ("R1",)]
 
 
-async def test_a_stop_reaches_the_turn_from_another_process(world) -> None:
+async def test_a_stop_reaches_the_turn_from_another_process(world, turns) -> None:
     harness = Harness()
-    running = AgentChats(world.deps, drive=harness, heartbeat_s=0.01)
+    running = turns.process(harness)
     row = await running.start(world.caller, agent_name="helper", message="long")
-    await harness.started.wait()
-    elsewhere = AgentChats(world.deps, drive=harness)
+    await turns.ready(running, harness, row)
+    assert len(turns.beats) == 1
+    await wait_parked(turns.sleeping, turns.beats[0], "heartbeat waiting")
+    assert turns.heartbeat_count == 1
+    elsewhere = turns.process(harness)
     assert await elsewhere.cancel(row.tenant_id, row.id), "a running turn is asked to stop"
-    await asyncio.wait_for(running.wait(), 5)
+    request = harness.requests[0]
+    assert not request.cancel.is_set(), "the other process cannot set a local event"
+    turns.tick.put_nowait(None)
+    await turns.join(running)
+    assert request.cancel.is_set()
+    assert turns.heartbeat_count == 2
+    assert not harness.release.is_set()
     done = await running.get(row.tenant_id, row.id)
-    assert done is not None and (done.status, done.error) == ("idle", None), "stopped, not failed"
+    assert done is not None and (done.status, done.error) == ("idle", None)
     assert not await elsewhere.cancel(row.tenant_id, row.id), "nothing runs any more"
 
 
@@ -298,39 +422,37 @@ async def test_a_stop_reaches_the_turn_from_another_process(world) -> None:
     [("selfhosted", "selfhosted.loop", "idle"), ("gemini", "gemini.inline_reuse", "failed")],
 )
 async def test_a_silent_runner_is_claimed_by_the_next_reader(
-    world, db_session_factory, backend, profile, status
+    world, turns, backend, profile, status
 ) -> None:
     world.current["admission"] = replace(
         world.current["admission"], backend_revision=revision(backend, profile, "gemini-3.8-flash")
     )
     stopped = Harness()
-    # A process that died: its runner never beats again, so only the stale mark below
-    # speaks for it. A live runner's beat would rightly keep any reader off it.
-    gone = AgentChats(world.deps, drive=stopped, heartbeat_s=timedelta(days=1).total_seconds())
+    gone = turns.process(stopped)
     row = await gone.start(world.caller, agent_name="helper", message="hi")
-    assert row.turn_id is not None, "the started turn runs"
-    await stopped.started.wait()
-    stale = datetime.now(UTC) - timedelta(minutes=5)
-    async with db_session_factory.begin() as db:
-        await conversations.heartbeat(
+    await turns.ready(gone, stopped, row)
+    assert row.turn_id is not None
+    stale = NOW - timedelta(minutes=5)
+    async with world.deps.sessionmaker.begin() as db:
+        marked = await conversations.heartbeat(
             db, tenant_id=row.tenant_id, conversation_id=row.id, turn_id=row.turn_id, now=stale
         )
+        assert marked is not None and marked.runner_seen_at == stale
+
     harness = Harness()
     harness.release.set()
-    reader = AgentChats(world.deps, drive=harness)
+    reader = turns.process(harness)
     news = await reader.news(row.tenant_id, row.id)
-    await reader.wait()
+    await turns.join(reader)
     done = await reader.get(row.tenant_id, row.id)
     assert news is not None and done is not None and done.status == status, "claimed once"
     if status == "idle":
         (request,) = harness.requests
-        assert (request.operation_key, request.reuse_existing) == (row.turn_id, True), (
-            "a self-hosted turn is re-attached under its own key"
-        )
+        assert (request.operation_key, request.reuse_existing) == (row.turn_id, True)
     else:
-        assert done.error == chats.RESTARTED and not harness.requests, "any other is not resent"
+        assert done.error == chats.RESTARTED and not harness.requests
     stopped.release.set()
-    await gone.wait()
+    await turns.join(gone)
 
 
 async def test_openai_is_refused_as_its_shell_cannot_run_unwatched(world, monkeypatch) -> None:
@@ -458,21 +580,22 @@ def test_a_conversation_whose_reply_lost_its_working_files_says_so() -> None:
     )
 
 
-async def test_a_stale_turn_and_its_follow_up_go_on_with_no_reader(
-    world, db_session_factory
-) -> None:
+async def test_a_stale_turn_and_its_follow_up_go_on_with_no_reader(world, turns) -> None:
     gemini = revision("gemini", "gemini.inline_reuse", "gemini-3.8-flash")
     world.current["admission"] = replace(world.current["admission"], backend_revision=gemini)
     stopped = Harness()
-    gone = AgentChats(world.deps, drive=stopped, heartbeat_s=timedelta(days=1).total_seconds())
+    gone = turns.process(stopped)
     rows = [await gone.start(world.caller, agent_name="helper", message=m) for m in ("a", "b")]
-    await stopped.started.wait()
-    stale = datetime.now(UTC) - timedelta(minutes=5)
     for row in rows:
-        assert row.turn_id is not None, "each turn runs"
-        async with db_session_factory.begin() as db:
+        await turns.ready(gone, stopped, row)
+
+    stale = NOW - timedelta(minutes=5)
+    sessions = world.deps.sessionmaker
+    for row in rows:
+        assert row.turn_id is not None
+        async with sessions.begin() as db:
             if row is rows[0]:
-                await conversations.queue_next(
+                queued = await conversations.queue_next(
                     db,
                     tenant_id=row.tenant_id,
                     conversation_id=row.id,
@@ -480,31 +603,35 @@ async def test_a_stale_turn_and_its_follow_up_go_on_with_no_reader(
                     message="queued",
                     now=stale,
                 )
-            await conversations.heartbeat(
+                assert queued is not None and queued.next_message == "queued"
+            marked = await conversations.heartbeat(
                 db, tenant_id=row.tenant_id, conversation_id=row.id, turn_id=row.turn_id, now=stale
             )
+            assert marked is not None
+
     harness = Harness()
     harness.release.set()
-    sweeper = AgentChats(world.deps, drive=harness)
+    sweeper = turns.process(harness)
     selfhosted = revision("selfhosted", "selfhosted.loop", "m2")
-    # The second conversation's agent changed while its turn was left: never re-run.
-    async with db_session_factory.begin() as db:
+    async with sessions.begin() as db:
         await db.execute(
             text("UPDATE agent_chat_conversation SET agent_revision = :r WHERE id = :id"),
             {"r": "selfhosted.loop|x|1|d", "id": rows[1].id},
         )
     world.current["admission"] = replace(world.current["admission"], backend_revision=selfhosted)
-    assert await sweeper.reattach_stale() == 2, "both claimed with no read"
-    await sweeper.wait()
+    assert await sweeper.reattach_stale() == 2
+    await turns.join(sweeper)
     first, second = [await sweeper.get(r.tenant_id, r.id) for r in rows]
-    assert [r.message for r in harness.requests] == [], "a changed agent's follow-up is refused"
+    assert [r.message for r in harness.requests] == []
     assert first is not None and (first.status, first.error) == ("failed", chats.AGENT_CHANGED)
     assert second is not None and (second.status, second.error) == ("failed", chats.AGENT_CHANGED)
+
     world.current["admission"] = replace(world.current["admission"], backend_revision=gemini)
     third = await gone.start(world.caller, agent_name="helper", message="c")
+    await turns.ready(gone, stopped, third)
     assert third.turn_id is not None
-    async with db_session_factory.begin() as db:
-        await conversations.queue_next(
+    async with sessions.begin() as db:
+        queued = await conversations.queue_next(
             db,
             tenant_id=third.tenant_id,
             conversation_id=third.id,
@@ -512,61 +639,89 @@ async def test_a_stale_turn_and_its_follow_up_go_on_with_no_reader(
             message="queued",
             now=stale,
         )
-        await conversations.heartbeat(
+        assert queued is not None
+        marked = await conversations.heartbeat(
             db,
             tenant_id=third.tenant_id,
             conversation_id=third.id,
             turn_id=third.turn_id,
             now=stale,
         )
+        assert marked is not None
     assert await sweeper.reattach_stale() == 1
-    await sweeper.wait()
+    await turns.join(sweeper)
     done = await sweeper.get(third.tenant_id, third.id)
-    assert [r.message for r in harness.requests] == ["queued"], "the follow-up runs at once"
-    assert done is not None and done.status == "idle", "after the dead turn failed RESTARTED"
+    assert [r.message for r in harness.requests] == ["queued"]
+    assert done is not None and done.status == "idle"
     stopped.release.set()
-    await gone.wait()
+    await turns.join(gone)
 
 
+@pytest.mark.parametrize("order", ["abc", "cab"])
 async def test_a_stale_turn_of_an_archived_or_stopped_conversation_is_ended_not_re_run(
-    world, db_session_factory
+    world, turns, order
 ) -> None:
     stopped = Harness()
-    gone = AgentChats(world.deps, drive=stopped, heartbeat_s=timedelta(days=1).total_seconds())
+    gone = turns.process(stopped)
     rows = [await gone.start(world.caller, agent_name="helper", message=m) for m in "abc"]
-    await stopped.started.wait()
-    stale = datetime.now(UTC) - timedelta(minutes=5)
     for row in rows:
-        assert row.turn_id is not None, "each turn runs"
+        await turns.ready(gone, stopped, row)
+    assert len(stopped.requests) == 3
+    assert all(not task.done() for task in gone._tasks.values())
+
+    sessions = world.deps.sessionmaker
+    for message, row in zip("abc", rows, strict=True):
+        assert row.turn_id is not None
+        stale = NOW - timedelta(minutes=5) + timedelta(seconds=order.index(message))
         key = {"tenant_id": row.tenant_id, "conversation_id": row.id}
-        async with db_session_factory.begin() as db:
-            if row is rows[0]:
-                await conversations.archive(db, **key, now=stale)
+        async with sessions.begin() as db:
+            if message == "a":
+                changed = await conversations.archive(db, **key, now=stale)
+                assert changed is not None and changed.archived_at is not None
             else:
-                await conversations.request_cancel(db, **key, now=stale)
-            if row is rows[2]:
-                await conversations.queue_next(db, **key, turn_id="t2", message="queued", now=stale)
-            await conversations.heartbeat(db, **key, turn_id=row.turn_id, now=stale)
+                changed = await conversations.request_cancel(db, **key, now=stale)
+                assert changed is not None and changed.cancel_requested
+            if message == "c":
+                queued = await conversations.queue_next(
+                    db, **key, turn_id="t2", message="queued", now=stale
+                )
+                assert queued is not None and queued.next_message == "queued"
+            marked = await conversations.heartbeat(db, **key, turn_id=row.turn_id, now=stale)
+            assert marked is not None and marked.runner_seen_at == stale
+
+    async with sessions() as db:
+        candidates = await conversations.list_stale(
+            db, stale_before=NOW - chats.STALE_AFTER, limit=100
+        )
+    assert [row.id for row in candidates] == [rows["abc".index(m)].id for m in order]
+
     harness = Harness()
     harness.release.set()
-    sweeper = AgentChats(world.deps, drive=harness)
+    sweeper = turns.process(harness)
     assert await sweeper.reattach_stale() == 3
-    await sweeper.wait()
+    await turns.join(sweeper)
     done = [await sweeper.get(r.tenant_id, r.id) for r in rows]
-    assert [r.message for r in harness.requests] == ["queued"], "only a live follow-up runs"
+    assert [r.message for r in harness.requests] == ["queued"]
+    assert [r.operation_key for r in harness.requests] == ["t2"]
     assert [(r.status, r.error) for r in done if r] == [("idle", None)] * 3
+    assert all(row is not None and row.next_message is None for row in done)
+    assert await sweeper.reattach_stale() == 0
+
     stopped.release.set()
-    await gone.wait()
+    await turns.join(gone)
+    final = [await sweeper.get(r.tenant_id, r.id) for r in rows]
+    assert [(r.status, r.error) for r in final if r] == [("idle", None)] * 3
+    assert [r.message for r in harness.requests] == ["queued"]
 
 
 async def test_an_admission_error_that_is_no_refusal_ends_the_follow_up_with_a_plain_error(
-    world, monkeypatch
+    world, turns, monkeypatch
 ) -> None:
     harness = Harness()
-    harness.take = False  # the follow-up queues
-    agent_chats = AgentChats(world.deps, drive=harness)
+    harness.take = False
+    agent_chats = turns.process(harness)
     row = await agent_chats.start(world.caller, agent_name="helper", message="a")
-    await harness.started.wait()
+    await turns.ready(agent_chats, harness, row)
     await agent_chats.continue_(
         row.tenant_id, row.id, account_id=world.account.id, message="queued"
     )
@@ -576,10 +731,10 @@ async def test_an_admission_error_that_is_no_refusal_ends_the_follow_up_with_a_p
 
     monkeypatch.setattr(chats, "admit", gone)
     harness.release.set()
-    await agent_chats.wait()
+    await turns.join(agent_chats)
     done = await agent_chats.get(row.tenant_id, row.id)
     assert done is not None
-    assert (done.status, done.error) == ("failed", chats.FAILED), "never running"
+    assert (done.status, done.error) == ("failed", chats.FAILED)
 
 
 async def test_a_chart_or_a_bundle_that_fails_costs_only_itself(world, monkeypatch) -> None:
@@ -690,7 +845,7 @@ async def test_a_message_is_admitted_for_its_live_sender_on_the_key_agent(
 
 
 async def test_a_message_queued_in_another_process_is_admitted_for_its_sender(
-    world, db_session_factory, monkeypatch
+    world, turns, monkeypatch
 ) -> None:
     from daimon.core.authz import Surface
     from daimon.core.helpers import person_asked
@@ -713,10 +868,10 @@ async def test_a_message_queued_in_another_process_is_admitted_for_its_sender(
 
     monkeypatch.setattr(chats, "admit", admit)
     stopped = Harness()
-    gone = AgentChats(world.deps, drive=stopped, heartbeat_s=timedelta(days=1).total_seconds())
+    gone = turns.process(stopped)
     row = await gone.start(world.caller, agent_name="helper", message="hi")
+    await turns.ready(gone, stopped, row)
     assert row.turn_id is not None
-    await stopped.started.wait()
     person = replace(
         world.caller,
         platform="slack",
@@ -725,38 +880,38 @@ async def test_a_message_queued_in_another_process_is_admitted_for_its_sender(
         role_ids=("R2",),
         signed_in_person=True,
     )
-    elsewhere = AgentChats(world.deps, drive=stopped)
+    elsewhere = turns.process(stopped)
     queued = await elsewhere.continue_(
         row.tenant_id, row.id, account_id=world.account.id, message="more", sender=person
     )
-    assert queued.next_message == "more", "queued behind the other process's turn"
-    async with db_session_factory.begin() as db:
-        await conversations.heartbeat(
+    assert queued.next_message == "more"
+    async with world.deps.sessionmaker.begin() as db:
+        marked = await conversations.heartbeat(
             db,
             tenant_id=row.tenant_id,
             conversation_id=row.id,
             turn_id=row.turn_id,
-            now=datetime.now(UTC) - timedelta(minutes=5),
+            now=NOW - timedelta(minutes=5),
         )
+        assert marked is not None
+
     harness = Harness()
     harness.release.set()
-    sweeper = AgentChats(world.deps, drive=harness)
-    assert await sweeper.reattach_stale() == 1, "the dead runner's conversation is claimed"
-    await sweeper.wait()
+    sweeper = turns.process(harness)
+    assert await sweeper.reattach_stale() == 1
+    await turns.join(sweeper)
     follow_up = facts[-1]
     assert (
         follow_up["platform"],
         follow_up["external_user_id"],
         follow_up["surface"],
         follow_up["role_ids"],
-    ) == ("slack", "U2", Surface.WEB, ("R2",)), "admitted for its sender, not the opener"
+    ) == ("slack", "U2", Surface.WEB, ("R2",))
     (request,) = harness.requests
-    assert request.message == "more" and request.caller.external_user_id == "ann", (
-        "on the opener's session"
-    )
-    assert person_asked(request.admission), "a signed-in sender's message runs workers"
+    assert request.message == "more" and request.caller.external_user_id == "ann"
+    assert person_asked(request.admission)
     stopped.release.set()
-    await gone.wait()
+    await turns.join(gone)
 
 
 def test_a_failure_shows_a_fixed_line_and_a_turns_own_message() -> None:
