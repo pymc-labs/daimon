@@ -333,7 +333,11 @@ async def _claim(sm: async_sessionmaker[AsyncSession], row: RoutineRow, *, hour:
     """`row` as the scheduler claims it at `hour` o'clock."""
     at = datetime(2026, 12, 1, hour, tzinfo=UTC)
     async with sm() as s, s.begin():
-        await s.execute(update(Routine).where(Routine.id == row.id).values(last_fired_at=at))
+        await s.execute(
+            update(Routine)
+            .where(Routine.id == row.id)
+            .values(last_fired_at=at, last_finished_at=None, last_finished_claim_at=None)
+        )
     async with sm() as s:
         claimed = await get_routine(s, row.id, tenant_id=row.tenant_id)
     assert claimed is not None

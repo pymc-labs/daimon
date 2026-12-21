@@ -167,7 +167,7 @@ async def test_late_problem_report_after_scheduler_cancellation(
             stage = marker
             try:
                 async with asyncio.timeout(None) as timer:
-                    timers[marker] = (delay, timer)
+                    timers[marker] = (delay, timer, asyncio.current_task())
                     yield timer
             finally:
                 stage = None
@@ -179,7 +179,7 @@ async def test_late_problem_report_after_scheduler_cancellation(
         monkeypatch.setattr(module, "asyncio", SimpleNamespace(**(vars(asyncio) | overrides)))
 
     def begin(session):
-        if asyncio.current_task() is task and stage is not None:
+        if stage is not None and asyncio.current_task() is timers[stage][2]:
             marker = stage
             for source, value in (("after_commit", "commit"), ("after_rollback", "rollback")):
 
@@ -193,8 +193,8 @@ async def test_late_problem_report_after_scheduler_cancellation(
         result = await original_execute(session, statement, *args, **kwargs)
         table = getattr(getattr(statement, "table", None), "name", None)
         if (
-            asyncio.current_task() is task
-            and stage == "cleanup"
+            stage == "cleanup"
+            and asyncio.current_task() is timers[stage][2]
             and case == "grant-unavailable"
             and table == "lead_intake_executions"
             and getattr(statement, "is_delete", False)
@@ -206,7 +206,7 @@ async def test_late_problem_report_after_scheduler_cancellation(
         return result
 
     def starting_update(connection, cursor, statement, params, context, many):
-        if asyncio.current_task() is not task or stage not in reached:
+        if stage not in reached or asyncio.current_task() is not timers[stage][2]:
             return
         sql = " ".join(statement.lower().split())
         if sql.startswith("update routines set") and "last_error" in sql:
@@ -222,7 +222,7 @@ async def test_late_problem_report_after_scheduler_cancellation(
                     break
             else:
                 raise AssertionError(f"{name} stopped before the routine row blocked its UPDATE")
-        delay, timer = timers[name]
+        delay, timer, _ = timers[name]
         assert delay == 1
         timer.reschedule(asyncio.get_running_loop().time() - 1)
 

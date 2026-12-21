@@ -340,8 +340,9 @@ def grant_exit(fire_task, fault, write=None):
 
     async def executing(session, statement, *args, **kwargs):
         table = getattr(statement, "table", None)
+        task = asyncio.current_task()
         target = (
-            asyncio.current_task() is fire_task
+            (task is fire_task or (task is not None and task.get_name() == "routine.settlement"))
             and getattr(statement, "is_delete", False)
             and getattr(table, "name", None) == "lead_intake_executions"
         )
@@ -1066,7 +1067,7 @@ async def shutdown_case(
     fleet.samples.clear()
     timer = real_deadline if first == "confirmed" else held_deadline
     write_fault = first if first in ("rollback", "answer_lost") else "none"
-    settle_fault = "stall" if second == "cancel" else second
+    settle_fault = "stall" if second in ("cancel", "join") else second
     transaction = None
     shutdown = None
 
@@ -1190,10 +1191,15 @@ async def shutdown_case(
             if second == "checkout":
                 await wait_parked(observed.checkout_started, shutdown, "settlement checkout")
                 observed.expire()
-            elif second in ("stall", "cancel"):
+            elif second in ("stall", "cancel", "join"):
                 await wait_parked(observed.stalled, shutdown, "settlement skip")
-                if second == "cancel":
-                    fire_task.cancel()
+                if second == "join":
+                    fire_task.cancel("second shutdown during settlement")
+                    await asyncio.sleep(0)
+                    observed.release.set()
+                elif second == "cancel":
+                    assert observed.owner is not None
+                    observed.owner.cancel("cancel settlement writer")
                 else:
                     observed.expire()
 
@@ -1588,6 +1594,140 @@ async def test_shutdown_preserves_interruption_across_grant_exit(fleet, monkeypa
         await assert_repaired(fleet, c)
 
 
+@pytest.mark.parametrize("change", ["pause", "edit"])
+@pytest.mark.parametrize(
+    "where",
+    [
+        "claim",
+        "lookup",
+        "ready",
+        "queue",
+        "admission",
+        "resolver",
+        "create",
+        "fallback",
+        "unreadable",
+    ],
+)
+async def test_changed_claim_before_binding(fleet, monkeypatch, change, where):
+    from daimon.core.routine_move import routine_rollback_document
+    from sqlalchemy.ext.asyncio import AsyncSessionTransaction
+
+    async with sessions(fleet)() as session, session.begin():
+        await fixed_update(
+            session,
+            fleet,
+            "UPDATE routines SET last_result_tail='previous result' "
+            "WHERE tenant_id=:tenant AND id=:routine",
+        )
+    winners = []
+    offers = []
+    executions = []
+    dispatcher = RoutineDispatcher(1, clock=fleet.clock)
+    fleet.dispatcher = dispatcher
+
+    def tell(*args, **kwargs):
+        offers.append(kwargs)
+
+    async def change_row():
+        claimed = await fleet.row()
+        assert claimed.last_fired_at == NOW and claimed.last_fired_slot == SLOT
+        assert claimed.last_finished_at is claimed.last_finished_claim_at is None
+        winners.append(await compete(fleet, change, claimed))
+
+    async def lookup(*args):
+        await change_row()
+        if where == "lookup":
+            raise asyncio.CancelledError
+        return set()
+
+    async def fail(*args, **kwargs):
+        executions.append(await live_execution(fleet))
+        await change_row()
+        raise RuntimeError("controlled failure before binding")
+
+    async def cancel_read(*args, **kwargs):
+        await change_row()
+        raise asyncio.CancelledError
+
+    async def no_return(*args):
+        raise RuntimeError("controlled return failure")
+
+    monkeypatch.setattr(scheduler, "tell_owner", tell)
+    if where == "claim":
+        leave = AsyncSessionTransaction.__aexit__
+
+        async def after_commit(transaction, *args):
+            await leave(transaction, *args)
+            monkeypatch.setattr(AsyncSessionTransaction, "__aexit__", leave)
+            await change_row()
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(AsyncSessionTransaction, "__aexit__", after_commit)
+    elif where in ("lookup", "ready"):
+        monkeypatch.setattr(scheduler, "configured_routines", lookup)
+    elif where == "admission":
+        monkeypatch.setattr(fire_run, "admit_place", fail)
+    elif where == "resolver":
+        monkeypatch.setattr("daimon.adapters.scheduler.main.resolve_agent", fail)
+    elif where == "unreadable":
+        unreadable = unittest.mock.AsyncMock(return_value=None)
+        monkeypatch.setattr(fire_run, "place_feature_or_none", unreadable)
+        monkeypatch.setattr(RoutineFireStore, "fail", cancel_read)
+    elif where in ("create", "fallback"):
+        fleet.world.create_faults.append("hang")
+        if where == "fallback":
+            monkeypatch.setattr(scheduler, "release_unstarted_slot", no_return)
+
+    with capture_logs() as logs:
+        if where in ("claim", "lookup"):
+            with pytest.raises(asyncio.CancelledError):
+                await fleet.tick(NOW)
+        elif where == "queue":
+            async with dispatcher.semaphore:
+                await fleet.tick(NOW)
+                await asyncio.sleep(0)
+                assert await grant_count(fleet) == 0
+                await change_row()
+                await fleet.interrupt("cancel")
+        else:
+            await fleet.tick(NOW)
+            if where == "ready":
+                await fleet.interrupt("cancel")
+            elif where in ("create", "fallback"):
+                await fleet.parked(fleet.world.reached_create.event, "before binding")
+                executions.append(await live_execution(fleet))
+                await change_row()
+                await fleet.interrupt("cancel")
+            elif where == "unreadable":
+                await fleet.finish(interrupted=True)
+            else:
+                await fleet.drain()
+    [(winner, delivery)] = winners
+    row = await fleet.row()
+    assert row.last_finished_at is not None
+    assert row.last_finished_claim_at == NOW
+    assert row == winner.model_copy(
+        update={"last_finished_at": row.last_finished_at, "last_finished_claim_at": NOW}
+    )
+    assert row.last_result_tail == winner.last_result_tail == "previous result"
+    assert row.next_fire_at != SLOT
+    assert row.last_error is None
+    assert await extra(fleet) == delivery
+    assert routine_store.reword_blocked_by(row) is None
+    if change == "pause":
+        assert routine_rollback_document([row], exported_at=ELAPSED)["final"]
+    assert offers == []
+    reported = where in ("admission", "resolver", "unreadable")
+    assert len(events(logs, "routine.fire_failed")) == int(reported)
+    assert len(events(logs, "release_claimed_slot failed")) == int(where == "fallback")
+    assert await grant_count(fleet) == 0
+    for execution in executions:
+        await assert_retired(fleet, execution)
+    assert fleet.world.accepted_inputs == []
+    assert fleet.world.model_calls == []
+
+
 async def test_shutdown_grant_error_preserves_an_unstarted_slot(fleet):
     fleet.world.create_faults.append("hang")
     await fleet.tick(NOW)
@@ -1678,7 +1818,156 @@ async def test_slow_grant_checkout_cannot_leave_a_recorded_run_live(fleet):
     await assert_repaired(fleet, c)
 
 
-@pytest.mark.parametrize("boundary", ["delete", "after_commit"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "finish_edit",
+        "refuse",
+        "refuse_edit",
+        "role",
+        "role_edit",
+        "failure",
+        "timeout",
+        "spend_edit",
+    ],
+)
+async def test_outcome_retires_before_settlement(fleet, case):
+    from daimon.core.fire.store import FireResult
+
+    sm = sessions(fleet)
+    dispatcher = RoutineDispatcher(1, clock=fleet.clock)
+    executions = []
+    notices = []
+    pauses = []
+
+    async def notify(row, reason, channel_told):
+        notices.append((row.id, reason, channel_told))
+
+    async def fire(row):
+        executions.append(await live_execution(fleet))
+        store = RoutineFireStore(sm, row, notify)
+        if case.endswith("_edit"):
+            await compete(fleet, "edit", row)
+        fleet.instant = ELAPSED
+        if case == "spend_edit":
+            reason = TerminationReason.ADMISSION_BALANCE_DEPLETED
+            async with sm() as session, session.begin():
+                told = await store.fail(session, error="balance_depleted", reason=reason)
+            store.tell_owner(reason, channel_told=told)
+            return
+        if case == "failure":
+            raise RuntimeError("controlled provider failure")
+        if case == "timeout":
+            raise TimeoutError("controlled timeout")
+        if case == "finish_edit":
+            await store.finish(FireResult("obsolete", payload="obsolete", delivery="pending"))
+            return
+        async with sm() as session, session.begin():
+            if case.startswith("refuse"):
+                await store.refuse(session, "owner_not_allowed")
+            else:
+                pauses.append(
+                    await store.pause_for_lapsed_role(session, error="owner_lacks_agent_role")
+                )
+
+    fleet.dispatcher = dispatcher
+    async with settlement(fleet, FailureWrite()) as observed:
+        await run_one_tick(
+            now=NOW,
+            sm=sm,
+            fire=fire,
+            dispatcher=dispatcher,
+            notify_owner=notify,
+            **TICK,
+        )
+        fleet.tasks = dict(dispatcher._tasks)
+        try:
+            await fleet.parked(observed.entered, "before settlement")
+            assert len(executions) == 1
+            before = await fleet.row()
+            assert before.last_finished_at is not None
+            assert before.last_finished_claim_at == before.last_fired_at == NOW
+            assert await grant_count(fleet) == 0
+            await assert_retired(fleet, executions[0])
+            assert observed.skip_calls == 0
+            if case.endswith("_edit"):
+                assert before.name == "revised digest"
+                assert before.last_error is None
+                assert before.last_result_tail is None
+                assert before.delivery_status is None
+                assert before.enabled
+            elif case == "role":
+                assert not before.enabled
+                assert before.last_error == "owner_lacks_agent_role"
+                assert before.next_fire_at is None
+            elif case == "refuse":
+                assert before.last_error == "owner_not_allowed"
+            elif case == "failure":
+                assert before.last_error == "RuntimeError: controlled provider failure"
+            else:
+                assert before.last_error == "timeout: exceeded 60.0s"
+        finally:
+            observed.proceed.set()
+            await fleet.drain()
+            await join_notices(observed)
+    after = await fleet.row()
+    assert after.last_finished_at == before.last_finished_at
+    assert after.last_finished_claim_at == NOW
+    if case.endswith("_edit") or case == "role":
+        assert after == before
+        assert notices == []
+    else:
+        assert_elapsed(after, ELAPSED)
+    if case.startswith("role"):
+        assert pauses == [case == "role"]
+    assert await grant_count(fleet) == 0
+
+
+@pytest.mark.parametrize("case", ["bind", "cleanup", "cancel"])
+async def test_standalone_execution_preserves_the_primary_error(fleet, monkeypatch, case):
+    from daimon.core.stores import lead_intake
+
+    primary = ValueError("controlled grant INSERT failure")
+    secondary = RuntimeError("controlled grant DELETE failure")
+    cancellation = asyncio.CancelledError("controlled cleanup cancellation")
+    attempts = []
+
+    @asynccontextmanager
+    async def bind(*args, **kwargs):
+        if case != "cleanup":
+            raise primary
+        yield
+
+    def unavailable():
+        attempts.append("delete")
+        if case == "cancel":
+            raise cancellation
+        raise secondary
+
+    async def execute():
+        async with lead_intake.routine_execution(
+            unavailable, fleet.tenant_id, fleet.routine.id, lifetime_s=60
+        ):
+            assert case == "cleanup"
+
+    monkeypatch.setattr(lead_intake, "bind_routine_execution", bind)
+    with (
+        capture_logs() as logs,
+        pytest.raises((ValueError, RuntimeError, asyncio.CancelledError)) as caught,
+    ):
+        await execute()
+    assert attempts == ["delete"]
+    expected = {"bind": primary, "cleanup": secondary, "cancel": cancellation}
+    assert caught.value is expected[case]
+    warnings = events(logs, "scheduler.standalone_grant_cleanup_failed")
+    assert len(warnings) == int(case == "bind")
+    if warnings:
+        assert warnings[0]["error_class"] == "RuntimeError"
+        assert "error" not in warnings[0]
+        assert "exc_info" not in warnings[0]
+
+
+@pytest.mark.parametrize("boundary", ["delete", "skip", "after_commit"])
 async def test_shutdown_cannot_replace_a_committed_result(fleet, monkeypatch, boundary):
     committed = asyncio.Event()
     parked = asyncio.Event()
@@ -1706,6 +1995,7 @@ async def test_shutdown_cannot_replace_a_committed_result(fleet, monkeypatch, bo
     async def finish(store, result):
         await original_finish(store, result)
         committed.set()
+        fleet.instant = ELAPSED
         if boundary == "after_commit":
             parked.set()
             await resume.wait()
@@ -1723,6 +2013,15 @@ async def test_shutdown_cannot_replace_a_committed_result(fleet, monkeypatch, bo
                 await resume.wait()
         return result
 
+    original_skip = scheduler.skip_slots_during_fire
+
+    async def skip(session, **kwargs):
+        await original_skip(session, **kwargs)
+        if boundary == "skip" and not parked.is_set():
+            parked.set()
+            await resume.wait()
+
+    monkeypatch.setattr(scheduler, "skip_slots_during_fire", skip)
     monkeypatch.setattr(RoutineFireStore, "finish", finish)
     monkeypatch.setattr(AsyncSession, "execute", execute)
     monkeypatch.setattr(scheduler, "tell_owner", tell)
@@ -1740,9 +2039,11 @@ async def test_shutdown_cannot_replace_a_committed_result(fleet, monkeypatch, bo
             assert before.last_result_tail
             assert before.last_error is None
             assert before.delivery_status == "pending"
-            if boundary == "after_commit":
-                fleet.instant = ELAPSED
-            await fleet.interrupt("cancel")
+            fleet.instant = ELAPSED
+            task.cancel("shutdown after commit")
+            await asyncio.sleep(0)
+            resume.set()
+            await fleet.finish(interrupted=True)
         finally:
             resume.set()
 
@@ -1760,17 +2061,17 @@ async def test_shutdown_cannot_replace_a_committed_result(fleet, monkeypatch, bo
     assert await grant_count(fleet) == 0
     assert deletions[0] == (False, 1)
     assert (True, 0) in deletions
+    assert before.next_fire_at == NEXT
+    assert_elapsed(after, ELAPSED)
+    assert after.model_dump(exclude=SKIP_FIELDS) == before.model_dump(exclude=SKIP_FIELDS)
     if boundary == "after_commit":
-        assert before.next_fire_at == NEXT
-        assert_elapsed(after, ELAPSED)
-        assert after.model_dump(exclude=SKIP_FIELDS) == before.model_dump(exclude=SKIP_FIELDS)
         assert deletions == [(False, 1), (True, 0), (True, 0)]
     else:
-        assert after == before
+        assert deletions == [(False, 1), (True, 0)]
     assert len(fleet.world.accepted_inputs) == 1
     assert len(fleet.world.model_calls) == 1
     fleet.restart()
-    await fleet.tick(ELAPSED if boundary == "after_commit" else SHORT)
+    await fleet.tick(ELAPSED)
     await fleet.drain()
     assert len(fleet.world.accepted_inputs) == 1
     assert len(fleet.world.model_calls) == 1
@@ -1963,7 +2264,9 @@ async def test_shutdown_during_the_result_delete_rolls_back_both_writes(fleet, m
     assert len(fleet.world.accepted_inputs) == 1
 
 
-@pytest.mark.parametrize("change", ["finished_at", "finished_claim", "both_finished"])
+@pytest.mark.parametrize(
+    "change", ["finished_at", "finished_claim", "both_finished", "edit", "pause"]
+)
 async def test_first_interruption_write_preserves_a_winner(fleet, monkeypatch, change):
     original = RoutineFireStore.fail
     winners = []
@@ -1988,13 +2291,22 @@ async def test_first_interruption_write_preserves_a_winner(fleet, monkeypatch, c
     assert len(winners) == 1
     winner, delivery = winners[0]
     row = await fleet.row()
-    assert row.last_finished_at == winner.last_finished_at
-    assert row.last_finished_claim_at == winner.last_finished_claim_at
+    if change in ("edit", "pause"):
+        assert row.last_finished_at is not None
+        assert row.last_finished_claim_at == NOW
+        assert row == winner.model_copy(
+            update={"last_finished_at": row.last_finished_at, "last_finished_claim_at": NOW}
+        )
+        assert routine_store.reword_blocked_by(row) is None
+        await assert_reporting(fleet, logs, first_failed=False)
+    else:
+        assert row.last_finished_at == winner.last_finished_at
+        assert row.last_finished_claim_at == winner.last_finished_claim_at
+        assert not events(logs, "routine.fire_failed")
     assert row.last_error == winner.last_error
     assert row.last_result_tail == winner.last_result_tail
     assert await extra(fleet) == delivery
     assert notices == []
-    assert not events(logs, "routine.fire_failed")
     await assert_retired(fleet, execution)
 
 
@@ -2158,10 +2470,28 @@ async def test_shutdown_recovery_preserves_a_competing_change(fleet, first, chan
         assert c.original.last_error == "scheduler_shutdown"
         assert winner.last_error is None
         assert winner.last_finished_at == c.original.last_finished_at
-    assert observed.matches == [0]
+    completion_only = first == "rollback" and change in {
+        "edit",
+        "erase",
+        "pause",
+        "owner",
+        "agent",
+        "destination",
+        "kind",
+        "disabled",
+    }
+    assert observed.matches == [int(completion_only)]
     assert observed.committed and observed.confirmed
     await assert_retired(fleet, c.execution)
-    assert await fleet.row() == winner
+    if completion_only:
+        assert c.row.last_finished_at == instant
+        assert c.row.last_finished_claim_at == NOW
+        assert c.row == winner.model_copy(
+            update={"last_finished_at": instant, "last_finished_claim_at": NOW}
+        )
+        assert routine_store.reword_blocked_by(c.row) is None
+    else:
+        assert await fleet.row() == winner
     assert c.after_delivery == c.before_delivery
     assert_quiet(c)
     assert_transaction(c, ["repair", "lock"])
@@ -2369,16 +2699,20 @@ async def test_shutdown_recovery_uses_the_captured_claim(fleet, case):
         assert fleet.world.created_sessions == c.created
 
 
-@pytest.mark.parametrize("where", ["first", "settlement"])
+@pytest.mark.parametrize("where", ["first", "settlement", "writer"])
 async def test_shutdown_second_cancellation_propagates(fleet, where):
     c = await shutdown_case(
         fleet,
         first="cancel" if where == "first" else "rollback",
-        second="none" if where == "first" else "cancel",
+        second={"first": "none", "settlement": "join", "writer": "cancel"}[where],
         instant=SHORT if where == "first" else ELAPSED,
     )
     assert_bound(c)
     observed = c.observed
+    if where == "settlement":
+        await assert_retired(fleet, c.execution)
+        await assert_repaired(fleet, c, elapsed=True)
+        return
     if where == "first":
         assert observed.matches == [1]
         assert_transaction(c, ["repair", "lock"])
