@@ -2754,7 +2754,11 @@ def assert_consumption_adjacent_to_send(transport: Any) -> None:
             and call.func.attr == "send"
             and isinstance(call.func.value, ast.Name)
             and call.func.value.id == "tls"
-            and [ast.dump(arg) for arg in call.args] == [ast.dump(ast.Name("frame"))]
+            and len(call.args) == 1
+            and isinstance(call.args[0], ast.Name)
+            and call.args[0].id == "frame"
+            and isinstance(call.args[0].ctx, ast.Load)
+            and not call.keywords
         )
 
     block = ast.Module(body=body, type_ignores=[])
@@ -2764,9 +2768,14 @@ def assert_consumption_adjacent_to_send(transport: Any) -> None:
     send_at = next(i for i, statement in enumerate(body) if calls(statement, is_send))
     assert send_at == consume_at + 2
     between = body[consume_at + 1]
-    assert ast.dump(between) == ast.dump(
-        ast.Assign(targets=[ast.Name("attempted", ast.Store())], value=ast.Constant(True))
-    )
+    assert isinstance(between, ast.Assign)
+    assert len(between.targets) == 1
+    target = between.targets[0]
+    assert isinstance(target, ast.Name)
+    assert target.id == "attempted"
+    assert isinstance(target.ctx, ast.Store)
+    assert isinstance(between.value, ast.Constant)
+    assert between.value.value is True
     for statement in (body[consume_at], between, body[send_at]):
         for node in ast.walk(statement):
             assert not isinstance(node, (ast.Await, ast.Yield, ast.YieldFrom))
