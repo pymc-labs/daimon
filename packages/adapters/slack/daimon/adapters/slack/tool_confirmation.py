@@ -15,6 +15,7 @@ import asyncio
 import html
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
@@ -60,8 +61,11 @@ from daimon.core.posted_controls.tool_rule_confirmation import (
     ONLY_ADMIN_MESSAGE,
     SAVE_FAILED_MESSAGE,
     STALE_RULE_MESSAGE,
+    RuleReader,
+    SaveResult,
     allowed_rule_scope,
     save_always_allow,
+    save_and_present,
     snapshot_tool_rule,
     start_rule_save,
 )
@@ -123,7 +127,7 @@ class _PostedCard:
     retired: asyncio.Event = field(default_factory=asyncio.Event)
     check_admin: Callable[[ConfirmationPrompt, str], Awaitable[str | None]] | None = None
     rule_factory: async_sessionmaker[AsyncSession] | None = None
-    rule_subject: Callable[[str], Awaitable[Subject]] | None = None
+    rule_subject: RuleReader | None = None
 
 
 class SlackConfirmationCards:
@@ -199,13 +203,14 @@ class SlackConfirmationCards:
 
         rule_factory = runtime.sessionmaker if runtime is not None else None
 
-        async def rule_subject(clicker: str) -> Subject:
+        async def rule_subject(clicker: str, db: AsyncSession | None) -> Subject:
             from daimon.adapters.slack.admin_caller import admin_caller
 
             if runtime is None or tenant_id is None:
                 return Subject()
             caller = await admin_caller(client, user_id=clicker)
-            async with runtime.sessionmaker() as session:
+            source = runtime.sessionmaker() if db is None else nullcontext(db)
+            async with source as session:
                 return await load_live_subject(
                     session,
                     tenant_id=tenant_id,
@@ -375,7 +380,7 @@ class SlackConfirmationCards:
             card: dict[str, Any] = payload.get("message") or {}
             where: dict[str, Any] = payload.get("channel") or {}
             subject = replace(
-                await posted.rule_subject(clicker),
+                await posted.rule_subject(clicker, None),
                 origin_channel_ids=origin_ids(
                     str(where.get("id") or "") or None,
                     card.get("thread_ts"),
@@ -394,13 +399,23 @@ class SlackConfirmationCards:
         if refusal := self._controls.claim_admin(token):
             await _ephemeral(posted, clicker, refusal)
             return
+
+        async def present(result: SaveResult) -> None:
+            if result == "saved" and not posted.retired.is_set():
+                how: ConfirmationHow = "always" if scope == "agent" else "channel"
+                await _edit(posted, "approved", answered_by=clicker, how=how)
+
         save = start_rule_save(
-            save_always_allow(
-                posted.rule_factory,
-                reference=reference,
-                scope=scope,
-                subject=subject,
-                clicker=clicker,
+            save_and_present(
+                save_always_allow(
+                    posted.rule_factory,
+                    reference=reference,
+                    scope=scope,
+                    subject=subject,
+                    clicker=clicker,
+                    reload_subject=posted.rule_subject,
+                ),
+                present,
             )
         )
         try:
@@ -414,13 +429,7 @@ class SlackConfirmationCards:
             log.warning("slack.tool_confirmation.edit_failed", exc_info=True)
         finally:
             posted.answered_edit_done.set()
-        try:
-            result = await asyncio.shield(save)
-        except Exception:
-            result = "failed"
-        if result == "saved" and not posted.retired.is_set():
-            how: ConfirmationHow = "always" if scope == "agent" else "channel"
-            await _edit(posted, "approved", answered_by=clicker, how=how)
+        result = await asyncio.shield(save)
         if result != "saved":
             await _ephemeral(
                 posted,

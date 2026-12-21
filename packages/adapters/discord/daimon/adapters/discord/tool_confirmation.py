@@ -17,6 +17,7 @@ import re
 import secrets
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
 from time import monotonic
@@ -58,8 +59,11 @@ from daimon.core.posted_controls.tool_rule_confirmation import (
     ONLY_ADMIN_MESSAGE,
     SAVE_FAILED_MESSAGE,
     STALE_RULE_MESSAGE,
+    RuleReader,
+    SaveResult,
     allowed_rule_scope,
     save_always_allow,
+    save_and_present,
     snapshot_tool_rule,
     start_rule_save,
 )
@@ -155,7 +159,7 @@ class _ConfirmationView(discord.ui.LayoutView):
         answer: asyncio.Future[ConfirmationAnswer] | None,
         check_admin: Callable[[ConfirmationPrompt, str], Awaitable[str | None]] | None = None,
         rule_factory: async_sessionmaker[AsyncSession] | None = None,
-        rule_subject: Callable[[str], Awaitable[Subject]] | None = None,
+        rule_subject: RuleReader | None = None,
         lead_details: LeadDetailsCheck | None = None,
         note: str | None = None,
     ) -> None:
@@ -166,7 +170,7 @@ class _ConfirmationView(discord.ui.LayoutView):
         self._check_admin = check_admin
         self._rule_factory = rule_factory
         self._rule_subject = rule_subject
-        self.answered_edit_done = asyncio.Event()
+        self.posted_message: discord.Message | None = None
         self.retired = False
         #: The posted card's ordering key for `edit_card_within`; set once the
         #: card is sent, before anyone can click it.
@@ -246,7 +250,7 @@ class _ConfirmationView(discord.ui.LayoutView):
         try:
             # Where the click came from is the origin; the card never names it.
             subject = replace(
-                await self._rule_subject(clicker),
+                await self._rule_subject(clicker, None),
                 origin_channel_ids=interaction_origin(interaction),
             )
             scope = allowed_rule_scope(reference, subject)
@@ -262,18 +266,55 @@ class _ConfirmationView(discord.ui.LayoutView):
         if refusal := settle_local_admin_confirmation(self._prompt, self._answer):
             await interaction.followup.send(view=notice_card(refusal), ephemeral=True)
             return
+
+        async def present(result: SaveResult) -> None:
+            if result == "saved" and not self.retired:
+                how: ConfirmationHow = "always" if scope == "agent" else "channel"
+                self._queue_always_answer(interaction, clicker, how, clicked_at)
+
         save = start_rule_save(
-            save_always_allow(
-                self._rule_factory,
-                reference=reference,
-                scope=scope,
-                subject=subject,
-                clicker=clicker,
+            save_and_present(
+                save_always_allow(
+                    self._rule_factory,
+                    reference=reference,
+                    scope=scope,
+                    subject=subject,
+                    clicker=clicker,
+                    reload_subject=self._rule_subject,
+                ),
+                present,
             )
         )
         self.stop()
+        try:
+            self._queue_always_answer(interaction, clicker, "once", clicked_at)
+        except Exception:
+            log.warning("tool_confirmation.answer_edit_failed", exc_info=True)
+        result = await asyncio.shield(save)
+        if result != "saved" and monotonic() - clicked_at < INTERACTION_TOKEN_LIFETIME_S:
+            await interaction.followup.send(
+                view=notice_card(STALE_RULE_MESSAGE if result == "stale" else SAVE_FAILED_MESSAGE),
+                ephemeral=True,
+            )
 
-        async def show(how: ConfirmationHow) -> None:
+    def _queue_always_answer(
+        self,
+        interaction: discord.Interaction,
+        clicker: str,
+        how: ConfirmationHow,
+        clicked_at: float,
+    ) -> None:
+        if self.retired:
+            return
+        answered = build_confirmation_card(
+            self._prompt,
+            state="approved",
+            answered_by_platform_user_id=clicker,
+            how=how,
+        )
+        view = _ConfirmationView(answered, self._prompt, answer=None)
+
+        async def send() -> None:
             if self.retired:
                 return
             check = self.audience_check
@@ -281,45 +322,18 @@ class _ConfirmationView(discord.ui.LayoutView):
                 return
             if self.retired:
                 return
-            delayed = check is not None or how != "once"
-            if delayed and monotonic() - clicked_at >= INTERACTION_TOKEN_LIFETIME_S:
-                log.info("tool_confirmation.always_edit_token_expired")
+            mentions = discord.AllowedMentions.none()
+            if monotonic() - clicked_at >= INTERACTION_TOKEN_LIFETIME_S:
+                message = self.posted_message
+                if message is None:
+                    log.info("tool_confirmation.always_edit_token_expired")
+                    return
+                await message.edit(view=view, allowed_mentions=mentions)
                 return
-            try:
-                self._queue_always_answer(interaction, clicker, how)
-            except Exception:
-                log.warning("tool_confirmation.answer_edit_failed", exc_info=True)
+            await interaction.edit_original_response(view=view, allowed_mentions=mentions)
 
-        try:
-            await show("once")
-        finally:
-            self.answered_edit_done.set()
-        try:
-            result = await asyncio.shield(save)
-        except Exception:
-            result = "failed"
-        if result == "saved":
-            await show("always" if scope == "agent" else "channel")
-        elif monotonic() - clicked_at < INTERACTION_TOKEN_LIFETIME_S:
-            await interaction.followup.send(
-                view=notice_card(STALE_RULE_MESSAGE if result == "stale" else SAVE_FAILED_MESSAGE),
-                ephemeral=True,
-            )
-
-    def _queue_always_answer(
-        self, interaction: discord.Interaction, clicker: str, how: ConfirmationHow
-    ) -> None:
-        answered = build_confirmation_card(
-            self._prompt,
-            state="approved",
-            answered_by_platform_user_id=clicker,
-            how=how,
-        )
         queue_card_edit(
-            interaction.edit_original_response(
-                view=_ConfirmationView(answered, self._prompt, answer=None),
-                allowed_mentions=discord.AllowedMentions.none(),
-            ),
+            send(),
             card_key=self.card_key,
             failure_errors=(discord.HTTPException,),
             failed_event="tool_confirmation.answer_edit_failed",
@@ -395,17 +409,13 @@ class _ConfirmationView(discord.ui.LayoutView):
             return
         # Answered: nothing on this card listens any more.
         self.stop()
-        try:
-            check = self.audience_check
-            if check is not None:
-                await interaction.response.defer()
-                if not await _audience_allows(check):
-                    await interaction.followup.send(
-                        view=notice_card(AUDIENCE_CARD_NOTE),
-                        ephemeral=True,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                    return
+        check = self.audience_check
+        if check is not None:
+            await interaction.response.defer()
+        if self.retired:
+            return
+
+        async def send() -> None:
             if self.retired:
                 return
             answered = build_confirmation_card(
@@ -416,20 +426,28 @@ class _ConfirmationView(discord.ui.LayoutView):
             )
             view = _ConfirmationView(answered, self._prompt, answer=None)
             mentions = discord.AllowedMentions.none()
-            edit = (
-                interaction.response.edit_message(view=view, allowed_mentions=mentions)
-                if check is None
-                else interaction.edit_original_response(view=view, allowed_mentions=mentions)
-            )
-            await edit_card_within(
-                edit,
-                card_key=self.card_key,
-                budget_s=RETIRE_TIMEOUT_S,
-                failure_errors=(discord.HTTPException,),
-                failed_event="tool_confirmation.answer_edit_failed",
-            )
-        finally:
-            self.answered_edit_done.set()
+            if check is None:
+                await interaction.response.edit_message(view=view, allowed_mentions=mentions)
+                return
+            if not await _audience_allows(check):
+                if not self.retired:
+                    await interaction.followup.send(
+                        view=notice_card(AUDIENCE_CARD_NOTE),
+                        ephemeral=True,
+                        allowed_mentions=mentions,
+                    )
+                return
+            if self.retired:
+                return
+            await interaction.edit_original_response(view=view, allowed_mentions=mentions)
+
+        await edit_card_within(
+            send(),
+            card_key=self.card_key,
+            budget_s=RETIRE_TIMEOUT_S,
+            failure_errors=(discord.HTTPException,),
+            failed_event="tool_confirmation.answer_edit_failed",
+        )
 
 
 def build_confirmation_view(
@@ -454,11 +472,14 @@ async def tenant_guild(
     client: discord.Client,
     sessionmaker: async_sessionmaker[AsyncSession],
     tenant_id: uuid.UUID,
+    *,
+    db: AsyncSession | None = None,
 ) -> discord.Guild | None:
     """The Discord server a tenant stands for, or None when it can't be found."""
     from daimon.core.stores.tenants import get_tenant
 
-    async with sessionmaker() as session:
+    source = sessionmaker() if db is None else nullcontext(db)
+    async with source as session:
         tenant = await get_tenant(session, tenant_id)
     if tenant is None or tenant.platform != "discord" or not tenant.external_id.isdigit():
         return None
@@ -493,7 +514,7 @@ def discord_confirmation_hook(
 
     card_check = _card_audience_check(channel, runtime, tenant_id, admission)
 
-    async def role_guild() -> discord.Guild | None:
+    async def role_guild(db: AsyncSession | None = None) -> discord.Guild | None:
         if isinstance(channel, (discord.Thread, discord.TextChannel)):
             return channel.guild
         if (
@@ -503,7 +524,7 @@ def discord_confirmation_hook(
             or tenant_id is None
         ):
             return None
-        return await tenant_guild(client, runtime.sessionmaker, tenant_id)
+        return await tenant_guild(client, runtime.sessionmaker, tenant_id, db=db)
 
     if runtime is not None:
         from daimon.core.channel_backend import (
@@ -576,17 +597,18 @@ def discord_confirmation_hook(
             intake_id=prompt.lead_intake_id,
         )
 
-    async def rule_subject(clicker: str) -> Subject:
+    async def rule_subject(clicker: str, db: AsyncSession | None) -> Subject:
         from daimon.adapters.discord.bot import requester_role
         from daimon.core.stores.domain import Role
 
         if rule_factory is None or tenant_id is None:
             return Subject()
-        guild = await role_guild()
+        guild = await role_guild(db)
         if guild is None:
             return Subject()
-        role, _roles = await requester_role(guild, clicker)
-        async with rule_factory() as session:
+        role, roles = await requester_role(guild, clicker)
+        source = rule_factory() if db is None else nullcontext(db)
+        async with source as session:
             return await load_live_subject(
                 session,
                 tenant_id=tenant_id,
@@ -594,7 +616,7 @@ def discord_confirmation_hook(
                 caller=AdminCaller(
                     platform_user_id=clicker,
                     is_server_admin=role is Role.ADMIN,
-                    role_ids=tuple(_roles),
+                    role_ids=tuple(roles),
                 ),
                 action=DelegatedAction.TOOL_RULES,
             )
@@ -653,7 +675,6 @@ def discord_confirmation_hook(
             await audit(outcome="error", reason=f"card not posted: {type(exc).__name__}")
             raise
         view.card_key = ("discord", message.id)
-        view.answered_edit_done.set()
 
         async def retire_unsent() -> None:
             view.retired = True
@@ -693,6 +714,7 @@ def discord_confirmation_hook(
         view.audience_check = card_check
         message = await channel.send(view=view, allowed_mentions=discord.AllowedMentions.none())
         view.card_key = ("discord", message.id)
+        view.posted_message = message
 
         async def retire(state: ConfirmationCardState) -> None:
             view.retired = True
@@ -790,15 +812,15 @@ async def _retire(
     note: str | None = None,
     check: AudienceCheck | None = None,
 ) -> None:
-    if check is not None and not await _audience_allows(check):
-        return  # the room is one outsiders can read now: the card keeps what it showed
-    card = build_confirmation_card(prompt, state=state)
-    # Bounded for the turn, finished in the background (`edit_card_within`).
+    async def send() -> None:
+        card = build_confirmation_card(prompt, state=state)
+        view = _ConfirmationView(card, prompt, answer=None, note=note)
+        if check is not None and not await _audience_allows(check):
+            return
+        await message.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
+
     await edit_card_within(
-        message.edit(
-            view=_ConfirmationView(card, prompt, answer=None, note=note),
-            allowed_mentions=discord.AllowedMentions.none(),
-        ),
+        send(),
         card_key=("discord", message.id),
         budget_s=RETIRE_TIMEOUT_S,
         failure_errors=(discord.HTTPException,),

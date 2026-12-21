@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
+from dataclasses import replace
 from typing import Any, Literal
 
 import structlog
@@ -16,6 +17,22 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 _log = structlog.get_logger(__name__)
 SaveResult = Literal["saved", "stale", "failed"]
 RuleScope = Literal["agent", "channel"]
+RuleReader = Callable[[str, AsyncSession | None], Awaitable[Subject]]
+
+
+async def save_and_present(
+    write: Awaitable[SaveResult],
+    present: Callable[[SaveResult], Awaitable[None]],
+) -> SaveResult:
+    """Keep the write and its resulting card under one retained owner."""
+    try:
+        result = await write
+    except Exception as error:
+        _log.warning("tool_confirmation.rule_save_failed", error=str(error))
+        result = "failed"
+    await present(result)
+    return result
+
 
 _RULE_SAVES: set[asyncio.Task[SaveResult]] = set()
 
@@ -137,12 +154,20 @@ async def save_always_allow(
     scope: RuleScope,
     subject: Subject,
     clicker: str,
+    reload_subject: RuleReader,
 ) -> SaveResult:
     """CAS after a won settle; a replay of approval never calls this function."""
     channel_id = reference.channel_id if scope == "channel" else None
     expected_revision = (
         reference.channel_revision if scope == "channel" else reference.agent_revision
     )
+
+    async def refresh(session: AsyncSession) -> Subject:
+        current = await reload_subject(clicker, session)
+        if current.platform_user_id != clicker:
+            raise PermissionError("the approving account changed")
+        return replace(current, origin_channel_ids=subject.origin_channel_ids)
+
     try:
         async with factory() as session, session.begin():
             await agent_tool_rules.set_rule(
@@ -158,6 +183,7 @@ async def save_always_allow(
                 set_by=clicker,
                 actor=subject,
                 expected_revision=expected_revision,
+                refresh_actor=refresh,
             )
     except agent_tool_rules.StaleAgentToolRule:
         return "stale"
