@@ -17,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
-import os
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -56,14 +55,13 @@ from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import ConnectorTokenRow, McpOAuthFlowRow, Role
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.testing.crypto import make_fernet
-from daimon.testing.db import build_test_engine
+from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.contracts.ids import Scope
 from mux.testing.drivers.anthropic.ma import list_response, session_response
 from pydantic import HttpUrl, SecretStr
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 _NOW = dt.datetime(2026, 9, 24, 12, 0, tzinfo=dt.UTC)
 _URL = "https://mcp.notion.com/mcp"
@@ -457,7 +455,7 @@ _RACER_PATHS = (("remirror", True), ("fresh_session", True), ("remirror", False)
 
 @pytest.mark.parametrize(("path", "shared"), _RACER_PATHS)
 async def test_three_turns_mirroring_a_new_sign_in_leave_the_grant_in_the_vault(
-    db_clean: None, db_schema: str, monkeypatch: pytest.MonkeyPatch, path: str, shared: bool
+    db_clean: None, db_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, path: str, shared: bool
 ) -> None:
     """The sign-in stores Daimon's grant; the next three turns for the same
     (account, agent) each mirror it over the agent's shared token at the URL.
@@ -468,8 +466,7 @@ async def test_three_turns_mirroring_a_new_sign_in_leave_the_grant_in_the_vault(
     so the shared single-connection fixture would hide it.
     """
     url = _URL
-    dsn = os.environ["DAIMON_DATABASE__TEST_URL"]
-    engines = [build_test_engine(dsn, db_schema, poolclass=NullPool) for _ in range(4)]
+    engines = [sibling_nullpool_engine(db_engine) for _ in range(4)]
     factories = [async_sessionmaker(bind=e, expire_on_commit=False) for e in engines]
     fernet = make_fernet()
     try:
@@ -580,7 +577,7 @@ _MIRROR_PATHS = ("remirror", "fresh_session", "shared_create", "shared_resync")
 
 @pytest.mark.parametrize("path", _MIRROR_PATHS)
 async def test_a_token_removed_while_a_mirror_waits_for_the_lock_is_not_written_back(
-    db_clean: None, db_schema: str, monkeypatch: pytest.MonkeyPatch, path: str
+    db_clean: None, db_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, path: str
 ) -> None:
     """Trace: a mirror starts while the agent holds the token; the detach then
     deletes the stored token and clears the vault copy under the vault lock
@@ -589,8 +586,7 @@ async def test_a_token_removed_while_a_mirror_waits_for_the_lock_is_not_written_
     A mirror that read the tokens before the lock writes the removed token back,
     and it keeps authenticating. Each path must read under the lock.
     """
-    dsn = os.environ["DAIMON_DATABASE__TEST_URL"]
-    engine = build_test_engine(dsn, db_schema, poolclass=NullPool)
+    engine = sibling_nullpool_engine(db_engine)
     factory = async_sessionmaker(bind=engine, expire_on_commit=False)
     fernet = make_fernet()
     owner = uuid.uuid4()

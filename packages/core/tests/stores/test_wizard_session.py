@@ -8,15 +8,13 @@ the platform-user-scoped erasure helpers.
 from __future__ import annotations
 
 import asyncio
-import os
 from datetime import UTC, datetime, timedelta
 
 from daimon.core.stores import wizard_session as store
 from daimon.core.stores.domain import WizardSessionRow
-from daimon.testing.db import build_test_engine
+from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.factories import make_account, make_tenant, make_wizard_session
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 
 async def test_create_wizard_session_returns_pydantic_row_and_get_matches(
@@ -231,7 +229,7 @@ async def test_try_claim_submit_does_not_overwrite_a_newer_edit(db_session: Asyn
 
 async def test_expiry_sweep_does_not_abandon_a_pre_expiry_submit_in_flight(
     db_session: AsyncSession,
-    db_schema: str,
+    db_engine: AsyncEngine,
 ) -> None:
     """The sweep's id snapshot must not overwrite a submit that commits first."""
     expires_at = datetime.now(UTC) + timedelta(seconds=2)
@@ -242,9 +240,7 @@ async def test_expiry_sweep_does_not_abandon_a_pre_expiry_submit_in_flight(
         now=expires_at - timedelta(hours=1),
     )
     await db_session.commit()
-    engine = build_test_engine(
-        os.environ["DAIMON_DATABASE__TEST_URL"], db_schema, poolclass=NullPool
-    )
+    engine = sibling_nullpool_engine(db_engine)
     independent_sessions = async_sessionmaker(bind=engine, expire_on_commit=False)
     submit_now = expires_at - timedelta(seconds=1)
     sweep_now = expires_at + timedelta(seconds=1)

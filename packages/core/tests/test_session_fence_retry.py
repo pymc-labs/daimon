@@ -1,7 +1,6 @@
 """Contention with an independent PostgreSQL connection must release headroom."""
 
 import asyncio
-import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -17,10 +16,13 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 @pytest.mark.parametrize("timeout", [False, True], ids=["proceeds", "busy"])
 async def test_remote_fence_waiter_releases_permit_and_connection(
-    db_committing_engine, db_schema, monkeypatch, timeout
+    db_committing_engine, db_test_schema, monkeypatch, timeout
 ):
     engine = build_test_engine(
-        os.environ["DAIMON_DATABASE__TEST_URL"], db_schema, pool_size=5, max_overflow=10
+        db_committing_engine.url.render_as_string(hide_password=False),
+        db_test_schema,
+        pool_size=5,
+        max_overflow=10,
     )
     factory = async_sessionmaker(engine, expire_on_commit=False)
     attempted = asyncio.Event()

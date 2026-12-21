@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Literal
@@ -28,7 +27,7 @@ from daimon.core.posted_controls.tool_rule_confirmation import (
     snapshot_tool_rule,
 )
 from daimon.core.stores import agent_tool_rules as store
-from daimon.testing.db import build_test_engine
+from daimon.testing.db import DatabasePreflight, build_test_engine
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql.asyncpg import AsyncAdapt_asyncpg_connection
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -175,7 +174,8 @@ async def test_committed_save_waits_for_ack_before_reporting_saved(
     monkeypatch: pytest.MonkeyPatch,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
-    db_schema: str,
+    db_preflight: DatabasePreflight,
+    db_test_schema: str,
 ) -> None:
     tenant = Tenant(platform="discord", external_id=str(uuid.uuid4()))
     db_session.add(tenant)
@@ -201,7 +201,7 @@ async def test_committed_save_waits_for_ack_before_reporting_saved(
             clicker="admin",
         )
     )
-    independent_engine = build_test_engine(os.environ["DAIMON_DATABASE__TEST_URL"], db_schema)
+    independent_engine = build_test_engine(db_preflight.url, db_test_schema)
     try:
         await asyncio.wait_for(committed.wait(), 1)
         assert not save.done(), "the commit landed but its acknowledgement is delayed"

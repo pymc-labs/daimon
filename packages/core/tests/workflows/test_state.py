@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from dataclasses import replace
 from typing import Any
 
@@ -13,11 +12,10 @@ from daimon.core.workflows.access import Who
 from daimon.core.workflows.preflight import Refusal
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.state import STATE_LIMIT
-from daimon.testing.db import build_test_engine
+from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.workflows import NOW, World, make_world
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 SAVES: dict[str, Any] = {
     "f": {
@@ -80,14 +78,13 @@ async def test_a_state_over_the_cap_fails_the_run_and_changes_nothing(
     ), f"{refused}"
 
 
-async def test_two_finishes_at_once_both_land(db_session: AsyncSession, db_schema: str) -> None:
+async def test_two_finishes_at_once_both_land(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
     nodes = {"f": {"kind": "finish", "state": {"${{ inputs.key }}": True}}}
     world = await make_world(db_session, nodes, "f")
     # Own connections: on the shared one the runs would never wait for each other's lock.
-    engines = [
-        build_test_engine(os.environ["DAIMON_DATABASE__TEST_URL"], db_schema, poolclass=NullPool)
-        for _ in range(4)
-    ]
+    engines = [sibling_nullpool_engine(db_engine) for _ in range(4)]
     try:
         await asyncio.gather(
             *(

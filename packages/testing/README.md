@@ -92,23 +92,34 @@ Install the package/plugin with the usual `uv sync --all-extras --all-packages`;
 when plugin autoload is disabled, pass `-p daimon.testing.pytest_plugin` explicitly.
 Database-free tests do not request the preflight or need a database URL.
 
-Aliased or re-exported `db_engine` fixtures reuse the pooled engine within the
-same pytest session when the admitted database URL and worker schema match.
-The last fixture user drains background work, drops the schema and disposes the
-engine. Different databases or schemas retain separate engines; the NullPool
-fixture retains its own pool on the shared schema.
+The first database handle requested by a test prepares its selected schema.
+All other handles in that test share the preparation. Ordinary tests start
+with empty ORM tables. Tables created outside the ORM have their own cleanup.
+
+The pytest session owns the worker's physical engines, keyed by admitted
+database URL and worker schema. Aliases and re-exports reuse those engines.
+The session drains background work, drops the worker's schemas and disposes
+its engines at shutdown. Different admitted targets have separate engines.
+
+A `fresh_schema` test uses one isolated schema across its handles. By default,
+the worker reuses it when its structural fingerprint matches the baseline,
+clears ORM rows and resets advanced sequences. A changed fingerprint causes
+a rebuild. `DAIMON_TEST_FRESH_SCHEMA=1` gives each marked test a private
+schema. Engines owned by the test are disposed before its private schema drops.
+
+For a dedicated pool, use `db_preflight.url` and `db_test_schema`. For an
+independent unpooled engine, use `sibling_nullpool_engine(db_engine)`.
+Dispose dedicated engines in the fixture or test that creates them.
 
 # Pooled committing engine
 
-`db_committing_engine` is a pooled engine (pool 5 plus 10 overflow, as in
-production) on the worker schema, for tests whose sessions really `COMMIT` or
-that need several independent connections. It replaces `db_nullpool_engine`,
-which opens a new connection, about 20 ms, for every checkout. Statements stay
-prepared on a warm connection, and code that gates on its pool
-(`session_preparation_gate.pool_headroom`) takes the production path. The
-pool is session-scoped (`db_committing_pool`); the per-test fixture adds the
-checks below. `DAIMON_TEST_NULLPOOL=1` makes the pool a NullPool again, which
-restores the old behaviour.
+`db_committing_engine` provides independent transactions with a pool of
+five connections plus ten overflow connections. It keeps prepared statements
+warm and exercises the production pool-headroom calculation. Both
+`db_committing_pool` and `db_committing_engine` are function-scoped fixtures.
+Ordinary tests reuse the session-owned physical pool. Marked tests receive
+a pool on their selected schema. `db_committing_engine` adds the checks below.
+`DAIMON_TEST_NULLPOOL=1` uses a fresh connection for each checkout.
 
 Keep `db_nullpool_engine` for a test that:
 

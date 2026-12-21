@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import os
 import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -34,13 +33,12 @@ from daimon.core.turn import run as run_module
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.prepare import CreatedSession, create_ma_session
 from daimon.testing.builders import new_thread_session
-from daimon.testing.db import build_test_engine
+from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.testing.drivers.anthropic.ma import MARouter
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .test_run_prepared_turn import (  # pyright: ignore[reportPrivateUsage]
     _admission,
@@ -227,13 +225,11 @@ async def test_a_successful_create_archives_nothing(
 
 @asynccontextmanager
 async def _committing_deps(
-    db_schema: str, upstream: _Upstream
+    db_engine: AsyncEngine, upstream: _Upstream
 ) -> AsyncIterator[tuple[TurnDeps, async_sessionmaker[AsyncSession]]]:
     """Deps on a NullPool engine: recovery commits and takes a connection-scoped
     advisory lock, which the shared-connection fixture would hide."""
-    engine = build_test_engine(
-        os.environ["DAIMON_DATABASE__TEST_URL"], db_schema, poolclass=NullPool
-    )
+    engine = sibling_nullpool_engine(db_engine)
     try:
         sessionmaker = async_sessionmaker(bind=engine, expire_on_commit=False)
         yield dataclasses.replace(upstream.deps(sessionmaker)), sessionmaker
@@ -286,7 +282,7 @@ async def _replace_dead_session(
 
 async def test_ceiling_during_recovery_lookup_archives_the_replacement_session(
     db_session: AsyncSession,
-    db_schema: str,
+    db_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Dead-session recovery has `created is None` when the cancel lands inside
@@ -305,7 +301,7 @@ async def test_ceiling_during_recovery_lookup_archives_the_replacement_session(
     upstream = _Upstream(dead_session_ids={"sess_old"})
     reached = _patch_lookup(monkeypatch, _never)
 
-    async with _committing_deps(db_schema, upstream) as (deps, sessionmaker):
+    async with _committing_deps(db_engine, upstream) as (deps, sessionmaker):
         with pytest.raises(TimeoutError):
             await _run_until_ceiling_expires(
                 reached,
@@ -325,7 +321,7 @@ async def test_ceiling_during_recovery_lookup_archives_the_replacement_session(
 
 async def test_database_error_during_recovery_lookup_archives_the_replacement_session(
     db_session: AsyncSession,
-    db_schema: str,
+    db_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tenant = await make_tenant(db_session)
@@ -342,7 +338,7 @@ async def test_database_error_during_recovery_lookup_archives_the_replacement_se
     upstream = _Upstream(dead_session_ids={"sess_old"})
     _patch_lookup(monkeypatch, _fail)
 
-    async with _committing_deps(db_schema, upstream) as (deps, sessionmaker):
+    async with _committing_deps(db_engine, upstream) as (deps, sessionmaker):
         with pytest.raises(_LookupBoom):
             await _replace_dead_session(
                 deps,
@@ -359,7 +355,7 @@ async def test_database_error_during_recovery_lookup_archives_the_replacement_se
 
 async def test_successful_recovery_archives_nothing(
     db_session: AsyncSession,
-    db_schema: str,
+    db_engine: AsyncEngine,
 ) -> None:
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
@@ -374,7 +370,7 @@ async def test_successful_recovery_archives_nothing(
     await db_session.commit()
     upstream = _Upstream(dead_session_ids={"sess_old"})
 
-    async with _committing_deps(db_schema, upstream) as (deps, sessionmaker):
+    async with _committing_deps(db_engine, upstream) as (deps, sessionmaker):
         replacement = await _replace_dead_session(
             deps,
             tenant_id=tenant.id,
@@ -395,7 +391,7 @@ async def test_successful_recovery_archives_nothing(
 
 async def test_recovery_adopting_another_turns_replacement_archives_nothing(
     db_session: AsyncSession,
-    db_schema: str,
+    db_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The adopted session is a live row another turn created. It never passes
@@ -424,7 +420,7 @@ async def test_recovery_adopting_another_turns_replacement_archives_nothing(
     # An adopt that reached create would also reach the lookup: make that loud.
     _patch_lookup(monkeypatch, _fail)
 
-    async with _committing_deps(db_schema, upstream) as (deps, sessionmaker):
+    async with _committing_deps(db_engine, upstream) as (deps, sessionmaker):
         replacement = await _replace_dead_session(
             deps,
             tenant_id=tenant.id,

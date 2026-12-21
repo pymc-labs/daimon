@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
-import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -50,7 +49,7 @@ from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.turn_queue import TurnQueue
 from daimon.testing import build_turn_router
-from daimon.testing.db import build_test_engine
+from daimon.testing.db import build_test_engine, require_owned_sessionmaker
 from daimon.testing.factories import make_ledger_entry, make_tenant
 from daimon.testing.membership import FixtureMembershipResolver
 from daimon.testing.settings_mock import PLAIN_CARDS, mock_settings
@@ -549,13 +548,12 @@ async def test_discord_refuses_a_departed_member_before_running_a_dm(
 
 
 @pytest.fixture
-async def pooled_dm_sessionmaker(db_test_schema):
+async def pooled_dm_sessionmaker(db_preflight, db_test_schema):
     # Concurrent membership, reply and pre-delivery reads need independent
     # connections; the ordinary fixture deliberately shares one transaction.
-    engine = build_test_engine(
-        os.environ["DAIMON_DATABASE__TEST_URL"], db_test_schema, pool_size=8, max_overflow=0
-    )
+    engine = build_test_engine(db_preflight.url, db_test_schema, pool_size=8, max_overflow=0)
     try:
+        require_owned_sessionmaker(engine)
         yield async_sessionmaker(engine, expire_on_commit=False)
     finally:
         await engine.dispose()
@@ -667,7 +665,7 @@ class _HeldStream(httpx.AsyncByteStream):
 
 @pytest.mark.parametrize("interrupt_fails", [False, True], ids=["interrupted", "unconfirmed"])
 async def test_discord_drain_stops_a_running_dm_and_never_starts_a_queued_one(
-    db_session, db_schema, monkeypatch, interrupt_fails
+    db_session, pooled_dm_sessionmaker, monkeypatch, interrupt_fails
 ):
     """#16: a shutdown cancels a DM whose turn MA is still running. A DM has no
     marker for boot recovery, so its cleanup interrupts the session, or marks
@@ -704,10 +702,7 @@ async def test_discord_drain_stops_a_running_dm_and_never_starts_a_queued_one(
 
     monkeypatch.setitem(globals(), "build_turn_router", holding_router)
     # Two DMs run concurrently, so they need pooled connections, not the test's one.
-    engine = build_test_engine(
-        os.environ["DAIMON_DATABASE__TEST_URL"], db_schema, pool_size=8, max_overflow=0
-    )
-    db_session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    db_session_factory = pooled_dm_sessionmaker
     tenant, deps, admission, sent, *_ = await _setup(db_session, db_session_factory)
     route = await _start(tenant, deps, admission)
     settings = MagicMock()
@@ -790,7 +785,6 @@ async def test_discord_drain_stops_a_running_dm_and_never_starts_a_queued_one(
     assert statuses == (["dead"] if interrupt_fails else ["live"]), (
         "an unconfirmed interrupt retires the mapping so the next DM gets a fresh session"
     )
-    await engine.dispose()
     assert stored is not None and stored.claimed_at is None, "the claim is released"
     assert stored.recent_message_ids == ["1"], "the queued DM was never claimed"
 

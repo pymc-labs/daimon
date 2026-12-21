@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import time
 import uuid
 from dataclasses import dataclass, field, replace
@@ -97,6 +96,7 @@ from daimon.core.turn.prepare import (
 from daimon.core.turn_hold import TurnHold
 from daimon.core.usage_sweep import settle_stamped_session
 from daimon.testing.builders import admit_chat, new_agent_file, new_thread_session, plain_turn_deps
+from daimon.testing.db import DatabasePreflight
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
@@ -1894,7 +1894,8 @@ async def test_the_transfer_hook_is_given_the_old_session_and_its_result_is_moun
 
 async def test_a_crash_after_the_successor_exists_finishes_the_supersede_on_the_next_bind(
     db_session: AsyncSession,
-    db_schema: str,
+    db_preflight: DatabasePreflight,
+    db_test_schema: str,
 ) -> None:
     """The successor is created and committed before the old row is closed, so
     a process that dies between them leaves two live rows and one usable
@@ -1903,8 +1904,8 @@ async def test_a_crash_after_the_successor_exists_finishes_the_supersede_on_the_
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
     engine = create_async_engine(
-        os.environ["DAIMON_DATABASE__TEST_URL"],
-        connect_args={"server_settings": {"search_path": f"{db_schema},public"}},
+        db_preflight.url,
+        connect_args={"server_settings": {"search_path": f"{db_test_schema},public"}},
         pool_size=2,
         max_overflow=0,
         pool_timeout=0.05,
@@ -2157,6 +2158,7 @@ async def test_the_missing_skill_message_holds_through_the_replacement_backoff(
 async def test_two_concurrent_preparations_for_one_caller_create_exactly_one_session(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    db_preflight: DatabasePreflight,
 ) -> None:
     """Two mentions landing together must not mint two sessions for one task.
 
@@ -2169,7 +2171,7 @@ async def test_two_concurrent_preparations_for_one_caller_create_exactly_one_ses
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
     schema = (await db_session.execute(text("SELECT current_schema()"))).scalar_one()
-    dsn = os.environ["DAIMON_DATABASE__TEST_URL"]
+    dsn = db_preflight.url
     engines = [
         create_async_engine(
             dsn, connect_args={"server_settings": {"search_path": f"{schema},public"}}
@@ -2212,7 +2214,8 @@ async def test_two_concurrent_preparations_for_one_caller_create_exactly_one_ses
 @pytest.mark.parametrize("replacement", [False, True], ids=["fresh", "replacement"])
 async def test_fresh_burst_waits_before_pool_checkout(
     db_session: AsyncSession,
-    db_schema: str,
+    db_preflight: DatabasePreflight,
+    db_test_schema: str,
     monkeypatch: pytest.MonkeyPatch,
     pool_size: int,
     gate_limit: int,
@@ -2226,8 +2229,8 @@ async def test_fresh_burst_waits_before_pool_checkout(
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
     engine = create_async_engine(
-        os.environ["DAIMON_DATABASE__TEST_URL"],
-        connect_args={"server_settings": {"search_path": f"{db_schema},public"}},
+        db_preflight.url,
+        connect_args={"server_settings": {"search_path": f"{db_test_schema},public"}},
         pool_size=pool_size,
         max_overflow=0,
         pool_timeout=0.05,
@@ -3419,7 +3422,7 @@ def _mark_headless_handle(transport, session_id):
 
 @pytest.mark.parametrize("entry", ["handle", "prepared"])
 async def test_concurrent_sends_and_replacement_preserve_pool_headroom(
-    db_session, db_committing_engine, db_schema, monkeypatch, entry
+    db_session, db_committing_engine, db_test_schema, monkeypatch, entry
 ):
     """Sol's paused production recheck probe, with preparation and replacement.
 
@@ -3439,8 +3442,8 @@ async def test_concurrent_sends_and_replacement_preserve_pool_headroom(
         await _prepare_message(deps, first, tenant=tenant, account=account) for _ in range(15)
     ]
     engine = build_test_engine(
-        os.environ["DAIMON_DATABASE__TEST_URL"],
-        db_schema,
+        db_committing_engine.url.render_as_string(hide_password=False),
+        db_test_schema,
         pool_size=5,
         max_overflow=10,
         pool_timeout=2,
@@ -3588,7 +3591,7 @@ async def test_concurrent_sends_and_replacement_preserve_pool_headroom(
 
 @pytest.mark.parametrize("entry", ["handle", "prepared"])
 async def test_sends_complete_while_two_replacements_block_on_ma_io(
-    db_session, db_committing_engine, db_schema, monkeypatch, entry
+    db_session, db_committing_engine, db_test_schema, monkeypatch, entry
 ):
     """Two checkpoints, then two MA creates, must leave sends usable at 5+10."""
     from daimon.core.session_preparation_gate import PreparationGate
@@ -3621,8 +3624,8 @@ async def test_sends_complete_while_two_replacements_block_on_ma_io(
     }
 
     engine = build_test_engine(
-        os.environ["DAIMON_DATABASE__TEST_URL"],
-        db_schema,
+        db_committing_engine.url.render_as_string(hide_password=False),
+        db_test_schema,
         pool_size=5,
         max_overflow=10,
         pool_timeout=2,
@@ -3761,7 +3764,7 @@ async def test_sends_complete_while_two_replacements_block_on_ma_io(
 @pytest.mark.parametrize("contended", [False, True])
 @pytest.mark.parametrize("blocked_phase", ["checkpoint", "create"])
 async def test_independent_sends_during_replacements_with_old_session_waiters(
-    db_session, db_committing_engine, db_schema, monkeypatch, entry, contended, blocked_phase
+    db_session, db_committing_engine, db_test_schema, monkeypatch, entry, contended, blocked_phase
 ):
     """Two checkpoints, then two MA creates, must leave sends usable at 5+10."""
     from daimon.core.session_preparation_gate import PreparationGate
@@ -3807,8 +3810,8 @@ async def test_independent_sends_during_replacements_with_old_session_waiters(
     ]
 
     engine = build_test_engine(
-        os.environ["DAIMON_DATABASE__TEST_URL"],
-        db_schema,
+        db_committing_engine.url.render_as_string(hide_password=False),
+        db_test_schema,
         pool_size=5,
         max_overflow=10,
         pool_timeout=2,
@@ -4031,7 +4034,7 @@ async def test_replacement_prelock_ma_work_exceeds_old_fence_budget(
 
 @pytest.mark.parametrize("queue", ["gate", "same_session"])
 async def test_turn_queued_behind_long_replacements_waits_then_runs(
-    db_session, db_committing_engine, db_schema, monkeypatch, queue
+    db_session, db_committing_engine, db_test_schema, monkeypatch, queue
 ):
     from daimon.core.session_preparation_gate import PreparationGate, preparation_counts
     from daimon.core.turn import run as turn_run
@@ -4045,7 +4048,10 @@ async def test_turn_queued_behind_long_replacements_waits_then_runs(
     account = await _account_of(seed_factory, first.admission.account_id)
     await _prepare(deps, first.admission, tenant=tenant, account=account, thread_id="replacement-2")
     engine = build_test_engine(
-        os.environ["DAIMON_DATABASE__TEST_URL"], db_schema, pool_size=5, max_overflow=10
+        db_committing_engine.url.render_as_string(hide_password=False),
+        db_test_schema,
+        pool_size=5,
+        max_overflow=10,
     )
     factory = async_sessionmaker(engine, expire_on_commit=False)
     deps = replace(deps, sessionmaker=factory, preparation_gate=PreparationGate(2))

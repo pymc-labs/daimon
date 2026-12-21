@@ -248,6 +248,7 @@ def fixed_card_clock(request, monkeypatch):
 @pytest.mark.usefixtures("db_preflight")
 def test_prepared_engine_routes_share_one_boundary(pytester: pytest.Pytester) -> None:
     root = Path(__file__).resolve().parents[3]
+    pytester.syspathinsert(root / "tests")
     pytester.makeconftest(
         """
 from collections import Counter
@@ -260,6 +261,8 @@ from daimon.testing.db import (
 )
 from packages.core.tests.creation_exit_checks.conftest import bounded_engine
 from packages.core.tests.workflows.conftest import apart_sm
+from integration.conftest import schema_engine
+from integration.test_direct_messages import pooled_dm_sessionmaker
 from sqlalchemy import event
 
 ordinary_alias = db_engine
@@ -416,6 +419,46 @@ def test_dynamic_engine_prepares_once(request, session_loop, db_schema, recorded
         assert session_loop.run_until_complete(tenant_count(handle, db_schema)) == 1, (
             "later dynamic requests retain the seed"
         )
+
+    from daimon.testing import db as shared
+    from sqlalchemy.engine import make_url
+
+    admitted = make_url(request.getfixturevalue("db_preflight").url)
+    selected = request.getfixturevalue("db_test_schema")
+    assert selected == db_schema
+    allocated = []
+    create = shared.create_async_engine
+
+    def checked_create(url, **options):
+        same_target = make_url(url) == admitted
+        assert same_target, "dedicated engine used an address outside its admission"
+        engine = create(url, **options)
+        allocated.append(engine)
+        return engine
+
+    async def verify(factory, tenant_id):
+        async with factory() as session:
+            actual = (
+                await session.execute(text("SELECT current_database(), current_schema()"))
+            ).one()
+            assert tuple(actual) == (admitted.database, selected)
+            assert await session.scalar(
+                text("SELECT count(*) FROM tenants WHERE id = :id"), {"id": tenant_id}
+            ) == 1, "both dedicated pools see the funded tenant"
+            assert await tenant_count(session, selected) == 2, "the original seed survived"
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(shared, "create_async_engine", checked_create)
+        patch.setenv(
+            "DAIMON_DATABASE__TEST_URL",
+            "postgresql+asyncpg://127.0.0.1:1/unadmitted_database",
+        )
+        engine, routines, tenant_id = request.getfixturevalue("schema_engine")
+        messages = request.getfixturevalue("pooled_dm_sessionmaker")
+        assert allocated == [engine, messages.kw["bind"]]
+        for factory in (routines, messages):
+            session_loop.run_until_complete(verify(factory, tenant_id))
+    assert recorded[0][wipe_start:] == [db_schema], "dedicated pools must not wipe again"
 
 
 async def verify_worker_handles(recorded, db_schema, db_engine, db_nullpool_engine, db_committing_pool):
@@ -599,20 +642,83 @@ def test_dedicated_database_fixtures_require_a_prepared_target() -> None:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name
         )
         dependencies = {arg.arg for arg in fixture.args.args}
+        calls = [
+            node
+            for node in ast.walk(fixture)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        ]
         if required == "sibling_nullpool_engine":
-            prepared = "db_engine" in dependencies and any(
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == required
-                and any(isinstance(arg, ast.Name) and arg.id == "db_engine" for arg in node.args)
-                for node in ast.walk(fixture)
+            siblings = [call for call in calls if call.func.id == required]
+            prepared = (
+                "db_engine" in dependencies
+                and bool(siblings)
+                and all(
+                    len(call.args) == 1 and ast.unparse(call.args[0]) == "db_engine"
+                    for call in siblings
+                )
             )
+        elif name == "search_apps":
+            factories = [call for call in calls if call.func.id == "async_sessionmaker"]
+            prepared = (
+                {"db_engine", "db_schema", "db_test_schema", "_search_apps_cache"} <= dependencies
+                and bool(factories)
+                and all(
+                    call.args and ast.unparse(call.args[0]) == "db_engine" for call in factories
+                )
+            )
+        elif name == "oauth_storage":
+            storage = [call for call in calls if call.func.id == "build_hub_kv_base"]
+            urls = [
+                keyword.value
+                for call in storage
+                for keyword in call.keywords
+                if keyword.arg == "database_url"
+            ]
+            prepared = (
+                required in dependencies
+                and bool(storage)
+                and len(urls) == len(storage)
+                and all(
+                    isinstance(url, ast.JoinedStr)
+                    and len(url.values) >= 2
+                    and isinstance(url.values[-2], ast.Constant)
+                    and str(url.values[-2].value).endswith("search_path%3D")
+                    and isinstance(url.values[-1], ast.FormattedValue)
+                    and ast.unparse(url.values[-1].value) == required
+                    for url in urls
+                )
+            )
+        elif name == "origin_clock":
+            qualified = {
+                target.id
+                for node in ast.walk(fixture)
+                if isinstance(node, ast.Assign) and isinstance(node.value, ast.JoinedStr)
+                for target in node.targets
+                if isinstance(target, ast.Name)
+                and len(node.value.values) >= 2
+                and isinstance(node.value.values[1], ast.FormattedValue)
+                and ast.unparse(node.value.values[1].value) == required
+            }
+            prepared = required in dependencies and {"table_sql", "clock_sql"} <= qualified
         else:
-            prepared = required in dependencies
-            if name == "search_apps":
-                prepared = prepared and "_search_apps_cache" in dependencies
+            builder = "wipe_schema" if name in {"lock_key", "owner_key"} else "build_test_engine"
+            builders = [call for call in calls if call.func.id == builder]
+            prepared = (
+                required in dependencies
+                and bool(builders)
+                and all(
+                    len(call.args) >= 2 and ast.unparse(call.args[1]) == required
+                    for call in builders
+                )
+            )
+            if name in {"schema_engine", "pooled_dm_sessionmaker"}:
+                prepared = (
+                    prepared
+                    and "db_preflight" in dependencies
+                    and all(ast.unparse(call.args[0]) == "db_preflight.url" for call in builders)
+                )
         if not prepared:
-            missing.append(f"{file}::{name} needs {required}")
+            missing.append(f"{file}::{name} must use {required} in its database construction")
     assert not missing, "\n".join(missing)
 
 

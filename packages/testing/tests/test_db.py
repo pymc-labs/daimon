@@ -16,6 +16,7 @@ from daimon.core import agent_identity
 from daimon.core._models import Base
 from daimon.testing.db import (
     _WORKER_ENGINES,  # pyright: ignore[reportPrivateUsage]
+    DatabasePreflight,
     _assert_committing_pool_clean,  # pyright: ignore[reportPrivateUsage]
     _create_schema_with_tables,  # pyright: ignore[reportPrivateUsage]
     _drain_background_tasks,  # pyright: ignore[reportPrivateUsage]
@@ -27,6 +28,7 @@ from daimon.testing.db import (
     _require_test_dsn,  # pyright: ignore[reportPrivateUsage]
     _schema_fingerprint,  # pyright: ignore[reportPrivateUsage]
     build_test_engine,
+    sibling_nullpool_engine,
     sweep_orphan_schemas,
     truncate_all,
     wipe_schema,
@@ -180,14 +182,14 @@ async def test_committing_pool_guard_rejects_a_session_fence_permit_never_releas
 @pytest.mark.fresh_schema
 async def test_ddl_schema_is_rebuilt_after_a_test_commits_ddl_or_rows(
     db_session: AsyncSession,
-    db_preflight: object,
+    db_preflight: DatabasePreflight,
     db_schema: str,
     request: pytest.FixtureRequest,
 ) -> None:
     """A fresh_schema test that commits leaves the next one a clean, ORM-shaped schema."""
     if os.environ.get("DAIMON_TEST_FRESH_SCHEMA") == "1":
         pytest.skip("DAIMON_TEST_FRESH_SCHEMA=1 gives every fresh_schema test a private schema")
-    url = os.environ["DAIMON_DATABASE__TEST_URL"]
+    url = db_preflight.url
     worker = request.config.stash[_WORKER_ENGINES][(make_url(url), db_schema)]
     assert worker.ddl is not None
     ddl = worker.ddl
@@ -237,14 +239,14 @@ async def test_ddl_schema_is_rebuilt_after_a_test_commits_ddl_or_rows(
 @pytest.mark.fresh_schema
 async def test_ddl_schema_restarts_sequences_an_earlier_test_advanced(
     db_session: AsyncSession,
-    db_preflight: object,
+    db_preflight: DatabasePreflight,
     db_schema: str,
     request: pytest.FixtureRequest,
 ) -> None:
     """Rolled-back inserts still consume ids; a fresh_schema test must start at 1 again."""
     if os.environ.get("DAIMON_TEST_FRESH_SCHEMA") == "1":
         pytest.skip("DAIMON_TEST_FRESH_SCHEMA=1 gives every fresh_schema test a private schema")
-    url = os.environ["DAIMON_DATABASE__TEST_URL"]
+    url = db_preflight.url
     worker = request.config.stash[_WORKER_ENGINES][(make_url(url), db_schema)]
     assert worker.ddl is not None
     ddl = worker.ddl
@@ -312,7 +314,7 @@ _COMMITTED_DDL = [
 @pytest.mark.parametrize("statement", _COMMITTED_DDL)
 async def test_ddl_schema_fingerprint_notices_committed_ddl_of_every_kind(
     db_session: AsyncSession,
-    db_preflight: object,
+    db_preflight: DatabasePreflight,
     db_schema: str,
     request: pytest.FixtureRequest,
     statement: str,
@@ -320,7 +322,7 @@ async def test_ddl_schema_fingerprint_notices_committed_ddl_of_every_kind(
     """Every kind of committed DDL changes the fingerprint, so the next test gets a rebuild."""
     if os.environ.get("DAIMON_TEST_FRESH_SCHEMA") == "1":
         pytest.skip("DAIMON_TEST_FRESH_SCHEMA=1 gives every fresh_schema test a private schema")
-    url = os.environ["DAIMON_DATABASE__TEST_URL"]
+    url = db_preflight.url
     worker = request.config.stash[_WORKER_ENGINES][(make_url(url), db_schema)]
     assert worker.ddl is not None
     ddl = worker.ddl
@@ -336,14 +338,14 @@ async def test_ddl_schema_fingerprint_notices_committed_ddl_of_every_kind(
 @pytest.mark.fresh_schema
 async def test_ddl_schema_baseline_holds_the_watch_ports_so_installing_them_is_free(
     db_session: AsyncSession,
-    db_preflight: object,
+    db_preflight: DatabasePreflight,
     db_schema: str,
     request: pytest.FixtureRequest,
 ) -> None:
     """Watch tests commit ``install_poll_ports``; that must not cost the next test a rebuild."""
     if os.environ.get("DAIMON_TEST_FRESH_SCHEMA") == "1":
         pytest.skip("DAIMON_TEST_FRESH_SCHEMA=1 gives every fresh_schema test a private schema")
-    url = os.environ["DAIMON_DATABASE__TEST_URL"]
+    url = db_preflight.url
     worker = request.config.stash[_WORKER_ENGINES][(make_url(url), db_schema)]
     assert worker.ddl is not None
     ddl = worker.ddl
@@ -380,6 +382,9 @@ async def test_fresh_schema_routes_all_engines_to_one_ddl_database(
     db_committing_engine: AsyncEngine,
     db_nullpool_engine: AsyncEngine,
     db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    db_preflight: DatabasePreflight,
+    monkeypatch: pytest.MonkeyPatch,
     db_schema: str,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     request: pytest.FixtureRequest,
@@ -412,11 +417,19 @@ async def test_fresh_schema_routes_all_engines_to_one_ddl_database(
     assert await db_session.scalar(probe, {"id": tenant.id}) == 7, (
         "the selected session sees the committed row and column"
     )
-    worker_engine = build_test_engine(
-        os.environ["DAIMON_DATABASE__TEST_URL"], db_schema, poolclass=NullPool
-    )
+    async with db_session_factory() as reader:
+        assert await reader.scalar(text("SELECT current_schema()")) == schema
+        assert await reader.scalar(probe, {"id": tenant.id}) == 7
+
+    monkeypatch.delenv("DAIMON_DATABASE__TEST_URL")
+    worker_engine = build_test_engine(db_preflight.url, db_schema, poolclass=NullPool)
     try:
         async with worker_engine.connect() as worker:
+            assert (
+                await worker.scalar(text("SELECT current_database()"))
+                == make_url(db_preflight.url).database
+            )
+            assert await worker.scalar(text("SELECT current_schema()")) == db_schema
             assert (
                 await worker.scalar(
                     text("SELECT count(*) FROM tenants WHERE id = :id"), {"id": tenant.id}
@@ -453,9 +466,7 @@ async def test_other_connections_see_worker_schema_and_committed_rows_when_pinne
         ).scalar_one()
         assert seen == 1, "a second pooled connection must see rows committed via db_session"
 
-    nullpool = build_test_engine(
-        os.environ["DAIMON_DATABASE__TEST_URL"], db_schema, poolclass=NullPool
-    )
+    nullpool = sibling_nullpool_engine(db_engine)
     try:
         async with nullpool.connect() as conn:
             assert (await conn.execute(text("SELECT current_schema()"))).scalar_one() == db_schema
@@ -724,7 +735,8 @@ async def test_background_face_transaction_finishes_before_fresh_schema_drop(
     monkeypatch.setattr(agent_identity, "get_or_create_avatar", blocked_face)
     task: asyncio.Task[None] | None = None
     schema: str | None = None
-    fresh = _fresh_schema_session(os.environ["DAIMON_DATABASE__TEST_URL"])
+    url = os.environ["DAIMON_DATABASE__TEST_URL"]
+    fresh = _fresh_schema_session(url)
     try:
         session = await fresh.__aenter__()
         schema = (await session.execute(text("SELECT current_schema()"))).scalar_one()
@@ -744,9 +756,7 @@ async def test_background_face_transaction_finishes_before_fresh_schema_drop(
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         if schema is not None:
-            cleanup = build_test_engine(
-                os.environ["DAIMON_DATABASE__TEST_URL"], schema, poolclass=NullPool
-            )
+            cleanup = build_test_engine(url, schema, poolclass=NullPool)
             try:
                 async with cleanup.begin() as conn:
                     await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))

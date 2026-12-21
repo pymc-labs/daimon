@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import re
 import uuid
 from collections.abc import AsyncIterator
@@ -39,7 +38,7 @@ from daimon.core.stores import tenant_ledger
 from daimon.core.stores.thread_sessions import list_orphaned_turns
 from daimon.core.turn.deps import build_turn_deps
 from daimon.testing import build_turn_router
-from daimon.testing.db import build_test_engine
+from daimon.testing.db import DatabasePreflight, build_test_engine
 from daimon.testing.factories import make_tenant
 from daimon.testing.membership import FixtureMembershipResolver
 from daimon.testing.settings_mock import mock_settings
@@ -248,15 +247,14 @@ _GONE = {"type": "error", "error": {"type": "not_found_error", "message": "sessi
 async def test_a_drain_during_mention_recovery_leaves_the_replacement_recoverable(
     mock_build_context_xml: AsyncMock,
     db_session: AsyncSession,
-    db_schema: str,
+    db_preflight: DatabasePreflight,
+    db_test_schema: str,
 ) -> None:
     """Re-review #823, mention path (the continuation path shares its
     bookkeeping): the first session is gone, the replacement accepts the turn
     and keeps running, and the drain cuts it. The marker must name the
     replacement so the next boot interrupts the session actually running."""
-    engine = build_test_engine(
-        os.environ["DAIMON_DATABASE__TEST_URL"], db_schema, pool_size=4, max_overflow=0
-    )
+    engine = build_test_engine(db_preflight.url, db_test_schema, pool_size=4, max_overflow=0)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     tenant = await make_tenant(db_session, platform="discord", workspace_id="123456")
     await tenant_ledger.insert_entry(

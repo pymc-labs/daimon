@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace
@@ -62,7 +61,7 @@ from daimon.core.wizard.answers import format_answer_block
 from daimon.core.wizard.spec import Option, Step, StepKind, WizardSpec
 from daimon.core.wizard.state import WizardState, WizardStatus, build_custom_id
 from daimon.testing import build_turn_router
-from daimon.testing.db import build_test_engine
+from daimon.testing.db import DatabasePreflight, build_test_engine
 from daimon.testing.factories import make_tenant, make_thread_session, make_wizard_session
 from daimon.testing.membership import FixtureMembershipResolver
 from discord.components import ActionRow
@@ -716,15 +715,17 @@ async def _submit_and_drain(
 
 @pytest.mark.parametrize("owned_intent", [True, False], ids=["owned-intent", "legacy-unowned"])
 async def test_card_recovery_leaves_an_owner_protected_wizard_card_to_marker_recovery(
-    db_session: AsyncSession, db_schema: str, monkeypatch: pytest.MonkeyPatch, owned_intent: bool
+    db_session: AsyncSession,
+    db_preflight: DatabasePreflight,
+    db_test_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+    owned_intent: bool,
 ) -> None:
     """Re-review #823: while the drained process's advisory lock or heartbeat
     is still live, the successor must not turn its working card terminal.
     Otherwise marker recovery, once the owner expires, finds a finished card,
     clears the marker and never interrupts the still-running session."""
-    engine = build_test_engine(
-        os.environ["DAIMON_DATABASE__TEST_URL"], db_schema, pool_size=4, max_overflow=0
-    )
+    engine = build_test_engine(db_preflight.url, db_test_schema, pool_size=4, max_overflow=0)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     tenant = await _seed_funded_tenant(db_session, workspace_id="800003504")
     row = await _seed_review_row(factory, tenant=tenant)
@@ -823,14 +824,12 @@ async def test_card_recovery_leaves_an_owner_protected_wizard_card_to_marker_rec
 
 
 async def test_a_drain_during_dead_session_recovery_leaves_the_replacement_recoverable(
-    db_session: AsyncSession, db_schema: str
+    db_session: AsyncSession, db_preflight: DatabasePreflight, db_test_schema: str
 ) -> None:
     """Re-review #823: the first session is gone, recovery moves the turn onto
     a replacement that MA accepts and keeps running, and the drain cuts it.
     The marker must name the replacement, so boot interrupts that session."""
-    engine = build_test_engine(
-        os.environ["DAIMON_DATABASE__TEST_URL"], db_schema, pool_size=4, max_overflow=0
-    )
+    engine = build_test_engine(db_preflight.url, db_test_schema, pool_size=4, max_overflow=0)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     tenant = await _seed_funded_tenant(db_session, workspace_id="800003505")
     row = await _seed_review_row(factory, tenant=tenant)

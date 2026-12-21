@@ -341,12 +341,12 @@ async def _run_batch(
 
 async def test_discord_admission_100_and_200_one_tenant(
     db_engine: AsyncEngine,
-    db_schema: str,
+    db_test_schema: str,
     tmp_path: Path,
 ) -> None:
-    url = os.environ["DAIMON_DATABASE__TEST_URL"]
-    engine = build_test_engine(url, db_schema, pool_size=20, max_overflow=10)
-    observer = build_test_engine(url, db_schema, pool_size=1, max_overflow=0)
+    url = db_engine.url.render_as_string(hide_password=False)
+    engine = build_test_engine(url, db_test_schema, pool_size=20, max_overflow=10)
+    observer = build_test_engine(url, db_test_schema, pool_size=1, max_overflow=0)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     anthropic: AsyncAnthropic | None = None
     try:

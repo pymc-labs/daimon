@@ -60,7 +60,6 @@ RECORDER = EffectRecorder()
 PATCH = pytest.MonkeyPatch()
 NOW = datetime(2026, 10, 9, tzinfo=UTC)
 INSTRUMENTATION_ERRORS: list[str] = []
-TEST_DSN = os.environ["DAIMON_DATABASE__TEST_URL"]
 # One child process replays many scenarios. The manifest lists, per node id, the
 # output file and the optional production mutation for that scenario.
 MANIFEST = json.loads(Path(os.environ["DAIMON_ORACLE_MANIFEST"]).read_text())
@@ -724,9 +723,9 @@ async def drain_boundaries() -> None:
     await platform_names.settle()
 
 
-async def database(schema: str) -> object:
+async def database(url: str, schema: str) -> object:
     engine = create_async_engine(
-        TEST_DSN,
+        url,
         poolclass=NullPool,
         connect_args={"server_settings": {"search_path": f"{schema}, public"}},
     )
@@ -766,12 +765,15 @@ def pytest_runtest_call(item: Any) -> Generator[None]:
     runner = item.funcargs.get("_session_scoped_runner")
     if runner is not None:
         runner.run(drain_boundaries())
-    schema = item.funcargs.get("db_schema")
+    target = item.funcargs.get("_db_target")
     session = item.funcargs.get("db_session")
     if runner is not None and isinstance(session, AsyncSession):
         snapshot = runner.run(RECORDER.database(session))
+    elif target is not None:
+        url = target.session_engine.url.render_as_string(hide_password=False)
+        snapshot = asyncio.run(database(url, target.schema))
     else:
-        snapshot = asyncio.run(database(schema)) if schema else None
+        snapshot = None
     (OUTPUT_DIR / f"{cast(Any, entry_for(item.nodeid))['key']}.json").write_text(
         RECORDER.transcript(database=snapshot, epoch=NOW)
     )

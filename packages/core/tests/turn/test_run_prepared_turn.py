@@ -10,7 +10,6 @@ import asyncio
 import contextlib
 import dataclasses
 import json
-import os
 import re
 import subprocess
 import sys
@@ -53,7 +52,7 @@ from daimon.core.turn.run import RunOutcome, _is_dead_session, run_prepared_turn
 from daimon.core.turn.state import TextBlock, TurnState
 from daimon.core.turn.termination import TerminationReason
 from daimon.testing.builders import plain_turn_deps
-from daimon.testing.db import build_test_engine
+from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.turn_fakes import RecordingLifecycle, run_prepared
 from daimon.testing.turn_router import turn_events
@@ -71,7 +70,6 @@ from mux.testing.drivers.anthropic.ma import (
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
-from sqlalchemy.pool import NullPool
 
 from ..conftest import OriginClock, OriginClockFactory, wait_for_origin_lock
 from .conftest import TurnCancelProbe, future_deadline, make_status_idle
@@ -2808,7 +2806,7 @@ async def test_recovery_records_the_history_rung_when_the_old_log_is_unreadable(
 
 async def test_two_turns_recovering_one_dead_session_leave_one_live_row(
     db_session: AsyncSession,
-    db_schema: str,
+    db_engine: AsyncEngine,
 ) -> None:
     """Two turns bound to one mapping (a Discord wizard submit does not queue
     behind a mention) both see its session die and both recover. Each used to
@@ -2848,8 +2846,7 @@ async def test_two_turns_recovering_one_dead_session_leave_one_live_row(
             await asyncio.sleep(0.2)
         return router.dispatch(request)
 
-    url = os.environ["DAIMON_DATABASE__TEST_URL"]
-    engines = [build_test_engine(url, db_schema, poolclass=NullPool) for _ in range(2)]
+    engines = [sibling_nullpool_engine(db_engine) for _ in range(2)]
     agent = ma_agent(id="ag_1", tenant_id=tenant.id)
     env = ma_environment(id="env_1", tenant_id=tenant.id)
     admission = _admission(account_id=account.id, agent=agent, env=env)
@@ -2929,7 +2926,7 @@ class _QueuedTurn:
 
 async def _run_turn_behind_a_busy_lease(
     db_session: AsyncSession,
-    db_schema: str,
+    db_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
     *,
     thread_id: str,
@@ -3006,9 +3003,7 @@ async def _run_turn_behind_a_busy_lease(
         requests.append(f"{request.method} {request.url.path}")
         return router.dispatch(request)
 
-    engine = build_test_engine(
-        os.environ["DAIMON_DATABASE__TEST_URL"], db_schema, poolclass=NullPool
-    )
+    engine = sibling_nullpool_engine(db_engine)
     try:
         sessionmaker = async_sessionmaker(bind=engine, expire_on_commit=False)
         deps = dataclasses.replace(
@@ -3103,7 +3098,7 @@ def _record_native_abandons(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 async def test_a_turn_queued_behind_a_lease_ends_at_the_ceiling_without_retiring_the_session(
     db_session: AsyncSession,
-    db_schema: str,
+    db_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """On the mux path a turn that finds the thread's lease held waits for it, at
@@ -3112,7 +3107,7 @@ async def test_a_turn_queued_behind_a_lease_ends_at_the_ceiling_without_retiring
     abandons = _record_native_abandons(monkeypatch)
     queued = await _run_turn_behind_a_busy_lease(
         db_session,
-        db_schema,
+        db_engine,
         monkeypatch,
         thread_id="thread-queued-ceiling",
         cancel=asyncio.Event(),
@@ -3133,13 +3128,13 @@ async def test_a_turn_queued_behind_a_lease_ends_at_the_ceiling_without_retiring
 
 async def test_a_turn_stopped_while_queued_behind_a_lease_ends_as_an_interrupt(
     db_session: AsyncSession,
-    db_schema: str,
+    db_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     abandons = _record_native_abandons(monkeypatch)
     queued = await _run_turn_behind_a_busy_lease(
         db_session,
-        db_schema,
+        db_engine,
         monkeypatch,
         thread_id="thread-queued-stop",
         cancel=asyncio.Event(),
@@ -3166,7 +3161,7 @@ RECOVERY_CEILING_S = 5.0
 
 async def test_a_ceiling_during_recovery_setup_leaves_no_orphan_live_replacement(
     db_session: AsyncSession,
-    db_schema: str,
+    db_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The replacement row used to be committed in its own transaction, inside
@@ -3202,9 +3197,7 @@ async def test_a_ceiling_during_recovery_setup_leaves_no_orphan_live_replacement
 
     monkeypatch.setattr(run_module, "link_replacement", slow_link)
 
-    engine = build_test_engine(
-        os.environ["DAIMON_DATABASE__TEST_URL"], db_schema, poolclass=NullPool
-    )
+    engine = sibling_nullpool_engine(db_engine)
     try:
         sessionmaker = async_sessionmaker(bind=engine, expire_on_commit=False)
         deps = _deps(sessionmaker=sessionmaker, router=router)
@@ -3254,7 +3247,7 @@ async def test_a_ceiling_during_recovery_setup_leaves_no_orphan_live_replacement
 
 async def test_a_rolled_back_recovery_archives_the_session_it_created(
     db_session: AsyncSession,
-    db_schema: str,
+    db_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When the locked recovery transaction rolls back after the upstream
@@ -3294,9 +3287,7 @@ async def test_a_rolled_back_recovery_archives_the_session_it_created(
 
     monkeypatch.setattr(run_module, "link_replacement", slow_link)
 
-    engine = build_test_engine(
-        os.environ["DAIMON_DATABASE__TEST_URL"], db_schema, poolclass=NullPool
-    )
+    engine = sibling_nullpool_engine(db_engine)
     try:
         deps = dataclasses.replace(
             _deps(

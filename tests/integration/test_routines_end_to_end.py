@@ -112,16 +112,9 @@ def _assert_ran_on_configured_path(built: list[TurnIO], *, fires: int) -> None:
 _NOW = dt.datetime(2026, 5, 8, 12, 0, 0, tzinfo=dt.UTC)
 
 
-def _test_dsn() -> str:
-    url = os.environ.get("DAIMON_DATABASE__TEST_URL")
-    if not url:
-        pytest.skip("DAIMON_DATABASE__TEST_URL must be set for integration tests")
-    return url
-
-
-def _set_required_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``load_settings()`` requires database + anthropic + mcp.jwt_secret."""
-    monkeypatch.setenv("DAIMON_DATABASE__URL", _test_dsn())
+def _set_required_env(monkeypatch: pytest.MonkeyPatch, engine: AsyncEngine) -> None:
+    """Supply the scheduler settings for the admitted database."""
+    monkeypatch.setenv("DAIMON_DATABASE__URL", engine.url.render_as_string(hide_password=False))
     monkeypatch.setenv("DAIMON_ANTHROPIC__API_KEY", "test-key")
     monkeypatch.setenv("DAIMON_MCP__JWT_SECRET", "x" * 32)
     # public_url makes _validate_mcp_settings pass and drives create_session
@@ -239,7 +232,7 @@ async def test_end_to_end_tick_populates_last_result_tail(
     turn_io_spy: list[TurnIO],
 ) -> None:
     engine, sm, tenant_id = schema_engine
-    _set_required_env(monkeypatch)
+    _set_required_env(monkeypatch, engine)
 
     # Seed one due routine.
     async with sm() as s, s.begin():
@@ -294,7 +287,7 @@ async def test_failure_records_last_error(
     turn_io_spy: list[TurnIO],
 ) -> None:
     engine, sm, tenant_id = schema_engine
-    _set_required_env(monkeypatch)
+    _set_required_env(monkeypatch, engine)
 
     async with sm() as s, s.begin():
         row = await create_routine(
@@ -351,7 +344,7 @@ async def test_advisory_lock_blocks_second_run(
     turn_io_spy: list[TurnIO],
 ) -> None:
     engine, sm, tenant_id = schema_engine
-    _set_required_env(monkeypatch)
+    _set_required_env(monkeypatch, engine)
     lock_key = int(os.environ["DAIMON_SCHEDULER__ADVISORY_LOCK_KEY"])
 
     # Seed a due routine — its last_fired_at must remain unchanged because
@@ -371,7 +364,7 @@ async def test_advisory_lock_blocks_second_run(
 
     # Hold the advisory lock from a separate, raw engine — independent of
     # the per-test-schema engine, since advisory locks are global to the DB.
-    holder_engine = build_engine(_test_dsn())
+    holder_engine = build_engine(engine.url.render_as_string(hide_password=False))
     holder_conn = await _acquire_advisory_lock(holder_engine, lock_key)
     assert holder_conn is not None, "holder must acquire the lock first"
 
@@ -442,7 +435,7 @@ async def test_fire_heals_archived_agent_id(
     the turn successfully.
     """
     engine, sm, tenant_id = schema_engine
-    _set_required_env(monkeypatch)
+    _set_required_env(monkeypatch, engine)
 
     async with sm() as s, s.begin():
         row = await create_routine(
@@ -563,7 +556,7 @@ async def test_end_to_end_tick_fires_each_routine_under_own_tenant(
     each routine's trigger_message in its own last_result_tail.
     """
     engine, sm, tenant_id_a = schema_engine
-    _set_required_env(monkeypatch)
+    _set_required_env(monkeypatch, engine)
 
     # Seed a second tenant in the test body (fixture seeds the first).
     async with sm() as s, s.begin():

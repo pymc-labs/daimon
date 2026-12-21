@@ -222,10 +222,7 @@ def admit_footer_database(url: str, schema: str) -> None:
 
 @pytest.fixture
 def footer_engine(db_preflight, request: pytest.FixtureRequest, db_schema: str) -> AsyncEngine:
-    url = os.environ.get("DAIMON_DATABASE__TEST_URL")
-    if not url:
-        raise ValueError("Footer fixtures require a configured owned test database")
-    admit_footer_database(url, db_schema)
+    admit_footer_database(db_preflight.url, db_schema)
     engine = cast(AsyncEngine, request.getfixturevalue("db_engine"))
     require_owned_sessionmaker(engine)
     request.getfixturevalue("db_clean")
