@@ -4,6 +4,7 @@ The list never decides a room fact: a reload only asks for the REST reconcile.""
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -22,6 +23,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from . import audience_fakes as fake
+from .signed_support import OWNER, ActiveHandle, Clock, drain
 
 _GUILD = 123456789012345678
 _OWNER, _MOD, _PLAIN, _BOT = 11, 22, 33, 44
@@ -88,7 +90,22 @@ async def test_the_list_follows_reload_and_events(
 async def test_a_server_without_an_install_is_not_listed(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    await MemberSync(db_session_factory).reload(_guild())
+    observer = ActiveHandle(OWNER, clock=Clock(), guilds=(_GUILD,))
+    inbox = observer.bind(asyncio.get_running_loop())
+    drain(inbox)
+    sync = MemberSync(db_session_factory, signed_observer=observer)
+    try:
+        await sync.reload(_guild())
+        notices = drain(inbox)
+        assert [notice.kind for notice in notices] == [
+            "mirror_started",
+            "mirror_finished",
+            "invalidate",
+        ], "skipped replacement still finishes the mirror operation"
+        assert (notices[1].payload.ok, notices[1].payload.is_reload) == (False, True)
+        assert notices[2].payload == "mirror_failed"
+    finally:
+        observer.stop()
 
     assert await _rows(db_session_factory) == {}
 
@@ -125,18 +142,69 @@ async def test_a_leave_landing_during_the_reload_write_is_written_again(
     factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     async with factory.begin() as session:
         await make_tenant(session, platform="discord", workspace_id=str(_GUILD))
-    sync = MemberSync(factory, clock=lambda: datetime(2026, 5, 1, tzinfo=UTC))
+    observer = ActiveHandle(OWNER, clock=Clock(), guilds=(_GUILD,))
+    inbox = observer.bind(asyncio.get_running_loop())
+    drain(inbox)
+    sync = MemberSync(
+        factory, clock=lambda: datetime(2026, 5, 1, tzinfo=UTC), signed_observer=observer
+    )
     real = members_store.replace_members
+    real_apply = members_store.apply_changes
+    real_begin = factory.begin
+    overlay_entered, finish_overlay = asyncio.Event(), asyncio.Event()
+    overlay_session: AsyncSession | None = None
     leaves: list[asyncio.Task[None]] = []
 
     async def replace_with_a_leave(session: AsyncSession, **kwargs: Any) -> None:
+        assert observer.writers[tenant_of(_GUILD)].mirror_active == 1, (
+            "reload enters before writing"
+        )
         leaves.append(asyncio.create_task(sync.left(_GUILD, _PLAIN)))
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(leaves[-1], 5)
         await real(session, **kwargs)
 
+    async def overlay_with_reload_active(session: AsyncSession, **kwargs: Any) -> None:
+        nonlocal overlay_session
+        overlay_session = session
+        await real_apply(session, **kwargs)
+
+    @asynccontextmanager
+    async def begin():
+        async with real_begin() as session:
+            yield session
+            if session is overlay_session:
+                overlay_entered.set()
+                await finish_overlay.wait()
+
     monkeypatch.setattr(members_store, "replace_members", replace_with_a_leave)
-    await sync.reload(_guild())
-    await asyncio.gather(*leaves)
+    monkeypatch.setattr(members_store, "apply_changes", overlay_with_reload_active)
+    monkeypatch.setattr(factory, "begin", begin)
+    reload = asyncio.create_task(sync.reload(_guild()))
+    barrier = asyncio.create_task(overlay_entered.wait())
+    try:
+        async with asyncio.timeout(5):
+            done, _ = await asyncio.wait({reload, barrier}, return_when=asyncio.FIRST_COMPLETED)
+            if reload in done:
+                await reload
+            assert overlay_entered.is_set(), "the late overlay reached transaction exit"
+            assert observer.writers[tenant_of(_GUILD)].mirror_active == 1, (
+                "reload spans the overlay commit"
+            )
+            assert "33" in await _rows(factory), "another transaction sees the pre-overlay list"
+            finish_overlay.set()
+            await reload
+        started, left, left_done, reload_done = drain(inbox)
+        assert [
+            started.payload.mirror_active,
+            left.payload.mirror_active,
+            left_done.payload.state.mirror_active,
+            reload_done.payload.state.mirror_active,
+        ] == [1, 2, 1, 0], "the two committed operations have independent activity"
+    finally:
+        finish_overlay.set()
+        barrier.cancel()
+        await asyncio.wait_for(asyncio.gather(reload, barrier, return_exceptions=True), 5)
+        observer.stop()
 
     assert "33" not in await _rows(factory), "the leave stands after the reload"
 
@@ -155,7 +223,7 @@ async def test_a_stuck_or_failing_server_leaves_the_rest_to_load(
     await db_session.commit()
 
     async def never(**_: object) -> None:
-        await asyncio.Event().wait()
+        raise TimeoutError
 
     stuck.chunk.side_effect = never
     real = members_store.replace_members
@@ -165,7 +233,6 @@ async def test_a_stuck_or_failing_server_leaves_the_rest_to_load(
             raise OperationalError("INSERT", {}, Exception("connection reset"))
         await real(session, **kwargs)
 
-    monkeypatch.setattr("daimon.adapters.discord.member_sync.CHUNK_TIMEOUT_S", 0.05)
     monkeypatch.setattr(members_store, "replace_members", fail_once)
     await MemberSync(db_session_factory).reload_all([stuck, failing, fine])
 

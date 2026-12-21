@@ -8,6 +8,7 @@ import asyncio
 import threading
 import types
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -21,11 +22,15 @@ from daimon.adapters.discord.audience_rest import rooms_from_snapshot, snapshot_
 from daimon.adapters.discord.audience_shadow import ShadowReport
 from daimon.adapters.discord.audience_sync import AudienceSync
 from daimon.adapters.discord.member_sync import tenant_of
+from daimon.adapters.discord.signed_events import ReadyAllocation
+from daimon.adapters.discord.signed_worker import Offered
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import UNKNOWN_FACTS, RoomFacts
 from daimon.core.channel_audience import settled_audience
 from daimon.core.stores import audience_facts as store
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, set_access_policy
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.testing.factories import make_tenant
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
@@ -38,6 +43,8 @@ from structlog.testing import capture_logs
 
 from . import audience_fakes as fake
 from . import test_audience_fold as model
+from .signed_support import OWNER, ActiveHandle, Probe, connect, drain
+from .signed_support import Clock as ElapsedClock
 
 START = datetime(2026, 5, 1, tzinfo=UTC)
 TENANT = tenant_of(fake.GUILD)
@@ -114,14 +121,19 @@ class World:
             "reconcile_limit_s": 600,
             **kwargs,
         }
-        return AudienceSync(factory, reader=self.discord.reader(**(reader or {})), **options)
+        reader_options = {"retry_backoff_s": 0, **(reader or {})}
+        return AudienceSync(factory, reader=self.discord.reader(**reader_options), **options)
 
 
-def _gate(server: fake.RestServer, route: str = "members") -> asyncio.Event:
+def _gate(
+    server: fake.RestServer, route: str = "members", *, entered: asyncio.Event | None = None
+) -> asyncio.Event:
     """Hold every read of `route` until the event is set."""
     gate = asyncio.Event()
 
     async def wait(_request: httpx.Request) -> None:
+        if entered is not None:
+            entered.set()
         await gate.wait()
 
     server.hooks[route] = wait
@@ -197,6 +209,199 @@ async def test_a_reconcile_publishes_what_discord_says_and_a_disconnect_withdraw
     await audience.resumed([world.guild])
     await audience.settle()
     assert await _fact(db_session_factory, clock, "2") == RoomFacts(True, False), "reconciled"
+
+
+@pytest.mark.parametrize(
+    "outcome", ["raw_success", "raw_commit_error", "cancelled_direct_retirement_commit"]
+)
+async def test_signed_observations_cover_each_ordinary_publication_exit(
+    pooled, monkeypatch, outcome
+):
+    clock, world = Clock(), World()
+    observer = ActiveHandle(OWNER, clock=ElapsedClock(), guilds=(fake.GUILD,))
+    client, _, _ = await connect(observer, bot_user_id=str(fake.BOT))
+    observer.ownership_restored()
+    inbox = observer.bind(asyncio.get_running_loop())
+    Probe().drain(inbox)
+    inbox.worker_at = 0.0
+    ready = ReadyAllocation(TENANT, 1, START, 1, observer.socket_epoch, OWNER, str(fake.BOT))
+    assert inbox.put_ready(fake.GUILD, Offered(ready, 0.0)), "the actual mailbox has an allocation"
+    audience = world.sync(pooled, clock, signed_observer=observer, reader={"retry_backoff_s": 0})
+    timeline = []
+    offer = inbox.offer
+    step = audience._step
+    original_publish = store.publish_facts
+    published_rooms = []
+    publishing = True
+
+    def observe(notice):
+        state = observer.writers[TENANT]
+        accepted = offer(notice)
+        timeline.append((notice, state, accepted))
+        return accepted
+
+    @asynccontextmanager
+    async def transaction(tenant):
+        nonlocal publishing
+        if not publishing:
+            async with step(tenant) as session:
+                yield session
+            return
+        publishing = False
+        try:
+            async with step(tenant) as session:
+                timeline.append("enter")
+                yield session
+                if outcome == "cancelled_direct_retirement_commit":
+                    raise asyncio.CancelledError
+        except asyncio.CancelledError:
+            timeline.append("cancelled")
+            raise
+        timeline.append("committed")
+        if outcome == "raw_commit_error":
+            raise SQLAlchemyError("commit acknowledgement lost")
+
+    async def publish(session, **kwargs):
+        published_rooms.append(kwargs["rooms"])
+        return await original_publish(session, **kwargs)
+
+    async def observe_read(_request):
+        timeline.append("read")
+
+    async with pooled.begin() as session:
+        if outcome == "cancelled_direct_retirement_commit":
+            await set_access_policy(session, tenant_id=TENANT, policy=TenantAccessPolicy())
+        else:
+            await set_feature_value(
+                session,
+                tenant_id=TENANT,
+                target=FeatureTarget("workspace"),
+                key="spaces",
+                value="on",
+                set_by=None,
+                surface="chat",
+            )
+    world.server.hooks["guild"] = observe_read
+    monkeypatch.setattr(inbox, "offer", observe)
+    monkeypatch.setattr(audience, "_step", transaction)
+    monkeypatch.setattr(store, "publish_facts", publish)
+    try:
+        if outcome == "cancelled_direct_retirement_commit":
+            audience._request(world.guild, fresh=True)
+            task = audience._slots[TENANT].task
+            assert task is not None, "the real reconcile task owns the transaction"
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+        else:
+            assert await asyncio.wait_for(audience.reconcile(world.guild), 5) is (
+                outcome == "raw_success"
+            ), "the observation does not determine the ordinary return"
+        notice_items = [entry for entry in timeline if isinstance(entry, tuple)]
+        assert isinstance(timeline[0], tuple) and timeline[0][0].kind == "take", (
+            "the take precedes the original REST read"
+        )
+        assert timeline[1] == "read" and notice_items[1][0].kind == "parsed"
+        assert notice_items[1][0].payload is notice_items[0][0].payload.ticket
+        assert world.server.reads["members"] == 1, "the reader ran once"
+
+        if outcome == "raw_success":
+            take, parsed, active, finished, pruned, publication = notice_items
+            assert [
+                item[0].kind for item in (take, parsed, active, finished, pruned, publication)
+            ] == [
+                "take",
+                "parsed",
+                "writers_changed",
+                "writers_changed",
+                "writers_changed",
+                "published",
+            ]
+            assert [item[1].raw_active for item in (active, finished, pruned)] == [1, 0, 0]
+            assert timeline.index(active) < timeline.index("committed") < timeline.index(finished)
+            assert publication[2] is True and publication[0].payload.rooms is published_rooms[0]
+            status = await _status(pooled, clock)
+            assert status is not None and status.generation == publication[0].payload.generation
+        else:
+            uncertainty = next(
+                item for item in notice_items if item[0].payload == "commit_uncertain"
+            )
+            if outcome == "raw_commit_error":
+                assert uncertainty[1].raw_active == 1, "raw work is active at commit uncertainty"
+            else:
+                assert uncertainty[1].retirement_active == 1, (
+                    "retirement remains active at uncertainty"
+                )
+            (abandoned,) = [item for item in notice_items if item[0].kind == "abandon"]
+            assert abandoned[1].raw_active == abandoned[1].retirement_active == 0, (
+                "abandon follows activity completion"
+            )
+            assert notice_items.index(uncertainty) < notice_items.index(abandoned)
+            assert not any(item[0].kind == "published" for item in notice_items)
+            assert TENANT not in inbox._reservations, "no gateway reservation survives a failure"
+    finally:
+        monkeypatch.setattr(audience, "_step", step)
+        await asyncio.wait_for(_writes_done(audience), 5)
+        observer.stop()
+        await client.close()
+
+
+@pytest.mark.parametrize(
+    "failure,repopulate",
+    [("cancelled", True), ("cancelled", False), ("unexpected", True), ("unexpected", False)],
+    ids=["cancelled_repopulated", "cancelled", "unexpected_repopulated", "unexpected"],
+)
+async def test_unknown_retry_remains_observed_between_writer_tasks(
+    pooled, monkeypatch, failure, repopulate
+):
+    clock, world = Clock(), World()
+    observer = ActiveHandle(OWNER, clock=ElapsedClock(), guilds=(fake.GUILD,))
+    inbox = observer.bind(asyncio.get_running_loop())
+    drain(inbox)
+    audience = world.sync(pooled, clock, signed_observer=observer, reader={"retry_backoff_s": 0})
+    entered, finish = asyncio.Event(), asyncio.Event()
+    error = RuntimeError("retire failed")
+    completions = []
+    offer = inbox.offer
+
+    def observe(notice):
+        if notice.kind == "writers_changed" and notice.payload.retirement_active == 0:
+            completions.append(observer.lost_through)
+        return offer(notice)
+
+    async def fail(session, **kwargs):
+        entered.set()
+        await finish.wait()
+        raise error
+
+    monkeypatch.setattr(inbox, "offer", observe)
+    monkeypatch.setattr(store, "retire_facts", fail)
+    audience._invalidate(TENANT, guild_id=fake.GUILD, cause="channel_changed")
+    task = audience._writers[TENANT]
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        assert observer.writers[TENANT].retirement_active == 1, "dequeued retirement remains active"
+        if repopulate:
+            audience._invalidate(TENANT, guild_id=fake.GUILD, cause="member_changed")
+            assert audience._writers[TENANT] is task and TENANT in audience._unknown_due
+        completions.clear()
+        before = observer.issued
+        if failure == "cancelled":
+            task.cancel()
+        else:
+            finish.set()
+        with pytest.raises(
+            asyncio.CancelledError if failure == "cancelled" else RuntimeError
+        ) as raised:
+            await asyncio.wait_for(task, 5)
+        if failure == "unexpected":
+            assert raised.value is error, "ordinary error propagates intact"
+        assert completions == [before + 2], "invalidation and permanent loss precede completion"
+        assert observer.writers[TENANT].retirement_active == 0
+        assert (TENANT in audience._unknown_due) is repopulate and TENANT not in audience._writers
+    finally:
+        finish.set()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
+        observer.stop()
 
 
 async def test_a_reconcile_corrects_a_missed_change_and_a_missed_leave(
@@ -1206,7 +1411,7 @@ async def test_through_the_real_sync_no_room_is_left_more_open_than_discord(
     clock = Clock()
     clock.now = model.NOW
     audience = AudienceSync(
-        factory, reader=fake.RestDiscord(rest).reader(), clock=clock, debounce_s=0
+        factory, reader=fake.RestDiscord(rest).reader(retry_backoff_s=0), clock=clock, debounce_s=0
     )
 
     async def stored() -> tuple[store.AudienceStatus, dict[str, RoomRow]]:

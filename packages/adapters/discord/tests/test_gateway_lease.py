@@ -15,6 +15,8 @@ import discord
 import pytest
 from daimon.adapters.discord.__main__ import connect_gateway, start_when_leased
 from daimon.adapters.discord.runtime import DiscordRuntime, hold_worker_owner
+from daimon.adapters.discord.signed_gateway import SignedGateway
+from daimon.adapters.discord.signed_worker import WorkerConfig
 from daimon.core.config import McpSettings
 from daimon.core.stores.discord_gateway_lease import GatewayLease
 from daimon.core.stores.worker_ownership import OWNER_LOSS_GRACE_S
@@ -26,6 +28,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker
 
 from .harness import make_bot
+from .signed_support import Clock, drain
 
 
 @pytest.fixture
@@ -254,11 +257,18 @@ async def test_lease_taken_during_a_connection_loss_fails_the_old_holder_stop(
             await asyncio.wait_for(lost.wait(), timeout=5)
 
 
-def _fake_lease(events: list[str], gate: asyncio.Event | None = None) -> GatewayLease:
+def _fake_lease(
+    events: list[str],
+    gate: asyncio.Event | None = None,
+    *,
+    entered: asyncio.Event | None = None,
+) -> GatewayLease:
     lease = MagicMock(spec=GatewayLease)
 
     async def acquire(_lost: asyncio.Event) -> int:
         events.append("acquire_begin")
+        if entered is not None:
+            entered.set()
         if gate is not None:
             await gate.wait()
         events.append("acquired")
@@ -286,11 +296,124 @@ def _runtime(lease: GatewayLease) -> DiscordRuntime:
     )
 
 
+@pytest.mark.parametrize("with_lease", [False, True])
+async def test_no_lease_never_launches_signed_worker(monkeypatch, with_lease):
+    from daimon.adapters.discord import signed_gateway
+
+    events = []
+    lease = _fake_lease(events)
+    lease.held = False
+
+    async def acquire(_lost):
+        events.append("acquired")
+        lease.held = True
+
+    lease.acquire = acquire
+    runtime = _runtime(lease)
+    handle = SignedGateway(WorkerConfig("", (), False, runtime.owner_key), clock=Clock())
+    handle.ownership_restored()
+    runtime = dataclasses.replace(
+        runtime, gateway_lease=lease if with_lease else None, signed_observer=handle
+    )
+    bot = make_bot(runtime)
+    started = asyncio.Event()
+
+    class Worker:
+        started = failed = exited = False
+
+        def __init__(self, _config, inbox, *, runner):
+            self.inbox = inbox
+            (report,) = drain(inbox)
+            events.append((report.kind, report.n))
+
+        def start(self):
+            self.started = self.inbox.started = True
+            events.append("launch")
+
+        def stop(self):
+            self.inbox.stop()
+
+    async def connect(_token):
+        assert started.is_set(), "ordinary startup owns the started event"
+        events.append("connect")
+
+    monkeypatch.setattr(signed_gateway, "SignedWorker", Worker)
+    monkeypatch.setattr(bot, "start", connect)
+    try:
+        await start_when_leased(bot, "token", stop=asyncio.Event(), started=started)
+        assert events == (
+            ["acquired", ("report", 2), "launch", "connect"] if with_lease else ["connect"]
+        )
+    finally:
+        handle.stop()
+
+
+@pytest.mark.parametrize("outcome", ["held_after_return", "released", "error", "cancelled"])
+async def test_release_failure_does_not_stop_observation(monkeypatch, outcome):
+    from daimon.adapters.discord import signed_gateway
+
+    events = []
+    lease = _fake_lease(events)
+    lease.held = True
+    runtime = _runtime(lease)
+    handle = SignedGateway(WorkerConfig("", (), False, runtime.owner_key), clock=Clock())
+    bot = make_bot(dataclasses.replace(runtime, signed_observer=handle))
+
+    class Worker:
+        started = failed = exited = False
+
+        def __init__(self, _config, inbox, *, runner):
+            self.inbox = inbox
+
+        def start(self):
+            self.started = self.inbox.started = True
+
+        def stop(self):
+            events.append("stop")
+            self.inbox.stop()
+
+    async def close():
+        events.append(("close", handle._retired()))
+
+    async def release():
+        events.append(("release", handle.stopped))
+        if outcome == "released":
+            lease.held = False
+        elif outcome == "error":
+            raise RuntimeError("release failed")
+        elif outcome == "cancelled":
+            raise asyncio.CancelledError
+
+    lease.release = release
+    monkeypatch.setattr(signed_gateway, "SignedWorker", Worker)
+    monkeypatch.setattr(bot, "start", AsyncMock())
+    monkeypatch.setattr(bot, "is_closed", lambda: True)
+    monkeypatch.setattr(bot, "close", close)
+    try:
+        handle.start(state=bot._signed_state)
+        assert handle._inbox is not None and handle._inbox.started, (
+            "shutdown begins with a live runner"
+        )
+        if outcome in {"error", "cancelled"}:
+            with pytest.raises(RuntimeError if outcome == "error" else asyncio.CancelledError):
+                await start_when_leased(bot, "token", stop=asyncio.Event(), started=asyncio.Event())
+        else:
+            await start_when_leased(bot, "token", stop=asyncio.Event(), started=asyncio.Event())
+        assert events[-3 if outcome == "released" else -2] == ("close", True), (
+            "retirement precedes ordinary close confirmation"
+        )
+        assert handle._inbox is not None
+        assert handle._inbox.stopped is (outcome == "released"), "only acknowledged release stops"
+        assert events[-1] == ("stop" if outcome == "released" else ("release", False))
+    finally:
+        handle.stop()
+
+
 async def test_bot_does_not_start_before_the_lease_is_held() -> None:
     events: list[str] = []
-    gate = asyncio.Event()
+    gate, entered = asyncio.Event(), asyncio.Event()
     bot = MagicMock()
-    bot.runtime = _runtime(_fake_lease(events, gate))
+    bot.runtime = _runtime(_fake_lease(events, gate, entered=entered))
 
     async def record_start(_token: str) -> None:
         events.append("start")
@@ -301,24 +424,30 @@ async def test_bot_does_not_start_before_the_lease_is_held() -> None:
     task = asyncio.create_task(
         start_when_leased(bot, "token", stop=asyncio.Event(), started=started)
     )
-    await asyncio.sleep(0.1)
-    bot.start.assert_not_called()
-    assert not started.is_set()
-    gate.set()
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        bot.start.assert_not_called()
+        assert not started.is_set()
+    finally:
+        gate.set()
     await asyncio.wait_for(task, timeout=2)
     assert events == ["acquire_begin", "acquired", "start"]
 
 
 async def test_stop_while_waiting_exits_without_starting_or_touching_the_lease() -> None:
     events: list[str] = []
+    gate, entered = asyncio.Event(), asyncio.Event()
     bot = MagicMock()
-    bot.runtime = _runtime(_fake_lease(events, asyncio.Event()))
+    bot.runtime = _runtime(_fake_lease(events, gate, entered=entered))
     bot.start = AsyncMock()
     stop, started = asyncio.Event(), asyncio.Event()
     task = asyncio.create_task(start_when_leased(bot, "token", stop=stop, started=started))
-    await asyncio.sleep(0.1)
-    stop.set()
-    await asyncio.wait_for(task, timeout=2)
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        stop.set()
+        await asyncio.wait_for(task, timeout=2)
+    finally:
+        gate.set()
     bot.start.assert_not_called()
     bot.runtime.gateway_lease.release.assert_not_called()  # pyright: ignore[reportAttributeAccessIssue,reportOptionalMemberAccess]
     assert not started.is_set()
@@ -353,9 +482,10 @@ async def test_lease_waits_for_an_in_progress_close_to_finish() -> None:
     """is_closed() is true once closing starts; start() may return before it ends."""
     events: list[str] = []
     bot = _started_bot(events)
-    gate = asyncio.Event()
+    gate, entered = asyncio.Event(), asyncio.Event()
 
     async def close() -> None:
+        entered.set()
         await gate.wait()
         events.append("closed")
 
@@ -363,9 +493,11 @@ async def test_lease_waits_for_an_in_progress_close_to_finish() -> None:
     task = asyncio.create_task(
         start_when_leased(bot, "token", stop=asyncio.Event(), started=asyncio.Event())
     )
-    await asyncio.sleep(0.1)
-    assert "release" not in events
-    gate.set()
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert "release" not in events
+    finally:
+        gate.set()
     await asyncio.wait_for(task, timeout=2)
     assert events[-2:] == ["closed", "release"]
 

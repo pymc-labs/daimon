@@ -14,6 +14,8 @@ import structlog
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.confirm_click import start_confirm_click_server
 from daimon.adapters.discord.runtime import build_runtime
+from daimon.adapters.discord.signed_events import guard_observation
+from daimon.adapters.discord.signed_gateway import SignedGateway
 from daimon.core.config import load_settings
 from daimon.core.health import start_liveness_responder
 from daimon.core.logging_setup import configure_logging, mark_shutting_down
@@ -34,8 +36,28 @@ log = structlog.get_logger()
 GATEWAY_CLOSE_WAIT_S = 30
 
 
+def _retire_signed(bot: object) -> None:
+    if isinstance(bot, DaimonBot):
+        bot._retire_signed()  # pyright: ignore[reportPrivateUsage]
+
+
+def _signed_gateway(bot: object) -> SignedGateway | None:
+    if isinstance(bot, DaimonBot):
+        observer = bot.runtime.signed_observer
+        if isinstance(observer, SignedGateway):
+            return observer
+    return None
+
+
+def _stop_signed(bot: object) -> None:
+    observer = _signed_gateway(bot)
+    if observer is not None:
+        guard_observation(observer, observer.stop)
+
+
 async def drain_on_owner_loss(bot: DaimonBot) -> None:
     await bot.runtime.ownership_lost.wait()
+    _retire_signed(bot)
     deadline = asyncio.get_running_loop().call_later(OWNER_HARD_EXIT_S, os._exit, 1)
     try:
         await bot._drain_and_close()  # pyright: ignore[reportPrivateUsage]  # entrypoint owns shutdown
@@ -89,32 +111,50 @@ async def start_when_leased(
         )
         stopper = asyncio.create_task(stop.wait(), name="discord.gateway_wait_stop")
         try:
-            await asyncio.wait({acquire, stopper}, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            stopper.cancel()
-            if not acquire.done():
-                acquire.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await acquire
+            try:
+                await asyncio.wait({acquire, stopper}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                stopper.cancel()
+                if not acquire.done():
+                    acquire.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await acquire
+        except asyncio.CancelledError:
+            _retire_signed(bot)
+            _stop_signed(bot)
+            raise
         if acquire.cancelled():
+            _retire_signed(bot)
+            _stop_signed(bot)
             return
         acquire.result()
         if stop.is_set():
-            await lease.release()
+            _retire_signed(bot)
+            try:
+                await lease.release()
+            finally:
+                _stop_signed(bot)
             return
     if stop.is_set():
+        _retire_signed(bot)
+        _stop_signed(bot)
         return
     started.set()
     try:
         await connect_gateway(bot, token)
     finally:
+        _retire_signed(bot)
         # Here rather than in the drain task: bot.start returns once close()
         # is done, and the runtime then tears down the owner connection the
         # lease lives on. Released only after a clean close, so a successor
         # connects after this process has left the gateway; on ownership loss
         # the successor must wait for this process to stop being alive.
         if lease is not None and bot.is_closed() and await _gateway_closed(bot):
+            observer = _signed_gateway(bot)
+            was_held = observer is not None and lease.held
             await lease.release()
+            if observer is not None and was_held and not lease.held:
+                guard_observation(observer, observer.stop)
 
 
 async def _gateway_closed(bot: DaimonBot) -> bool:
@@ -168,9 +208,12 @@ async def main() -> None:
         def on_signal() -> None:
             mark_shutting_down()
             stop.set()
+            _retire_signed(bot)
             # Before the gateway connection there is nothing to drain.
             if started.is_set():
                 asyncio.create_task(bot._drain_and_close())  # pyright: ignore[reportPrivateUsage]  # entrypoint owns the bot lifecycle
+            else:
+                _stop_signed(bot)
 
         for sig in (signal.SIGINT, signal.SIGTERM):
             with contextlib.suppress(NotImplementedError):

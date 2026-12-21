@@ -17,8 +17,12 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import discord
 import pytest
+from daimon.adapters.discord import bot as bot_module
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.runtime import DiscordRuntime
+from daimon.adapters.discord.signed_events import GatewayState
+from daimon.adapters.discord.signed_gateway import SignedGateway
+from daimon.adapters.discord.signed_worker import WorkerConfig
 from daimon.adapters.discord.tool_confirmation import discord_confirmation_hook
 from daimon.core.config import McpSettings
 from daimon.core.confirmation import prompt_for_tool_call
@@ -31,6 +35,25 @@ from daimon.testing.turn_fakes import deps_for
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from .harness import make_bot
+
+
+@pytest.fixture
+def drain_poll(monkeypatch):
+    entered, release = asyncio.Event(), asyncio.Event()
+    clock = SimpleNamespace(entered=entered, release=release, now=0.0)
+
+    async def sleep(delay):
+        assert delay == 0.5, "only the ordinary drain poll uses this scheduler"
+        entered.set()
+        await release.wait()
+
+    loop = SimpleNamespace(time=lambda: clock.now)
+    monkeypatch.setattr(
+        bot_module,
+        "asyncio",
+        SimpleNamespace(**(vars(asyncio) | {"get_running_loop": lambda: loop, "sleep": sleep})),
+    )
+    return clock
 
 
 def _make_runtime() -> DiscordRuntime:
@@ -116,8 +139,38 @@ async def test_drain_tells_the_cogs_to_answer_what_they_hold() -> None:
     assert call("drain") in bot.dispatch.call_args_list, "the DM cog's on_drain must fire"
 
 
+async def test_drain_before_binding_permanently_retires(monkeypatch):
+    from daimon.adapters.discord import signed_gateway
+
+    runtime = _make_runtime()
+    handle = SignedGateway(WorkerConfig("", (), False, runtime.owner_key))
+    bot = make_bot(replace(runtime, signed_observer=handle))
+    monkeypatch.setattr(bot, "close", AsyncMock())
+    sampled = []
+    launches = []
+
+    def worker(*args, **kwargs):
+        launches.append("constructed")
+        raise RuntimeError("unexpected worker")
+
+    monkeypatch.setattr(signed_gateway, "SignedWorker", worker)
+
+    def state():
+        sampled.append("sampled")
+        return GatewayState(frozenset(), False, None, False, True, False, 0)
+
+    try:
+        await bot._drain_and_close()
+        handle.start(state=state)
+        assert handle._retired(), "direct drain closes the installation before binding"
+        assert sampled == [] and handle._inbox is None, "later startup cannot sample or bind"
+        assert handle._timer is None and launches == [], "no service was launched"
+    finally:
+        handle.stop()
+
+
 @pytest.mark.asyncio
-async def test_drain_awaits_inflight_then_closes() -> None:
+async def test_drain_awaits_inflight_then_closes(drain_poll) -> None:
     """_drain_and_close polls _processing until empty, then calls close().
 
     When a thread id is in _processing it stays there until a background coroutine
@@ -130,17 +183,14 @@ async def test_drain_awaits_inflight_then_closes() -> None:
     thread_id = 789
     bot._processing.add(thread_id)  # pyright: ignore[reportPrivateUsage]
 
-    async def _remove_after_delay() -> None:
-        await asyncio.sleep(0.1)
+    task = asyncio.create_task(bot._drain_and_close())
+    try:
+        await asyncio.wait_for(drain_poll.entered.wait(), 5)
+        bot.close.assert_not_called()
+    finally:
         bot._processing.discard(thread_id)  # pyright: ignore[reportPrivateUsage]
-
-    removal_task = asyncio.create_task(_remove_after_delay())
-
-    # Patch _DRAIN_GRACE_S to a short window so the test runs fast
-    with patch("daimon.adapters.discord.bot._DRAIN_GRACE_S", 2.0):
-        await bot._drain_and_close()  # pyright: ignore[reportPrivateUsage]
-
-    await removal_task
+        drain_poll.release.set()
+    await asyncio.wait_for(task, 5)
 
     assert bot.draining is True, "_drain_and_close must set draining=True"
     assert len(bot._processing) == 0, "drain should wait until _processing is empty"  # pyright: ignore[reportPrivateUsage]
@@ -148,7 +198,7 @@ async def test_drain_awaits_inflight_then_closes() -> None:
 
 
 @pytest.mark.asyncio
-async def test_drain_proceeds_to_close_on_grace_window_expiry() -> None:
+async def test_drain_proceeds_to_close_on_grace_window_expiry(drain_poll) -> None:
     """_drain_and_close calls close() even when _processing is still non-empty after the grace window.
 
     A cut turn is acceptable (retryable); the process must not hang past the grace window.
@@ -161,9 +211,14 @@ async def test_drain_proceeds_to_close_on_grace_window_expiry() -> None:
         thread_id
     )  # never removed — simulates a hung turn  # pyright: ignore[reportPrivateUsage]
 
-    # Patch _DRAIN_GRACE_S to a very short window so the test completes fast
-    with patch("daimon.adapters.discord.bot._DRAIN_GRACE_S", 0.1):
-        await bot._drain_and_close()  # pyright: ignore[reportPrivateUsage]
+    task = asyncio.create_task(bot._drain_and_close())
+    try:
+        await asyncio.wait_for(drain_poll.entered.wait(), 5)
+        assert not task.done(), "the grace has not elapsed"
+    finally:
+        drain_poll.now = bot_module._DRAIN_GRACE_S
+        drain_poll.release.set()
+    await asyncio.wait_for(task, 5)
 
     assert bot.draining is True, "_drain_and_close must set draining=True"
     bot.close.assert_called_once(), "close() must be called even if drain timed out"  # pyright: ignore[reportUnusedExpression]
@@ -187,10 +242,11 @@ async def test_drain_waits_for_budget_notices_before_closing() -> None:
     assert order == ["notices", "close"], "pending notices finish while the client is open"
 
 
-async def test_drain_retires_live_confirmation_before_client_close() -> None:
+async def test_drain_retires_live_confirmation_before_client_close(drain_poll) -> None:
     bot = make_bot(_make_runtime())
     edit_started = asyncio.Event()
     finish_edit = asyncio.Event()
+    sent = asyncio.Event()
     closed = False
     message = MagicMock()
 
@@ -201,7 +257,12 @@ async def test_drain_retires_live_confirmation_before_client_close() -> None:
         assert not closed
 
     message.edit = AsyncMock(side_effect=edit_card)
-    channel = MagicMock(send=AsyncMock(return_value=message))
+
+    async def send_card(*args, **kwargs):
+        sent.set()
+        return message
+
+    channel = MagicMock(send=AsyncMock(side_effect=send_card))
     prompt = prompt_for_tool_call(
         ToolCall(tool_use_id="tu_1", server_name="linear", tool_name="create_issue", input={}),
         requester_platform_user_id="111",
@@ -225,16 +286,20 @@ async def test_drain_retires_live_confirmation_before_client_close() -> None:
 
     bot.close = close  # type: ignore[method-assign]
     turn_task = asyncio.create_task(turn())
-    while not channel.send.await_count:
-        await asyncio.sleep(0)
-    with patch("daimon.adapters.discord.bot._DRAIN_GRACE_S", 0.01):
+    try:
+        await asyncio.wait_for(sent.wait(), 5)
         drain = asyncio.create_task(bot._drain_and_close())  # pyright: ignore[reportPrivateUsage]
-        await asyncio.wait({asyncio.create_task(edit_started.wait())}, timeout=1.0)
+        await asyncio.wait_for(drain_poll.entered.wait(), 5)
+        drain_poll.now = bot_module._DRAIN_GRACE_S
+        drain_poll.release.set()
+        await asyncio.wait_for(edit_started.wait(), 5)
         assert not closed
+    finally:
         finish_edit.set()
-        await drain
-    with contextlib.suppress(asyncio.CancelledError):
-        await turn_task
+        drain_poll.now = bot_module._DRAIN_GRACE_S
+        drain_poll.release.set()
+    await asyncio.wait_for(drain, 5)
+    await asyncio.wait_for(asyncio.gather(turn_task, return_exceptions=True), 5)
     assert closed
 
 
@@ -248,7 +313,7 @@ def _bot_with_running_turns() -> tuple[DaimonBot, RunningTurns, AsyncMock]:
     return bot, running, close
 
 
-async def test_drain_waits_for_a_turn_that_claims_no_thread() -> None:
+async def test_drain_waits_for_a_turn_that_claims_no_thread(drain_poll) -> None:
     """A turn started outside the mention path (a wizard submit, a DM) holds no
     `_processing` claim; the drain must still count it and wait for it (#16)."""
     bot, running, close = _bot_with_running_turns()
@@ -261,19 +326,23 @@ async def test_drain_waits_for_a_turn_that_claims_no_thread() -> None:
             await release.wait()
 
     turn_task = asyncio.create_task(turn())
-    await entered.wait()
+    await asyncio.wait_for(entered.wait(), 5)
     assert not bot._processing  # pyright: ignore[reportPrivateUsage]
     assert bot.turn_queue.in_flight() == 0
 
-    with (
-        patch("daimon.adapters.discord.bot._DRAIN_GRACE_S", 5.0),
-        patch("daimon.adapters.discord.bot.log") as log,
-    ):
+    with patch("daimon.adapters.discord.bot.log") as log:
         drain = asyncio.create_task(bot._drain_and_close())  # pyright: ignore[reportPrivateUsage]
-        await asyncio.sleep(0.6)
-        assert not drain.done(), "the drain must wait for the running turn"
-        close.assert_not_called()
-        release.set()
+        try:
+            await asyncio.wait_for(drain_poll.entered.wait(), 5)
+            assert not drain.done(), "the drain must wait for the running turn"
+            close.assert_not_called()
+        finally:
+            release.set()
+            try:
+                await asyncio.wait_for(turn_task, 5)
+            finally:
+                drain_poll.now = bot_module._DRAIN_GRACE_S
+                drain_poll.release.set()
         await asyncio.wait_for(drain, timeout=3.0)
 
     draining = next(c for c in log.info.call_args_list if c.args == ("discord.draining",))
@@ -283,7 +352,7 @@ async def test_drain_waits_for_a_turn_that_claims_no_thread() -> None:
     close.assert_called_once()
 
 
-async def test_drain_cancels_a_registered_turn_left_after_the_grace_window() -> None:
+async def test_drain_cancels_a_registered_turn_left_after_the_grace_window(drain_poll) -> None:
     bot, running, close = _bot_with_running_turns()
     entered = asyncio.Event()
     cleaned_up = asyncio.Event()
@@ -297,9 +366,14 @@ async def test_drain_cancels_a_registered_turn_left_after_the_grace_window() -> 
                 cleaned_up.set()
 
     turn_task = asyncio.create_task(turn())
-    await entered.wait()
-    with patch("daimon.adapters.discord.bot._DRAIN_GRACE_S", 0.1):
-        await asyncio.wait_for(bot._drain_and_close(), timeout=5.0)  # pyright: ignore[reportPrivateUsage]
+    await asyncio.wait_for(entered.wait(), 5)
+    drain = asyncio.create_task(bot._drain_and_close())
+    try:
+        await asyncio.wait_for(drain_poll.entered.wait(), 5)
+    finally:
+        drain_poll.now = bot_module._DRAIN_GRACE_S
+        drain_poll.release.set()
+    await asyncio.wait_for(drain, 5)
 
     assert turn_task.cancelled(), "a turn still running after the grace is cancelled"
     assert cleaned_up.is_set(), "its cleanup ran before the client closed"
@@ -308,7 +382,9 @@ async def test_drain_cancels_a_registered_turn_left_after_the_grace_window() -> 
 
 
 @pytest.mark.parametrize("by_drain", [True, False], ids=["drain", "other-cancel"])
-async def test_only_the_drains_cancel_keeps_a_turns_marker_for_recovery(by_drain: bool) -> None:
+async def test_only_the_drains_cancel_keeps_a_turns_marker_for_recovery(
+    by_drain: bool, drain_poll
+) -> None:
     """A turn's cleanup keeps its thread marker only while unwinding from the
     drain's cancel; any other end of a turn clears it as before."""
     bot, running, _close = _bot_with_running_turns()
@@ -324,13 +400,18 @@ async def test_only_the_drains_cancel_keeps_a_turns_marker_for_recovery(by_drain
                 seen.append(running.is_drain_cancel())
 
     task = asyncio.create_task(turn())
-    await entered.wait()
+    await asyncio.wait_for(entered.wait(), 5)
     assert not running.is_drain_cancel()
     if by_drain:
-        with patch("daimon.adapters.discord.bot._DRAIN_GRACE_S", 0.05):
-            await asyncio.wait_for(bot._drain_and_close(), timeout=5.0)  # pyright: ignore[reportPrivateUsage]
+        drain = asyncio.create_task(bot._drain_and_close())
+        try:
+            await asyncio.wait_for(drain_poll.entered.wait(), 5)
+        finally:
+            drain_poll.now = bot_module._DRAIN_GRACE_S
+            drain_poll.release.set()
+        await asyncio.wait_for(drain, 5)
     else:
         task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
-        await task
+        await asyncio.wait_for(task, 5)
     assert seen == [by_drain]

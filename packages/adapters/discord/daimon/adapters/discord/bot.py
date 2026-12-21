@@ -95,7 +95,14 @@ from daimon.adapters.discord.provider_actions import (
 from daimon.adapters.discord.reactions import QUEUED, WORKING
 from daimon.adapters.discord.routine_delivery import make_discord_poster
 from daimon.adapters.discord.runtime import DiscordRuntime
-from daimon.adapters.discord.signed_events import guard_observation, install_signed_observer
+from daimon.adapters.discord.signed_events import (
+    GatewayState,
+    _socket_provenance,  # pyright: ignore[reportPrivateUsage]
+    guard_observation,
+    install_signed_observer,
+    signed_hook_current,
+)
+from daimon.adapters.discord.signed_gateway import SignedGateway
 from daimon.adapters.discord.startup_replay import completed_orphan_text
 from daimon.adapters.discord.thread_gone import ThreadStops, TurnThreadWatch, stop_reason_of
 from daimon.adapters.discord.thread_naming import generate_thread_name
@@ -938,15 +945,21 @@ class DaimonBot(commands.Bot):
         # cleanup DB await while the completed turn still owns its thread.
         self._committed_message_ids: set[str] = set()
         self._orphans_retired: bool = False
+        self._signed_connected_epoch: int | None = None
+        self._signed_replacement_intents: discord.Intents | None = None
+        signed_observer = self.runtime.signed_observer
         self._audience_sync = AudienceSync(
-            self.runtime.sessionmaker, reader=reader_from_settings(self.runtime.settings)
+            self.runtime.sessionmaker,
+            reader=reader_from_settings(self.runtime.settings),
+            signed_observer=signed_observer,
         )
         # Room-fact withdrawals come from the raw gateway events, before discord.py's
         # cache and before any handler (see `watch_gateway`).
         watch_gateway(self._connection.parsers, self._audience_event)  # pyright: ignore[reportPrivateUsage]
         self._audience_renewal: asyncio.Task[None] | None = None
-        self._member_sync = MemberSync(self.runtime.sessionmaker, audience=self._audience_sync)
-        signed_observer = self.runtime.signed_observer
+        self._member_sync = MemberSync(
+            self.runtime.sessionmaker, audience=self._audience_sync, signed_observer=signed_observer
+        )
         if signed_observer is not None:
             guard_observation(
                 signed_observer, lambda: install_signed_observer(self, signed_observer)
@@ -1298,6 +1311,7 @@ class DaimonBot(commands.Bot):
         closes the client. A cancelled turn's provider session is left for
         recovery, not abandoned: see `docs/architecture.md`.
         """
+        self._retire_signed()
         self.draining = True
         # Held direct messages are answered now, inside the grace window.
         self.dispatch("drain")
@@ -2422,6 +2436,70 @@ class DaimonBot(commands.Bot):
         """Whether a DM may be answered through `tenant`, whose external id is its guild."""
         return tenant is not None and self._allows_guild(int(tenant.external_id))
 
+    def _signed_state(self) -> GatewayState:
+        observer = self.runtime.signed_observer
+        epoch = observer.socket_epoch if observer is not None else 0
+        connected = (
+            observer is not None
+            and not (isinstance(observer, SignedGateway) and observer._retired())  # pyright: ignore[reportPrivateUsage]
+            and not observer.stopped
+            and observer.lost_through == 0
+            and epoch > 0
+            and self._signed_connected_epoch == epoch
+            and signed_hook_current(self, observer)
+            and observer.lost_through == 0
+        )
+        lease = self.runtime.gateway_lease
+        user = self.user
+        intents = self._signed_replacement_intents
+        return GatewayState(
+            allowed_available=frozenset(
+                guild.id
+                for guild in self.guilds
+                if self._allows_guild(guild.id) and not guild.unavailable
+            ),
+            members_intent=(self.intents if intents is None else intents).members,
+            bot_user_id=str(user.id) if user is not None else None,
+            connected=connected,
+            leased=lease is not None and lease.held and not self.runtime.ownership_lost.is_set(),
+            hook_current=connected,
+            socket_epoch=epoch,
+        )
+
+    def _observe_gateway(self, *, connected: bool | None = None) -> None:
+        observer = self.runtime.signed_observer
+        if observer is None:
+            return
+
+        def observe() -> None:
+            if connected is False:
+                self._signed_connected_epoch = None
+            elif connected is True:
+                captured = _socket_provenance.get()
+                if (
+                    captured is None
+                    or captured[0] is not observer
+                    or captured[1] is not self.ws
+                    or captured[2] != observer.socket_epoch
+                    or observer.stopped
+                    or observer.lost_through
+                    or (isinstance(observer, SignedGateway) and observer._retired())  # pyright: ignore[reportPrivateUsage]
+                    or not signed_hook_current(self, observer)
+                ):
+                    return
+                self._signed_connected_epoch = captured[2]
+            observer.gateway_changed(self._signed_state())
+
+        guard_observation(observer, observe)
+
+    def _retire_signed(self) -> None:
+        self._signed_connected_epoch = None
+        observer = self.runtime.signed_observer
+        if isinstance(observer, SignedGateway):
+            guard_observation(observer, observer._retire)  # pyright: ignore[reportPrivateUsage]
+        elif observer is not None:
+            guard_observation(observer, lambda: observer.gateway_changed(self._signed_state()))
+
     def dispatch(self, event: str, /, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
         """Stop guild events before any registered cog listener sees them."""
         if args and event not in {"ready", "connect", "disconnect"}:
@@ -2446,6 +2524,12 @@ class DaimonBot(commands.Bot):
             self._unedited.pop(args[0].id, None)
         elif event in {"connect", "resumed"}:
             self._gateway_live = True
+        if event in {"connect", "disconnect"}:
+            self._observe_gateway(connected=False)
+        elif event in {"ready", "resumed"}:
+            self._observe_gateway(connected=True)
+        elif event in {"guild_available", "guild_unavailable", "guild_join", "guild_remove"}:
+            self._observe_gateway()
         if event == "message" and args and isinstance(args[0], discord.Message):
             message = args[0]
             if self._gateway_live and message.edited_at is None:

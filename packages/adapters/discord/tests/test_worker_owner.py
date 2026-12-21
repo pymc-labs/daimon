@@ -328,6 +328,7 @@ async def test_runtime_tolerates_observer_construction_failure(
     from pathlib import Path
 
     from daimon.adapters.discord.runtime import build_runtime
+    from daimon.adapters.discord.signed_gateway import SignedGateway
     from daimon.core.config import Settings
 
     monkeypatch.setattr(
@@ -347,20 +348,25 @@ async def test_runtime_tolerates_observer_construction_failure(
     )
     if construction_error:
 
-        def broken_observer():
+        def broken_observer(self, config, **kwargs):
             raise construction_error("optional observer")
 
-        monkeypatch.setattr(runtime_module, "SignedObservationHandle", broken_observer)
+        monkeypatch.setattr(SignedGateway, "__init__", broken_observer)
     async with build_runtime(settings) as runtime:
         observer = runtime.signed_observer
         if construction_error:
             assert observer is None, "optional construction failed without affecting runtime"
         else:
-            assert isinstance(observer, SignedObservationHandle), "one default observer was built"
+            assert isinstance(observer, SignedGateway), "runtime uses the production producer"
             assert observer.issued == 1, "the runtime observer received initial owner acquisition"
+            assert observer._config.owner_key == observer._verified_owner_key == runtime.owner_key
+            assert observer._config.allow_plaintext
+            assert observer._config.url == str(settings.database.url)
         bot = DaimonBot(runtime=runtime, intents=discord.Intents.default())
         assert bot.runtime.signed_observer is observer, "the bot kept the same observer"
         if observer is not None:
+            assert bot._audience_sync._signed_observer is observer
+            assert bot._member_sync._signed_observer is observer
             assert bot._connection._update_references is observer._state_wrapper, (
                 "the SDK state callback is the observer's wrapper"
             )
@@ -375,6 +381,7 @@ async def test_runtime_tolerates_observer_construction_failure(
             assert socket.log_receive is observer._receive_wrapper, (
                 "the SDK socket callback is the observer's wrapper"
             )
+            assert socket.received_message is observer._received_message_wrapper
 
             original_callback = None
 
