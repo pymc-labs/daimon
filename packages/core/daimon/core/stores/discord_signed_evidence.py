@@ -397,7 +397,9 @@ PROOF_CONFIRMATION_COLUMNS_SQL = f"""
 """
 PROOF_CONFIRMATION_FROM_SQL = """
     FROM db_time
-    LEFT JOIN discord_audience_state AS current_state ON current_state.tenant_id = :tenant
+    LEFT JOIN (
+        SELECT fresh_until FROM discord_audience_state WHERE tenant_id = :tenant
+    ) AS current_state ON true
 """
 _PROOF_CONFIRMATION = text(f"""
     {PROOF_CONFIRMATION_CLOCK_SQL}

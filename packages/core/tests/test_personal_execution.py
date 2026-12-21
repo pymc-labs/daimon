@@ -892,7 +892,7 @@ async def test_personal_identity_lock(personal_reader: PersonalReader) -> None:
         )
     async with reader.open() as locked:
         public = {name for name in dir(locked) if not name.startswith("_")}
-        assert public == {"lock_identity", "snapshot"}
+        assert public == {"lock_identity", "snapshot", "evidence"}
         await locked.lock_identity(_identity(reader))
         async with reader.sessions() as probe:
             account = select(Account.id).where(Account.id == reader.account_id)
@@ -949,9 +949,22 @@ async def test_personal_snapshot_surface(personal_reader, monkeypatch):
         assert await view.email() == address
 
 
-@pytest.mark.parametrize("name", ["lock_identity", "role", "email"])
+@pytest.mark.parametrize("name", ["lock_identity", "role", "email", "evidence"])
 async def test_personal_child_stops_before_query(personal_reader, monkeypatch, name):
+    from daimon.core.personal_access import PersonalEvidenceRequest
+
+    from .test_personal_access import _request_values
+
     reader = personal_reader
+    identity = _identity(reader)
+    async with reader.sessions.begin() as writer:
+        await replace_members(
+            writer,
+            tenant_id=reader.tenant_id,
+            members={"42": False},
+            workspace_name="Example",
+            now=datetime(2026, 12, 13, tzinfo=UTC),
+        )
 
     def unexpected(*_args, **_kwargs):
         pytest.fail("A child reached the database API")
@@ -961,16 +974,23 @@ async def test_personal_child_stops_before_query(personal_reader, monkeypatch, n
         assert callable(method), f"Missing owned operation {name}"
         with monkeypatch.context() as patch:
             patch.setattr(AsyncSession, "execute", unexpected)
+            patch.setattr(door_execution, "_begin", unexpected)
             with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
                 await asyncio.create_task(method(*args))
 
     with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
         async with reader.open() as locked:
-            if name == "lock_identity":
-                await child(locked, _identity(reader))
+            await locked.lock_identity(identity)
+            if name in ("lock_identity", "evidence"):
+                argument = (
+                    identity
+                    if name == "lock_identity"
+                    else PersonalEvidenceRequest(**_request_values(identity))
+                )
+                await child(locked, argument)
                 with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
                     async with locked.snapshot():
-                        pytest.fail("A refused identity lock must prevent snapshot entry")
+                        pytest.fail("Child misuse must prevent snapshot entry")
             else:
                 with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
                     async with locked.snapshot() as snapshot:

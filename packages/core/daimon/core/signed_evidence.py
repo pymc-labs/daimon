@@ -266,6 +266,11 @@ def finite_number(value: object) -> TypeGuard[int | float]:
         return False
 
 
+def evidence_window_live(deadline: float) -> bool:
+    now = _monotonic()
+    return finite_number(now) and finite_number(deadline) and 0 <= now < deadline
+
+
 def valid_evidence_timestamp(value: object) -> TypeGuard[datetime]:
     if not isinstance(value, datetime):
         return False
