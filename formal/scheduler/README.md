@@ -1,92 +1,45 @@
 # Routine scheduler model
 
-Set `TLA2TOOLS_JAR` to a local TLC 2.19+ `tla2tools.jar` path, then run from
-the repository root. This uses `java` from `PATH` and writes TLC state files
-under the temporary directory:
+The model follows one routine across two modeled occurrences. Two scheduler processes contend for one advisory lock. `Claim` represents the committed claim and next-slot recomputation. `Send` counts dispatches. `Complete` retains ordinary success, recorded failure and loss of an ordinary error record.
+
+`Interrupt`, `FirstWrite`, `FirstOffer`, `Settle` and `RecoveryOffer` represent the bound-session cancellation path. A lost acknowledgment preserves a committed write. The recovery predicates inspect the durable row, and elapsed bookkeeping uses the row after the conditional write. A rolled-back transaction publishes neither operation.
+
+`Compete` represents one independent change between transactions. A revision-only edit preserves content. A destination-erasing edit clears the error. A newer claim clears both completion fields. A returned slot and a changed owner can independently defeat the recovery skip. Resolver healing changes the agent ID without changing the configured revision.
+
+`Die` can stop the original process after claim, dispatch, interruption, either write or before an offer. A committed row survives. The unfinished occurrence is never dispatched again by recovery. A process can die before saving a finish or offering a notice.
+
+The focused model also separates pre-session skip, attempted return and uncertain-return fallback. It does not model the later execution of a returned slot.
+
+The unrestricted progress check assumes fair dispatch and advancement, including recurring opportunities to repair a NULL schedule. This is a bounded model of the scheduler. It does not establish real-time progress or successful external delivery.
+
+Transactions are atomic in the model. SQL isolation, lock waits, changes between the two settlement statements, repeated cancellation, multiple competing changes, outbox leases, actual provider requests, billing and notice delivery remain outside it. Ordinary confirmed settlement retains its existing claim-ownership assumptions.
+
+## Source
+
+- Lock acquisition and release use [`_acquire_advisory_lock`](../../packages/adapters/scheduler/daimon/adapters/scheduler/main.py#L227) and [`_release_advisory_lock`](../../packages/adapters/scheduler/daimon/adapters/scheduler/main.py#L284).
+- Claim and dispatch use [`claim_due_fireable`](../../packages/core/daimon/core/stores/routines.py#L1340), [`run_one_tick`](../../packages/core/daimon/core/scheduler.py#L442) and [`fire`](../../packages/core/daimon/core/fire/run.py#L112).
+- The first failure write and notice use [`record_fire_error`](../../packages/core/daimon/core/fire/failure.py#L27). Settlement uses [`recover_interrupted_completion`](../../packages/core/daimon/core/stores/routines.py#L1470) and [`skip_slots_during_fire`](../../packages/core/daimon/core/stores/routines.py#L1565).
+- Unstarted settlement uses [`release_claimed_slot`](../../packages/core/daimon/core/stores/routines.py#L1417) and [`record_cut_unless_given_back`](../../packages/core/daimon/core/stores/routines.py#L1462).
+
+## TLC results
+
+Measured on 2026-12-21 with TLC 2.19, from the SHA-256-verified TLA+ tools v1.7.4 release. Set `TLA2TOOLS_JAR` as described in the [formal README](../README.md#running-the-current-models), then run from the repository root.
 
 ```sh
-set -eu
-: "${TLA2TOOLS_JAR:?Set TLA2TOOLS_JAR to the path of tla2tools.jar}"
-TLC_META_DIR="${TMPDIR:-/tmp}/daimon-scheduler-tlc"
-mkdir -p "$TLC_META_DIR/safety" "$TLC_META_DIR/progress"
-java -jar "$TLA2TOOLS_JAR" -metadir "$TLC_META_DIR/safety" -config formal/scheduler/RoutineScheduler.cfg formal/scheduler/RoutineScheduler.tla
-java -jar "$TLA2TOOLS_JAR" -metadir "$TLC_META_DIR/progress" -config formal/scheduler/RoutineSchedulerProgress.cfg formal/scheduler/RoutineScheduler.tla
+FORMAL_CHECK_FILTER=scheduler/ TLC_JOBS=1 bash formal/check.sh
 ```
 
-The finite model checks one routine, two scheduler processes contending for one
-session-scoped advisory lock, and two consecutive recurrence slots. `Acquire`
-and `Release` abstract `_acquire_advisory_lock` and the `finally` unlock in
-`packages/adapters/scheduler/daimon/adapters/scheduler/main.py` (lock acquisition
-around lines 419–425; release around 496–504). A process can claim only while it
-owns the lock.
+| Configuration | Expected verdict | Measured verdict | Measured distinct states |
+| --- | --- | --- | ---: |
+| `RoutineScheduler` | `clean` | `clean` | 3584 |
+| `RoutineSchedulerProgress` | `clean` | `clean` | 3584 |
+| `InterruptedRecovery` | `clean` | `clean` | 6683 |
+| `InterruptedBefore` | `violates:MissingCompletionRecovered` | `violates:MissingCompletionRecovered` | 146 |
+| `InterruptedOverwrite` | `violates:NoDuplicateCompletion` | `violates:NoDuplicateCompletion` | 146 |
+| `InterruptedSkip` | `violates:WinningSchedulePreserved` | `violates:WinningSchedulePreserved` | 293 |
 
-`Claim` abstracts `claim_due_fireable` in
-`packages/core/daimon/core/stores/routines.py` (328–388) and its caller in
-`packages/core/daimon/core/scheduler.py` (65–75). SQL `FOR UPDATE SKIP LOCKED`,
-the null-out/`last_fired_at` update, and per-row recomputation are one transaction;
-the model treats their committed effect as one step. `recomputeOk = FALSE` models
-the caught per-row recomputation error leaving `next_fire_at` NULL. `RecoverNull`
-abstracts `advance_stale` (391–426) on a later tick.
+### Observed counterexamples
 
-`DispatchSuccess`, `DispatchError`, and `DispatchErrorRecordLost` abstract the
-guarded fire and result write in `packages/core/daimon/core/scheduler.py`
-(107–123). Failure is a terminal attempt for the claimed occurrence; there is no
-immediate retry in this code path. A later cron occurrence is modeled by
-`NextOccurrence`. The two error actions cover recorded dispatch failure and the
-swallowed failure to persist the error result. `ProcessDiesAfterClaim` abstracts
-the scheduler process exiting after the claim transaction commits but before
-the fire starts. PostgreSQL releases the process's session-scoped advisory lock;
-the already-advanced `next_fire_at` means the next scheduler does not reclaim
-that occurrence.
-
-## Bounds and assumptions
-
-- One routine and two schedulers are enough to expose same-row competing claims;
-  independent rows, batch limits, ordering, caps, and semaphore capacity are
-  abstracted away.
-- Two recurrence slots allow checking that a later retry is a distinct
-  occurrence. Cron arithmetic and wall-clock passage are abstracted as
-  `NextOccurrence`.
-- Claim and result operations are modeled at transaction/await boundaries. SQL
-  isolation, database crashes, network ambiguity after a commit, and process
-  death outside the modeled window are abstracted; there is no lease in the
-  current implementation. The model includes process death in the specific
-  window after claim commit and before dispatch. It confirms that this
-  occurrence is skipped while the next occurrence remains schedulable. This
-  matches the documented no-catch-up behavior: each slot is attempted at most
-  once, and a missed slot is not queued. Retrying that slot after an ambiguous
-  later crash could repeat an external Managed Agents turn and its billable
-  work, so adding recovery would require durable attempt state and an explicit
-  idempotency or delivery policy. The current schema has no such state. This
-  at-most-once choice can lose an occurrence if the process dies after claim
-  commit and before the turn begins; it does not guarantee that every scheduled
-  slot is attempted.
-- Safety checking uses no fairness assumptions. TLC checks the declared state
-  invariants over all reachable states in the finite model.
-
-The progress configuration assumes weak fairness for acquire, release, claim,
-dispatch, and the next recurrence. `PendingEventuallyCompletes` checks that a
-pending occurrence eventually reaches the model's terminal state, either by
-completion or by the modeled process death; `FirstOccurrenceAdvances` checks
-that the first occurrence advances to the next. This does not guarantee
-upstream calls or database operations complete in the real system.
-
-## Local TLC evidence
-
-Checked on 2026-09-24 with TLC 2.19 and the local Java 21 runtime. Exact local
-commands:
-
-```sh
-/tmp/daimon-tla-tools/jdk-21.0.12.1+1-jre/bin/java -jar /tmp/daimon-tla-tools/tla2tools.jar -metadir /tmp/daimon-tla-tools/scheduler-states -config formal/scheduler/RoutineScheduler.cfg formal/scheduler/RoutineScheduler.tla
-/tmp/daimon-tla-tools/jdk-21.0.12.1+1-jre/bin/java -jar /tmp/daimon-tla-tools/tla2tools.jar -metadir /tmp/daimon-tla-tools/scheduler-progress-states -config formal/scheduler/RoutineSchedulerProgress.cfg formal/scheduler/RoutineScheduler.tla
-```
-
-Both runs completed with no error: 257 states generated, 110 distinct states,
-depth 9. The safety run checked the invariants; the progress run also checked
-both temporal properties. The local paths above are evidence of that run, not
-requirements for using the portable command.
-
-The checked safety properties are: one dispatch attempt per occurrence, only a
-claimed occurrence can finish, consistent terminal results, and claim ownership
-by the lock holder. This is a bounded abstraction of the implementation, not a
-proof of Python, SQLAlchemy, PostgreSQL, or external turn execution.
+- `InterruptedBefore`. A scheduler acquires the lock, claims the occurrence and dispatches. The run is interrupted and its first write fails before commit. The first notice step offers nothing. Settlement commits without recovery, leaving both completion fields empty.
+- `InterruptedOverwrite`. A scheduler acquires the lock, claims the occurrence and dispatches. The interruption write commits and its acknowledgment is lost. The first notice step offers nothing. Settlement overwrites the original finish and brings the committed-write count to two.
+- `InterruptedSkip`. A scheduler acquires the lock, claims the occurrence with a recomputed next slot and dispatches. The interruption write fails before commit and the first notice step offers nothing. A competing writer changes the owner. Settlement cannot repair the completion, but its unfenced skip consumes the elapsed slot under the changed owner.

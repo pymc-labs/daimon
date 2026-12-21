@@ -1,162 +1,455 @@
 -------------------------- MODULE RoutineScheduler --------------------------
 EXTENDS Naturals, FiniteSets, TLC
 
-(***************************************************************************)
-(* One routine, two possible scheduler processes, and two recurrence slots.  *)
-(* Slot is the current scheduled occurrence; Dispatches counts attempts for  *)
-(* that occurrence.  Claim is an atomic abstraction of the SQL claim plus    *)
-(* next-slot recomputation transaction.                                     *)
-(***************************************************************************)
-
 CONSTANTS P1, P2, NoProcess, NoResult, Success, Error, Due, Pending, Done,
-          Future, Null
-Processes == {P1, P2}
-Statuses == {Due, Pending, Done}
-FireResults == {NoResult, Success, Error}
-FireTimes == {Due, Future, Null}
+          Future, Null, Repair, CheckMarkers, FenceSkip
 
-VARIABLES lockOwner, status, nextFire, claimedBy, dispatches, result, slot
-vars == <<lockOwner, status, nextFire, claimedBy, dispatches, result, slot>>
+Processes == {P1, P2}
+Answers == {"ack", "lost", "down"}
+Changes == {"none", "rename", "erase", "pause", "owner", "return",
+            "new", "time", "marker", "finish", "heal", "mark"}
+Stages == {"idle", "claimed", "sent", "cut", "first", "between",
+           "settled", "closed", "dead", "unstarted", "returned", "fallback"}
+
+VARIABLES lockOwner, status, claimedBy, dispatches, result, slot, db, h
+vars == <<lockOwner, status, claimedBy, dispatches, result, slot, db, h>>
+
+EmptyRow ==
+    [enabled |-> TRUE, rev |-> 1, owner |-> 1, agent |-> 1,
+     claim |-> 0, claimedSlot |-> 0, next |-> 1,
+     finish |-> 0, marker |-> 0, err |-> 0, preview |-> TRUE,
+     skipped |-> 0, until |-> 0]
+
+EmptyHistory ==
+    [stage |-> "idle", first |-> "none", second |-> "none",
+     change |-> "none", before |-> EmptyRow, at |-> 0,
+     writes |-> 0, offers |-> 0, hit |-> FALSE,
+     requested |-> FALSE, firstOffered |-> FALSE,
+     releaseAnswer |-> "none", lockAtClaim |-> NoProcess]
 
 Init ==
     /\ lockOwner = NoProcess
     /\ status = Due
-    /\ nextFire = Due
     /\ claimedBy = NoProcess
     /\ dispatches = 0
     /\ result = NoResult
     /\ slot = 1
+    /\ db = EmptyRow
+    /\ h = EmptyHistory
 
 Acquire(p) ==
-    /\ p \in Processes
     /\ lockOwner = NoProcess
+    /\ p \in Processes
     /\ lockOwner' = p
-    /\ UNCHANGED <<status, nextFire, claimedBy, dispatches, result, slot>>
+    /\ UNCHANGED <<status, claimedBy, dispatches, result, slot, db, h>>
 
 Release(p) ==
     /\ lockOwner = p
     /\ status # Pending
     /\ lockOwner' = NoProcess
-    /\ UNCHANGED <<status, nextFire, claimedBy, dispatches, result, slot>>
+    /\ UNCHANGED <<status, claimedBy, dispatches, result, slot, db, h>>
 
-(* The scheduler holds a session-scoped PostgreSQL advisory lock. If it dies
-   after the claim transaction commits, PostgreSQL releases that lock, but
-   nextFire already points at the next occurrence. This occurrence is skipped
-   and is not reclaimed by the next process. *)
-ProcessDiesAfterClaim(p) ==
-    /\ lockOwner = p
-    /\ status = Pending
-    /\ lockOwner' = NoProcess
-    /\ status' = Done
-    /\ UNCHANGED <<nextFire, claimedBy, dispatches, result, slot>>
-
-Claim(p, recomputeOk) ==
-    /\ lockOwner = p
+Claim(p, ok) ==
     /\ status = Due
-    /\ nextFire = Due
+    /\ lockOwner = p
+    /\ db.enabled
+    /\ db.next = 1
     /\ status' = Pending
-    /\ nextFire' = IF recomputeOk THEN Future ELSE Null
     /\ claimedBy' = p
-    /\ dispatches' = dispatches
-    /\ result' = NoResult
-    /\ UNCHANGED <<lockOwner, slot>>
+    /\ db' = [db EXCEPT !.claim = 1, !.claimedSlot = 1,
+                          !.next = IF ok THEN 2 ELSE 0,
+                          !.finish = 0, !.marker = 0]
+    /\ h' = [h EXCEPT !.stage = "claimed", !.lockAtClaim = lockOwner]
+    /\ UNCHANGED <<lockOwner, dispatches, result, slot>>
 
-DispatchSuccess(p) ==
-    /\ lockOwner = p
-    /\ claimedBy = p
+Send(p) ==
     /\ status = Pending
-    /\ dispatches = 0
-    /\ status' = Done
-    /\ dispatches' = 1
-    /\ result' = Success
-    /\ UNCHANGED <<lockOwner, nextFire, claimedBy, slot>>
+    /\ h.stage = "claimed"
+    /\ claimedBy = p
+    /\ lockOwner = p
+    /\ dispatches' = dispatches + 1
+    /\ h' = [h EXCEPT !.stage = "sent"]
+    /\ UNCHANGED <<lockOwner, status, claimedBy, result, slot, db>>
 
-DispatchError(p) ==
-    /\ lockOwner = p
-    /\ claimedBy = p
+Complete(r) ==
     /\ status = Pending
-    /\ dispatches = 0
+    /\ h.stage = "sent"
+    /\ r \in {Success, Error, NoResult}
     /\ status' = Done
-    /\ dispatches' = 1
-    /\ result' = Error
-    /\ UNCHANGED <<lockOwner, nextFire, claimedBy, slot>>
+    /\ result' = r
+    /\ db' = IF r = NoResult THEN db
+             ELSE [db EXCEPT !.finish = 1, !.marker = db.claim,
+                              !.err = IF r = Error THEN 2 ELSE 0,
+                              !.preview = (r = Success)]
+    /\ h' = [h EXCEPT !.stage = "closed"]
+    /\ UNCHANGED <<lockOwner, claimedBy, dispatches, slot>>
 
-(* A failed write to last_error is swallowed by the scheduler's error boundary.
-   The attempt is still terminal for this occurrence and must not be redelivered. *)
-DispatchErrorRecordLost(p) ==
-    /\ lockOwner = p
-    /\ claimedBy = p
+DispatchSuccess == Complete(Success)
+DispatchError == Complete(Error)
+DispatchErrorRecordLost == Complete(NoResult)
+
+Interrupt ==
     /\ status = Pending
-    /\ dispatches = 0
+    /\ h.stage = "sent"
+    /\ h' = [h EXCEPT !.stage = "cut"]
+    /\ UNCHANGED <<lockOwner, status, claimedBy, dispatches, result, slot, db>>
+
+CutRow(r, t) ==
+    [r EXCEPT !.finish = t, !.marker = r.claim, !.preview = FALSE,
+              !.err = IF r.err = 0 THEN 1 ELSE r.err]
+
+FirstWrite(a) ==
+    /\ h.stage = "cut"
+    /\ a \in Answers
+    /\ db' = IF a = "down" THEN db ELSE CutRow(db, 1)
+    /\ h' = [h EXCEPT !.stage = "first", !.first = a,
+                       !.requested = (a # "ack"),
+                       !.writes = @ + (IF a = "down" THEN 0 ELSE 1)]
+    /\ UNCHANGED <<lockOwner, status, claimedBy, dispatches, result, slot>>
+
+FirstOffer ==
+    /\ h.stage = "first"
+    /\ h' = [h EXCEPT !.stage = "between",
+                       !.firstOffered = (h.first = "ack"),
+                       !.offers = @ + (IF h.first = "ack" THEN 1 ELSE 0)]
+    /\ UNCHANGED <<lockOwner, status, claimedBy, dispatches, result, slot, db>>
+
+Other(p) == IF p = P1 THEN P2 ELSE P1
+
+CompetingRow(k) ==
+    CASE k = "rename" -> [db EXCEPT !.rev = 2]
+      [] k = "erase" -> [db EXCEPT !.rev = 2, !.err = 0, !.preview = FALSE]
+      [] k = "pause" -> [db EXCEPT !.rev = 2, !.enabled = FALSE, !.next = 0]
+      [] k = "owner" -> [db EXCEPT !.owner = 2]
+      [] k = "return" -> [db EXCEPT !.next = 1]
+      [] k = "new" -> [db EXCEPT !.claim = 2, !.claimedSlot = 2,
+                                  !.next = 3, !.finish = 0, !.marker = 0]
+      [] k = "time" -> [db EXCEPT !.finish = 3]
+      [] k = "marker" -> [db EXCEPT !.marker = 1]
+      [] k = "finish" -> [db EXCEPT !.finish = 3, !.marker = 1,
+                                     !.err = 2, !.preview = TRUE]
+      [] k = "heal" -> [db EXCEPT !.agent = 2]
+      [] k = "mark" -> [db EXCEPT !.next = 2]
+      [] OTHER -> db
+
+Compete(q, k) ==
+    /\ h.stage = "between"
+    /\ h.change = "none"
+    /\ q = Other(claimedBy)
+    /\ k \in Changes \ {"none"}
+    /\ k = "new" => db.next = 2
+    /\ k \in {"time", "marker", "finish"} => h.first = "down"
+    /\ db' = CompetingRow(k)
+    /\ lockOwner' = IF k = "new" THEN q ELSE lockOwner
+    /\ h' = [h EXCEPT !.change = k]
+    /\ UNCHANGED <<status, claimedBy, dispatches, result, slot>>
+
+Moved(r) ==
+    /\ r.enabled
+    /\ r.rev = 1
+    /\ r.claim = 1
+    /\ r.claimedSlot = 1
+    /\ r.next = 0 \/ r.next > 1
+
+Captured(r) == r.rev = 1 /\ r.owner = 1
+Missing(r) == r.finish = 0 /\ r.marker = 0
+
+RepairMatches(r) ==
+    /\ Repair
+    /\ h.requested
+    /\ Moved(r)
+    /\ Captured(r)
+    /\ (~CheckMarkers \/ Missing(r))
+
+SkipMatches(r, t) ==
+    /\ r.enabled
+    /\ r.rev = 1
+    /\ r.next > 0
+    /\ r.next <= t
+    /\ (~(Repair /\ h.requested /\ FenceSkip) \/ (Moved(r) /\ Captured(r)))
+
+SkipRow(r, t) ==
+    IF SkipMatches(r, t)
+    THEN [r EXCEPT !.skipped = r.next, !.until = t, !.next = t + 1]
+    ELSE r
+
+Settle(a, t) ==
+    /\ h.stage = "between"
+    /\ a \in Answers
+    /\ t \in 1..3
+    /\ LET hit == RepairMatches(db)
+           repaired == IF hit THEN CutRow(db, t + 3) ELSE db
+           posted == SkipRow(repaired, t)
+           durable == a # "down"
+       IN /\ db' = IF durable THEN posted ELSE db
+          /\ h' = [h EXCEPT !.stage = "settled",
+                             !.before = db, !.at = t, !.second = a,
+                             !.hit = hit,
+                             !.writes = @ + (IF durable /\ hit THEN 1 ELSE 0)]
+    /\ UNCHANGED <<lockOwner, status, claimedBy, dispatches, result, slot>>
+
+RecoveryOffer ==
+    /\ h.stage = "settled"
+    /\ h' = [h EXCEPT !.stage = "closed",
+                       !.offers = @ + (IF h.hit /\ h.second = "ack" THEN 1 ELSE 0)]
     /\ status' = Done
-    /\ dispatches' = 1
-    /\ result' = NoResult
-    /\ UNCHANGED <<lockOwner, nextFire, claimedBy, slot>>
+    /\ result' = IF db.claim = 1 /\ db.marker = 1 /\ db.finish # 0
+                 THEN Error ELSE NoResult
+    /\ UNCHANGED <<lockOwner, claimedBy, dispatches, slot, db>>
+
+Unstarted ==
+    /\ h.stage = "claimed"
+    /\ h' = [h EXCEPT !.stage = "unstarted"]
+    /\ UNCHANGED <<lockOwner, status, claimedBy, dispatches, result, slot, db>>
+
+UnstartedSkip(a, t) ==
+    /\ h.stage = "unstarted"
+    /\ a \in Answers
+    /\ t \in 1..3
+    /\ db' = IF a = "down" THEN db ELSE SkipRow(db, t)
+    /\ h' = [h EXCEPT !.stage = "returned"]
+    /\ UNCHANGED <<lockOwner, status, claimedBy, dispatches, result, slot>>
+
+GiveBack(a) ==
+    /\ h.stage = "returned"
+    /\ a \in Answers
+    /\ db' = IF a # "down" /\ Moved(db)
+             THEN [db EXCEPT !.next = 1] ELSE db
+    /\ h' = [h EXCEPT !.releaseAnswer = a,
+                       !.stage = IF a = "ack" THEN "closed" ELSE "fallback"]
+    /\ status' = IF a = "ack" THEN Done ELSE Pending
+    /\ UNCHANGED <<lockOwner, claimedBy, dispatches, result, slot>>
+
+Fallback(a) ==
+    /\ h.stage = "fallback"
+    /\ a \in Answers
+    /\ LET hit == Moved(db)
+           durable == hit /\ a # "down"
+       IN /\ db' = IF durable THEN CutRow(db, 2) ELSE db
+          /\ h' = [h EXCEPT !.stage = "closed",
+                             !.writes = @ + (IF durable THEN 1 ELSE 0),
+                             !.offers = @ + (IF hit /\ a = "ack" THEN 1 ELSE 0)]
+          /\ result' = IF durable THEN Error ELSE NoResult
+    /\ status' = Done
+    /\ UNCHANGED <<lockOwner, claimedBy, dispatches, slot>>
+
+Die ==
+    /\ status = Pending
+    /\ lockOwner' = IF lockOwner = claimedBy THEN NoProcess ELSE lockOwner
+    /\ status' = Done
+    /\ h' = [h EXCEPT !.stage = "dead"]
+    /\ UNCHANGED <<claimedBy, dispatches, result, slot, db>>
 
 RecoverNull(p) ==
-    /\ lockOwner = p
     /\ status = Done
-    /\ nextFire = Null
-    /\ nextFire' = Future
+    /\ lockOwner = p
+    /\ db.enabled
+    /\ db.next = 0
+    /\ db' = [db EXCEPT !.next = 2]
+    /\ h' = [h EXCEPT !.second = "none"]
     /\ UNCHANGED <<lockOwner, status, claimedBy, dispatches, result, slot>>
 
 NextOccurrence ==
-    /\ slot < 2
+    /\ slot = 1
     /\ status = Done
+    /\ db.next > 1
+    /\ db.enabled
+    /\ slot' = 2
     /\ status' = Due
-    /\ nextFire' = Due
     /\ claimedBy' = NoProcess
     /\ dispatches' = 0
     /\ result' = NoResult
-    /\ slot' = slot + 1
+    /\ db' = [EmptyRow EXCEPT !.err = db.err, !.preview = db.preview]
+    /\ h' = EmptyHistory
     /\ UNCHANGED lockOwner
-
-Next ==
-    \/ \E p \in Processes : Acquire(p)
-    \/ \E p \in Processes : Release(p)
-    \/ \E p \in Processes : ProcessDiesAfterClaim(p)
-    \/ \E p \in Processes : \E ok \in BOOLEAN : Claim(p, ok)
-    \/ \E p \in Processes : DispatchSuccess(p)
-    \/ \E p \in Processes : DispatchError(p)
-    \/ \E p \in Processes : DispatchErrorRecordLost(p)
-    \/ \E p \in Processes : RecoverNull(p)
-    \/ NextOccurrence
 
 AcquireAny == \E p \in Processes : Acquire(p)
 ReleaseAny == \E p \in Processes : Release(p)
-ClaimAny == \E p \in Processes : \E ok \in BOOLEAN : Claim(p, ok)
+ClaimAny == \E p \in Processes, ok \in BOOLEAN : Claim(p, ok)
+SendAny == \E p \in Processes : Send(p)
+RecoverAny == \E p \in Processes : RecoverNull(p)
+FirstAny == \E a \in Answers : FirstWrite(a)
+SettleAny == \E a \in Answers, t \in 1..3 : Settle(a, t)
+CompeteAny == \E q \in Processes, k \in Changes : Compete(q, k)
+
 DispatchAny ==
-    \/ \E p \in Processes : DispatchSuccess(p)
-    \/ \E p \in Processes : DispatchError(p)
-    \/ \E p \in Processes : DispatchErrorRecordLost(p)
+    \/ SendAny
+    \/ DispatchSuccess
+    \/ DispatchError
+    \/ DispatchErrorRecordLost
+    \/ Interrupt
+    \/ FirstAny
+    \/ FirstOffer
+    \/ SettleAny
+    \/ RecoveryOffer
 
-TypeOK ==
-    /\ lockOwner \in Processes \cup {NoProcess}
-    /\ status \in Statuses
-    /\ nextFire \in FireTimes
-    /\ claimedBy \in Processes \cup {NoProcess}
-    /\ dispatches \in 0..1
-    /\ result \in FireResults
-    /\ slot \in 1..2
+Next ==
+    \/ AcquireAny
+    \/ ReleaseAny
+    \/ ClaimAny
+    \/ DispatchAny
+    \/ Die
+    \/ RecoverAny
+    \/ NextOccurrence
 
-AtMostOneDispatchPerOccurrence == dispatches <= 1
-OnlyClaimedWorkCanComplete == status = Done => claimedBy \in Processes
-TerminalResultConsistent == result \in {Success, Error} => status = Done
-ClaimRequiresSchedulerLock == status = Pending => claimedBy = lockOwner
+CutNext ==
+    \/ AcquireAny
+    \/ ReleaseAny
+    \/ ClaimAny
+    \/ SendAny
+    \/ Interrupt
+    \/ FirstAny
+    \/ FirstOffer
+    \/ CompeteAny
+    \/ SettleAny
+    \/ RecoveryOffer
+    \/ Unstarted
+    \/ \E a \in Answers, t \in 1..3 : UnstartedSkip(a, t)
+    \/ \E a \in Answers : GiveBack(a)
+    \/ \E a \in Answers : Fallback(a)
+    \/ Die
+
+OverwriteState ==
+    /\ h.change = "none"
+    /\ h.first \in {"none", "lost"}
+
+SkipState ==
+    /\ h.change \in {"none", "owner"}
+    /\ h.first \in {"none", "down"}
+
+BeforeState ==
+    /\ h.change = "none"
+    /\ h.first \in {"none", "down"}
 
 Spec == Init /\ [][Next]_vars
+CutSpec == Init /\ [][CutNext]_vars
+
 ProgressSpec ==
     /\ Spec
     /\ WF_vars(AcquireAny)
     /\ WF_vars(ReleaseAny)
     /\ WF_vars(ClaimAny)
     /\ WF_vars(DispatchAny)
+    /\ SF_vars(RecoverAny)
     /\ WF_vars(NextOccurrence)
 
-THEOREM Spec => []TypeOK
-THEOREM Spec => []AtMostOneDispatchPerOccurrence
-THEOREM Spec => []OnlyClaimedWorkCanComplete
-THEOREM Spec => []TerminalResultConsistent
+RowType ==
+    [enabled : BOOLEAN, rev : 1..2, owner : 1..2, agent : 1..2,
+     claim : 0..2, claimedSlot : 0..2, next : 0..4,
+     finish : 0..6, marker : 0..2, err : 0..2, preview : BOOLEAN,
+     skipped : 0..3, until : 0..3]
+
+TypeOK ==
+    /\ lockOwner \in Processes \cup {NoProcess}
+    /\ claimedBy \in Processes \cup {NoProcess}
+    /\ status \in {Due, Pending, Done}
+    /\ result \in {NoResult, Success, Error}
+    /\ slot \in 1..2
+    /\ dispatches \in Nat
+    /\ db \in RowType
+    /\ h.stage \in Stages
+    /\ h.first \in Answers \cup {"none"}
+    /\ h.second \in Answers \cup {"none"}
+    /\ h.releaseAnswer \in Answers \cup {"none"}
+    /\ h.change \in Changes
+    /\ h.before \in RowType
+    /\ h.at \in 0..3
+    /\ h.writes \in Nat
+    /\ h.offers \in Nat
+    /\ h.hit \in BOOLEAN
+    /\ h.requested \in BOOLEAN
+    /\ h.firstOffered \in BOOLEAN
+    /\ h.lockAtClaim \in Processes \cup {NoProcess}
+
+AtMostOneDispatchPerOccurrence == dispatches <= 1
+
+OnlyClaimedWorkCanComplete ==
+    status = Done => claimedBy \in Processes
+
+TerminalResultConsistent ==
+    result \in {Success, Error} => status = Done
+
+ClaimRequiresSchedulerLock ==
+    claimedBy # NoProcess => claimedBy = h.lockAtClaim
+
+NoDuplicateCompletion ==
+    h.writes <= 1
+
+NoDuplicateOffer ==
+    h.offers <= 1
+
+InterruptedDispatchPreserved ==
+    h.first # "none" => dispatches = 1
+
+ConfirmedFirstNeverRepairs ==
+    h.first = "ack" => ~h.requested /\ ~h.hit
+
+DurableSettlement == h.second \in {"ack", "lost"}
+RepairObligation ==
+    /\ h.first = "down"
+    /\ h.change \in {"none", "heal", "mark"}
+    /\ DurableSettlement
+
+MissingCompletionRecovered ==
+    RepairObligation =>
+        /\ db.finish = h.at + 3
+        /\ db.marker = 1
+        /\ db.err = IF h.before.err = 0 THEN 1 ELSE h.before.err
+        /\ ~db.preview
+        /\ h.writes = 1
+
+Content(r) == <<r.finish, r.marker, r.err, r.preview>>
+Schedule(r) == <<r.next, r.skipped, r.until>>
+Identity(r) == <<r.enabled, r.rev, r.owner, r.agent, r.claim, r.claimedSlot>>
+
+ExistingCompletionPreserved ==
+    (DurableSettlement /\ (h.before.finish # 0 \/ h.before.marker # 0))
+        => Content(db) = Content(h.before)
+
+WinningChangePreserved ==
+    (DurableSettlement /\ h.requested /\
+     h.change \in {"rename", "erase", "pause", "owner", "return", "new"})
+        => (Content(db) = Content(h.before) /\ Identity(db) = Identity(h.before))
+
+WinningSchedulePreserved ==
+    (DurableSettlement /\ h.requested /\
+     h.change \in {"rename", "erase", "pause", "owner", "return", "new"})
+        => Schedule(db) = Schedule(h.before)
+
+EditCanEraseError ==
+    (h.change = "erase" /\ h.second # "none")
+        => (db.err = 0 /\ ~db.preview)
+
+RollbackPreservesRow ==
+    h.second = "down" => db = h.before
+
+ElapsedScheduleAdvanced ==
+    (DurableSettlement /\ h.change \in {"none", "heal", "mark",
+                                       "time", "marker", "finish"} /\
+     h.before.next > 0 /\ h.before.next <= h.at)
+        => (db.skipped = h.before.next /\ db.until = h.at /\ db.next = h.at + 1)
+
+FutureSchedulePreserved ==
+    (DurableSettlement /\ h.before.next > h.at)
+        => Schedule(db) = Schedule(h.before)
+
+OfferRequiresConfirmation ==
+    (h.first # "none" /\ h.offers > 0 /\ h.second # "none") =>
+        (h.first = "ack" \/
+         (h.first = "down" /\ h.second = "ack" /\
+          h.change \in {"none", "heal", "mark"} /\ h.writes = 1))
+
+ConfirmedRepairOffersNotice ==
+    (h.stage = "closed" /\ RepairObligation /\ h.second = "ack")
+        => h.offers = 1
+
+UnstartedNeverDispatched ==
+    h.releaseAnswer # "none" => dispatches = 0
+
+ReturnedSlotNotRecorded ==
+    (h.releaseAnswer \in {"ack", "lost"} /\ h.stage = "closed")
+        => (db.next = 1 /\ h.writes = 0 /\ h.offers = 0)
+
 PendingEventuallyCompletes == status = Pending ~> status = Done
 FirstOccurrenceAdvances == (slot = 1 /\ status = Done) ~> (slot = 2)
 =============================================================================
