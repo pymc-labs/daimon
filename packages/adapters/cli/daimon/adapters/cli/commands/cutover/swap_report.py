@@ -15,7 +15,19 @@ from daimon.core.config import DoorServer
 from daimon.core.db import read_only_snapshot
 from daimon.core.mcp_identity import relay_url
 from daimon.core.mcp_server_url import same_mcp_url, same_receiver_endpoint
-from daimon.core.space_access import current_space_rows, current_tool_key
+from daimon.core.space_access import (
+    WORKSPACE_VIEW,
+    NoRoom,
+    Place,
+    Room,
+    Spaces,
+    Standing,
+    current_space_rows,
+    current_tool_key,
+    resolve_server_matches,
+    rule_sources,
+    server_matches,
+)
 from daimon.core.stores.agent_tool_rules import (
     AgentToolRule,
     StoredAgentToolRule,
@@ -27,6 +39,7 @@ from daimon.core.stores.agent_tool_rules import (
     rule_writer_space,
     validate_rule_edit,
 )
+from daimon.core.stores.spaces import RuleRow, rule_rows_for_agent
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import ResolvedAgentToolRule, stricter_agent_tool_rule
 from pydantic import HttpUrl, ValidationError
@@ -389,51 +402,125 @@ async def _report(
     )
 
 
-def effective_rules(
-    report: SwapReport, move: RuleMove
-) -> tuple[tuple[StoredAgentToolRule, ...], dict[str | None, ResolvedAgentToolRule]]:
-    """Resolve saved restrictions at this placement after all unblocked edits."""
-    if move.reason is not None:
-        return (), {}
-    source = move.sources[0]
-    tool = move.tool_key.partition("/")[2]
+@dataclass(frozen=True)
+class RoomResult:
+    room: str | None
+    rule: ResolvedAgentToolRule
+    evidence: tuple[StoredAgentToolRule, ...]
+    proposed: tuple[WriteTarget, ...]
 
-    def applies(agent: str, space: uuid.UUID | None, room: str | None) -> bool:
-        if source.channel_id is not None and room not in (None, source.channel_id):
-            return False
-        if space is None:
-            return agent == source.agent_id
-        return space == source.space_id
 
-    rows = tuple(
-        row
-        for row in current_space_rows(report.saved_rules)
-        if applies(row.agent_id, row.space_id, row.channel_id)
-        and row.rule is not None
-        and same_mcp_url(row.server_url, report.destination_url)
-        and current_tool_key(row.tool_key).partition("/")[2] in (tool, "*")
+@dataclass(frozen=True)
+class ProjectedRules:
+    rows: tuple[tuple[str, RuleRow], ...]
+    originals: dict[int, StoredAgentToolRule]
+    targets: dict[int, WriteTarget]
+
+
+def project_rules(report: SwapReport) -> ProjectedRules:
+    """Replace exact writer keys once, retaining clears and all other aliases."""
+    rows: dict[tuple[str, str | None, str], RuleRow] = {}
+    originals: dict[int, StoredAgentToolRule] = {}
+    targets: dict[int, WriteTarget] = {}
+    for saved in report.saved_rules:
+        row = RuleRow(
+            saved.space_id,
+            saved.tool_key,
+            saved.server_url,
+            saved.channel_id,
+            saved.rule,
+            saved.scope,
+        )
+        rows[saved.agent_id, saved.channel_id, saved.tool_key] = row
+        originals[id(row)] = saved
+
+    for move in report.moves:
+        target = move.target
+        if target is None or move.reason is not None:
+            continue
+        row = RuleRow(
+            target.space_id,
+            target.tool_key,
+            target.server_url,
+            target.channel_id,
+            target.rule.rule,
+            target.rule.scope,
+        )
+        key = target.agent_id, target.channel_id, target.tool_key
+        replaced = rows.get(key)
+        if replaced is not None:
+            originals.pop(id(replaced))
+        rows[key] = row
+        targets[id(row)] = target
+
+    return ProjectedRules(
+        tuple((owner, row) for (owner, _, _), row in rows.items()),
+        originals,
+        targets,
     )
-    targets = [
-        target
-        for other in report.moves
-        if (target := other.target) is not None
-        and target.tool_key == move.tool_key
-        and applies(target.agent_id, target.space_id, target.channel_id)
-    ]
-    rooms = {source.channel_id}
+
+
+def resolve_rooms(
+    report: SwapReport,
+    move: RuleMove,
+    projected: ProjectedRules,
+    routing: Spaces,
+    platform: str,
+    *,
+    agent_id: str | None = None,
+) -> tuple[RoomResult, ...]:
+    """Resolve the switch-day stored placement, without asserting a person's access."""
+    if move.reason is not None:
+        return ()
+    source = move.sources[0]
+    owner = agent_id or source.agent_id
+    tool = current_tool_key(move.tool_key).partition("/")[2]
+    rooms: set[str | None] = {source.channel_id}
     if source.channel_id is None:
-        rooms.update(row.channel_id for row in rows)
-        rooms.update(target.channel_id for target in targets)
-    effective: dict[str | None, ResolvedAgentToolRule] = {}
+        rooms.update(routing.pinned)
+        rooms.update(row.channel_id for _, row in projected.rows if row.channel_id is not None)
+
+    results: list[RoomResult] = []
     for room in sorted(rooms, key=lambda value: value or ""):
-        winner = resolve_call(row for row in rows if row.channel_id in (None, room))
-        for target in targets:
-            if target.channel_id in (None, room):
-                winner = stricter_agent_tool_rule(winner, target.rule)
+        standing = WORKSPACE_VIEW
+        if room is None and source.space_id is not None:
+            named = next(
+                (name for name, space in routing.named.items() if space == source.space_id),
+                None,
+            )
+            if named is not None:
+                standing = Standing((named,), "stored Space projection")
+        place = Place(
+            report.tenant_id,
+            platform,
+            Room.of(room, platform) if room is not None else NoRoom("operator projection"),
+            None,
+            standing=standing,
+            known=True,
+        )
+        applicable = rule_sources(place, routing)
+        if source.space_id is not None and source.space_id not in applicable:
+            continue
+        rows = rule_rows_for_agent(projected.rows, agent=owner, spaces=applicable)
+        matches = tuple(
+            (key, row)
+            for key, row in server_matches(
+                place, routing, rules=rows, server_url=report.destination_url
+            )
+            if key in (tool, "*")
+        )
+        resolved = resolve_server_matches(matches)
+        winner = stricter_agent_tool_rule(resolved.get(tool), resolved.get("*"))
         if winner is None:
-            raise IncompleteSwapRead("A proposed restriction has no destination rule.")
-        effective[room] = winner
-    return rows, effective
+            continue
+        evidence = tuple(
+            projected.originals[id(row)] for _, row in matches if id(row) in projected.originals
+        )
+        proposed = tuple(
+            projected.targets[id(row)] for _, row in matches if id(row) in projected.targets
+        )
+        results.append(RoomResult(room, winner, evidence, proposed))
+    return tuple(results)
 
 
 def prepare_swap(

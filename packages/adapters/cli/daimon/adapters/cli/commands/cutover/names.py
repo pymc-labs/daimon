@@ -108,6 +108,7 @@ class Table:
         gone: Mapping[str, str],
         after_server: frozenset[str] = frozenset(),
         qualifiers: Iterable[str] = (),
+        qualified_tools: Iterable[str] | None = None,
     ) -> None:
         self.servers = dict(servers)
         self.renames = dict(renames)
@@ -118,7 +119,12 @@ class Table:
             **{old: Name(None, say) for old, say in self.gone.items()},
         }
         alone = {n for n in self._tools if n not in self.after_server and not ordinary(n)}
-        servers_alt, tools_alt = _alternatives(self.servers), _alternatives(self._tools)
+        servers_alt = _alternatives(self.servers)
+        self._qualified_tools = frozenset(qualified_tools or ())
+        tools_alt = _alternatives(self._tools)
+        if qualified_tools is not None:
+            declared = _alternatives((*self._tools, *self._qualified_tools))
+            tools_alt = rf"(?:{declared}|[A-Za-z0-9_][A-Za-z0-9_-]*)"
         qualified = _alternatives((*self.servers, *qualifiers))
         self._pattern = re.compile(
             _BEFORE
@@ -155,7 +161,15 @@ class Table:
             if m.group("mention") is not None:
                 hit = Hit("", m.group(0), None, self.servers[m.group("mention")])
             else:
-                name = self._tools[m.group("tool") or m.group("alone")]
+                tool = m.group("tool") or m.group("alone")
+                name = self._tools.get(tool)
+                if name is None:
+                    if tool in self._qualified_tools:
+                        name = Name(tool)
+                    else:
+                        old = m.group(0) if tool_name(tool) else "[unrecognized reference]"
+                        found.append((m, Hit("", old, None, "Undeclared tool.")))
+                        continue
                 hit = Hit("", m.group(0), name.new, name.say)
             found.append((m, hit))
         return found

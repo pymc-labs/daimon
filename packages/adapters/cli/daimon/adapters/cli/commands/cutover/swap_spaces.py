@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import uuid
 from collections import Counter
+from collections.abc import Mapping
+from dataclasses import dataclass
 
 from daimon.core.config import DoorServer
-from daimon.core.spaces import carried_added_or_changed, spaces_of
-from daimon.core.stores.access_policy import load_access_policy_and_revision, spaces_on
+from daimon.core.space_access import Spaces, spaces_from
+from daimon.core.spaces import SpaceSpec, carried_added_or_changed, spaces_of
+from daimon.core.stores.access_policy import (
+    PolicyBase,
+    load_access_policy_and_revision,
+    spaces_on,
+)
 from daimon.core.stores.spaces import (
+    SpaceBinding,
     agent_pins,
     competing_pin,
     pin_default,
@@ -20,13 +29,37 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .swap_report import SwapReport
 
 
-async def review_spaces(
+@dataclass(frozen=True)
+class PlannedSpace:
+    spec: SpaceSpec
+    space_id: uuid.UUID | None
+    agent_id: str | None
+    old_servers: tuple[str, ...]
+    retained_settings: tuple[str, ...]
+    carried: tuple[str, ...]
+    receiver_present: bool
+
+
+@dataclass(frozen=True)
+class SpacePlan:
+    base: PolicyBase
+    enabled: bool
+    routing: Spaces
+    bindings: tuple[SpaceBinding, ...]
+    pins: tuple[tuple[str, str], ...]
+    named: tuple[PlannedSpace, ...]
+    lines: tuple[str, ...]
+    review: bool
+
+
+async def plan_spaces(
     session: AsyncSession,
     report: SwapReport,
     door: DoorServer,
-    sources: set[str],
+    requested: frozenset[str],
+    aliases: Mapping[str, frozenset[str]],
     deployment_default: str | None = None,
-) -> tuple[list[str], bool]:
+) -> SpacePlan:
     tenant_id = report.tenant_id
     policy, base = await load_access_policy_and_revision(session, tenant_id=tenant_id)
     specs = spaces_of({"spaces": policy.spaces, "excluded_room_ids": policy.excluded_room_ids})
@@ -42,6 +75,9 @@ async def review_spaces(
     agents = {agent.id: agent.name for agent in report.inventory.agents}
     names = Counter(agents.values())
     rows = {binding.id: binding for binding in bindings}
+    planned: list[PlannedSpace] = []
+    if not enabled:
+        lines.append("Rule projection uses the stored Space placements for switch day.")
 
     if ids.workspace is None:
         lines.append("The workspace Space row is missing.")
@@ -78,7 +114,41 @@ async def review_spaces(
         for key in sorted(carried):
             lines.append(f"{prefix} carried setting {key} needs conversion")
             review = True
+        binding = rows.get(space_id) if space_id is not None else None
+        owner = binding.agent_id if binding is not None else None
+        selected = spec.agent or (binding.pinned_agent if binding is not None else None)
+        if selected is None and owner is None:
+            selected = default_agent
+        if owner is None and selected is not None and names[selected] == 1:
+            owner = next(key for key, value in agents.items() if value == selected)
+
+        sources = set(requested)
+        if owner is not None:
+            sources.update(aliases.get(owner, ()))
+        if space_id is not None:
+            sources.update(
+                outcome.source.tool_key.partition("/")[0]
+                for outcome in report.outcomes
+                if outcome.source.space_id == space_id
+            )
         old = sorted(sources.intersection(spec.mcp_servers))
+        planned.append(
+            PlannedSpace(
+                spec=spec,
+                space_id=space_id,
+                agent_id=owner,
+                old_servers=tuple(old),
+                retained_settings=tuple(
+                    sorted(
+                        server
+                        for server, block in spec.server_settings.items()
+                        if block and server in sources
+                    )
+                ),
+                carried=tuple(sorted(carried)),
+                receiver_present=door.name in spec.mcp_servers,
+            )
+        )
         if old:
             lines.append(f"{prefix} old servers {', '.join(old)}")
             review = True
@@ -142,4 +212,13 @@ async def review_spaces(
         if row.space_id is not None and row.space_id not in rows:
             lines.append(f"Rule {row.tool_key} refers to an unknown Space")
             review = True
-    return lines, review
+    return SpacePlan(
+        base=base,
+        enabled=enabled,
+        routing=spaces_from(ids, policy, on=True),
+        bindings=tuple(bindings),
+        pins=tuple(sorted(pins.items())),
+        named=tuple(planned),
+        lines=tuple(lines),
+        review=review,
+    )

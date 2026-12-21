@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsMCPToolset
 from daimon.adapters.cli.runtime import CliRuntime
@@ -23,22 +24,26 @@ from daimon.core.stores.agent_tool_rules import StoredAgentToolRule
 from daimon.core.stores.selfhosted_resources import list_live_agent_records
 from daimon.core.stores.tenants import tenant_by_workspace
 from daimon.core.tool_safety import ToolSafetyPolicy, operator_denied_key
-from mux.contracts.resources import Agent
+from mux.contracts.resources import Agent, MCPConnection
 from mux.drivers.anthropic import AGENT_TOOLS_NAMESPACE, MCPToolset, agent_tools
 from mux.drivers.selfhosted import agent_tool_policy
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .names import Table
+from .names import Hit, Table, tool_name
 from .swap_report import (
+    AgentSnapshot,
     IncompleteSwapRead,
+    ProjectedRules,
+    RoomResult,
     RuleMove,
     SwapReport,
-    effective_rules,
     prepare_swap,
+    project_rules,
     read_projection,
+    resolve_rooms,
     successor_for,
 )
-from .swap_spaces import review_spaces
+from .swap_spaces import SpacePlan, plan_spaces
 
 _URL = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://\S+")
 
@@ -75,37 +80,61 @@ def _setting(row: StoredAgentToolRule) -> str:
     return f"{row.tool_key}={row.rule or 'cleared'}/{row.scope}"
 
 
+@dataclass(frozen=True)
+class ConnectionPlan:
+    agent_id: str | None
+    kind: str
+    name: str | None
+    matched: tuple[str, ...]
+    receiver_conflict: bool
+    lines: tuple[str, ...]
+
+
 async def _connections(
     session: AsyncSession,
     report: SwapReport,
     registration: DoorRegistration,
     addresses: dict[str, str],
-    sources: set[str],
-) -> tuple[list[str], bool]:
+) -> tuple[ConnectionPlan, ...]:
     owners = {
-        derive_agent_uuid(tenant_id=report.tenant_id, ma_agent_id=agent.id): (
-            f"Agent {agent.name} ({agent.id})"
-        )
+        derive_agent_uuid(tenant_id=report.tenant_id, ma_agent_id=agent.id): agent
         for agent in report.inventory.agents
     }
     records = await list_connection_metadata(session, tenant_id=report.tenant_id)
     endpoints = (registration.local_url, registration.upstream_url)
-    lines: list[str] = []
+    plans: list[ConnectionPlan] = []
     for owner, kind, name, url in records:
-        who = owners.get(owner, f"Unknown or inactive agent {owner}")
+        agent = owners.get(owner)
+        who = (
+            f"Agent {agent.name} ({agent.id})"
+            if agent is not None
+            else f"Unknown or inactive agent {owner}"
+        )
         prefix = f"{who} saved {kind}"
-        matched = sorted(key for key, address in addresses.items() if same_mcp_url(url, address))
-        if matched and name:
-            sources.add(name)
-        if name == registration.name or any(
+        matched = tuple(
+            sorted(key for key, address in addresses.items() if same_mcp_url(url, address))
+        )
+        conflict = name == registration.name or any(
             same_receiver_endpoint(url, endpoint) is not False for endpoint in endpoints
-        ):
+        )
+        lines: list[str] = []
+        if conflict:
             lines.append(f"{prefix} conflicts with {registration.name}")
         if matched:
             lines.append(f"{prefix} for {', '.join(matched)} needs review")
-        elif name and name in sources:
+        elif name and (name in addresses or (agent is not None and name in agent.source_names)):
             lines.append(f"{prefix} uses an old server name at another address")
-    return sorted(lines), bool(lines)
+        plans.append(
+            ConnectionPlan(
+                agent.id if agent is not None else None,
+                kind,
+                name,
+                matched,
+                conflict,
+                tuple(lines),
+            )
+        )
+    return tuple(plans)
 
 
 def _operator(
@@ -146,11 +175,56 @@ def _operator(
     return lines, review
 
 
-def _move(report: SwapReport, move: RuleMove, policy: ToolSafetyPolicy) -> tuple[str, bool]:
-    evidence, effective = effective_rules(report, move)
+@dataclass(frozen=True)
+class ResolvedMove:
+    move: RuleMove
+    rows: tuple[StoredAgentToolRule, ...]
+    rooms: tuple[RoomResult, ...]
+    operator_denial: str | None
+    clash: bool
+
+
+def _resolve_move(
+    report: SwapReport,
+    move: RuleMove,
+    projected: ProjectedRules,
+    spaces: SpacePlan,
+    platform: str,
+    policy: ToolSafetyPolicy,
+) -> ResolvedMove:
+    source = move.sources[0]
+    agent_id = source.agent_id
+    if source.space_id is not None and agent_id == f"space:{source.space_id}":
+        claimant = next(
+            (row.agent_id for row in spaces.bindings if row.id == source.space_id), None
+        )
+        named = next(
+            (item.agent_id for item in spaces.named if item.space_id == source.space_id), None
+        )
+        agent_id = claimant or named or agent_id
+
+    rooms = resolve_rooms(report, move, projected, spaces.routing, platform, agent_id=agent_id)
+    evidence = tuple(row for room in rooms for row in room.evidence)
     rows = tuple(dict.fromkeys((*move.sources, *move.existing, *evidence)))
     clash = len({(row.rule, row.scope) for row in rows if row.rule is not None}) > 1
-    inputs = ", ".join(f"{_place(row)} {_setting(row)}" for row in rows)
+    denied = None
+    if move.reason is None:
+        if not rooms:
+            clash = True
+        for room in rooms:
+            clash |= any(
+                (row.rule, row.scope) != (room.rule.rule, room.rule.scope) for row in move.sources
+            )
+        server, _, tool = move.tool_key.partition("/")
+        denied = operator_denied_key(policy, server_name=server, tool_name=tool)
+        if denied is not None:
+            clash |= any(row.rule != "deny" for row in move.sources)
+    return ResolvedMove(move, rows, rooms, denied, clash)
+
+
+def _move_line(decision: ResolvedMove) -> str:
+    move = decision.move
+    inputs = ", ".join(f"{_place(row)} {_setting(row)}" for row in decision.rows)
     if move.reason:
         result = f"blocked. {move.reason}"
     elif move.target is not None:
@@ -161,18 +235,15 @@ def _move(report: SwapReport, move: RuleMove, policy: ToolSafetyPolicy) -> tuple
         held = next(row for row in move.existing if row.tool_key == move.tool_key)
         result = f"already saved {held.rule}/{held.scope} revision {held.revision}"
     if move.reason is None:
-        for room, winner in effective.items():
-            result += f", effective saved {winner.rule}/{winner.scope} in room {room or 'all'}"
-            clash |= any(
-                (row.rule, row.scope) != (winner.rule, winner.scope) for row in move.sources
-            )
-        server, _, tool = move.tool_key.partition("/")
-        denied = operator_denied_key(policy, server_name=server, tool_name=tool)
-        if denied is not None:
-            result += f", operator deny {denied}"
-            clash |= any(row.rule != "deny" for row in move.sources)
-    label = "Clash" if clash else "Rule"
-    return f"{label} {inputs} -> {move.tool_key} {result}", clash
+        if not decision.rooms:
+            result += ", destination placement needs review"
+        for room in decision.rooms:
+            winner = room.rule
+            result += f", effective saved {winner.rule}/{winner.scope} in room {room.room or 'all'}"
+        if decision.operator_denial is not None:
+            result += f", operator deny {decision.operator_denial}"
+    label = "Clash" if decision.clash else "Rule"
+    return f"{label} {inputs} -> {move.tool_key} {result}"
 
 
 def _toolsets(agent: BetaManagedAgentsAgent, record: Agent | None) -> list[MCPToolset]:
@@ -195,34 +266,103 @@ def _toolsets(agent: BetaManagedAgentsAgent, record: Agent | None) -> list[MCPTo
     return found
 
 
-def _toolset_lines(
-    who: str,
-    agent: BetaManagedAgentsAgent,
-    record: Agent | None,
-    relevant: set[str],
-) -> tuple[list[str], bool]:
+@dataclass(frozen=True)
+class AliasPlan:
+    name: str
+    url: str | None
+    source: bool
+    destination: bool
+    toolsets: tuple[MCPToolset, ...]
+    connection: MCPConnection | None = field(repr=False)
+    permissions: tuple[tuple[str, str], ...]
+    lines: tuple[str, ...]
+    review: bool
+
+
+@dataclass(frozen=True)
+class AgentPlan:
+    saved: AgentSnapshot
+    backend: str
+    qualifiers: frozenset[str]
+    aliases: tuple[AliasPlan, ...]
+    prompts: tuple[Hit, ...]
+    replacement: str | None = field(repr=False)
+    lines: tuple[str, ...]
+    review: bool
+
+
+@dataclass(frozen=True)
+class SwapPlan:
+    registration: DoorRegistration
+    addresses: tuple[tuple[str, str], ...]
+    report: SwapReport
+    agents: tuple[AgentPlan, ...]
+    spaces: SpacePlan
+    connections: tuple[ConnectionPlan, ...]
+    registration_issues: tuple[str, ...]
+    operator_lines: tuple[str, ...]
+    moves: tuple[ResolvedMove, ...]
+    review: bool
+
+
+def _provider_permissions(
+    provider: str, connection: MCPConnection, prefix: str
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """Describe neutral provider settings without invoking the harness compiler."""
+    policy = connection.tool_policy
     lines: list[str] = []
+    permissions: list[tuple[str, str]] = []
+    name = connection.name
+    recognized: set[str] = {"allowed_tools"} if provider in {"openai", "gemini"} else set()
+    if provider == "openai":
+        recognized.add("required")
+        if "required" in policy:
+            required = policy["required"]
+            if isinstance(required, bool):
+                lines.append(f"{prefix} required {required}")
+            else:
+                lines.append(f"{prefix} has an invalid required flag")
+    if "allowed_tools" in policy and "allowed_tools" in recognized:
+        allowed = policy["allowed_tools"]
+        lines.append(f"{prefix} has a tool allowlist")
+        if isinstance(allowed, list) and all(isinstance(item, str) and item for item in allowed):
+            permissions.append((f"{name}/*", "deny"))
+            for item in allowed:
+                if isinstance(item, str) and tool_name(item):
+                    permissions.append((f"{name}/{item}", "allowed"))
+                else:
+                    lines.append(f"{prefix} has an unrecognized allowlist entry")
+        else:
+            lines.append(f"{prefix} has an invalid tool allowlist")
+    if set(policy) - recognized:
+        lines.append(f"{prefix} has unsupported provider settings")
+    return lines, permissions
+
+
+def _plan_alias(
+    *,
+    who: str,
+    name: str,
+    url: str | None,
+    source: bool,
+    destination: bool,
+    tools: tuple[MCPToolset, ...],
+    record: Agent | None,
+) -> AliasPlan:
+    lines: list[str] = []
+    permissions: list[tuple[str, str]] = []
     review = False
-    bindings = {server.name for server in agent.mcp_servers}
-    seen: Counter[str] = Counter()
-    for tool in _toolsets(agent, record):
-        name = tool.mcp_server_name
-        if not name.strip():
-            raise ValueError("Blank toolset name.")
-        if name not in bindings:
-            lines.append(f"{who} orphan toolset {name}")
-            review = True
-        if name not in relevant:
-            continue
-        seen[name] += 1
+    if url is None and tools:
+        lines.append(f"{who} orphan toolset {name}")
+        review = True
+    for tool in tools:
         prefix = f"{who} toolset {name}"
         default = tool.default_config
         enabled = default.enabled if default else None
         policy = default.permission_policy if default else None
         permission = policy.type if policy else "unspecified"
         lines.append(f"{prefix} default {enabled} {permission}")
-        review |= enabled is not True
-        review |= permission != "always_allow"
+        review |= enabled is not True or permission != "always_allow"
         configs = tool.configs or []
         if len({config.name for config in configs}) != len(configs):
             raise ValueError("Duplicate tool configuration.")
@@ -234,153 +374,200 @@ def _toolset_lines(
             lines.append(f"{prefix}/{config.name} {config.enabled} {permission}")
         review |= bool(configs)
 
+    connection: MCPConnection | None = None
+    implicit = False
     if record is not None:
         spec = record.spec
-        connections = tuple(c for c in spec.mcp_servers or () if c.name in relevant)
-        tools = tuple(
-            tool
-            for tool in spec.tools or ()
-            if tool.kind == "mcp_toolset" and tool.name in relevant
-        )
-        for connection in connections:
-            name = connection.name
-            if spec.model.provider != "selfhosted" and not connection.tool_policy:
-                if connection.credential_ref is not None:
-                    lines.append(f"{who} connection {name} has a credential reference")
-                    review = True
-                if connection.transport != "streamable_http":
-                    lines.append(f"{who} connection {name} transport {connection.transport}")
-                    review = True
-                continue
-            permissions = spec.model_copy(update={"tools": tools, "mcp_servers": (connection,)})
-            policy_map = agent_tool_policy(permissions)
-            if not seen[name] and not spec.extensions and spec.model.provider == "selfhosted":
-                default_permission = policy_map.get(f"{name}/*", "auto")
-                lines.append(f"{who} implicit toolset {name} default {default_permission}")
-                seen[name] += 1
-                review = True
+        connection = next((c for c in spec.mcp_servers or () if c.name == name), None)
+        if connection is not None:
+            prefix = f"{who} connection {name}"
             if connection.credential_ref is not None:
-                lines.append(f"{who} connection {name} has a credential reference")
+                lines.append(f"{prefix} has a credential reference")
                 review = True
             if connection.transport != "streamable_http":
-                lines.append(f"{who} connection {name} transport {connection.transport}")
+                lines.append(f"{prefix} transport {connection.transport}")
                 review = True
-            if connection.tool_policy:
-                review = True
-                if "allowed_tools" in connection.tool_policy:
-                    lines.append(f"{who} connection {name} has a tool allowlist")
-                for key, value in sorted(policy_map.items()):
-                    if key.startswith(f"{name}/"):
-                        lines.append(f"{who} connection {key} {value}")
+            if spec.model.provider == "selfhosted":
+                selected = tuple(
+                    item
+                    for item in spec.tools or ()
+                    if item.kind == "mcp_toolset" and item.name == name
+                )
+                subset = spec.model_copy(update={"tools": selected, "mcp_servers": (connection,)})
+                compiled = agent_tool_policy(subset)
+                if not tools and not spec.extensions:
+                    default_permission = compiled.get(f"{name}/*", "auto")
+                    lines.append(f"{who} implicit toolset {name} default {default_permission}")
+                    implicit = True
+                    review = True
+                if connection.tool_policy:
+                    if "allowed_tools" in connection.tool_policy:
+                        lines.append(f"{prefix} has a tool allowlist")
+                    permissions.extend(
+                        (key, value)
+                        for key, value in sorted(compiled.items())
+                        if key.startswith(f"{name}/")
+                    )
+            else:
+                details, provider_permissions = _provider_permissions(
+                    spec.model.provider, connection, prefix
+                )
+                lines.extend(details)
+                permissions.extend(provider_permissions)
+            review |= bool(connection.tool_policy)
+            for key, value in permissions:
+                lines.append(f"{who} connection {key} {value}")
 
-    for name in sorted(relevant & bindings):
-        if seen[name] != 1:
+    if url is not None and len(tools) != 1 and not implicit:
+        # For provider-owned records the connection can itself define the toolset.
+        native_connection = (
+            record is not None
+            and record.spec.model.provider in {"openai", "gemini"}
+            and connection is not None
+            and not tools
+        )
+        if not native_connection:
             lines.append(f"{who} expected one toolset for {name}")
             review = True
-    return lines, review
+
+    return AliasPlan(
+        name,
+        url,
+        source,
+        destination,
+        tools,
+        connection,
+        tuple(permissions),
+        tuple(lines),
+        review,
+    )
 
 
-def _agents(
+def _plan_agent(
+    saved: AgentSnapshot,
+    agent: BetaManagedAgentsAgent,
+    record: Agent | None,
     report: SwapReport,
-    agents: Sequence[BetaManagedAgentsAgent],
-    local: dict[str, Agent],
+    connections: tuple[ConnectionPlan, ...],
+    requested: frozenset[str],
     door: DoorServer,
     names: Table,
-    sources: set[str],
-) -> tuple[list[str], bool]:
-    lines: list[str] = []
+) -> AgentPlan:
+    who = f"Agent {saved.name} ({saved.id}) v{saved.revision}"
+    bindings = {server.name: server.url for server in agent.mcp_servers}
+    own = set(saved.source_names)
+    own.update(
+        item.source.tool_key.partition("/")[0]
+        for item in report.outcomes
+        if item.source.agent_id == saved.id
+    )
+    own.update(
+        connection.name
+        for connection in connections
+        if connection.agent_id == saved.id and connection.matched and connection.name
+    )
+    unrelated = set(bindings) - set(saved.source_names)
+    qualifiers = frozenset((own | set(requested)) - unrelated)
+
+    source = ", ".join(saved.source_names)
+    action = f"would move {source} to {door.name}" if source else "no old connection"
+    lines = [f"{who} {action}"]
     review = False
-    by_id = {agent.id: agent for agent in agents}
-    collisions = {item.agent_id for item in report.inventory.attachment_collisions}
-    tools = dict(door.door.tools)
-    counts = Counter(saved.name for saved in report.inventory.agents)
-    for name in sorted(set(door.agents)):
-        if counts[name] != 1:
-            lines.append(f"Registered agent {name} has {counts[name]} active matches")
-            review = True
-    for saved in report.inventory.agents:
-        agent = by_id[saved.id]
-        who = f"Agent {saved.name} ({saved.id}) v{saved.revision}"
-        source = ", ".join(saved.source_names)
-        action = f"would move {source} to {door.name}" if source else "no old connection"
-        lines.append(f"{who} {action}")
-        if saved.id in collisions:
-            lines.append(f"{who} blocked. {door.name} is at another address")
-            review = True
-        if source and saved.name not in door.agents:
-            lines.append(f"{who} blocked. {door.name} does not list this agent")
-            review = True
-        for name in saved.destination_names:
-            lines.append(f"{who} receiver endpoint already saved as {name}")
-            review = True
-        other_bindings = {entry.name for entry in agent.mcp_servers} - set(saved.source_names)
-        prompt_names = Table(
-            servers=names.servers,
-            renames=names.renames,
-            gone=names.gone,
-            after_server=names.after_server,
-            qualifiers=sources - other_bindings,
+    if any(item.agent_id == saved.id for item in report.inventory.attachment_collisions):
+        lines.append(f"{who} blocked. {door.name} is at another address")
+        review = True
+    if source and saved.name not in door.agents:
+        lines.append(f"{who} blocked. {door.name} does not list this agent")
+        review = True
+    for name in saved.destination_names:
+        lines.append(f"{who} receiver endpoint already saved as {name}")
+        review = True
+
+    declared = dict(door.door.tools)
+    matcher = Table(
+        servers={key: value for key, value in names.servers.items() if key in qualifiers},
+        renames=names.renames,
+        gone=names.gone,
+        after_server=names.after_server,
+        qualifiers=qualifiers,
+        qualified_tools=declared,
+    )
+    original = agent.system or ""
+    prompts = tuple(matcher.hits(who, original))
+    needs_wording = False
+    for hit in prompts:
+        if hit.new is not None and hit.new in declared:
+            lines.append(f"{who} prompt {hit.old} would become {hit.new}")
+        else:
+            why = hit.say or "Undeclared tool."
+            lines.append(f"{who} prompt {hit.old} needs review. {why}")
+            needs_wording = True
+    review |= needs_wording
+    replacement = None if needs_wording else matcher.reword(original)
+
+    available: dict[str, list[MCPToolset]] = {}
+    for tool in _toolsets(agent, record):
+        name = tool.mcp_server_name
+        if not name.strip():
+            raise ValueError("Blank toolset name.")
+        available.setdefault(name, []).append(tool)
+    relevant = qualifiers | set(saved.destination_names) | {door.name}
+    selected = (set(bindings) | set(available)) & relevant
+    selected.update(set(available) - set(bindings))
+    aliases: list[AliasPlan] = []
+    for name in sorted(selected):
+        alias = _plan_alias(
+            who=who,
+            name=name,
+            url=bindings.get(name),
+            source=name in saved.source_names,
+            destination=name in saved.destination_names or name == door.name,
+            tools=tuple(available.get(name, ())),
+            record=record,
         )
-        for hit in prompt_names.hits(who, agent.system or ""):
-            if hit.new is not None and hit.new in tools:
-                lines.append(f"{who} prompt {hit.old} would become {hit.new}")
-            else:
-                why = hit.say or "Undeclared tool."
-                lines.append(f"{who} prompt {hit.old} needs review. {why}")
-                review = True
-        relevant = sources | set(saved.source_names) | set(saved.destination_names) | {door.name}
-        settings, check = _toolset_lines(who, agent, local.get(saved.id), relevant)
-        lines.extend(settings)
-        review |= check
-    return lines, review
+        aliases.append(alias)
+        lines.extend(alias.lines)
+        review |= alias.review
+    return AgentPlan(
+        saved,
+        "anthropic" if record is None else record.spec.model.provider,
+        qualifiers,
+        tuple(aliases),
+        prompts,
+        replacement,
+        tuple(lines),
+        review,
+    )
 
 
-def _preview(
-    report: SwapReport,
-    agents: Sequence[BetaManagedAgentsAgent],
-    local: dict[str, Agent],
-    door: DoorServer,
-    names: Table,
-    sources: set[str],
-    spaces: tuple[list[str], bool],
-    connections: tuple[list[str], bool],
-    policy: ToolSafetyPolicy,
-) -> tuple[list[str], int]:
+def render_plan(plan: SwapPlan) -> tuple[list[str], int]:
+    """Print completed decisions without inspecting any additional records."""
     lines = ["Dry run. Restrictions only. Nothing was written."]
-    operator_lines, review = _operator(policy, sources, door, names)
-    lines.extend(operator_lines)
-    for move in report.moves:
-        line, clash = _move(report, move, policy)
-        lines.append(line)
-        review |= clash
-    counts = Counter(item.status for item in report.outcomes)
-    for item in report.outcomes:
+    lines.extend(plan.operator_lines)
+    lines.extend(_move_line(move) for move in plan.moves)
+    counts = Counter(item.status for item in plan.report.outcomes)
+    for item in plan.report.outcomes:
         if item.status in ("proposed", "already_saved"):
             continue
         row = item.source
         detail = " ".join(filter(None, (item.reason, item.successor.say)))
         lines.append(f"{_place(row)} {_setting(row)} left ({item.status}) {detail}".rstrip())
-        review |= item.status in ("unmapped", "blocked", "allowance_left")
-    agent_lines, check_agents = _agents(report, agents, local, door, names, sources)
-    lines.extend(agent_lines)
-    connection_lines, check_connections = connections
-    lines.extend(connection_lines)
-    review |= check_connections
-    space_lines, check_spaces = spaces
-    lines.extend(space_lines)
+    lines.extend(plan.registration_issues)
+    for agent in plan.agents:
+        lines.extend(agent.lines)
+    lines.extend(sorted(line for connection in plan.connections for line in connection.lines))
+    lines.extend(plan.spaces.lines)
     moved, saved = counts["proposed"], counts["already_saved"]
-    total = len(report.outcomes)
+    total = len(plan.report.outcomes)
     lines.append(f"Allowances left {counts['allowance_left']}")
     lines.append(
         f"Would move {moved} + already saved {saved} + left {total - moved - saved} "
         f"= {total} source rows"
     )
-    return lines, int(review or check_agents or check_spaces)
+    return [_safe(line) for line in lines], int(plan.review)
 
 
-async def _read(
-    rt: CliRuntime, sources: list[str], target: str, names: Table
-) -> tuple[list[str], int]:
+async def build_plan(rt: CliRuntime, sources: list[str], target: str, names: Table) -> SwapPlan:
     settings = rt.settings
     root = settings.mcp.public_url
     door = next((d for d in settings.mcp_identity.doors if d.name == target), None)
@@ -424,24 +611,82 @@ async def _read(
             bound = addresses.get(row.tool_key.partition("/")[0])
             if bound is not None and canonical_mcp_url(row.server_url) != bound:
                 raise IncompleteSwapRead("A saved source name has another address.")
-        old_names = set(sources)
-        for saved in inventory.agents:
-            old_names.update(saved.source_names)
-        old_names.update(item.source.tool_key.partition("/")[0] for item in report.outcomes)
-        connections = await _connections(session, report, registration, addresses, old_names)
-        spaces = await review_spaces(
-            session, report, door, old_names, rt.deployment_default.agent_name
+        requested = frozenset(sources)
+        connections = await _connections(session, report, registration, addresses)
+        by_id = {agent.id: agent for agent in agents}
+        plans = tuple(
+            _plan_agent(
+                saved,
+                by_id[saved.id],
+                local.get(saved.id),
+                report,
+                connections,
+                requested,
+                door,
+                names,
+            )
+            for saved in inventory.agents
         )
-        return _preview(
+        aliases = {plan.saved.id: plan.qualifiers for plan in plans}
+        spaces = await plan_spaces(
+            session,
             report,
-            agents,
-            local,
             door,
-            names,
-            old_names,
-            spaces,
-            connections,
-            settings.tool_safety,
+            requested,
+            aliases,
+            rt.deployment_default.agent_name,
+        )
+        operator_sources = set(requested)
+        for plan in plans:
+            operator_sources.update(plan.qualifiers)
+        for item in report.outcomes:
+            operator_sources.add(item.source.tool_key.partition("/")[0])
+        for connection in connections:
+            if connection.matched and connection.name:
+                operator_sources.add(connection.name)
+        operator_lines, operator_review = _operator(
+            settings.tool_safety, operator_sources, door, names
+        )
+        counts = Counter(saved.name for saved in inventory.agents)
+        registration_issues = tuple(
+            f"Registered agent {name} has {counts[name]} active matches"
+            for name in sorted(set(door.agents))
+            if counts[name] != 1
+        )
+        projected = project_rules(report)
+        moves = tuple(
+            _resolve_move(
+                report,
+                move,
+                projected,
+                spaces,
+                tenant.platform,
+                settings.tool_safety,
+            )
+            for move in report.moves
+        )
+        review = (
+            bool(registration_issues)
+            or operator_review
+            or spaces.review
+            or any(plan.review for plan in plans)
+            or any(connection.lines for connection in connections)
+            or any(move.clash or move.move.reason is not None for move in moves)
+            or any(
+                item.status in {"unmapped", "blocked", "allowance_left"} for item in report.outcomes
+            )
+        )
+        return SwapPlan(
+            registration=registration,
+            addresses=tuple(sorted(addresses.items())),
+            report=report,
+            agents=plans,
+            spaces=spaces,
+            connections=connections,
+            registration_issues=registration_issues,
+            operator_lines=tuple(operator_lines),
+            moves=moves,
+            review=review,
         )
 
 
@@ -449,8 +694,8 @@ async def run_swap(
     rt: CliRuntime, out: Callable[[str], None], sources: list[str], target: str, names: Table
 ) -> int:
     try:
-        lines, code = await _read(rt, sources, target, names)
-        output = [_safe(line) for line in lines]
+        plan = await build_plan(rt, sources, target, names)
+        output, code = render_plan(plan)
     except IncompleteSwapRead as exc:
         out(_safe(f"{exc} Nothing was written."))
         return 1
