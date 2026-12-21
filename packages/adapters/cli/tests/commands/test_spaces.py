@@ -70,6 +70,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 from rich.console import Console
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from typer.testing import CliRunner
 
@@ -317,7 +318,9 @@ async def test_check_says_what_apply_would_change_and_who_reaches_less_and_chang
 
 
 async def test_stage_only_stores_the_spaces_and_changes_nothing_any_place_reaches(
-    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    spaces_cli: Callable[..., Awaitable[bytes]],
 ) -> None:
     w = await _world(schema_sessionmaker)
     path = _file(tmp_path)
@@ -349,6 +352,7 @@ async def test_stage_only_stores_the_spaces_and_changes_nothing_any_place_reache
         await _apply(w, path, "0:stale", stage_only=True)
     out = await _apply(w, path, base, stage_only=True)
     assert "Stored as access settings revision 1." in out
+    assert "Verified the stored access settings and room assignments." in out
     assert "Nothing changes for any room or person until the spaces switch is On" in out
     async with w.sessions() as session:
         policy, _ = await load_access_policy_and_revision(session, tenant_id=w.tenant)
@@ -377,6 +381,44 @@ async def test_stage_only_stores_the_spaces_and_changes_nothing_any_place_reache
     with pytest.raises(SpacesRefused, match="On here, so a stored change takes effect at once"):
         await _apply(w, path, _base(await _check(w, path)), stage_only=True)
 
+    await _switch(w, "off")
+    async with w.sessions.begin() as session:
+        await space_store.put_named_spaces(
+            session, tenant_id=w.tenant, rooms={"retired": (), "north": (), "south": (SOUTH_ROOM,)}
+        )
+        await session.execute(
+            text(
+                "INSERT INTO spaces (id, tenant_id, kind, label) "
+                "VALUES (:id, :tenant, 'room_set', 'example')"
+            ),
+            {"id": uuid.uuid4(), "tenant": w.tenant},
+        )
+        await session.execute(
+            text(
+                "INSERT INTO space_rooms (tenant_id, channel_id, space_id) "
+                "SELECT tenant_id, :room, id FROM spaces "
+                "WHERE tenant_id = :tenant AND kind = 'room_set'"
+            ),
+            {"tenant": w.tenant, "room": OPEN_ROOM},
+        )
+    checked = await _check(w, path)
+    unchanged = (
+        await spaces_cli(w, "apply", str(path), "--base", _base(checked), "--stage-only")
+    ).decode()
+    assert unchanged == (
+        "- Nothing changed in the Spaces.\n"
+        "Stored as access settings revision 2.\n"
+        "Verified the stored access settings and room assignments.\n"
+        "Nothing changes for any room or person until the spaces switch is On here.\n"
+    )
+    async with w.sessions() as session:
+        ids = await space_store.space_ids(session, tenant_id=w.tenant)
+        assert ids.named["retired"] == named_space_id(w.tenant, "retired"), "keep the retired row"
+        assert await space_store.room_pins(session, tenant_id=w.tenant) == {
+            OPEN_ROOM: Pin("room_set", "example"),
+            SOUTH_ROOM: Pin("space", "south"),
+        }, "keep the unrelated room-set pin"
+
 
 async def test_apply_refuses_a_change_made_since_the_check(
     schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
@@ -391,6 +433,122 @@ async def test_apply_refuses_a_change_made_since_the_check(
     with pytest.raises(SpacesRefused, match=r"changed since you checked \(now revision 1\)"):
         await _apply(w, path, base, stage_only=True)
     assert await _revision(w) == 1
+
+
+@pytest.mark.parametrize(
+    ("drift", "diagnostic"),
+    [
+        (
+            "revision",
+            "the settings changed before verification. Run daimon spaces check again before continuing.",
+        ),
+        (
+            "policy",
+            "the saved settings differ from the checked file. Stop and run daimon spaces check again.",
+        ),
+        (
+            "nested-type",
+            "the saved settings differ from the checked file. Stop and run daimon spaces check again.",
+        ),
+        (
+            "space-order",
+            "the saved settings differ from the checked file. Stop and run daimon spaces check again.",
+        ),
+        (
+            "missing-space",
+            "the room assignments do not match. Stop and run daimon spaces check again.",
+        ),
+        (
+            "missing-pin",
+            "the room assignments do not match. Stop and run daimon spaces check again.",
+        ),
+        ("extra-pin", "the room assignments do not match. Stop and run daimon spaces check again."),
+        ("wrong-pin", "the room assignments do not match. Stop and run daimon spaces check again."),
+        (
+            "unreadable-policy",
+            "verification could not finish. Check the database and run daimon spaces check again before applying anything else.",
+        ),
+        (
+            "database-error",
+            "verification could not finish. Check the database and run daimon spaces check again before applying anything else.",
+        ),
+    ],
+)
+async def test_apply_reports_verification_failure_after_commit(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    drift: str,
+    diagnostic: str,
+) -> None:
+    w = await _world(schema_sessionmaker)
+    doc = yaml.safe_load(FILE)
+    doc["spaces"]["north"]["mcp_servers"] = {"records": {"options": {"shared": False}}}
+    path = _file(tmp_path, yaml.safe_dump(doc, sort_keys=False))
+    base = _base(await _check(w, path))
+    write = spaces_cmd.policy_write_transaction
+
+    async def unavailable(session: AsyncSession, *, tenant_id: uuid.UUID) -> None:
+        raise OperationalError(None, None, OSError("test read failure"))
+
+    @asynccontextmanager
+    async def write_then_drift(sessions: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID):
+        async with write(sessions, tenant_id=tenant_id) as write_session:
+            yield write_session
+        async with sessions.begin() as session:
+            policy, stored = await load_access_policy_and_revision(session, tenant_id=tenant_id)
+            assert stored.rev == 1, "the apply committed before the intervening change"
+            match drift:
+                case "revision":
+                    await set_access_policy(session, tenant_id=tenant_id, policy=policy)
+                case "policy" | "nested-type" | "space-order" | "unreadable-policy":
+                    key, value = {
+                        "policy": (["excluded_room_ids"], [OPEN_ROOM]),
+                        "nested-type": (
+                            ["spaces", "north", "mcp_servers", "records", "options", "shared"],
+                            0,
+                        ),
+                        "space-order": (["space_order"], ["south", "north"]),
+                        "unreadable-policy": (["excluded_room_ids"], "invalid"),
+                    }[drift]
+                    await session.execute(
+                        text(
+                            "UPDATE tenant_access_policies "
+                            "SET policy = jsonb_set(policy, CAST(:key AS text[]), CAST(:value AS jsonb)) "
+                            "WHERE tenant_id = :tenant"
+                        ),
+                        {"key": key, "value": json.dumps(value), "tenant": tenant_id},
+                    )
+                case "missing-space":
+                    await session.execute(
+                        text("DELETE FROM spaces WHERE tenant_id = :tenant AND id = :id"),
+                        {"tenant": tenant_id, "id": named_space_id(tenant_id, "north")},
+                    )
+                case "missing-pin" | "extra-pin" | "wrong-pin":
+                    rooms = {
+                        "missing-pin": {"north": (), "south": ()},
+                        "extra-pin": {"north": (NORTH_ROOM,), "south": (SOUTH_ROOM,)},
+                        "wrong-pin": {"north": (SOUTH_ROOM,), "south": ()},
+                    }[drift]
+                    await space_store.put_named_spaces(session, tenant_id=tenant_id, rooms=rooms)
+                case "database-error":
+                    monkeypatch.setattr(spaces_cmd, "load_access_policy_and_revision", unavailable)
+
+    monkeypatch.setattr(spaces_cmd, "policy_write_transaction", write_then_drift)
+    invoke = _spaces_runner(monkeypatch)
+    result = await invoke(w, "apply", str(path), "--base", base, "--stage-only")
+    async with w.sessions() as session:
+        revisions = await session.scalars(
+            text("SELECT rev FROM access_policy_revisions WHERE tenant_id = :tenant ORDER BY rev"),
+            {"tenant": w.tenant},
+        )
+        assert list(revisions) == ([1, 2] if drift == "revision" else [1]), "keep the first commit"
+    assert result.exit_code == 1, (result.output, result.exception)
+    assert result.stdout == f"✗ Stored access settings revision 1, but {diagnostic}\n", (
+        result.output,
+        result.exception,
+    )
+    assert result.stderr == "", result.stderr
 
 
 async def test_a_room_kept_for_an_agent_cannot_be_pinned_to_a_space(
@@ -706,6 +864,7 @@ async def test_a_space_whose_contents_change_is_a_change_for_everyone_who_reache
     await _switch(w, "on")
     path = _file(tmp_path)
     out = await _apply(w, path, _base(await _check(w, path)), stage_only=False)
+    assert "Verified the stored access settings and room assignments." in out
     assert "Rooms and people reach these Spaces from their next message." in out
     path.write_text(
         FILE.replace(

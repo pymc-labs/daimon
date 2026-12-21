@@ -53,6 +53,8 @@ from daimon.adapters.cli.runtime import build_runtime
 from daimon.adapters.cli.tenant import TenantSelector, discover_tenant, resolve_tenant_override
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import Settings, load_settings
+from daimon.core.db import read_only_snapshot
+from daimon.core.db_transient import is_database_io_failure
 from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
 from daimon.core.errors import DaimonError
 from daimon.core.observability import redact_text
@@ -77,6 +79,7 @@ from daimon.core.spaces import (
 from daimon.core.spaces_convert import convert_space
 from daimon.core.stores import spaces as space_store
 from daimon.core.stores.access_policy import (
+    AccessPolicyUnreadable,
     PolicyBase,
     audience_mode,
     load_access_policy_and_revision,
@@ -153,6 +156,10 @@ _CONVERSION_INSTRUCTION: Final = (
 
 class SpacesRefused(DaimonError):
     """A Spaces file or an apply that cannot go ahead; nothing was changed."""
+
+
+class SpacesVerificationFailed(DaimonError):
+    """The write committed but its result was not verified."""
 
 
 @spaces_app.callback()
@@ -1225,6 +1232,49 @@ def _refusal(
     return None
 
 
+async def _verify_applied(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    revision: int,
+    proposal: str,
+    rooms: Mapping[str, tuple[str, ...]],
+) -> None:
+    try:
+        async with read_only_snapshot(sessions) as session:
+            policy, base = await load_access_policy_and_revision(session, tenant_id=tenant_id)
+            ids = await space_store.space_ids(session, tenant_id=tenant_id)
+            pins = await space_store.room_pins(session, tenant_id=tenant_id)
+    except Exception as err:
+        if not isinstance(err, AccessPolicyUnreadable) and not is_database_io_failure(err):
+            raise
+        raise SpacesVerificationFailed(
+            f"Stored access settings revision {revision}, but verification could not finish. "
+            "Check the database and run daimon spaces check again before applying anything else."
+        ) from err
+    actual_digest = canonical_policy_sha256(policy.model_dump(mode="json"))
+    expected_ids = {name: space_store.named_space_id(tenant_id, name) for name in rooms}
+    expected_pins = {room: name for name, assigned in rooms.items() for room in assigned}
+    actual_pins = {room: pin.label for room, pin in pins.items() if pin.kind == "space"}
+    if base.rev != revision:
+        raise SpacesVerificationFailed(
+            f"Stored access settings revision {revision}, but the settings changed before "
+            "verification. Run daimon spaces check again before continuing."
+        )
+    if actual_digest != proposal:
+        raise SpacesVerificationFailed(
+            f"Stored access settings revision {revision}, but the saved settings differ from "
+            "the checked file. Stop and run daimon spaces check again."
+        )
+    if not all(ids.named.get(name) == value for name, value in expected_ids.items()) or (
+        actual_pins != expected_pins
+    ):
+        raise SpacesVerificationFailed(
+            f"Stored access settings revision {revision}, but the room assignments do not match. "
+            "Stop and run daimon spaces check again."
+        )
+
+
 async def spaces_apply(
     *,
     sessions: async_sessionmaker[AsyncSession],
@@ -1266,6 +1316,13 @@ async def spaces_apply(
                 f"{_kept_for_agent(plan.names, err.room, err.agent, space)} It was pinned to the "
                 "agent after the check. Nothing was changed."
             ) from err
+    await _verify_applied(
+        sessions,
+        tenant_id=tenant_id,
+        revision=rev,
+        proposal=plan.proposal,
+        rooms=plan.rooms,
+    )
     lines = [f"- {line}" for line in plan.changes] or ["- Nothing changed in the Spaces."]
     if plan.carried_note is not None:
         lines.append(plan.carried_note)
@@ -1274,6 +1331,7 @@ async def spaces_apply(
         lines += ["Stored with these warnings; apply refuses them once the switch is On:"]
         lines += [f"- {w}" for w in plan.warnings]
     lines.append(f"Stored as access settings revision {rev}.")
+    lines.append("Verified the stored access settings and room assignments.")
     lines.append(
         "Nothing changes for any room or person until the spaces switch is On here."
         if stage_only
