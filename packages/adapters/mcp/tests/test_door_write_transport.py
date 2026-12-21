@@ -8,6 +8,7 @@ import builtins
 import errno
 import importlib
 import inspect
+import json
 import math
 import re
 import socket
@@ -44,7 +45,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from packages.core.tests.conftest import wait_for_origin_lock
-from packages.core.tests.write_proof_support import Case, at, settlement
+from packages.core.tests.write_proof_support import ARGS, Case, at, settlement
 from packages.core.tests.write_proof_support import case as case
 
 from .test_door_relay import _server_tls
@@ -238,6 +239,8 @@ class Peer:
         self.application_bytes = 0
         self.fragments: list[bytes] = []
         self.handshake_done = False
+        self.established = asyncio.Event()
+        self.half_closed = asyncio.Event()
         self.handshake_error: BaseException | None = None
         self.end: BaseException | str | None = None
         self.request_complete = asyncio.Event()
@@ -289,6 +292,7 @@ class Peer:
                 self.handshake_error = error
                 return
             self.handshake_done = True
+            self.established.set()
             while not self._complete():
                 try:
                     data = await self._io(lambda: self.tls.recv(65536))
@@ -322,6 +326,7 @@ class Peer:
                 with socket.socket(fileno=self.tls.detach()) as stream:
                     stream.setblocking(False)
                     stream.shutdown(socket.SHUT_WR)
+                    self.half_closed.set()
                     loop = asyncio.get_running_loop()
                     while await loop.sock_recv(stream, 65536):
                         pass
@@ -411,7 +416,7 @@ class Rig:
         self.handshakes = 0
         self.cert_failures: list[BaseException] = []
         self.on_handshake: Callable[[ssl.SSLSocket], None] | None = None
-        self.alpn_answer: str | None | bool = False
+        self.alpn_answer: str | None = None
         self.alpn_selected: list[str | None] = []
         self.send_calls = 0
         self.first_attempts = 0
@@ -423,6 +428,8 @@ class Rig:
         self.on_accept: Callable[[int], None] | None = None
         self.owned_at_send: bool | None = None
         self.guard_open_at_send: list[bool] = []
+        self.probes: list[tuple[int, bytes | type[OSError]]] = []
+        self.blocking_probes: list[int] = []
         self.recv_calls = 0
         self.received = bytearray()
         self.read_ends: list[bytes | type[OSError]] = []
@@ -516,6 +523,7 @@ class Rig:
         saved_selected = ssl.SSLSocket.selected_alpn_protocol
         saved_send = ssl.SSLSocket.send
         saved_recv = ssl.SSLSocket.recv
+        self.originals["send"] = saved_send
 
         def wrap_socket(self: ssl.SSLContext, sock: socket.socket, *args: Any, **kwargs: Any):
             result = saved_wrap(self, sock, *args, **kwargs)
@@ -552,8 +560,8 @@ class Rig:
             if self is rig.client:
                 rig.trace.append("alpn")
                 rig.alpn_selected.append(selected)
-                if rig.alpn_answer is not False:
-                    return rig.alpn_answer  # type: ignore[return-value]
+                if rig.alpn_answer is not None:
+                    return rig.alpn_answer
             return selected
 
         def send(self: ssl.SSLSocket, data: Any, flags: int = 0) -> int:
@@ -599,6 +607,17 @@ class Rig:
         def recv(self: ssl.SSLSocket, buflen: int = 1024, flags: int = 0) -> bytes:
             if self is not rig.client:
                 return saved_recv(self, buflen, flags)
+            if rig.in_writable:
+                if self.getblocking():
+                    rig.blocking_probes.append(buflen)
+                    raise ScriptedFault("blocking readiness read")
+                try:
+                    data = saved_recv(self, buflen, flags)
+                except OSError as error:
+                    rig.probes.append((buflen, type(error)))
+                    raise
+                rig.probes.append((buflen, data))
+                return data
             rig.recv_calls += 1
             if rig.on_recv is not None:
                 rig.on_recv(rig.recv_calls)
@@ -962,9 +981,8 @@ async def make_world(
     server = server_of(ca_pem, second_pem) if server_of is not None else declaration(ca_pem)
     configured = configure(base, server, attachment_changes, subject_changes)
     prepared = await prepare(configured) if prepare is not None else None
-    row = None
+    row = await configured.answered(timeout=90)
     if claim:
-        await configured.answered(timeout=90)
         row = await configured.claimed()
         assert row.claimed_at == at(3)
         assert row.status == "claimed"
@@ -975,7 +993,7 @@ async def make_world(
         world_rig,
         configured,
         server,
-        row,  # type: ignore[arg-type]
+        row,
         server_context,
         ca_pem,
         engine,
@@ -1107,7 +1125,7 @@ def assert_success(result: Any, error: BaseException | None, expected: tuple[Any
     assert [type(value) for value in result] == [int, str, bool, bytes]
 
 
-# T01 ---------------------------------------------------------------------
+# Production import isolation
 
 
 def _component(name: str | None) -> bool:
@@ -1185,7 +1203,7 @@ def test_write_transport_has_no_production_importer() -> None:
     assert importers == []
 
 
-# T06 ---------------------------------------------------------------------
+# Verified exchange and exact response values
 
 
 @dataclass
@@ -1233,7 +1251,7 @@ async def test_one_verified_exchange_returns_exact_values(world: World, transpor
     await assert_released(world)
 
 
-# T02 ---------------------------------------------------------------------
+# Registered destination and exact request framing
 
 FRAMES = {
     "multibyte": (
@@ -1394,7 +1412,7 @@ async def test_frames_exact_registered_request(
         assert header_calls == []
 
 
-# T03 ---------------------------------------------------------------------
+# Refusal before connection setup
 
 BYPASSED_URLS = {
     "scheme": "http://127.0.0.1:9443/tools",
@@ -1546,7 +1564,7 @@ async def test_preparation_refuses_before_connect(world: World, transport, name:
     assert await committed(world) == world.claim
 
 
-# T04 ---------------------------------------------------------------------
+# Address selection and connection cleanup
 
 FIRST_ENDPOINT = ("192.0.2.1", 9443)
 SECOND_ENDPOINT = ("192.0.2.2", 9443)
@@ -1693,7 +1711,7 @@ async def test_connect_uses_one_resolved_address(
             made.close()
 
 
-# T05 ---------------------------------------------------------------------
+# Certificate verification and protocol negotiation
 
 TLS_CASES = (
     "trusted",
@@ -1778,7 +1796,7 @@ async def test_tls_requires_the_registered_trust_and_hostname(
         await rig.close()
 
 
-# T07 ---------------------------------------------------------------------
+# HTTP evidence passed to the caller
 
 ADDED = b'{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"Added."}]}}'
 EMPTY_RESULT = b'{"jsonrpc":"2.0","id":1,"result":{"content":[]}}'
@@ -1863,7 +1881,7 @@ async def test_hands_off_http_evidence_without_interpretation(
     assert failures == []
 
 
-# T08 ---------------------------------------------------------------------
+# Selection and scope of the shared proof lock
 
 
 async def with_sibling(configured: Case) -> WriteProofRow:
@@ -2016,7 +2034,7 @@ class TopTransaction:
         return builtins.getattr(target, name, *default)
 
 
-# T09 ---------------------------------------------------------------------
+# Identity of the committed claim
 
 LOCKED_MISMATCHES = (
     "tenant",
@@ -2079,10 +2097,9 @@ async def test_guard_requires_the_exact_committed_claim(
             assert world.prepared is not None
             claim = claim.model_copy(update={"id": world.prepared.id})
         elif name == "approved":
-            approved = await world.case.answered(timeout=90)
+            approved = world.claim
             assert approved.status == "approved"
             claim = approved.model_copy(update={"status": "claimed", "claimed_at": at(3)})
-            world = replace(world, claim=approved)
         elif name == "terminal":
             settled = await world.case.commit(
                 settlement(claim, proofs.WriteResolution.REFUSED), seconds=4
@@ -2177,7 +2194,7 @@ async def test_guard_requires_the_exact_committed_claim(
         await rig.close()
 
 
-# T10 ---------------------------------------------------------------------
+# Database dispatch deadline
 
 DATABASE_CUTOFF = {
     "before": (at(23) - timedelta(microseconds=1), 1),
@@ -2216,7 +2233,7 @@ async def test_dispatch_database_cutoff_is_strict(world: World, transport, name:
     await assert_released(world)
 
 
-# T11 ---------------------------------------------------------------------
+# Monotonic dispatch deadline
 
 MONOTONIC = (
     "before",
@@ -2316,7 +2333,7 @@ async def test_dispatch_monotonic_cutoff_is_strict(world: World, transport, name
     await assert_released(world)
 
 
-# T12 ---------------------------------------------------------------------
+# Clock sampling after a contested lock
 
 
 @asynccontextmanager
@@ -2424,7 +2441,7 @@ async def test_delayed_guard_samples_after_acquisition(world: World, transport, 
             await collect(task)
 
 
-# T13 ---------------------------------------------------------------------
+# Transaction ownership and cancellation
 
 OWNERSHIP_FAULTS = (
     "session-rollback",
@@ -2711,7 +2728,7 @@ async def test_guard_refuses_lost_ownership_and_cancellation(
         await rig.close()
 
 
-# T14 ---------------------------------------------------------------------
+# Single-use authorization and synchronous first send
 
 HOLDERS = (
     "adjacent",
@@ -2742,45 +2759,83 @@ def assert_consumption_adjacent_to_send(transport: Any) -> None:
     assert len(guards) == 1
     body = guards[0].body
 
-    def calls(node: ast.AST, predicate: Callable[[ast.Call], bool]) -> list[ast.Call]:
-        return [n for n in ast.walk(node) if isinstance(n, ast.Call) and predicate(n)]
+    def named(node: ast.AST, name: str) -> bool:
+        return isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load)
 
-    def is_consume(call: ast.Call) -> bool:
-        return isinstance(call.func, ast.Name) and call.func.id == "consume"
+    def is_consume(node: ast.AST) -> bool:
+        return isinstance(node, ast.Call) and named(node.func, "consume")
 
-    def is_send(call: ast.Call) -> bool:
+    def is_send(node: ast.AST) -> bool:
         return (
-            isinstance(call.func, ast.Attribute)
-            and call.func.attr == "send"
-            and isinstance(call.func.value, ast.Name)
-            and call.func.value.id == "tls"
-            and len(call.args) == 1
-            and isinstance(call.args[0], ast.Name)
-            and call.args[0].id == "frame"
-            and isinstance(call.args[0].ctx, ast.Load)
-            and not call.keywords
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and named(node.func.value, "tls")
+            and node.func.attr == "send"
         )
 
-    block = ast.Module(body=body, type_ignores=[])
-    assert len(calls(block, is_consume)) == 1
-    assert len(calls(block, is_send)) == 1
-    consume_at = next(i for i, statement in enumerate(body) if calls(statement, is_consume))
-    send_at = next(i for i, statement in enumerate(body) if calls(statement, is_send))
-    assert send_at == consume_at + 2
-    between = body[consume_at + 1]
-    assert isinstance(between, ast.Assign)
-    assert len(between.targets) == 1
-    target = between.targets[0]
+    nodes = [node for statement in body for node in ast.walk(statement)]
+    assert sum(is_consume(node) for node in nodes) == 1
+    assert sum(is_send(node) for node in nodes) == 1
+    position = next(
+        i for i, statement in enumerate(body) if any(is_consume(n) for n in ast.walk(statement))
+    )
+    assert position >= 1
+    assert len(body) >= position + 3
+    checking, consuming, marking, sending = body[position - 1 : position + 3]
+
+    assert isinstance(checking, ast.Expr)
+    check = checking.value
+    assert isinstance(check, ast.Call)
+    assert named(check.func, "_check")
+    assert len(check.args) == 1
+    assert named(check.args[0], "first_deadline")
+    assert not check.keywords
+
+    assert isinstance(consuming, ast.If)
+    condition = consuming.test
+    assert isinstance(condition, ast.Compare)
+    assert isinstance(condition.left, ast.Call)
+    assert is_consume(condition.left)
+    assert not condition.left.args
+    assert not condition.left.keywords
+    assert len(condition.ops) == 1
+    assert isinstance(condition.ops[0], ast.IsNot)
+    assert len(condition.comparators) == 1
+    expected = condition.comparators[0]
+    assert isinstance(expected, ast.Constant)
+    assert expected.value is True
+    assert not consuming.orelse
+    assert len(consuming.body) == 1
+    refusal = consuming.body[0]
+    assert isinstance(refusal, ast.Raise)
+    assert refusal.cause is None
+    assert isinstance(refusal.exc, ast.Call)
+    assert named(refusal.exc.func, "ValueError")
+    assert len(refusal.exc.args) == 1
+    assert named(refusal.exc.args[0], "_INVALID")
+    assert not refusal.exc.keywords
+
+    assert isinstance(marking, ast.Assign)
+    assert len(marking.targets) == 1
+    marker = marking.targets[0]
+    assert isinstance(marker, ast.Name)
+    assert marker.id == "attempted"
+    assert isinstance(marker.ctx, ast.Store)
+    assert isinstance(marking.value, ast.Constant)
+    assert marking.value.value is True
+
+    assert isinstance(sending, ast.Assign)
+    assert len(sending.targets) == 1
+    target = sending.targets[0]
     assert isinstance(target, ast.Name)
-    assert target.id == "attempted"
+    assert target.id == "count"
     assert isinstance(target.ctx, ast.Store)
-    assert isinstance(between.value, ast.Constant)
-    assert between.value.value is True
-    for statement in (body[consume_at], between, body[send_at]):
-        for node in ast.walk(statement):
-            assert not isinstance(node, (ast.Await, ast.Yield, ast.YieldFrom))
-    sending = body[send_at]
-    assert [n for n in ast.walk(sending) if isinstance(n, ast.Call)] == calls(sending, is_send)
+    call = sending.value
+    assert isinstance(call, ast.Call)
+    assert is_send(call)
+    assert len(call.args) == 1
+    assert named(call.args[0], "first")
+    assert not call.keywords
 
 
 @pytest.mark.parametrize("name", HOLDERS)
@@ -2915,7 +2970,7 @@ async def test_consumption_is_single_use_and_adjacent_to_send(
                 peer.reply.hold.set()
 
 
-# T15 ---------------------------------------------------------------------
+# Ambiguous first attempts
 
 FIRST_SEND_FAULTS: dict[str, Callable[[int], Any]] = {
     "want-read": lambda length: ssl.SSLWantReadError(),
@@ -2973,7 +3028,117 @@ async def test_ambiguous_first_attempt_is_never_repeated(
     assert failures == []
 
 
-# T16 ---------------------------------------------------------------------
+# Request transmission under socket backpressure
+
+
+def approved_body(size: int) -> bytes:
+    payload = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {"name": "change", "arguments": ARGS},
+        },
+        separators=(",", ":"),
+    ).encode()
+    assert len(payload) <= size
+    return payload.ljust(size, b" ")
+
+
+def constrain_sender(tls: ssl.SSLSocket) -> None:
+    tls.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 106496)
+
+
+@pytest.mark.parametrize("name", ["64KiB", "256KiB", "1MiB", "both-limits"])
+async def test_large_request_on_one_connection(
+    world: World, transport: Any, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    rig = world.rig
+    size = {"64KiB": 65536, "256KiB": 262144}.get(name, MAX_RESPONSE_BYTES)
+    body = approved_body(size)
+    token = TOKEN
+    if name == "both-limits":
+        sample = request_bytes("/tools", "127.0.0.1:9443", token="a", body=body)
+        token = "a" * (1 + MAX_RESPONSE_BYTES - (len(sample) - len(body)))
+    expected = request_bytes("/tools", "127.0.0.1:9443", token=token, body=body)
+    if name == "both-limits":
+        assert len(expected) == 2 * MAX_RESPONSE_BYTES
+    else:
+        monkeypatch.setattr(ssl.SSLSocket, "send", rig.originals["send"])
+    rig.on_handshake = constrain_sender
+    rig.provide(world.server_context, Reply(target=len(expected)))
+    before = await committed(world)
+
+    result, error, owner = await run_once(transport, world, token=token, body=body)
+    failures = await settle_peers(rig)
+    peer = rig.peers[0]
+
+    assert rig.send_script is None
+    assert rig.handshakes == 1
+    assert rig.connects == 1
+    assert rig.lock_calls == [(world.claim.tenant_id, world.claim.run_id, world.claim.id)]
+    assert owner.consume_calls == 1
+    assert owner.consumptions == 1
+    assert error is None, (type(error.__context__) if error else None, peer.application_bytes)
+    assert_success(result, error, (200, "application/json", False, ANSWER))
+    assert peer.application_bytes == len(expected)
+    assert peer.request == expected
+    assert peer.request_complete.is_set()
+    assert rig.finish_entries == 1
+    assert rig.response_entries == 1
+    assert rig.trace.index("guard_end") < rig.trace.index("continuation")
+    if name == "both-limits":
+        assert rig.first_attempts == 1
+        assert len(rig.supplied[0]) == 4096
+        assert rig.accepted == [expected[:4096], expected[4096:]]
+        assert rig.owned_at_send is True
+        assert rig.guard_open_at_send == [True] + [False] * (rig.send_calls - 1)
+        assert rig.send_fds == [rig.client_fd] * rig.send_calls
+        assert rig.send_tasks == [owner.owner] * rig.send_calls
+        assert (True, True) in rig.ready_calls
+        assert len(rig.supplied) >= 3
+        suffix = rig.supplied[1]
+        assert bytes(suffix) == expected[4096:]
+        assert all(data is suffix for data in rig.supplied[1:])
+    else:
+        assert ssl.SSLSocket.send is rig.originals["send"]
+        if name != "64KiB":
+            assert (True, True) in rig.ready_calls
+    assert rig.clients[0].fileno() == -1
+    assert await committed(world) == before
+    assert failures == []
+    await assert_released(world)
+
+
+async def test_first_count_cannot_exceed_supplied_prefix(world: World, transport: Any) -> None:
+    rig = world.rig
+    body = approved_body(8192)
+    frame = request_bytes("/tools", "127.0.0.1:9443", body=body)
+    rig.provide(world.server_context, Reply(target=4096))
+
+    def overstate(index: int, data: Any) -> Any:
+        if index == 0:
+            return ("claim", lambda count: count + 1)
+        return ScriptedFault("unexpected continuation")
+
+    rig.send_script = overstate
+    result, error, owner = await run_once(transport, world, body=body)
+    failures = await settle_peers(rig)
+
+    assert len(rig.supplied[0]) == 4096
+    assert rig.send_calls == 1
+    assert rig.accepted == [frame[:4096]]
+    assert rig.first_attempts == 1
+    assert owner.consumptions == 1
+    assert rig.response_entries == 0
+    assert result is None
+    assert_public(error, transport.WriteUnconfirmed, UNCONFIRMED)
+    assert type(error.__context__) is ValueError
+    assert failures == []
+    await assert_released(world)
+
+
+# Continuation offsets, retained buffers and readiness callbacks
 
 CONTINUATIONS = (
     "suffix",
@@ -3153,7 +3318,7 @@ async def test_partial_acceptance_continues_only_the_unsent_suffix(
     assert failures == []
 
 
-# T17 ---------------------------------------------------------------------
+# Abandonment acquires the proof lock first
 
 
 @pytest.mark.parametrize("name", ["commit", "rollback"])
@@ -3252,7 +3417,7 @@ async def test_real_sweep_blocks_the_guard_until_abandonment_commits(
                 await captured(lambda task=task: asyncio.wait_for(task, WATCHDOG))
 
 
-# T18 ---------------------------------------------------------------------
+# The guarded first attempt acquires the proof lock first
 
 
 @pytest.mark.parametrize("name", ["partial", "full"])
@@ -3296,12 +3461,12 @@ async def test_real_sweep_cannot_pass_the_guarded_first_attempt(
 
     rig.on_clock = pause
     rig.statement_hooks.append(candidate)
+    body = approved_body(8192) if name == "partial" else BODY
     if name == "partial":
-        rig.send_script = lambda index, data: ("prefix", 17) if index == 0 else None
         rig.on_finish_entry = hold_io
     else:
         rig.on_response_entry = hold_io
-    sender, bound = start(transport, world)
+    sender, bound = start(transport, world, body=body)
     try:
         assert await reached(rig.reached_clock, sender) is True
         guard_pid = rig.clock_records[0].pid
@@ -3349,7 +3514,10 @@ async def test_real_sweep_cannot_pass_the_guarded_first_attempt(
         failures = await settle_peers(rig)
 
         if name == "partial":
-            assert rig.guard_open_at_send[1] is False
+            assert len(rig.accepted[0]) == 4096
+            assert rig.send_calls == 2
+            assert rig.guard_open_at_send == [True, False]
+            assert rig.send_script is None
         assert trace.index("consume") < trace.index("send")
         assert trace.index("send") < trace.index("accepted")
         assert trace.index("accepted") < trace.index("guard_end")
@@ -3357,7 +3525,7 @@ async def test_real_sweep_cannot_pass_the_guarded_first_attempt(
         assert trace.index("sweep_observed") < trace.index("reply_released")
         assert_success(result, error, (200, "application/json", False, ANSWER))
         assert bound.result().consumptions == 1
-        assert peer.request == request_bytes("/tools", "127.0.0.1:9443")
+        assert peer.request == request_bytes("/tools", "127.0.0.1:9443", body=body)
         after = await committed(world)
         assert after.status == "unconfirmed"
         assert after.unconfirmed_at == at(33)
@@ -3376,7 +3544,7 @@ async def test_real_sweep_cannot_pass_the_guarded_first_attempt(
                 await captured(lambda task=task: asyncio.wait_for(task, WATCHDOG))
 
 
-# T19 and T20: the scripted reader ------------------------------------------
+# HTTP framing, fragmented input and incomplete responses
 
 
 class ScriptedTLS:
@@ -3428,111 +3596,106 @@ CL2 = b"Content-Length: 2"
 TE = b"Transfer-Encoding: chunked"
 CHUNKS = b"2\r\n{}\r\n0\r\n\r\n"
 
-# ID: (fragments, expectation). Expectation "V" is the internal refusal.
-MALFORMED: dict[str, tuple[tuple[bytes, ...], Any]] = {
-    "status-01": ((b"",), "V"),
-    "status-eof": ((b"HTTP/1.1 20",), "V"),
-    "status-03": ((wire(CL2, status=b"HTTP/1.0 200 OK"),), "V"),
-    "status-04": ((wire(CL2, status=b"HTTP/2 200 OK"),), "V"),
-    "status-05": ((wire(CL2, status=b"HTTP/1.x 200 OK"),), "V"),
-    "status-06": ((wire(CL2, status=b"HTTP/1.1  OK"),), "V"),
-    "status-07": ((wire(CL2, status=b"HTTP/1.1 20 OK"),), "V"),
-    "status-08": ((wire(CL2, status=b"HTTP/1.1 2000 OK"),), "V"),
-    "status-09": ((wire(CL2, status=b"HTTP/1.1 2a0 OK"),), "V"),
-    "status-10": ((wire(CL2, status=b"HTTP/1.1 099 OK"),), "V"),
-    "status-11": ((wire(CL2, status=b"HTTP/1.1 600 OK"),), "V"),
-    "status-12": ((wire(CL2, status=b" HTTP/1.1 200 OK"),), "V"),
-    "bare-lf": ((b"HTTP/1.1 200 OK\nContent-Length: 2\r\n\r\n{}",), "V"),
-    "status-14": ((b"HTTP/1.1 200 OK\rContent-Length: 2\r\n\r\n{}",), "V"),
-    "status-15": ((wire(CL2, status=b"HTTP/1.1 200 O\x01K"),), "V"),
-    "status-info": ((wire(CL2, status=b"HTTP/1.1 100 Continue"),), "V"),
-    "status-17": ((wire(CL2, status=b"HTTP/1.1 101 Switching Protocols"),), "V"),
-    "status-18": ((wire(CL2, status=b"HTTP/1.1 103 Early Hints"),), "V"),
-    "status-space": ((wire(CL2, status=b"HTTP/1.1 200"),), "V"),
-    "header-01": ((wire(b"X-Test value", CL2),), "V"),
-    "header-02": ((wire(b": value", CL2),), "V"),
-    "header-03": ((wire(b"X-Test : value", CL2),), "V"),
-    "bad-field": ((wire(b"Bad Name: value", CL2),), "V"),
-    "header-05": ((wire(b"X(Test): value", CL2),), "V"),
-    "header-06": ((wire(b"X-Test: a", b" b", CL2),), "V"),
-    "header-07": ((wire(b"X-Test: a\nY: b", CL2),), "V"),
-    "header-08": ((wire(b"X-Test: a\rb", CL2),), "V"),
-    "bad-value": ((wire(b"X-Test: a\x00b", CL2),), "V"),
-    "header-10": ((wire(b"X-Test: a\x7fb", CL2),), "V"),
-    "header-11": ((wire(b"X-Test: a\x01b", CL2),), "V"),
-    "header-12": ((b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n",), "V"),
-    "no-length": ((wire(body=b""),), "V"),
-    "length-02": ((wire(b"Content-Length: "),), "V"),
-    "length-sign": ((wire(b"Content-Length: +2"),), "V"),
-    "length-04": ((wire(b"Content-Length: 2.0"),), "V"),
-    "length-05": ((wire(b"Content-Length: 0x2"),), "V"),
-    "length-06": ((wire(b"Content-Length: 1 2", body=b"x" * 12),), "V"),
-    "length-07": ((wire(b"Content-Length: 2, 2"),), "V"),
-    "duplicate": ((wire(CL2, CL2),), "V"),
-    "length-09": ((wire(CL2, b"Content-Length: 3"),), "V"),
-    "length-10": ((wire(b"Content-Length: 99999999999999999999", body=b""),), "V"),
-    "short-body": ((wire(CL2, body=b"{"),), "V"),
-    "length-12": ((wire(b"Content-Length: 1"),), "V"),
-    "length-transfer": ((wire(CL2, TE, body=CHUNKS),), "V"),
-    "conflict-02": ((wire(TE, CL2, body=CHUNKS),), "V"),
-    "conflict-03": ((wire(TE, TE, body=CHUNKS),), "V"),
-    "conflict-04": ((wire(b"Transfer-Encoding: chunked, chunked", body=CHUNKS),), "V"),
-    "transfer": ((wire(b"Transfer-Encoding: gzip", body=CHUNKS),), "V"),
-    "conflict-06": ((wire(b"Transfer-Encoding: gzip, chunked", body=CHUNKS),), "V"),
-    "conflict-07": ((wire(b"Transfer-Encoding: chunked;q=1", body=CHUNKS),), "V"),
-    "conflict-08": ((wire(b"Transfer-Encoding: ", body=CHUNKS),), "V"),
-    "encoding": ((wire(CL2, b"Content-Encoding: gzip"),), "V"),
-    "encoding-02": (
-        (wire(CL2, b"Content-Encoding: identity", b"Content-Encoding: identity"),),
-        "V",
+MALFORMED: dict[str, tuple[bytes, ...]] = {
+    "empty-response": (b"",),
+    "status-eof": (b"HTTP/1.1 20",),
+    "http-one-zero": (wire(CL2, status=b"HTTP/1.0 200 OK"),),
+    "http-two": (wire(CL2, status=b"HTTP/2 200 OK"),),
+    "invalid-version": (wire(CL2, status=b"HTTP/1.x 200 OK"),),
+    "missing-status": (wire(CL2, status=b"HTTP/1.1  OK"),),
+    "short-status": (wire(CL2, status=b"HTTP/1.1 20 OK"),),
+    "long-status": (wire(CL2, status=b"HTTP/1.1 2000 OK"),),
+    "nondecimal-status": (wire(CL2, status=b"HTTP/1.1 2a0 OK"),),
+    "status-below-range": (wire(CL2, status=b"HTTP/1.1 099 OK"),),
+    "status-above-range": (wire(CL2, status=b"HTTP/1.1 600 OK"),),
+    "leading-status-space": (wire(CL2, status=b" HTTP/1.1 200 OK"),),
+    "bare-lf": (b"HTTP/1.1 200 OK\nContent-Length: 2\r\n\r\n{}",),
+    "bare-status-cr": (b"HTTP/1.1 200 OK\rContent-Length: 2\r\n\r\n{}",),
+    "reason-control": (wire(CL2, status=b"HTTP/1.1 200 O\x01K"),),
+    "status-info": (wire(CL2, status=b"HTTP/1.1 100 Continue"),),
+    "switching-protocols": (wire(CL2, status=b"HTTP/1.1 101 Switching Protocols"),),
+    "early-hints": (wire(CL2, status=b"HTTP/1.1 103 Early Hints"),),
+    "status-space": (wire(CL2, status=b"HTTP/1.1 200"),),
+    "missing-header-colon": (wire(b"X-Test value", CL2),),
+    "empty-header-name": (wire(b": value", CL2),),
+    "space-before-colon": (wire(b"X-Test : value", CL2),),
+    "bad-field": (wire(b"Bad Name: value", CL2),),
+    "invalid-header-token": (wire(b"X(Test): value", CL2),),
+    "folded-header": (wire(b"X-Test: a", b" b", CL2),),
+    "header-bare-lf": (wire(b"X-Test: a\nY: b", CL2),),
+    "header-bare-cr": (wire(b"X-Test: a\rb", CL2),),
+    "bad-value": (wire(b"X-Test: a\x00b", CL2),),
+    "header-delete": (wire(b"X-Test: a\x7fb", CL2),),
+    "header-control": (wire(b"X-Test: a\x01b", CL2),),
+    "unterminated-headers": (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n",),
+    "no-length": (wire(body=b""),),
+    "empty-length": (wire(b"Content-Length: "),),
+    "length-sign": (wire(b"Content-Length: +2"),),
+    "fractional-length": (wire(b"Content-Length: 2.0"),),
+    "hexadecimal-length": (wire(b"Content-Length: 0x2"),),
+    "space-in-length": (wire(b"Content-Length: 1 2", body=b"x" * 12),),
+    "length-list": (wire(b"Content-Length: 2, 2"),),
+    "duplicate": (wire(CL2, CL2),),
+    "conflicting-lengths": (wire(CL2, b"Content-Length: 3"),),
+    "length-overflow": (wire(b"Content-Length: 99999999999999999999", body=b""),),
+    "short-body": (wire(CL2, body=b"{"),),
+    "long-body": (wire(b"Content-Length: 1"),),
+    "length-transfer": (wire(CL2, TE, body=CHUNKS),),
+    "transfer-length": (wire(TE, CL2, body=CHUNKS),),
+    "duplicate-transfer": (wire(TE, TE, body=CHUNKS),),
+    "repeated-chunked": (wire(b"Transfer-Encoding: chunked, chunked", body=CHUNKS),),
+    "transfer": (wire(b"Transfer-Encoding: gzip", body=CHUNKS),),
+    "transfer-list": (wire(b"Transfer-Encoding: gzip, chunked", body=CHUNKS),),
+    "transfer-parameter": (wire(b"Transfer-Encoding: chunked;q=1", body=CHUNKS),),
+    "empty-transfer": (wire(b"Transfer-Encoding: ", body=CHUNKS),),
+    "encoding": (wire(CL2, b"Content-Encoding: gzip"),),
+    "duplicate-encoding": (
+        wire(CL2, b"Content-Encoding: identity", b"Content-Encoding: identity"),
     ),
-    "upgrade": ((wire(CL2, b"Upgrade: websocket"),), "V"),
-    "encoding-04": ((wire(CL2, b"Connection: upgrade"),), "V"),
-    "encoding-05": ((wire(CL2, b"Connection: close, keep-alive"),), "V"),
-    "encoding-06": ((wire(CL2, b"Connection: close", b"Connection: close"),), "V"),
-    "trailer": ((wire(CL2, b"Trailer: X-End"),), "V"),
-    "connection": ((wire(CL2, b"Connection: keep-alive"),), "V"),
-    "media-01": (
-        (wire(CL2, b"Content-Type: application/json", b"Content-Type: application/json"),),
-        "V",
+    "upgrade": (wire(CL2, b"Upgrade: websocket"),),
+    "connection-upgrade": (wire(CL2, b"Connection: upgrade"),),
+    "conflicting-connection": (wire(CL2, b"Connection: close, keep-alive"),),
+    "duplicate-connection": (wire(CL2, b"Connection: close", b"Connection: close"),),
+    "trailer": (wire(CL2, b"Trailer: X-End"),),
+    "connection": (wire(CL2, b"Connection: keep-alive"),),
+    "duplicate-media": (
+        wire(CL2, b"Content-Type: application/json", b"Content-Type: application/json"),
     ),
-    "media-02": ((wire(CL2, b"Content-Type: application/json", b"Content-Type: text/plain"),), "V"),
-    "media-03": ((wire(CL2, b"Content-Type: application/json, text/plain"),), "V"),
-    "media-base": ((wire(CL2, b"Content-Type: text"),), "V"),
-    "media-05": ((wire(CL2, b"Content-Type: text/"),), "V"),
-    "media-06": ((wire(CL2, b"Content-Type: te(xt/plain"),), "V"),
-    "media-07": ((wire(CL2, b'Content-Type: text/plain; a="b'),), "V"),
-    "media-08": ((wire(CL2, b"Content-Type: text/plain; =1"),), "V"),
-    "media-09": ((wire(CL2, b"Content-Type: text/plain; a=@"),), "V"),
-    "media-duplicate": ((wire(CL2, b"Content-Type: text/plain; A=1; a=2"),), "V"),
-    "media-tail": ((wire(CL2, b"Content-Type: text/plain; bad"),), "V"),
-    "chunk-01": ((wire(TE, body=b"\r\n{}\r\n0\r\n\r\n"),), "V"),
-    "chunk-02": ((wire(TE, body=b"zz\r\n{}\r\n0\r\n\r\n"),), "V"),
-    "chunk-sign": ((wire(TE, body=b"+2\r\n{}\r\n0\r\n\r\n"),), "V"),
-    "chunk-04": ((wire(TE, body=b" 2\r\n{}\r\n0\r\n\r\n"),), "V"),
-    "chunk-05": ((wire(TE, body=b"2;x=1\r\n{}\r\n0\r\n\r\n"),), "V"),
-    "chunk-17": ((wire(TE, body=b"0" * 16 + b"2\r\n{}\r\n0\r\n\r\n"),), "V"),
-    "chunk-07": ((wire(TE, body=f"{MAX_RESPONSE_BYTES + 1:x}\r\n".encode()),), "V"),
-    "chunk-08": ((wire(TE, body=b"2\r\n{"),), "V"),
-    "chunk-09": ((wire(TE, body=b"2\r\n{}0\r\n\r\n"),), "V"),
-    "chunk-10": ((wire(TE, body=b"2\r\n{}\r\n"),), "V"),
-    "terminal-short": ((wire(TE, body=b"2\r\n{}\r\n0\r\n"),), "V"),
-    "chunk-12": ((wire(TE, body=b"2\r\n{}\r\n0\r\nX: y\r\n\r\n"),), "V"),
-    "chunk-13": ((wire(TE, body=CHUNKS + b"x"),), "V"),
-    "chunk-delimiter": ((wire(TE, body=b"2\r\n{}XX0\r\n\r\n"),), "V"),
-    "bodyless-length": (
-        (wire(b"Content-Length: 1", status=b"HTTP/1.1 204 No Content", body=b""),),
-        "V",
+    "conflicting-media": (
+        wire(CL2, b"Content-Type: application/json", b"Content-Type: text/plain"),
     ),
-    "bodyless-02": (
-        (wire(b"Content-Length: 0", TE, status=b"HTTP/1.1 204 No Content", body=b"0\r\n\r\n"),),
-        "V",
+    "media-list": (wire(CL2, b"Content-Type: application/json, text/plain"),),
+    "media-base": (wire(CL2, b"Content-Type: text"),),
+    "empty-subtype": (wire(CL2, b"Content-Type: text/"),),
+    "invalid-media-token": (wire(CL2, b"Content-Type: te(xt/plain"),),
+    "unfinished-media-quote": (wire(CL2, b'Content-Type: text/plain; a="b'),),
+    "empty-parameter-name": (wire(CL2, b"Content-Type: text/plain; =1"),),
+    "invalid-parameter-value": (wire(CL2, b"Content-Type: text/plain; a=@"),),
+    "media-duplicate": (wire(CL2, b"Content-Type: text/plain; A=1; a=2"),),
+    "media-tail": (wire(CL2, b"Content-Type: text/plain; bad"),),
+    "empty-chunk-size": (wire(TE, body=b"\r\n{}\r\n0\r\n\r\n"),),
+    "nonhex-chunk-size": (wire(TE, body=b"zz\r\n{}\r\n0\r\n\r\n"),),
+    "chunk-sign": (wire(TE, body=b"+2\r\n{}\r\n0\r\n\r\n"),),
+    "chunk-whitespace": (wire(TE, body=b" 2\r\n{}\r\n0\r\n\r\n"),),
+    "chunk-extension": (wire(TE, body=b"2;x=1\r\n{}\r\n0\r\n\r\n"),),
+    "chunk-17": (wire(TE, body=b"0" * 16 + b"2\r\n{}\r\n0\r\n\r\n"),),
+    "oversized-chunk": (wire(TE, body=f"{MAX_RESPONSE_BYTES + 1:x}\r\n".encode()),),
+    "truncated-chunk": (wire(TE, body=b"2\r\n{"),),
+    "missing-chunk-delimiter": (wire(TE, body=b"2\r\n{}0\r\n\r\n"),),
+    "missing-terminal-chunk": (wire(TE, body=b"2\r\n{}\r\n"),),
+    "terminal-short": (wire(TE, body=b"2\r\n{}\r\n0\r\n"),),
+    "chunk-trailer": (wire(TE, body=b"2\r\n{}\r\n0\r\nX: y\r\n\r\n"),),
+    "chunk-surplus": (wire(TE, body=CHUNKS + b"x"),),
+    "chunk-delimiter": (wire(TE, body=b"2\r\n{}XX0\r\n\r\n"),),
+    "bodyless-length": (wire(b"Content-Length: 1", status=b"HTTP/1.1 204 No Content", body=b""),),
+    "bodyless-conflict": (
+        wire(b"Content-Length: 0", TE, status=b"HTTP/1.1 204 No Content", body=b"0\r\n\r\n"),
     ),
-    "bodyless-03": ((wire(status=b"HTTP/1.1 204 No Content", body=b"x"),), "V"),
-    "bodyless-transfer": ((wire(TE, status=b"HTTP/1.1 304 Not Modified", body=b""),), "V"),
-    "complete-01": ((BASE_WIRE + BASE_WIRE,), "V"),
-    "buffer-surplus": ((BASE_WIRE + b"x",), "V"),
-    "complete-06": ((wire(TE, body=b"2\r\n{"),), ssl.SSLEOFError),
+    "bodyless-entity": (wire(status=b"HTTP/1.1 204 No Content", body=b"x"),),
+    "bodyless-transfer": (wire(TE, status=b"HTTP/1.1 304 Not Modified", body=b""),),
+    "multiple-responses": (BASE_WIRE + BASE_WIRE,),
+    "buffer-surplus": (BASE_WIRE + b"x",),
+    "chunk-ragged-end": (wire(TE, body=b"2\r\n{"),),
 }
 POSITIVE: dict[str, tuple[tuple[bytes, ...], tuple[int, str, bool, bytes]]] = {
     "ok-length-zero": ((wire(b"Content-Length: 0", body=b""),), (200, "", False, b"")),
@@ -3652,7 +3815,7 @@ async def test_incomplete_or_conflicting_http_is_unconfirmed(
         elif name in ("surplus-later-record", "ragged"):
             wire_records = (BASE_WIRE, b"x") if name == "surplus-later-record" else (BASE_WIRE,)
         else:
-            wire_records = MALFORMED[name.removeprefix("tls-")][0]
+            wire_records = MALFORMED[name.removeprefix("tls-")]
         world, result, error, owner, failures = await tls_exchange(
             database,
             transport,
@@ -3707,27 +3870,27 @@ async def test_incomplete_or_conflicting_http_is_unconfirmed(
         assert scripted.eof_reads == 1
         return
 
-    fragments, expectation = MALFORMED[name]
+    fragments = MALFORMED[name]
     end: str | BaseException = "eof"
-    if expectation is ssl.SSLEOFError:
+    if name == "chunk-ragged-end":
         end = ssl.SSLEOFError()
-    elif name == "chunk-07":
+    elif name == "oversized-chunk":
         end = "unexpected"
     scripted = ScriptedTLS(fragments, end=end, eof_limit=2 if name == "short-body" else 1)
     result, error = await captured(lambda: transport._response(scripted, deadline))
     if name == "short-body":
         eof_reads = scripted.eof_reads
         assert eof_reads == 1
-    if expectation == "V":
+    if name == "chunk-ragged-end":
+        assert type(error) is ssl.SSLEOFError
+    else:
         assert type(error) is ValueError
         assert error.args == (INVALID,)
-    else:
-        assert type(error) is expectation
     assert result is None
     assert scripted.read_past_bound is False
 
 
-# T20 ---------------------------------------------------------------------
+# Response header and entity limits
 
 CAP = MAX_RESPONSE_BYTES
 
@@ -3745,19 +3908,19 @@ BOUNDED: dict[str, tuple[tuple[bytes, ...], Any]] = {
         (wire(f"Content-Length: {CAP}".encode(), body=b"x" * CAP),),
         (200, "", False, b"x" * CAP),
     ),
-    "fixed-over": ((wire(f"Content-Length: {CAP + 1}".encode(), body=b""),), "B"),
-    "decimal-huge": ((wire(b"Content-Length: " + b"9" * 100, body=b""),), "B"),
+    "fixed-over": ((wire(f"Content-Length: {CAP + 1}".encode(), body=b""),), "before-read"),
+    "decimal-huge": ((wire(b"Content-Length: " + b"9" * 100, body=b""),), "before-read"),
     "chunk-cap": (
         (wire(TE, body=f"{CAP:x}\r\n".encode() + b"x" * CAP + b"\r\n0\r\n\r\n"),),
         (200, "", False, b"x" * CAP),
     ),
-    "chunk-over": ((wire(TE, body=f"{CAP + 1:x}\r\n".encode()),), "B"),
+    "chunk-over": ((wire(TE, body=f"{CAP + 1:x}\r\n".encode()),), "before-read"),
     "cumulative-over": (
         (wire(TE, body=f"{CAP:x}\r\n".encode() + b"x" * CAP + b"\r\n1\r\n"),),
-        "B",
+        "before-read",
     ),
     "header-cap": (header_cap(0), (200, "", False, b"")),
-    "header-over": (header_cap(1), "V"),
+    "header-over": (header_cap(1), "invalid"),
 }
 TLS_BOUNDED = ("tls-fixed-cap", "tls-chunk-cap", "tls-header-over", "tls-cumulative-over")
 
@@ -3818,18 +3981,19 @@ async def test_response_entity_and_headers_are_bounded(
             return builtins.int(value, *args)
 
         monkeypatch.setattr(transport, "int", observed_int, raising=False)
-    scripted = ScriptedTLS(fragments, end="unexpected" if expectation == "B" else "eof")
+    end = "unexpected" if expectation == "before-read" else "eof"
+    scripted = ScriptedTLS(fragments, end=end)
     result, error = await captured(lambda: transport._response(scripted, deadline))
     if name == "decimal-huge":
         huge_conversions = len(huge_values)
         assert huge_conversions == 0
-    if expectation == "B":
+    if expectation == "before-read":
         read_past_bound = scripted.read_past_bound
         assert read_past_bound is False
         assert type(error) is ValueError
         assert error.args == (INVALID,)
         assert result is None
-    elif expectation == "V":
+    elif expectation == "invalid":
         assert type(error) is ValueError
         assert error.args == (INVALID,)
         assert result is None
@@ -3840,9 +4004,137 @@ async def test_response_entity_and_headers_are_bounded(
         assert scripted.eof_reads == 1
 
 
-# T21 ---------------------------------------------------------------------
+# Connection state immediately before authorization
+
+WAITING_PEERS = ("peer-closed", "early-response", "idle-ticket", "peer-ragged")
+EARLY_RESPONSE = b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\n\r\n"
+
+
+async def check_waiting_peer(world: World, transport: Any, name: str) -> None:
+    rig = world.rig
+    release = asyncio.Event()
+    closing = name in ("peer-closed", "peer-ragged")
+    world.server_context.minimum_version = ssl.TLSVersion.TLSv1_3
+    world.server_context.num_tickets = 2
+    if closing:
+        reply = Reply(
+            wire=(),
+            target=0,
+            hold=release,
+            close="ragged" if name == "peer-ragged" else "clean",
+        )
+    elif name == "early-response":
+        reply = Reply(wire=())
+    else:
+        reply = Reply()
+    rig.provide(world.server_context, reply)
+    tickets: list[bool] = []
+
+    def observe_ticket(value: bool) -> None:
+        client = rig.client
+        if client is not None:
+            session = client.session
+            tickets.append(session is not None and session.has_ticket)
+
+    rig.on_writable = observe_ticket
+    task: asyncio.Task[Any] | None = None
+    passed: asyncio.Future[Any] | None = None
+    try:
+        async with holder(world) as held:
+            task, bound = start(transport, world)
+            waiter = await pid_of(rig.guard_pid, task)
+            assert waiter is not None
+            assert waiter != held.pid
+            passed = event_future(rig.passed_select)
+            blocked = await blocked_on(
+                world, blocker=held.pid, waiter=waiter, signals=(passed, task)
+            )
+            assert blocked is True
+            assert rig.clock_trace == []
+            peer = rig.peers[0]
+            assert await reached(peer.established, *rig.peer_tasks) is True
+            client = rig.client
+            assert client is not None
+            assert client.version() == "TLSv1.3"
+            assert client.getblocking() is False
+            assert client.pending() == 0
+            assert bound.result().consume_calls == 0
+            assert rig.send_calls == 0
+
+            if closing:
+                release.set()
+                if name == "peer-ragged":
+                    assert await reached(peer.half_closed, *rig.peer_tasks) is True
+                else:
+                    assert await reached(peer.shutdown_started, *rig.peer_tasks) is True
+                    assert peer.end is None
+                    peer.tls.shutdown(socket.SHUT_WR)
+            elif name == "early-response":
+                assert peer.tls.send(EARLY_RESPONSE) == len(EARLY_RESPONSE)
+            else:
+                session = client.session
+                assert session is not None
+                assert session.has_ticket is False
+
+            with selectors_module.DefaultSelector() as selector:
+                selector.register(client.fileno(), selectors_module.EVENT_READ)
+                assert selector.select(0)
+            assert client.pending() == 0
+            assert not task.done()
+            await held.tx.commit()
+            result, error = await collect(task)
+
+        owner = bound.result()
+        failures = await settle_peers(rig)
+        assert rig.clock_trace == ["locked", "clock"]
+        assert rig.writable_calls == 1
+        if name == "idle-ticket":
+            assert owner.consumptions == 1
+            assert rig.send_calls == 1
+            assert rig.probes == [(1, ssl.SSLWantReadError)]
+            assert tickets == [True]
+            assert rig.writable_results == [True]
+            assert_success(result, error, (200, "application/json", False, ANSWER))
+            assert peer.request == request_bytes("/tools", "127.0.0.1:9443")
+        else:
+            assert owner.consume_calls == 0
+            assert owner.consumptions == 0
+            assert rig.first_attempts == 0
+            assert rig.send_calls == 0
+            assert rig.finish_entries == 0
+            assert rig.response_entries == 0
+            assert peer.application_bytes == 0
+            assert result is None
+            assert_public(error, transport.WriteSuppressed, NOT_SENT)
+            if name == "peer-closed":
+                assert rig.probes == [(1, b"")]
+                assert rig.writable_results == [False]
+            elif name == "early-response":
+                assert rig.probes == [(1, b"H")]
+                assert rig.writable_results == [False]
+            else:
+                assert rig.probes == [(1, ssl.SSLEOFError)]
+                assert type(error.__context__) is ssl.SSLEOFError
+                assert rig.writable_results == []
+        assert rig.connects == 1
+        assert rig.clients[0].fileno() == -1
+        assert failures == []
+        assert await committed(world) == world.claim
+        await assert_released(world)
+    finally:
+        release.set()
+        if passed is not None:
+            passed.cancel()
+            with suppress(asyncio.CancelledError):
+                await passed
+        if task is not None and not task.done():
+            task.cancel()
+            await captured(lambda: task)
+
 
 READINESS = (
+    *WAITING_PEERS,
+    "probe-want-write",
     "ready",
     "not-ready",
     "blocking",
@@ -3881,6 +4173,34 @@ async def test_connection_must_be_ready_before_consumption(
     world: World, transport, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
     rig = world.rig
+    if name in WAITING_PEERS:
+        await check_waiting_peer(world, transport, name)
+        return
+    if name == "probe-want-write":
+        saved_recv = ssl.SSLSocket.recv
+        attempted_reads: list[int] = []
+
+        def need_write(tls: ssl.SSLSocket, buflen: int = 1024, flags: int = 0) -> bytes:
+            if tls is rig.client and rig.in_writable:
+                attempted_reads.append(buflen)
+                raise ssl.SSLWantWriteError
+            return saved_recv(tls, buflen, flags)
+
+        monkeypatch.setattr(ssl.SSLSocket, "recv", need_write)
+        rig.provide(world.server_context)
+        result, error, owner = await run_once(transport, world)
+        failures = await settle_peers(rig)
+        assert owner.consume_calls == 0
+        assert owner.consumptions == 0
+        assert rig.send_calls == 0
+        assert attempted_reads == [1]
+        assert rig.writable_results == []
+        assert result is None
+        assert_public(error, transport.WriteSuppressed, NOT_SENT)
+        assert type(error.__context__) is ssl.SSLWantWriteError
+        assert failures == []
+        await assert_released(world)
+        return
     rig.provide(world.server_context)
     reached_fault: list[str] = []
     select_timeouts: list[float | None] = []
@@ -3965,6 +4285,11 @@ async def test_connection_must_be_ready_before_consumption(
 
     result, error, owner = await run_once(transport, world)
     failures = await settle_peers(rig)
+    assert rig.blocking_probes == []
+    if name in ("ready", "not-ready", "last-sample"):
+        assert rig.probes == [(1, ssl.SSLWantReadError)]
+    else:
+        assert rig.probes == []
 
     if name == "last-sample":
         consume_calls = owner.consume_calls
@@ -3997,7 +4322,7 @@ async def test_connection_must_be_ready_before_consumption(
 selectors_module = importlib.import_module("selectors")
 
 
-# T22 ---------------------------------------------------------------------
+# Original request budget and cancellation
 
 BUDGETS = (
     "request-first",
@@ -4096,8 +4421,8 @@ async def test_exchange_keeps_the_original_io_budget(
 
         rig.on_guard_exit = at_exit
     elif name == "continuation-delay":
-        script = [("prefix", 17), ssl.SSLWantWriteError(), None]
-        rig.send_script = lambda index, data: script[index] if index < len(script) else None
+        changes["body"] = approved_body(8192)
+        rig.send_script = lambda index, data: ssl.SSLWantWriteError() if index == 1 else None
 
         async def delay(write: bool) -> bool:
             to_io_limit()
@@ -4153,6 +4478,9 @@ async def test_exchange_keeps_the_original_io_budget(
         if name == "continuation-delay":
             send_calls = rig.send_calls
             assert send_calls == 2
+            assert len(rig.accepted[0]) == 4096
+            assert rig.guard_open_at_send == [True, False]
+            assert (True, True) in rig.ready_calls
         if name in ("cancel-answer", "cancel-guard-exit"):
             assert type(error) is asyncio.CancelledError
             assert result is None
@@ -4194,7 +4522,7 @@ async def test_exchange_keeps_the_original_io_budget(
             await captured(lambda: asyncio.wait_for(task, WATCHDOG))
 
 
-# T23 ---------------------------------------------------------------------
+# Loss, replay refusal and settlement
 
 LOSSES = (
     "prefix-reset",
@@ -4219,16 +4547,27 @@ async def test_loss_never_restores_the_original_right(world: World, transport, n
         reply = Reply(close="ragged")
     elif name == "terminal-chunk":
         reply = Reply(wire=(wire(TE, body=b"2\r\n{}\r\n0\r\n"),))
-    rig.provide(world.server_context, reply)
+    body = BODY
+    failure: BaseException | None = None
+    lost_prefix: list[bytes] = []
     if name in ("prefix-reset", "continuation-error", "post-secret"):
-        failure: BaseException = {
-            "prefix-reset": ConnectionResetError(),
-            "continuation-error": ScriptedFault("continuation failed"),
-            "post-secret": ScriptedFault(secret),
-        }[name]
-        rig.send_script = lambda index, data: (
-            ("prefix", 17) if index == 0 else failure if index == 1 else None
-        )
+        body = approved_body(8192)
+    if name == "prefix-reset":
+        reply = Reply(target=4096, hold=asyncio.Event())
+
+        async def disconnect() -> None:
+            peer = rig.peers[0]
+            receiver = next(iter(rig.peer_tasks))
+            if await reached(peer.request_complete, receiver):
+                lost_prefix.append(peer.request)
+            receiver.cancel()
+            await captured(lambda: receiver)
+
+        rig.on_finish_entry = disconnect
+    elif name in ("continuation-error", "post-secret"):
+        failure = ScriptedFault(secret if name == "post-secret" else "continuation failed")
+        rig.send_script = lambda index, data: failure if index == 1 else None
+    rig.provide(world.server_context, reply)
     if name == "exit-error":
         raised: list[bool] = []
 
@@ -4245,7 +4584,7 @@ async def test_loss_never_restores_the_original_right(world: World, transport, n
     snapshots: dict[str, Any] = {}
 
     async def owner_task() -> None:
-        owner = bind(world, owner=asyncio.current_task())
+        owner = bind(world, owner=asyncio.current_task(), body=body)
         bound.set_result(owner)
         outcomes.append(await captured(lambda: exchange(transport, world, owner)))
         snapshots["connects"] = rig.connects
@@ -4283,9 +4622,17 @@ async def test_loss_never_restores_the_original_right(world: World, transport, n
     assert peer_at(rig, 1).application_bytes == 0
     assert await committed(world) == world.claim
     if name == "prefix-reset":
-        assert rig.accepted == [request_bytes("/tools", "127.0.0.1:9443")[:17]]
-    if name in ("prefix-reset", "continuation-error", "post-secret"):
+        frame = request_bytes("/tools", "127.0.0.1:9443", body=body)
+        assert lost_prefix == [frame[:4096]]
+        assert rig.accepted == [frame[:4096]]
+        assert rig.send_calls == 2
+        assert rig.guard_open_at_send == [True, False]
+        assert isinstance(error.__context__, OSError)
+    if name in ("continuation-error", "post-secret"):
+        assert failure is not None
         assert error.__context__ is failure
+        assert len(rig.accepted[0]) == 4096
+        assert rig.guard_open_at_send == [True, False]
     if name in ("no-answer", "no-reconnect", "ragged", "terminal-chunk"):
         peer = rig.peers[0]
         assert peer.request == request_bytes("/tools", "127.0.0.1:9443")
