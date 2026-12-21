@@ -2998,8 +2998,17 @@ async def _drop_manager(api, make, inner, seen, active, patch):
         barrier = asyncio.Event()
         asyncio.get_running_loop().call_soon(barrier.set)
         await barrier.wait()
-        assert tx.state == "retired"
         pending = [job for job, attempt in api._disposals.items() if attempt is tx.attempt]
+        try:
+            assert tx.state == "retired"
+        except AssertionError:
+            # Rescue only after observing failed retirement.
+            if pending:
+                await asyncio.gather(*pending)
+            elif not tx.attempt.released:
+                await dispose(tx.attempt)
+            await body.__aexit__(GeneratorExit, GeneratorExit(), None)
+            raise
         if pending:
             await asyncio.gather(*pending)
         assert disposed == [tx.attempt]
