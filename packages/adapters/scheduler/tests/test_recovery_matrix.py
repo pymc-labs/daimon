@@ -12,10 +12,12 @@ from __future__ import annotations
 import asyncio
 import os
 import unittest.mock
-from dataclasses import dataclass
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal
 
 import pytest
@@ -23,13 +25,18 @@ from daimon.adapters.scheduler.main import (
     _build_fire,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.core.config import Settings
+from daimon.core.fire import failure
 from daimon.core.ma_resolver import new_resolver_cache
+from daimon.core.ops_events import drain_ops_events
 from daimon.core.routine_delivery import DeliveryOutcome, poll_deliveries_once
-from daimon.core.scheduler import RoutineDispatcher, run_one_tick
+from daimon.core.scheduler import RoutineDispatcher, RoutineFireStore, run_one_tick
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import tenant_ledger
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.routines import claim_routine_deliveries, create_routine, get_routine
+from daimon.core.turn.outcomes import drain_outcomes
+from daimon.core.turn.persistence import TurnPersistence
+from daimon.testing.coordination import wait_parked
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.recovery import (
@@ -38,7 +45,10 @@ from daimon.testing.recovery import (
     ledger,
     record,
 )
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from sqlalchemy.util import await_only
+from structlog.testing import capture_logs
 
 from .test_step_boundary import (
     _main_source,  # pyright: ignore[reportPrivateUsage]
@@ -65,7 +75,7 @@ def make_settings(monkeypatch: pytest.MonkeyPatch) -> Settings:
 
 @dataclass
 class Fleet:
-    """The scheduler service across restarts: one provider, one database, many processes."""
+    """Own scheduler processes and clients across the recovery scenario."""
 
     world: ProviderWorld
     engine: AsyncEngine
@@ -74,52 +84,94 @@ class Fleet:
     routine: RoutineRow
     sessionmaker: KillableSessionmaker | None = None
     dispatcher: RoutineDispatcher | None = None
+    instant: datetime = NOW
+    tasks: dict[Any, asyncio.Task[None]] = field(default_factory=dict)
+    clients: AsyncExitStack = field(default_factory=AsyncExitStack)
 
     async def tick(self, at: datetime) -> RoutineDispatcher:
-        """Tick on this process (starting it on first use); the fire runs in the background."""
+        assert not self.tasks, "join the previous tick first"
+        self.instant = at
         if self.sessionmaker is None:
             self.sessionmaker = KillableSessionmaker(self.engine, expire_on_commit=False)
-        sm = self.sessionmaker
+        if self.dispatcher is None:
+            self.dispatcher = RoutineDispatcher(
+                TICK["max_concurrent_fires"],
+                clock=lambda: self.instant,
+            )
+        client = await self.clients.enter_async_context(self.world.client())
         fire = await _build_fire(
-            client=self.world.client(),
-            sm=sm,
+            client=client,
+            sm=self.sessionmaker,
             settings=self.settings,
             deployment_default=DeploymentDefault(),
             resolver_cache=new_resolver_cache(),
         )
         self.dispatcher = await run_one_tick(
             now=at,
-            sm=sm,
+            sm=self.sessionmaker,
             fire=fire,
             dispatcher=self.dispatcher,
-            **TICK,  # type: ignore[arg-type]
+            **TICK,
         )
+        self.tasks = dict(self.dispatcher._tasks)
         return self.dispatcher
+
+    async def parked(self, reached: asyncio.Event, boundary: str) -> None:
+        task = self.tasks.get(self.routine.id)
+        if task is None:
+            row = await self.row()
+            raise AssertionError(f"{boundary}: no fire dispatched: {routine_state(row)}")
+        try:
+            await wait_parked(reached, task, boundary)
+        except AssertionError as error:
+            row = await self.row()
+            raise AssertionError(f"{error}: {routine_state(row)}") from error
+
+    async def finish(self, *, interrupted: bool) -> None:
+        tasks = list(self.tasks.values())
+        self.tasks.clear()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await drain_outcomes()
+        await drain_ops_events()
+        for task in tasks:
+            if task.cancelled():
+                assert interrupted, "a fire was cancelled during a normal drain"
+            else:
+                task.result()
+        if self.dispatcher is not None:
+            assert not self.dispatcher.in_flight_ids
 
     async def interrupt(self, mode: Mode) -> None:
         assert self.dispatcher is not None and self.sessionmaker is not None
         if mode == "kill":
             self.sessionmaker.dead = True
-            tasks = list(self.dispatcher._tasks.values())  # pyright: ignore[reportPrivateUsage]
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-        else:
-            await self.dispatcher.close()
+        await self.dispatcher.close()
+        await self.finish(interrupted=True)
 
     def restart(self) -> None:
-        """A new scheduler process: new session factory, client, dispatcher and caches."""
+        assert not self.tasks
+        assert self.dispatcher is None or not self.dispatcher.in_flight_ids
         self.sessionmaker = None
         self.dispatcher = None
 
     async def drain(self) -> None:
         if self.dispatcher is not None:
-            await asyncio.wait_for(self.dispatcher.drain(), timeout=30)
+            await self.dispatcher.drain()
+        await self.finish(interrupted=False)
+
+    async def close(self) -> None:
+        try:
+            if self.dispatcher is not None:
+                await self.dispatcher.close()
+            await self.finish(interrupted=True)
+        finally:
+            await self.clients.aclose()
 
     async def row(self) -> RoutineRow:
         sm = KillableSessionmaker(self.engine, expire_on_commit=False)
-        async with sm() as s:
-            row = await get_routine(s, self.routine.id, tenant_id=self.tenant_id)
+        async with sm() as session:
+            row = await get_routine(session, self.routine.id, tenant_id=self.tenant_id)
         assert row is not None
         return row
 
@@ -171,13 +223,17 @@ async def fleet(
             "daimon.adapters.scheduler.main.resolve_environment", side_effect=resolved_env
         ),
     ):
-        yield Fleet(
+        service = Fleet(
             world=world,
             engine=db_committing_engine,
             settings=settings,
             tenant_id=tenant.id,
             routine=routine,
         )
+        try:
+            yield service
+        finally:
+            await service.close()
 
 
 def routine_state(row: RoutineRow) -> dict[str, object]:
@@ -190,15 +246,179 @@ def routine_state(row: RoutineRow) -> dict[str, object]:
     }
 
 
-async def run_to(fleet: Fleet, reached: asyncio.Event, mode: Mode, *, settle_s: float = 0.0):
-    """Tick, wait for the fire to reach the fault, interrupt, and read what it left."""
-    await fleet.tick(NOW)
+@dataclass
+class FailureWrite:
+    deadlines: list[float] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    checkout_started: asyncio.Event = field(default_factory=asyncio.Event)
+    updating: asyncio.Event = field(default_factory=asyncio.Event)
+    failed: asyncio.Event = field(default_factory=asyncio.Event)
+    owner: asyncio.Task[Any] | None = None
+    timer: asyncio.Timeout | None = None
+    pid: int | None = None
+    acquired: bool = False
+    committed: bool = False
+    rolled_back: bool = False
+    notices: int = 0
+
+    def expire(self) -> None:
+        assert self.timer is not None
+        assert not self.timer.expired()
+        self.timer.reschedule(asyncio.get_running_loop().time() - 1)
+
+
+@asynccontextmanager
+async def real_deadline(delay):
+    async with asyncio.timeout(delay) as timer:
+        yield timer
+
+
+@asynccontextmanager
+async def held_deadline(delay):
+    async with asyncio.timeout(delay) as timer:
+        timer.reschedule(None)
+        yield timer
+
+
+@asynccontextmanager
+async def failure_write(fleet: Fleet, timer_factory=real_deadline):
+    write = FailureWrite()
+    original_fail = RoutineFireStore.fail
+    original_tell = RoutineFireStore.tell_owner
+
+    @asynccontextmanager
+    async def deadline(delay):
+        write.deadlines.append(delay)
+        write.owner = asyncio.current_task()
+        try:
+            async with timer_factory(delay) as timer:
+                write.timer = timer
+                yield timer
+        except Exception as error:
+            write.errors.append(type(error).__name__)
+            write.failed.set()
+            raise
+        finally:
+            write.owner = None
+
+    def began(session, transaction, connection):
+        write.acquired = True
+        write.pid = connection.connection.driver_connection.get_server_pid()
+
+    def committed(session):
+        write.committed = True
+
+    def rolled_back(session):
+        write.rolled_back = True
+
+    async def fail(store, session, *, error, reason):
+        event.listen(session.sync_session, "after_begin", began, once=True)
+        event.listen(session.sync_session, "after_commit", committed, once=True)
+        event.listen(session.sync_session, "after_rollback", rolled_back, once=True)
+        return await original_fail(store, session, error=error, reason=reason)
+
+    def tell(store, reason, *, channel_told):
+        write.notices += 1
+        original_tell(store, reason, channel_told=channel_told)
+
+    def executing(connection, cursor, statement, parameters, context, many):
+        if asyncio.current_task() is not write.owner:
+            return
+        sql = " ".join(statement.lower().split())
+        if sql.startswith("update routines set") and "last_error" in sql:
+            write.updating.set()
+
+    engine = fleet.engine.sync_engine
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(failure, "asyncio", SimpleNamespace(timeout=deadline))
+        patch.setattr(RoutineFireStore, "fail", fail)
+        patch.setattr(RoutineFireStore, "tell_owner", tell)
+        event.listen(engine, "before_cursor_execute", executing)
+        try:
+            yield write
+        finally:
+            event.remove(engine, "before_cursor_execute", executing)
+
+
+async def until_blocked(engine, holder, writer, shutdown):
+    statement = text("SELECT :holder = ANY(pg_blocking_pids(:writer))")
+    async with engine.connect() as observer:
+        while not shutdown.done():
+            if await observer.scalar(statement, {"holder": holder, "writer": writer}):
+                return
+    await shutdown
+    raise AssertionError(f"writer {writer} never waited for holder {holder}")
+
+
+async def wait_for_failure(write: FailureWrite, shutdown: asyncio.Task[None]) -> None:
+    waiter = asyncio.create_task(write.failed.wait())
     try:
-        await asyncio.wait_for(reached.wait(), timeout=20)
-    except TimeoutError:
-        row = await fleet.row()
-        raise AssertionError(f"the fire never reached the fault: {routine_state(row)}") from None
-    await asyncio.sleep(settle_s)
+        await asyncio.wait((waiter, shutdown), return_when=asyncio.FIRST_COMPLETED)
+        if shutdown.done():
+            shutdown.result()
+        assert write.failed.is_set(), write
+    finally:
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+
+
+async def finish_observer(task: asyncio.Task[None]) -> None:
+    if not task.done():
+        task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
+async def assert_failed_shutdown(fleet, write, logs):
+    assert write.deadlines == [1]
+    assert write.timer is not None and write.timer.expired()
+    assert write.errors == ["TimeoutError"]
+    assert write.notices == 0
+    assert not write.committed
+    failures = [
+        entry
+        for entry in logs
+        if entry["event"] == "record_result(error) failed"
+        and entry["routine_id"] == str(fleet.routine.id)
+    ]
+    assert len(failures) == 1
+    assert any(
+        entry["event"] == "routine.fire_failed"
+        and entry.get("reason") == "interrupted"
+        and entry.get("routine_id") == str(fleet.routine.id)
+        for entry in logs
+    )
+
+    row = await fleet.row()
+    assert row.last_fired_at == NOW
+    assert row.last_finished_at is None
+    assert row.last_finished_claim_at is None
+    assert row.last_error is None
+    assert row.last_result_tail is None
+    assert row.delivery_status is None
+    assert row.next_fire_at is not None and row.next_fire_at > NOW
+
+    async with fleet.engine.connect() as connection:
+        count = await connection.scalar(
+            text(
+                "SELECT coalesce(sum(count), 0) FROM ops_events "
+                "WHERE tenant_id = :tenant AND routine_id = :routine "
+                "AND code = 'routine.fire_failed' AND reason = 'interrupted'"
+            ),
+            {"tenant": fleet.tenant_id, "routine": fleet.routine.id},
+        )
+        assert count == 1
+
+    same, after_row, _ = await restart_and_tick_twice(fleet)
+    assert len(same) == 1
+    assert len(fleet.world.accepted_inputs) == 2
+    assert after_row.last_error is None
+    assert after_row.delivery_status == "pending"
+
+
+async def run_to(fleet: Fleet, reached: asyncio.Event, mode: Mode):
+    """Interrupt a live fire at the requested boundary and inspect committed state."""
+    await fleet.tick(NOW)
+    await fleet.parked(reached, "recovery fault")
     await fleet.interrupt(mode)
     return await fleet.row(), await ledger(fleet.engine, fleet.tenant_id)
 
@@ -268,13 +488,34 @@ async def test_r1_before_session_creation(
 @pytest.mark.parametrize("mode", MODES)
 async def test_r2_input_accepted_but_receipt_never_arrives(fleet: Fleet, mode: Mode) -> None:
     fleet.world.send_faults.append("accept_hang")
-    dead_row, dead = await run_to(fleet, fleet.world.reached_send.event, mode)
-    same, after_row, after = await restart_and_tick_twice(fleet)
-    assert same == ["weekly digest"] or len(same) == 1, "only the interrupted fire's own input"
-    assert len(fleet.world.accepted_inputs) == 2, "one per slot: the lost one is never resent"
+    async with failure_write(fleet) as write:
+        await fleet.tick(NOW)
+        await fleet.parked(fleet.world.reached_send.event, "accepted input")
+        assert fleet.world.reached_send.count == 1
+        assert len(fleet.world.accepted_inputs) == 1
+        assert len(fleet.world.model_calls) == 1
+        accepted = list(fleet.world.accepted_inputs)
+        await fleet.interrupt(mode)
+        dead_row = await fleet.row()
+        dead = await ledger(fleet.engine, fleet.tenant_id)
+
     if mode == "cancel":
-        assert dead_row.last_error == "scheduler_shutdown", "a started run is a failure"
-        assert dead_row.delivery_status is None, "its owner is told, its room is not"
+        assert write.deadlines == [1], write
+        assert write.acquired and write.committed, write
+        assert not write.errors, write
+        assert dead_row.last_error == "scheduler_shutdown", write
+        assert dead_row.last_finished_claim_at == dead_row.last_fired_at == NOW
+        assert dead_row.last_finished_at is not None
+        assert dead_row.last_result_tail is None
+        assert dead_row.delivery_status is None
+
+    same, after_row, after = await restart_and_tick_twice(fleet)
+    assert same == [text_ for _, text_ in accepted]
+    assert fleet.world.accepted_inputs[:1] == accepted
+    assert len(fleet.world.accepted_inputs) == 2
+    assert len(fleet.world.model_calls) == 2
+    assert after_row.last_error is None
+    assert after_row.delivery_status == "pending"
     record(
         "routine",
         "R2 input accepted, receipt lost",
@@ -283,12 +524,112 @@ async def test_r2_input_accepted_but_receipt_never_arrives(fleet: Fleet, mode: M
     )
 
 
+async def test_shutdown_expiring_during_checkout_leaves_no_false_completion(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.world.send_faults.append("accept_hang")
+    await fleet.tick(NOW)
+    await fleet.parked(fleet.world.reached_send.event, "accepted input")
+    assert len(fleet.world.accepted_inputs) == 1
+
+    async with failure_write(fleet, held_deadline) as write:
+        pool = fleet.engine.sync_engine.pool
+        connect = pool.connect
+
+        async def hold_checkout():
+            write.checkout_started.set()
+            await asyncio.Event().wait()
+
+        def checkout():
+            if asyncio.current_task() is write.owner:
+                await_only(hold_checkout())
+                raise AssertionError("the checkout unexpectedly resumed")
+            return connect()
+
+        with monkeypatch.context() as patch, capture_logs() as logs:
+            patch.setattr(pool, "connect", checkout)
+            shutdown = asyncio.create_task(fleet.interrupt("cancel"))
+            try:
+                await wait_parked(write.checkout_started, shutdown, "failure checkout")
+                assert not write.acquired
+                write.expire()
+                await shutdown
+            finally:
+                await finish_observer(shutdown)
+
+        assert not write.acquired
+        assert not write.committed
+        await assert_failed_shutdown(fleet, write, logs)
+
+
+async def test_shutdown_expiring_behind_the_routine_lock_rolls_back(
+    fleet: Fleet,
+) -> None:
+    fleet.world.send_faults.append("accept_hang")
+    await fleet.tick(NOW)
+    await fleet.parked(fleet.world.reached_send.event, "accepted input")
+    assert len(fleet.world.accepted_inputs) == 1
+
+    async with failure_write(fleet, held_deadline) as write:
+        async with fleet.engine.connect() as blocker:
+            transaction = await blocker.begin()
+            shutdown = None
+            try:
+                holder = await blocker.scalar(text("SELECT pg_backend_pid()"))
+                locked = await blocker.scalar(
+                    text(
+                        "SELECT id FROM routines "
+                        "WHERE tenant_id = :tenant AND id = :routine FOR UPDATE"
+                    ),
+                    {"tenant": fleet.tenant_id, "routine": fleet.routine.id},
+                )
+                assert locked == fleet.routine.id
+                with capture_logs() as logs:
+                    shutdown = asyncio.create_task(fleet.interrupt("cancel"))
+                    await wait_parked(write.updating, shutdown, "failure UPDATE")
+                    assert write.pid is not None and write.pid != holder
+                    await until_blocked(fleet.engine, holder, write.pid, shutdown)
+                    write.expire()
+                    await wait_for_failure(write, shutdown)
+                    await transaction.rollback()
+                    await shutdown
+            finally:
+                if transaction.is_active:
+                    await transaction.rollback()
+                if shutdown is not None:
+                    await finish_observer(shutdown)
+
+        assert write.acquired
+        assert write.rolled_back
+        assert not write.committed
+        await assert_failed_shutdown(fleet, write, logs)
+
+
 @pytest.mark.parametrize("mode", MODES)
 async def test_r3_interrupted_while_waiting_out_a_retryable_refusal(
-    fleet: Fleet, mode: Mode
+    fleet: Fleet, mode: Mode, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    waiting = asyncio.Event()
+    delays = []
+
+    async def parked_retry(self, delay, *, honour_cancel):
+        assert fleet.world.reached_refusal.count == 1
+        assert honour_cancel
+        assert not fleet.world.accepted_inputs
+        delays.append(delay)
+        waiting.set()
+        await asyncio.Event().wait()
+        raise AssertionError("an interrupted retry cannot resume")
+
     fleet.world.send_faults.append("refuse_429")
-    dead_row, dead = await run_to(fleet, fleet.world.reached_refusal.event, mode, settle_s=0.4)
+    with monkeypatch.context() as patch:
+        patch.setattr(TurnPersistence, "_wait_to_retry", parked_retry)
+        dead_row, dead = await run_to(fleet, waiting, mode)
+
+    assert len(delays) == 1
+    assert delays[0] >= 0
+    assert fleet.world.posts("/events") == 1
+    assert fleet.world.model_calls == []
     same, after_row, after = await restart_and_tick_twice(fleet)
     assert same == [], "a refused input never ran"
     assert len(fleet.world.accepted_inputs) == 1
@@ -413,6 +754,7 @@ async def test_r5c_died_mid_delivery_is_skipped_not_reposted(fleet: Fleet, mode:
 
 async def test_r2x_connection_drop_after_acceptance_no_restart(fleet: Fleet) -> None:
     fleet.world.send_faults.append("accept_drop")
+    fleet.world.quiet_close_s = 0.0
     await fleet.tick(NOW)
     await fleet.drain()
     row = await fleet.row()
