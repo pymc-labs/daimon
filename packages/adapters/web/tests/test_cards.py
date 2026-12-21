@@ -292,13 +292,6 @@ async def test_web_authorized_save_is_owned_before_the_existing_edit(
                 granted_by_account_id=None,
             )
 
-    async def revoke():
-        person = people[0]
-        async with db_session_factory.begin() as db:
-            assert await web_roles.delete_workspace_role(
-                db, tenant_id=person.tenant_id, account_id=person.account_id
-            )
-
     def register(operation):
         task = rules.start_rule_save(operation)
         tasks.append(task)
@@ -363,6 +356,11 @@ async def test_web_authorized_save_is_owned_before_the_existing_edit(
         reference = references[0]
         clicker = str(people[0].id)
         url = f"{path}/cards/{card['id']}"
+
+        async def revoke() -> None:
+            changed = await client.patch(f"/api/admin/people/{clicker}", json={"role": "member"})
+            changed.raise_for_status()
+            assert changed.json()["role"] == "member"
 
         async def persisted():
             detail = await client.get(path)
