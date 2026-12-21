@@ -83,9 +83,14 @@ class Harness:
         released = asyncio.create_task(self.release.wait())
         waiting = (cancelled, released)
         self.waiters.update(waiting)
-        self.boundary(request.operation_key).set()
         try:
-            await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+            reached = self.boundary(request.operation_key)
+            reached.set()
+            assert reached.is_set(), f"turn {request.operation_key} did not announce readiness"
+            done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                assert not task.cancelled(), "a provider waiter was unexpectedly cancelled"
+                assert task.result(), "a provider waiter returned without its signal"
         finally:
             for task in waiting:
                 task.cancel()
@@ -150,12 +155,15 @@ class ChatWork:
 
     def __init__(self, world):
         self.world = world
-        self.processes = []
-        self.harnesses = []
+        self.harnesses = {}
         self.runners = []
         self.beats = []
+        self.checked = set()
+        self.errors = []
+        self.joining = set()
         self.tick = asyncio.Queue()
         self.sleeping = asyncio.Event()
+        self.next_sleep = None
         self.heartbeat_count = 0
 
     def __getattr__(self, name):
@@ -172,61 +180,149 @@ class ChatWork:
     async def sleep(self, delay):
         assert delay == chats.HEARTBEAT_S
         self.heartbeat_count += 1
-        self.sleeping.set()
+        if self.next_sleep is None:
+            self.sleeping.set()
+            assert self.sleeping.is_set(), "heartbeat did not announce its first sleep"
+        else:
+            assert asyncio.current_task() is self.beats[0]
+            self.next_sleep.set_result(None)
+            assert self.next_sleep.done(), "heartbeat did not announce its next sleep"
         await self.tick.get()
 
     def process(self, harness):
-        process = AgentChats(self.world.deps, drive=harness, clock=lambda: NOW)
-        self.processes.append(process)
-        self.harnesses.append(harness)
+        async def drive(deps, request):
+            try:
+                owner = asyncio.current_task()
+                ids = [key for key, task in process._tasks.items() if task is owner]
+                assert len(ids) == 1, "the provider must belong to one chat runner"
+                expected = process._runners[ids[0]].turn_id
+                assert request.operation_key == expected, "the runner opened the wrong turn"
+                assert process not in self.joining or harness.release.is_set(), (
+                    "a new provider turn parked during a join"
+                )
+                return await harness(deps, request)
+            except Exception as error:
+                # The product translates provider exceptions into conversation errors.
+                self.errors.append(error)
+                raise
+
+        process = AgentChats(self.world.deps, drive=drive, clock=lambda: NOW)
+        self.harnesses[process] = harness
         return process
 
-    async def ready(self, process, harness, row):
+    def check(self):
+        errors, self.errors = self.errors, []
+        for task in (*self.runners, *self.beats):
+            if not task.done() or task in self.checked:
+                continue
+            self.checked.add(task)
+            if task.cancelled():
+                if task in self.runners:
+                    errors.append(AssertionError("a chat runner was unexpectedly cancelled"))
+            elif (error := task.exception()) is not None:
+                errors.append(error)
+            elif task in self.beats:
+                errors.append(AssertionError("a heartbeat returned unexpectedly"))
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise BaseExceptionGroup("chat background work failed", errors)
+
+    def runner(self, process, row):
+        self.check()
         assert row.turn_id is not None
         task = process._tasks.get(row.id)
-        if task is None:
-            for runner in self.runners:
-                if runner.done() and not runner.cancelled():
-                    runner.result()
-            raise AssertionError(f"turn {row.turn_id} ended before readiness")
-        await wait_parked(
-            harness.boundary(row.turn_id),
-            task,
-            f"conversation {row.id}, turn {row.turn_id}",
-        )
+        assert task is not None, f"turn {row.turn_id} ended before readiness"
+        assert process._runners[row.id].turn_id == row.turn_id, "the active turn changed"
+        return task
+
+    async def ready(self, process, harness, row):
+        task = self.runner(process, row)
+        assert self.harnesses[process] is harness
+        try:
+            await wait_parked(
+                harness.boundary(row.turn_id),
+                task,
+                f"conversation {row.id}, turn {row.turn_id}",
+            )
+        finally:
+            self.check()
         requests = [r for r in harness.requests if r.operation_key == row.turn_id]
         assert len(requests) == 1
         assert not requests[0].cancel.is_set()
         assert not harness.release.is_set()
 
+    async def advance_stop(self, request):
+        """Observe one attempt, including a retry caught inside the product."""
+        (beat,) = self.beats
+        (runner,) = self.runners
+        sessions = self.world.deps.sessionmaker
+        begin = sessions.begin
+
+        @asynccontextmanager
+        async def observed_transaction():
+            try:
+                async with begin() as db:
+                    yield db
+            except Exception as error:
+                if asyncio.current_task() is beat:
+                    self.errors.append(error)
+                raise
+
+        reached = asyncio.get_running_loop().create_future()
+        self.next_sleep = reached
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(sessions, "begin", observed_transaction)
+                self.tick.put_nowait(None)
+                await asyncio.wait((reached, beat, runner), return_when=asyncio.FIRST_COMPLETED)
+            self.check()
+            assert reached.done(), "heartbeat ended before completing the released attempt"
+            assert self.heartbeat_count == 2, "one release must advance exactly one heartbeat"
+            assert request.cancel.is_set(), "heartbeat retried without observing the stop"
+        finally:
+            self.next_sleep = None
+            reached.cancel()
+
     async def join(self, process):
-        await process.wait()
-        assert not process._tasks
-        for task in self.runners:
-            if task.done():
-                assert not task.cancelled(), "a chat runner was unexpectedly cancelled"
-                task.result()
+        self.check()
+        harness = self.harnesses[process]
+        tasks = tuple(process._tasks.values())
+        assert harness.release.is_set() or all(
+            runner.cancel.is_set() for runner in process._runners.values()
+        ), "joining a provider that has neither been released nor cancelled"
+        self.joining.add(process)
+        try:
+            if tasks:
+                await asyncio.wait(tasks)
+            self.check()
+            assert not process._tasks, "a completed runner stayed registered"
+            assert not process._runners, "a completed turn stayed registered"
+        finally:
+            self.joining.remove(process)
 
     async def close(self):
-        for harness in self.harnesses:
+        for harness in self.harnesses.values():
             harness.release.set()
-        await asyncio.gather(*(process.wait() for process in reversed(self.processes)))
-        results = await asyncio.gather(*self.runners, return_exceptions=True)
+
+        # A task cancelled before its first instruction cannot unregister itself.
+        # Join the retained tasks even when the product registry is wrong.
+        await asyncio.gather(*self.runners, return_exceptions=True)
         for beat in self.beats:
             if not beat.done():
                 beat.cancel()
-        beat_results = await asyncio.gather(*self.beats, return_exceptions=True)
-        for harness in self.harnesses:
-            assert not harness.waiters
-        for process in self.processes:
-            assert not process._tasks
-            assert not process._runners
-        for result in results:
-            if isinstance(result, BaseException):
-                raise result
-        for result in beat_results:
-            if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
-                raise result
+        await asyncio.gather(*self.beats, return_exceptions=True)
+
+        waiters = {task for harness in self.harnesses.values() for task in harness.waiters}
+        for task in waiters:
+            task.cancel()
+        await asyncio.gather(*waiters, return_exceptions=True)
+
+        self.check()
+        assert not waiters, "a provider returned without joining its waiters"
+        for process in self.harnesses:
+            assert not process._tasks, "a chat task stayed registered after cleanup"
+            assert not process._runners, "a chat runner stayed registered after cleanup"
 
 
 @asynccontextmanager
@@ -239,7 +335,12 @@ async def owned_chats(world, engine, monkeypatch):
         try:
             yield work
         finally:
-            await work.close()
+            cleanup = asyncio.create_task(work.close())
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                await cleanup
+                raise
 
 
 @pytest_asyncio.fixture
@@ -261,16 +362,64 @@ async def test_a_failed_assertion_releases_every_chat_runner(
             ]
             for row in rows:
                 await work.ready(gone, stopped, row)
-            assert len(stopped.waiters) == 6
+            waiters = tuple(stopped.waiters)
+            assert len(waiters) == 6
+            assert len(work.runners) == 3
+            assert len(work.beats) == 3
+            assert all(not task.done() for task in (*waiters, *work.runners, *work.beats))
             raise AssertionError("deliberate failure")
 
     assert stopped.release.is_set()
     assert not stopped.waiters
+    assert all(task.done() for task in waiters)
     assert len(work.runners) == 3
     assert all(task.done() for task in work.runners)
+    assert len(work.beats) == 3
     assert all(task.done() for task in work.beats)
     assert not gone._tasks
     assert not gone._runners
+
+
+async def test_a_cancelled_harness_joins_its_waiters():
+    harness = Harness()
+    waiters = ()
+    finished_at_return = []
+
+    async def on_session(session_id):
+        assert session_id == "session-1"
+
+    request = SimpleNamespace(
+        caller=SimpleNamespace(external_user_id="ann"),
+        operation_key="cancelled-turn",
+        cancel=asyncio.Event(),
+        on_session=on_session,
+    )
+
+    async def drive():
+        steering.begin()
+        try:
+            await harness(cast(TurnDeps, None), cast(DriveRequest, request))
+        finally:
+            finished_at_return.extend(task.done() for task in waiters)
+
+    owner = asyncio.create_task(drive())
+    try:
+        await wait_parked(harness.boundary(request.operation_key), owner, "provider waiters")
+        waiters = tuple(harness.waiters)
+        assert len(waiters) == 2
+        assert all(not task.done() for task in waiters)
+        owner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+        assert finished_at_return == [True, True]
+        assert not harness.waiters
+    finally:
+        harness.release.set()
+        owner.cancel()
+        await asyncio.gather(owner, return_exceptions=True)
+        for task in waiters:
+            task.cancel()
+        await asyncio.gather(*waiters, return_exceptions=True)
 
 
 async def test_a_conversation_runs_its_turns_on_one_session_and_keeps_their_cost(world) -> None:
@@ -420,7 +569,7 @@ async def test_each_message_is_admitted_with_its_own_senders_role(
     assert [r.caller.role_ids for r in harness.requests] == [("R1",), ("R1",)]
 
 
-async def test_a_stop_reaches_the_turn_from_another_process(world, turns) -> None:
+async def stop_from_another_process(world, turns):
     harness = Harness()
     running = turns.process(harness)
     row = await running.start(world.caller, agent_name="helper", message="long")
@@ -432,7 +581,7 @@ async def test_a_stop_reaches_the_turn_from_another_process(world, turns) -> Non
     assert await elsewhere.cancel(row.tenant_id, row.id), "a running turn is asked to stop"
     request = harness.requests[0]
     assert not request.cancel.is_set(), "the other process cannot set a local event"
-    turns.tick.put_nowait(None)
+    await turns.advance_stop(request)
     await turns.join(running)
     assert request.cancel.is_set()
     assert turns.heartbeat_count == 2
@@ -440,6 +589,49 @@ async def test_a_stop_reaches_the_turn_from_another_process(world, turns) -> Non
     done = await running.get(row.tenant_id, row.id)
     assert done is not None and (done.status, done.error) == ("idle", None)
     assert not await elsewhere.cancel(row.tenant_id, row.id), "nothing runs any more"
+
+
+async def test_a_stop_reaches_the_turn_from_another_process(world, turns) -> None:
+    await stop_from_another_process(world, turns)
+
+
+async def test_a_failed_heartbeat_reports_the_error_before_joining(
+    world, db_committing_engine, monkeypatch
+):
+    heartbeat = conversations.heartbeat
+    failure = TimeoutError("released heartbeat failed")
+    attempts = 0
+
+    async def fail_once(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise failure
+        return await heartbeat(*args, **kwargs)
+
+    async def unexpected_join(process):
+        pytest.fail("joined the runner before observing the failed heartbeat")
+
+    async with owned_chats(world, db_committing_engine, monkeypatch) as work:
+        monkeypatch.setattr(conversations, "heartbeat", fail_once)
+        monkeypatch.setattr(work, "join", unexpected_join)
+        with pytest.raises(TimeoutError, match="released heartbeat failed") as raised:
+            await stop_from_another_process(world, work)
+        assert raised.value is failure
+        assert attempts == 1
+        assert work.heartbeat_count == 2
+        (harness,) = set(work.harnesses.values())
+        (request,) = harness.requests
+        assert not request.cancel.is_set()
+        assert not harness.release.is_set()
+        waiters = tuple(harness.waiters)
+        assert len(waiters) == 2
+
+    assert harness.release.is_set()
+    assert all(task.done() for task in waiters)
+    assert len(work.runners) == len(work.beats) == 1
+    assert all(task.done() for task in (*work.runners, *work.beats))
+    assert all(not process._tasks and not process._runners for process in work.harnesses)
 
 
 @pytest.mark.parametrize(
@@ -686,12 +878,45 @@ async def test_a_stale_turn_and_its_follow_up_go_on_with_no_reader(world, turns)
 async def test_a_stale_turn_of_an_archived_or_stopped_conversation_is_ended_not_re_run(
     world, turns, order
 ) -> None:
-    stopped = Harness()
+    entered = {message: asyncio.Event() for message in "bc"}
+    resume = asyncio.Event()
+
+    class HeldSessions(Harness):
+        async def __call__(self, deps, request):
+            async def on_session(session_id):
+                await request.on_session(session_id)
+                if request.message in entered:
+                    reached = entered[request.message]
+                    reached.set()
+                    assert reached.is_set(), "a held session did not announce its arrival"
+                    await resume.wait()
+
+            return await super().__call__(deps, replace(request, on_session=on_session))
+
+    stopped = HeldSessions()
     gone = turns.process(stopped)
-    rows = [await gone.start(world.caller, agent_name="helper", message=m) for m in "abc"]
-    for row in rows:
+    try:
+        rows = [await gone.start(world.caller, agent_name="helper", message=m) for m in "abc"]
+        await turns.ready(gone, stopped, rows[0])
+        for message, row in zip("bc", rows[1:], strict=True):
+            assert row.message == message
+            await wait_parked(
+                entered[message],
+                turns.runner(gone, row),
+                f"{message} inside on_session",
+            )
+        for message, row in zip("bc", rows[1:], strict=True):
+            assert row.turn_id is not None
+            assert not stopped.boundary(row.turn_id).is_set(), (
+                f"{message} cannot be ready before on_session completes"
+            )
+    finally:
+        resume.set()
+
+    for row in rows[1:]:
         await turns.ready(gone, stopped, row)
     assert len(stopped.requests) == 3
+    assert len(gone._tasks) == 3
     assert all(not task.done() for task in gone._tasks.values())
 
     sessions = world.deps.sessionmaker
@@ -739,7 +964,7 @@ async def test_a_stale_turn_of_an_archived_or_stopped_conversation_is_ended_not_
     assert [r.message for r in harness.requests] == ["queued"]
 
 
-async def test_a_finished_stale_turn_survives_another_transactions_rollback(world, turns):
+async def stopped_stale_turn(world, turns):
     stopped = Harness()
     gone = turns.process(stopped)
     row = await gone.start(world.caller, agent_name="helper", message="stop")
@@ -748,26 +973,98 @@ async def test_a_finished_stale_turn_survives_another_transactions_rollback(worl
     key = {"tenant_id": row.tenant_id, "conversation_id": row.id}
     stale = NOW - timedelta(minutes=5)
     async with world.deps.sessionmaker.begin() as db:
-        await conversations.request_cancel(db, **key, now=stale)
-        await conversations.heartbeat(db, **key, turn_id=row.turn_id, now=stale)
+        changed = await conversations.request_cancel(db, **key, now=stale)
+        assert changed is not None and changed.cancel_requested
+        marked = await conversations.heartbeat(db, **key, turn_id=row.turn_id, now=stale)
+        assert marked is not None and marked.runner_seen_at == stale
 
     answering = Harness()
     answering.release.set()
     reader = turns.process(answering)
     before = await reader.get(row.tenant_id, row.id)
     assert before is not None and before.status == "running"
+    assert before.turn_id == row.turn_id and before.cancel_requested
+    return stopped, gone, answering, reader, before
+
+
+async def test_a_finished_stale_turn_survives_another_transactions_rollback(world, turns):
+    _, _, answering, reader, before = await stopped_stale_turn(world, turns)
 
     async with world.deps.sessionmaker() as other:
         await other.scalar(text("SELECT pg_backend_pid()"))
         claim = asyncio.create_task(reader.reattach(before))
         assert await claim
-        await reader.wait()
+        await turns.join(reader)
         await other.rollback()
 
-    done = await reader.get(row.tenant_id, row.id)
+    done = await reader.get(before.tenant_id, before.id)
     assert done is not None
     assert (done.status, done.error) == ("idle", None)
     assert answering.requests == []
+
+
+async def test_an_obsolete_runner_cannot_finish_or_price_a_newer_turn(world, turns):
+    stopped, gone, answering, reader, before = await stopped_stale_turn(world, turns)
+    assert await reader.reattach(before)
+    await turns.join(reader)
+    assert answering.requests == []
+
+    idle = await reader.get(before.tenant_id, before.id)
+    assert idle is not None and (idle.status, idle.error) == ("idle", None)
+    assert idle.turn_id == before.turn_id
+    assert [(turn.turn_id, turn.usd) for turn in idle.turn_costs] == [(before.turn_id, None)]
+
+    active = Harness()
+    newer = turns.process(active)
+    current = await newer.continue_(
+        before.tenant_id, before.id, account_id=world.account.id, message="newer"
+    )
+    await turns.ready(newer, active, current)
+    assert current.turn_id is not None and current.turn_id != before.turn_id
+    measured = Decimal("4.25")
+    async with world.deps.sessionmaker.begin() as db:
+        assert await conversations.note_request_cost(
+            db,
+            tenant_id=before.tenant_id,
+            session_id="session-1",
+            turn_id="newer-provider-turn",
+            request_id="measured-request",
+            cost=conversations.RequestCost(usd=measured, estimated=False, revision=1),
+            measured=True,
+            running=True,
+        )
+
+    priced = await reader.get(before.tenant_id, before.id)
+    assert priced is not None and priced.status == "running"
+    assert priced.turn_id == current.turn_id
+    assert [(turn.turn_id, turn.usd) for turn in priced.turn_costs] == [
+        (before.turn_id, None),
+        (current.turn_id, measured),
+    ]
+    assert not priced.cost_estimated
+
+    stopped.release.set()
+    await turns.join(gone)
+    final = await reader.get(before.tenant_id, before.id)
+    assert final is not None
+    assert (final.status, final.turn_id) == ("running", current.turn_id)
+    assert final.turn_costs == priced.turn_costs, "the obsolete turn must not add its own debit"
+    assert final.cost_usd == priced.cost_usd
+    assert not final.cost_estimated
+    assert not active.release.is_set()
+    assert [request.message for request in active.requests] == ["newer"]
+    assert answering.requests == []
+
+    active.release.set()
+    await turns.join(newer)
+    finished = await reader.get(before.tenant_id, before.id)
+    assert finished is not None
+    assert (finished.status, finished.turn_id, finished.cost_usd) == (
+        "idle",
+        current.turn_id,
+        measured,
+    )
+    assert finished.turn_costs == priced.turn_costs
 
 
 async def test_an_admission_error_that_is_no_refusal_ends_the_follow_up_with_a_plain_error(
