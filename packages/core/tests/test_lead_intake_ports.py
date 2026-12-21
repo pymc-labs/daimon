@@ -951,3 +951,71 @@ async def test_the_ports_send_gmail_nothing_but_lead_intakes_own_requests() -> N
         with pytest.raises(ValueError, match="provider_not_allowed"):
             await ports.request("gmail", "GET", "settings/filters")  # pyright: ignore[reportArgumentType]
     assert replay.sent == []
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "params", "payload"),
+    [
+        ("GET", "settings/filters", {}, None),
+        ("GET", "messages/m1/attachments/a1", {}, None),
+        ("DELETE", f"messages/{_MESSAGE}", {}, None),
+        ("POST", f"messages/{_MESSAGE}/trash", {}, None),
+        ("POST", "messages/send", {}, {"raw": "x"}),
+        ("POST", f"messages/{_MESSAGE}/modify", {}, {"addLabelIds": ["TRASH"]}),
+        ("POST", f"messages/{_MESSAGE}/modify", {}, {"removeLabelIds": ["INBOX"]}),
+        ("GET", f"messages/{_MESSAGE}", {"format": "full"}, None),
+        ("GET", f"messages/{_MESSAGE}", {"format": "raw", "fields": "raw"}, None),
+        ("GET", "messages", {"q": "from:anyone@example.test"}, None),
+        (
+            "GET",
+            "messages",
+            {"q": "in:anywhere after:1 before:2", "includeSpamTrash": "true", "maxResults": "500"},
+            None,
+        ),
+        ("GET", "profile", {"fields": "emailAddress"}, None),
+        ("GET", "../gmail/v1/users/someone@example.test/profile", {}, None),
+    ],
+)
+async def test_the_mailbox_builds_no_gmail_request_but_lead_intakes_own(
+    method: str, path: str, params: dict[str, str], payload: dict[str, Any] | None
+) -> None:
+    """The one way a request reaches Gmail with the credential (`_GmailRequest`) is refused for
+    anything but the profile, a bounded listing, one message raw or minimal, and the removal
+    of exactly `INBOX` and `UNREAD`: refused as it is built, so nothing is sent."""
+    from daimon.core import lead_intake_ports
+
+    make: Any = lead_intake_ports._GmailRequest  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(ValueError, match="gmail_request_not_allowed"):
+        make(method, path, params, payload)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"id": "another0message", "threadId": _MESSAGE, "labelIds": ["INBOX"]},
+        {"id": _MESSAGE, "threadId": _MESSAGE, "labelIds": "INBOX"},
+        {"id": _MESSAGE, "threadId": _MESSAGE, "labelIds": [7]},
+    ],
+    ids=["another-message", "labels-not-a-list", "label-not-a-name"],
+)
+async def test_a_labels_answer_that_is_not_the_message_s_records_nothing(
+    answer: dict[str, Any],
+) -> None:
+    """Recovery never takes an answer for another message, or labels it cannot read, as the
+    mail already archived: it goes to review, and nothing is marked read or archived."""
+    replay = MailboxReplay()
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("format") == "minimal":
+            replay.sent.append((request.method, "minimal", {}, None))
+            return httpx.Response(200, json=answer)
+        return replay.handle(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        ports = HttpIntakePorts(
+            client, gmail_token="synthetic", hubspot_token="synthetic", discord_token="synthetic"
+        )
+        archive = EffectRequest(step="archive", key="k", payload={"message": _MESSAGE})
+        with pytest.raises(ReviewRequired, match="message_mismatch"):
+            await ports.recover(config(), archive)
+    assert [method for method, *_ in replay.sent] == ["GET", "GET"], "no change was asked"

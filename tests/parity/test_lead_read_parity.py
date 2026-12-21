@@ -778,14 +778,13 @@ async def test_a_submit_through_mcp_cannot_fail_on_its_shape_and_a_refusal_is_re
     assert health["status_counts"].get("rejected") == 1  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
 
 
-async def test_a_submit_through_mcp_reaches_gmail_only_through_lead_intakes_own_requests(
+async def test_a_submit_in_lead_intakes_own_chat_reaches_gmail_only_through_its_own_requests(
     sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The registered tool with the real ports: a mail that is not a lead is read whole once,
+    """The registered tool, as a member submits a mail in lead intake's own chat today, with
+    the real ports as far as Gmail's own edge: a mail that is not a lead is read whole once,
     then marked read and archived, and Gmail is asked nothing else."""
     import base64
-
-    from daimon.adapters.mcp.tools import lead_intake as tools
 
     world = await _world(sessions)
     config, _ = await world.store.configuration()
@@ -797,8 +796,10 @@ async def test_a_submit_through_mcp_reaches_gmail_only_through_lead_intakes_own_
     mail = "From: Pat <pat@vendor.example>\nTo: intake@example.test\n\nA link-building offer"
     sent: list[tuple[str, str, dict[str, str], object]] = []
 
-    def gmail(request: httpx.Request) -> httpx.Response:
-        assert request.url.host == "gmail.googleapis.com", "only Gmail is asked"
+    async def gmail(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        """Gmail's own edge: every request any client of the process sends out."""
+        await request.aread()
+        assert request.url.host == "gmail.googleapis.com", f"only Gmail is asked: {request.url}"
         path = request.url.path.removeprefix("/gmail/v1/users/me/")
         body = json.loads(request.content) if request.content else None
         sent.append((request.method, path, dict(request.url.params), body))
@@ -814,12 +815,9 @@ async def test_a_submit_through_mcp_reaches_gmail_only_through_lead_intakes_own_
             },
             f"messages/{message_id}/modify": {"id": message_id, "labelIds": []},
         }
-        return httpx.Response(200, json=answers[path])
+        return httpx.Response(200, json=answers[path], request=request)
 
-    def real_ports(_client: httpx.AsyncClient, **kwargs: Any) -> HttpIntakePorts:
-        return HttpIntakePorts(httpx.AsyncClient(transport=httpx.MockTransport(gmail)), **kwargs)
-
-    monkeypatch.setattr(tools, "HttpIntakePorts", real_ports)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", gmail)
     refused, text = await world.mcp(
         BOTH,
         "lead_intake_submit",

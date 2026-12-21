@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 from cryptography.fernet import Fernet
-from daimon.core._models import AgentGoogleBinding
+from daimon.core._models import AgentGoogleBinding, LeadIntakeConfig
 from daimon.core.broker import dispatch_mint_token
 from daimon.core.broker.errors import NoBindingError, ProviderConfigError
 from daimon.core.broker.providers import TokenProvider
@@ -348,3 +348,103 @@ async def test_an_agent_bound_to_a_mailbox_lead_intake_reads_gets_no_google_toke
             sessionmaker=db_session_factory,
             settings=gcloud_settings,
         )
+
+
+def _user_sign_in(settings: Settings, email: str) -> None:
+    """The deployment's own Google sign-in, named for `email` (made-up values)."""
+    settings.credentials.google_user_email = email
+    settings.credentials.google_user_json = SecretStr(
+        json.dumps(
+            {
+                "type": "authorized_user",
+                "client_id": "c",
+                "client_secret": "s",
+                "refresh_token": "r",
+            }
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["service_account", "user_sign_in"])
+@pytest.mark.parametrize(
+    "setting",
+    [{"gmail_mailbox": 7}, ["mailbox@example.test"], {"gmail_mailbox": "   ", "recipients": []}],
+    ids=["mailbox-not-text", "a-list", "blank-mailbox"],
+)
+async def test_an_unreadable_lead_intake_setting_mints_no_google_token(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    gcloud_settings: Settings,
+    route: str,
+    setting: object,
+) -> None:
+    """Whatever address the agent is bound to: no credential is opened, Google is never
+    asked."""
+    agent_id = uuid.uuid4()
+    await _insert_google_binding(db_session, agent_id=agent_id, email="person@example.test")
+    tenant = await make_tenant(db_session)
+    db_session.add(
+        LeadIntakeConfig(tenant_id=tenant.id, config=setting, encrypted_credentials=b"x")
+    )
+    await db_session.flush()
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("a Google credential was used")
+
+    monkeypatch.setattr("google.oauth2.service_account.Credentials.refresh", forbidden)
+    monkeypatch.setattr("google.oauth2.credentials.Credentials.refresh", forbidden)
+    if route == "user_sign_in":
+        _user_sign_in(gcloud_settings, "person@example.test")
+    with pytest.raises(NoBindingError, match="lead intake's mailboxes could not be read"):
+        await dispatch_mint_token(
+            service="gcloud",
+            account_id=uuid.uuid4(),
+            agent_id=agent_id,
+            sessionmaker=db_session_factory,
+            settings=gcloud_settings,
+        )
+
+
+@pytest.mark.asyncio
+async def test_an_agent_bound_to_another_address_still_gets_its_token(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    gcloud_settings: Settings,
+) -> None:
+    """Lead intake reading its mailbox takes nothing from an agent bound elsewhere."""
+    agent_id = uuid.uuid4()
+    await _insert_google_binding(db_session, agent_id=agent_id, email="person@example.test")
+    tenant = await make_tenant(db_session)
+    store = IntakeStore(
+        db_session_factory, build_multifernet((Fernet.generate_key().decode(),)), tenant.id
+    )
+    await store.configure(
+        IntakeConfig(
+            agent_id=uuid.uuid4(),
+            guild_id="1",
+            channel_id="2",
+            gmail_mailbox="mailbox@example.test",
+            source_connection_id="gmail-1",
+            crm_connection_id="crm-1",
+            portal_id="3",
+            recipients=("intake@example.test",),
+            reconciliation_start=datetime.now(UTC),
+        ),
+        {"hubspot_access_token": "synthetic"},
+    )
+
+    def refreshed(self: Any, _request: Any) -> None:
+        self.token = "fake-access-token"
+
+    monkeypatch.setattr("google.oauth2.service_account.Credentials.refresh", refreshed)
+    token = await dispatch_mint_token(
+        service="gcloud",
+        account_id=uuid.uuid4(),
+        agent_id=agent_id,
+        sessionmaker=db_session_factory,
+        settings=gcloud_settings,
+    )
+    assert token == "fake-access-token"

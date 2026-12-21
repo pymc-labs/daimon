@@ -36,9 +36,15 @@ def mint(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> A
     """Fake only the store boundary; no database or network is used."""
     caplog.set_level(logging.DEBUG)
 
+    class NoLeadIntake:
+        """The store as a deployment without lead intake answers it: no intake setting."""
+
+        async def scalars(self, _statement: object) -> list[object]:
+            return []
+
     @asynccontextmanager
-    async def sessions() -> AsyncIterator[None]:
-        yield None
+    async def sessions() -> AsyncIterator[NoLeadIntake]:
+        yield NoLeadIntake()
 
     async def run(
         settings: Settings,
@@ -58,13 +64,7 @@ def mint(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> A
                 updated_at=datetime.now(UTC),
             )
 
-        async def no_lead_intake(session: object, email: str) -> None:
-            return None
-
         monkeypatch.setattr("daimon.core.broker.providers.gcloud.get_agent_google_binding", binding)
-        monkeypatch.setattr(
-            "daimon.core.broker.providers.gcloud.lead_intake_mailbox_refusal", no_lead_intake
-        )
         return await dispatch_mint_token(
             service="gcloud",
             account_id=uuid.uuid4(),

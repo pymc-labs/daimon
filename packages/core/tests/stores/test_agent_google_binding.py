@@ -212,15 +212,47 @@ async def test_no_agent_is_bound_to_a_mailbox_lead_intake_reads(
     assert other.email == "person@example.test", "any other address still binds"
 
 
+#: Lead intake settings lead intake itself could not load (`IntakeConfig`).
+UNREADABLE: list[object] = [
+    {"gmail_mailbox": 7},
+    [{"gmail_mailbox": "mailbox@example.test"}],
+    "mailbox@example.test",
+]
+
+
+def _whole(**fields: object) -> dict[str, object]:
+    """A lead intake setting as stored, with `fields` in place of its own."""
+    setting = IntakeConfig(
+        agent_id=uuid.uuid4(),
+        guild_id="1",
+        channel_id="2",
+        gmail_mailbox="mailbox@example.test",
+        source_connection_id="gmail-1",
+        crm_connection_id="crm-1",
+        portal_id="3",
+        recipients=("intake@example.test",),
+        reconciliation_start=datetime.now(UTC),
+    ).model_dump(mode="json")
+    return {**setting, **fields}
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        *UNREADABLE,
+        _whole(gmail_mailbox="   "),
+        _whole(recipients="intake@example.test"),
+        _whole(recipients=["intake@example.test", 7]),
+    ],
+    ids=["mailbox-not-text", "a-list", "text", "blank-mailbox", "recipients-text", "recipient-7"],
+)
 async def test_an_unreadable_lead_intake_setting_binds_nothing(
-    db_session_factory: async_sessionmaker[AsyncSession],
+    db_session_factory: async_sessionmaker[AsyncSession], setting: object
 ) -> None:
     async with db_session_factory() as session, session.begin():
         tenant = await make_tenant(session)
         session.add(
-            LeadIntakeConfig(
-                tenant_id=tenant.id, config={"gmail_mailbox": 7}, encrypted_credentials=b"x"
-            )
+            LeadIntakeConfig(tenant_id=tenant.id, config=setting, encrypted_credentials=b"x")
         )
     async with db_session_factory() as session:
         with pytest.raises(StoreError, match="lead intake's mailboxes could not be read"):

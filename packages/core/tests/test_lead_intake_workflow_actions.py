@@ -14,14 +14,18 @@ import httpx
 import pytest
 from cryptography.fernet import Fernet
 from daimon.core import lead_intake_workflow as flow
-from daimon.core._models import LeadMailboxMessageRecord, WorkflowDelivery, WorkflowRun
+from daimon.core._models import (
+    LeadMailboxMessageRecord,
+    LeadMailboxScanRecord,
+    WorkflowDelivery,
+    WorkflowRun,
+)
 from daimon.core.authz import AgentRef
 from daimon.core.config import DiscordSettings
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.lead_intake import IntakeConfig, LeadDraft, LeadSource
 from daimon.core.lead_intake_access import NativeChannel
 from daimon.core.lead_intake_notices import due_lead_notices
-from daimon.core.lead_intake_ports import HttpIntakePorts
 from daimon.core.lead_intake_service import EffectRequest, IntakeService, VerifiedSource
 from daimon.core.membership import Membership
 from daimon.core.stores import identity
@@ -130,7 +134,7 @@ async def _setup(
 
 
 async def _intake(
-    world: World, monkeypatch: pytest.MonkeyPatch, ports: Ports
+    world: World, monkeypatch: pytest.MonkeyPatch, ports: Ports | None
 ) -> tuple[IntakeStore, Any]:
     """Lead intake bound to the world's workflow, its owner's Discord facts all granted."""
     await world.grant_all()  # the admin approves the unattended write at publish
@@ -158,7 +162,8 @@ async def _intake(
         ),
         {"hubspot_access_token": "synthetic"},
     )
-    monkeypatch.setattr(flow, "HttpIntakePorts", lambda *_a, **_k: ports)
+    if ports is not None:  # None: the real ports, as far as the vendors' own edge
+        monkeypatch.setattr(flow, "HttpIntakePorts", lambda *_a, **_k: ports)
     monkeypatch.setattr(flow, "RestNativeLeadPermissions", Native)
     monkeypatch.setattr(flow, "DiscordRestMembershipResolver", Members)
 
@@ -644,16 +649,29 @@ _MAIL_ID = "18c2f0a1b2c3d4e5"
 _NEWSLETTER = "From: News <news@synthetic.example>\nTo: intake@example.test\n\nThis week's news."
 
 
-async def test_scan_decide_and_apply_reach_gmail_only_through_lead_intakes_own_requests(
+async def test_the_published_workflow_reaches_gmail_only_through_lead_intakes_own_requests(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The workflow's steps with the real ports: the mailbox is listed, the one mail is read
-    whole, and a mail that is not a lead is marked read and archived, nothing else."""
-    world, store, run_id, fernet = await _setup(db_session, monkeypatch, Ports())
+    """The published template as the scheduler runs it, with the real ports as far as Gmail's
+    own edge: the mailbox is listed for the scan's exact window, the one mail is read whole to
+    decide it, and a mail that is not a lead is marked read and archived, nothing else."""
+    import yaml
+
+    text = (Path(__file__).resolve().parents[3] / "defaults/workflows/lead_intake.yaml").read_text()
+    spec = yaml.safe_load(text.replace("<AGENT>", "sales").replace("<DECIDE>", "Decide it."))
+    world = await make_world(
+        db_session, spec["nodes"], spec["start"], home="555",
+        spec_fields={"defaults": spec["defaults"]},
+    )  # fmt: skip
+    store, fernet = await _intake(world, monkeypatch, None)
+    config, _ = await store.configuration()
+    await store.configure(config, {"hubspot_access_token": "h", "gmail_access_token": "g"})
     sent: list[tuple[str, str, dict[str, str], object]] = []
 
-    def gmail(request: httpx.Request) -> httpx.Response:
-        assert request.url.host == "gmail.googleapis.com", "only Gmail is asked"
+    async def gmail(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        """Gmail's own edge: every request any client of the process sends out."""
+        await request.aread()
+        assert request.url.host == "gmail.googleapis.com", f"only Gmail is asked: {request.url}"
         path = request.url.path.removeprefix("/gmail/v1/users/me/")
         body = json.loads(request.content) if request.content else None
         sent.append((request.method, path, dict(request.url.params), body))
@@ -670,33 +688,49 @@ async def test_scan_decide_and_apply_reach_gmail_only_through_lead_intakes_own_r
             },
             f"messages/{_MAIL_ID}/modify": {"id": _MAIL_ID, "labelIds": []},
         }
-        return httpx.Response(200, json=answers[path])
+        return httpx.Response(200, json=answers[path], request=request)
 
-    def real_ports(_client: httpx.AsyncClient, **kwargs: Any) -> HttpIntakePorts:
-        return HttpIntakePorts(httpx.AsyncClient(transport=httpx.MockTransport(gmail)), **kwargs)
-
-    monkeypatch.setattr(flow, "HttpIntakePorts", real_ports)
-    await store.configure(
-        (await store.configuration())[0], {"hubspot_access_token": "h", "gmail_access_token": "g"}
-    )
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", gmail)
     handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet, _no_agent)
-    found = await handlers["lead_intake_scan"](_work(world, run_id))
-    assert isinstance(found, dict) and found["caught_up"] is True
-    async with flow.workflow_intake(
-        world.sm, world.settings, fernet, run_id, world.tenant_id, _no_agent
-    ) as (service, _):
-        await service.decide(
-            LeadDraft(message_id=_MAIL_ID, classification="other", reason="a newsletter"), OWNER
-        )
-    assert await handlers["lead_intake_apply"](_work(world, run_id)) == {
-        "attempted": 0,
-        "more": False,
-    }
-    window = sent[1][2].pop("q")
-    assert window.startswith("in:anywhere after:"), "the scan's own window"
+    action = ActionStepExecutor(world.sm, world.settings, _InProcess(handlers), clock=lambda: NOW)
+
+    async def agent(work: runs.StepWork) -> engine.Outcome:
+        """The decide step's agent: the one mail is a newsletter."""
+        item = cast(dict[str, Any], work.step.inputs)["item"]
+        mail = await store.discovered_message(config, item["mail"])
+        async with flow.workflow_intake(
+            world.sm, world.settings, fernet, work.run.id, world.tenant_id, _no_agent
+        ) as (service, _):
+            await service.decide(
+                LeadDraft(message_id=mail, classification="other", reason="a newsletter"), OWNER
+            )
+        return engine.Succeeded(summary="Decided.")
+
+    run_id = (await world.run()).id
+    while ready := [
+        key
+        for key, step in ((await world.steps(run_id)) | (await world.items(run_id))).items()
+        if step.status == "ready"
+    ]:
+        claimed = await world.claim(run_id, ready[0])
+        executors = {"action": action, "agent": agent}
+        await runs.execute(world.sm, world.settings, executors, claimed, clock=lambda: NOW)
+    assert (await world.get(run_id)).status == "succeeded"
+    async with world.sm() as session:
+        [(start, end)] = (
+            await session.execute(
+                select(LeadMailboxScanRecord.window_start, LeadMailboxScanRecord.window_end)
+            )
+        ).all()
+    window = f"in:anywhere after:{int(start.timestamp()) - 1} before:{int(end.timestamp())}"
     assert sent == [
         ("GET", "profile", {}, None),
-        ("GET", "messages", {"includeSpamTrash": "true", "maxResults": "100"}, None),
+        (
+            "GET",
+            "messages",
+            {"q": window, "includeSpamTrash": "true", "maxResults": "100"},
+            None,
+        ),
         ("GET", "profile", {}, None),
         ("GET", f"messages/{_MAIL_ID}", {"format": "raw"}, None),
         ("GET", "profile", {}, None),
