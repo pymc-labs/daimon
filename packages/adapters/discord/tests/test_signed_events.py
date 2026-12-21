@@ -130,7 +130,8 @@ def _connect(monkeypatch, bot):
     monkeypatch.setattr(KeepAliveHandler, "start", lambda self: None)
 
 
-async def test_socket_installation_is_idempotent_and_detects_displacement(monkeypatch):
+@pytest.mark.parametrize("displaced", ["receive", "message", "both"])
+async def test_socket_installation_is_idempotent_and_detects_displacement(monkeypatch, displaced):
     client = discord.Client(intents=discord.Intents.default())
     await client._async_setup_hook()
     _connect(monkeypatch, client)
@@ -140,8 +141,10 @@ async def test_socket_installation_is_idempotent_and_detects_displacement(monkey
     first = await DiscordWebSocket.from_client(client, initial=True)
     client.ws = first
     state_wrapper, receive = state._update_references, first.log_receive
+    processor = first.received_message
     install_signed_observer(client, handle)
     assert state._update_references is state_wrapper and first.log_receive is receive
+    assert first.received_message is processor, "unchanged socket keeps its message wrapper"
     assert signed_hook_current(client, handle) and (handle.issued, handle.lost_through) == (1, 0)
     calls = []
 
@@ -149,14 +152,28 @@ async def test_socket_installation_is_idempotent_and_detects_displacement(monkey
         calls.append(data)
         return receive(data)
 
-    first.log_receive = external_receive
-    assert not signed_hook_current(client, handle), "receive displacement is a numbered loss"
+    async def external_processor(data, /):
+        return await processor(data)
+
+    if displaced in {"receive", "both"}:
+        first.log_receive = external_receive
+    if displaced in {"message", "both"}:
+        first.received_message = external_processor
+    assert not signed_hook_current(client, handle), "either socket displacement records loss"
+    previous_loss = handle.lost_through
     install_signed_observer(client, handle)
     assert signed_hook_current(client, handle)
     last_loss = handle.lost_through
-    assert last_loss > 1, "reinstall preserved the loss"
-    first.log_receive(UNKNOWN)
-    assert calls == [UNKNOWN] and handle.issued == last_loss + 1, "stale wrapper cannot issue again"
+    assert last_loss == previous_loss + 1, "one discrepancy produces one installation loss"
+    assert (first.log_receive is receive) is (displaced == "message"), "only repair displaced hooks"
+    assert (first.received_message is processor) is (displaced == "receive"), "keep the other hook"
+    await first.received_message(UNKNOWN)
+    if displaced == "message":
+        assert calls == [], "message-only repair keeps the original receive path"
+    else:
+        assert calls == [UNKNOWN], "the displaced receive callable still forwards"
+    assert handle.issued == last_loss + 1, "stale wrappers cannot issue twice"
+    calls.clear()
 
     def external_state(ws):
         calls.append(ws)
@@ -167,7 +184,7 @@ async def test_socket_installation_is_idempotent_and_detects_displacement(monkey
     install_signed_observer(client, handle)
     last_loss = handle.lost_through
     replacement = await DiscordWebSocket.from_client(client, resume=True)
-    assert calls == [UNKNOWN, replacement], "the displaced state callable ran once"
+    assert calls == [replacement], "the displaced state callable ran once"
     assert (handle.socket_epoch, handle.issued, handle.lost_through) == (
         2,
         last_loss + 1,
