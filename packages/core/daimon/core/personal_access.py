@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -168,7 +168,7 @@ class _SettingsAuthority:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
-class _PreparedPersonalEvidence:
+class PreparedPersonalEvidence:
     identity: PersonalIdentity
     authority: _SettingsAuthority
     declaration: DoorServer
@@ -181,6 +181,18 @@ class _PreparedPersonalEvidence:
     @property
     def registration(self) -> PersonalRegistration:
         return self.authority.registration
+
+    def settings_check(
+        self, settings: Settings, deployment: DeploymentDefault
+    ) -> Callable[[], PersonalEvidenceRefusal | None]:
+        """Retain only the fixed comparison and its live inputs for this operation."""
+        authority = self.authority
+        identity = self.identity
+
+        def compare() -> PersonalEvidenceRefusal | None:
+            return _compare_personal_settings(authority, identity, settings, deployment)
+
+        return compare
 
 
 _SERVER_NAME: TypeAdapter[SignedServerName] = TypeAdapter(SignedServerName)
@@ -291,12 +303,13 @@ def _settings_inputs(
             return "connection"
         assert detached.workspaces is not None
         safety = settings.tool_safety
+        denied = safety.denied
         if (
-            type(cast(object, safety.denied)) is not tuple
+            type(cast(object, denied)) is not tuple
             or type(cast(object, safety.effects)) is not dict
             or not all(
                 type(cast(object, key)) is str and _operator_key(key)
-                for key in (*safety.denied, *safety.effects)
+                for key in (*denied, *safety.effects)
             )
             or any(
                 type(cast(object, value)) is not str or value not in ("read", "write")
@@ -322,7 +335,7 @@ def _settings_inputs(
                     sorted(detached.door.cannot_undo),
                 )
             ),
-            safety.denied,
+            denied,
             tuple(sorted(safety.effects.items())),
             (default.agent_name, default.environment_name),
         )
@@ -400,7 +413,7 @@ def _detach_arguments(arguments: object) -> dict[str, object]:
 
 def prepare_personal_evidence(
     request: PersonalEvidenceRequest,
-) -> _PreparedPersonalEvidence | PersonalEvidenceRefusal:
+) -> PreparedPersonalEvidence | PersonalEvidenceRefusal:
     try:
         if type(cast(object, request)) is not PersonalEvidenceRequest:
             return "invalid"
@@ -484,12 +497,12 @@ def prepare_personal_evidence(
     if isinstance(inputs, str):
         return inputs
     authority, declaration, safety, default = inputs
-    return _PreparedPersonalEvidence(
+    return PreparedPersonalEvidence(
         identity, authority, declaration, safety, agents, default, request.tool, arguments
     )
 
 
-def compare_personal_settings(
+def _compare_personal_settings(
     original: _SettingsAuthority,
     identity: PersonalIdentity,
     settings: Settings,
@@ -1103,7 +1116,7 @@ async def personal_evidence_in(
 
 
 async def calculate_personal_evidence(
-    session: AsyncSession, *, prepared: _PreparedPersonalEvidence
+    session: AsyncSession, *, prepared: PreparedPersonalEvidence
 ) -> PersonalCandidate | PersonalEvidenceRefusal:
     if (
         not clean_evidence_transaction(session)

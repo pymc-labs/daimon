@@ -965,7 +965,6 @@ async def locked_personal_read(
         PersonalEvidenceRequest,
         begin_personal_confirmation,
         calculate_personal_evidence,
-        compare_personal_settings,
         observe_personal_confirmation,
         prepare_personal_evidence,
     )
@@ -1044,10 +1043,10 @@ async def locked_personal_read(
                 ):
                     transaction.refuse_use()
                 prepared = prepare_personal_evidence(request)
-                live_inputs = (
+                compare = (
                     None
                     if isinstance(prepared, str)
-                    else (request.settings, request.deployment_default)
+                    else prepared.settings_check(request.settings, request.deployment_default)
                 )
 
             async with transaction.snapshot() as db:
@@ -1058,12 +1057,7 @@ async def locked_personal_read(
             if isinstance(candidate, str):
                 return candidate
 
-            assert live_inputs is not None
-            settings, deployment = live_inputs
-            authority, identity = prepared.authority, prepared.identity
-
-            def compare() -> PersonalEvidenceRefusal | None:
-                return compare_personal_settings(authority, identity, settings, deployment)
+            assert compare is not None
 
             with operation("closed"):
                 db = transaction.original.db

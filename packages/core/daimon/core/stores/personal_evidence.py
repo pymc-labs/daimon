@@ -246,8 +246,7 @@ _CONFIRM_PERSONAL = text(f"""
     {certification.PROOF_CONFIRMATION_CLOCK_SQL},
     {_PROJECTIONS}
     SELECT {certification.PROOF_CONFIRMATION_COLUMNS_SQL},
-        ({certification.OWNER_LOCKS_SQL}) AS live_owner,
-        current_setting('transaction_read_only') = 'off' AS read_write,
+        {certification.CONFIRMATION_OWNER_COLUMNS_SQL},
         {_DIGESTS}, {_SCALARS}
     {certification.PROOF_CONFIRMATION_FROM_SQL}
     CROSS JOIN authority
@@ -341,19 +340,17 @@ async def read_personal_sources(
 async def confirm_personal_proof_in(
     session: AsyncSession, *, proof: StoredProof, identity: PersonalIdentity
 ) -> tuple[ProofConfirmation, PersonalObservation] | ProofReadRefusal:
-    if not await certification._observe_owner(session, proof.holder_owner_key):
-        return ProofReadRefusal.OWNER
-    params = (
-        certification.proof_confirmation_parameters(proof)
-        | certification.owner_lock_parameters(proof.holder_owner_key)
-        | _identity_parameters(identity)
-    )
-    sampled_at = certification._monotonic()
-    row = (await session.execute(_CONFIRM_PERSONAL, params)).mappings().one_or_none()
-    if row is None or row["read_write"] is not True:
+    owner = await certification.observe_confirmation_owner(session, proof.holder_owner_key)
+    if refusal := owner.refusal():
+        return refusal
+    private = _identity_parameters(identity)
+    private.update(certification.owner_lock_parameters(proof.holder_owner_key))
+    params, sampled_at = certification.start_proof_confirmation(proof)
+    row = (await session.execute(_CONFIRM_PERSONAL, params | private)).mappings().one_or_none()
+    if row is None:
         return ProofReadRefusal.INVALID
-    if row["live_owner"] is not True:
-        return ProofReadRefusal.OWNER
+    if refusal := certification.ConfirmationOwner.from_row(row).refusal():
+        return refusal
     confirmation = certification.proof_confirmation_result(
         proof=proof,
         sampled_at=sampled_at,
