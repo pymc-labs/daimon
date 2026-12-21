@@ -1087,6 +1087,14 @@ PREVIEWS = {
     "unclaimed": (1, f"effective saved deny/chat in room {ROOM}"),
     "unclaimed-wide": (1, f"effective saved deny/chat in room {ROOM}"),
     "unclaimed-other": (0, "effective saved ask/chat in room side"),
+    "unclaimed-empty": (1, "effective saved deny/chat in Space north for agent-one"),
+    "standin-deny": (1, "effective saved deny/chat in workspace for agent-one"),
+    "standin-north": (1, "effective saved deny/chat in Space north for agent-two"),
+    "standin-unknown": (1, "calling agent needs review in workspace"),
+    "unknown-slash": (1, "prompt [unrecognized reference] needs review. Undeclared tool."),
+    "unknown-mcp": (1, "prompt [unrecognized reference] needs review. Undeclared tool."),
+    "sign-in-former": (1, "uses an old server name at another address"),
+    "sign-in-foreign": (0, TOTAL_ONE),
     "cleanup": (1, FAILED),
     "missing-workspace": (1, "The workspace Space row is missing."),
     "retained": (1, "Space south retained outside the stored policy"),
@@ -1195,6 +1203,8 @@ SPACE_CASES = {
     "foreign-alias",
     "unclaimed",
     "unclaimed-wide",
+    "unclaimed-empty",
+    "standin-north",
     "unclaimed-other",
     "missing-workspace",
     "retained",
@@ -1261,6 +1271,8 @@ def _preview_agents(tenant: TenantRow, case: str) -> list[BetaManagedAgentsAgent
         "qualified",
         "alias-deny",
         "unknown-qualified",
+        "unknown-slash",
+        "unknown-mcp",
         "foreign-alias",
         "unbound-alias",
     }:
@@ -1280,12 +1292,17 @@ def _preview_agents(tenant: TenantRow, case: str) -> list[BetaManagedAgentsAgent
     if case == "qualified":
         prompt = (
             "alias/send_note mcp__alias__send_note "
-            "alias/same_note mcp__alias__same_note "
+            "alias/same_note mcp__alias__same_note. "
             "other/send_note other/same_note "
-            "https://private-marker.example/alias/look_note"
+            "https://private-marker.example/alias/look_note "
+            "https://private-marker.example/(alias/search.notes)"
         )
     if case == "unknown-qualified":
         prompt = "alias/missing_note"
+    if case == "unknown-slash":
+        prompt = "alias/search.notes"
+    if case == "unknown-mcp":
+        prompt = "mcp__alias__search.notes"
     first = ma_agent(
         id="agent-one",
         name="agent-one",
@@ -1312,11 +1329,14 @@ def _preview_agents(tenant: TenantRow, case: str) -> list[BetaManagedAgentsAgent
         extra.append(_preview_tool("alias", "ask"))
     if case in {"orphan-old", "orphan-new"}:
         extra.append(_preview_tool("source" if case == "orphan-old" else "destination", ""))
+    second_prompt = "alias/send_note" if case in {"foreign-alias", "unbound-alias"} else ""
+    if case in {"sign-in-former", "sign-in-foreign"}:
+        second_prompt = "former/same_note"
     second = ma_agent(
         id="agent-two",
         name=f"safe\nname {CANARY}" if case == "output" else "agent-two",
         metadata=tenant_metadata(tenant.id, "agent-two"),
-        system="alias/send_note" if case in {"foreign-alias", "unbound-alias"} else "",
+        system=second_prompt,
         mcp_servers=[{"type": "url", "name": n, "url": u} for n, u in other.items()],
         tools=extra,
     )
@@ -1446,6 +1466,7 @@ async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -
         "pin": "missing",
         "unlisted": "agent-two",
         "foreign-alias": "agent-two",
+        "standin-north": "agent-two",
     }.get(case, "agent-one")
     if case == "foreign-alias":
         servers["alias"] = {}
@@ -1507,7 +1528,7 @@ async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -
         )
     north = named_space_id(tenant.id, "north")
     workspace = workspace_space_id(tenant.id)
-    if case in {"unclaimed", "unclaimed-wide", "unclaimed-other"}:
+    if case in {"unclaimed", "unclaimed-wide", "unclaimed-other", "unclaimed-empty"}:
         await store.set_rule(
             session,
             tenant_id=tenant.id,
@@ -1643,7 +1664,16 @@ def _preview_rows(case: str, local_id: str) -> tuple[Saved, ...]:
         return (Saved("source/send_note", "ask", agent="removed"),)
     if case in {"detached", "admitted"}:
         return (Saved("source/send_note", "ask", agent="agent-two"),)
-    if case == "standin":
+    if case in {"sign-in-former", "sign-in-foreign"}:
+        owner = "agent-two" if case == "sign-in-former" else "agent-one"
+        return (Saved("former/send_note", "ask", agent=owner),)
+    if case in {"standin-deny", "standin-north"}:
+        caller = "agent-two" if case == "standin-north" else "agent-one"
+        return (
+            Saved("source/send_note", "ask", agent="space"),
+            Saved("destination/*", "deny", DESTINATION, agent=caller),
+        )
+    if case in {"standin", "standin-unknown"}:
         return (Saved("source/send_note", "ask", agent="space"),)
     if case in LOCAL:
         return (Saved("source/send_note", "ask", agent=local_id),)
@@ -1667,7 +1697,7 @@ async def _preview_connections(session: AsyncSession, tenant: TenantRow, case: s
             mcp_server_url=urls[case],
             encrypted_token=CANARY.encode(),
         )
-    if case not in {"sign-in", "pending", "connector"}:
+    if case not in {"sign-in", "sign-in-former", "sign-in-foreign", "pending", "connector"}:
         return
     account = await make_account(session, tenant=tenant)
     now = datetime.now(UTC)
@@ -1692,6 +1722,7 @@ async def _preview_connections(session: AsyncSession, tenant: TenantRow, case: s
         )
         return
     url = "https://private-marker.example/unrelated"
+    server = "former" if case in {"sign-in-former", "sign-in-foreign"} else "destination"
     await create_credential_request(
         session,
         token="request-example",
@@ -1699,7 +1730,7 @@ async def _preview_connections(session: AsyncSession, tenant: TenantRow, case: s
         tenant_id=tenant.id,
         agent_id=agent,
         account_id=account.id,
-        target="destination",
+        target=server,
         mcp_server_url=url,
         requester_platform_user_id="100",
         channel_id=ROOM,
@@ -1716,13 +1747,13 @@ async def _preview_connections(session: AsyncSession, tenant: TenantRow, case: s
         tenant_id=tenant.id,
         account_id=account.id,
         agent_id=agent,
-        server_name="destination",
+        server_name=server,
         mcp_server_url=url,
         redirect_uri="https://private-marker.example/callback",
         code_verifier=CANARY,
         expires_at=now,
     )
-    if case == "sign-in":
+    if case != "pending":
         await mark_flow_completed(session, state="flow-example", now=now)
 
 
@@ -1781,7 +1812,7 @@ async def test_swap_preview(
         allowed = ["local"]
     if case in {"excluded", "both"}:
         allowed = ["agent-two"]
-    if case == "admitted":
+    if case in {"admitted", "sign-in-former", "standin-north"}:
         allowed.append("agent-two")
     if case == "ineligible":
         allowed = []
@@ -1824,7 +1855,8 @@ async def test_swap_preview(
         asyncio.run_coroutine_threadsafe(coro, loop).result()
 
     closed: list[bool] = []
-    (tmp_path / "config.yaml").write_text("agent_name: agent-one\n", encoding="utf-8")
+    if case != "standin-unknown":
+        (tmp_path / "config.yaml").write_text("agent_name: agent-one\n", encoding="utf-8")
 
     @asynccontextmanager
     async def runtime() -> AsyncIterator[CliRuntime]:
@@ -1910,6 +1942,38 @@ async def test_swap_preview(
         assert last == TOTAL_ONE
     if case == "unknown-qualified":
         assert "would become missing_note" not in result.stdout
+        assert last == TOTAL_ONE
+    if case in {"unknown-slash", "unknown-mcp"}:
+        assert result.stdout.count("needs review. Undeclared tool.") == 1
+        assert "search.notes" not in result.stdout
+        assert "would become" not in result.stdout
+        assert last == TOTAL_ONE
+    if case in {"sign-in-former", "sign-in-foreign"}:
+        warning = (
+            "Agent agent-two (agent-two) saved sign-in uses an old server name at another address"
+        )
+        prompt = "prompt former/same_note would become same_note"
+        if case == "sign-in-former":
+            assert warning in result.stdout
+            assert prompt in result.stdout
+        else:
+            assert warning not in result.stdout
+            assert prompt not in result.stdout
+        assert last == TOTAL_ONE
+    if case in {"unclaimed-empty", "standin-deny", "standin-north", "standin-unknown"}:
+        line = next(
+            line for line in result.stdout.splitlines() if "source/send_note=ask/chat" in line
+        )
+        assert line.startswith("Clash ")
+        assert "destination/post_note would save ask/chat expected revision 0" in line
+        assert message in line
+        if case == "standin-unknown":
+            assert "effective saved" not in line
+        else:
+            assert "destination/*=deny/chat" in line
+        if case in {"unclaimed-empty", "standin-north"}:
+            assert "effective saved ask/chat in workspace for agent-one" in line
+            assert f"Room {ROOM}" not in result.stdout
         assert last == TOTAL_ONE
     if case in {"foreign-alias", "unbound-alias"}:
         second = [
@@ -2103,6 +2167,7 @@ async def test_swap_plan_is_the_preview_input(
     assert decision.move.target is not None
     assert decision.move.target.expected_revision == 0
     assert decision.move.target.rule.rule == "ask"
+    assert decision.rooms[0].rule is not None
     assert decision.rooms[0].rule.rule == "ask"
     assert len(plan.report.outcomes) == 1
 
