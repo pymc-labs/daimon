@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator
 from types import SimpleNamespace
 
 import pytest
+from daimon.core.errors import TurnError
 from daimon.core.fire import run as fire_run
 from daimon.core.fire.run import Dispatch, fire
 from daimon.core.fire.store import FireStatus
@@ -154,13 +155,28 @@ async def test_lead_intake_off_skips_a_bound_fire(
             "RuntimeError: execution failed",
             TerminationReason.UNKNOWN,
         ),
+        (
+            "interrupted",
+            "failed",
+            ["turn"],
+            "TurnError: interrupted",
+            TerminationReason.INTERRUPTED,
+        ),
         ("ceiling", "failed", ["turn"], "timeout: exceeded 10s", TerminationReason.CEILING),
         ("routines_off", "skipped", [], "routines_turned_off", None),
         ("routines_read", "unreadable", [], "feature_read_failed", None),
         ("intake_off", "skipped", [], "lead_intake_turned_off", None),
         ("intake_read", "unreadable", [], "feature_read_failed", None),
     ],
-    ids=["execution", "ceiling", "routines_off", "routines_read", "intake_off", "intake_read"],
+    ids=[
+        "execution",
+        "interrupted",
+        "ceiling",
+        "routines_off",
+        "routines_read",
+        "intake_off",
+        "intake_read",
+    ],
 )
 async def test_an_unconfirmed_execution_error_does_not_request_interruption_recovery(
     db_session, db_session_factory, monkeypatch, case, expected, ran_expected, error, reason
@@ -185,6 +201,7 @@ async def test_an_unconfirmed_execution_error_does_not_request_interruption_reco
     store = BrokenStore()
     turn_error = {
         "execution": RuntimeError("execution failed"),
+        "interrupted": TurnError(kind="interrupted"),
         "ceiling": TimeoutError("controlled ceiling"),
     }.get(case)
     intake = case.startswith("intake_")
