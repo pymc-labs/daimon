@@ -8,10 +8,9 @@ import re
 import uuid
 from collections.abc import AsyncIterable, AsyncIterator, Coroutine
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
@@ -28,7 +27,9 @@ from daimon.adapters.cli.commands.cutover.swap_report import (
     WriteTarget,
     read_swap_report,
 )
+from daimon.adapters.cli.runtime import CliRuntime, build_runtime
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.authz import Subject
 from daimon.core.config import (
     DoorServer,
@@ -49,11 +50,18 @@ from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_mcp_credentials import upsert_credential
 from daimon.core.stores.connector_tokens import upsert_connector_token
 from daimon.core.stores.credential_requests import create_credential_request
-from daimon.core.stores.domain import TenantRow
+from daimon.core.stores.domain import FeatureTarget, TenantRow
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.mcp_oauth_flows import create_flow, mark_flow_completed
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
-from daimon.core.stores.spaces import mark_prepared, put_named_spaces, rule_rows, workspace_space_id
+from daimon.core.stores.spaces import (
+    mark_prepared,
+    named_space_id,
+    put_named_spaces,
+    rule_rows,
+    workspace_space_id,
+)
 from daimon.core.tool_safety import (
     ResolvedAgentToolRule,
     ToolSafetyPolicy,
@@ -68,8 +76,11 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
+from mux.drivers.openai import Context, SDKTransport
+from mux.drivers.openai.agents import agent_body
 from mux.testing.drivers.anthropic.ma import build_no_retry_anthropic, list_response
 from mux.testing.drivers.anthropic.ma_models import ma_agent
+from mux.testing.isolated_sdk import build_async_openai
 from pydantic import ValidationError
 from sqlalchemy import Connection, event, inspect, text
 from sqlalchemy.exc import ProgrammingError
@@ -1067,7 +1078,24 @@ PREVIEWS = {
     "registered-twice": (1, "Registered agent agent-one has 2 active matches"),
     "qualified": (0, "prompt alias/send_note would become post_note"),
     "web": (0, TOTAL_ONE),
-    "web-policy": (1, "connection source/send_note ask"),
+    "web-policy": (1, "connection source required False"),
+    "web-required": (1, "connection source required True"),
+    "host-policy": (1, "connection source/send_note ask"),
+    "foreign-alias": (0, TOTAL_ONE),
+    "unbound-alias": (0, TOTAL_ONE),
+    "unknown-qualified": (1, "prompt alias/missing_note needs review"),
+    "unclaimed": (1, f"effective saved deny/chat in room {ROOM}"),
+    "unclaimed-wide": (1, f"effective saved deny/chat in room {ROOM}"),
+    "unclaimed-other": (0, "effective saved ask/chat in room side"),
+    "cleanup": (1, FAILED),
+    "missing-workspace": (1, "The workspace Space row is missing."),
+    "retained": (1, "Space south retained outside the stored policy"),
+    "room-set": (1, "Space rooms pinned agent needs review"),
+    "claim": (1, "Space workspace agent claim needs review"),
+    "different": (1, "Space north agent differs from the stored claim"),
+    "unknown-space": (1, f"Room {ROOM} has an unknown Space"),
+    "outside": (1, f"Room {ROOM} is outside the stored Space policy"),
+    "dangling": (1, "Rule source/send_note refers to an unknown Space"),
     "keyless": (0, TOTAL_ONE),
     "operator": (1, "Operator deny source/send_note -> destination/post_note uncovered"),
     "covered": (0, "Operator deny source/send_note -> destination/post_note covered"),
@@ -1139,6 +1167,7 @@ PREVIEWS = {
 
 EARLY = {"unknown", "ineligible", "wrong", "archived", "retired"}
 INCOMPLETE = EARLY | {
+    "cleanup",
     "missing",
     "ambiguous",
     "drift",
@@ -1158,9 +1187,23 @@ LOCAL = {
     "local-clean",
     "archived-owner",
     "web-policy",
+    "web-required",
+    "host-policy",
     "keyless",
 }
 SPACE_CASES = {
+    "foreign-alias",
+    "unclaimed",
+    "unclaimed-wide",
+    "unclaimed-other",
+    "missing-workspace",
+    "retained",
+    "room-set",
+    "claim",
+    "different",
+    "unknown-space",
+    "outside",
+    "dangling",
     "meetings",
     "drive",
     "integrations",
@@ -1213,7 +1256,14 @@ def _preview_agents(tenant: TenantRow, case: str) -> list[BetaManagedAgentsAgent
         bindings["archive"] = RECEIVER
     if case in {"collision", "both"}:
         bindings["destination"] = "https://private-marker.example/mcp"
-    if case in {"alias", "qualified", "alias-deny"}:
+    if case in {
+        "alias",
+        "qualified",
+        "alias-deny",
+        "unknown-qualified",
+        "foreign-alias",
+        "unbound-alias",
+    }:
         bindings["alias"] = SOURCE + "/"
     if case == "invalid":
         bindings["bad"] = "without-a-host"
@@ -1229,9 +1279,13 @@ def _preview_agents(tenant: TenantRow, case: str) -> list[BetaManagedAgentsAgent
     prompt = {"prompt": "erase_note", "undeclared": "move_note"}.get(case, "send_note")
     if case == "qualified":
         prompt = (
-            "alias/send_note mcp__alias__send_note other/send_note "
-            "https://private-marker.example/alias/send_note"
+            "alias/send_note mcp__alias__send_note "
+            "alias/same_note mcp__alias__same_note "
+            "other/send_note other/same_note "
+            "https://private-marker.example/alias/look_note"
         )
+    if case == "unknown-qualified":
+        prompt = "alias/missing_note"
     first = ma_agent(
         id="agent-one",
         name="agent-one",
@@ -1253,12 +1307,16 @@ def _preview_agents(tenant: TenantRow, case: str) -> list[BetaManagedAgentsAgent
     if case == "path":
         other["alias"] = "https://deployment.example:443/MCP-IDENTITY/%64estination?x=1"
     extra = [_preview_tool(name, "") for name in other]
+    if case == "foreign-alias":
+        other["alias"] = "https://unrelated.example/mcp"
+        extra.append(_preview_tool("alias", "ask"))
     if case in {"orphan-old", "orphan-new"}:
         extra.append(_preview_tool("source" if case == "orphan-old" else "destination", ""))
     second = ma_agent(
         id="agent-two",
         name=f"safe\nname {CANARY}" if case == "output" else "agent-two",
         metadata=tenant_metadata(tenant.id, "agent-two"),
+        system="alias/send_note" if case in {"foreign-alias", "unbound-alias"} else "",
         mcp_servers=[{"type": "url", "name": n, "url": u} for n, u in other.items()],
         tools=extra,
     )
@@ -1282,9 +1340,13 @@ async def _preview_local(
         "url": SOURCE,
         "tool_policy": {"send_note": "deny"} if case == "local" else {},
     }
-    if case == "web-policy":
+    if case in {"web-policy", "web-required"}:
         values.update(
             credential_ref="HARNESS_MCP_CRED_EXAMPLE",
+            tool_policy={"allowed_tools": ["send_note"]},
+        )
+    if case == "host-policy":
+        values.update(
             transport="sse",
             tool_policy={"allowed_tools": ["send_note"], "send_note": "ask"},
         )
@@ -1296,18 +1358,44 @@ async def _preview_local(
         tools = (neutral,)
     if case == "web":
         tools = (search,)
-    if case == "web-policy":
+    if case in {"web-policy", "web-required"}:
         tools = (search, neutral)
+    if case == "host-policy":
+        tools = (neutral,)
     spec = AgentSpec(
         name="local",
         model=ModelRef(
-            provider="openai" if case in {"web", "web-policy"} else "selfhosted",
+            provider="openai" if case in {"web", "web-policy", "web-required"} else "selfhosted",
             id="example",
         ),
         tools=tools,
         mcp_servers=None if case == "web" else (connection,),
     )
     record = await agents.create(scope, spec, key="preview-local")
+    if case in {"web-policy", "web-required"}:
+        policy = {"allowed_tools": ["send_note"], "required": case == "web-required"}
+        provider_connection = MCPConnection.model_validate({**values, "tool_policy": policy})
+        provider_spec = spec.model_copy(update={"mcp_servers": (provider_connection,)})
+
+        def refuse_network(request: httpx.Request) -> httpx.Response:
+            raise AssertionError(request.method)
+
+        async with build_async_openai(transport=httpx.MockTransport(refuse_network)) as client:
+            context = Context(SDKTransport(client), "project", "openai.persistent_workspace", None)
+            body = agent_body(provider_spec, context)
+            assert body["tools"]
+
+        # The local writer currently accepts only harness permission labels.
+        # Exercise the reader with the provider-validated stored representation.
+        async with sessions.begin() as session:
+            await session.execute(
+                text(
+                    "UPDATE selfhosted_agents SET spec = "
+                    "jsonb_set(spec, '{mcp_servers,0,tool_policy}', CAST(:policy AS jsonb)) "
+                    "WHERE tenant_id = :tenant AND id = :agent"
+                ),
+                {"policy": json.dumps(policy), "tenant": tenant.id, "agent": record.ref.id},
+            )
     if case == "archived-owner":
         await agents.archive(scope, record.ref, key="archive-local")
     if case in {"extension", "unknown-shape"}:
@@ -1354,8 +1442,23 @@ async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -
         servers = {}
     if case == "alias":
         servers["alias"] = {}
-    pin = {"pin": "missing", "unlisted": "agent-two"}.get(case, "agent-one")
-    rooms = [ROOM] if case in {"room", "default-pin", "prepared-pin", "changed-default"} else []
+    pin = {
+        "pin": "missing",
+        "unlisted": "agent-two",
+        "foreign-alias": "agent-two",
+    }.get(case, "agent-one")
+    if case == "foreign-alias":
+        servers["alias"] = {}
+    pinned = {
+        "room",
+        "default-pin",
+        "prepared-pin",
+        "changed-default",
+        "unclaimed",
+        "unclaimed-wide",
+        "unclaimed-other",
+    }
+    rooms = [ROOM] if case in pinned else []
     carried: dict[str, object] = {}
     if case in {"meetings", "integrations"}:
         carried[case] = [{"private-marker": CANARY}]
@@ -1402,9 +1505,99 @@ async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -
             text("UPDATE tenant_access_policies SET policy = 'null'::jsonb WHERE tenant_id = :id"),
             {"id": tenant.id},
         )
+    north = named_space_id(tenant.id, "north")
+    workspace = workspace_space_id(tenant.id)
+    if case in {"unclaimed", "unclaimed-wide", "unclaimed-other"}:
+        await store.set_rule(
+            session,
+            tenant_id=tenant.id,
+            agent_id=f"space:{north}",
+            agent_name="space",
+            tool_key="destination/*",
+            server_url=DESTINATION,
+            rule="deny",
+            scope="chat",
+            expected_revision=0,
+            set_by="admin",
+            actor=ADMIN,
+        )
+        await set_feature_value(
+            session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key="spaces",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+        saved = await store.list_stored_rules(session, tenant_id=tenant.id)
+        source = next(row for row in saved if row.tool_key == "source/send_note")
+        wildcard = next(row for row in saved if row.tool_key == "destination/*")
+        assert source.space_id is None
+        assert wildcard.space_id == north
+
+    if case == "missing-workspace":
+        await session.execute(
+            text("UPDATE spaces SET kind = 'space', label = 'south' WHERE id = :id"),
+            {"id": workspace},
+        )
+    if case == "retained":
+        await put_named_spaces(session, tenant_id=tenant.id, rooms={"north": [], "south": []})
+    if case == "room-set":
+        await session.execute(
+            text(
+                "INSERT INTO spaces (id, tenant_id, kind, label, pinned_agent_name) "
+                "VALUES (:id, :tenant, 'room_set', 'rooms', 'missing')"
+            ),
+            {"id": uuid.uuid4(), "tenant": tenant.id},
+        )
+    if case in {"claim", "different"}:
+        owner = "removed" if case == "claim" else "agent-two"
+        await session.execute(
+            text(
+                "INSERT INTO space_agents "
+                "(tenant_id, agent_uuid, ma_agent_id, agent_name, space_id) "
+                "VALUES (:tenant, :uuid, :owner, :owner, :space)"
+            ),
+            {
+                "tenant": tenant.id,
+                "uuid": uuid.uuid4(),
+                "owner": owner,
+                "space": workspace if case == "claim" else north,
+            },
+        )
+    if case == "outside":
+        await put_named_spaces(session, tenant_id=tenant.id, rooms={"north": [ROOM]})
+    if case in {"unknown-space", "dangling"}:
+        # A foreign Space exists, but is absent from this tenant's inventory.
+        other = await make_tenant(session, workspace_id="foreign-space")
+        foreign = workspace_space_id(other.id)
+        if case == "unknown-space":
+            await session.execute(
+                text(
+                    "INSERT INTO space_rooms (tenant_id, channel_id, space_id) "
+                    "VALUES (:tenant, :room, :space)"
+                ),
+                {"tenant": tenant.id, "room": ROOM, "space": foreign},
+            )
+        else:
+            await _save(session, tenant, SEND_ASK)
+            await session.execute(
+                text(
+                    "UPDATE agent_tool_rules SET space_id = :space "
+                    "WHERE tenant_id = :tenant AND tool_key = 'source/send_note'"
+                ),
+                {"tenant": tenant.id, "space": foreign},
+            )
 
 
 def _preview_rows(case: str, local_id: str) -> tuple[Saved, ...]:
+    if case == "unclaimed":
+        return (Saved("source/send_note", "ask", room=ROOM),)
+    if case == "unclaimed-other":
+        return (Saved("source/send_note", "ask", room="side"),)
+    if case == "dangling":
+        return ()
     if case in {"operator", "covered", "server-gap", "alias-deny", "effect", "operator-gone"}:
         return ()
     if case == "rule-alias":
@@ -1539,7 +1732,6 @@ async def test_swap_preview(
     db_session: AsyncSession,
     migrated_rules: None,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     case: str,
 ) -> None:
     code, message = PREVIEWS[case]
@@ -1583,7 +1775,7 @@ async def test_swap_preview(
     allowed = ["agent-one"]
     if case in LOCAL or case in {"web", "registered-missing"}:
         allowed.append("local")
-    if case in {"room", "prepared-pin", "changed-default"}:
+    if case in {"room", "prepared-pin", "changed-default", "foreign-alias", "different"}:
         allowed.append("agent-two")
     if case == "keyless":
         allowed = ["local"]
@@ -1610,6 +1802,7 @@ async def test_swap_preview(
     }
     deployment = Settings.model_validate(
         {
+            "defaults_root": tmp_path,
             "database": {"url": "postgresql+asyncpg://example.invalid/example"},
             "cli": {"local_user": "operator"},
             "mcp": {"public_url": PUBLIC},
@@ -1627,22 +1820,27 @@ async def test_swap_preview(
             return httpx.Response(500, json={"error": {"message": "private-marker"}})
         return list_response([agent.model_dump(mode="json") for agent in remote])
 
-    def run(coro: Coroutine[Any, Any, None], *, console: object) -> None:
+    def run(coro: Coroutine[Any, Any, None]) -> None:
         asyncio.run_coroutine_threadsafe(coro, loop).result()
 
-    @asynccontextmanager
-    async def runtime(_: Settings) -> AsyncIterator[SimpleNamespace]:
-        async with build_no_retry_anthropic(serve) as client:
-            yield SimpleNamespace(
-                settings=deployment,
-                sessionmaker=sessions,
-                anthropic=None if case == "keyless" else client,
-                deployment_default=SimpleNamespace(agent_name="agent-one"),
-            )
+    closed: list[bool] = []
+    (tmp_path / "config.yaml").write_text("agent_name: agent-one\n", encoding="utf-8")
 
-    monkeypatch.setattr(cutover, "run_cli", run)
-    monkeypatch.setattr(cutover, "load_settings", lambda: deployment)
-    monkeypatch.setattr(cutover, "build_runtime", runtime)
+    @asynccontextmanager
+    async def runtime() -> AsyncIterator[CliRuntime]:
+        try:
+            async with (
+                build_runtime(deployment, engine=engine) as rt,
+                build_no_retry_anthropic(serve) as client,
+            ):
+                if case == "keyless":
+                    client.api_key = ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+                yield replace(rt, anthropic=client)
+            if case == "cleanup":
+                raise OSError("private-marker")
+        finally:
+            closed.append(True)
+
     path = tmp_path / "names.yaml"
     doc = NAMES.document()
     doc["servers"] = {"source": "Use the new server.", "archive": "Use the new server."}
@@ -1653,8 +1851,12 @@ async def test_swap_preview(
         del args[3:5]
     with statements(engine) as sent:
         result = await asyncio.to_thread(
-            CliRunner().invoke, cutover.cutover_app, [*args, "--names", str(path), "--dry-run"]
+            CliRunner().invoke,
+            cutover.cutover_app,
+            [*args, "--names", str(path), "--dry-run"],
+            obj=cutover.SwapHost(runtime, run),
         )
+    assert closed == [True]
     assert result.exit_code == code, (result.output, result.exception)
     assert message in result.stdout, result.output
     assert "private-marker" not in result.output
@@ -1674,7 +1876,8 @@ async def test_swap_preview(
     assert sum("FROM agent_tool_rules" in sql and "ORDER BY" in sql for sql in sent) == 1
     assert any("FROM selfhosted_agents" in sql for sql in sent)
     assert any("FROM spaces" in sql for sql in sent)
-    assert "Space workspace" in result.stdout
+    if case != "missing-workspace":
+        assert "Space workspace" in result.stdout
     if case not in {"output", "keyless"}:
         assert "Agent agent-two (agent-two) v1 no old connection" in result.stdout
     last = result.stdout.splitlines()[-1]
@@ -1696,20 +1899,58 @@ async def test_swap_preview(
         assert "would save" not in result.stdout
         assert last == TOTAL_LEFT
     if case == "qualified":
-        assert "prompt alias/send_note would become post_note" in result.stdout
-        assert "prompt mcp__alias__send_note would become post_note" in result.stdout
-        assert "prompt other/send_note" not in result.stdout
+        for old in ("alias/send_note", "mcp__alias__send_note"):
+            assert f"prompt {old} would become post_note" in result.stdout
+        for old in ("alias/same_note", "mcp__alias__same_note"):
+            assert f"prompt {old} would become same_note" in result.stdout
+        assert "prompt other/" not in result.stdout
+        assert "prompt alias/look_note" not in result.stdout
         assert result.stdout.count("would become post_note") == 2
+        assert result.stdout.count("would become same_note") == 2
+        assert last == TOTAL_ONE
+    if case == "unknown-qualified":
+        assert "would become missing_note" not in result.stdout
+        assert last == TOTAL_ONE
+    if case in {"foreign-alias", "unbound-alias"}:
+        second = [
+            line for line in result.stdout.splitlines() if line.startswith("Agent agent-two ")
+        ]
+        assert all("toolset alias" not in line and "prompt alias/" not in line for line in second)
+        assert "Space north old servers alias" not in result.stdout
+        assert "toolset alias default True always_allow" in result.stdout
+        assert last == TOTAL_ONE
+    if case in {"unclaimed", "unclaimed-wide", "unclaimed-other"}:
+        line = next(
+            line for line in result.stdout.splitlines() if "source/send_note=ask/chat" in line
+        )
+        assert "destination/post_note would save ask/chat expected revision 0" in line
+        if case == "unclaimed-other":
+            assert "effective saved ask/chat in room side" in line
+            assert "destination/*=deny/chat" not in line
+        else:
+            assert f"effective saved deny/chat in room {ROOM}" in line
+            assert f"Space {named_space_id(tenant.id, 'north')}" in line
+            assert "destination/*=deny/chat" in line
+            assert line.startswith("Clash ")
+        assert last == TOTAL_ONE
     if case == "web":
         assert "Agent local (" in result.stdout
         assert last == TOTAL_ONE
-    if case == "web-policy":
+    if case in {"web-policy", "web-required"}:
+        required = case == "web-required"
+        assert f"connection source required {required}" in result.stdout
         assert "connection source has a credential reference" in result.stdout
+        assert "connection source has a tool allowlist" in result.stdout
+        assert "connection source/send_note allowed" in result.stdout
+        assert "connection source/* deny" in result.stdout
+        assert "connection source/send_note ask" not in result.stdout
+        assert "HARNESS_MCP_CRED_EXAMPLE" not in result.stdout
+        assert last == TOTAL_ONE
+    if case == "host-policy":
         assert "connection source transport sse" in result.stdout
         assert "connection source has a tool allowlist" in result.stdout
         assert "connection source/* deny" in result.stdout
         assert "connection source/send_note ask" in result.stdout
-        assert "HARNESS_MCP_CRED_EXAMPLE" not in result.stdout
         assert last == TOTAL_ONE
     if case == "keyless":
         assert "Agent agent-one" not in result.stdout
@@ -1727,6 +1968,11 @@ async def test_swap_preview(
     if case == "inherited":
         assert "room side source/send_note=ask/chat" in result.stdout
     if case == "sibling":
+        sibling = next(
+            line for line in result.stdout.splitlines() if "room side archive/push_note" in line
+        )
+        assert "would save ask/chat" in sibling
+        assert "effective saved deny/chat in room side" in sibling
         assert last == TOTAL_TWO
     if case == "target-deny":
         assert "would save ask/chat" in result.stdout
@@ -1796,85 +2042,96 @@ async def test_swap_preview(
 
 
 @pytest.mark.fresh_schema
-@pytest.mark.parametrize(
-    ("case", "message"),
-    [
-        ("workspace", "The workspace Space row is missing."),
-        ("retained", "Space south retained outside the stored policy"),
-        ("room-set", "Space rooms pinned agent needs review"),
-        ("claim", "Space workspace agent claim needs review"),
-        ("different", "Space north agent differs from the stored claim"),
-        ("unknown", f"Room {ROOM} has an unknown Space"),
-        ("outside", f"Room {ROOM} is outside the stored Space policy"),
-        ("dangling", "Rule source/send_note refers to an unknown Space"),
-    ],
-)
-async def test_swap_space_inventory(
+async def test_swap_plan_is_the_preview_input(
     db_session: AsyncSession,
     migrated_rules: None,
-    monkeypatch: pytest.MonkeyPatch,
-    case: str,
-    message: str,
+    tmp_path: Path,
 ) -> None:
-    from unittest.mock import AsyncMock
-
-    from daimon.adapters.cli.commands.cutover import swap_spaces
-    from daimon.core.stores.spaces import SpaceBinding, SpaceIds, named_space_id
-
     tenant = await make_tenant(db_session)
-    workspace = workspace_space_id(tenant.id)
-    north = named_space_id(tenant.id, "north")
-    if case == "dangling":
-        await _claim(db_session, tenant)
-        await _save(db_session, tenant, SEND_ASK)
+    await _save(db_session, tenant, SEND_ASK)
     await _preview_spaces(db_session, tenant, "ready")
     await db_session.commit()
-    report = await _report(db_session, tenant)
-    bindings = [
-        SpaceBinding(
-            workspace,
-            "workspace",
-            "workspace",
-            None,
-            "removed" if case == "claim" else None,
-            "removed" if case == "claim" else None,
-        ),
-        SpaceBinding(
-            north,
-            "space",
-            "north",
-            None,
-            "agent-two" if case == "different" else None,
-            "agent-two" if case == "different" else None,
-        ),
-    ]
-    if case == "retained":
-        bindings.append(SpaceBinding(uuid.uuid4(), "space", "south", None, None, None))
-    if case == "room-set":
-        bindings.append(SpaceBinding(uuid.uuid4(), "room_set", "rooms", "missing", None, None))
-    if case in {"workspace", "dangling"}:
-        bindings = bindings[1:]
-    pinned: dict[str, uuid.UUID] = {}
-    if case == "unknown":
-        pinned[ROOM] = uuid.uuid4()
-    if case == "outside":
-        pinned[ROOM] = north
-    ids = SpaceIds(None if case == "workspace" else workspace, {"north": north}, pinned)
-    monkeypatch.setattr(swap_spaces, "space_ids", AsyncMock(return_value=ids))
-    monkeypatch.setattr(swap_spaces, "space_bindings", AsyncMock(return_value=bindings))
-    lines, review = await swap_spaces.review_spaces(
-        db_session, report, _receiver(tenant), {"source"}
+    engine = (await db_session.connection()).engine
+    await db_session.rollback()
+
+    deployment = Settings.model_validate(
+        {
+            "database": {"url": "postgresql+asyncpg://example.invalid/example"},
+            "defaults_root": tmp_path,
+            "cli": {"local_user": "operator"},
+            "mcp": {"public_url": PUBLIC},
+            "mcp_identity": {"servers": [_receiver(tenant).model_dump(mode="json")]},
+        }
     )
-    assert review
-    assert message in lines
+    remote = _preview_agents(tenant, "qualified")
+    requests: list[str] = []
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        requests.append(request.method)
+        return list_response([agent.model_dump(mode="json") for agent in remote])
+
+    async with (
+        build_runtime(deployment, engine=engine) as runtime,
+        build_no_retry_anthropic(serve) as client,
+    ):
+        rt = replace(runtime, anthropic=client)
+        with statements(engine) as sent:
+            plan = await cutover.swap.build_plan(rt, ["source"], "destination", NAMES)
+
+    assert_read_only(sent)
+    assert requests == ["GET"]
+    assert plan.registration.name == "destination"
+    assert plan.registration.digest
+    assert plan.spaces.base.rev == 1
+    assert plan.spaces.named[0].spec.name == "north"
+    assert plan.spaces.named[0].old_servers == ()
+    assert not plan.review
+
+    first, second = plan.agents
+    assert first.saved.id == "agent-one"
+    assert first.saved.revision == 3
+    assert first.backend == "anthropic"
+    assert {alias.name for alias in first.aliases if alias.source} == {"alias", "source"}
+    assert "alias" not in second.qualifiers
+    assert first.replacement is not None
+    assert "alias/same_note" not in first.replacement
+    assert "mcp__alias__same_note" not in first.replacement
+    assert "other/same_note" in first.replacement
+    assert "https://private-marker.example/alias/look_note" in first.replacement
+
+    (decision,) = plan.moves
+    assert decision.move.target is not None
+    assert decision.move.target.expected_revision == 0
+    assert decision.move.target.rule.rule == "ask"
+    assert decision.rooms[0].rule.rule == "ask"
+    assert len(plan.report.outcomes) == 1
+
+    with statements(engine) as rendered:
+        lines, code = cutover.swap.render_plan(plan)
+        assert cutover.swap.render_plan(plan) == (lines, code)
+    assert not rendered
+    assert requests == ["GET"]
+    assert code == 0
+    assert lines[-1] == TOTAL_ONE
+    assert any("prompt alias/same_note would become same_note" in line for line in lines)
+    assert all("private-marker" not in line for line in lines)
 
 
 @pytest.mark.parametrize("case", ["apply", "duplicate", "two-targets", "unknown-source", "same"])
-def test_swap_usage(case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def refuse() -> Settings:
-        raise AssertionError("opened runtime")
+def test_swap_usage(case: str, tmp_path: Path) -> None:
+    opened: list[str] = []
 
-    monkeypatch.setattr(cutover, "load_settings", refuse)
+    @asynccontextmanager
+    async def refuse() -> AsyncIterator[CliRuntime]:
+        opened.append("runtime")
+        raise AssertionError("opened runtime")
+        yield  # pragma: no cover
+
+    def refuse_run(coro: Coroutine[Any, Any, None]) -> None:
+        opened.append("runner")
+        coro.close()
+        raise AssertionError("started command")
+
     path = tmp_path / "names.json"
     path.write_text(json.dumps(NAMES.document()), encoding="utf-8")
     target = "source" if case == "same" else "destination"
@@ -1887,7 +2144,12 @@ def test_swap_usage(case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         args += ["--to=destination"]
     if case == "unknown-source":
         args += ["--from", "absent"]
-    result = CliRunner(env={"COLUMNS": "200"}).invoke(cutover.cutover_app, args)
+    result = CliRunner(env={"COLUMNS": "200"}).invoke(
+        cutover.cutover_app,
+        args,
+        obj=cutover.SwapHost(refuse, refuse_run),
+    )
+    assert not opened
     assert result.exit_code == 2
     expected = {
         "apply": "Only a dry run is available",
