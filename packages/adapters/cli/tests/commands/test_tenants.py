@@ -54,6 +54,7 @@ from daimon.core.stores.access_policy import (
 )
 from daimon.core.stores.tenants import get_tenant, get_turn_cap, set_provision_status
 from daimon.testing.builders import provision_workspace
+from daimon.testing.db import limit_retirement_phase_tables
 from daimon.testing.factories import (
     make_account,
     make_erasure_receiver,
@@ -1313,6 +1314,7 @@ def test_tenant_commands_explain_the_consequences_before_confirmation(
     declarations: str,
     consent: str,
 ) -> None:
+    limit_retirement_phase_tables(monkeypatch)
     sm = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
     settings = _FakeSettings(enrolled=declarations == "enrolled")
 
@@ -1413,6 +1415,7 @@ def test_reinstall_between_retirement_and_delete_preserves_new_tenant(
     from daimon.testing.factories import make_web_person
     from sqlalchemy import event
 
+    limit_retirement_phase_tables(monkeypatch)
     sm = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
     settings = _FakeSettings(enrolled=True)
     tenant_id = derive_tenant_uuid(platform="discord", workspace_id="1")
@@ -1648,6 +1651,7 @@ def test_reinstall_between_retirement_and_delete_preserves_new_tenant(
 
 @pytest.fixture
 def reviewed_cli(db_clean, db_nullpool_engine, stub_anthropic, monkeypatch):
+    limit_retirement_phase_tables(monkeypatch)
     sm = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
     settings = _FakeSettings(enrolled=True)
 
@@ -2226,6 +2230,7 @@ def test_final_delete_retry_does_not_repeat_provider_cleanup(
     monkeypatch,
     outcome,
 ):
+    limit_retirement_phase_tables(monkeypatch)
     sm = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
     settings = _FakeSettings(enrolled=True)
     tenant_id = derive_tenant_uuid(platform="discord", workspace_id="1")
@@ -2332,6 +2337,7 @@ def test_final_delete_retry_does_not_repeat_provider_cleanup(
 def test_tenant_command_never_retries_an_unknown_commit(
     db_clean, db_nullpool_engine, stub_anthropic, monkeypatch, phase
 ):
+    limit_retirement_phase_tables(monkeypatch)
     sm = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
     tenant_id = derive_tenant_uuid(platform="discord", workspace_id="1")
     account_id = uuid.UUID(int=1)

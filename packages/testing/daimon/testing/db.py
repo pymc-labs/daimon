@@ -1328,3 +1328,26 @@ def fail_agent_checkout(
 
     monkeypatch.setattr(SelfHostedAgents, operation, read)
     return checkouts
+
+
+def limit_retirement_phase_tables(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the real batch types and their order for tests of retirement phases.
+
+    The full traversal and interruption tests use the complete production inventory.
+    """
+    from daimon.core.stores import tenant_retirement
+
+    tables = tenant_retirement.purge_tables()
+    first_generic = next(
+        table for table in tables if not tenant_retirement.is_identity_table(table)
+    )
+    names = {
+        first_generic.name,
+        "tenant_config",
+        "platform_principals",
+        "cli_principals",
+        "accounts",
+    }
+    selected = [table for table in tables if table.name in names]
+    assert {table.name for table in selected} == names
+    monkeypatch.setattr(tenant_retirement, "purge_tables", selected.copy)

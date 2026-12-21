@@ -59,6 +59,7 @@ from daimon.core.stores import (
 from daimon.core.stores import tenant_retirement as store
 from daimon.core.stores.domain import AccountRow, TenantRow
 from daimon.core.stores.tenants import get_tenant
+from daimon.testing.db import limit_retirement_phase_tables
 from daimon.testing.factories import (
     make_account,
     make_agent_memory_store,
@@ -341,10 +342,26 @@ async def test_a_session_left_in_the_previous_workspace_is_deleted_there(
 
 
 async def test_purge_leaves_no_row_in_any_purged_table(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tenant_id = await _seed(db_session, db_session_factory, "purged-guild")
-    await tenant_retirement.retire(db_session_factory, tenant_id=tenant_id, doors=())
+    visited: list[str] = []
+    real_batch = store.purge_batch
+
+    async def record_batch(session: AsyncSession, **kwargs: Any) -> int | None:
+        visited.append(kwargs["table"].name)
+        return await real_batch(session, **kwargs)
+
+    monkeypatch.setattr(store, "purge_batch", record_batch)
+    assert await tenant_retirement.retire(db_session_factory, tenant_id=tenant_id, doors=())
+    expected = [
+        table.name
+        for table in store.tenant_tables()
+        if table.name not in store.KEEP_FOR_ACCOUNTING and table.name != "security_audit_events"
+    ]
+    assert visited == expected, "the full retirement visits every purge table in dependency order"
     for table in store.tenant_tables():
         if table.name in store.KEEP_FOR_ACCOUNTING:
             continue
@@ -3379,6 +3396,7 @@ async def test_two_retirements_recognize_the_same_completion(
 ) -> None:
     from daimon.core.stores.tenant_erasure import TenantMissingError
 
+    limit_retirement_phase_tables(monkeypatch)
     sm = _erasure_sessions(db_committing_engine)
     account_id = uuid.UUID(int=1)
     old = datetime(2026, 1, 1, tzinfo=UTC)
@@ -4581,6 +4599,7 @@ async def test_retirement_generation_is_checked_at_every_step(
     where: str,
     replacement: str,
 ) -> None:
+    limit_retirement_phase_tables(monkeypatch)
     sm = _erasure_sessions(db_committing_engine)
     archived = datetime(2026, 1, 1, tzinfo=UTC)
     replacement_id = uuid.UUID(int=1)
@@ -5091,6 +5110,7 @@ async def test_retirement_does_not_mislabel_unrelated_failures(
 async def lifecycle_attempts(db_clean, db_committing_engine, monkeypatch, phase):
     from daimon.core.stores.tenant_erasure import OperatorReview
 
+    limit_retirement_phase_tables(monkeypatch)
     sm = _erasure_sessions(db_committing_engine)
     account_id = uuid.UUID(int=1)
     doors = (make_erasure_receiver(),)

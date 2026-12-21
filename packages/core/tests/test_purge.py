@@ -3408,17 +3408,22 @@ async def test_destructive_iteration_is_ordered(
     ],
 )
 async def test_capture_collections_use_bounded_binds(
-    db_clean: None,
-    db_committing_engine: AsyncEngine,
+    db_session: AsyncSession,
     selection: str,
 ) -> None:
     from daimon.core.stores import github_links, web_sessions
     from daimon.testing.factories import make_web_person
 
-    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    # Both sessions share an outer transaction. The writer cannot commit the bulk fixtures.
+    connection = await db_session.connection()
+    sm = async_sessionmaker(
+        connection,
+        expire_on_commit=False,
+        join_transaction_mode="rollback_only",
+    )
     identifiers = [uuid.UUID(int=index << 96) for index in range(1, 33001)]
-    people_ids = set()
-    session_ids = set()
+    people_ids: set[uuid.UUID] = set()
+    session_ids: set[uuid.UUID] = set()
     async with sm.begin() as writer:
         tenant = await make_tenant(writer, id=identifiers[0], workspace_id="1")
         account = await make_account(writer, id=identifiers[0], tenant=tenant)
@@ -3484,12 +3489,18 @@ async def test_capture_collections_use_bounded_binds(
             )
     statements: list[str] = []
 
-    def bounded(conn, cursor, statement, params, context, executemany):
+    def bounded(
+        _conn: object,
+        _cursor: object,
+        statement: str,
+        params: tuple[object, ...],
+        *_: object,
+    ) -> None:
         statements.append(statement)
         bound = 4 if selection in ("browser_tenant", "browser_tenant_empty") else 2
         assert len(params) <= bound, "the collection must use a bounded number of driver binds"
 
-    event.listen(db_committing_engine.sync_engine, "before_cursor_execute", bounded)
+    event.listen(connection.sync_connection, "before_cursor_execute", bounded)
     try:
         async with sm() as session:
             if selection == "routes":
@@ -3543,7 +3554,10 @@ async def test_capture_collections_use_bounded_binds(
                     session, account_ids=identifiers, tenant_id=tenant.id
                 ) == tuple(range(1, 33001))
     finally:
-        event.remove(db_committing_engine.sync_engine, "before_cursor_execute", bounded)
+        event.remove(connection.sync_connection, "before_cursor_execute", bounded)
+    assert connection.in_transaction(), "the bulk fixtures must stay in the outer transaction"
+    await db_session.rollback()
+    assert await db_session.get(Tenant, identifiers[0]) is None, "no bulk fixture was committed"
     assert any("ANY" in sql and "UUID[]" in sql for sql in statements), "use a typed UUID array"
     if selection in ("tenants", "tenant_rows", "accounts", "account_rows"):
         clause = "FOR KEY SHARE" if selection in ("tenants", "tenant_rows") else "FOR UPDATE NOWAIT"
