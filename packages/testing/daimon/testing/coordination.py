@@ -16,6 +16,8 @@ from daimon.core.posted_controls import tool_rule_confirmation as rules
 from daimon.core.posted_controls.confirmation import ConfirmationCard
 from daimon.core.posted_controls.lifecycle import drain_card_edits
 from daimon.core.stores import agent_tool_rules
+from daimon.core.stores.daimon_admins import change_grant
+from daimon.core.stores.domain import ChatPlatform
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
@@ -47,7 +49,10 @@ async def wait_parked(
 
 RETIREMENT_CASES = ("complete", "cancel", "construction-failure")
 LIVE_SAVE_CASES = ("cancel-live", "stale", "revoked")
-APPROVAL_CASES = (*RETIREMENT_CASES, *LIVE_SAVE_CASES)
+MEMBERSHIP_CASES = ("departed", "lookup-failed")
+REFUSED_SAVE_CASES = ("revoked", *MEMBERSHIP_CASES)
+APPROVAL_CASES = (*RETIREMENT_CASES, *LIVE_SAVE_CASES, "native")
+MEMBERSHIP_APPROVAL_CASES = (*APPROVAL_CASES, *MEMBERSHIP_CASES)
 SHUTDOWN_CASES = ("normal", "close", "both")
 
 
@@ -82,8 +87,21 @@ async def assert_saved_rule(
             agent_id=reference.agent_id,
             tool_key=reference.tool_key,
         )
-    if mode in {"removed", "revoked", "failure"}:
+    if mode in {"removed", "failure", *REFUSED_SAVE_CASES}:
+        from daimon.core._models import AgentToolRuleHistoryRecord
+        from sqlalchemy import func, select
+
         assert row is None
+        async with factory() as session:
+            assert not await agent_tool_rules.list_stored_rules(
+                session, tenant_id=reference.tenant_id
+            )
+            history = await session.scalar(
+                select(func.count())
+                .select_from(AgentToolRuleHistoryRecord)
+                .where(AgentToolRuleHistoryRecord.tenant_id == reference.tenant_id)
+            )
+        assert history == 0
         return
     assert row is not None
     expected = ("ask", "other-admin") if mode == "stale" else ("allow", clicker)
@@ -105,16 +123,23 @@ class ApprovalRace:
         self.clicker = clicker
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
-        self.authorized = True
+        self.platform: ChatPlatform
         self.tasks: list[asyncio.Task[rules.SaveResult]] = []
         self.registrations: list[int] = []
         self.writes = 0
 
-    async def prompt(self, original: ConfirmationPrompt) -> ConfirmationPrompt:
+    async def prompt(
+        self,
+        original: ConfirmationPrompt,
+        *,
+        platform: ChatPlatform,
+        workspace_id: str,
+    ) -> ConfirmationPrompt:
         from daimon.testing.factories import make_tenant
 
+        self.platform = platform
         async with self.factory.begin() as session:
-            tenant = await make_tenant(session)
+            tenant = await make_tenant(session, platform=platform, workspace_id=workspace_id)
         reference = ToolRuleCardReference(
             tenant_id=tenant.id,
             agent_id="ma-1",
@@ -122,12 +147,23 @@ class ApprovalRace:
             tool_key="issues/create_issue",
             server_url="https://example.test/mcp",
         )
+        if self.mode != "native":
+            await self.change_grant(reference)
         prompt = original.model_copy(update={"tool_rules_enabled": True, "tool_rule": reference})
         return await rules.snapshot_tool_rule(prompt, self.factory)
 
-    async def subject(self, clicker: str, db: AsyncSession | None = None) -> Subject:
-        assert clicker == self.clicker
-        return Subject(is_admin=self.authorized, platform_user_id=clicker)
+    async def change_grant(self, reference: ToolRuleCardReference, *, revoke: bool = False) -> None:
+        async with self.factory.begin() as session:
+            await change_grant(
+                session,
+                tenant_id=reference.tenant_id,
+                platform=self.platform,
+                subject_kind="user",
+                subject_id=self.clicker,
+                actor_user_id="owner",
+                is_platform_admin=True,
+                revoke=revoke,
+            )
 
     async def arm(
         self,
@@ -202,7 +238,7 @@ class ApprovalRace:
                         await click
                     assert not save.done()
                 if self.mode == "revoked":
-                    self.authorized = False
+                    await self.change_grant(reference, revoke=True)
                 self.release.set()
                 outcome = await asyncio.shield(save)
                 if self.mode not in {"cancel", "cancel-live"}:
@@ -219,9 +255,10 @@ class ApprovalRace:
                     assert outcome == "stale"
                     assert "Approved once by" in rendered()
                     assert notice() == rules.STALE_RULE_MESSAGE
-                elif self.mode == "revoked":
+                elif self.mode in REFUSED_SAVE_CASES:
                     assert outcome == "failed"
                     assert "Approved once by" in rendered()
+                    assert "Always allowed by" not in rendered()
                     assert notice() == rules.SAVE_FAILED_MESSAGE
                 else:
                     assert outcome == "saved"

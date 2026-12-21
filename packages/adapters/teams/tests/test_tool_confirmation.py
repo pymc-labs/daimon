@@ -333,21 +333,31 @@ async def test_always_save_failure_marks_edit_done_and_approves_once(
 @pytest.mark.parametrize("mode", APPROVAL_CASES)
 async def test_blocked_always_save_does_not_block_retirement(monkeypatch, db_session_factory, mode):
     race = ApprovalRace(db_session_factory, mode, OTHER_AAD_OBJECT_ID)
-    prompt = await race.prompt(_prompt())
+    prompt = await race.prompt(_prompt(), platform="teams", workspace_id=ENTRA_TENANT_ID)
+    assert prompt.tool_rule is not None
     sender = FakeSender()
     cards = TeamsConfirmationCards(sender)
-    waiting = asyncio.create_task(
-        cards.hook(conversation_id=CONVERSATION_ID, service_url=SERVICE_URL)(prompt)
+    runtime = MagicMock(sessionmaker=db_session_factory, group_members=GroupMembersCache())
+    runtime.settings.turn = TurnSettings(channel_backends=False)
+    runtime.settings.teams.tenant_id = ENTRA_TENANT_ID
+    runtime.settings.teams.admin_team_id = "0f2c8a51-7d3e-4b9a-8c61-2e5f4a9b7c10"
+    owners = frozenset({OTHER_AAD_OBJECT_ID}) if mode == "native" else frozenset()
+    runtime.team_owners = AsyncMock(return_value=owners)
+    runtime.team_members = AsyncMock(return_value=frozenset({OTHER_AAD_OBJECT_ID}))
+    hook = cards.hook(
+        conversation_id=CONVERSATION_ID,
+        service_url=SERVICE_URL,
+        team_group_id=runtime.settings.teams.admin_team_id,
+        runtime=runtime,
+        tenant_id=prompt.tool_rule.tenant_id,
     )
+    waiting = asyncio.create_task(hook(prompt))
     async with asyncio.timeout(2):
         while not sender.sent:
             await asyncio.sleep(0)
     token_match = re.search(r'"token":"([^"]+)"', _json(sender, 0))
     assert token_match is not None
     token = token_match.group(1)
-    posted = cards._controls.cards[token]
-    object.__setattr__(posted, "rule_factory", db_session_factory)
-    object.__setattr__(posted, "rule_subject", race.subject)
     await race.arm(monkeypatch, confirmation_module, prompt)
     action = _click(token, "always", OTHER_AAD_OBJECT_ID)
     response = await cards.on_action(action)

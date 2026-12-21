@@ -352,6 +352,91 @@ async def test_github_authority_when_web_or_platform_admin_then_follows_github_c
     )
 
 
+@pytest.mark.parametrize("chat_admin", [False, True], ids=["workspace-only", "synced-admin"])
+async def test_repository_authority_after_a_web_turn(
+    db_clean, db_committing_engine, web_client, tmp_path, chat_admin
+):
+    from decimal import Decimal
+
+    from daimon.core.stores import workspace_members
+    from daimon.core.stores.accounts import get_account
+    from daimon.core.stores.tenants import get_tenant
+    from daimon.core.turn.outcomes import drain_outcomes
+    from daimon.testing.builders import provision_workspace
+    from daimon.testing.turn_router import AGENT_ID, AGENT_TEXT, build_turn_router
+
+    from .agent_support import NOW
+    from .chat_support import build_turns, one_session, sse_frames
+
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with factory() as db:
+        agents, owner, other = await agent_people(db)
+        tenant = await get_tenant(db, owner.tenant_id)
+        assert tenant is not None
+    await provision_workspace(factory, tenant.external_id, signup_credit=Decimal("100"))
+    if not chat_admin:
+        await make_admin(factory, other)
+    async with factory.begin() as db:
+        await create_platform_principal(
+            db,
+            tenant_id=other.tenant_id,
+            platform="discord",
+            external_id="u-77",
+            account_id=other.account_id,
+        )
+        await workspace_members.replace_members(
+            db,
+            tenant_id=other.tenant_id,
+            members={"u-77": chat_admin},
+            workspace_name="Test workspace",
+            now=NOW,
+        )
+        account = await get_account(db, other.account_id)
+        assert account is not None and account.role is Role.USER
+
+    token = await sign_in_token(factory, other)
+    turns = build_turns(factory, build_turn_router(str(other.tenant_id)), tmp_path)
+    with one_session():
+        async with web_client(sessionmaker=factory, turns=turns, now=lambda: NOW) as client:
+            client.cookies.set("__Host-daimon_web", token, domain="web.example.com")
+            client.headers.update(OWN)
+            opened = await client.post("/api/chat/sessions", json={"agent_id": AGENT_ID})
+            opened.raise_for_status()
+            sid = opened.json()["id"]
+            sent = await client.post(
+                f"/api/chat/sessions/{sid}/messages",
+                json={"id": str(uuid.uuid4()), "content": "hi", "attachments": []},
+            )
+            sent.raise_for_status()
+            await turns.drain(3)
+            await drain_outcomes()
+            frames = sse_frames(sent.text)
+            assert frames[-1][1]["message"]["content"] == AGENT_TEXT
+
+    async with factory() as db:
+        account = await get_account(db, other.account_id)
+        assert account is not None and account.role is Role.USER
+
+    url = "/api/agents/ag_w/github"
+    async with agent_client(
+        agents, owner.tenant_id, factory, token, settings=_configured()
+    ) as client:
+        panel = await client.get(url)
+        link = await client.post(f"{url}/connect", headers=OWN)
+    panel.raise_for_status()
+    assert (
+        panel.json()["can_manage"],
+        panel.json()["can_connect"],
+        link.status_code,
+    ) == (chat_admin, chat_admin, 200 if chat_admin else 403)
+    if chat_admin:
+        pinned = link.json()["url"].rsplit("/", 1)[1]
+        async with factory() as db:
+            invitation = await github_connect.get_invitation(db, github_connect.digest(pinned))
+        assert invitation is not None
+        assert invitation.requester_platform_user_id == "u-77"
+
+
 async def test_connect_when_unconfigured_then_409_and_when_configured_then_link(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:

@@ -31,7 +31,7 @@ from daimon.core.posted_controls.confirmation import (
 from daimon.core.posted_controls.lifecycle import drain_card_edits
 from daimon.core.tool_safety import ToolCall
 from daimon.testing.coordination import (
-    APPROVAL_CASES,
+    MEMBERSHIP_APPROVAL_CASES,
     SHUTDOWN_CASES,
     ApprovalRace,
     check_rule_shutdown,
@@ -784,17 +784,53 @@ def test_an_admin_card_without_details_posts_no_empty_section():
     assert all(texts), f"every section has text: {texts}"
 
 
-@pytest.mark.parametrize("mode", APPROVAL_CASES)
+@pytest.mark.parametrize("mode", MEMBERSHIP_APPROVAL_CASES)
 async def test_blocked_always_save_does_not_block_retirement(monkeypatch, db_session_factory, mode):
+    from daimon.adapters.slack.admin import WorkspaceWebClient
+
     race = ApprovalRace(db_session_factory, mode, "U2")
-    prompt = await race.prompt(_prompt())
+    prompt = await race.prompt(_prompt(), platform="slack", workspace_id="T_HOST")
+    assert prompt.tool_rule is not None
     cards = SlackConfirmationCards()
-    client = _client()
-    waiting, approve_id = await _post(cards, client, prompt)
-    token = approve_id.split(":")[1]
-    posted = cards._controls.cards[token]
-    object.__setattr__(posted, "rule_factory", db_session_factory)
-    object.__setattr__(posted, "rule_subject", race.subject)
+    runtime = MagicMock(sessionmaker=db_session_factory)
+    runtime.settings.turn = TurnSettings(channel_backends=False)
+    client = MagicMock(spec=WorkspaceWebClient)
+    client.team_id = "T_HOST"
+    client.runtime = runtime
+    client.chat_postMessage = AsyncMock(return_value={"ts": "1700.1"})
+    client.chat_update = AsyncMock()
+    client.chat_postEphemeral = AsyncMock()
+
+    async def users_info(*, user):
+        assert user == "U2"
+        if race.release.is_set() and mode == "lookup-failed":
+            raise TimeoutError("membership unavailable")
+        return {
+            "ok": True,
+            "user": {
+                "id": user,
+                "team_id": "T_HOST",
+                "deleted": race.release.is_set() and mode == "departed",
+                "is_bot": False,
+                "is_admin": mode == "native",
+            },
+        }
+
+    client.users_info = AsyncMock(side_effect=users_info)
+    hook = cards.hook(
+        client,
+        team_id="T_HOST",
+        channel="C1",
+        thread_ts="1699.9",
+        runtime=runtime,
+        tenant_id=prompt.tool_rule.tenant_id,
+    )
+    waiting = asyncio.create_task(hook(prompt))
+    async with asyncio.timeout(2):
+        while not client.chat_postMessage.await_count:
+            await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    (token,) = cards._controls.cards
     await race.arm(monkeypatch, confirmation_module, prompt)
     payload = _click(f"dcf:{token}:always", "U2")
     click = asyncio.create_task(cards.handle_click(payload))

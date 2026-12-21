@@ -36,7 +36,7 @@ from daimon.core.posted_controls.confirmation import (
 from daimon.core.posted_controls.lifecycle import drain_card_edits
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
 from daimon.testing.coordination import (
-    APPROVAL_CASES,
+    MEMBERSHIP_APPROVAL_CASES,
     RETIREMENT_CASES,
     SHUTDOWN_CASES,
     ApprovalRace,
@@ -333,20 +333,44 @@ async def test_always_save_failure_approves_once(
     )
 
 
-@pytest.mark.parametrize("mode", APPROVAL_CASES)
+@pytest.mark.parametrize("mode", MEMBERSHIP_APPROVAL_CASES)
 async def test_blocked_always_save_does_not_block_retirement(monkeypatch, db_session_factory, mode):
+    from daimon.core.config import TurnSettings
+
     race = ApprovalRace(db_session_factory, mode, "222")
-    prompt = await race.prompt(_prompt())
-    channel = MagicMock()
+    prompt = await race.prompt(_prompt(), platform="discord", workspace_id="987654321")
+    assert prompt.tool_rule is not None
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.guild.id = 987654321
+    channel.guild.owner_id = 999
+    member = MagicMock(spec=discord.Member)
+    member.id = 222
+    member.bot = False
+    member.guild = channel.guild
+    member.roles = []
+    member.guild_permissions = discord.Permissions(administrator=mode == "native")
+
+    async def fetch(user_id):
+        assert user_id == 222
+        if race.release.is_set():
+            if mode == "departed":
+                raise discord.NotFound(MagicMock(status=404, reason="gone"), "gone")
+            if mode == "lookup-failed":
+                raise discord.HTTPException(MagicMock(status=503, reason="busy"), "busy")
+        return member
+
+    channel.guild.fetch_member = AsyncMock(side_effect=fetch)
+    runtime = MagicMock(sessionmaker=db_session_factory)
+    runtime.settings.turn = TurnSettings(channel_backends=False)
+    runtime.settings.discord = None
     message = SimpleNamespace(id=123, edit=AsyncMock())
     channel.send = AsyncMock(return_value=message)
-    waiting = asyncio.create_task(discord_confirmation_hook(channel)(prompt))
+    hook = discord_confirmation_hook(channel, runtime=runtime, tenant_id=prompt.tool_rule.tenant_id)
+    waiting = asyncio.create_task(hook(prompt))
     async with asyncio.timeout(2):
         while not channel.send.await_count:
             await asyncio.sleep(0)
     view = channel.send.await_args.kwargs["view"]
-    view._rule_factory = db_session_factory
-    view._rule_subject = race.subject
     await race.arm(monkeypatch, confirmation_module, prompt)
     interaction = _interaction(222)
     click = asyncio.create_task(_buttons(view)[2].callback(interaction))
@@ -1249,11 +1273,16 @@ class _RoomWorld:
         from daimon.core.channel_audience import ChannelAudience
 
         self.contained = False
+        self.unreadable = False
+        self.reads = 0
         self.mode = mode
 
         async def fact(
             session: object, *, tenant_id: object, platform: str, channel_id: str, **_: object
         ) -> Any:
+            self.reads += 1
+            if self.unreadable:
+                raise RuntimeError("audience unavailable")
             return ChannelAudience(
                 contained=self.contained, known=True, narrow=False, source="live"
             )
@@ -1340,29 +1369,88 @@ async def test_a_card_in_mode_off_or_shadow_posts_in_a_contained_room(
             await waiting
 
 
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("failure", [False, True], ids=["outsider", "unreadable"])
 async def test_the_answer_and_the_retire_edits_of_a_card_are_gated_too(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, mode: str, failure: bool
 ) -> None:
-    world = _RoomWorld(monkeypatch)
+    from daimon.core.posted_controls.lifecycle import queue_card_edit
+
+    world = _RoomWorld(monkeypatch, mode=mode)
     channel, check = world.hook_channel()
     monkeypatch.setattr(confirmation_module, "_card_audience_check", lambda *a, **k: check)
     message = channel.send.return_value
     waiting = asyncio.create_task(discord_confirmation_hook(channel)(_agent_written_prompt()))
-    while not channel.send.await_count:
-        await asyncio.sleep(0)
-    view = channel.send.await_args.kwargs["view"]
-    world.contained = True  # an outsider joined while the card waited
     click = _interaction(111)
-    await _buttons(view)[0].callback(click)
-    click.response.edit_message.assert_not_awaited()
-    click.response.defer.assert_awaited_once_with()
-    click.edit_original_response.assert_not_awaited()
-    notice = click.followup.send.await_args.kwargs
-    assert notice["ephemeral"] is True
-    result = await asyncio.wait_for(waiting, timeout=1)
-    assert isinstance(result, ApprovedConfirmation), "the person's answer still counts"
-    await result.retire_unsent()
-    message.edit.assert_not_awaited()
+    release = asyncio.Event()
+    operation = None
+
+    async def behind_previous_edit(view, edit):
+        nonlocal operation
+        entered = asyncio.Event()
+        release.clear()
+
+        async def previous():
+            entered.set()
+            await release.wait()
+
+        queue_card_edit(
+            previous(),
+            card_key=view.card_key,
+            failure_errors=(RuntimeError,),
+            failed_event="test.previous_edit_failed",
+        )
+        await entered.wait()
+        operation = asyncio.create_task(edit())
+        await asyncio.sleep(0)
+        assert not operation.done()
+        world.contained = not failure
+        world.unreadable = failure
+        release.set()
+        await operation
+        assert await drain_card_edits(1) == 0
+        world.contained = False
+        world.unreadable = False
+
+    try:
+        async with asyncio.timeout(3):
+            while not channel.send.await_count:
+                await asyncio.sleep(0)
+            view = channel.send.await_args.kwargs["view"]
+            initial_reads = world.reads
+            assert initial_reads == (0 if mode == "off" else 1)
+            await behind_previous_edit(view, lambda: _buttons(view)[0].callback(click))
+            result = await waiting
+            assert isinstance(result, ApprovedConfirmation)
+            assert result.answer == "approved"
+            answer_edits = (
+                click.response.edit_message.await_count + click.edit_original_response.await_count
+            )
+            assert answer_edits == int(mode != "on")
+            assert world.reads == initial_reads + int(mode != "off")
+            if mode == "off":
+                click.response.edit_message.assert_awaited_once()
+                click.response.defer.assert_not_awaited()
+            else:
+                click.response.defer.assert_awaited_once_with()
+                click.response.edit_message.assert_not_awaited()
+            if mode == "on":
+                assert click.followup.send.await_args.kwargs["ephemeral"] is True
+            else:
+                click.followup.send.assert_not_awaited()
+            await behind_previous_edit(view, result.retire_unsent)
+            assert message.edit.await_count == int(mode != "on")
+            assert world.reads == initial_reads + 2 * int(mode != "off")
+            if mode != "on":
+                assert "Stopped" in _said(message.edit.await_args.kwargs)
+    finally:
+        release.set()
+        if operation is not None:
+            await asyncio.gather(operation, return_exceptions=True)
+        if not waiting.done():
+            waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+        await drain_card_edits(1)
 
 
 @pytest.mark.parametrize("blocked", ["defer", "audience", None])
