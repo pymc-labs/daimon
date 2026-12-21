@@ -17,6 +17,7 @@ from daimon.core.confirmation import ConfirmationPrompt, ToolRuleCardReference
 from daimon.core.membership import Membership
 from daimon.core.native_admins import AdminCaller, load_live_subject
 from daimon.core.stores import agent_tool_rules
+from daimon.core.stores.identity import find_platform_principal
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger(__name__)
@@ -41,7 +42,14 @@ def rule_reader(
         source = factory() if db is None else nullcontext(db)
         async with source as session:
             facts = await read_membership(clicker, session)
-            return await load_live_subject(
+            if facts.is_member is not True or facts.is_bot:
+                return Subject()
+            principal = await find_platform_principal(
+                session, tenant_id=tenant_id, platform=platform, external_id=clicker
+            )
+            if principal is not None and principal.foreign_home_id is not None:
+                return Subject()
+            subject = await load_live_subject(
                 session,
                 tenant_id=tenant_id,
                 platform=platform,
@@ -51,8 +59,8 @@ def rule_reader(
                     role_ids=facts.role_ids,
                 ),
                 action=DelegatedAction.TOOL_RULES,
-                membership=facts,
             )
+            return replace(subject, verified_membership=True)
 
     return read
 

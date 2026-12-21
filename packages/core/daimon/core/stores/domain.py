@@ -1829,6 +1829,7 @@ class ChatStandingRow(BaseModel):
     synced: bool
     member: bool
     is_admin: bool
+    foreign_home_id: str | None = None
 
     @property
     def admitted(self) -> bool:

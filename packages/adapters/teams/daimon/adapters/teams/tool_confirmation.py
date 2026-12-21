@@ -26,7 +26,8 @@ from daimon.adapters.teams.card_actions import (
     toast,
 )
 from daimon.adapters.teams.deployment_admins import admin_team_owners, is_deployment_admin
-from daimon.adapters.teams.identity import canonical_uuid
+from daimon.adapters.teams.direct_chats import BotNotInTeam, DirectChats
+from daimon.adapters.teams.identity import canonical_uuid, foreign_tenant
 from daimon.adapters.teams.lifecycle import TEAMS_SEND_ERRORS, TeamsSender
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import Subject
@@ -37,6 +38,7 @@ from daimon.core.confirmation import (
     ConfirmationPrompt,
 )
 from daimon.core.membership import Membership
+from daimon.core.native_admins import GroupLookupFailed
 from daimon.core.outbound.opt_out import tag_opt_outs
 from daimon.core.posted_controls.confirmation import (
     NOT_YOURS_MESSAGE,
@@ -236,14 +238,22 @@ class _PostedCard:
     check_admin: Callable[[ConfirmationPrompt, str], Awaitable[str | None]] | None = None
     rule_factory: async_sessionmaker[AsyncSession] | None = None
     rule_subject: RuleReader | None = None
+    entra_tenant_id: str | None = None
 
 
 class TeamsConfirmationCards:
     """Posted confirmation cards awaiting a click, keyed by token."""
 
-    def __init__(self, sender: TeamsSender, *, feed: ActivityFeed | None = None) -> None:
+    def __init__(
+        self,
+        sender: TeamsSender,
+        *,
+        feed: ActivityFeed | None = None,
+        direct: DirectChats | None = None,
+    ) -> None:
         self._sender = sender
         self._feed = feed
+        self._direct = direct
         self._controls = PostedConfirmations[_PostedCard]()
         self._always_tasks: set[asyncio.Task[None]] = set()
 
@@ -325,6 +335,15 @@ class TeamsConfirmationCards:
             )
             if role is Role.ADMIN:
                 return Membership(is_member=True, is_admin=True)
+            if team_group_id is None and self._direct is not None:
+                try:
+                    member = await self._direct.member(conversation_id, clicker, strict=True)
+                except (BotNotInTeam, *TEAMS_SEND_ERRORS):
+                    # An unavailable conversation roster proves nothing. An
+                    # installed team can independently confirm membership.
+                    pass
+                else:
+                    return Membership(is_member=member is not None)
             members = team_member_lookup(runtime, fresh=True)
             if members is None:
                 return Membership()
@@ -336,10 +355,16 @@ class TeamsConfirmationCards:
                     for installation in await list_teams_installations(db, tenant_id=tenant_id)
                 ]
             )
+            failed = False
             for group_id in groups:
-                if clicker in await members(group_id):
+                try:
+                    roster = await members(group_id)
+                except GroupLookupFailed:
+                    failed = True
+                    continue
+                if clicker in roster:
                     return Membership(is_member=True)
-            return Membership(is_member=False)
+            return Membership() if failed else Membership(is_member=False)
 
         rule_subject = rule_reader(
             rule_factory,
@@ -384,6 +409,11 @@ class TeamsConfirmationCards:
                     check_admin=check_admin,
                     rule_factory=rule_factory,
                     rule_subject=rule_subject,
+                    entra_tenant_id=(
+                        runtime.settings.teams.tenant_id
+                        if runtime is not None and runtime.settings.teams is not None
+                        else None
+                    ),
                 )
                 posted_cards.append(posted)
                 return posted
@@ -508,6 +538,14 @@ class TeamsConfirmationCards:
             return
         clicker = canonical_uuid(ctx.activity.from_.aad_object_id)
         if clicker is None:
+            return
+        host = canonical_uuid(ctx.activity.conversation.tenant_id)
+        if (
+            host is None
+            or (posted.entra_tenant_id is not None and host != posted.entra_tenant_id)
+            or foreign_tenant(ctx.activity.from_, ctx.activity.channel_data, ours=host) is not None
+        ):
+            await self._notify_clicker(ctx, ONLY_ADMIN_MESSAGE)
             return
         try:
             # Where the click came from is the origin; the card never names it.

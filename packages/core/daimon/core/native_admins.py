@@ -11,7 +11,6 @@ import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Final
 
 import httpx
@@ -330,30 +329,6 @@ class GroupMembersCache:
             done.exception()  # retrieved, so a lookup nobody awaits any more logs nothing
 
 
-@dataclass(frozen=True)
-class CurrentAuthority:
-    """A decision for this operation. None of these values is an account role."""
-
-    member: bool
-    platform_admin: bool
-    effective_admin: bool
-
-
-def current_authority(
-    *,
-    membership: Membership,
-    granted: bool = False,
-) -> CurrentAuthority:
-    """A grant can extend a confirmed human member's authority only."""
-    member = membership.is_member is True and not membership.is_bot
-    native = member and membership.is_admin
-    return CurrentAuthority(
-        member=member,
-        platform_admin=native,
-        effective_admin=native or (member and granted),
-    )
-
-
 class AdminCaller(BaseModel):
     """The live platform admin signal for one user."""
 
@@ -370,9 +345,8 @@ async def load_live_subject(
     platform: str,
     caller: AdminCaller,
     action: DelegatedAction | None = None,
-    membership: Membership | None = None,
 ) -> Subject:
-    """Read delegation only for an attested caller on the selected platform."""
+    """Build a subject from current platform evidence and uncached tenant grants."""
     admin = await is_daimon_admin(
         session,
         tenant_id=tenant_id,
@@ -380,15 +354,12 @@ async def load_live_subject(
         platform_user_id=caller.platform_user_id,
         is_platform_admin=caller.is_server_admin,
         role_ids=caller.role_ids,
-        membership=membership,
     )
-    native = caller.is_server_admin if membership is None else membership.is_admin
     return build_subject(
         is_admin=admin_for_action(
-            platform_admin=native and admin, daimon_admin=admin, action=action
+            platform_admin=caller.is_server_admin and admin, daimon_admin=admin, action=action
         ),
         platform_user_id=caller.platform_user_id,
-        verified_membership=None if membership is None else membership.is_member,
     )
 
 
@@ -455,13 +426,8 @@ async def is_daimon_admin(
     platform_user_id: str | None,
     is_platform_admin: bool,
     role_ids: Sequence[str] = (),
-    membership: Membership | None = None,
 ) -> bool:
-    """Combine the caller's platform evidence and this tenant's uncached grants.
-
-    Existing interaction callers supply an already attested identity. Readers
-    that perform a lookup pass its complete result, including unknown membership.
-    """
+    """Live platform authority or an uncached grant scoped to this registered tenant."""
     from daimon.core.stores.daimon_admins import has_grant
     from daimon.core.stores.tenants import get_tenant
 
@@ -473,21 +439,10 @@ async def is_daimon_admin(
         or not platform_user_id
     ):
         return False
-    facts = (
-        membership
-        if membership is not None
-        else Membership(is_member=True, is_admin=is_platform_admin, role_ids=tuple(role_ids))
+    return is_platform_admin is True or await has_grant(
+        session,
+        tenant_id=tenant_id,
+        platform=platform,
+        user_id=platform_user_id,
+        role_ids=role_ids,
     )
-    authority = current_authority(membership=facts)
-    if not authority.member or authority.platform_admin:
-        return authority.platform_admin
-    return current_authority(
-        membership=facts,
-        granted=await has_grant(
-            session,
-            tenant_id=tenant_id,
-            platform=platform,
-            user_id=platform_user_id,
-            role_ids=facts.role_ids,
-        ),
-    ).effective_admin
