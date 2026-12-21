@@ -8,8 +8,9 @@ Processes == {P1, P2}
 Answers == {"ack", "lost", "down"}
 Changes == {"none", "rename", "erase", "pause", "owner", "return",
             "new", "time", "marker", "finish", "heal", "mark"}
-Stages == {"idle", "claimed", "sent", "cut", "first", "between",
-           "settled", "closed", "dead", "unstarted", "returned", "fallback"}
+Stages == {"idle", "claimed", "sent", "revoking", "cut", "revokeFailed",
+           "grantExpired", "first", "between", "settled", "closed", "dead",
+           "unstarted", "returned", "fallback"}
 
 VARIABLES lockOwner, status, claimedBy, dispatches, result, slot, db, h
 vars == <<lockOwner, status, claimedBy, dispatches, result, slot, db, h>>
@@ -91,7 +92,13 @@ DispatchErrorRecordLost == Complete(NoResult)
 Interrupt ==
     /\ status = Pending
     /\ h.stage = "sent"
-    /\ h' = [h EXCEPT !.stage = "cut"]
+    /\ h' = [h EXCEPT !.stage = "revoking"]
+    /\ UNCHANGED <<lockOwner, status, claimedBy, dispatches, result, slot, db>>
+
+GrantExit ==
+    /\ h.stage = "revoking"
+    /\ \E nextStage \in {"cut", "revokeFailed", "grantExpired"} :
+           h' = [h EXCEPT !.stage = nextStage]
     /\ UNCHANGED <<lockOwner, status, claimedBy, dispatches, result, slot, db>>
 
 CutRow(r, t) ==
@@ -99,8 +106,9 @@ CutRow(r, t) ==
               !.err = IF r.err = 0 THEN 1 ELSE r.err]
 
 FirstWrite(a) ==
-    /\ h.stage = "cut"
+    /\ h.stage \in {"cut", "revokeFailed", "grantExpired"}
     /\ a \in Answers
+    /\ h.stage = "grantExpired" => a = "down"
     /\ db' = IF a = "down" THEN db ELSE CutRow(db, 1)
     /\ h' = [h EXCEPT !.stage = "first", !.first = a,
                        !.requested = (a # "ack"),
@@ -278,6 +286,7 @@ DispatchAny ==
     \/ DispatchError
     \/ DispatchErrorRecordLost
     \/ Interrupt
+    \/ GrantExit
     \/ FirstAny
     \/ FirstOffer
     \/ SettleAny
@@ -298,6 +307,7 @@ CutNext ==
     \/ ClaimAny
     \/ SendAny
     \/ Interrupt
+    \/ GrantExit
     \/ FirstAny
     \/ FirstOffer
     \/ CompeteAny
@@ -449,6 +459,36 @@ UnstartedNeverDispatched ==
 ReturnedSlotNotRecorded ==
     (h.releaseAnswer \in {"ack", "lost"} /\ h.stage = "closed")
         => (db.next = 1 /\ h.writes = 0 /\ h.offers = 0)
+
+GrantExitPreservesInterruption ==
+    h.stage \in {"revoking", "cut", "revokeFailed", "grantExpired"} =>
+        /\ status = Pending
+        /\ dispatches = 1
+        /\ result = NoResult
+        /\ h.first = "none"
+        /\ h.writes = 0
+        /\ h.offers = 0
+        /\ Missing(db)
+        /\ Moved(db)
+
+CommittedFallbackEnabled ==
+    (h.stage = "fallback" /\ h.releaseAnswer = "down") =>
+        /\ ENABLED (Fallback("ack")
+                    /\ CutNext
+                    /\ status' = Done
+                    /\ result' = Error
+                    /\ db' = CutRow(db, 2)
+                    /\ h'.stage = "closed"
+                    /\ h'.writes = 1
+                    /\ h'.offers = 1)
+        /\ ENABLED (Fallback("lost")
+                    /\ CutNext
+                    /\ status' = Done
+                    /\ result' = Error
+                    /\ db' = CutRow(db, 2)
+                    /\ h'.stage = "closed"
+                    /\ h'.writes = 1
+                    /\ h'.offers = 0)
 
 PendingEventuallyCompletes == status = Pending ~> status = Done
 FirstOccurrenceAdvances == (slot = 1 /\ status = Done) ~> (slot = 2)

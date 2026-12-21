@@ -71,12 +71,12 @@ discord_test_connections	DiscordTestConnections	DiscordTestConnectionsShared	vio
 privacy_delete	PrivacyDelete	PrivacyDeleteSafe	clean	49	-	durable local commit keeps upstream work across crashes and failures
 privacy_delete	PrivacyDelete	PrivacyDeleteUnsafe	violates:LocalDeletionTracked	2	-	old local commit loses the target immediately
 privacy_delete	PrivacyDelete	PrivacyDeleteProgress	clean	49	-	fair restarts and successful API calls eventually delete the session
-scheduler	RoutineScheduler	RoutineScheduler	clean	3584	-	two schedulers, atomic claims and interrupted settlement
-scheduler	RoutineScheduler	RoutineSchedulerProgress	clean	3584	-	pending completes and the first occurrence advances under fairness
-scheduler	RoutineScheduler	InterruptedRecovery	clean	6683	-	interruption, competing writes, guarded skip and process death
-scheduler	RoutineScheduler	InterruptedBefore	violates:MissingCompletionRecovered	146	-	missing recovery leaves the completion absent
-scheduler	RoutineScheduler	InterruptedOverwrite	violates:NoDuplicateCompletion	146	-	removed completion guards overwrite an existing finish
-scheduler	RoutineScheduler	InterruptedSkip	violates:WinningSchedulePreserved	293	-	removed recovery skip fence consumes a competing schedule
+scheduler	RoutineScheduler	RoutineScheduler	clean	3632	-	two schedulers, atomic claims, grant exit and interrupted settlement
+scheduler	RoutineScheduler	RoutineSchedulerProgress	clean	3632	-	pending completes and the first occurrence advances under fairness
+scheduler	RoutineScheduler	InterruptedRecovery	clean	6695	-	grant exit, interrupted recovery, competing writes and committed fallback
+scheduler	RoutineScheduler	InterruptedBefore	violates:MissingCompletionRecovered	222	-	missing recovery leaves the completion absent
+scheduler	RoutineScheduler	InterruptedOverwrite	violates:NoDuplicateCompletion	222	-	removed completion guards overwrite an existing finish
+scheduler	RoutineScheduler	InterruptedSkip	violates:WinningSchedulePreserved	331	-	removed recovery skip fence consumes a competing schedule
 # ---- session preparation ----
 session_preparation	SessionPreparation	SessionPreparation	clean	3532	-	per-thread advisory lock, reuse/replace/handoff safety
 session_preparation	SessionPreparation	SessionPreparationProgress	clean	3532	-	liveness: every started caller returns
