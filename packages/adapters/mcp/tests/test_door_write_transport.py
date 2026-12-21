@@ -411,6 +411,7 @@ class Rig:
         self.client: ssl.SSLSocket | None = None
         self.clients: list[ssl.SSLSocket] = []
         self.client_fd = -1
+        self.client_fds: dict[ssl.SSLSocket, int] = {}
         self.wrap_arguments: list[dict[str, Any]] = []
         self.alpn_offers: list[list[str]] = []
         self.handshakes = 0
@@ -531,6 +532,7 @@ class Rig:
                 rig.client = result
                 rig.clients.append(result)
                 rig.client_fd = result.fileno()
+                rig.client_fds[result] = result.fileno()
                 rig.wrap_arguments.append(dict(kwargs))
             return result
 
@@ -542,7 +544,7 @@ class Rig:
             saved_alpn(self, protocols)
 
         def do_handshake(self: ssl.SSLSocket, *args: Any) -> None:
-            if self is not rig.client:
+            if self not in rig.client_fds:
                 return saved_handshake(self, *args)
             try:
                 saved_handshake(self, *args)
@@ -557,7 +559,7 @@ class Rig:
 
         def selected_alpn_protocol(self: ssl.SSLSocket) -> str | None:
             selected = saved_selected(self)
-            if self is rig.client:
+            if self in rig.client_fds:
                 rig.trace.append("alpn")
                 rig.alpn_selected.append(selected)
                 if rig.alpn_answer is not None:
@@ -565,7 +567,7 @@ class Rig:
             return selected
 
         def send(self: ssl.SSLSocket, data: Any, flags: int = 0) -> int:
-            if self is not rig.client:
+            if self not in rig.client_fds:
                 return saved_send(self, data, flags)
             index = rig.send_calls
             rig.send_calls += 1
@@ -605,7 +607,7 @@ class Rig:
             return count if claimed is None else claimed
 
         def recv(self: ssl.SSLSocket, buflen: int = 1024, flags: int = 0) -> bytes:
-            if self is not rig.client:
+            if self not in rig.client_fds:
                 return saved_recv(self, buflen, flags)
             if rig.in_writable:
                 if self.getblocking():
@@ -860,9 +862,10 @@ class Rig:
         return [s for s in self.guard_statements() if self.is_proof_select(s)]
 
     def ownership(self, tls: ssl.SSLSocket) -> bool:
-        if not self.clock_records:
+        task = asyncio.current_task()
+        record = next((item for item in reversed(self.clock_records) if item.task is task), None)
+        if record is None:
             return False
-        record = self.clock_records[-1]
         return bool(
             self.guard_open
             and asyncio.current_task() is record.task
@@ -877,7 +880,7 @@ class Rig:
             and record.physical is not None
             and getattr(record.driver, "_top_xact", None) is record.physical
             and record.driver.is_in_transaction()
-            and tls.fileno() == self.client_fd
+            and tls.fileno() == self.client_fds.get(tls)
         )
 
     # Cleanup ------------------------------------------------------------
@@ -2740,6 +2743,8 @@ HOLDERS = (
     "raises",
     "pre-secret",
     "concurrent",
+    "concurrent-before-send",
+    "concurrent-suffix",
 )
 
 
@@ -2845,8 +2850,9 @@ async def test_consumption_is_single_use_and_adjacent_to_send(
     rig = world.rig
     loop = asyncio.get_running_loop()
     secret = canary()
-    rig.provide(world.server_context, Reply(hold=asyncio.Event()) if name == "concurrent" else None)
-    if name in ("replay", "concurrent"):
+    release = asyncio.Event()
+    rig.provide(world.server_context, Reply(hold=release) if name == "concurrent" else None)
+    if name == "replay" or name.startswith("concurrent"):
         rig.provide(world.server_context)
     other_owner = asyncio.create_task(asyncio.Event().wait())
     tasks: list[asyncio.Task[Any]] = [other_owner]
@@ -2905,12 +2911,37 @@ async def test_consumption_is_single_use_and_adjacent_to_send(
             assert failures == []
             return
 
-        if name == "concurrent":
-            first, bound = start(transport, world)
+        if name.startswith("concurrent"):
+            paused = asyncio.Event()
+            body = approved_body(8192) if name == "concurrent-suffix" else BODY
+
+            async def pause_before_send(record: ClockRecord) -> None:
+                rig.on_clock = None
+                paused.set()
+                await release.wait()
+
+            async def pause_before_suffix() -> None:
+                paused.set()
+                await release.wait()
+
+            if name == "concurrent-before-send":
+                rig.on_clock = pause_before_send
+            elif name == "concurrent-suffix":
+                rig.on_finish_entry = pause_before_suffix
+
+            first, bound = start(transport, world, body=body)
             tasks.append(first)
-            peer_ready = await reached(rig.guard_ended, first)
-            assert peer_ready is True
+            checkpoint = rig.guard_ended if name == "concurrent" else paused
+            assert await reached(checkpoint, first) is True
             owner = bound.result()
+            owner_fd = rig.clients[0].fileno()
+            if name == "concurrent-before-send":
+                assert owner.consume_calls == 0
+                assert rig.send_calls == 0
+            elif name == "concurrent-suffix":
+                assert rig.guard_ended.is_set()
+                assert [len(part) for part in rig.accepted] == [4096]
+                assert rig.response_entries == 0
 
             async def contender() -> Any:
                 return await exchange(transport, world, owner)
@@ -2921,14 +2952,70 @@ async def test_consumption_is_single_use_and_adjacent_to_send(
             second_result, second_error = await collect(second)
             assert second_result is None
             assert_public(second_error, transport.WriteSuppressed, NOT_SENT)
-            rig.peers[0].reply.hold.set()
+            owner_pending = not first.done()
+            if name == "concurrent-suffix":
+                rig.now = rig.sample + 25.0
+            release.set()
             result, error = await collect(first)
             failures = await settle_peers(rig)
-            first_attempts = rig.first_attempts
-            assert first_attempts == 1
+            peer = rig.peers[0]
+            frame = request_bytes("/tools", "127.0.0.1:9443", body=body)
+            context = error.__context__ if error is not None else None
+            frames = (
+                [
+                    (entry.name, entry.lineno)
+                    for entry in traceback.extract_tb(context.__traceback__)
+                ]
+                if context is not None
+                else []
+            )
+            evidence = {
+                "cause": type(context).__name__,
+                "frames": frames,
+                "pending_before_release": owner_pending,
+                "trace": rig.trace,
+                "probes": rig.probes,
+                "accepted": [len(part) for part in rig.accepted],
+                "finish_entries": rig.finish_entries,
+                "response_entries": rig.response_entries,
+                "request_bytes": peer.application_bytes,
+                "request_complete": peer.request_complete.is_set(),
+                "records_sent": peer.records_sent,
+                "shutdown_started": peer.shutdown_started.is_set(),
+                "peer_end": type(peer.end).__name__,
+                "received": len(rig.received),
+                "read_ends": rig.read_ends,
+                "ready_calls": rig.ready_calls,
+            }
+            assert rig.first_attempts == 1, evidence
             assert owner.consumptions == 1
             assert owner.consume_calls == 2
+            assert error is None, evidence
             assert_success(result, error, (200, "application/json", False, ANSWER))
+            assert owner_pending is True
+            assert rig.connects == 2
+            assert len(rig.clients) == 2
+            assert rig.clients[0] is not rig.clients[1]
+            assert all(client.fileno() == -1 for client in rig.clients)
+            assert rig.probes == [(1, ssl.SSLWantReadError)] * 2
+            assert rig.finish_entries == 1
+            assert rig.response_entries == 1
+            assert rig.send_tasks == [first] * rig.send_calls
+            assert rig.send_fds == [owner_fd] * rig.send_calls
+            assert rig.owned_at_send is True
+            if name == "concurrent-suffix":
+                assert rig.accepted == [frame[:4096], frame[4096:]]
+                assert rig.guard_open_at_send == [True, False]
+            else:
+                assert rig.accepted == [frame]
+                assert rig.guard_open_at_send == [True]
+            assert peer.request == frame
+            assert peer.request_complete.is_set()
+            assert peer.records_sent == len(peer.reply.wire)
+            assert peer.shutdown_started.is_set()
+            assert peer.end is None
+            assert bytes(rig.received) == b"".join(peer.reply.wire)
+            assert rig.read_ends == [b""]
             assert peer_at(rig, 1).application_bytes == 0
             assert failures == []
             return
