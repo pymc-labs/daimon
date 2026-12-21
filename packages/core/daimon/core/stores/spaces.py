@@ -27,6 +27,7 @@ from daimon.core._models import (
     ChannelConfig,
     ConnectorToken,
     Space,
+    SpaceAgent,
     SpaceRoom,
     SpaceStatus,
     SpaceSwitchDecision,
@@ -94,6 +95,40 @@ async def space_ids(session: AsyncSession, *, tenant_id: uuid.UUID) -> SpaceIds:
         select(SpaceRoom.channel_id, SpaceRoom.space_id).where(SpaceRoom.tenant_id == tenant_id)
     )
     return SpaceIds(workspace, named, {r.channel_id: r.space_id for r in rooms})
+
+
+@dataclass(frozen=True)
+class SpaceBinding:
+    id: uuid.UUID
+    kind: str
+    label: str
+    pinned_agent: str | None
+    agent_id: str | None
+    agent_name: str | None
+
+
+async def space_bindings(session: AsyncSession, *, tenant_id: uuid.UUID) -> list[SpaceBinding]:
+    """Every stored Space and its current agent claim, including retained room sets."""
+    query = (
+        select(Space, SpaceAgent)
+        .outerjoin(
+            SpaceAgent,
+            and_(SpaceAgent.space_id == Space.id, SpaceAgent.tenant_id == tenant_id),
+        )
+        .where(Space.tenant_id == tenant_id)
+        .order_by(Space.kind, Space.label, Space.id)
+    )
+    return [
+        SpaceBinding(
+            space.id,
+            space.kind,
+            space.label,
+            space.pinned_agent_name,
+            claim.ma_agent_id if claim is not None else None,
+            claim.agent_name if claim is not None else None,
+        )
+        for space, claim in (await session.execute(query)).tuples()
+    ]
 
 
 def named_space_id(tenant_id: uuid.UUID, name: str) -> uuid.UUID:
