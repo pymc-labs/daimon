@@ -1158,8 +1158,8 @@ async def test_retirement_start_preserves_every_affected_workspace(
                 tenant_id=provisioned.tenant_id,
                 doors=(
                     make_erasure_receiver(),
-                    make_erasure_receiver("slack:2"),
-                    make_erasure_receiver("teams:3"),
+                    make_erasure_receiver("slack:2", name="records-two"),
+                    make_erasure_receiver("teams:3", name="records-three"),
                 ),
             )
             is not None
@@ -1188,8 +1188,22 @@ async def test_retirement_start_preserves_every_affected_workspace(
                 "https://records.example:443",
                 "preview",
             ),
-            (linked_home, "slack:2", "records", "daimon", "https://records.example:443", "preview"),
-            (linked_home, "teams:3", "records", "daimon", "https://records.example:443", "preview"),
+            (
+                linked_home,
+                "slack:2",
+                "records-two",
+                "daimon",
+                "https://records.example:443",
+                "preview",
+            ),
+            (
+                linked_home,
+                "teams:3",
+                "records-three",
+                "daimon",
+                "https://records.example:443",
+                "preview",
+            ),
             (
                 foreign_platform,
                 "discord:1",

@@ -617,7 +617,9 @@ async def test_automatic_retirement_distinguishes_capture_and_warning_failure(
     assert ("discord:1" in queries) is (failure != "capture")
     assert all(item["event"] != "tenant_retirement.erasure_pending" for item in logs)
     async with sm() as observer:
-        finished = dict((await observer.execute(select(Tenant.id, Tenant.retired_at))).tuples())
+        finished = dict(
+            (await observer.execute(select(Tenant.id, Tenant.retired_at))).tuples().all()
+        )
         assert (finished[target.id] is None) is (failure == "capture")
         assert finished[other.id] is not None
         pending = await erasure_work.pending_ids(observer)
