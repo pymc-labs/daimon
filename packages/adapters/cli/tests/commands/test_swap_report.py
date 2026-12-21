@@ -9,6 +9,7 @@ import uuid
 from collections.abc import AsyncIterable, AsyncIterator, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -37,6 +38,7 @@ from daimon.core.config import (
     load_settings,
 )
 from daimon.core.defaults.owned import owned_scope
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_personal_servers import visible_mcp_servers
 from daimon.core.permissions import SEALED_REFUSAL
 from daimon.core.scope import ChannelScopeRef
@@ -44,10 +46,14 @@ from daimon.core.space_access import NoRoom, Place, Room, Spaces, Standing, serv
 from daimon.core.spaces import WORKSPACE
 from daimon.core.stores import agent_tool_rules as store
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.agent_mcp_credentials import upsert_credential
+from daimon.core.stores.connector_tokens import upsert_connector_token
+from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.domain import TenantRow
+from daimon.core.stores.mcp_oauth_flows import create_flow, mark_flow_completed
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
-from daimon.core.stores.spaces import put_named_spaces, rule_rows, workspace_space_id
+from daimon.core.stores.spaces import mark_prepared, put_named_spaces, rule_rows, workspace_space_id
 from daimon.core.tool_safety import (
     ResolvedAgentToolRule,
     ToolSafetyPolicy,
@@ -55,7 +61,7 @@ from daimon.core.tool_safety import (
     operator_denied_key,
 )
 from daimon.testing.db import statements
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import tenant_metadata
 from daimon.testing.migrations import load_migration
 from hypothesis import HealthCheck, given, settings
@@ -1049,7 +1055,41 @@ PREVIEWS = {
     "drift": (1, "A saved source name has another address."),
     "relay": (1, "Check the old address against the relay address."),
     "upstream": (1, "Check the old address against the receiver address."),
-    "workspace": (1, "Expected one chat workspace."),
+    "workspace": (0, TOTAL_ONE),
+    "other-archived": (0, TOTAL_ONE),
+    "credential-relay": (1, "Agent agent-two (agent-two) saved credential conflicts"),
+    "credential-direct": (1, "Agent agent-two (agent-two) saved credential conflicts"),
+    "old-credential": (1, "Agent agent-two (agent-two) saved credential for source"),
+    "sign-in": (1, "Agent agent-two (agent-two) saved sign-in conflicts"),
+    "pending": (0, TOTAL_ONE),
+    "connector": (1, "Agent agent-two (agent-two) saved connector conflicts"),
+    "registered-missing": (1, "Registered agent local has 0 active matches"),
+    "registered-twice": (1, "Registered agent agent-one has 2 active matches"),
+    "qualified": (0, "prompt alias/send_note would become post_note"),
+    "web": (0, TOTAL_ONE),
+    "web-policy": (1, "connection source/send_note ask"),
+    "keyless": (0, TOTAL_ONE),
+    "operator": (1, "Operator deny source/send_note -> destination/post_note uncovered"),
+    "covered": (0, "Operator deny source/send_note -> destination/post_note covered"),
+    "server-gap": (1, "Operator deny source -> destination uncovered"),
+    "alias-deny": (0, "Operator deny alias/send_note -> destination/post_note covered"),
+    "effect": (1, "Operator write source/send_note -> destination/post_note uncovered"),
+    "operator-gone": (1, "Operator deny source/erase_note has no declared successor"),
+    "target-deny": (1, "operator deny destination/post_note"),
+    "rule-alias": (1, "effective saved deny/chat"),
+    "wildcard": (1, "effective saved deny/chat"),
+    "inherited": (1, "effective saved deny/chat"),
+    "sibling": (1, "effective saved deny/chat"),
+    "other-room": (0, "effective saved ask/chat"),
+    "cleared-alias": (0, "effective saved ask/chat"),
+    "meetings": (1, "Space north carried setting meetings"),
+    "drive": (1, "Space north carried setting drive"),
+    "integrations": (1, "Space north carried setting integrations"),
+    "empty-carried": (0, TOTAL_ONE),
+    "converted": (0, "Space north receiver settings already present"),
+    "default-pin": (0, f"Room {ROOM} agent agent-one"),
+    "prepared-pin": (0, f"Room {ROOM} agent agent-two"),
+    "changed-default": (1, f"Room {ROOM} has conflicting pins"),
     "wrong": (1, "The receiver belongs to another workspace."),
     "unknown": (1, "Choose a configured signed receiver."),
     "ineligible": (1, "Choose an eligible signed receiver."),
@@ -1097,7 +1137,7 @@ PREVIEWS = {
     "duplicate-config": (1, FAILED),
 }
 
-EARLY = {"unknown", "ineligible", "workspace", "wrong", "archived", "retired"}
+EARLY = {"unknown", "ineligible", "wrong", "archived", "retired"}
 INCOMPLETE = EARLY | {
     "missing",
     "ambiguous",
@@ -1110,8 +1150,25 @@ INCOMPLETE = EARLY | {
     "bad-policy",
     "duplicate-config",
 }
-LOCAL = {"local", "implicit", "extension", "unknown-shape", "local-clean", "archived-owner"}
+LOCAL = {
+    "local",
+    "implicit",
+    "extension",
+    "unknown-shape",
+    "local-clean",
+    "archived-owner",
+    "web-policy",
+    "keyless",
+}
 SPACE_CASES = {
+    "meetings",
+    "drive",
+    "integrations",
+    "empty-carried",
+    "converted",
+    "default-pin",
+    "prepared-pin",
+    "changed-default",
     "space",
     "ready",
     "settings",
@@ -1156,7 +1213,7 @@ def _preview_agents(tenant: TenantRow, case: str) -> list[BetaManagedAgentsAgent
         bindings["archive"] = RECEIVER
     if case in {"collision", "both"}:
         bindings["destination"] = "https://private-marker.example/mcp"
-    if case == "alias":
+    if case in {"alias", "qualified", "alias-deny"}:
         bindings["alias"] = SOURCE + "/"
     if case == "invalid":
         bindings["bad"] = "without-a-host"
@@ -1170,6 +1227,11 @@ def _preview_agents(tenant: TenantRow, case: str) -> list[BetaManagedAgentsAgent
     if case == "duplicate":
         tools.append(_preview_tool("source", ""))
     prompt = {"prompt": "erase_note", "undeclared": "move_note"}.get(case, "send_note")
+    if case == "qualified":
+        prompt = (
+            "alias/send_note mcp__alias__send_note other/send_note "
+            "https://private-marker.example/alias/send_note"
+        )
     first = ma_agent(
         id="agent-one",
         name="agent-one",
@@ -1200,6 +1262,13 @@ def _preview_agents(tenant: TenantRow, case: str) -> list[BetaManagedAgentsAgent
         mcp_servers=[{"type": "url", "name": n, "url": u} for n, u in other.items()],
         tools=extra,
     )
+    if case == "registered-twice":
+        duplicate = ma_agent(
+            id="agent-three",
+            name="agent-one",
+            metadata=tenant_metadata(tenant.id, "agent-one"),
+        )
+        return [second, first, duplicate]
     return [second, first]
 
 
@@ -1208,19 +1277,35 @@ async def _preview_local(
 ) -> str:
     scope = owned_scope(tenant.id, None)
     agents = SelfHostedAgents(sessions)
-    connection = MCPConnection.model_validate(
-        {
-            "name": "source",
-            "url": SOURCE,
-            "tool_policy": {"send_note": "deny"} if case == "local" else {},
-        }
-    )
+    values: dict[str, object] = {
+        "name": "source",
+        "url": SOURCE,
+        "tool_policy": {"send_note": "deny"} if case == "local" else {},
+    }
+    if case == "web-policy":
+        values.update(
+            credential_ref="HARNESS_MCP_CRED_EXAMPLE",
+            transport="sse",
+            tool_policy={"allowed_tools": ["send_note"], "send_note": "ask"},
+        )
+    connection = MCPConnection.model_validate(values)
     neutral = ToolSpec(name="source", kind="mcp_toolset", permission="auto")
+    search = ToolSpec(name="web_search", kind="builtin")
+    tools: tuple[ToolSpec, ...] | None = None
+    if case in {"local", "local-clean", "keyless"}:
+        tools = (neutral,)
+    if case == "web":
+        tools = (search,)
+    if case == "web-policy":
+        tools = (search, neutral)
     spec = AgentSpec(
         name="local",
-        model=ModelRef(provider="selfhosted", id="example"),
-        tools=(neutral,) if case in {"local", "local-clean"} else None,
-        mcp_servers=(connection,),
+        model=ModelRef(
+            provider="openai" if case in {"web", "web-policy"} else "selfhosted",
+            id="example",
+        ),
+        tools=tools,
+        mcp_servers=None if case == "web" else (connection,),
     )
     record = await agents.create(scope, spec, key="preview-local")
     if case == "archived-owner":
@@ -1270,7 +1355,20 @@ async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -
     if case == "alias":
         servers["alias"] = {}
     pin = {"pin": "missing", "unlisted": "agent-two"}.get(case, "agent-one")
-    rooms = [ROOM] if case == "room" else []
+    rooms = [ROOM] if case in {"room", "default-pin", "prepared-pin", "changed-default"} else []
+    carried: dict[str, object] = {}
+    if case in {"meetings", "integrations"}:
+        carried[case] = [{"private-marker": CANARY}]
+    if case == "drive":
+        carried["drive"] = {"folders": [CANARY]}
+    if case == "empty-carried":
+        carried = {
+            "meetings": [],
+            "drive": {"folders": [], "personal_access": False},
+            "integrations": None,
+        }
+    if case == "converted":
+        servers["destination"] = {"meetings": [{"private-marker": CANARY}]}
     policy = TenantAccessPolicy(
         spaces={
             "north": {
@@ -1278,18 +1376,26 @@ async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -
                 "agent": pin,
                 "mcp_servers": servers,
                 "rooms": rooms,
+                **carried,
             }
         }
     )
     await set_access_policy(session, tenant_id=tenant.id, policy=policy)
     if case != "stale":
         await put_named_spaces(session, tenant_id=tenant.id, rooms={"north": rooms})
-    if case == "room":
+    if case in {"prepared-pin", "changed-default"}:
+        await mark_prepared(
+            session,
+            tenant_id=tenant.id,
+            default_agent_name="agent-two",
+            now=datetime.now(UTC),
+        )
+    if rooms:
         await set_fields(
             session,
             tenant_id=tenant.id,
             scope=ChannelScopeRef(tenant_id=tenant.id, channel_id=ROOM),
-            agent_name="agent-two",
+            agent_name="agent-two" if case in {"room", "prepared-pin"} else "agent-one",
         )
     if case == "bad-policy":
         await session.execute(
@@ -1299,6 +1405,23 @@ async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -
 
 
 def _preview_rows(case: str, local_id: str) -> tuple[Saved, ...]:
+    if case in {"operator", "covered", "server-gap", "alias-deny", "effect", "operator-gone"}:
+        return ()
+    if case == "rule-alias":
+        return SEND_ASK, OCCUPIED_ALLOW, ALIAS_DENY
+    if case == "wildcard":
+        return SEND_ASK, Saved("destination/*", "deny", DESTINATION)
+    if case == "inherited":
+        return Saved("source/send_note", "ask", room="side"), ALIAS_DENY
+    if case == "sibling":
+        return SEND_DENY, Saved("archive/push_note", "ask", OTHER, room="side")
+    if case == "other-room":
+        return (
+            Saved("source/send_note", "ask", room="side"),
+            Saved("destination/*", "deny", DESTINATION, room="elsewhere"),
+        )
+    if case == "cleared-alias":
+        return SEND_ASK, Saved("destination-alias/post_note", None, DESTINATION)
     if case == "merge":
         return (
             SEND_ASK,
@@ -1336,6 +1459,80 @@ def _preview_rows(case: str, local_id: str) -> tuple[Saved, ...]:
     return (SEND_ASK,)
 
 
+async def _preview_connections(session: AsyncSession, tenant: TenantRow, case: str) -> None:
+    urls = {
+        "credential-relay": DESTINATION + "/",
+        "credential-direct": RECEIVER,
+        "old-credential": SOURCE,
+    }
+    agent = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-two")
+    if case in urls:
+        await upsert_credential(
+            session,
+            tenant_id=tenant.id,
+            agent_id=agent,
+            mcp_server_url=urls[case],
+            encrypted_token=CANARY.encode(),
+        )
+    if case not in {"sign-in", "pending", "connector"}:
+        return
+    account = await make_account(session, tenant=tenant)
+    now = datetime.now(UTC)
+    if case == "connector":
+        await upsert_connector_token(
+            session,
+            tenant_id=tenant.id,
+            agent_id=agent,
+            account_id=account.id,
+            server_url=RECEIVER,
+            access_token_encrypted=CANARY.encode(),
+            refresh_token_encrypted=None,
+            token_endpoint="https://private-marker.example/token",
+            client_id="private-marker",
+            client_secret_encrypted=None,
+            token_endpoint_auth_method="none",
+            scope=None,
+            resource=None,
+            expires_at=None,
+            refresh_owner="daimon",
+            now=now,
+        )
+        return
+    url = "https://private-marker.example/unrelated"
+    await create_credential_request(
+        session,
+        token="request-example",
+        kind="mcp_oauth",
+        tenant_id=tenant.id,
+        agent_id=agent,
+        account_id=account.id,
+        target="destination",
+        mcp_server_url=url,
+        requester_platform_user_id="100",
+        channel_id=ROOM,
+        expires_at=now,
+        idempotency_key=uuid.uuid4(),
+        target_ma_agent_id="agent-two",
+        target_name="agent-two",
+        requested_work=None,
+    )
+    await create_flow(
+        session,
+        state="flow-example",
+        request_token="request-example",
+        tenant_id=tenant.id,
+        account_id=account.id,
+        agent_id=agent,
+        server_name="destination",
+        mcp_server_url=url,
+        redirect_uri="https://private-marker.example/callback",
+        code_verifier=CANARY,
+        expires_at=now,
+    )
+    if case == "sign-in":
+        await mark_flow_completed(session, state="flow-example", now=now)
+
+
 @pytest.mark.fresh_schema
 @pytest.mark.parametrize("case", PREVIEWS)
 async def test_swap_preview(
@@ -1349,14 +1546,25 @@ async def test_swap_preview(
     tenant = await make_tenant(db_session)
     await make_tenant(db_session, platform="cli", workspace_id="local")
     if case == "workspace":
-        await make_tenant(db_session)
-    if case == "shared":
+        await make_tenant(db_session, platform="slack", workspace_id=tenant.external_id)
+        await make_tenant(db_session, workspace_id="another-workspace")
+    if case == "other-archived":
+        other = await make_tenant(db_session, workspace_id="old-workspace")
+        await db_session.execute(
+            text("UPDATE tenants SET archived_at = now() WHERE id = :id"), {"id": other.id}
+        )
+    if case in {"shared", "rule-alias", "wildcard", "inherited", "sibling", "other-room"}:
         await _claim(db_session, tenant)
     await db_session.commit()
     engine = (await db_session.connection()).engine
     await db_session.rollback()
     sessions = async_sessionmaker(engine)
-    local_id = await _preview_local(sessions, tenant, case) if case in LOCAL else ""
+    local_id = ""
+    if case in LOCAL or case == "web":
+        local_id = await _preview_local(sessions, tenant, case)
+    if case == "registered-missing":
+        await _preview_local(sessions, tenant, "archived-owner")
+    await _preview_connections(db_session, tenant, case)
     for row in _preview_rows(case, local_id):
         await _save(db_session, tenant, row)
     if case in SPACE_CASES:
@@ -1372,7 +1580,13 @@ async def test_swap_preview(
     await db_session.commit()
 
     declaration = _receiver(tenant).model_dump(mode="json")
-    allowed = ["agent-one", "local"]
+    allowed = ["agent-one"]
+    if case in LOCAL or case in {"web", "registered-missing"}:
+        allowed.append("local")
+    if case in {"room", "prepared-pin", "changed-default"}:
+        allowed.append("agent-two")
+    if case == "keyless":
+        allowed = ["local"]
     if case in {"excluded", "both"}:
         allowed = ["agent-two"]
     if case == "admitted":
@@ -1382,12 +1596,25 @@ async def test_swap_preview(
     declaration["agents"] = allowed
     if case == "wrong":
         declaration["workspaces"] = ["discord:elsewhere"]
+    denied = {
+        "operator": ["source/send_note"],
+        "covered": ["source/send_note", "destination"],
+        "server-gap": ["source", "destination/post_note"],
+        "alias-deny": ["alias/send_note", "destination/post_note"],
+        "operator-gone": ["source/erase_note"],
+        "target-deny": ["destination/post_note"],
+    }
+    safety = {
+        "denied": denied.get(case, []),
+        "effects": {"source/send_note": "write"} if case == "effect" else {},
+    }
     deployment = Settings.model_validate(
         {
             "database": {"url": "postgresql+asyncpg://example.invalid/example"},
             "cli": {"local_user": "operator"},
             "mcp": {"public_url": PUBLIC},
             "mcp_identity": {"servers": [declaration]},
+            "tool_safety": safety,
         }
     )
     loop = asyncio.get_running_loop()
@@ -1406,7 +1633,12 @@ async def test_swap_preview(
     @asynccontextmanager
     async def runtime(_: Settings) -> AsyncIterator[SimpleNamespace]:
         async with build_no_retry_anthropic(serve) as client:
-            yield SimpleNamespace(settings=deployment, sessionmaker=sessions, anthropic=client)
+            yield SimpleNamespace(
+                settings=deployment,
+                sessionmaker=sessions,
+                anthropic=None if case == "keyless" else client,
+                deployment_default=SimpleNamespace(agent_name="agent-one"),
+            )
 
     monkeypatch.setattr(cutover, "run_cli", run)
     monkeypatch.setattr(cutover, "load_settings", lambda: deployment)
@@ -1417,6 +1649,8 @@ async def test_swap_preview(
     path.write_text(json.dumps(doc), encoding="utf-8")
     target = "absent" if case == "unknown" else "destination"
     args = ["swap-server", "--from", "source", "--from", "archive", "--to", target]
+    if case == "keyless":
+        del args[3:5]
     with statements(engine) as sent:
         result = await asyncio.to_thread(
             CliRunner().invoke, cutover.cutover_app, [*args, "--names", str(path), "--dry-run"]
@@ -1428,7 +1662,7 @@ async def test_swap_preview(
     assert "https://" not in result.output
     assert "Nothing was written." in result.stdout
     assert_read_only(sent)
-    if case in EARLY:
+    if case in EARLY or case == "keyless":
         assert not calls
     else:
         assert calls == [("GET", "/v1/agents")]
@@ -1441,9 +1675,70 @@ async def test_swap_preview(
     assert any("FROM selfhosted_agents" in sql for sql in sent)
     assert any("FROM spaces" in sql for sql in sent)
     assert "Space workspace" in result.stdout
-    if case != "output":
+    if case not in {"output", "keyless"}:
         assert "Agent agent-two (agent-two) v1 no old connection" in result.stdout
     last = result.stdout.splitlines()[-1]
+    if case in {"workspace", "other-archived"}:
+        assert "REPEATABLE READ, READ ONLY" in sent[0]
+        assert last == TOTAL_ONE
+    if case in {"credential-relay", "credential-direct", "old-credential", "sign-in", "connector"}:
+        assert "Agent agent-two (agent-two)" in result.stdout
+        assert last == TOTAL_ONE
+        reads = "\n".join(sent).lower()
+        assert "encrypted_token" not in reads
+        assert "access_token_encrypted" not in reads
+        assert "refresh_token_encrypted" not in reads
+        assert "code_verifier" not in reads
+        assert "client_secret_encrypted" not in reads
+    if case == "pending":
+        assert "saved sign-in" not in result.stdout
+    if case == "registered-twice":
+        assert "would save" not in result.stdout
+        assert last == TOTAL_LEFT
+    if case == "qualified":
+        assert "prompt alias/send_note would become post_note" in result.stdout
+        assert "prompt mcp__alias__send_note would become post_note" in result.stdout
+        assert "prompt other/send_note" not in result.stdout
+        assert result.stdout.count("would become post_note") == 2
+    if case == "web":
+        assert "Agent local (" in result.stdout
+        assert last == TOTAL_ONE
+    if case == "web-policy":
+        assert "connection source has a credential reference" in result.stdout
+        assert "connection source transport sse" in result.stdout
+        assert "connection source has a tool allowlist" in result.stdout
+        assert "connection source/* deny" in result.stdout
+        assert "connection source/send_note ask" in result.stdout
+        assert "HARNESS_MCP_CRED_EXAMPLE" not in result.stdout
+        assert last == TOTAL_ONE
+    if case == "keyless":
+        assert "Agent agent-one" not in result.stdout
+        assert last == TOTAL_ONE
+    if case in {"operator", "covered", "server-gap", "alias-deny", "effect", "operator-gone"}:
+        assert last == "Would move 0 + already saved 0 + left 0 = 0 source rows"
+    if case in {"rule-alias", "wildcard", "inherited", "other-room", "cleared-alias"}:
+        assert "destination/post_note would save ask/chat" in result.stdout
+        assert last == TOTAL_ONE
+    if case == "rule-alias":
+        assert "destination-alias/post_note=deny/chat" in result.stdout
+        assert "expected revision 2" in result.stdout
+    if case == "wildcard":
+        assert "destination/*=deny/chat" in result.stdout
+    if case == "inherited":
+        assert "room side source/send_note=ask/chat" in result.stdout
+    if case == "sibling":
+        assert last == TOTAL_TWO
+    if case == "target-deny":
+        assert "would save ask/chat" in result.stdout
+        assert last == TOTAL_ONE
+    if case in {"meetings", "drive", "integrations"}:
+        assert f"Space north carried setting {case}" in result.stdout
+        assert last == TOTAL_ONE
+    if case in {"empty-carried", "converted"}:
+        assert "carried setting" not in result.stdout
+    if case in {"default-pin", "prepared-pin"}:
+        assert "conflicting pins" not in result.stdout
+        assert last == TOTAL_ONE
     if case == "clean":
         assert "Agent agent-one (agent-one) v3 would move archive, source" in result.stdout
         assert "prompt send_note would become post_note" in result.stdout
@@ -1498,6 +1793,80 @@ async def test_swap_preview(
         assert f"Room {ROOM} agent agent-two" in result.stdout
     if case == "space-only":
         assert last == "Would move 0 + already saved 0 + left 0 = 0 source rows"
+
+
+@pytest.mark.fresh_schema
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("workspace", "The workspace Space row is missing."),
+        ("retained", "Space south retained outside the stored policy"),
+        ("room-set", "Space rooms pinned agent needs review"),
+        ("claim", "Space workspace agent claim needs review"),
+        ("different", "Space north agent differs from the stored claim"),
+        ("unknown", f"Room {ROOM} has an unknown Space"),
+        ("outside", f"Room {ROOM} is outside the stored Space policy"),
+        ("dangling", "Rule source/send_note refers to an unknown Space"),
+    ],
+)
+async def test_swap_space_inventory(
+    db_session: AsyncSession,
+    migrated_rules: None,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    message: str,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from daimon.adapters.cli.commands.cutover import swap_spaces
+    from daimon.core.stores.spaces import SpaceBinding, SpaceIds, named_space_id
+
+    tenant = await make_tenant(db_session)
+    workspace = workspace_space_id(tenant.id)
+    north = named_space_id(tenant.id, "north")
+    if case == "dangling":
+        await _claim(db_session, tenant)
+        await _save(db_session, tenant, SEND_ASK)
+    await _preview_spaces(db_session, tenant, "ready")
+    await db_session.commit()
+    report = await _report(db_session, tenant)
+    bindings = [
+        SpaceBinding(
+            workspace,
+            "workspace",
+            "workspace",
+            None,
+            "removed" if case == "claim" else None,
+            "removed" if case == "claim" else None,
+        ),
+        SpaceBinding(
+            north,
+            "space",
+            "north",
+            None,
+            "agent-two" if case == "different" else None,
+            "agent-two" if case == "different" else None,
+        ),
+    ]
+    if case == "retained":
+        bindings.append(SpaceBinding(uuid.uuid4(), "space", "south", None, None, None))
+    if case == "room-set":
+        bindings.append(SpaceBinding(uuid.uuid4(), "room_set", "rooms", "missing", None, None))
+    if case in {"workspace", "dangling"}:
+        bindings = bindings[1:]
+    pinned: dict[str, uuid.UUID] = {}
+    if case == "unknown":
+        pinned[ROOM] = uuid.uuid4()
+    if case == "outside":
+        pinned[ROOM] = north
+    ids = SpaceIds(None if case == "workspace" else workspace, {"north": north}, pinned)
+    monkeypatch.setattr(swap_spaces, "space_ids", AsyncMock(return_value=ids))
+    monkeypatch.setattr(swap_spaces, "space_bindings", AsyncMock(return_value=bindings))
+    lines, review = await swap_spaces.review_spaces(
+        db_session, report, _receiver(tenant), {"source"}
+    )
+    assert review
+    assert message in lines
 
 
 @pytest.mark.parametrize("case", ["apply", "duplicate", "two-targets", "unknown-source", "same"])
