@@ -7,6 +7,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from decimal import Decimal
+from enum import StrEnum
 from typing import Literal, cast
 
 from daimon.core.door_arguments import ExactArguments, prepare_arguments
@@ -60,7 +61,7 @@ class Line:
 
     @property
     def annotation(self) -> str:
-        return "outside the company" if self.outside else ""
+        return _OUTSIDE if self.outside else ""
 
 
 @dataclass(frozen=True)
@@ -134,8 +135,8 @@ _PLANS = {
     ),
     "log": _Plan(
         "record_change",
-        "Log time in Toggl?",
-        "Time in Toggl",
+        "Log {duration}?",
+        "Time entry for {duration}",
         "Log time",
         ("description", "start", "minutes", "billable", "project", "team"),
     ),
@@ -181,16 +182,16 @@ _PLANS = {
     ),
     "filter": _Plan(
         "generic_change",
-        "Create this Gmail filter?",
-        "New Gmail filter",
+        "Create this mail filter?",
+        "New mail filter",
         "Create filter",
         _FILTER,
         effect="settings",
     ),
     "delete_filter": _Plan(
         "delete_item",
-        "Delete this Gmail filter?",
-        "Gmail filter deletion",
+        "Delete this mail filter?",
+        "Mail filter deletion",
         "Delete filter",
         (*_FILTER, "filter"),
         destructive=True,
@@ -198,8 +199,8 @@ _PLANS = {
     ),
     "preference": _Plan(
         "record_change",
-        "Change this Gmail preference?",
-        "Gmail preference",
+        "Change this mail preference?",
+        "Mail preference",
         "Save preference",
         ("setting", "before", "after"),
         effect="settings",
@@ -212,31 +213,123 @@ def _require(condition: bool) -> None:
         raise ValueError("undisplayable")
 
 
+class _Heading(StrEnum):
+    KEEPING = "Keeping"
+    ADDING = "Adding"
+    REMOVING = "Removing"
+    GUESTS = "Guests"
+    ATTACHMENTS = "Attachments"
+    DESCRIPTION = "Description"
+    CURRENT = "Current primary signature"
+    NEW = "New primary signature"
+
+
+_CANCEL = "Cancel"
+_OUTSIDE = "outside the company"
+_UNDO = "You can't undo this change."
+_NO_SIGNATURE = "There is no current primary signature."
+_REMOVE_SIGNATURE = "Remove the primary signature."
+_DELIVERY = {1: "The guest will get an email.", 2: "Both guests will get an email."}
+_MANY = "All {count} guests will get an email."
+_NOTIFY_ALL = "Everyone listed will get an email."
+_UNSEND_INVITE = "You can't unsend the invite."
+_UNSEND_CHANGES = "You can't unsend these notifications."
+_RESTRICTION = "Only the person who asked can answer."
+_EXPIRY = "Expires"
+
+
+def _notices(action: str) -> dict[WriteProofStatus, Notice]:
+    invite = action == "invite"
+    log = action == "log"
+    verb = "send" if invite else "log" if log else "apply"
+    progress = "Sending…" if invite else "Logging…" if log else "Applying…"
+    success = "Event created" if invite else "Time logged" if log else "Change saved"
+    what = "create the event" if invite else "log the time" if log else "save the change"
+    if invite:
+        uncertain = Notice("I couldn't confirm whether the event was created.", "Check Calendar.")
+    elif action == "guests":
+        uncertain = Notice("I couldn't confirm whether the guest list changed.", "Check Calendar.")
+    elif log:
+        uncertain = Notice(
+            "I couldn't confirm whether the time was logged.", "Check your time log."
+        )
+    else:
+        uncertain = Notice("I couldn't confirm whether the change was saved.")
+    return {
+        "pending": Notice("", f"{_RESTRICTION} {_EXPIRY}"),
+        "approved": Notice("Approved.", f"It will {verb} in a moment."),
+        "claimed": Notice(progress),
+        "done": Notice(success, "at"),
+        "failed": Notice(f"Couldn't {what}.", "Ask again to retry."),
+        "unconfirmed": uncertain,
+        "denied": Notice("Cancelled"),
+        "expired": Notice("Expired"),
+        "retired": Notice("", "This approval is no longer available."),
+    }
+
+
+_NOTICES = {action: _notices(action) for action in _PLANS}
+_QUOTES = str.maketrans("‘’ʼ′", "''''")
+
+
 def _normal(value: str) -> str:
-    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+    folded = unicodedata.normalize("NFKC", value).casefold().translate(_QUOTES)
+    return " ".join(folded.split()).rstrip(".!?:")
 
 
-_RESERVED = {
-    _normal(text)
-    for plan in _PLANS.values()
-    for text in (plan.question.rstrip("?"), plan.heading, plan.button)
-}
-_IMPERSONATION = re.compile(
-    r"(?:(?:approved|cancelled|expired|stopped|denied|outside the company)\b.*"
-    r"|.+ (?:approved|cancelled|denied)(?:[.!]| at .*)?|.*\(outside the company\)"
-    r"|(?:change saved|everyone listed|nothing was sent|i can't show this request|"
-    r"there is no current primary signature|remove the primary signature)\b.*"
-    r"|(?:only .+ can (?:answer|decide)|expires?|sending|logging|applying|couldn't|"
-    r"i couldn't confirm|ask again to retry|this approval|nothing can be approved|"
-    r"event created|time logged|change saved|you can't|read the full change|"
-    r"(?:both|all \d+|the) guests? will get|review all|there's more to this invitation)\b.*"
-    r"|guests|adding|keeping|removing|attachments|description|cancel[.!]?"
-    r"|(?:log )?\d+ minutes? in toggl\??)"
-)
+def _impersonation() -> re.Pattern[str]:
+    refusal = Refusal()
+    lines: set[str] = {
+        *_Heading,
+        _CANCEL,
+        _OUTSIDE,
+        _UNDO,
+        _NO_SIGNATURE,
+        _REMOVE_SIGNATURE,
+        _RESTRICTION,
+        _EXPIRY,
+        refusal.title,
+        refusal.detail,
+        "Stopped.",
+        "Denied",
+        "Nothing was sent.",
+        "Stopped. Nothing was sent.",
+        "Read the full change in the attached file before approving.",
+        "There's more to this invitation.",
+        "Review all {count} shelves",
+    }
+    for delivery in (*_DELIVERY.values(), _MANY, _NOTIFY_ALL):
+        warning = _UNSEND_CHANGES if delivery == _NOTIFY_ALL else _UNSEND_INVITE
+        lines.update((delivery, warning, f"{delivery} {warning}"))
+    for action, plan in _PLANS.items():
+        lines.update((plan.question, plan.heading, plan.button))
+        for status, notice in _NOTICES[action].items():
+            whole = f"{notice.lead} {notice.detail}".strip()
+            lines.update((notice.lead, whole))
+            if status != "done":
+                lines.add(notice.detail)
+            if status in ("pending", "done"):
+                lines.add(f"{whole} {{time}}")
+    lines.add(f"{_EXPIRY} {{time}}")
+    time = (
+        r"(?:now|soon|today|tomorrow|yesterday|\d+|\d{1,2}:\d{2}(?::\d{2})?(?: ?[ap]m)?"
+        r"|in (?:an?|\d+) (?:second|minute|hour|day|week)s?)"
+    )
+    forms = {re.escape(_normal(line)) for line in lines if line}
+    pattern = "|".join(sorted(forms))
+    pattern = pattern.replace(re.escape("{duration}"), r"\d+ minutes?")
+    pattern = pattern.replace(re.escape("{count}"), r"\d+")
+    pattern = pattern.replace(re.escape("{time}"), time)
+    return re.compile(pattern + rf"|(?:.+ )?\({re.escape(_OUTSIDE)}\)")
+
+
+_IMPERSONATION = _impersonation()
 _UNSAFE = re.compile(
     r"[\\<>@*_~|\x60\[\]\t\u2500-\u257f\u2800\u26a0\u25b6\u25bc\U0001d400-\U0001d7ff]"
-    r"|^\s*(?:#|-#|[-+]($|\s)|\d+[.)]\s)|://|:\w+:|[:;=][-^]?[()DPp/]"
-    r"|\bxn--|\bwww\.|\w\.[^\W\d_]|//|[⚠▶▼🔽🔻⬇]",
+    r"|^\s*(?:#|-#|[-+]($|\s)|\d+[.)]\s)|://|//|\bxn--|\bwww\.|[⚠▶▼🔽🔻⬇]"
+    r"|:(?!\d{2}:\d{2}\b)\w+:|(?<!\S)[:;=][-^]?[()DPp/](?!\w)"
+    # Hold ambiguous host-like text. Permit initials and common plain document names.
+    r"|\w\.(?!(?:pdf|txt|xlsx?|docx?|pptx?|csv|ics|json|js|py|png|jpe?g)\b)[^\W\d_]{2,}",
     re.IGNORECASE,
 )
 
@@ -247,9 +340,8 @@ def _text(value: object, *, prose: bool = False) -> str:
     _require(prose or "\n" not in value)
     directions: set[str] = set()
     for line in value.split("\n"):
-        plain = _normal(line).replace("’", "'")
+        plain = _normal(line)
         _require(line == line.strip() and not _UNSAFE.search(line))
-        _require(plain.rstrip(".!?") not in _RESERVED)
         _require(not _IMPERSONATION.fullmatch(plain))
         marks = 0
         base = False
@@ -344,7 +436,9 @@ def _invite(fields: dict[str, object], facts: Facts) -> tuple[tuple[Group, ...],
     _require(len({g.lower() for g in current | old}) == len(current | old))
     _require(current != old)
     removed = tuple(g for g in previous if g not in current)
-    _require(facts.notifications == guests + removed)
+    recipients = set(facts.notifications)
+    _require(len(recipients) == len(facts.notifications))
+    _require(recipients == current | old)
     _require(set(facts.insiders) <= current | old)
     duration = _minutes(fields["minutes"])
     lines = [
@@ -364,25 +458,24 @@ def _invite(fields: dict[str, object], facts: Facts) -> tuple[tuple[Group, ...],
         lines.append(Line("Version", _text(fields["version"])))
         groups = [Group(tuple(lines))]
         for label, names in (
-            ("Keeping", tuple(g for g in guests if g in old)),
-            ("Adding", tuple(g for g in guests if g not in old)),
-            ("Removing", removed),
+            (_Heading.KEEPING, tuple(g for g in guests if g in old)),
+            (_Heading.ADDING, tuple(g for g in guests if g not in old)),
+            (_Heading.REMOVING, removed),
         ):
             if names:
                 groups.append(people(names, label))
-        groups.append(Group((Line("", "Everyone listed will get an email."),)))
-        return tuple(groups), "You can't unsend these notifications."
-    groups = [Group(tuple(lines)), people(guests, "Guests")]
+        return tuple(groups), f"{_NOTIFY_ALL} {_UNSEND_CHANGES}"
+    groups = [Group(tuple(lines)), people(guests, _Heading.GUESTS)]
     if "attachments" in fields:
         files = tuple(Line("", _text(name)) for name in _items(fields["attachments"]))
         _require(bool(files))
-        groups.append(Group(files, "Attachments"))
+        groups.append(Group(files, _Heading.ATTACHMENTS))
     if "description" in fields:
         description = Line("", _text(fields["description"], prose=True))
-        groups.append(Group((description,), "Description", outgoing=True))
+        groups.append(Group((description,), _Heading.DESCRIPTION, outgoing=True))
     count = len(guests)
-    audience = {1: "The guest", 2: "Both guests"}.get(count, f"All {count} guests")
-    return tuple(groups), f"{audience} will get an email. You can't unsend the invite."
+    delivery = _DELIVERY.get(count, _MANY).format(count=count)
+    return tuple(groups), f"{delivery} {_UNSEND_INVITE}"
 
 
 def _log(fields: dict[str, object], account: Line) -> tuple[Group, ...]:
@@ -413,11 +506,16 @@ def _batch(fields: dict[str, object], account: Line) -> tuple[Group, ...]:
     return tuple(groups)
 
 
-def _units(value: object) -> str:
+def _quantity(value: object) -> int | Decimal:
     if not isinstance(value, int | Decimal) or isinstance(value, bool) or value < 0:
         raise ValueError
-    number = format(value, "f") if isinstance(value, Decimal) else str(value)
-    return f"{number} unit" if value == 1 else f"{number} units"
+    return value
+
+
+def _units(value: object) -> str:
+    amount = _quantity(value)
+    number = format(amount, "f") if isinstance(amount, Decimal) else str(amount)
+    return f"{number} unit" if amount == 1 else f"{number} units"
 
 
 def _inventory(action: str, fields: dict[str, object], account: Line) -> tuple[Group, ...]:
@@ -456,12 +554,13 @@ def _settings(action: str, fields: dict[str, object], account: Line) -> tuple[Gr
                 Group((account, Line("Current display language", _text(before)))),
                 Group((Line("New display language", _text(after)),)),
             )
-        old = Group((Line("", "There is no current primary signature."),))
-        new = Group((Line("", "Remove the primary signature."),))
+        _require(before != "" or after != "")
+        old = Group((Line("", _NO_SIGNATURE),))
+        new = Group((Line("", _REMOVE_SIGNATURE),))
         if before != "":
-            old = Group((Line("", _text(before, prose=True)),), "Current primary signature")
+            old = Group((Line("", _text(before, prose=True)),), _Heading.CURRENT)
         if after != "":
-            new = Group((Line("", _text(after, prose=True)),), "New primary signature")
+            new = Group((Line("", _text(after, prose=True)),), _Heading.NEW)
         return Group((account,)), old, new
     lines = [account, Line("Incoming mail from", _address(fields["sender"]))]
     if action == "delete_filter":
@@ -473,37 +572,19 @@ def _settings(action: str, fields: dict[str, object], account: Line) -> tuple[Gr
     return (Group(tuple(lines)),)
 
 
+def _removes_value(action: str, fields: dict[str, object]) -> bool:
+    if action == "set":
+        return _quantity(fields["quantity"]) < _quantity(fields["before"])
+    return action == "preference" and fields["setting"] == "signature" and fields["after"] == ""
+
+
 def _decision(facts: Facts) -> Notice:
-    invite = facts.action == "invite"
-    log = facts.action == "log"
-    verb = "send" if invite else "log" if log else "apply"
-    match facts.status:
-        case "pending":
-            return Notice("", "Only the person who asked can answer. Expires", facts.expires_at)
-        case "approved":
-            return Notice("Approved.", f"It will {verb} in a moment.")
-        case "claimed":
-            return Notice("Sending…" if invite else "Logging…" if log else "Applying…")
-        case "done":
-            success = "Event created" if invite else "Time logged" if log else "Change saved"
-            return Notice(success, "at", _instant(facts.finished_at))
-        case "failed":
-            what = "create the event" if invite else "log the time" if log else "save the change"
-            return Notice(f"Couldn't {what}.", "Ask again to retry.")
-        case "unconfirmed":
-            if invite:
-                message = "I couldn't confirm whether the event was created."
-                return Notice(message, "Check Calendar.")
-            if log:
-                return Notice("I couldn't confirm whether the time was logged.", "Check Toggl.")
-            return Notice("I couldn't confirm whether the change was saved.")
-        case "denied":
-            return Notice("Cancelled")
-        case "expired":
-            return Notice("Expired")
-        case "retired":
-            return Notice("", "This approval is no longer available.")
-    raise ValueError
+    notice = _NOTICES[facts.action][facts.status]
+    if facts.status == "pending":
+        return Notice(notice.lead, notice.detail, facts.expires_at)
+    if facts.status == "done":
+        return Notice(notice.lead, notice.detail, _instant(facts.finished_at))
+    return notice
 
 
 def _card(review: Review, facts: Facts, ordered: str) -> Card:
@@ -520,7 +601,7 @@ def _card(review: Review, facts: Facts, ordered: str) -> Card:
     _require(_address(fields.pop("account")) == facts.account)
     account = Line("Account", facts.account)
     irreversible = review.declaration.cannot_undo
-    warning = "You can't undo this change." if irreversible else ""
+    warning = _UNDO if irreversible else ""
     question, heading = plan.question, plan.heading
     if plan.effect == "invite":
         _require(irreversible)
@@ -529,8 +610,8 @@ def _card(review: Review, facts: Facts, ordered: str) -> Card:
         groups = _settings(review.action, fields, account)
     elif review.action == "log":
         duration = _minutes(fields["minutes"])
-        heading = f"{duration} in Toggl"
-        question = f"Log {heading}?"
+        heading = plan.heading.format(duration=duration)
+        question = plan.question.format(duration=duration)
         groups = _log(fields, account)
     elif review.action == "shelves":
         groups = _batch(fields, account)
@@ -538,10 +619,10 @@ def _card(review: Review, facts: Facts, ordered: str) -> Card:
         groups = _inventory(review.action, fields, account)
     buttons: tuple[Button, ...] = ()
     if facts.status == "pending":
-        danger = irreversible or plan.destructive
+        danger = irreversible or plan.destructive or _removes_value(review.action, fields)
         accept = Button(plan.button, "danger" if danger else "primary")
-        buttons = (accept, Button("Cancel", "secondary"))
-    elif review.action == "invite":
+        buttons = (accept, Button(_CANCEL, "secondary"))
+    elif plan.effect == "invite":
         warning = ""
     title = question if buttons else heading
     return Card(plan.kind, title, groups, warning, _decision(facts), buttons)
