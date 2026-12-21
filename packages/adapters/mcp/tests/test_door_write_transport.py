@@ -227,6 +227,7 @@ class Reply:
     alpn: bool = False
     context: ssl.SSLContext | None = None
     respond: bool = True
+    read_after: asyncio.Event | None = None
 
 
 class Peer:
@@ -243,6 +244,7 @@ class Peer:
         self.half_closed = asyncio.Event()
         self.handshake_error: BaseException | None = None
         self.end: BaseException | str | None = None
+        self.read_started = False
         self.request_complete = asyncio.Event()
         self.records_sent = 0
         self.shutdown_started = asyncio.Event()
@@ -293,7 +295,10 @@ class Peer:
                 return
             self.handshake_done = True
             self.established.set()
+            if self.reply.read_after is not None:
+                await self.reply.read_after.wait()
             while not self._complete():
+                self.read_started = True
                 try:
                     data = await self._io(lambda: self.tls.recv(65536))
                 except (ssl.SSLError, OSError) as error:
@@ -2852,8 +2857,11 @@ async def test_consumption_is_single_use_and_adjacent_to_send(
     secret = canary()
     release = asyncio.Event()
     rig.provide(world.server_context, Reply(hold=release) if name == "concurrent" else None)
-    if name == "replay" or name.startswith("concurrent"):
+    drain_refused = asyncio.Event()
+    if name == "replay":
         rig.provide(world.server_context)
+    elif name.startswith("concurrent"):
+        rig.provide(world.server_context, Reply(read_after=drain_refused))
     other_owner = asyncio.create_task(asyncio.Event().wait())
     tasks: list[asyncio.Task[Any]] = [other_owner]
     try:
@@ -2953,46 +2961,31 @@ async def test_consumption_is_single_use_and_adjacent_to_send(
             assert second_result is None
             assert_public(second_error, transport.WriteSuppressed, NOT_SENT)
             owner_pending = not first.done()
+            client_fds = [client.fileno() for client in rig.clients]
+            receiver_fds = [peer.tls.fileno() for peer in rig.peers]
+            reads_started = [peer.read_started for peer in rig.peers]
             if name == "concurrent-suffix":
                 rig.now = rig.sample + 25.0
             release.set()
-            result, error = await collect(first)
+            try:
+                result, error = await collect(first)
+            finally:
+                drain_refused.set()
+
+            assert_success(result, error, (200, "application/json", False, ANSWER))
             failures = await settle_peers(rig)
             peer = rig.peers[0]
             frame = request_bytes("/tools", "127.0.0.1:9443", body=body)
-            context = error.__context__ if error is not None else None
-            frames = (
-                [
-                    (entry.name, entry.lineno)
-                    for entry in traceback.extract_tb(context.__traceback__)
-                ]
-                if context is not None
-                else []
-            )
-            evidence = {
-                "cause": type(context).__name__,
-                "frames": frames,
-                "pending_before_release": owner_pending,
-                "trace": rig.trace,
-                "probes": rig.probes,
-                "accepted": [len(part) for part in rig.accepted],
-                "finish_entries": rig.finish_entries,
-                "response_entries": rig.response_entries,
-                "request_bytes": peer.application_bytes,
-                "request_complete": peer.request_complete.is_set(),
-                "records_sent": peer.records_sent,
-                "shutdown_started": peer.shutdown_started.is_set(),
-                "peer_end": type(peer.end).__name__,
-                "received": len(rig.received),
-                "read_ends": rig.read_ends,
-                "ready_calls": rig.ready_calls,
-            }
-            assert rig.first_attempts == 1, evidence
+            assert owner_pending is True
+            assert owner_fd >= 0
+            assert client_fds == [owner_fd, -1]
+            assert len(receiver_fds) == 2
+            assert all(fd >= 0 for fd in receiver_fds)
+            assert len({owner_fd, *receiver_fds}) == 3
+            assert reads_started[1] is False
+            assert rig.first_attempts == 1
             assert owner.consumptions == 1
             assert owner.consume_calls == 2
-            assert error is None, evidence
-            assert_success(result, error, (200, "application/json", False, ANSWER))
-            assert owner_pending is True
             assert rig.connects == 2
             assert len(rig.clients) == 2
             assert rig.clients[0] is not rig.clients[1]
@@ -3016,7 +3009,15 @@ async def test_consumption_is_single_use_and_adjacent_to_send(
             assert peer.end is None
             assert bytes(rig.received) == b"".join(peer.reply.wire)
             assert rig.read_ends == [b""]
-            assert peer_at(rig, 1).application_bytes == 0
+            refused = rig.peers[1]
+            assert refused.handshake_done is True
+            assert refused.read_started is True
+            assert refused.application_bytes == 0
+            assert refused.request == b""
+            assert refused.records_sent == 0
+            assert refused.end == "eof" or isinstance(
+                refused.end, (ssl.SSLEOFError, BrokenPipeError, ConnectionResetError)
+            )
             assert failures == []
             return
 
