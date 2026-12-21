@@ -6,7 +6,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from functools import partial
 
 import pytest
@@ -1060,6 +1060,73 @@ async def origin_binding(origin_clock: OriginClockFactory) -> AsyncIterator[_Ori
                 await binding.release()
 
 
+@pytest.mark.parametrize("operation", ["read", "confirmation", "qualified", "unqualified"])
+async def test_origin_requires_the_exact_acquisition(
+    origin_binding: _OriginBinding, operation: str
+) -> None:
+    fixture = origin_binding
+    sessions = fixture.clock.sessions
+    async with sessions.begin() as writer:
+        assert await fixture.bind(writer) == fixture.stamp
+    before = _evidence(await fixture.read(fixture.target.id))
+    predecessor = _evidence(await fixture.read(fixture.predecessor.id))
+    async with sessions() as reader:
+        genuine = await fixture.read_stamp(reader)
+    assert genuine is not None
+    assert await fixture.confirm() == fixture.stamp
+    offset = replace(
+        fixture,
+        lease=fixture.lease.model_copy(
+            update={
+                "acquired_at": fixture.lease.acquired_at.astimezone(timezone(timedelta(hours=2))),
+            }
+        ),
+    )
+    async with sessions.begin() as writer:
+        assert await offset.bind(writer) == fixture.stamp
+        assert await offset.read_stamp(writer) == genuine
+    assert await offset.confirm() == fixture.stamp
+
+    earlier = replace(
+        fixture,
+        lease=fixture.lease.model_copy(
+            update={
+                "acquired_at": fixture.lease.acquired_at - timedelta(microseconds=1),
+            }
+        ),
+    )
+    statements = []
+
+    def observe(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if TurnOrigin.__tablename__ in statement:
+            statements.append("origin")
+        if "pg_advisory_xact_lock(" in statement:
+            statements.append("grant")
+
+    engine = sessions.kw["bind"].sync_engine
+    event.listen(engine, "before_cursor_execute", observe)
+    try:
+        if operation == "read":
+            async with sessions() as reader:
+                stamp = await earlier.read_stamp(reader)
+            result = "stamp" if stamp is not None else None
+        elif operation == "confirmation":
+            result = "stamp" if await earlier.confirm() is not None else None
+        else:
+            result = "bound"
+            try:
+                async with sessions.begin() as writer:
+                    await earlier.bind(writer, human_invocation=operation == "qualified")
+            except StaleFence:
+                result = "stale"
+    finally:
+        event.remove(engine, "before_cursor_execute", observe)
+    assert (result, statements) == (None if operation in ("read", "confirmation") else "stale", [])
+    assert _evidence(await fixture.read(fixture.target.id)) == before
+    assert _evidence(await fixture.read(fixture.predecessor.id)) == predecessor
+    assert await fixture.confirm() == fixture.stamp
+
+
 @pytest.mark.parametrize(
     ("expiring", "expires"),
     [
@@ -1296,10 +1363,27 @@ async def test_read_stamp_in_rejects_stale_and_unflushed_sources(
         db.expunge(pending)
 
         model = type(cached)
+        row_id = cached.id
         async with sessions.begin() as writer:
-            await writer.execute(update(model).values(**{field: replacement}))
-        assert await fixture.read_stamp(db) is None, "stale ORM state cannot confirm"
-        assert getattr(cached, field) == original
+            await writer.execute(
+                update(model).where(model.id == row_id).values(**{field: replacement})
+            )
+        try:
+            assert await fixture.read_stamp(db) is None, "stale ORM state cannot confirm"
+            assert getattr(cached, field) == original
+            if source == "lease":
+                with pytest.raises(StaleFence):
+                    await fixture.store.release_lease(fixture.lease)
+        finally:
+            if source == "lease":
+                async with sessions.begin() as writer:
+                    restored = await writer.execute(
+                        update(ThreadLease)
+                        .where(ThreadLease.id == row_id, ThreadLease.last_fence == replacement)
+                        .values(last_fence=original)
+                        .returning(ThreadLease.active)
+                    )
+                    assert restored.scalar_one() == fixture.lease.model_dump(mode="json")
 
 
 async def test_binding_commit_after_expiry_cannot_prove_a_stamp(
@@ -1359,8 +1443,8 @@ async def test_binding_commit_at_expiry_rejected_by_second_lease_check(
             first_checked.set()
             await allow_origin_read.wait()
 
-    async def observe_current_lease(db: AsyncSession, slot: Slot, *, lock: bool):
-        result = await current_lease(db, slot, lock=lock)
+    async def observe_current_lease(db: AsyncSession, slot: Slot, *, lock: bool, **kwargs):
+        result = await current_lease(db, slot, lock=lock, **kwargs)
         if asyncio.current_task() is reader:
             assert db is reader_db and not lock
             assert order[-1] == "matching origin observed"
@@ -1674,7 +1758,7 @@ async def test_read_confirmation_fails_closed(
         from sqlalchemy import text
         from sqlalchemy.exc import DBAPIError
 
-        async def failed_lease_read(db: AsyncSession, slot: Slot, *, lock: bool):
+        async def failed_lease_read(db: AsyncSession, slot: Slot, *, lock: bool, **kwargs):
             if case == "cancelled":
                 asyncio.current_task().cancel()
                 await asyncio.sleep(0)
