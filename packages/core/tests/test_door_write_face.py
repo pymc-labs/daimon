@@ -14,7 +14,7 @@ from daimon.core.door_arguments import ExactArguments, prepare_arguments
 from daimon.core.stores.domain import ProofDeclaration, WriteProofStatus
 
 if TYPE_CHECKING:
-    from daimon.core.door_write_face import Card, Facts, Refusal, Review
+    from daimon.core.door_write_face import Card, Facts, Quote, Refusal, Review
 
 _ACCOUNT = "owner@example.org"
 _CALENDAR = "team@example.org"
@@ -141,15 +141,23 @@ def _case(
     return Case(args, declaration, (review,), facts)
 
 
+def _quoted(text: str) -> Quote:
+    from daimon.core.door_write_face import Quote
+
+    return Quote((f"│ {text}",))
+
+
 @pytest.mark.parametrize("status", ["pending", "approved", "done", "failed"])
 def test_invitation(status: WriteProofStatus) -> None:
     from daimon.core.door_write_face import Button, Card, Group, Line, Notice
 
     case = _case("invite", _INVITE, status=status, notifications=(_MEMBER, _VISITOR))
-    event = Line("Event", "Draft review")
+    event = Line("Event", _quoted("Draft review"))
     start = Line("", "(30 minutes)", 1799375400)
-    calendar = Line("Calendar", _CALENDAR)
-    guests = Group((Line("", _MEMBER), Line("", _VISITOR, outside=True)), "Guests")
+    calendar = Line("Calendar", _quoted(_CALENDAR))
+    member = Line("", _quoted(_MEMBER))
+    visitor = Line("", _quoted(_VISITOR), outside=True)
+    guests = Group((member, visitor), "Guests")
     pending = status == "pending"
     notice = {
         "pending": Notice("", "Only the person who asked can answer. Expires", _EXPIRY),
@@ -174,10 +182,10 @@ def test_time_entry(status: WriteProofStatus) -> None:
     from daimon.core.door_write_face import Button, Card, Group, Line, Notice
 
     case = _case("log", _LOG, status=status)
-    description = Line("Description", "Draft review")
+    description = Line("Description", _quoted("Draft review"))
     start = Line("", "(non-billable)", 1799370000)
-    project = Line("Project", "Website redesign")
-    team = Line("Team", "Studio")
+    project = Line("Project", _quoted("Website redesign"))
+    team = Line("Team", _quoted("Studio"))
     pending = status == "pending"
     notice = {
         "pending": Notice("", "Only the person who asked can answer. Expires", _EXPIRY),
@@ -188,7 +196,7 @@ def test_time_entry(status: WriteProofStatus) -> None:
     assert case.render() == Card(
         "record_change",
         "Log 45 minutes?" if pending else "Time entry for 45 minutes",
-        (Group((description, start)), Group((project, team, Line("Account", _ACCOUNT)))),
+        (Group((description, start)), Group((project, team, Line("Account", _quoted(_ACCOUNT))))),
         "",
         notice[status],
         (Button("Log time", "primary"), Button("Cancel", "secondary")) if pending else (),
@@ -270,7 +278,10 @@ def test_guest_audience() -> None:
     empty = _CHANGE | {"guests": list[str]()}
     removed = _case("guests", empty, notifications=(_MEMBER, _VISITOR)).card()
     assert removed.groups[1].heading == "Removing"
-    assert tuple(line.value for line in removed.groups[1].lines) == (_MEMBER, _VISITOR)
+    assert tuple(line.value for line in removed.groups[1].lines) == (
+        _quoted(_MEMBER),
+        _quoted(_VISITOR),
+    )
     card = _case("guests", _CHANGE, notifications=audience).card()
     for order in permutations(audience):
         assert _case("guests", _CHANGE, notifications=order).card() == card
@@ -295,11 +306,11 @@ def test_guest_changes(status: WriteProofStatus) -> None:
 
     case = _case("guests", _CHANGE, status=status, notifications=(_MEMBER, _NEW, _VISITOR))
     event = (
-        Line("Event", "Draft review"),
+        Line("Event", _quoted("Draft review")),
         Line("", "(30 minutes)", 1799375400),
-        Line("Calendar", _CALENDAR),
-        Line("Event ID", "001"),
-        Line("Version", "v3"),
+        Line("Calendar", _quoted(_CALENDAR)),
+        Line("Event ID", _quoted("001")),
+        Line("Version", _quoted("v3")),
     )
     pending = status == "pending"
     notice = {
@@ -321,9 +332,9 @@ def test_guest_changes(status: WriteProofStatus) -> None:
         "Change the guests for this event?" if pending else "Guest changes",
         (
             Group(event),
-            Group((Line("", _MEMBER),), "Keeping"),
-            Group((Line("", _NEW, outside=True),), "Adding"),
-            Group((Line("", _VISITOR, outside=True),), "Removing"),
+            Group((Line("", _quoted(_MEMBER)),), "Keeping"),
+            Group((Line("", _quoted(_NEW), outside=True),), "Adding"),
+            Group((Line("", _quoted(_VISITOR), outside=True),), "Removing"),
         ),
         warning if pending else "",
         notice[status],
@@ -341,12 +352,19 @@ def test_full_invitation() -> None:
         "attachments": ["agenda.pdf", "notes.txt", "budget.xlsx"],
     }
     card = _case("invite", data, notifications=guests).card()
-    assert card.groups[0].lines[-1].value == "Studio"
-    assert tuple(line.value for line in card.groups[1].lines) == guests
+    assert card.groups[0].lines[-1].value == _quoted("Studio")
+    assert tuple(line.value for line in card.groups[1].lines) == tuple(map(_quoted, guests))
     assert all(line.outside for line in card.groups[1].lines)
-    assert [line.value for line in card.groups[2].lines] == data["attachments"]
-    assert card.groups[-1].outgoing and card.groups[-1].lines[0].value == text
-    assert card.warning.startswith("All 40 guests")
+    assert [line.value for line in card.groups[2].lines] == [
+        _quoted("agenda.pdf"),
+        _quoted("notes.txt"),
+        _quoted("budget.xlsx"),
+    ]
+    assert card.groups[-1].outgoing
+    value = card.groups[-1].lines[0].value
+    assert not isinstance(value, str)
+    assert value.rows == ("│ First", "│ ", "│ Second", "│ Third", "│ " + "雪" * 7980)
+    assert card.warning == "All 40 guests will get an email. You can't unsend the invite."
     _case("invite", data | {"quoted": True}, notifications=guests).refused()
 
 
@@ -365,13 +383,13 @@ def test_stock_order() -> None:
         ("Cancel", "secondary"),
     ]
     assert [(line.label, line.value) for line in card.groups[0].lines] == [
-        ("Account", _ACCOUNT),
+        ("Account", _quoted(_ACCOUNT)),
         ("Track inventory", "No"),
         ("Quantity", "1.2300 units"),
-        ("Location", "North"),
-        ("Item", "001"),
+        ("Location", _quoted("North")),
+        ("Item", _quoted("001")),
         ("Token limit", "20"),
-        ("Note", "A/B"),
+        ("Note", _quoted("A/B")),
     ]
     for number in ("-0.00", "0.00000001", "1000000000000000100"):
         changed = _case("remove", raw.replace(b"1.2300", number.encode())).card()
@@ -382,12 +400,12 @@ def test_permutations() -> None:
     for pairs in permutations(_STOCK.items()):
         data = dict(pairs)
         card = _case("add", data).card()
-        expected = [_ACCOUNT]
+        expected: list[Quote | str] = [_quoted(_ACCOUNT)]
         for name in data:
             if name == "item":
-                expected.append("001")
+                expected.append(_quoted("001"))
             elif name == "bin":
-                expected.extend(("North", "3 units"))
+                expected.extend((_quoted("North"), "3 units"))
         assert [line.value for line in card.groups[0].lines] == expected
         for key in data:
             _case("add", {k: v for k, v in data.items() if k != key}).refused()
@@ -414,8 +432,8 @@ def test_effects() -> None:
     card = _case("delete", delete).card()
     assert card.kind == "delete_item" and card.buttons[0].style == "danger"
     assert [(line.label, line.value) for line in card.groups[0].lines[-2:]] == [
-        ("Also deleted", "A"),
-        ("Also deleted", "B"),
+        ("Also deleted", _quoted("A")),
+        ("Also deleted", _quoted("B")),
     ]
     empty = _case("delete", delete | {"contents": list[str]()}).card()
     assert empty.groups[0].lines[-1].value == "Empty"
@@ -429,9 +447,9 @@ def test_batch() -> None:
     data = {"account": _ACCOUNT, "aisle": "4", "changes": rows}
     card = _case("shelves", data).card()
     assert card.kind == "batch_change" and card.buttons[0].label == "Update shelves"
-    assert [line.value for line in card.groups[0].lines] == [_ACCOUNT, "4", "39"]
+    assert [line.value for line in card.groups[0].lines] == [_quoted(_ACCOUNT), _quoted("4"), "39"]
     assert [[line.value for line in g.lines] for g in card.groups[1:]] == [
-        [row["shelf"], row["before"], row["after"]] for row in rows
+        [_quoted(row["shelf"]), _quoted(row["before"]), _quoted(row["after"])] for row in rows
     ]
     missing = [{"shelf": "01", "after": "A"}]
     for bad in (list[dict[str, str]](), rows + rows, [rows[0] | {"hidden": "x"}], missing):
@@ -460,35 +478,58 @@ def test_settings() -> None:
     assert create.groups[0].lines[-1].label == "Apply this label"
     delete = _case("delete_filter", data | {"filter": "01"}).card()
     assert delete.buttons[0].style == "danger"
-    assert [line.value for line in delete.groups[0].lines] == [_ACCOUNT, _MEMBER, "01", "Team"]
+    assert [line.value for line in delete.groups[0].lines] == [
+        _quoted(_ACCOUNT),
+        _quoted(_MEMBER),
+        _quoted("01"),
+        _quoted("Team"),
+    ]
     _case("filter", data | {"forward": _VISITOR}).refused()
     prefs = {"account": _ACCOUNT, "setting": "language", "before": "en", "after": "fr"}
     case = _case("preference", prefs)
-    assert [g.lines[-1].value for g in case.card().groups] == ["en", "fr"]
+    assert [g.lines[-1].value for g in case.card().groups] == [_quoted("en"), _quoted("fr")]
     assert case.card().buttons[0].style == "primary"
     replace(case, facts=replace(case.facts, private_chat=False)).refused()
     _case("preference", prefs | {"setting": "other"}).refused()
     clear = prefs | {"setting": "signature", "before": "Support desk", "after": ""}
     card = _case("preference", clear).card()
     assert card.groups == (
-        Group((Line("Account", _ACCOUNT),)),
-        Group((Line("", "Support desk"),), "Current primary signature"),
+        Group((Line("Account", _quoted(_ACCOUNT)),)),
+        Group((Line("", _quoted("Support desk")),), "Current primary signature"),
         Group((Line("", "Remove the primary signature."),)),
     )
     assert card.buttons == (Button("Save preference", "danger"), Button("Cancel", "secondary"))
     assert not card.warning
     added = _case("preference", clear | {"before": "", "after": "Help desk"}).card()
     assert added.groups[1] == Group((Line("", "There is no current primary signature."),))
-    assert added.groups[2] == Group((Line("", "Help desk"),), "New primary signature")
+    assert added.groups[2] == Group((Line("", _quoted("Help desk")),), "New primary signature")
     assert added.buttons[0].style == "primary"
     _case("preference", clear | {"before": ""}).refused()
 
 
 def test_signature_headings() -> None:
     data = {"account": _ACCOUNT, "setting": "signature", "before": "Old", "after": "New"}
-    for side in ("after", "before"):
-        for heading in ("Current primary signature", "Ｎｅｗ   PRIMARY signature:"):
-            _case("preference", data | {side: f"New text\n{heading}\nOther text"}).refused()
+    original = _case("preference", data).card()
+    for side, index in (("after", 2), ("before", 1)):
+        for heading in (
+            "New primary signature :",
+            "Current primary signature",
+            "Ｎｅｗ   PRIMARY signature:",
+        ):
+            text = f"New text\n{heading}\nOther text"
+            case = _case("preference", data | {side: text})
+            card = case.card()
+            groups = list(card.groups)
+            group = groups[index]
+            assert len(group.lines) == 1
+            line = group.lines[0]
+            assert not isinstance(line.value, str)
+            assert line.value.rows == ("│ New text", f"│ {heading}", "│ Other text")
+            old = original.groups[index].lines[0]
+            groups[index] = replace(group, lines=(replace(line, value=old.value),))
+            assert replace(card, groups=tuple(groups)) == original
+            settled = replace(case, facts=replace(case.facts, status="denied")).card()
+            assert settled.groups == card.groups
 
 
 def test_mapping() -> None:
@@ -576,11 +617,26 @@ def test_preparation() -> None:
     replace(case, arguments=replace(case.arguments, comparison=b"{}")).refused()
 
 
-def test_literal_text() -> None:
-    value = "Café (A/B) - 雪, e\u0301. We discussed approval."
-    card = _case("add", _STOCK | {"note": value}).card()
-    assert card.groups[0].lines[-1].value == value
+def test_undisplayable_text() -> None:
     for text in (
+        "",
+        "   ",
+        "New\nquantity",
+        "a\tb",
+        "a\u2800b",
+        "a\u00a0b",
+        "a\u2028b",
+        "a\u2029b",
+        "\u0301a",
+        "e" + "\u0301" * 4,
+        "aא",
+    ):
+        _case("add", _STOCK | {"note": text}).refused()
+
+
+def test_literal_text() -> None:
+    for text in (
+        "Café (A/B) - 雪, e\u0301. We discussed approval.",
         "<@123>",
         "<:hello:123>",
         "<t:123:R>",
@@ -591,14 +647,9 @@ def test_literal_text() -> None:
         "**Fake**",
         "||hidden||",
         "a\\b",
-        "a\tb",
-        "a\u2800b",
-        "a\u00a0b",
-        "a\u2028b",
-        "a\u2029b",
-        "\u0301a",
-        "e" + "\u0301" * 4,
-        "aא",
+        "@here",
+        "a_b",
+        "2 * 3 = 6",
         "𝐀",
         "─",
         "⚠",
@@ -630,10 +681,32 @@ def test_literal_text() -> None:
         "example.org",
         ":wave:",
         "Hello :)",
+        "```",
+        ">>> Cancel",
+        "│ New primary signature :",
     ):
-        _case("add", _STOCK | {"note": text}).refused()
-    bad = _INVITE | {"description": "First\n\nApproved. It will send in a moment."}
-    _case("invite", bad, notifications=(_MEMBER, _VISITOR)).refused()
+        card = _case("add", _STOCK | {"note": text}).card()
+        value = card.groups[0].lines[-1].value
+        assert not isinstance(value, str)
+        assert value.rows == (f"│ {text}",)
+
+    text = "First\n\nApproved. It will send in a moment.\n```\n> Cancel\n"
+    pair = (_MEMBER, _VISITOR)
+    card = _case("invite", _INVITE | {"description": text}, notifications=pair).card()
+    original = _case("invite", _INVITE, notifications=pair).card()
+    assert replace(card, groups=card.groups[:-1]) == original
+    group = card.groups[-1]
+    assert group.heading == "Description" and group.outgoing and len(group.lines) == 1
+    value = group.lines[0].value
+    assert not isinstance(value, str)
+    assert value.rows == (
+        "│ First",
+        "│ ",
+        "│ Approved. It will send in a moment.",
+        "│ ```",
+        "│ > Cancel",
+        "│ ",
+    )
 
 
 def test_ordinary_text() -> None:
@@ -649,9 +722,21 @@ def test_ordinary_text() -> None:
         "Ph.D. review, i.e. final edits",
         "Node.js and auth.py",
         "10:30:00 Status:Done Priority:P1 a=(b)",
+        "review_notes.yaml and schema.ts",
+        "  C++: x < y && y > z  ",
     ):
         card = _case("log", _LOG | {"description": text}).card()
-        assert card.groups[0].lines[0].value == text
+        value = card.groups[0].lines[0].value
+        assert not isinstance(value, str)
+        assert value.rows == (f"│ {text}",)
+
+
+@pytest.mark.parametrize(
+    "text", ["2026-12-21T10:30:00Z", "Start at 10:30: review tickets", "10:30:"]
+)
+def test_clock_text(text: str) -> None:
+    card = _case("log", _LOG | {"description": text}).card()
+    assert card.groups[0].lines[0].value == _quoted(text)
 
 
 def test_boundary() -> None:
