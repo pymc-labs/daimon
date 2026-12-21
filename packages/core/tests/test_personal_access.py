@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import ssl
 from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import fields, replace
 from uuid import UUID, uuid4
 
@@ -2031,10 +2031,14 @@ async def test_personal_window_rejects_every_invalid_operand(
 
 
 @pytest.mark.parametrize(
-    "at",
-    ["B begin", "calculate", "digest", "probe", "B close", "owner", "final", "commit", "disposal"],
+    ("at", "fault"),
+    [
+        (at, fault)
+        for at in ("B begin", "calculate", "digest", "probe", "B close", "owner", "final", "commit")
+        for fault in ("cancel", "child", "root", "retired")
+    ]
+    + [("disposal", "cancel"), ("disposal", "child")],
 )
-@pytest.mark.parametrize("fault", ["cancel", "child"])
 async def test_personal_operation_cannot_recover_after_failure_or_retirement(
     certified_room,
     pinned_identity,
@@ -2050,6 +2054,13 @@ async def test_personal_operation_cannot_recover_after_failure_or_retirement(
     actual = []
     locked_read = None
     guard = door_execution._ProtectedTransaction.guard_connections
+    cancellation = asyncio.CancelledError()
+    engine = room.sessions.kw["bind"].sync_engine
+    sql_after_failure = []
+
+    def observe_statement(connection, cursor, statement, params, context, many):
+        if fired:
+            sql_after_failure.append(statement)
 
     def capture(transaction):
         guard(transaction)
@@ -2060,9 +2071,16 @@ async def test_personal_operation_cannot_recover_after_failure_or_retirement(
         assert not fired
         fired.append(transaction.state)
         if fault == "cancel":
-            raise asyncio.CancelledError
-        with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
-            await asyncio.create_task(locked_read.evidence(request))
+            raise cancellation
+        if fault == "root":
+            await transaction.original.db.rollback()
+            replacement = await transaction.original.db.begin()
+            assert replacement is not transaction.original.session_tx
+        elif fault == "retired":
+            transaction.state = "retired"
+        else:
+            with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
+                await asyncio.create_task(locked_read.evidence(request))
         later.append(transaction.state)
 
     def wrap(patch, module, name, condition=lambda args, kwargs: True):
@@ -2076,7 +2094,9 @@ async def test_personal_operation_cannot_recover_after_failure_or_retirement(
 
         patch.setattr(module, name, checked)
 
-    with monkeypatch.context() as patch:
+    with monkeypatch.context() as patch, ExitStack() as cleanup:
+        event.listen(engine, "after_cursor_execute", observe_statement)
+        cleanup.callback(event.remove, engine, "after_cursor_execute", observe_statement)
         patch.setattr(door_execution._ProtectedTransaction, "guard_connections", capture)
         if at == "B begin":
             wrap(patch, door_execution, "_begin", lambda args, kw: "READ ONLY" in args[2])
@@ -2118,17 +2138,22 @@ async def test_personal_operation_cannot_recover_after_failure_or_retirement(
                 _confirmed(await locked_read.evidence(request))
 
         if fault == "cancel":
-            with pytest.raises(asyncio.CancelledError):
+            with pytest.raises(asyncio.CancelledError) as caught:
                 await protected()
+            assert caught.value is cancellation
         elif at == "disposal":
             await protected()
             assert later == ["retired"]
         else:
             with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
                 await protected()
-            assert later == ["failed"]
+            if fault == "child":
+                assert later == ["failed"]
+            elif fault == "retired":
+                assert later == ["retired"]
 
     assert len(fired) == 1
+    assert sql_after_failure == [], "an interrupted operation cannot issue another statement"
     assert actual[0].state == "retired"
     assert room.sessions.kw["bind"].pool.checkedout() == 1, "only the fixture gateway remains"
     _confirmed(await _owned(room, request))
