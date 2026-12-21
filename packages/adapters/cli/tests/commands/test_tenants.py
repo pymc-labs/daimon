@@ -1298,6 +1298,10 @@ async def test_audience_report_counts_rooms_and_calls_a_lapsed_server_unknown(  
         ("none", "decline"),
         ("enrolled", "accept"),
         ("enrolled", "yes"),
+        ("history_only", "accept"),
+        ("history_only", "yes"),
+        ("none", "accept"),
+        ("none", "yes"),
     ],
 )
 def test_tenant_commands_explain_the_consequences_before_confirmation(
@@ -1369,6 +1373,7 @@ def test_tenant_commands_explain_the_consequences_before_confirmation(
                 assert (
                     target is not None and target.archived_at is None and target.retired_at is None
                 )
+                assert await accounts.account_exists(session, account_id=uuid.UUID(int=1))
                 assert await erasure_work.pending_ids(session) == ()
 
         assert "aborted" in output
@@ -1377,7 +1382,23 @@ def test_tenant_commands_explain_the_consequences_before_confirmation(
 
 @pytest.mark.parametrize(
     "change",
-    ["archive_only_valid", "completion_only_valid", "clear", "reinstall", "missing", "unchanged"],
+    [
+        "archive_only_valid",
+        "completion_only_valid",
+        "clear",
+        "archive_cleared",
+        "restore",
+        "reinstall",
+        "second_retirement",
+        "recreated",
+        "recreated_same_pair",
+        "missing",
+        "provider_window",
+        "blocked_replacement",
+        "blocked_archive",
+        "blocked_completion",
+        "unchanged",
+    ],
 )
 def test_reinstall_between_retirement_and_delete_preserves_new_tenant(
     db_clean: None,
@@ -1386,6 +1407,11 @@ def test_reinstall_between_retirement_and_delete_preserves_new_tenant(
     monkeypatch: pytest.MonkeyPatch,
     change: str,
 ) -> None:
+    from daimon.core.stores import tenant_erasure
+    from daimon.core.stores import tenants as tenant_store
+    from daimon.testing.factories import make_web_person
+    from sqlalchemy import event
+
     sm = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
     settings = _FakeSettings(enrolled=True)
     tenant_id = derive_tenant_uuid(platform="discord", workspace_id="1")
@@ -1402,39 +1428,159 @@ def test_reinstall_between_retirement_and_delete_preserves_new_tenant(
             row = await make_tenant(writer, id=tenant_id, workspace_id="1")
             await make_account(writer, id=account_id, tenant=row)
 
-    clean = tenants_mod._retire_and_clean
+    retirement = tenants_mod.tenant_retirement
+    final = retirement.delete_after_retirement
+    clean = retirement.clean_upstream
+    real_lock = tenant_erasure.lock_lifecycle_tenant
+    real_preserve = tenant_erasure.preserve_tenant_receivers
     replacement_pairs = []
+    locked_pairs = []
+    final_mutations = []
+    final_connection = None
+    final_pid = None
+    attempting_lock = asyncio.Event()
+    final_task = None
+    blocked = change.startswith("blocked_")
 
-    async def change_after_cleanup(*args, **kwargs):
-        result = await clean(*args, **kwargs)
-        if change == "reinstall":
-            await provision_tenant(sm, platform="discord", workspace_id="1")
-            await set_provision_status(sm, tenant_id=tenant_id, clear_archive=True)
-        async with sm.begin() as writer:
-            if change == "missing":
-                await writer.execute(text("DELETE FROM tenants WHERE id = :id"), {"id": tenant_id})
-            elif change in ("archive_only_valid", "completion_only_valid", "clear"):
-                changes = {
-                    "archive_only_valid": "archived_at = archived_at - interval '1 second'",
-                    "completion_only_valid": "retired_at = retired_at + interval '1 second'",
-                    "clear": "retired_at = NULL",
-                }
+    async def reinstall(sessions):
+        await provision_tenant(sessions, platform="discord", workspace_id="1")
+        await set_provision_status(sessions, tenant_id=tenant_id, clear_archive=True)
+
+    async def change_during_provider_cleanup(*args, **kwargs):
+        if change == "provider_window":
+            await reinstall(sm)
+        return await clean(*args, **kwargs)
+
+    timestamp_changes = {
+        "archive_only_valid": "archived_at = archived_at - interval '1 second'",
+        "blocked_archive": "archived_at = archived_at - interval '1 second'",
+        "completion_only_valid": "retired_at = retired_at + interval '1 second'",
+        "blocked_completion": "retired_at = retired_at + interval '1 second'",
+        "clear": "retired_at = NULL",
+        "archive_cleared": "archived_at = NULL",
+    }
+
+    async def replacement(writer, reviewed):
+        if change == "missing":
+            await writer.execute(text("DELETE FROM tenants WHERE id = :id"), {"id": tenant_id})
+        elif change in timestamp_changes:
+            await writer.execute(
+                text(f"UPDATE tenants SET {timestamp_changes[change]} WHERE id = :id"),
+                {"id": tenant_id},
+            )
+        elif change == "recreated_same_pair":
+            await writer.execute(
+                text(
+                    "UPDATE tenants SET archived_at = :archive, retired_at = :completion WHERE id = :id"
+                ),
+                {
+                    "id": tenant_id,
+                    "archive": reviewed.archived_at,
+                    "completion": reviewed.retired_at,
+                },
+            )
+        row = await get_tenant(writer, tenant_id)
+        replacement_pairs.append(row)
+        if row is not None and change != "unchanged":
+            account = await make_account(writer, id=replacement_id, tenant=row)
+            if change in ("reinstall", "blocked_replacement", "provider_window"):
+                await make_web_person(writer, tenant=row, account=account)
+
+    async def lock(session, **kwargs):
+        nonlocal final_connection, final_pid
+        if asyncio.current_task() is final_task:
+            final_connection = (await session.connection()).sync_connection
+            final_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            attempting_lock.set()
+            refreshed = await real_lock(session, **kwargs)
+            locked_pairs.append(refreshed)
+            return refreshed
+        return await real_lock(session, **kwargs)
+
+    async def preserve(session, **kwargs):
+        if asyncio.current_task() is final_task:
+            final_mutations.append("capture")
+        return await real_preserve(session, **kwargs)
+
+    def observe_sql(conn, cursor, statement, params, context, executemany):
+        if conn is final_connection and statement.startswith(("DELETE ", "UPDATE ", "INSERT ")):
+            final_mutations.append(statement.split(None, 2)[1])
+
+    async def deletes_after_replacement(*args, **kwargs):
+        nonlocal final_task
+        reviewed = kwargs["retirement"]
+        if blocked:
+            async with sm.begin() as writer:
+                writer_pid = await writer.scalar(text("SELECT pg_backend_pid()"))
                 await writer.execute(
-                    text(f"UPDATE tenants SET {changes[change]} WHERE id = :id"), {"id": tenant_id}
+                    text("SELECT id FROM tenants WHERE id = :id FOR UPDATE"), {"id": tenant_id}
                 )
-            row = await get_tenant(writer, tenant_id)
-            replacement_pairs.append(row)
-            if row is not None and change != "unchanged":
-                await make_account(writer, id=replacement_id, tenant=row)
-        return result
+                if change == "blocked_replacement":
+                    bound = async_sessionmaker(await writer.connection(), expire_on_commit=False)
+                    await reinstall(bound)
+                await replacement(writer, reviewed)
+                final_task = asyncio.create_task(final(*args, **kwargs))
+                try:
+                    async with asyncio.timeout(4):
+                        await attempting_lock.wait()
+                        async with sm() as observer:
+                            assert (
+                                len(
+                                    {
+                                        writer_pid,
+                                        final_pid,
+                                        await observer.scalar(text("SELECT pg_backend_pid()")),
+                                    }
+                                )
+                                == 3
+                            )
+                            for _ in range(80):
+                                blockers = await observer.scalar(
+                                    text("SELECT pg_blocking_pids(:pid)"), {"pid": final_pid}
+                                )
+                                if writer_pid in blockers:
+                                    break
+                            else:
+                                pytest.fail(
+                                    "the old command never blocked on the uncommitted replacement"
+                                )
+                    assert locked_pairs == [] and final_mutations == []
+                except BaseException:
+                    final_task.cancel()
+                    await asyncio.gather(final_task, return_exceptions=True)
+                    raise
+            return await final_task
+        if change in ("reinstall", "second_retirement"):
+            await reinstall(sm)
+            if change == "second_retirement":
+                second = await retirement.retire_with_result(sm, tenant_id=tenant_id, doors=())
+                assert second is not None and second.archived_at != reviewed.archived_at
+        elif change == "restore":
+            assert await set_provision_status(sm, tenant_id=tenant_id, clear_archive=True)
+        elif change in ("recreated", "recreated_same_pair"):
+            async with sm.begin() as writer:
+                await tenant_store.delete_tenant(writer, tenant_id=tenant_id, doors=())
+            await reinstall(sm)
+        async with sm.begin() as writer:
+            await replacement(writer, reviewed)
+        final_task = asyncio.current_task()
+        return await final(*args, **kwargs)
 
     asyncio.run(seed())
     monkeypatch.setattr(tenants_mod, "load_settings", lambda: settings)
     monkeypatch.setattr(tenants_mod, "build_runtime", runtime)
-    monkeypatch.setattr(tenants_mod, "_retire_and_clean", change_after_cleanup)
-    result = CliRunner().invoke(
-        main_mod.app, ["tenants", "delete", "discord", "1", "--cascade", "--yes"]
-    )
+    monkeypatch.setattr(retirement, "delete_after_retirement", deletes_after_replacement)
+    monkeypatch.setattr(retirement, "clean_upstream", change_during_provider_cleanup)
+    monkeypatch.setattr(tenant_erasure, "lock_lifecycle_tenant", lock)
+    monkeypatch.setattr(tenant_erasure, "preserve_tenant_receivers", preserve)
+    engine = db_nullpool_engine.sync_engine
+    event.listen(engine, "before_cursor_execute", observe_sql)
+    try:
+        result = CliRunner().invoke(
+            main_mod.app, ["tenants", "delete", "discord", "1", "--cascade", "--yes"]
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", observe_sql)
     output = " ".join(result.output.split())
     if change == "unchanged":
         assert result.exit_code == 0 and "✓ deleted tenant discord:1" in output
@@ -1449,6 +1595,18 @@ def test_reinstall_between_retirement_and_delete_preserves_new_tenant(
             f"Retirement finished. The tenant was not deleted by this step. ✗ {expected}" in output
         )
         assert "✓ deleted" not in output
+        assert final_mutations == [], "refusal follows refreshed tenant U before capture or cleanup"
+        [refreshed] = locked_pairs
+        [replacement_row] = replacement_pairs
+        if replacement_row is None:
+            assert refreshed is None
+        else:
+            assert refreshed is not None
+            assert (refreshed.archived_at, refreshed.retired_at, refreshed.created_at) == (
+                replacement_row.archived_at,
+                replacement_row.retired_at,
+                replacement_row.created_at,
+            )
 
     async def observe():
         async with sm() as session:
@@ -1544,7 +1702,21 @@ def test_final_delete_rechecks_command_protections(reviewed_cli, monkeypatch, de
     asyncio.run(observe())
 
 
-@pytest.mark.parametrize("change", ["live_to_live", "balance", "counts", "missing"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "live_to_live",
+        "balance",
+        "counts",
+        "missing",
+        "identity",
+        "creation",
+        "archive",
+        "completion",
+        "settlement",
+        "force_creation",
+    ],
+)
 def test_tenant_review_is_rechecked_under_lock(reviewed_cli, monkeypatch, change):
     sm, _ = reviewed_cli
     tenant_id = derive_tenant_uuid(platform="discord", workspace_id="1")
@@ -1554,8 +1726,16 @@ def test_tenant_review_is_rechecked_under_lock(reviewed_cli, monkeypatch, change
         async with sm.begin() as writer:
             row = await make_tenant(writer, id=tenant_id, workspace_id="1")
             await make_account(writer, id=account_id, tenant=row)
+            if change == "completion":
+                await writer.execute(
+                    text(
+                        "UPDATE tenants SET archived_at = now(), retired_at = now() WHERE id = :id"
+                    ),
+                    {"id": tenant_id},
+                )
 
     call = tenants_mod._retire_and_clean
+    expected_rows = []
 
     async def change_since_review(*args, **kwargs):
         if change == "live_to_live":
@@ -1578,24 +1758,46 @@ def test_tenant_review_is_rechecked_under_lock(reviewed_cli, monkeypatch, change
                         tenant_id=tenant_id,
                         agent_name="item-1",
                     )
-                else:
+                elif change == "missing":
                     await writer.execute(
                         text("DELETE FROM tenants WHERE id = :id"), {"id": tenant_id}
                     )
+                elif change == "settlement":
+                    row = await get_tenant(writer, tenant_id)
+                    assert row is not None
+                    await make_usage_event(writer, tenant=row, managed_session_id="item-late")
+                    await session_settle_state.request_settle(
+                        writer, managed_session_id="item-late"
+                    )
+                else:
+                    changes = {
+                        "identity": "external_id = '2'",
+                        "creation": "created_at = created_at + interval '1 second'",
+                        "force_creation": "created_at = created_at + interval '1 second'",
+                        "archive": "archived_at = now()",
+                        "completion": "retired_at = retired_at + interval '1 second'",
+                    }
+                    await writer.execute(
+                        text(f"UPDATE tenants SET {changes[change]} WHERE id = :id"),
+                        {"id": tenant_id},
+                    )
+        async with sm() as observer:
+            expected_rows.append(await get_tenant(observer, tenant_id))
         return await call(*args, **kwargs)
 
     asyncio.run(seed())
     monkeypatch.setattr(tenants_mod, "_retire_and_clean", change_since_review)
-    arguments = ["delete", "--cascade"] if change == "counts" else ["retire"]
+    arguments = {"counts": ["delete", "--cascade"], "force_creation": ["retire", "--force"]}.get(
+        change, ["retire"]
+    )
     command, *flags = arguments
     result = CliRunner().invoke(main_mod.app, ["tenants", command, "discord", "1", "--yes", *flags])
     output = " ".join(result.output.split())
     assert result.exit_code == 1, "a review does not authorize an intervening change"
-    expected = (
-        f"tenant {tenant_id} not found"
-        if change == "missing"
-        else ("This tenant changed after you reviewed it. Check it before trying again.")
-    )
+    expected = {
+        "missing": f"tenant {tenant_id} not found",
+        "settlement": f"tenant {tenant_id} has usage waiting to settle",
+    }.get(change, "This tenant changed after you reviewed it. Check it before trying again.")
     assert f"✗ {expected}" in output
     assert "✓ retired" not in output and "✓ deleted" not in output
 
@@ -1605,7 +1807,7 @@ def test_tenant_review_is_rechecked_under_lock(reviewed_cli, monkeypatch, change
             if change == "missing":
                 assert row is None
             else:
-                assert row is not None and row.archived_at is None and row.retired_at is None
+                assert row is not None and expected_rows == [row]
                 assert await accounts.account_exists(session, account_id=account_id)
             assert await erasure_work.for_account(session, account_id=account_id) == ()
 
@@ -1617,10 +1819,21 @@ def test_historical_warning_failure_is_advisory(reviewed_cli, monkeypatch, query
     sm, settings = reviewed_cli
     settings.mcp_identity = McpIdentitySettings()
     target_id = derive_tenant_uuid(platform="discord", workspace_id="1")
+    account_id = uuid.UUID(int=1)
+    request_id = uuid.UUID("3732b570-4f02-562a-86b0-cf1b31cef65b")
 
     async def seed():
         async with sm.begin() as writer:
-            await make_tenant(writer, id=target_id, workspace_id="1")
+            tenant = await make_tenant(writer, id=target_id, workspace_id="1")
+            await make_account(writer, id=account_id, tenant=tenant)
+            await erasure_work.ensure_work(
+                writer,
+                account_id=account_id,
+                workspace="discord:1",
+                server="records",
+                issuer="daimon",
+                origin="https://records.example:443",
+            )
 
     async def unavailable(session, **_kwargs):
         await session.execute(text("SELECT 1 / 0"))
@@ -1634,6 +1847,7 @@ def test_historical_warning_failure_is_advisory(reviewed_cli, monkeypatch, query
         assert (
             "Connected servers may also delete records belonging to the accounts removed." in output
         )
+        assert output.index("Connected servers may also delete records") < output.index("[y/N]")
         assert result.exit_code == 0 and "✓ retired tenant discord:1" in output
     else:
         assert (
@@ -1647,38 +1861,125 @@ def test_historical_warning_failure_is_advisory(reviewed_cli, monkeypatch, query
             tenant = await get_tenant(session, target_id)
             assert tenant is not None
             assert (tenant.retired_at is not None) is (query == "history")
+            assert await accounts.account_exists(session, account_id=account_id) is (
+                query == "target"
+            )
+            assert await erasure_work.pending_ids(session) == (
+                (request_id,) if query == "history" else ()
+            )
 
     asyncio.run(observe())
 
 
-@pytest.mark.parametrize("failure", ["provider_count", "clean_upstream"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "provider_count",
+        "clean_upstream",
+        "replaced_queue",
+        "inserted_queue",
+        "initial_read",
+        "matching_queue",
+        "matching_absent",
+    ],
+)
 def test_provider_warning_failure_preserves_local_success(reviewed_cli, monkeypatch, failure):
     sm, _ = reviewed_cli
     tenant_id = derive_tenant_uuid(platform="discord", workspace_id="1")
+    retirement = tenants_mod.tenant_retirement
+    store = tenants_mod.tenant_retirement_store
+    original_batch = store.read_provider_batch
+    original_cleanup = retirement.clean_upstream
+    original_count = store.provider_count
+    reads, provider_calls, counts = [], [], []
+    initial = datetime(2026, 1, 1, tzinfo=UTC)
+    replacement = datetime(2026, 1, 2, tzinfo=UTC)
+    provider_case = failure not in ("provider_count", "clean_upstream")
+
+    async def insert_queue(session, created):
+        await session.execute(
+            text(
+                "INSERT INTO tenant_retirements (tenant_id, pending, created_at) "
+                "VALUES (:id, CAST(:pending AS jsonb), :created)"
+            ),
+            {"id": tenant_id, "created": created, "pending": json.dumps({"sessions": ["item-1"]})},
+        )
 
     async def seed():
         async with sm.begin() as writer:
             row = await make_tenant(writer, id=tenant_id, workspace_id="1")
             await make_account(writer, id=uuid.UUID(int=1), tenant=row)
+        if provider_case:
+            completed = await retirement.retire_with_result(
+                sm, tenant_id=tenant_id, doors=(make_erasure_receiver(),)
+            )
+            assert completed is not None
+            async with sm.begin() as writer:
+                await writer.execute(
+                    text("DELETE FROM tenant_retirements WHERE tenant_id = :id"), {"id": tenant_id}
+                )
+                if failure in ("replaced_queue", "matching_queue", "initial_read"):
+                    await insert_queue(writer, initial)
 
     async def unavailable(*args, **kwargs):
         raise OSError("unavailable")
 
     asyncio.run(seed())
-    module = (
-        tenants_mod.tenant_retirement_store
-        if failure == "provider_count"
-        else tenants_mod.tenant_retirement
-    )
-    monkeypatch.setattr(module, failure, unavailable, raising=False)
+    if not provider_case:
+        module = store if failure == "provider_count" else retirement
+        monkeypatch.setattr(module, failure, unavailable)
+    else:
+
+        async def read(session, **kwargs):
+            reads.append(kwargs["tenant_id"])
+            if failure == "initial_read":
+                await session.execute(text("SELECT 1 / 0"))
+            return await original_batch(session, **kwargs)
+
+        async def clean(*args, **kwargs):
+            if failure in ("replaced_queue", "inserted_queue"):
+                async with sm.begin() as writer:
+                    if failure == "replaced_queue":
+                        await writer.execute(
+                            text("DELETE FROM tenant_retirements WHERE tenant_id = :id"),
+                            {"id": tenant_id},
+                        )
+                    await insert_queue(writer, replacement)
+            return await original_cleanup(*args, **kwargs)
+
+        async def record_count(*args, **kwargs):
+            left = await original_count(*args, **kwargs)
+            counts.append(left)
+            return left
+
+        async def delete_item(item):
+            provider_calls.append(item)
+
+        monkeypatch.setattr(store, "read_provider_batch", read)
+        monkeypatch.setattr(retirement, "clean_upstream", clean)
+        monkeypatch.setattr(store, "provider_count", record_count)
+        monkeypatch.setattr(
+            retirement,
+            "deleters",
+            lambda *args, **kwargs: dict.fromkeys(store.PENDING_KINDS, delete_item),
+        )
     result = CliRunner().invoke(main_mod.app, ["tenants", "delete", "discord", "1", "--yes"])
     output = " ".join(result.output.split())
     assert result.exit_code == 0, "provider status cannot undo the local result"
     success = "✓ deleted tenant discord:1"
     warning = "I couldn't check provider cleanup. Check the tenant's cleanup queue."
     receiver = "Connected servers still owe account deletions."
-    assert success in output and warning in output and receiver in output
-    assert output.index(success) < output.index(warning) < output.index(receiver)
+    assert success in output and receiver in output
+    if failure in ("matching_queue", "matching_absent"):
+        assert warning not in output and counts == [0]
+    else:
+        assert warning in output
+        assert output.index(success) < output.index(warning) < output.index(receiver)
+    if provider_case:
+        assert reads == [tenant_id], "manual cleanup selects only one provider batch"
+        assert provider_calls == (["item-1"] if failure == "matching_queue" else []), (
+            "only provider work from the originally selected batch may run"
+        )
 
     async def observe():
         async with sm() as session:
@@ -1686,6 +1987,24 @@ def test_provider_warning_failure_preserves_local_success(reviewed_cli, monkeypa
             assert await erasure_work.pending_ids(session) == (
                 uuid.UUID("3732b570-4f02-562a-86b0-cf1b31cef65b"),
             )
+            if provider_case:
+                queue = (
+                    await session.execute(
+                        text(
+                            "SELECT created_at, pending, tries, next_attempt_at FROM tenant_retirements WHERE tenant_id = :id"
+                        ),
+                        {"id": tenant_id},
+                    )
+                ).one_or_none()
+                if failure in ("replaced_queue", "inserted_queue", "initial_read"):
+                    assert queue is not None
+                    assert queue.created_at == (
+                        initial if failure == "initial_read" else replacement
+                    )
+                    assert queue.pending == {"sessions": ["item-1"]} and queue.tries == {}
+                    assert queue.next_attempt_at is None
+                else:
+                    assert queue is None
 
     asyncio.run(observe())
 
@@ -1736,11 +2055,16 @@ def test_tenant_commands_report_only_outstanding_workspace_work(reviewed_cli, ca
     )
 
 
-def test_tenant_command_reports_unreadable_receiver_status_after_commit(reviewed_cli, monkeypatch):
+@pytest.mark.parametrize("failure", ["exists", "snapshot_close"])
+def test_tenant_command_reports_unreadable_receiver_status_after_commit(
+    reviewed_cli, monkeypatch, failure
+):
     sm, _ = reviewed_cli
     tenant_id = derive_tenant_uuid(platform="discord", workspace_id="1")
     request_id = uuid.UUID("3732b570-4f02-562a-86b0-cf1b31cef65b")
     workspaces = []
+    closes = []
+    real_status = erasure_work.has_pending_for_workspace
 
     async def seed():
         async with sm.begin() as writer:
@@ -1752,14 +2076,27 @@ def test_tenant_command_reports_unreadable_receiver_status_after_commit(reviewed
         async with sm() as observer:
             assert await get_tenant(observer, tenant_id) is None
             assert await erasure_work.pending_ids(observer) == (request_id,)
-        await session.execute(text("SELECT 1 / 0"))
+        if failure == "exists":
+            await session.execute(text("SELECT 1 / 0"))
+        pending = await real_status(session, workspace=workspace)
+        assert pending is True
+        real_close = session.close
+
+        async def fail_close():
+            await real_close()
+            closes.append(workspace)
+            raise OSError("snapshot close failed")
+
+        monkeypatch.setattr(session, "close", fail_close)
+        return pending
 
     asyncio.run(seed())
-    monkeypatch.setattr(erasure_work, "has_pending_for_workspace", fail_query, raising=False)
+    monkeypatch.setattr(erasure_work, "has_pending_for_workspace", fail_query)
     result = CliRunner().invoke(main_mod.app, ["tenants", "delete", "discord", "1", "--yes"])
     output = " ".join(result.output.split())
     assert result.exit_code == 0 and "✓ deleted tenant discord:1" in output
     assert workspaces == ["discord:1"], "one fresh status query runs after the committed deletion"
+    assert closes == (["discord:1"] if failure == "snapshot_close" else [])
     assert (
         "I couldn't check connected-server deletions. Run `daimon mcp identity-erasure-pending` to review them."
         in output
@@ -1868,6 +2205,348 @@ def test_final_delete_retry_does_not_repeat_provider_cleanup(
     asyncio.run(observe())
 
 
+@pytest.mark.parametrize(
+    "phase",
+    [
+        "start_lost_response",
+        "identity_lost_response",
+        "finish_lost_response",
+        "delete_lost_response",
+    ],
+)
+def test_tenant_command_never_retries_an_unknown_commit(
+    db_clean, db_nullpool_engine, stub_anthropic, monkeypatch, phase
+):
+    sm = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
+    tenant_id = derive_tenant_uuid(platform="discord", workspace_id="1")
+    account_id = uuid.UUID(int=1)
+    settings = _FakeSettings(enrolled=True)
+    application = tenants_mod.tenant_retirement
+    store = application.store
+    events = []
+    pause = AsyncMock()
+
+    class LostCommitResponse(AsyncSession):
+        async def commit(self):
+            step = self.info.get("step")
+            if step == phase:
+                events.append("commit")
+            await super().commit()
+            if step == phase:
+                raise OSError("commit response lost")
+
+        async def close(self):
+            await super().close()
+            if phase == "delete_lost_response" and self.info.get("step") == phase:
+                raise OSError("close failed")
+
+    command_sessions = async_sessionmaker(
+        db_nullpool_engine, class_=LostCommitResponse, expire_on_commit=False
+    )
+
+    @asynccontextmanager
+    async def runtime(_settings):
+        yield build_cli_runtime(command_sessions, anthropic=stub_anthropic, settings=settings)
+
+    original_begin = store.begin_retirement
+    original_batch = store.purge_batch
+    original_finish = store.finish_retirement
+    original_cleanup = application.clean_upstream
+    original_delete = application.delete_retired_tenant
+
+    async def start(session, **kwargs):
+        events.append("start_lost_response")
+        session.info["step"] = "start_lost_response"
+        return await original_begin(session, **kwargs)
+
+    async def batch(session, **kwargs):
+        step = "identity_lost_response" if kwargs["table"].name == "accounts" else "other_batch"
+        events.append(step)
+        session.info["step"] = step
+        return await original_batch(session, **kwargs)
+
+    async def finish(session, **kwargs):
+        events.append("finish_lost_response")
+        session.info["step"] = "finish_lost_response"
+        return await original_finish(session, **kwargs)
+
+    async def cleanup(*args, **kwargs):
+        events.append("provider_cleanup")
+        return await original_cleanup(*args, **kwargs)
+
+    async def final_delete(session, **kwargs):
+        events.append("delete_lost_response")
+        session.info["step"] = "delete_lost_response"
+        return await original_delete(session, **kwargs)
+
+    async def seed():
+        async with sm.begin() as writer:
+            row = await make_tenant(writer, id=tenant_id, workspace_id="1")
+            await make_account(writer, id=account_id, tenant=row)
+
+    asyncio.run(seed())
+    monkeypatch.setattr(tenants_mod, "load_settings", lambda: settings)
+    monkeypatch.setattr(tenants_mod, "build_runtime", runtime)
+    monkeypatch.setattr(store, "begin_retirement", start)
+    monkeypatch.setattr(store, "purge_batch", batch)
+    monkeypatch.setattr(store, "finish_retirement", finish)
+    monkeypatch.setattr(application, "clean_upstream", cleanup)
+    monkeypatch.setattr(application, "delete_retired_tenant", final_delete)
+    monkeypatch.setattr(erasure, "pause_before_purge_retry", pause)
+    result = CliRunner().invoke(main_mod.app, ["tenants", "delete", "discord", "1", "--yes"])
+    output = " ".join(result.output.split())
+    assert events.count("commit") == 1, "an ambiguous commit cannot be replayed"
+    assert events[-2:] == [phase, "commit"], (
+        "no destructive action follows the lost acknowledgement"
+    )
+    assert events.count("provider_cleanup") == (1 if phase == "delete_lost_response" else 0)
+    pause.assert_not_awaited()
+    assert result.exit_code == 1
+    assert (
+        output.count(
+            "✗ I couldn't confirm whether this cleanup step finished. "
+            "Check the tenant and outstanding requests before retrying."
+        )
+        == 1
+    ), "the unacknowledged commit renders exactly one uncertainty diagnostic"
+    assert all(phrase not in output for phrase in ("was rolled back", "Retirement finished.", "✓"))
+
+    async def observe():
+        async with sm() as reader:
+            row = await get_tenant(reader, tenant_id)
+            if phase == "delete_lost_response":
+                assert row is None, "the final delete committed before its response was lost"
+            else:
+                assert row is not None and row.archived_at is not None
+                assert (row.retired_at is not None) is (phase == "finish_lost_response")
+            assert (await accounts.get_account(reader, account_id=account_id) is not None) is (
+                phase == "start_lost_response"
+            )
+            work = await erasure_work.for_account(reader, account_id=account_id)
+            assert tuple(item.request_id for item in work) == (
+                uuid.UUID("3732b570-4f02-562a-86b0-cf1b31cef65b"),
+            )
+            assert await erasure_work.pending_ids(reader) == (
+                () if phase == "start_lost_response" else (work[0].request_id,)
+            )
+
+    asyncio.run(observe())
+
+
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        (
+            "recording",
+            "Could not save connected-server deletion requests. The current step was rolled back.",
+        ),
+        (
+            "membership",
+            "Account links kept changing. The current step was rolled back. Run the command again.",
+        ),
+        (
+            "movement",
+            "Accounts kept arriving during cleanup. Check the tenant before trying again.",
+        ),
+        ("busy", "The tenant is busy. The current step was rolled back. Run the command again."),
+        (
+            "fk_23001",
+            "Other records still depend on this tenant's data. The current step was rolled back.",
+        ),
+        (
+            "fk_23503",
+            "Other records still depend on this tenant's data. The current step was rolled back.",
+        ),
+        ("bare_23001", "Could not finish cleanup. The current step was rolled back."),
+        ("ledger_23001", "Could not finish cleanup. The current step was rolled back."),
+        ("23502", "Could not finish cleanup. The current step was rolled back."),
+        ("23505", "Could not finish cleanup. The current step was rolled back."),
+        ("23514", "Could not finish cleanup. The current step was rolled back."),
+        ("23P01", "Could not finish cleanup. The current step was rolled back."),
+        (
+            "different_review",
+            "This tenant changed after you reviewed it. Check it before trying again.",
+        ),
+        ("different_archive", "This tenant changed during cleanup. This command stopped."),
+        (
+            "different_completion",
+            "The reviewed retirement no longer matches. This command did not delete the tenant.",
+        ),
+        ("missing", "tenant {tenant_id} not found"),
+        ("invalid_identity", "I couldn't verify this tenant. Nothing was changed."),
+        (
+            "unknown",
+            "I couldn't confirm whether this cleanup step finished. Check the tenant and outstanding requests before retrying.",
+        ),
+        ("provider_status", "I couldn't check provider cleanup. Check the tenant's cleanup queue."),
+        (
+            "receiver_status",
+            "I couldn't check connected-server deletions. Run `daimon mcp identity-erasure-pending` to review them.",
+        ),
+    ],
+)
+def test_tenant_errors_survive_cli_redaction(reviewed_cli, monkeypatch, failure, message):
+    from daimon.core.stores import tenant_erasure
+    from daimon.testing.factories import make_platform_principal
+    from daimon.testing.workflows import make_world
+
+    sm, _ = reviewed_cli
+    tenant_id = derive_tenant_uuid(platform="discord", workspace_id="1")
+    retirement = tenants_mod.tenant_retirement
+    store = retirement.store
+    ledger_run_id = None
+
+    async def seed():
+        nonlocal ledger_run_id
+        if failure != "missing":
+            async with sm.begin() as writer:
+                target = await make_tenant(
+                    writer,
+                    id=tenant_id,
+                    workspace_id="1 " if failure == "invalid_identity" else "1",
+                )
+                account = await make_account(writer, id=uuid.UUID(int=1), tenant=target)
+                if failure == "fk_23001":
+                    foreign = await make_tenant(writer, workspace_id="2")
+                    await make_platform_principal(
+                        writer,
+                        tenant=foreign,
+                        account=account,
+                        platform=foreign.platform,
+                        external_id="user-1",
+                    )
+        if failure == "ledger_23001":
+            async with sm() as writer:
+                world = await make_world(
+                    writer, {"finish": {"kind": "finish"}}, "finish", workspace_id="2"
+                )
+            ledger_run_id = (await world.run()).id
+
+    async def refuse_recording(*args, **kwargs):
+        raise ValueError("[private] receiver credential")
+
+    async def retry_membership(*args, **kwargs):
+        raise erasure.ErasureMembershipChanged()
+
+    async def repeat_movement(*args, **kwargs):
+        raise tenant_erasure.RetirementNeedsPass()
+
+    async def refuse_database(session, **kwargs):
+        if failure == "fk_23503":
+            await session.execute(
+                text("UPDATE accounts SET tenant_id = :missing WHERE id = :account"),
+                {"missing": uuid.UUID(int=9), "account": uuid.UUID(int=1)},
+            )
+        if failure == "ledger_23001":
+            await session.execute(
+                text("UPDATE workflow_run_events SET type = 'item' WHERE run_id = :id"),
+                {"id": ledger_run_id},
+            )
+        state = {"busy": "55P03", "bare_23001": "23001"}.get(failure, failure)
+        await session.execute(
+            text(f"DO $$ BEGIN RAISE EXCEPTION '[private]' USING ERRCODE='{state}'; END $$")
+        )
+
+    original_reviewed = tenants_mod._retire_and_clean
+    original_batch = store.purge_batch
+    original_delete = retirement.delete_after_retirement
+    archive_changed = False
+
+    async def changed_review(*args, **kwargs):
+        async with sm.begin() as writer:
+            await writer.execute(
+                text(
+                    "UPDATE tenants SET created_at = created_at + interval '1 second' WHERE id = :id"
+                ),
+                {"id": tenant_id},
+            )
+        return await original_reviewed(*args, **kwargs)
+
+    async def changed_traversal(session, **kwargs):
+        nonlocal archive_changed
+        if not archive_changed:
+            async with sm.begin() as writer:
+                await writer.execute(
+                    text(
+                        "UPDATE tenants SET archived_at = archived_at + interval '1 second' WHERE id = :id"
+                    ),
+                    {"id": tenant_id},
+                )
+            archive_changed = True
+        return await original_batch(session, **kwargs)
+
+    async def changed_completion(*args, **kwargs):
+        async with sm.begin() as writer:
+            await writer.execute(
+                text(
+                    "UPDATE tenants SET retired_at = retired_at + interval '1 second' WHERE id = :id"
+                ),
+                {"id": tenant_id},
+            )
+        return await original_delete(*args, **kwargs)
+
+    async def fail_status(session, **kwargs):
+        await session.execute(text("SELECT 1 / 0"))
+
+    original_start = store.begin_retirement
+
+    async def lose_commit_response(session, **kwargs):
+        outcome = await original_start(session, **kwargs)
+        real_commit = session.commit
+
+        async def commit():
+            await real_commit()
+            raise ConnectionResetError("[private] acknowledgement lost")
+
+        monkeypatch.setattr(session, "commit", commit)
+        return outcome
+
+    asyncio.run(seed())
+    monkeypatch.setattr(erasure, "PURGE_ATTEMPTS", 2)
+    monkeypatch.setattr(erasure, "pause_before_purge_retry", AsyncMock())
+    hooks = {
+        "recording": (erasure_work, "ensure_work", refuse_recording),
+        "membership": (tenant_erasure, "verify_tenant_capture", retry_membership),
+        "movement": (store, "finish_retirement", repeat_movement),
+        "different_review": (tenants_mod, "_retire_and_clean", changed_review),
+        "different_archive": (store, "purge_batch", changed_traversal),
+        "different_completion": (retirement, "delete_after_retirement", changed_completion),
+        "unknown": (store, "begin_retirement", lose_commit_response),
+        "provider_status": (store, "read_provider_batch", fail_status),
+        "receiver_status": (erasure_work, "has_pending_for_workspace", fail_status),
+    }
+    if failure in hooks:
+        monkeypatch.setattr(*hooks[failure])
+    elif failure not in ("missing", "invalid_identity", "fk_23001"):
+        monkeypatch.setattr(store, "collect_upstream", refuse_database)
+    command = "delete" if failure == "different_completion" else "retire"
+    result = CliRunner().invoke(
+        main_mod.app,
+        ["tenants", command, "discord", "1", "--yes"],
+        env={"COLUMNS": "50"},
+    )
+    output = " ".join(result.output.split())
+    warning = failure in ("provider_status", "receiver_status")
+    assert result.exit_code == (0 if warning else 1), (
+        "the actual command renders the authored outcome"
+    )
+    if warning:
+        assert output.count(message) == 1
+        assert "✓ retired tenant discord:1" in output
+    else:
+        assert output.count("✗ " + message.format(tenant_id=tenant_id)) == 1, (
+            "the exact diagnostic survives the actual CLI error renderer"
+        )
+        assert "✓" not in output
+    assert "Traceback" not in output and "[private]" not in output and "SELECT 1 / 0" not in output
+    if failure == "different_completion":
+        assert output.index(
+            "Retirement finished. The tenant was not deleted by this step."
+        ) < output.index("✗")
+    if failure == "unknown":
+        assert "rolled back" not in output and "Retirement finished." not in output
+
+
 def test_tenant_command_does_not_report_completed_receiver_work(reviewed_cli, monkeypatch):
     sm, _ = reviewed_cli
     tenant_id = derive_tenant_uuid(platform="discord", workspace_id="1")
@@ -1955,11 +2634,24 @@ def test_tenant_status_uses_persisted_identity(reviewed_cli, monkeypatch, kind):
     asyncio.run(observe())
 
 
-@pytest.mark.parametrize("kind", ["already_completed", "concurrent_completion", "fresh"])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "already_completed",
+        "concurrent_completion",
+        "generic_completion",
+        "identity_completion",
+        "fresh",
+        "legacy_restored",
+        "legacy_rearchive",
+    ],
+)
 def test_retire_success_describes_the_reviewed_generation(reviewed_cli, monkeypatch, kind):
     sm, _ = reviewed_cli
     target_id = derive_tenant_uuid(platform="discord", workspace_id="1")
     retirement = tenants_mod.tenant_retirement
+    store = retirement.store
+    status_read = erasure_work.has_pending_for_workspace
 
     async def seed():
         async with sm.begin() as writer:
@@ -1972,27 +2664,72 @@ def test_retire_success_describes_the_reviewed_generation(reviewed_cli, monkeypa
                     text("UPDATE tenants SET retired_at = archived_at WHERE id = :id"),
                     {"id": target_id},
                 )
+        elif kind in ("legacy_restored", "legacy_rearchive"):
+            async with sm.begin() as writer:
+                await writer.execute(
+                    text(
+                        "UPDATE tenants SET retired_at = archived_at - interval '1 second', "
+                        "archived_at = CASE WHEN :restored THEN NULL ELSE archived_at END WHERE id = :id"
+                    ),
+                    {"id": target_id, "restored": kind == "legacy_restored"},
+                )
 
     original = tenants_mod._retire_and_clean
     clean = retirement.clean_upstream
+    batch = store.purge_batch
+    queue = store._queue
     provider_calls = []
+    queues = []
+    status_reads = []
+    winning = []
 
     async def complete_since_review(*args, **kwargs):
         if kind == "concurrent_completion":
-            async with sm.begin() as writer:
-                await writer.execute(
-                    text("UPDATE tenants SET retired_at = archived_at WHERE id = :id"),
-                    {"id": target_id},
-                )
+            completed = await retirement.retire_with_result(sm, tenant_id=target_id, doors=())
+            assert completed is not None
+            winning.append(completed)
         return await original(*args, **kwargs)
 
     async def record_clean(*args, **kwargs):
         provider_calls.append(kwargs["tenant_id"])
         return await clean(*args, **kwargs)
 
+    async def hold_batch(session, **kwargs):
+        table = kwargs["table"]
+        if (
+            kind in ("generic_completion", "identity_completion")
+            and not winning
+            and (
+                (kind == "generic_completion" and not store.is_identity_table(table))
+                or (kind == "identity_completion" and table.name == "accounts")
+            )
+        ):
+            winning.append(None)
+            waiting_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            async with sm() as observer:
+                assert await observer.scalar(text("SELECT pg_backend_pid()")) != waiting_pid
+            completed = await retirement.retire_with_result(sm, tenant_id=target_id, doors=())
+            assert completed is not None
+            winning[0] = completed
+            stopped = await batch(session, **kwargs)
+            assert stopped is None, "the later original batch observes the committed completion"
+            return stopped
+        return await batch(session, **kwargs)
+
+    async def observe_queue(session, tenant_id, work):
+        queues.append(tenant_id)
+        return await queue(session, tenant_id, work)
+
+    async def observe_status(session, *, workspace):
+        status_reads.append(workspace)
+        return await status_read(session, workspace=workspace)
+
     asyncio.run(seed())
     monkeypatch.setattr(tenants_mod, "_retire_and_clean", complete_since_review)
     monkeypatch.setattr(retirement, "clean_upstream", record_clean)
+    monkeypatch.setattr(store, "purge_batch", hold_batch)
+    monkeypatch.setattr(store, "_queue", observe_queue)
+    monkeypatch.setattr(erasure_work, "has_pending_for_workspace", observe_status)
     result = CliRunner().invoke(main_mod.app, ["tenants", "retire", "discord", "1", "--yes"])
     output = " ".join(result.output.split())
     assert result.exit_code == 0
@@ -2003,3 +2740,14 @@ def test_retire_success_describes_the_reviewed_generation(reviewed_cli, monkeypa
     )
     assert output.count(success) == 1 and output.count("✓") == 1
     assert provider_calls == [target_id]
+    assert status_reads == ["discord:1"], "one fresh advisory read follows local completion"
+    if kind == "already_completed":
+        assert queues == [], "an already completed generation is not requeued"
+    elif kind == "concurrent_completion":
+        assert len(winning) == 1 and queues == [target_id], (
+            "the reviewed command does not requeue the winner's retirement"
+        )
+    elif kind in ("generic_completion", "identity_completion"):
+        assert len(winning) == 1 and winning[0] is not None
+    else:
+        assert queues == [target_id]

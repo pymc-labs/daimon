@@ -311,9 +311,12 @@ async def test_tenant_capture_orders_operator_renewal(
     fence_attempt = asyncio.Event()
     release_retirement = asyncio.Event()
     tenant_probe = []
+    tenant_locks = []
     renewal_pid = None
     real_lock = operator_token_renew.lock_mcp_token
     real_fence = tenant_erasure.lock_account
+    real_tenant_lock = tenant_erasure.lock_lifecycle_tenant
+    expected_account = account_id
 
     async def hold_token(session, **kwargs):
         nonlocal renewal_pid
@@ -329,13 +332,24 @@ async def test_tenant_capture_orders_operator_renewal(
         return locked
 
     async def watch_fence(session, *, account_id):
-        assert await session.scalar(text("SELECT pg_backend_pid()")) != renewal_pid
-        fence_attempt.set()
+        if not fence_attempt.is_set():
+            assert await session.scalar(text("SELECT pg_backend_pid()")) != renewal_pid
+            assert account_id == expected_account, (
+                "retirement fences the account whose token is renewing"
+            )
+            assert tenant_locks == [], "the matched account fence precedes the tenant update lock"
+            fence_attempt.set()
         await real_fence(session, account_id=account_id)
         await release_retirement.wait()
 
+    async def watch_tenant_lock(session, **kwargs):
+        assert fence_attempt.is_set(), "the privacy fence must be attempted before tenant U"
+        tenant_locks.append(kwargs["tenant_id"])
+        return await real_tenant_lock(session, **kwargs)
+
     monkeypatch.setattr(operator_token_renew, "lock_mcp_token", hold_token)
     monkeypatch.setattr(tenant_erasure, "lock_account", watch_fence)
+    monkeypatch.setattr(tenant_erasure, "lock_lifecycle_tenant", watch_tenant_lock)
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
         renewing = tasks.create_task(_renew(app, token))
         await held_token.wait()
@@ -343,7 +357,9 @@ async def test_tenant_capture_orders_operator_renewal(
             tenant_retirement.retire(sm, tenant_id=tenant_id, doors=(door,))
         )
         await fence_attempt.wait()
-        assert not retiring.done(), "the retirement waits before acquiring its lifecycle lock"
+        assert not retiring.done() and tenant_locks == [], (
+            "the retirement waits before acquiring its lifecycle lock"
+        )
         release_renewal.set()
         failed, successor = await renewing
         assert not failed, "renewal finishes while retirement waits on its account fence"
