@@ -16,11 +16,12 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
-from typing import Any, cast
 
 from daimon.core._models import AgentGoogleBinding, LeadIntakeConfig
 from daimon.core.errors import StoreError
+from daimon.core.lead_intake import IntakeConfig
 from daimon.core.stores.domain import AgentGoogleBindingRow
+from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -35,14 +36,16 @@ LEAD_INTAKE_UNREADABLE = (
 )
 
 
-def _addresses(config: dict[str, Any]) -> set[str] | None:
-    mailbox, recipients = config.get("gmail_mailbox"), config.get("recipients", [])
-    if not isinstance(mailbox, str) or not isinstance(recipients, list):
+def _addresses(config: object) -> set[str] | None:
+    """The addresses a lead intake setting reads mail at, as lead intake itself loads the
+    setting (`IntakeConfig`); None when it could not load it, or it names no mailbox."""
+    try:
+        setting = IntakeConfig.model_validate(config)
+    except ValidationError:
         return None
-    listed = cast(list[object], recipients)
-    if not all(isinstance(address, str) for address in listed):
+    if not setting.gmail_mailbox.strip():
         return None
-    return {str(address).strip().casefold() for address in [mailbox, *listed]}
+    return {address.strip().casefold() for address in [setting.gmail_mailbox, *setting.recipients]}
 
 
 async def lead_intake_mailbox_refusal(session: AsyncSession, email: str) -> str | None:

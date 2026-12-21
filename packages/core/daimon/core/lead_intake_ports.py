@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Final, Literal, cast, overload
 from urllib.parse import quote
@@ -33,6 +34,15 @@ _DISCORD_LINK = re.compile(
 _GMAIL: Final = "https://gmail.googleapis.com/gmail/v1/users/me/"
 _GMAIL_TOKEN: Final = "https://oauth2.googleapis.com/token"
 _MESSAGE_ID: Final = re.compile(r"[A-Za-z0-9_-]{1,256}")
+_MESSAGE: Final = re.compile(r"messages/[A-Za-z0-9_-]{1,256}")
+_MODIFY: Final = re.compile(r"messages/[A-Za-z0-9_-]{1,256}/modify")
+_WINDOW: Final = re.compile(r"in:anywhere after:\d+ before:\d+")
+_LISTING: Final = (
+    frozenset({"q", "includeSpamTrash", "maxResults"}),
+    frozenset({"q", "includeSpamTrash", "maxResults", "pageToken"}),
+)
+#: The one change lead intake makes to a mail: marked read and archived.
+_ARCHIVE: Final = {"removeLabelIds": ["INBOX", "UNREAD"]}
 """A Gmail message id as Gmail gives one: checked whole before it goes into a path."""
 
 
@@ -69,10 +79,56 @@ def _message_path(message_id: str) -> str:
     return f"messages/{message_id}"
 
 
+def _allowed(
+    method: str, path: str, params: dict[str, str], payload: dict[str, Any] | None
+) -> bool:
+    """Lead intake's own Gmail requests, and nothing else: the mailbox's address, a listing of
+    message ids for a scan's window, one message raw or minimal, and one message marked read
+    and archived."""
+    if method == "GET" and payload is None:
+        if path == "profile":
+            return not params
+        if path == "messages":
+            return (
+                frozenset(params) in _LISTING
+                and _WINDOW.fullmatch(params["q"]) is not None
+                and params["includeSpamTrash"] == "true"
+                and params["maxResults"] == "100"
+            )
+        return _MESSAGE.fullmatch(path) is not None and params in (
+            {"format": "raw"},
+            {"format": "minimal"},
+        )
+    return (
+        method == "POST"
+        and not params
+        and _MODIFY.fullmatch(path) is not None
+        and payload == _ARCHIVE
+    )
+
+
+@dataclass(frozen=True)
+class _GmailRequest:
+    """One request the mailbox may send with lead intake's credential: refused as it is made,
+    `ValueError("gmail_request_not_allowed")`, unless it is one of lead intake's own
+    (`_allowed`)."""
+
+    method: Literal["GET", "POST"]
+    path: str
+    params: dict[str, str] = field(default_factory=dict[str, str])
+    payload: dict[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        if not _allowed(self.method, self.path, self.params, self.payload):
+            raise ValueError("gmail_request_not_allowed")
+
+
 class _Mailbox:
     """Lead intake's one way into Gmail with its own credential, and only for its own work: the
     mailbox's address, a bounded listing of message ids, one message whole or its labels, and
-    one message marked read and archived. No other request is ever sent with the credential."""
+    one message marked read and archived. The credential goes with a `_GmailRequest` alone, so
+    no other request is ever sent with it; a refresh credential goes once to Google's token
+    endpoint for an access token."""
 
     def __init__(
         self, client: httpx.AsyncClient, token: str, refresh: dict[str, str] | None
@@ -82,13 +138,7 @@ class _Mailbox:
         self._refresh = refresh
 
     async def _send(
-        self,
-        method: Literal["GET", "POST"],
-        path: str,
-        *,
-        params: dict[str, str] | None = None,
-        payload: dict[str, Any] | None = None,
-        missing: bool = False,
+        self, request: _GmailRequest, *, missing: bool = False
     ) -> dict[str, Any] | None:
         if self._refresh is not None:
             refreshed = await self._client.post(
@@ -98,11 +148,11 @@ class _Mailbox:
             self._token = str(refreshed.json()["access_token"])
             self._refresh = None
         response = await self._client.request(
-            method,
-            _GMAIL + path,
+            request.method,
+            _GMAIL + request.path,
             headers={"Authorization": f"Bearer {self._token}"},
-            json=payload,
-            params=params,
+            json=request.payload,
+            params=request.params,
         )
         if missing and response.status_code == 404:
             return None
@@ -110,7 +160,7 @@ class _Mailbox:
         return response.json() if response.content else {}
 
     async def address(self) -> str:
-        profile = await self._send("GET", "profile")
+        profile = await self._send(_GmailRequest("GET", "profile"))
         assert profile is not None
         return str(profile["emailAddress"])
 
@@ -124,28 +174,34 @@ class _Mailbox:
         }
         if cursor:
             params["pageToken"] = cursor
-        page = await self._send("GET", "messages", params=params)
+        page = await self._send(_GmailRequest("GET", "messages", params))
         assert page is not None
         return [str(item["id"]) for item in page.get("messages", [])], page.get("nextPageToken")
 
     async def message(self, message_id: str) -> dict[str, Any]:
-        found = await self._send("GET", _message_path(message_id), params={"format": "raw"})
+        found = await self._send(_GmailRequest("GET", _message_path(message_id), {"format": "raw"}))
         assert found is not None
         return found
 
     async def labels(self, message_id: str) -> set[str] | None:
-        """The message's labels; None when it is gone."""
+        """The message's labels; None when it is gone. An answer for another message, or with
+        labels it cannot read, is `ReviewRequired`: never taken as the mail's own."""
         found = await self._send(
-            "GET", _message_path(message_id), params={"format": "minimal"}, missing=True
+            _GmailRequest("GET", _message_path(message_id), {"format": "minimal"}), missing=True
         )
-        return None if found is None else set(found.get("labelIds", []))
+        if found is None:
+            return None
+        labels: object = found.get("labelIds", [])
+        if (
+            found.get("id") != message_id
+            or not isinstance(labels, list)
+            or not all(isinstance(label, str) for label in cast(list[object], labels))
+        ):
+            raise ReviewRequired("message_mismatch")
+        return set(cast(list[str], labels))
 
     async def archive(self, message_id: str) -> None:
-        await self._send(
-            "POST",
-            f"{_message_path(message_id)}/modify",
-            payload={"removeLabelIds": ["INBOX", "UNREAD"]},
-        )
+        await self._send(_GmailRequest("POST", f"{_message_path(message_id)}/modify", {}, _ARCHIVE))
 
 
 Provider = Literal["hubspot", "discord"]
