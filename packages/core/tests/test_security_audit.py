@@ -192,7 +192,7 @@ async def test_tenant_delete_removes_audit_and_late_write_cannot_restore_it(db_s
     account = await make_account(db_session, tenant=tenant)
     await make_security_audit_event(db_session, tenant_id=tenant.id, account_id=account.id)
     await make_security_audit_event(db_session, tenant_id=other.id, account_id=account.id)
-    await delete_tenant(db_session, tenant_id=tenant.id)
+    await delete_tenant(db_session, tenant_id=tenant.id, doors=())
     assert await list_events(db_session, tenant_id=tenant.id) == []
     assert len(await list_events(db_session, tenant_id=other.id)) == 1
     late = await append_event(

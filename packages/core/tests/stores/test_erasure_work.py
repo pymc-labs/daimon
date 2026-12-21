@@ -12,13 +12,19 @@ from daimon.core import tenant_retirement
 from daimon.core._models import ErasureWork, Tenant
 from daimon.core.erasure_wire import Op, erasure_body, erasure_request_id
 from daimon.core.errors import StoreError
+from daimon.core.purge import purge_account
 from daimon.core.stores import accounts, erasure_work, tenants
 from daimon.core.stores import identity as identity_store
 from daimon.core.stores.erasure_work import ErasureWorkRow
-from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.factories import (
+    make_account,
+    make_erasure_receiver,
+    make_platform_principal,
+    make_tenant,
+)
 from hypothesis import given
 from hypothesis import strategies as st
-from sqlalchemy import insert, select, text, update
+from sqlalchemy import event, insert, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -363,40 +369,50 @@ async def test_preview_progress_survives_restart(sessions):
 
 
 async def test_work_survives_tenant_removal(sessions):
-    work = _work()
+    work = ErasureWorkRow(REQUEST, ACCOUNT, **ROUTE, op="preview")
     other = _work(account_id=OTHER_ACCOUNT, route=OTHER_ROUTE)
     async with sessions.begin() as session:
         home_tenant = await make_tenant(session, id=HOME, workspace_id="home")
-        await make_tenant(session, id=RECEIVER_TENANT, workspace_id="1")
-        await make_account(session, id=ACCOUNT, tenant=home_tenant)
+        receiver_tenant = await make_tenant(session, id=RECEIVER_TENANT, workspace_id="1")
+        account = await make_account(session, id=ACCOUNT, tenant=home_tenant)
         await make_account(session, id=OTHER_ACCOUNT, tenant=home_tenant)
-        await _seed(session, work)
+        await make_platform_principal(
+            session,
+            tenant=receiver_tenant,
+            account=account,
+            platform=receiver_tenant.platform,
+            external_id="user-1",
+        )
         await _seed(session, other)
         assert await accounts.delete_account(session, account_id=OTHER_ACCOUNT) == 1
 
-    assert await tenant_retirement.retire(sessions, tenant_id=RECEIVER_TENANT)
+    assert await tenant_retirement.retire(
+        sessions, tenant_id=RECEIVER_TENANT, doors=(make_erasure_receiver(),)
+    )
     async with sessions.begin() as session:
-        await tenants.delete_tenant(session, tenant_id=RECEIVER_TENANT)
+        await tenants.delete_tenant(session, tenant_id=RECEIVER_TENANT, doors=())
     async with sessions.begin() as session:
         assert await erasure_work.get_pending(session, request_id=REQUEST) == "live"
         assert await erasure_work.for_account(session, account_id=ACCOUNT) == (work,)
         assert await erasure_work.pending_ids(session) == (other.request_id,)
         assert await erasure_work.get_pending(session, request_id=other.request_id) == other
-        assert await accounts.delete_account(session, account_id=ACCOUNT) == 1
+        assert await accounts.account_exists(session, account_id=ACCOUNT)
+    await purge_account(sm=sessions, account_id=ACCOUNT, doors=(), confirmation=None)
     async with sessions.begin() as session:
         assert await erasure_work.pending_ids(session) == tuple(sorted((REQUEST, other.request_id)))
         assert await erasure_work.get_pending(session, request_id=REQUEST) == work
 
 
 async def test_work_survives_direct_tenant_deletion_and_recreation(sessions):
-    work = _work()
+    work = ErasureWorkRow(REQUEST, ACCOUNT, **ROUTE, op="preview")
     async with sessions.begin() as session:
         tenant = await make_tenant(session, id=RECEIVER_TENANT, workspace_id="1")
         await make_account(session, id=ACCOUNT, tenant=tenant)
-        await _seed(session, work)
 
     async with sessions.begin() as session:
-        await tenants.delete_tenant(session, tenant_id=RECEIVER_TENANT)
+        await tenants.delete_tenant(
+            session, tenant_id=RECEIVER_TENANT, doors=(make_erasure_receiver(),)
+        )
 
     async with sessions.begin() as session:
         assert not await accounts.account_exists(session, account_id=ACCOUNT)
@@ -417,7 +433,7 @@ async def test_acknowledgement_survives_tenant_deletion(sessions, op, tenant_fir
         await _seed(session, work)
     if tenant_first:
         async with sessions.begin() as session:
-            await tenants.delete_tenant(session, tenant_id=tenant_id)
+            await tenants.delete_tenant(session, tenant_id=tenant_id, doors=())
 
     async with sessions.begin() as session:
         database_user, before = (
@@ -427,7 +443,7 @@ async def test_acknowledgement_survives_tenant_deletion(sessions, op, tenant_fir
         after = await session.scalar(text("SELECT clock_timestamp()"))
     if not tenant_first:
         async with sessions.begin() as session:
-            await tenants.delete_tenant(session, tenant_id=tenant_id)
+            await tenants.delete_tenant(session, tenant_id=tenant_id, doors=())
 
     async with sessions.begin() as session:
         audit = (await session.execute(select(TABLE))).mappings().one()
@@ -612,3 +628,62 @@ async def test_reordered_answers_and_closures_never_reopen_work(db_engine, actio
                 assert await _stored(session, initial.request_id) == audit
             assert await erasure_work.get_pending(session, request_id=other.request_id) == other
         await session.rollback()
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("empty", False),
+        ("live_only", False),
+        ("acknowledged", False),
+        ("other_workspace", False),
+        ("near_match", False),
+        ("preview_only", True),
+        ("erase_only", True),
+        ("predicate", True),
+    ],
+)
+async def test_workspace_pending_is_exact(sessions, db_committing_engine, case, expected):
+    work = _work()
+    async with sessions.begin() as writer:
+        if case == "live_only":
+            await _home(writer)
+        if case not in ("empty",):
+            if case in ("other_workspace", "near_match"):
+                workspace = "discord:2" if case == "other_workspace" else "discord:11"
+                work = _work(route={**ROUTE, "workspace": workspace})
+            elif case == "erase_only":
+                work = _work(op="erase")
+            await _seed(writer, work)
+            if case == "acknowledged":
+                assert (
+                    await erasure_work.acknowledge(writer, work=work, local_user=OPERATOR)
+                    == "recorded"
+                )
+
+    statements: list[str] = []
+
+    def record(conn, cursor, statement, params, context, executemany):
+        statements.append(statement)
+
+    event.listen(db_committing_engine.sync_engine, "before_cursor_execute", record)
+    try:
+        async with sessions() as reader:
+            pending = await erasure_work.has_pending_for_workspace(reader, workspace="discord:1")
+    finally:
+        event.remove(db_committing_engine.sync_engine, "before_cursor_execute", record)
+    assert pending is expected, (
+        "only unacknowledged work for absent accounts in the exact workspace is pending"
+    )
+    assert len(statements) == 1, "the status read executes exactly one query"
+    [sql] = statements
+    for predicate in (
+        "SELECT EXISTS",
+        "account_id IS NOT NULL",
+        "acknowledged_by IS NULL",
+        "acknowledged_at IS NULL",
+        "NOT (EXISTS",
+        "accounts.id = erasure_work.account_id",
+        "erasure_work.workspace = ",
+    ):
+        assert predicate in sql, f"the one EXISTS query includes {predicate}"

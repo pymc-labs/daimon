@@ -11,11 +11,14 @@ from daimon.adapters.teams.installations import (
     welcome_text,
 )
 from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.stores import erasure_work, tenant_retirement
 from daimon.core.stores.teams_installations import (
     get_teams_installation,
     list_teams_installations,
 )
 from daimon.core.stores.tenants import get_tenant, set_provision_status
+from daimon.testing.factories import make_account
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .conftest import (
@@ -110,11 +113,45 @@ async def test_removing_the_last_team_archives_the_tenant_and_an_install_restore
         await post_activity(service, _installation("remove"))
         assert not await _archived(db_session_factory), "another team still has the app"
 
+        async with db_session_factory.begin() as writer:
+            await writer.execute(
+                text("UPDATE tenants SET retired_at = clock_timestamp() WHERE id = :id"),
+                {"id": TENANT},
+            )
         await post_activity(service, _installation("remove", team=other))
         assert await _archived(db_session_factory), "removal from the last team archives"
 
+        async with db_session_factory.begin() as writer:
+            archived = await get_tenant(writer, TENANT)
+            assert archived is not None and archived.retired_at is None, (
+                "last removal clears the stale completion"
+            )
+            assert archived.archived_at is not None
+            await writer.execute(
+                text("UPDATE tenants SET retired_at = archived_at WHERE id = :id"),
+                {"id": TENANT},
+            )
+            await writer.execute(
+                text("""INSERT INTO tenant_retirements (tenant_id, pending)
+                     VALUES (:id, '{"sessions": ["item-1"]}')"""),
+                {"id": TENANT},
+            )
+            account = await make_account(writer, id=uuid.UUID(int=1), tenant=archived)
+            saved = await erasure_work.ensure_work(
+                writer,
+                account_id=account.id,
+                workspace=f"teams:{ENTRA_TENANT_ID}",
+                server="records",
+                issuer="daimon",
+                origin="https://records.example:443",
+            )
         await post_activity(service, _installation("add"))
         assert not await _archived(db_session_factory), "installing again clears the archive"
+        async with db_session_factory() as observer:
+            restored = await get_tenant(observer, TENANT)
+            assert restored is not None and restored.retired_at is None
+            assert await tenant_retirement.get_work(observer, tenant_id=TENANT) is None
+            assert await erasure_work.for_account(observer, account_id=account.id) == (saved,)
 
 
 async def test_a_personal_install_welcomes_the_chat_with_a_neutral_card(

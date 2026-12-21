@@ -4,10 +4,25 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from unittest.mock import AsyncMock
 
 import pytest
-from daimon.core._models import AccountGitHubLink, GitHubUserLink, TenantConfig
+from daimon.core._models import (
+    Account,
+    AccountGitHubLink,
+    ErasureWork,
+    GitHubUserLink,
+    PlatformPrincipal,
+    Tenant,
+    TenantConfig,
+    WebPerson,
+    WebSession,
+    WebSessionPerson,
+)
+from daimon.core.db_transient import sqlstate
 from daimon.core.errors import StoreError
+from daimon.core.stores import erasure_capture, erasure_work, web_sessions
 from daimon.core.stores.domain import TenantRow
 from daimon.core.stores.tenants import (
     delete_tenant,
@@ -16,9 +31,16 @@ from daimon.core.stores.tenants import (
     get_tenant_liveness,
     set_provision_status,
 )
-from daimon.testing.factories import make_account, make_tenant
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from daimon.testing.factories import (
+    make_account,
+    make_erasure_receiver,
+    make_platform_principal,
+    make_tenant,
+    make_web_person,
+)
+from sqlalchemy import delete, event, select, text, update
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 
 async def test_get_tenant_returns_tenant_row_with_all_fields(db_session: AsyncSession) -> None:
@@ -66,67 +88,164 @@ async def test_get_tenant_liveness_returns_none_for_unknown_id(
 
 
 async def test_delete_tenant_removes_row_and_cascades(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
+    db_clean: None, db_committing_engine: AsyncEngine
 ) -> None:
-    """delete_tenant removes the tenant row; ON DELETE CASCADE wipes dependents."""
-    tenant = await make_tenant(db_session, workspace_id="guild-delete-cascade")
-    # Seed a dependent TenantConfig row
-    tc = TenantConfig(tenant_id=tenant.id, agent_name="cascade-test")
-    db_session.add(tc)
-    await db_session.flush()
-
-    await delete_tenant(db_session, tenant_id=tenant.id)
-    await db_session.flush()
-
-    assert await get_tenant(db_session, tenant.id) is None, "tenant row must be gone after delete"
-    # TenantConfig cascades from tenants FK ON DELETE CASCADE
-    remaining_tc = (
-        (await db_session.execute(select(TenantConfig).where(TenantConfig.tenant_id == tenant.id)))
-        .scalars()
-        .all()
-    )
-    assert len(remaining_tc) == 0, "TenantConfig rows must be cascade-deleted with the tenant"
-
-
-async def test_delete_tenant_raises_when_not_found(db_session: AsyncSession) -> None:
-    with pytest.raises(StoreError, match="not found"):
-        await delete_tenant(db_session, tenant_id=uuid.uuid4())
-
-
-async def test_delete_tenant_erases_github_user_after_last_link(db_session: AsyncSession) -> None:
-    first_tenant = await make_tenant(db_session, workspace_id="github-first")
-    second_tenant = await make_tenant(db_session, workspace_id="github-second")
-    first_account = await make_account(db_session, tenant=first_tenant)
-    second_account = await make_account(db_session, tenant=second_tenant)
-    db_session.add(
-        GitHubUserLink(
-            github_user_id=101,
-            login="example",
-            encrypted_access_token=b"ciphertext",
-            access_expires_at=datetime.now(UTC) + timedelta(hours=1),
-            status="active",
-            token_generation=1,
-            link_generation=1,
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    home_id = uuid.UUID("10000000-0000-0000-0000-000000000001")
+    neighbor_id = uuid.UUID("20000000-0000-0000-0000-000000000001")
+    home_account = uuid.UUID(int=1)
+    linked_account = uuid.UUID(int=2)
+    foreign_account = uuid.UUID(int=3)
+    async with sm.begin() as session:
+        home = await make_tenant(session, id=home_id, workspace_id="1")
+        neighbor = await make_tenant(session, id=neighbor_id, workspace_id="2")
+        await make_account(session, id=home_account, tenant=home)
+        local = await make_account(session, id=linked_account, tenant=home)
+        foreign = await make_account(session, id=foreign_account, tenant=neighbor)
+        await make_account(session, id=uuid.UUID(int=4), tenant=neighbor)
+        await make_platform_principal(
+            session, platform=home.platform, external_id="user-1", tenant=home, account=local
         )
-    )
-    await db_session.flush()
-    for account in (first_account, second_account):
-        db_session.add(
-            AccountGitHubLink(
-                account_id=account.id,
+        await make_platform_principal(
+            session, platform=home.platform, external_id="user-2", tenant=home, account=foreign
+        )
+        session.add(TenantConfig(tenant_id=home_id, agent_name="cascade-test"))
+
+    async with sm.begin() as session:
+        assert (
+            await delete_tenant(session, tenant_id=home_id, doors=(make_erasure_receiver(),))
+            is None
+        )
+
+    async with sm() as session:
+        assert await get_tenant(session, home_id) is None, (
+            "active direct deletion remains available"
+        )
+        assert (
+            await session.scalar(
+                select(TenantConfig.tenant_id).where(TenantConfig.tenant_id == home_id)
+            )
+            is None
+        ), "the dependent configuration is cascade-deleted"
+        assert await get_tenant(session, neighbor_id) is not None, (
+            "the neighboring workspace survives"
+        )
+        rows = (
+            await session.execute(
+                select(
+                    ErasureWork.account_id,
+                    ErasureWork.workspace,
+                    ErasureWork.server,
+                    ErasureWork.issuer,
+                    ErasureWork.origin,
+                    ErasureWork.op,
+                )
+            )
+        ).all()
+        assert set(rows) == {
+            (
+                home_account,
+                "discord:1",
+                "records",
+                "daimon",
+                "https://records.example:443",
+                "preview",
+            ),
+            (
+                linked_account,
+                "discord:1",
+                "records",
+                "daimon",
+                "https://records.example:443",
+                "preview",
+            ),
+            (
+                foreign_account,
+                "discord:1",
+                "records",
+                "daimon",
+                "https://records.example:443",
+                "preview",
+            ),
+        }, "capture includes both home accounts and the departing foreign-parent link"
+        assert await erasure_work.pending_ids(session) != (), "removed accounts are eligible"
+        assert await erasure_work.for_account(session, account_id=foreign_account) != ()
+        assert (
+            await session.scalar(
+                text("SELECT count(*) FROM accounts WHERE tenant_id = :tenant"),
+                {"tenant": neighbor_id},
+            )
+            == 2
+        ), "foreign parent and neighbor remain usable"
+
+
+async def test_delete_tenant_raises_when_not_found(
+    db_clean: None, db_committing_engine: AsyncEngine
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    missing = uuid.UUID("10000000-0000-0000-0000-000000000001")
+    mutations: list[str] = []
+
+    def record(conn, cursor, statement, params, context, executemany):
+        if statement.lstrip().startswith(("UPDATE", "DELETE", "INSERT")):
+            mutations.append(statement)
+
+    event.listen(db_committing_engine.sync_engine, "before_cursor_execute", record)
+    try:
+        async with sm() as session:
+            with pytest.raises(StoreError, match=f"^tenant {missing} not found$"):
+                await delete_tenant(session, tenant_id=missing, doors=())
+    finally:
+        event.remove(db_committing_engine.sync_engine, "before_cursor_execute", record)
+    assert mutations == [], "a missing target is refused before dependent cleanup"
+
+
+async def test_delete_tenant_erases_github_user_after_last_link(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sm.begin() as session:
+        first_tenant = await make_tenant(session, workspace_id="github-first")
+        second_tenant = await make_tenant(session, workspace_id="github-second")
+        first_account = await make_account(session, tenant=first_tenant)
+        second_account = await make_account(session, tenant=second_tenant)
+        session.add(
+            GitHubUserLink(
                 github_user_id=101,
-                platform="discord",
-                platform_user_id=str(account.id),
-                verified_via="discord_oauth",
+                login="example",
+                encrypted_access_token=b"ciphertext",
+                access_expires_at=datetime.now(UTC) + timedelta(hours=1),
+                status="active",
+                token_generation=1,
+                link_generation=1,
             )
         )
-    await db_session.flush()
+        await session.flush()
+        for account in (first_account, second_account):
+            session.add(
+                AccountGitHubLink(
+                    account_id=account.id,
+                    github_user_id=101,
+                    platform="discord",
+                    platform_user_id=str(account.id),
+                    verified_via="discord_oauth",
+                )
+            )
+        await session.flush()
 
-    await delete_tenant(db_session, tenant_id=first_tenant.id)
-    assert await db_session.get(GitHubUserLink, 101) is not None
-    await delete_tenant(db_session, tenant_id=second_tenant.id)
-    assert await db_session.get(GitHubUserLink, 101) is None
+    async with sm.begin() as session:
+        await delete_tenant(session, tenant_id=first_tenant.id, doors=())
+    async with sm() as observer:
+        assert await observer.get(GitHubUserLink, 101) is not None, (
+            "the second link still owns the credentials"
+        )
+    async with sm.begin() as session:
+        await delete_tenant(session, tenant_id=second_tenant.id, doors=())
+    async with sm() as observer:
+        assert await observer.get(GitHubUserLink, 101) is None, (
+            "the last link removes the shared credentials"
+        )
 
 
 async def test_get_tenant_dependent_counts_returns_per_table_breakdown(
@@ -317,7 +436,7 @@ async def test_delete_tenant_clears_where_its_agent_chat_sessions_came_from(
             ),
         )
 
-    await delete_tenant(db_session, tenant_id=tenant.id)
+    await delete_tenant(db_session, tenant_id=tenant.id, doors=())
 
     assert (
         await settle.find_agent_chat_session(db_session, grant="grant-sesn-a", account_id=mine.id)
@@ -326,3 +445,347 @@ async def test_delete_tenant_clears_where_its_agent_chat_sessions_came_from(
     assert await settle.find_agent_chat_session(
         db_session, grant="grant-sesn-b", account_id=theirs.id
     ) == settle.AgentChatSession(managed_session_id="sesn-b", channel_id=None)
+
+
+@pytest.mark.parametrize(
+    ("limit", "milliseconds"),
+    [
+        ("0", 5000),
+        ("1ms", 1),
+        ("250ms", 250),
+        ("1s", 1000),
+        ("5s", 5000),
+        ("1min", 5000),
+        ("1h", 5000),
+        ("1d", 5000),
+    ],
+)
+async def test_direct_timeout_preserves_the_shorter_limit(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    limit: str,
+    milliseconds: int,
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sm.begin() as session:
+        first = await make_tenant(session, workspace_id="1")
+        second = await make_tenant(session, workspace_id="2")
+    setting = text("SELECT setting::bigint FROM pg_settings WHERE name = 'lock_timeout'")
+    async with sm() as session:
+        baseline = await session.scalar(setting)
+        await session.execute(
+            text("SELECT set_config('lock_timeout', :setting, true)"), {"setting": limit}
+        )
+        await delete_tenant(session, tenant_id=first.id, doors=())
+        assert await session.scalar(setting) == milliseconds, (
+            "deletion uses the tighter local bound"
+        )
+        await delete_tenant(session, tenant_id=second.id, doors=())
+        assert await session.scalar(setting) == milliseconds, "repeat entry keeps the same bound"
+        await session.rollback()
+        assert await session.scalar(setting) == baseline, "no session-level timeout leaked"
+
+
+async def test_direct_tenant_delete_rolls_back_receiver_work_on_fk_refusal(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    account_id = uuid.UUID(int=1)
+    async with sm.begin() as writer:
+        target = await make_tenant(writer, workspace_id="1")
+        survivor = await make_tenant(writer, workspace_id="2")
+        account = await make_account(writer, id=account_id, tenant=target)
+        foreign = await make_platform_principal(
+            writer,
+            tenant=survivor,
+            account=account,
+            platform=survivor.platform,
+            external_id="user-1",
+        )
+        historical = await erasure_work.ensure_work(
+            writer,
+            account_id=account_id,
+            workspace="discord:1",
+            server="records-other",
+            issuer="daimon",
+            origin="https://records.example:443",
+        )
+    new_request = uuid.UUID("3732b570-4f02-562a-86b0-cf1b31cef65b")
+    inserted: list[uuid.UUID] = []
+
+    def observe_insert(conn, cursor, statement, params, context, executemany):
+        if statement.startswith("INSERT INTO erasure_work"):
+            inserted.append(params[0])
+
+    event.listen(db_committing_engine.sync_engine, "after_cursor_execute", observe_insert)
+    try:
+        with pytest.raises(DBAPIError) as failure:
+            async with sm.begin() as session:
+                await delete_tenant(session, tenant_id=target.id, doors=(make_erasure_receiver(),))
+    finally:
+        event.remove(db_committing_engine.sync_engine, "after_cursor_execute", observe_insert)
+    assert inserted == [new_request], (
+        "the new request was actually inserted before the deletion failed"
+    )
+    async with sm() as observer:
+        assert await erasure_work.for_account(observer, account_id=account_id) == (historical,)
+        assert await get_tenant(observer, target.id) is not None
+        assert await get_tenant(observer, survivor.id) is not None
+        assert await observer.get(PlatformPrincipal, foreign.id) is not None
+        assert await observer.get(Account, account_id) is not None
+    assert sqlstate(failure.value) == "23503", "the real foreign dependency refuses deletion"
+
+
+@pytest.mark.parametrize("with_home_account", [True, False], ids=["order", "tenant_person_only"])
+async def test_tenant_cascade_locks_sessions_before_people(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    with_home_account: bool,
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    clock = datetime(2026, 1, 1, tzinfo=UTC)
+    async with sm.begin() as writer:
+        target = await make_tenant(writer, workspace_id="1")
+        neighbor = await make_tenant(writer, workspace_id="2")
+        foreign = await make_account(writer, id=uuid.UUID(int=1), tenant=neighbor)
+        await make_platform_principal(
+            writer,
+            tenant=target,
+            platform=target.platform,
+            external_id="user-1",
+            account=foreign,
+        )
+        excluded = await make_web_person(writer, tenant=neighbor, account=foreign)
+        unrelated = await make_account(writer, id=uuid.UUID(int=2), tenant=neighbor)
+        tenant_person = await make_web_person(writer, tenant=target, account=unrelated)
+        current_person = await make_web_person(writer, tenant=neighbor, account=unrelated)
+        account = (
+            await make_account(writer, id=uuid.UUID(int=3), tenant=target)
+            if with_home_account
+            else None
+        )
+        home_person = (
+            await make_web_person(writer, tenant=neighbor, account=account)
+            if account is not None
+            else tenant_person
+        )
+
+        async def make_session(label, people):
+            return await web_sessions.create_session(
+                writer,
+                token_sha256=bytes([label]) * 32,
+                provider="discord",
+                issuer="",
+                subject=f"user-{label}",
+                people=people,
+                ttl=timedelta(days=1),
+                now=clock,
+            )
+
+        membership_only = await make_session(1, [current_person, home_person])
+        current_only = await make_session(2, [home_person])
+        await writer.execute(
+            delete(WebSessionPerson).where(WebSessionPerson.session_id == current_only.id)
+        )
+        foreign_only = await make_session(3, [excluded])
+        tenant_session = await make_session(4, [current_person])
+        await writer.execute(
+            update(WebSession).where(WebSession.id == tenant_session.id).values(tenant_id=target.id)
+        )
+        tenant_membership = await make_session(5, [current_person])
+        await writer.execute(
+            update(WebSessionPerson)
+            .where(
+                WebSessionPerson.session_id == tenant_membership.id,
+            )
+            .values(tenant_id=target.id)
+        )
+
+    expected_accounts = {account.id} if account is not None else set()
+    expected_sessions = {
+        membership_only.id,
+        current_only.id,
+        tenant_session.id,
+        tenant_membership.id,
+    }
+    expected_people = {home_person.id, tenant_person.id}
+    actual = []
+    locks = []
+    web_locker = erasure_capture.lock_tenant_erasure_web_rows
+
+    async def observe_web(session, *, tenant_id, account_ids):
+        assert tenant_id == target.id and set(account_ids) == expected_accounts
+        sessions, people = await web_locker(session, tenant_id=tenant_id, account_ids=account_ids)
+        actual.append((sessions, people))
+        purge_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+        async with sm() as outsider:
+            assert await outsider.scalar(text("SELECT pg_backend_pid()")) != purge_pid
+            assert (
+                await outsider.scalar(
+                    select(WebPerson.id)
+                    .where(WebPerson.id == excluded.id)
+                    .with_for_update(nowait=True)
+                )
+                == excluded.id
+            ), "the foreign parent's unrelated browser identity stays unlocked"
+        return sessions, people
+
+    def observe_locks(conn, cursor, statement, params, context, executemany):
+        if "FOR UPDATE" not in statement:
+            return
+        for table in ("web_sessions", "web_people"):
+            if f"FROM {table}" in statement and f"{table}.id = ANY" in statement:
+                assert "NOWAIT" in statement and f"ORDER BY {table}.id" in statement
+                locks.append(table)
+
+    monkeypatch.setattr(erasure_capture, "lock_tenant_erasure_web_rows", observe_web)
+    engine = db_committing_engine.sync_engine
+    event.listen(engine, "before_cursor_execute", observe_locks)
+    try:
+        async with sm.begin() as writer:
+            writer_pid = await writer.scalar(text("SELECT pg_backend_pid()"))
+            assert (
+                await writer.scalar(
+                    select(WebSession.id)
+                    .where(
+                        WebSession.id == membership_only.id,
+                    )
+                    .with_for_update()
+                )
+                == membership_only.id
+            )
+            locks.clear()
+            async with sm() as deletion:
+                assert await deletion.scalar(text("SELECT pg_backend_pid()")) != writer_pid
+                with pytest.raises(DBAPIError) as rejected:
+                    await delete_tenant(deletion, tenant_id=target.id, doors=())
+                assert sqlstate(rejected.value) == "55P03"
+            assert locks == ["web_sessions"], (
+                "session verification stops before trying any person lock"
+            )
+        locks.clear()
+        async with sm.begin() as deletion:
+            await delete_tenant(deletion, tenant_id=target.id, doors=())
+        assert locks == ["web_sessions", "web_people"]
+        assert actual == [(expected_sessions, expected_people)]
+    finally:
+        event.remove(engine, "before_cursor_execute", observe_locks)
+
+    async with sm() as observer:
+        assert await observer.get(WebSession, current_only.id) is None
+        assert await observer.get(WebSession, tenant_session.id) is None
+        assert await observer.get(WebSession, foreign_only.id) is not None
+        assert await observer.get(WebSession, membership_only.id) is not None
+        assert await observer.get(WebSession, tenant_membership.id) is not None
+        assert await observer.get(WebPerson, excluded.id) is not None
+
+
+async def test_direct_delete_refreshes_cached_lifecycle(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+) -> None:
+    from daimon.core.stores import tenants
+    from daimon.core.stores.tenant_erasure import OperatorReview, Retirement
+
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    at = datetime(2026, 1, 1, tzinfo=UTC)
+    async with sm.begin() as writer:
+        row = await make_tenant(writer, workspace_id="1")
+        await writer.execute(
+            update(Tenant)
+            .where(Tenant.id == row.id)
+            .values(
+                archived_at=at,
+                retired_at=at + timedelta(seconds=1),
+            )
+        )
+    async with sm() as deletion:
+        cached = await deletion.get(Tenant, row.id)
+        assert cached is not None
+        target = await tenants.read_tenant_target(deletion, tenant_id=row.id)
+        assert (
+            target is not None and target.archived_at is not None and target.retired_at is not None
+        )
+        completed = Retirement(target, "discord:1", target.archived_at, target.retired_at)
+        review = OperatorReview(
+            target,
+            Decimal("0"),
+            await get_tenant_dependent_counts(deletion, tenant_id=row.id),
+            False,
+            False,
+        )
+        deletion_pid = await deletion.scalar(text("SELECT pg_backend_pid()"))
+        async with sm.begin() as writer:
+            assert await writer.scalar(text("SELECT pg_backend_pid()")) != deletion_pid
+            await writer.execute(
+                update(Tenant)
+                .where(Tenant.id == row.id)
+                .values(
+                    archived_at=None,
+                    retired_at=None,
+                )
+            )
+        assert cached.archived_at == at, "the older entity still holds the original archive"
+        with pytest.raises(StoreError) as failure:
+            await tenants.delete_retired_tenant(
+                deletion,
+                retirement=completed,
+                doors=(make_erasure_receiver(),),
+                review=review,
+            )
+        assert (
+            str(failure.value)
+            == "The reviewed retirement no longer matches. This command did not delete the tenant."
+        )
+    async with sm() as observer:
+        restored = await get_tenant(observer, row.id)
+        assert restored is not None and restored.archived_at is None and restored.retired_at is None
+
+
+async def test_direct_store_leaves_transaction_retry_to_its_caller(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from daimon.core import erasure
+
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    request_id = uuid.UUID("3732b570-4f02-562a-86b0-cf1b31cef65b")
+    async with sm.begin() as writer:
+        target = await make_tenant(writer, workspace_id="1")
+        other = await make_tenant(writer, workspace_id="2")
+        await make_account(writer, id=uuid.UUID(int=1), tenant=target)
+        writer.add(TenantConfig(tenant_id=target.id, agent_name="item-1"))
+    await_retry = AsyncMock()
+    monkeypatch.setattr(erasure, "pause_before_purge_retry", await_retry)
+    async with sm() as caller:
+        caller.add(TenantConfig(tenant_id=other.id, agent_name="item-2"))
+        await caller.flush()
+        caller_pid = await caller.scalar(text("SELECT pg_backend_pid()"))
+        marker = select(TenantConfig.tenant_id).where(TenantConfig.tenant_id == other.id)
+        async with sm() as observer:
+            assert await observer.scalar(text("SELECT pg_backend_pid()")) != caller_pid
+            assert await observer.scalar(marker) is None
+            await delete_tenant(caller, tenant_id=target.id, doors=(make_erasure_receiver(),))
+            assert await caller.scalar(marker) == other.id, (
+                "the store keeps the caller's provisional work"
+            )
+            assert await get_tenant(caller, target.id) is None
+            assert await erasure_work.pending_ids(caller) == (request_id,)
+            assert await observer.scalar(marker) is None
+            assert await get_tenant(observer, target.id) is not None
+            assert await erasure_work.pending_ids(observer) == ()
+        await caller.rollback()
+    await_retry.assert_not_awaited()
+    async with sm() as observer:
+        assert await observer.scalar(marker) is None
+        assert await get_tenant(observer, target.id) is not None
+        assert (
+            await observer.scalar(
+                select(TenantConfig.tenant_id).where(TenantConfig.tenant_id == target.id)
+            )
+            == target.id
+        )
+        assert await erasure_work.pending_ids(observer) == ()

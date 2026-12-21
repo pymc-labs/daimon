@@ -73,7 +73,7 @@ async def test_deleting_a_tenant_deletes_its_memory(
     await _seed(db_session_factory, tenant.id, account.id)
 
     async with db_session_factory() as session, session.begin():
-        await delete_tenant(session, tenant_id=tenant.id)
+        await delete_tenant(session, tenant_id=tenant.id, doors=())
 
     async with db_session_factory() as session:
         shared = await selfhosted_memory.list_shared_stores(session, tenant_id=tenant.id)

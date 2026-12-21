@@ -77,7 +77,7 @@ async def tenant(sessions: Sessions) -> AsyncIterator[uuid.UUID]:
         tenant_id = (await make_tenant(s)).id
     yield tenant_id
     async with sessions.begin() as s:
-        await delete_tenant(s, tenant_id=tenant_id)
+        await delete_tenant(s, tenant_id=tenant_id, doors=())
 
 
 async def _publish(sessions: Sessions, tenant_id: uuid.UUID, facts: RawFacts = FACTS) -> int:

@@ -3077,3 +3077,99 @@ async def test_capture_collections_use_bounded_binds(
     if selection in ("tenants", "accounts"):
         clause = "FOR KEY SHARE" if selection == "tenants" else "FOR UPDATE NOWAIT"
         assert any("ORDER BY" in sql and clause in sql for sql in statements)
+
+
+async def test_receiver_preservation_order_is_stable(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    smaller, larger = uuid.UUID(int=1), uuid.UUID(int=2)
+    async with sm.begin() as writer:
+        home = await make_tenant(writer, workspace_id="1")
+        linked = await make_tenant(writer, workspace_id="2")
+        for id in (larger, smaller):
+            await make_account(writer, id=id, tenant=home)
+    ensure = erasure_work.ensure_work
+    calls = []
+
+    async def note(session, **kwargs):
+        calls.append(
+            tuple(
+                kwargs[name] for name in ("account_id", "workspace", "server", "issuer", "origin")
+            )
+        )
+        return await ensure(session, **kwargs)
+
+    monkeypatch.setattr(erasure_work, "ensure_work", note)
+    doors = (make_erasure_receiver("discord:2", name="records-two"), make_erasure_receiver())
+    async with sm.begin() as session:
+        await erasure_capture.preserve_receivers(
+            session,
+            tenants_by_account={larger: [linked.id, home.id], smaller: [linked.id, home.id]},
+            doors=doors,
+        )
+    assert calls == [
+        (smaller, "discord:1", "records", "daimon", "https://records.example:443"),
+        (smaller, "discord:2", "records-two", "daimon", "https://records.example:443"),
+        (larger, "discord:1", "records", "daimon", "https://records.example:443"),
+        (larger, "discord:2", "records-two", "daimon", "https://records.example:443"),
+    ]
+
+
+@pytest.mark.parametrize("owner", ["account", "principal", "tenant"])
+@pytest.mark.parametrize(
+    "kind", ["retryable", "store", "value", "membership", "cancelled", "mixed"]
+)
+async def test_shared_recording_boundary_preserves_failure_categories(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    owner: str,
+    kind: str,
+) -> None:
+    from daimon.core.erasure import ErasureMembershipChanged, recording_boundary
+    from structlog.testing import capture_logs
+
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    provided = (
+        ErasureRecordingFailed("could not save requests")
+        if owner == "account"
+        else StoreError("could not save requests")
+    )
+    if kind == "retryable":
+        with pytest.raises(DBAPIError) as rejected:
+            async with sm.begin() as session:
+                await session.execute(
+                    text("DO $$ BEGIN RAISE EXCEPTION 'injected' USING ERRCODE='55P03'; END $$")
+                )
+        failure = rejected.value
+    else:
+        failure = {
+            "store": StoreError("malformed work"),
+            "value": ValueError("invalid origin"),
+            "membership": ErasureMembershipChanged(),
+            "cancelled": asyncio.CancelledError(),
+            "mixed": ExceptionGroup(
+                "mixed", [OSError("database unavailable"), RuntimeError("application error")]
+            ),
+        }[kind]
+    event_name = (
+        "tenant_retirement.recording_failed" if owner == "tenant" else "purge.recording_failed"
+    )
+    with capture_logs() as logs, pytest.raises(BaseException) as outcome:
+        async with recording_boundary(provided, event=event_name):
+            raise failure
+    if kind in ("store", "value"):
+        assert outcome.value is provided and outcome.value.__cause__ is failure
+        assert logs == [
+            {
+                "event": event_name,
+                "error_type": type(failure).__name__,
+                "phase": "recording",
+                "log_level": "warning",
+            }
+        ]
+    else:
+        assert outcome.value is failure
+        assert logs == []

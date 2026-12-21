@@ -231,21 +231,44 @@ async def _conversations(
                 log.info(event, count=count)
 
 
-async def _archived_tenants(sm: async_sessionmaker[AsyncSession], days: int, now: datetime) -> None:
+async def _archived_tenants(
+    sm: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    days: int,
+    now: datetime,
+) -> None:
     cutoff = now - timedelta(days=days)
     async with sm() as session:
         candidates = await tenants_store.list_expired_archived_tenants(
             session, archived_before=cutoff, limit=BATCH
         )
     retired = failed = 0
-    for tenant_id in candidates:
+    for candidate in candidates:
+        tenant_id = candidate.tenant_id
         try:
-            retired += await tenant_retirement.retire(
-                sm, tenant_id=tenant_id, archived_before=cutoff
+            completed = await tenant_retirement.retire_with_result(
+                sm,
+                tenant_id=tenant_id,
+                archived_before=cutoff,
+                expected=candidate,
+                doors=settings.mcp_identity.doors,
             )
-        except Exception:
+        except Exception as error:
             failed += 1
-            log.exception("retention.tenant_failed", tenant_id=str(tenant_id))
+            log.warning(
+                "retention.tenant_failed", tenant_id=str(tenant_id), error_type=type(error).__name__
+            )
+            continue
+        if completed is None:
+            continue
+        retired += 1
+        if completed.workspace is None:
+            continue
+        pending = await tenant_retirement.outstanding_erasure(sm, workspace=completed.workspace)
+        if pending is None:
+            log.warning("tenant_retirement.erasure_status_unavailable", tenant_id=str(tenant_id))
+        elif pending:
+            log.warning("tenant_retirement.erasure_pending", tenant_id=str(tenant_id))
     if retired:
         log.info("tenants.retired", count=retired, days=days)
     if failed:
@@ -323,8 +346,10 @@ def rules(settings: Settings) -> list[tuple[str, int, Run, timedelta]]:
     async def security(sm: async_sessionmaker[AsyncSession], _: Settings, now: datetime) -> None:
         await _security_audit(sm, keep.security_audit_days, now)
 
-    async def archived(sm: async_sessionmaker[AsyncSession], _: Settings, now: datetime) -> None:
-        await _archived_tenants(sm, keep.archived_tenants_days, now)
+    async def archived(
+        sm: async_sessionmaker[AsyncSession], settings: Settings, now: datetime
+    ) -> None:
+        await _archived_tenants(sm, settings, keep.archived_tenants_days, now)
 
     async def uploads(sm: async_sessionmaker[AsyncSession], _: Settings, now: datetime) -> None:
         await _uploads(sm, now)

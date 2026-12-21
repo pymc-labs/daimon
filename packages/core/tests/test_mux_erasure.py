@@ -649,7 +649,7 @@ async def test_state_in_every_tenant_goes_including_an_archived_one(sm: Factory)
     # Hard deletion of the archived tenant removes everything left in it, evidence included.
     assert await count(sm, "accounting_outbox", "tenant_id = :t", t=second) == 2
     async with sm() as session, session.begin():
-        await delete_tenant(session, tenant_id=second)
+        await delete_tenant(session, tenant_id=second, doors=())
     for table in (*MUX_TABLES, "accounting_binding_context"):
         if table != "erased_account":
             assert await count(sm, table, "tenant_id = :t", t=second) == 0, table
@@ -819,7 +819,7 @@ async def test_a_tenant_hard_delete_removes_the_settlement_evidence_and_its_cont
     assert await count(sm, "accounting_outbox", "binding_id = :b", b=convo.binding.id) == 1
     assert await count(sm, "accounting_binding_context") == 1
     async with sm() as session, session.begin():
-        await delete_tenant(session, tenant_id=tenant_id)
+        await delete_tenant(session, tenant_id=tenant_id, doors=())
     assert await count(sm, "accounting_outbox") == 0
     assert await count(sm, "usage_observation") == 0
     assert await count(sm, "accounting_binding_context") == 0
