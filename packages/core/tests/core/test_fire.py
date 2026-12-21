@@ -68,6 +68,7 @@ async def _fire(
     turn_error: Exception | None = None,
     *,
     intake_bound: bool = False,
+    expected_unconfirmed: fire_run.UnconfirmedWrite = None,
 ) -> tuple[FireStatus, list[FireStatus], list[str]]:
     ran: list[str] = []
     settled: list[FireStatus] = []
@@ -77,8 +78,8 @@ async def _fire(
         if turn_error is not None:
             raise turn_error
 
-    async def settle(status: FireStatus, unconfirmed: TerminationReason | None = None) -> None:
-        assert unconfirmed is None
+    async def settle(status: FireStatus, unconfirmed: fire_run.UnconfirmedWrite) -> None:
+        assert unconfirmed == expected_unconfirmed
         settled.append(status)
 
     status = await fire(
@@ -194,6 +195,7 @@ async def test_an_unconfirmed_execution_error_does_not_request_interruption_reco
             store,
             turn_error,
             intake_bound=intake,
+            expected_unconfirmed=None if expected == "unreadable" else "failure",
         )
         assert (status, settled, ran) == (expected, [expected], ran_expected)
         assert reads == (["routines", "lead_intake"] if intake else ["routines"])

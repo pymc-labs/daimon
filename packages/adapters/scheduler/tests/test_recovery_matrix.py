@@ -1594,6 +1594,267 @@ async def test_shutdown_preserves_interruption_across_grant_exit(fleet, monkeypa
         await assert_repaired(fleet, c)
 
 
+@pytest.mark.parametrize(
+    ("path", "change", "fault"),
+    [
+        ("admission", "edit", "checkout"),
+        ("admission", "pause", "checkout"),
+        ("admission", "edit", "rollback"),
+        ("admission", "edit", "answer_lost"),
+        ("admission", "unchanged", "checkout"),
+        ("admission", "returned", "checkout"),
+        ("admission", "new_claim", "checkout"),
+        ("admission", "heal", "checkout"),
+        ("admission", "owner", "checkout"),
+        ("admission", "finished_at", "checkout"),
+        ("admission", "finished_claim", "checkout"),
+        ("admission", "both_finished", "checkout"),
+        ("admission", "new_claim", "answer_lost"),
+        ("ceiling", "unchanged", "rollback"),
+        ("routines_off", "edit", "checkout"),
+        ("routines_off", "returned", "checkout"),
+        ("intake_off", "pause", "rollback"),
+        ("intake_off", "new_claim", "checkout"),
+    ],
+)
+async def test_unconfirmed_admission_failure(fleet, monkeypatch, path, change, fault):
+    await seed_pending(fleet, None)
+    executions = []
+    winners = []
+    tell = unittest.mock.Mock()
+    gated = path in ("routines_off", "intake_off")
+    late = change == "new_claim" and fault == "answer_lost"
+
+    async def race():
+        claimed = await fleet.row()
+        assert claimed.last_fired_at == NOW
+        assert claimed.last_fired_slot == SLOT
+        assert claimed.last_finished_at is None
+        assert claimed.last_finished_claim_at is None
+        if change == "unchanged" or late:
+            winners.append((claimed, await extra(fleet)))
+        else:
+            winners.append(await compete(fleet, change, claimed))
+
+    async def fail(*args, **kwargs):
+        executions.append(await live_execution(fleet))
+        await race()
+        if path == "ceiling":
+            raise TimeoutError("controlled dispatch ceiling")
+        raise RuntimeError("controlled admission failure")
+
+    async def feature(sm, settings, place, key):
+        selected = "lead_intake" if path == "intake_off" else "routines"
+        if key == selected:
+            await race()
+            return SimpleNamespace(on=False)
+        return SimpleNamespace(on=True)
+
+    if gated:
+        bindings = {(fleet.tenant_id, fleet.routine.id)}
+        monkeypatch.setattr(
+            scheduler, "configured_routines", unittest.mock.AsyncMock(return_value=bindings)
+        )
+        monkeypatch.setattr(fire_run, "place_feature_or_none", feature)
+    else:
+        monkeypatch.setattr(fire_run, "admit_place", fail)
+    monkeypatch.setattr(scheduler, "tell_owner", tell)
+
+    async with (
+        failure_write(fleet, held_deadline, fault=fault) as write,
+        settlement(fleet, write) as observed,
+        AsyncExitStack() as stack,
+    ):
+        logs = stack.enter_context(capture_logs())
+        if fault == "checkout":
+            stack.enter_context(
+                checkout_gate(fleet, lambda: write.owner, write.checkout_started, asyncio.Event())
+            )
+        await fleet.tick(NOW)
+        task = fleet.tasks[fleet.routine.id]
+        try:
+            if fault == "checkout":
+                await wait_first(write.checkout_started, task, observed, "failure checkout")
+                assert not write.acquired
+                write.expire()
+            await fleet.parked(observed.entered, "ordinary failure settlement")
+            assert write.deadlines == [1]
+            assert write.errors == ["TimeoutError" if fault == "checkout" else "RuntimeError"]
+            assert write.committed == (fault == "answer_lost")
+            if fault == "checkout":
+                assert write.timer is not None and write.timer.expired()
+                assert not write.acquired
+                assert not write.returned
+                assert not write.updating.is_set()
+            else:
+                assert write.acquired and write.returned
+                assert write.rolled_back == (fault == "rollback")
+            [(winner, delivery)] = winners
+            before = await fleet.row()
+            if fault == "answer_lost":
+                assert before.last_finished_at is not None
+                assert before.last_finished_claim_at == NOW
+                assert await grant_count(fleet) == 0
+                if late:
+                    winner, delivery = await compete(fleet, change, before)
+                else:
+                    assert before == winner.model_copy(
+                        update={
+                            "last_finished_at": before.last_finished_at,
+                            "last_finished_claim_at": NOW,
+                        }
+                    )
+                    winner = before
+            else:
+                assert before == winner
+                assert await grant_count(fleet) == int(not gated)
+            if change == "new_claim":
+                fleet.instant = NOW + timedelta(minutes=3)
+            elif change in ("unchanged", "heal", "owner"):
+                fleet.instant = ELAPSED
+        finally:
+            observed.proceed.set()
+            await fleet.drain()
+
+    row = await fleet.row()
+    expected = winner
+    if change in {"edit", "pause", "unchanged", "heal", "owner"} and fault != "answer_lost":
+        expected = winner.model_copy(
+            update={"last_finished_at": fleet.instant, "last_finished_claim_at": NOW}
+        )
+    if change in ("unchanged", "heal"):
+        assert_elapsed(row, ELAPSED)
+        assert row.model_dump(exclude=SKIP_FIELDS) == expected.model_dump(exclude=SKIP_FIELDS)
+    else:
+        assert row == expected
+    assert await extra(fleet) == delivery
+    assert await grant_count(fleet) == 0
+    assert len(executions) == int(not gated)
+    for execution in executions:
+        await assert_retired(fleet, execution)
+    assert observed.deadlines == [1]
+    assert observed.committed and observed.confirmed
+    assert observed.matches == []
+    assert observed.skip_calls == 1
+    assert observed.skip_instants == [fleet.instant]
+    [captured] = observed.skip_claims
+    assert captured is not None
+    assert captured.id == fleet.routine.id
+    assert captured.last_fired_at == NOW
+    assert captured.last_fired_slot == SLOT
+    assert observed.transactions and observed.transactions[0] is not None
+    assert all(tx is observed.transactions[0] for tx in observed.transactions)
+    assert write.notices == 0
+    tell.assert_not_called()
+    assert len(events(logs, "routine.fire_failed")) == int(not gated)
+    assert len(events(logs, "routine.fire_skipped")) == int(gated)
+    assert len(events(logs, "record_result(error) failed")) == 1
+    assert not events(logs, "scheduler.interrupted_completion_unconfirmed")
+    assert not events(logs, "scheduler.failure_completion_unconfirmed")
+    assert not events(logs, "routine.failure_notice_queued")
+    assert fleet.world.accepted_inputs == []
+    assert fleet.world.model_calls == []
+
+
+def hold_scheduler_deadlines(monkeypatch):
+    module = SimpleNamespace(**(vars(asyncio) | {"timeout": held_deadline}))
+    monkeypatch.setattr(scheduler, "asyncio", module)
+
+
+@pytest.mark.parametrize("fault", ["rollback", "answer_lost"])
+async def test_unconfirmed_configuration_failure(fleet, monkeypatch, fault):
+    await seed_pending(fleet, None)
+    peer_id, peer_tenant = await make_identity_peer(fleet)
+    async with sessions(fleet)() as session, session.begin():
+        assert await mark_due(session, peer_id, tenant_id=peer_tenant, now=SLOT) is not None
+
+    winners = []
+    tell = unittest.mock.Mock()
+
+    async def unavailable(*args):
+        claimed = await fleet.row()
+        assert claimed.last_fired_at == NOW
+        winners.append(await compete(fleet, "edit", claimed))
+        raise RuntimeError("controlled configuration failure")
+
+    monkeypatch.setattr(scheduler, "configured_routines", unavailable)
+    monkeypatch.setattr(scheduler, "tell_owner", tell)
+    hold_scheduler_deadlines(monkeypatch)
+    async with failure_write(fleet, held_deadline, fault=fault) as write:
+        with capture_logs() as logs:
+            await fleet.tick(NOW)
+            await fleet.drain()
+
+    assert write.deadlines == [1, 1]
+    assert write.errors == ["RuntimeError", "RuntimeError"]
+    assert write.committed == (fault == "answer_lost")
+    assert write.rolled_back == (fault == "rollback")
+    [(winner, delivery)] = winners
+    row = await fleet.row()
+    assert row.last_finished_at is not None
+    assert row.last_finished_claim_at == NOW
+    assert row == winner.model_copy(
+        update={"last_finished_at": row.last_finished_at, "last_finished_claim_at": NOW}
+    )
+    assert await extra(fleet) == delivery
+    async with sessions(fleet)() as session:
+        peer = await get_routine(session, peer_id, tenant_id=peer_tenant)
+    assert peer is not None
+    assert peer.last_fired_at == NOW
+    assert peer.last_finished_at is not None
+    assert peer.last_finished_claim_at == NOW
+    assert peer.next_fire_at == NEXT
+    if fault == "rollback":
+        assert row.last_finished_at == peer.last_finished_at == NOW
+        assert peer.last_error is None
+    else:
+        assert peer.last_error == "routine_configuration_check_failed"
+    assert len(events(logs, "routine.fire_failed")) == 2
+    assert len(events(logs, "record_result(error) failed")) == 2
+    assert not events(logs, "scheduler.failure_completion_unconfirmed")
+    assert not events(logs, "routine.failure_notice_queued")
+    tell.assert_not_called()
+    assert not fleet.tasks
+    assert await grant_count(fleet) == 0
+    assert fleet.world.accepted_inputs == []
+    assert fleet.world.model_calls == []
+
+
+async def test_unreadable_retries_an_uncertain_slot_return(fleet, monkeypatch):
+    original = scheduler.release_claimed_slot
+    attempts = []
+    unreadable = unittest.mock.AsyncMock(return_value=None)
+
+    async def release(session, row):
+        returned = await original(session, row)
+        attempts.append(returned)
+        if len(attempts) == 1:
+            raise RuntimeError("controlled slot return rollback")
+        return returned
+
+    monkeypatch.setattr(fire_run, "place_feature_or_none", unreadable)
+    monkeypatch.setattr(scheduler, "release_claimed_slot", release)
+    hold_scheduler_deadlines(monkeypatch)
+    async with failure_write(fleet, held_deadline, fault="rollback") as write:
+        with capture_logs() as logs:
+            await fleet.tick(NOW)
+            await fleet.drain()
+
+    assert write.rolled_back and not write.committed
+    assert attempts == [True, True]
+    row = await fleet.row()
+    assert row.next_fire_at == SLOT
+    assert row.last_finished_at is None
+    assert row.last_finished_claim_at is None
+    assert row.last_error is None
+    assert len(events(logs, "release_claimed_slot failed")) == 1
+    assert len(events(logs, "routine.fire_failed")) == 1
+    assert not events(logs, "scheduler.interrupted_completion_unconfirmed")
+    assert await grant_count(fleet) == 0
+    assert fleet.world.accepted_inputs == []
+    assert fleet.world.model_calls == []
+
+
 @pytest.mark.parametrize("change", ["pause", "edit"])
 @pytest.mark.parametrize(
     "where",
@@ -1609,7 +1870,9 @@ async def test_shutdown_preserves_interruption_across_grant_exit(fleet, monkeypa
         "unreadable",
     ],
 )
-async def test_changed_claim_before_binding(fleet, monkeypatch, change, where):
+async def test_changed_claim_before_binding(fleet, monkeypatch, change, where, request):
+    import gc
+
     from daimon.core.routine_move import routine_rollback_document
     from sqlalchemy.ext.asyncio import AsyncSessionTransaction
 
@@ -1679,7 +1942,30 @@ async def test_changed_claim_before_binding(fleet, monkeypatch, change, where):
         if where == "fallback":
             monkeypatch.setattr(scheduler, "release_unstarted_slot", no_return)
 
-    with capture_logs() as logs:
+    timings = []
+    collections = []
+    measured = None
+
+    @asynccontextmanager
+    async def measured_deadline(delay):
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+
+        def collection(phase, info):
+            collections.append((phase, info["generation"], loop.time() - start))
+
+        gc.callbacks.append(collection)
+        try:
+            async with real_deadline(delay) as timer:
+                yield timer
+        finally:
+            gc.callbacks.remove(collection)
+            timings.append((delay, loop.time() - start))
+
+    async with AsyncExitStack() as stack:
+        logs = stack.enter_context(capture_logs())
+        if where in ("admission", "resolver"):
+            measured = await stack.enter_async_context(failure_write(fleet, measured_deadline))
         if where in ("claim", "lookup"):
             with pytest.raises(asyncio.CancelledError):
                 await fleet.tick(NOW)
@@ -1705,7 +1991,28 @@ async def test_changed_claim_before_binding(fleet, monkeypatch, change, where):
                 await fleet.drain()
     [(winner, delivery)] = winners
     row = await fleet.row()
-    assert row.last_finished_at is not None
+    diagnostics = {
+        "where": where,
+        "change": change,
+        "transactions": timings,
+        "gc": collections,
+        "warnings": [
+            (entry["event"], entry.get("error_class"))
+            for entry in logs
+            if entry.get("log_level") in {"warning", "error"}
+        ],
+    }
+    if measured is not None:
+        diagnostics["writer"] = {
+            "errors": measured.errors,
+            "acquired": measured.acquired,
+            "updating": measured.updating.is_set(),
+            "returned": measured.returned,
+            "committed": measured.committed,
+            "rolled_back": measured.rolled_back,
+        }
+        request.node.user_properties.append(("failure_write", repr(diagnostics)))
+    assert row.last_finished_at is not None, diagnostics
     assert row.last_finished_claim_at == NOW
     assert row == winner.model_copy(
         update={"last_finished_at": row.last_finished_at, "last_finished_claim_at": NOW}
