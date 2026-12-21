@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { act, cleanup, configure, fireEvent, getConfig, render, screen, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { StrictMode } from "react"
+import { StrictMode, useLayoutEffect } from "react"
 import {
   BrowserRouter,
   MemoryRouter,
@@ -95,10 +95,17 @@ vi.mock("@/components/ui/button", async (importOriginal) => {
   const { Button } =
     await importOriginal<typeof import("@/components/ui/button")>()
 
+  function rememberCopy(copy: () => void) {
+    captured.copy = copy
+  }
+
   function ObservedButton(props: React.ComponentProps<typeof Button>) {
-    if (props.children === "Copy key" && props.onClick) {
-      captured.copy = props.onClick as () => void
-    }
+    const { children, onClick } = props
+    useLayoutEffect(() => {
+      if (children === "Copy key" && onClick) {
+        rememberCopy(onClick as () => void)
+      }
+    }, [children, onClick])
     return <Button {...props} />
   }
 
@@ -453,18 +460,23 @@ describe("Company-data keys interactions", () => {
   it.each([
     { name: "network failure", response: null },
     { name: "malformed array", response: () => json([null]) },
-    { name: "extra token", response: () => json([issued]) },
+    {
+      name: "extra token",
+      response: (item: typeof issued) => retainedAnswer([item], 200),
+    },
     { name: "duplicate ID", response: () => json([A, A]) },
     { name: "503", response: () => json({}, 503) },
-  ])("retries a failed inventory without issuing ($name)", async ({ response }) => {
+  ])("retries a failed inventory without issuing ($name)", async ({ name, response }) => {
     const h = harness()
-    if (response) h.queue.push(response)
+    const item = { ...issued }
+    if (response) h.queue.push(() => response(item))
     else h.fail()
     await h.mount()
     expect(screen.getByRole("alert")).toHaveTextContent(loadFailed)
     noWrites()
     noReveal()
     h.noLeak()
+    if (name === "extra token") expect(item).not.toHaveProperty("token")
     h.answer([A])
     await press("Try again")
     expect(rowButton(1)).toBeVisible()
@@ -507,6 +519,9 @@ describe("Company-data keys interactions", () => {
     h.answer(issued, 201)
     await press(createLabel)
     const field = visibleField()
+    noWrites()
+    expect(screen.queryAllByRole("group")).toHaveLength(0)
+    noButton("Try again")
     expect(field.rows).toBe(5)
     expect(field.wrap).toBe("soft")
     expect.soft(field, "five complete scrolling lines").toHaveClass("block", "p-0", "break-all")
@@ -618,8 +633,19 @@ describe("Company-data keys interactions", () => {
     await press(createLabel)
     const field = visibleField()
     const saved = savedCopy()
-    if (state !== "idle") await press("Copy key")
+    if (state !== "idle") {
+      const copy = button("Copy key")
+      copy.focus()
+      expect(copy).toHaveFocus()
+      await keys.keyboard("{Enter}")
+      expect(write).toHaveBeenCalledExactlyOnceWith(SECRET)
+      expect(copy).toBeDisabled()
+      expect(screen.getByText("Copying…")).toBeVisible()
+    }
     if (state === "copied") await act(async () => { pending.resolve(undefined) })
+    if (state === "reject late") {
+      expect.soft(button("Done"), "pending copy hands focus to Done").toHaveFocus()
+    }
     const refresh = h.hold()
     if (exit === "Done") {
       act(() => {
@@ -627,9 +653,20 @@ describe("Company-data keys interactions", () => {
         clearedField(field)
       })
     } else {
-      button("Done").focus()
-      await keys.keyboard("{Escape}")
-      clearedField(field)
+      if (state === "reject late") {
+        act(() => {
+          const target = document.activeElement ?? document.body
+          target.dispatchEvent(new KeyboardEvent("keydown", {
+            key: "Escape",
+            bubbles: true,
+            cancelable: true,
+          }))
+          clearedField(field)
+        })
+      } else {
+        await keys.keyboard("{Escape}")
+        clearedField(field)
+      }
     }
     act(saved)
     expect(write).toHaveBeenCalledTimes(state === "idle" ? 0 : 1)
@@ -743,11 +780,18 @@ describe("Company-data keys interactions", () => {
 
   it.each(refusals)("shows fixed issuer refusals and preserves revocation ($name)", async ({ status, detail, text, name }) => {
     const h = harness()
-    h.answer([A])
-    h.answer({ detail }, status)
+    vi.setSystemTime(new Date("2026-01-30T23:59:59Z"))
+    h.answer([A, B])
+    const post = h.hold()
     await h.mount()
+    expect(rowButton(2)).toBeVisible()
     await press(createLabel)
+    await tick(1_000)
+    await settle(post, json({ detail }, status))
     expect(screen.getByText(text, { exact: true })).toBeVisible()
+    expect(screen.queryByText(absolute(A.expires_at))).not.toBeInTheDocument()
+    expect(screen.getByText(absolute(B.expires_at))).toBeVisible()
+    expect(heading()).toHaveFocus()
     expect(button("Try again")).toBeVisible()
     if (name === "workspace account") {
       const action = button(text)
@@ -785,12 +829,17 @@ describe("Company-data keys interactions", () => {
     { name: "invalid date", response: () => json({ ...issued, created_at: "invalid" }, 201), rows: [A] },
     { name: "wrong lifetime", response: () => json({ ...issued, expires_at: "2026-02-02T00:00:00+00:00" }, 201), rows: [B, A] },
     { name: "duplicate ID", response: () => json({ ...issued, id: A.id }, 201), rows: [A] },
-    { name: "wrong shape", response: () => json([issued], 201), rows: [B, A] },
+    {
+      name: "wrong shape",
+      response: (item: typeof issued) => retainedAnswer([null, item], 201),
+      rows: [B, A],
+    },
     { name: "operational 503", response: () => json({ detail: operational }, 503), rows: [A] },
   ])("recovers an uncertain create through inventory alone ($name)", async ({ name, response, rows }) => {
     const h = harness()
     h.answer([A])
-    if (response) h.queue.push(response)
+    const item = { ...issued }
+    if (response) h.queue.push(() => response(item))
     else h.fail()
     const refresh = h.hold()
     await h.mount()
@@ -804,6 +853,7 @@ describe("Company-data keys interactions", () => {
     noReveal()
     expect(h.methods()).toEqual(["GET", "POST", "GET"])
     h.noLeak()
+    if (name === "wrong shape") expect(item).not.toHaveProperty("token")
     await settle(refresh, json(rows))
     expect(screen.getByText(text, { exact: true })).toBeVisible()
     expect(screen.getAllByRole("group")).toHaveLength(rows.length)
@@ -872,12 +922,23 @@ describe("Company-data keys interactions", () => {
       expect(shown !== null, `visible ordinal for ${label} follows the displayed minute`).toBe(tied)
       if (tied) expect(shown).toBeVisible()
     }
-    await pressRow(2)
-    expect(screen.getByText("Key 2", { exact: true })).toBeVisible()
-    await press("Cancel")
     await pressRow(1)
     expect(screen.getByText("Key 1", { exact: true })).toBeVisible()
+    await press("Cancel")
+    expect(rowButton(1)).toHaveFocus()
+    await pressRow(2)
+    expect(screen.getByText("Key 2", { exact: true })).toBeVisible()
     expect(h.methods()).toEqual(["GET", "POST", "GET"])
+    const remove = h.hold()
+    h.answer([second])
+    await press("Revoke")
+    expect(h.methods()).toEqual(["GET", "POST", "GET", "DELETE"])
+    expect(h.fetch.mock.calls[3]?.[0]).toBe(`${ROOT}/${first.id}`)
+    await settle(remove, json({ ok: true }))
+    expect(h.methods()).toEqual(["GET", "POST", "GET", "DELETE", "GET"])
+    expect(screen.getAllByRole("group")).toHaveLength(1)
+    expect(rowButton(1)).toBeVisible()
+    expect(screen.getByText(revoked)).toBeVisible()
   })
 
   it("revokes only the confirmed row in the current inventory", async () => {
@@ -887,6 +948,11 @@ describe("Company-data keys interactions", () => {
     h.answer([B])
     await h.mount()
     await pressRow(2)
+    noButton(createLabel)
+    noButton("Try again")
+    expect(screen.queryAllByRole("group")).toHaveLength(0)
+    expect(screen.queryAllByRole("button", { name: /^Revoke key / })).toHaveLength(0)
+    expect(screen.getAllByRole("button", { name: "Revoke" })).toHaveLength(1)
     expect.soft(screen.queryByText(`Created ${absolute(A.created_at)}`), "local confirmation creation").toBeVisible()
     expect.soft(screen.queryByText(`Expires ${absolute(A.expires_at)}`), "local confirmation expiry").toBeVisible()
     expect(button("Cancel")).toHaveAttribute("data-variant", "outline")
@@ -955,37 +1021,52 @@ describe("Company-data keys interactions", () => {
     async (phase) => {
       const h = harness()
       const write = clipboard(() => Promise.resolve())
-      const expired = { ...C, created_at: "2025-11-01T00:00:00Z", expires_at: "2025-12-01T00:00:00Z" }
-      h.answer(phase === "confirmation" ? [B, A, expired] : [expired])
+      const expired = {
+        ...C,
+        created_at: "2025-11-01T00:00:00Z",
+        expires_at: "2025-12-01T00:00:00Z",
+      }
+      const first = {
+        ...A,
+        created_at: "2026-01-01T00:00:39Z",
+        expires_at: "2026-01-31T00:00:39Z",
+      }
+      const second = {
+        ...B,
+        created_at: "2026-01-02T00:00:39Z",
+        expires_at: "2026-02-01T00:00:39Z",
+      }
+      h.answer(phase === "confirmation" ? [second, first, expired] : [expired])
       await h.mount()
       expect(screen.queryByText(absolute(expired.expires_at))).not.toBeInTheDocument()
       if (phase === "confirmation") {
         await pressRow(2)
-        await tick(Date.parse("2026-01-31T00:00:00Z") - Date.now() - 1)
+        await tick(Date.parse(first.expires_at) - Date.now() - 1)
         expect(screen.getByRole("heading", { name: "Revoke this company-data key?" })).toBeVisible()
         await tick(1)
-        expect(screen.queryByText(absolute(A.expires_at))).not.toBeInTheDocument()
-        expect(screen.getByText(absolute(B.expires_at))).toBeVisible()
+        expect(screen.queryByText(absolute(first.expires_at))).not.toBeInTheDocument()
+        expect(screen.getByText(absolute(second.expires_at))).toBeVisible()
         expect(screen.getByText(gone)).toBeVisible()
         expect(heading()).toHaveFocus()
         expect(h.methods()).toEqual(["GET"])
       } else {
-        h.answer(issued, 201)
+        h.answer({ ...second, token: SECRET }, 201)
         await press(createLabel)
         const field = visibleField()
         const copy = savedCopy()
         const refresh = h.hold()
         await tick(2_147_000_000)
         expect(field).toBeVisible()
-        await tick(Date.parse("2026-02-01T00:00:00Z") - Date.now() - 1)
+        await tick(Date.parse(second.expires_at) - Date.now() - 1)
         expect(field).toBeVisible()
+        expect(field).toHaveValue(SECRET)
         await tick(1)
         clearedField(field)
         act(copy)
         expect(write).not.toHaveBeenCalled()
         noReveal()
         expect(screen.getByText(gone)).toBeVisible()
-        await settle(refresh, json([B]))
+        await settle(refresh, json([second]))
         expect(screen.queryByRole("group")).not.toBeInTheDocument()
         expect(heading()).toHaveFocus()
         expect(h.methods()).toEqual(["GET", "POST", "GET"])
@@ -999,7 +1080,10 @@ describe("Company-data keys interactions", () => {
     async (method) => {
       const h = harness()
       if (method !== "GET") h.answer([A])
-      h.answer({ detail: SECRET }, 401)
+      const response = json({ detail: SECRET }, 401)
+      const body = deferred<unknown>()
+      const readBody = vi.spyOn(response, "json").mockReturnValue(body.promise)
+      h.queue.push(() => response)
       await h.mount()
       if (method === "POST") await press(createLabel)
       if (method === "DELETE") {
@@ -1007,7 +1091,12 @@ describe("Company-data keys interactions", () => {
         await press("Revoke")
       }
 
+      expect(readBody, "401 is final at headers").not.toHaveBeenCalled()
       expect(button(signIn)).toBeVisible()
+      expect(h.methods()).toEqual(method === "GET" ? ["GET"] : ["GET", method])
+      await tick(30_000)
+      expect(button(signIn)).toBeVisible()
+      expect(h.methods()).toEqual(method === "GET" ? ["GET"] : ["GET", method])
       expect(screen.queryByRole("group")).not.toBeInTheDocument()
       noWrites()
       noReveal()
@@ -1298,8 +1387,12 @@ describe("Company-data keys interactions", () => {
     expect(screen.getByText(revoked)).toBeVisible()
     clearedField(previous)
     clearedField(current)
-    h.answer({ detail: SECRET }, 422)
+    const refusal = json({ detail: SECRET }, 422)
+    const body = deferred<unknown>()
+    const readBody = vi.spyOn(refusal, "json").mockReturnValue(body.promise)
+    h.queue.push(() => refusal)
     await press(createLabel)
+    expect(readBody, "definite 422 requires no body").not.toHaveBeenCalled()
     expect(screen.getByText("Your key couldn’t be created. Try again later.")).toBeVisible()
     clearedField(previous)
     clearedField(current)
@@ -1462,13 +1555,59 @@ describe("Company-data keys interactions", () => {
     ]),
     { method: "GET", name: "other 403", detail: SECRET, text: access },
     { method: "DELETE", name: "other 403", detail: SECRET, text: access },
+    ...(["GET", "POST", "DELETE"] as const).map((method) => ({
+      method,
+      name: "stalled body",
+      detail: SECRET,
+      text: access,
+    })),
+    ...[
+      "rejected body",
+      "invalid JSON",
+      "null body",
+      "missing detail",
+      "non-string detail",
+      "blank detail",
+    ].map((name) => ({
+      method: "POST",
+      name,
+      detail: SECRET,
+      text: access,
+    })),
   ].flatMap((refusal) => [
     { ...refusal, next: "sign in" },
     { ...refusal, next: "refresh" },
-  ]))("distinguishes session and management refusals on every verb ($method, $name, $next)", async ({ method, detail, text, next }) => {
+  ]))("distinguishes session and management refusals on every verb ($method, $name, $next)", async ({
+    method, name, detail, text, next,
+  }) => {
     const h = harness()
     if (method !== "GET") h.answer([A])
-    h.answer({ detail }, 403)
+    const body = deferred<unknown>()
+    const response = json({ detail }, 403)
+    switch (name) {
+      case "stalled body":
+        vi.spyOn(response, "json").mockReturnValue(body.promise)
+        break
+      case "rejected body":
+        vi.spyOn(response, "json").mockRejectedValue(new TypeError(SECRET))
+        break
+      case "invalid JSON":
+        vi.spyOn(response, "json").mockRejectedValue(new SyntaxError(SECRET))
+        break
+      case "null body":
+        vi.spyOn(response, "json").mockResolvedValue(null)
+        break
+      case "missing detail":
+        vi.spyOn(response, "json").mockResolvedValue({})
+        break
+      case "non-string detail":
+        vi.spyOn(response, "json").mockResolvedValue({ detail: [SECRET] })
+        break
+      case "blank detail":
+        vi.spyOn(response, "json").mockResolvedValue({ detail: " \t " })
+        break
+    }
+    h.queue.push(() => response)
     await h.mount({ ...identity, canCreate: method === "POST" })
     if (method === "POST") await press(createLabel)
     if (method === "DELETE") {
@@ -1476,7 +1615,26 @@ describe("Company-data keys interactions", () => {
       await press("Revoke")
     }
     const before = method === "GET" ? ["GET"] : ["GET", method]
-    expect(screen.getByText(text, { exact: true })).toBeVisible()
+    if (name === "stalled body") {
+      const signal = h.fetch.mock.lastCall?.[1]?.signal
+      await tick(29_999)
+      expect(signal?.aborted).toBe(false)
+      noWrites()
+      expect(h.methods()).toEqual(before)
+      await tick(1)
+      expect(signal?.aborted).toBe(true)
+    }
+    expect(screen.queryByText(text, { exact: true })).toBeVisible()
+    expect(h.methods()).toEqual(before)
+    expect(button(signIn)).toBeVisible()
+    if (name === "stalled body") {
+      await act(async () => {
+        body.resolve({ detail: "This account is suspended." })
+      })
+      expect(screen.getByText(access, { exact: true })).toBeVisible()
+      expect(screen.queryByText("This account is suspended.")).not.toBeInTheDocument()
+      expect(h.methods()).toEqual(before)
+    }
     expect(screen.queryByRole("group")).not.toBeInTheDocument()
     noWrites()
     noReveal()
@@ -1688,7 +1846,7 @@ it("production entry points cannot import company keys", () => {
   expect(callers).toEqual([])
 })
 
-it("keeps bearer values out of the render model and callbacks", () => {
+it("checks Model and Reveal declarations and literal token access sites", () => {
   const sources = import.meta.glob<string>(
     "/src/pages/CompanyDataKeys.tsx",
     { eager: true, query: "?raw", import: "default" },
