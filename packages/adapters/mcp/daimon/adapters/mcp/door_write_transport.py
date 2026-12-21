@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 _DISPATCH = timedelta(seconds=20)
 _IO_SECONDS = 30.0
 _READ_SIZE = 16 * 1024
+_FIRST_SEND = 4096
 _INVALID = "invalid write exchange"
 _TOKEN = rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
 _FIELD = re.compile(_TOKEN)
@@ -171,6 +172,13 @@ def _writable(tls: ssl.SSLSocket, fd: int) -> bool:
     ):
         return False
     tls.getpeername()
+    # TLS processes control records. EOF and early application data both disqualify the peer.
+    try:
+        tls.recv(1)
+    except ssl.SSLWantReadError:
+        pass
+    else:
+        return False
     with selectors.DefaultSelector() as selector:
         selector.register(fd, selectors.EVENT_WRITE)
         return bool(selector.select(0))
@@ -254,7 +262,7 @@ async def _guard(engine: AsyncEngine, claim: WriteProofRow, deadline: float) -> 
 
 
 async def _finish(tls: ssl.SSLSocket, frame: bytes, offset: int, deadline: float) -> None:
-    if not 0 < offset <= len(frame):
+    if not 0 < offset <= min(len(frame), _FIRST_SEND):
         raise ValueError(_INVALID)
     view = memoryview(frame)
     while offset < len(frame):
@@ -453,6 +461,7 @@ async def exchange_write(
             raise ValueError(_INVALID)
 
         host, port, frame = _frame(server, token, protocol, body)
+        first = memoryview(frame)[:_FIRST_SEND]
         trust = ssl.create_default_context()
         if server.ca_certificate is not None:
             trust.load_verify_locations(cadata=server.ca_certificate)
@@ -483,7 +492,7 @@ async def exchange_write(
                     if consume() is not True:
                         raise ValueError(_INVALID)
                     attempted = True
-                    count = tls.send(frame)
+                    count = tls.send(first)
                     timeout.reschedule(io_deadline)
 
                 _check(io_deadline)
