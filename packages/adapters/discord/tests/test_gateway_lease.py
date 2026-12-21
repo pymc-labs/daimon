@@ -333,8 +333,17 @@ async def test_no_lease_never_launches_signed_worker(monkeypatch, with_lease):
         def stop(self):
             self.inbox.stop()
 
+    start = MagicMock(wraps=handle.start)
+    monkeypatch.setattr(handle, "start", start)
+
     async def connect(_token):
         assert started.is_set(), "ordinary startup owns the started event"
+        assert start.call_count == int(with_lease), "only a held lease starts signed service"
+        if with_lease:
+            assert handle._inbox is not None and handle._inbox.started
+            assert events == ["acquired", ("report", 2), "launch"]
+        else:
+            assert handle._inbox is None and handle._worker is None
         events.append("connect")
 
     monkeypatch.setattr(signed_gateway, "SignedWorker", Worker)
@@ -348,16 +357,11 @@ async def test_no_lease_never_launches_signed_worker(monkeypatch, with_lease):
         handle.stop()
 
 
-@pytest.mark.parametrize("outcome", ["held_after_return", "released", "error", "cancelled"])
-async def test_release_failure_does_not_stop_observation(monkeypatch, outcome):
+@pytest.fixture
+def worker_events(monkeypatch):
     from daimon.adapters.discord import signed_gateway
 
     events = []
-    lease = _fake_lease(events)
-    lease.held = True
-    runtime = _runtime(lease)
-    handle = SignedGateway(WorkerConfig("", (), False, runtime.owner_key), clock=Clock())
-    bot = make_bot(dataclasses.replace(runtime, signed_observer=handle))
 
     class Worker:
         started = failed = exited = False
@@ -372,6 +376,30 @@ async def test_release_failure_does_not_stop_observation(monkeypatch, outcome):
             events.append("stop")
             self.inbox.stop()
 
+    monkeypatch.setattr(signed_gateway, "SignedWorker", Worker)
+    return events
+
+
+@pytest.mark.parametrize("outcome", ["held_after_return", "released", "error", "cancelled"])
+async def test_release_failure_does_not_stop_observation(monkeypatch, outcome, worker_events):
+    events = worker_events
+    lease = _fake_lease(events)
+    lease.held = False
+    runtime = _runtime(lease)
+    handle = SignedGateway(WorkerConfig("", (), False, runtime.owner_key), clock=Clock())
+    handle.ownership_restored()
+    bot = make_bot(dataclasses.replace(runtime, signed_observer=handle))
+
+    async def acquire(_lost):
+        lease.held = True
+        events.append("acquired")
+        return 0
+
+    async def connect(_token):
+        assert handle._inbox is not None and handle._inbox.started, (
+            "shutdown begins with a live runner"
+        )
+
     async def close():
         events.append(("close", handle._retired()))
 
@@ -384,16 +412,12 @@ async def test_release_failure_does_not_stop_observation(monkeypatch, outcome):
         elif outcome == "cancelled":
             raise asyncio.CancelledError
 
+    lease.acquire = acquire
     lease.release = release
-    monkeypatch.setattr(signed_gateway, "SignedWorker", Worker)
-    monkeypatch.setattr(bot, "start", AsyncMock())
+    monkeypatch.setattr(bot, "start", connect)
     monkeypatch.setattr(bot, "is_closed", lambda: True)
     monkeypatch.setattr(bot, "close", close)
     try:
-        handle.start(state=bot._signed_state)
-        assert handle._inbox is not None and handle._inbox.started, (
-            "shutdown begins with a live runner"
-        )
         if outcome in {"error", "cancelled"}:
             with pytest.raises(RuntimeError if outcome == "error" else asyncio.CancelledError):
                 await start_when_leased(bot, "token", stop=asyncio.Event(), started=asyncio.Event())
@@ -742,6 +766,98 @@ async def test_the_members_intent_swap_reaches_a_real_bots_intents() -> None:
 
     assert bot.intents.members is False, "the real bot no longer asks for the members intent"
     bot.connect.assert_awaited_once()
+
+
+async def test_production_intent_fallback_keeps_replacement_through_commit(
+    monkeypatch, worker_events
+):
+    from daimon.adapters.discord import __main__ as entry
+
+    lease = _fake_lease(worker_events)
+    lease.held = True
+    runtime = _runtime(lease)
+    handle = SignedGateway(WorkerConfig("", (), False, runtime.owner_key), clock=Clock())
+    handle.ownership_restored()
+    bot = make_bot(dataclasses.replace(runtime, signed_observer=handle))
+    bot._connection._intents.members = True
+    original = bot._connection._intents
+    session = MagicMock()
+    writing, written = asyncio.Event(), asyncio.Event()
+    committing, committed = asyncio.Event(), asyncio.Event()
+    observations = []
+
+    def observe():
+        observations.append(
+            (
+                bot._signed_replacement_intents,
+                bot._signed_state().members_intent,
+                bot.intents.members,
+                handle._retired(),
+                handle.stopped,
+            )
+        )
+
+    @asynccontextmanager
+    async def transaction():
+        observe()
+        yield session
+        observe()
+        committing.set()
+        await committed.wait()
+
+    async def clear(actual, *, platform):
+        assert actual is session and platform == "discord"
+        observe()
+        writing.set()
+        await written.wait()
+
+    async def unknown(actual, *, now):
+        assert actual is session and now.tzinfo is not None
+        observe()
+
+    async def reconnect():
+        observe()
+        worker_events.append("fallback")
+
+    monkeypatch.setattr(bot.runtime.sessionmaker, "begin", transaction)
+    monkeypatch.setattr(entry.members_store, "clear_platform_lists", clear)
+    monkeypatch.setattr(entry.audience_store, "mark_all_unknown", unknown)
+    monkeypatch.setattr(
+        bot, "start", AsyncMock(side_effect=discord.PrivilegedIntentsRequired(None))
+    )
+    monkeypatch.setattr(bot, "connect", reconnect)
+    handle.start(state=bot._signed_state)
+    task = asyncio.create_task(connect_gateway(bot, "token"))
+    try:
+        await asyncio.wait_for(writing.wait(), 5)
+        replacement = bot._signed_replacement_intents
+        assert replacement is not None, "the replacement is retained before clearing"
+        assert replacement is not original and not replacement.members
+        assert handle._retired() and not handle.stopped
+        assert handle._inbox is not None and not handle._inbox.stopped
+        written.set()
+        await asyncio.wait_for(committing.wait(), 5)
+        assert bot._signed_replacement_intents is replacement
+        assert bot._signed_state().members_intent is False
+        assert bot._connection._intents is original and bot.intents.members
+        assert handle.gateway_state is not None
+        assert not handle.gateway_state.connected and not handle.gateway_state.members_intent
+        assert all(
+            ref is replacement and not sampled and sdk and retired and not stopped
+            for ref, sampled, sdk, retired, stopped in observations
+        )
+        committed.set()
+        await asyncio.wait_for(task, 5)
+        assert bot._connection._intents is replacement
+        assert observations[-1] == (None, False, False, True, True)
+        assert worker_events == ["stop", "fallback"]
+    finally:
+        written.set()
+        committed.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        handle.stop()
 
 
 async def _acquired_at(executor: AsyncConnection, /):

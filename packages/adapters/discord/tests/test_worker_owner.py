@@ -402,6 +402,10 @@ async def test_runtime_tolerates_observer_construction_failure(
         assert engine.pool.checkedout() == 0, "the owner connection must not consume a turn slot"
         async with runtime.sessionmaker() as session:
             assert await owner_is_alive(session, runtime.owner_key)
+    if observer is not None:
+        assert observer._retired(), "runtime exit permanently retires the producer"
+        assert observer.stopped, "acknowledged owner unlock permits final stop"
+        assert observer._loop is None and observer._timer is None
 
 
 async def test_connection_loss_cannot_reclaim_live_pending_message(
