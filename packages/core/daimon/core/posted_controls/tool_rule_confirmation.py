@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import Awaitable, Callable, Coroutine
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import Any, Literal
 
 import structlog
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import Action, Place, Subject, authorize
 from daimon.core.confirmation import ConfirmationPrompt, ToolRuleCardReference
+from daimon.core.membership import Membership
+from daimon.core.native_admins import AdminCaller, load_live_subject
 from daimon.core.stores import agent_tool_rules
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -18,6 +23,38 @@ _log = structlog.get_logger(__name__)
 SaveResult = Literal["saved", "stale", "failed"]
 RuleScope = Literal["agent", "channel"]
 RuleReader = Callable[[str, AsyncSession | None], Awaitable[Subject]]
+MembershipReader = Callable[[str, AsyncSession], Awaitable[Membership]]
+
+
+def rule_reader(
+    factory: async_sessionmaker[AsyncSession] | None,
+    *,
+    tenant_id: uuid.UUID | None,
+    platform: str,
+    read_membership: MembershipReader,
+) -> RuleReader:
+    """The same uncached reader at claim and under the rule writer's lock."""
+
+    async def read(clicker: str, db: AsyncSession | None) -> Subject:
+        if factory is None or tenant_id is None or not clicker:
+            return Subject()
+        source = factory() if db is None else nullcontext(db)
+        async with source as session:
+            facts = await read_membership(clicker, session)
+            return await load_live_subject(
+                session,
+                tenant_id=tenant_id,
+                platform=platform,
+                caller=AdminCaller(
+                    platform_user_id=clicker,
+                    is_server_admin=facts.is_admin,
+                    role_ids=facts.role_ids,
+                ),
+                action=DelegatedAction.TOOL_RULES,
+                membership=facts,
+            )
+
+    return read
 
 
 async def save_and_present(

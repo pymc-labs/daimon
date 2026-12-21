@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
-from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC
 from typing import TYPE_CHECKING
@@ -37,7 +36,7 @@ from daimon.core.confirmation import (
     ConfirmationHook,
     ConfirmationPrompt,
 )
-from daimon.core.native_admins import load_live_subject
+from daimon.core.membership import Membership
 from daimon.core.outbound.opt_out import tag_opt_outs
 from daimon.core.posted_controls.confirmation import (
     NOT_YOURS_MESSAGE,
@@ -61,6 +60,7 @@ from daimon.core.posted_controls.tool_rule_confirmation import (
     RuleReader,
     SaveResult,
     allowed_rule_scope,
+    rule_reader,
     save_always_allow,
     save_and_present,
     snapshot_tool_rule,
@@ -307,26 +307,46 @@ class TeamsConfirmationCards:
 
         rule_factory = runtime.sessionmaker if runtime is not None else None
 
-        async def rule_subject(clicker: str, db: AsyncSession | None) -> Subject:
-            from daimon.adapters.teams.admin_caller import admin_caller
+        async def read_membership(clicker: str, db: AsyncSession) -> Membership:
+            from daimon.adapters.teams.deployment_admins import deployment_role
+            from daimon.adapters.teams.team_owners import team_member_lookup
+            from daimon.core.stores.domain import Role
+            from daimon.core.stores.teams_installations import list_teams_installations
+            from daimon.core.stores.tenants import get_tenant
 
             if runtime is None or tenant_id is None:
-                return Subject()
-            if db is None:
-                await _is_admin_now(runtime, clicker)
-            caller = await admin_caller(
-                runtime,
-                user_id=clicker,
+                return Membership()
+            settings = runtime.settings.teams
+            tenant = await get_tenant(db, tenant_id)
+            if settings is None or tenant is None or tenant.external_id != settings.tenant_id:
+                return Membership()
+            role = await deployment_role(
+                settings, admin_team_owners(runtime, fresh=True), user_id=clicker
             )
-            source = runtime.sessionmaker() if db is None else nullcontext(db)
-            async with source as session:
-                return await load_live_subject(
-                    session,
-                    tenant_id=tenant_id,
-                    platform="teams",
-                    caller=caller,
-                    action=DelegatedAction.TOOL_RULES,
-                )
+            if role is Role.ADMIN:
+                return Membership(is_member=True, is_admin=True)
+            members = team_member_lookup(runtime, fresh=True)
+            if members is None:
+                return Membership()
+            groups = (
+                [team_group_id]
+                if team_group_id is not None
+                else [
+                    installation.group_id
+                    for installation in await list_teams_installations(db, tenant_id=tenant_id)
+                ]
+            )
+            for group_id in groups:
+                if clicker in await members(group_id):
+                    return Membership(is_member=True)
+            return Membership(is_member=False)
+
+        rule_subject = rule_reader(
+            rule_factory,
+            tenant_id=tenant_id,
+            platform="teams",
+            read_membership=read_membership,
+        )
 
         async def _confirm(prompt: ConfirmationPrompt) -> ConfirmationAnswer | ApprovedConfirmation:
             if prompt.admin:

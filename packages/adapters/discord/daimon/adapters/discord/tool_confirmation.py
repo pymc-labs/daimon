@@ -26,7 +26,6 @@ from typing import TYPE_CHECKING
 import structlog
 from daimon.adapters.discord.card import card_view, notice_card
 from daimon.adapters.discord.origin import interaction_origin
-from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import Subject
 from daimon.core.confirmation import (
     ApprovedConfirmation,
@@ -35,7 +34,7 @@ from daimon.core.confirmation import (
     ConfirmationPrompt,
 )
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.native_admins import AdminCaller, load_live_subject
+from daimon.core.membership import Membership
 from daimon.core.outbound.opt_out import untag_opted_out
 from daimon.core.posted_controls.confirmation import (
     NO_LONGER_PENDING_MESSAGE,
@@ -62,6 +61,7 @@ from daimon.core.posted_controls.tool_rule_confirmation import (
     RuleReader,
     SaveResult,
     allowed_rule_scope,
+    rule_reader,
     save_always_allow,
     save_and_present,
     snapshot_tool_rule,
@@ -597,29 +597,26 @@ def discord_confirmation_hook(
             intake_id=prompt.lead_intake_id,
         )
 
-    async def rule_subject(clicker: str, db: AsyncSession | None) -> Subject:
-        from daimon.adapters.discord.bot import requester_role
-        from daimon.core.stores.domain import Role
+    async def read_membership(clicker: str, db: AsyncSession) -> Membership:
+        from daimon.adapters.discord.bot import requester_membership
+        from daimon.core.stores.tenants import get_tenant
 
-        if rule_factory is None or tenant_id is None:
-            return Subject()
+        if tenant_id is None:
+            return Membership()
         guild = await role_guild(db)
         if guild is None:
-            return Subject()
-        role, roles = await requester_role(guild, clicker)
-        source = rule_factory() if db is None else nullcontext(db)
-        async with source as session:
-            return await load_live_subject(
-                session,
-                tenant_id=tenant_id,
-                platform="discord",
-                caller=AdminCaller(
-                    platform_user_id=clicker,
-                    is_server_admin=role is Role.ADMIN,
-                    role_ids=tuple(roles),
-                ),
-                action=DelegatedAction.TOOL_RULES,
-            )
+            return Membership()
+        tenant = await get_tenant(db, tenant_id)
+        if tenant is None or tenant.external_id != str(guild.id):
+            return Membership()
+        return await requester_membership(guild, clicker)
+
+    rule_subject = rule_reader(
+        rule_factory,
+        tenant_id=tenant_id,
+        platform="discord",
+        read_membership=read_membership,
+    )
 
     async def _qa_auto_approve(
         view: _ConfirmationView, prompt: ConfirmationPrompt

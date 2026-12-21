@@ -7,6 +7,8 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from typing import Literal
 
 from daimon.core.config import WebModuleKey
+from daimon.core.membership import Membership
+from daimon.core.native_admins import CurrentAuthority, current_authority
 from daimon.core.stores import accounts as accounts_store
 from daimon.core.stores import web_people as people_store
 from daimon.core.stores import web_roles as roles_store
@@ -161,26 +163,49 @@ _MODULE_ORDER: tuple[WebModuleKey, ...] = (
 )
 
 
+def web_authority(
+    *,
+    platform_admin: bool,
+    standing: ChatStandingRow | None = None,
+    chat_admin: bool = False,
+    workspace_grant: WebRoleGrant | None = None,
+) -> CurrentAuthority:
+    """Use the existing Web admission evidence, including a Web-only account.
+
+    An unsynced list retains sign-in evidence. A completed sync can withdraw it.
+    Only a listed member supplies a new chat administrator signal.
+    """
+    admitted = standing is None or standing.admitted
+    listed_admin = standing is not None and standing.member and standing.is_admin
+    return current_authority(
+        membership=Membership(
+            is_member=admitted,
+            is_admin=platform_admin or chat_admin or listed_admin,
+        ),
+        granted=workspace_grant in ("owner", "admin"),
+    )
+
+
 def role_for(
     *,
     kind: WebPersonKind,
     workspace_grant: WebRoleGrant | None,
     platform_admin: bool,
     chat_admin: bool = False,
+    standing: ChatStandingRow | None = None,
 ) -> Role:
-    """The highest role the person holds. A visitor never rises above visitor.
-
-    A visitor reaches only the agents they were invited to, so no grant or platform admin
-    lifts them: promoting one is an admin turning them into a member.
-    `chat_admin` is an admin of the chat workspace itself, as its member list says.
-    """
+    """The highest currently usable role, with the visitor ceiling applied first."""
     if kind == "visitor":
         return "visitor"
-    if workspace_grant == "owner":
-        return "owner"
-    if workspace_grant == "admin" or platform_admin or chat_admin:
-        return "admin"
-    return "member"
+    authority = web_authority(
+        platform_admin=platform_admin,
+        standing=standing,
+        chat_admin=chat_admin,
+        workspace_grant=workspace_grant,
+    )
+    if not authority.effective_admin:
+        return "member"
+    return "owner" if workspace_grant == "owner" else "admin"
 
 
 def is_admin(role: Role) -> bool:
@@ -268,22 +293,36 @@ async def roles_of(
                 kind=person.kind,
                 workspace_grant=grants.get(person.account_id),
                 platform_admin=accounts.get(person.account_id) == AccountRole.ADMIN,
-                chat_admin=(standing := standings.get(person.id)) is not None
-                and standing.admitted
-                and standing.is_admin,
+                standing=standings.get(person.id),
             )
     return roles
 
 
+async def account_server_authority(
+    session: AsyncSession, *, tenant_id: uuid.UUID, account_id: uuid.UUID
+) -> tuple[bool, str | None]:
+    """The account's own platform authority and its bound chat identity."""
+    account = await accounts_store.get_account(session, account_id)
+    if account is None or account.tenant_id != tenant_id:
+        return False, None
+    key = (tenant_id, account_id)
+    standing = (await members_store.list_chat_standings(session, people={key})).get(key)
+    authority = web_authority(
+        platform_admin=account.role is AccountRole.ADMIN,
+        standing=standing,
+    )
+    user_id = standing.platform_user_id if standing is not None else None
+    return authority.platform_admin, user_id
+
+
 async def server_admin(session: AsyncSession, person: WebPersonRow) -> bool:
-    """Whether the person is a platform admin or an admin of the chat workspace itself, as
-    chat's own admin check is; a workspace grant alone is not enough."""
-    if (await accounts_store.list_roles(session, {person.account_id})).get(
-        person.account_id
-    ) == AccountRole.ADMIN:
-        return True
-    standing = (await chat_standings(session, [person])).get(person.id)
-    return standing is not None and standing.admitted and standing.is_admin
+    """Platform authority excludes workspace grants and visitors."""
+    if person.kind == "visitor" or person.status == "suspended":
+        return False
+    admin, _ = await account_server_authority(
+        session, tenant_id=person.tenant_id, account_id=person.account_id
+    )
+    return admin
 
 
 async def role_of(session: AsyncSession, person: WebPersonRow) -> Role:

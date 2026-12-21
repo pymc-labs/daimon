@@ -39,8 +39,7 @@ from daimon.core.skill_listing import library_rows, reads_catalog
 from daimon.core.skill_sync.orchestrator import SyncReport, sync_agent_skills
 from daimon.core.skill_sync.resync_lock import hold_resync_locks
 from daimon.core.specs import SkillRepo
-from daimon.core.stores.accounts import get_account_with_tenant
-from daimon.core.stores.domain import GitHubPushResyncRow, Role, UserSkillRow
+from daimon.core.stores.domain import GitHubPushResyncRow, UserSkillRow
 from daimon.core.stores.github_access import (
     AgentRepo,
     InstallationLimitError,
@@ -64,6 +63,7 @@ from daimon.core.stores.neutral_catalog import version_created_at
 from daimon.core.stores.security_audit import append_event
 from daimon.core.stores.user_skills import list_user_skills_for_agent_name
 from daimon.core.stores.web_people import get_people_for_accounts
+from daimon.core.web_roles_rules import account_server_authority
 from mux.errors import MuxError
 from pydantic import BaseModel, ConfigDict, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -468,13 +468,11 @@ async def github_authority(
     """
     if not target.sees_setup:
         return GitHubAuthority(manage=False, connect=False)
-    identity = await get_account_with_tenant(session, account_id=actor.account_id)
-    if identity is not None and identity.tenant_id != actor.tenant_id:
-        identity = None
-    user_id = identity.platform_user_id if identity is not None else None
+    admin, user_id = await account_server_authority(
+        session, tenant_id=actor.tenant_id, account_id=actor.account_id
+    )
     if target.owned and target.agent.metadata.get(MA_METADATA_KEY_MANAGED) != "true":
         return GitHubAuthority(manage=True, connect=True, platform_user_id=user_id)
-    admin = identity is not None and identity.role is Role.ADMIN
     return GitHubAuthority(
         manage=admin, connect=admin and user_id is not None, platform_user_id=user_id
     )

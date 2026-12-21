@@ -15,7 +15,6 @@ import asyncio
 import html
 import uuid
 from collections.abc import Awaitable, Callable
-from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
@@ -25,7 +24,6 @@ from daimon.adapters.slack.agent_post import post_as_agent
 from daimon.adapters.slack.blockkit import notice_attachments, notice_fields
 from daimon.adapters.slack.external_access import host_only_notice
 from daimon.adapters.slack.gating import is_external_interactive
-from daimon.core.admin_actions import DelegatedAction
 from daimon.core.agent_identity import AgentIdentity
 from daimon.core.authz import Subject, origin_ids
 from daimon.core.confirmation import (
@@ -34,7 +32,7 @@ from daimon.core.confirmation import (
     ConfirmationHook,
     ConfirmationPrompt,
 )
-from daimon.core.native_admins import load_live_subject
+from daimon.core.membership import Membership
 from daimon.core.outbound.opt_out import untag_opted_out
 from daimon.core.posted_controls.confirmation import (
     CONFIRMATION_CUSTOM_ID_PREFIX,
@@ -64,6 +62,7 @@ from daimon.core.posted_controls.tool_rule_confirmation import (
     RuleReader,
     SaveResult,
     allowed_rule_scope,
+    rule_reader,
     save_always_allow,
     save_and_present,
     snapshot_tool_rule,
@@ -203,21 +202,29 @@ class SlackConfirmationCards:
 
         rule_factory = runtime.sessionmaker if runtime is not None else None
 
-        async def rule_subject(clicker: str, db: AsyncSession | None) -> Subject:
-            from daimon.adapters.slack.admin_caller import admin_caller
+        async def read_membership(clicker: str, db: AsyncSession) -> Membership:
+            from daimon.adapters.slack.admin import resolve_requester
+            from daimon.core.stores.tenants import get_tenant
 
-            if runtime is None or tenant_id is None:
-                return Subject()
-            caller = await admin_caller(client, user_id=clicker)
-            source = runtime.sessionmaker() if db is None else nullcontext(db)
-            async with source as session:
-                return await load_live_subject(
-                    session,
-                    tenant_id=tenant_id,
-                    platform="slack",
-                    caller=caller,
-                    action=DelegatedAction.TOOL_RULES,
-                )
+            if tenant_id is None or not team_id:
+                return Membership()
+            tenant = await get_tenant(db, tenant_id)
+            if tenant is None or tenant.external_id != team_id:
+                return Membership()
+            requester = await resolve_requester(client, user_id=clicker, host_team_id=team_id)
+            if requester is None:
+                return Membership()
+            return Membership(
+                is_member=requester.is_host_member,
+                is_admin=requester.is_admin,
+            )
+
+        rule_subject = rule_reader(
+            rule_factory,
+            tenant_id=tenant_id,
+            platform="slack",
+            read_membership=read_membership,
+        )
 
         async def _confirm(prompt: ConfirmationPrompt) -> ConfirmationAnswer | ApprovedConfirmation:
             if prompt.admin:
