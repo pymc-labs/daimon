@@ -33,7 +33,7 @@ from daimon.testing.factories import (
     make_tenant,
     make_web_person,
 )
-from sqlalchemy import select, text, update
+from sqlalchemy import event, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -750,8 +750,19 @@ async def test_retention_rechecks_the_candidate_generation(
                 await writer.execute(update(Tenant).where(Tenant.id == tenant.id).values(**updates))
         return picked
 
+    start_writes = []
+
+    def observe_write(conn, cursor, statement, params, context, executemany):
+        if statement.startswith(("INSERT ", "UPDATE ", "DELETE ")):
+            start_writes.append(statement)
+
     async def observe_start(session, **kwargs):
-        started = await real_begin(session, **kwargs)
+        connection = (await session.connection()).sync_connection
+        event.listen(connection, "before_cursor_execute", observe_write)
+        try:
+            started = await real_begin(session, **kwargs)
+        finally:
+            event.remove(connection, "before_cursor_execute", observe_write)
         if isinstance(started, store.RetirementStart):
             starts.append(started.archived_at)
         return started
@@ -783,6 +794,9 @@ async def test_retention_rechecks_the_candidate_generation(
         await sweep(sm, settings, now=NOW)
     assert len(observed) == (0 if change == "null_archive" else 1)
     should_retire = change in ("legacy_rearchive_due", "matched_completion")
+    if not should_retire:
+        assert start_writes == [], "an altered or ineligible candidate permits no start write"
+        assert starts == [], "an altered or ineligible candidate cannot start retirement"
     assert [item["count"] for item in logs if item["event"] == "tenants.retired"] == (
         [1] if should_retire else []
     )

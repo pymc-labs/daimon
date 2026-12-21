@@ -1382,7 +1382,10 @@ async def test_retirement_validates_existing_work_without_current_doors(
     ],
 )
 async def test_lifecycle_timestamp_writers_preserve_the_pair(
-    db_clean: None, db_committing_engine: AsyncEngine, operation: str
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
 ) -> None:
     from daimon.core.stores import teams_installations
 
@@ -1465,7 +1468,26 @@ async def test_lifecycle_timestamp_writers_preserve_the_pair(
                 writer, tenant_id=tenant_id, team_id="item-1"
             ) is (operation == "teams_last")
     else:
+        real_finish = store.finish_retirement
+        written = []
+
+        async def observe_finish(session, **kwargs):
+            finished = await real_finish(session, **kwargs)
+            pair = (
+                await session.execute(
+                    select(Tenant.archived_at, Tenant.retired_at).where(Tenant.id == tenant_id)
+                )
+            ).one()
+            written.append(pair)
+            assert pair.archived_at == future
+            assert pair.retired_at is not None and pair.retired_at >= future, (
+                "the finish write respects the archive before completion validation"
+            )
+            return finished
+
+        monkeypatch.setattr(store, "finish_retirement", observe_finish)
         assert await tenant_retirement.retire(sm, tenant_id=tenant_id, doors=())
+        assert len(written) == 1
     async with sm() as observer:
         pair = (
             await observer.execute(
@@ -1473,7 +1495,9 @@ async def test_lifecycle_timestamp_writers_preserve_the_pair(
             )
         ).one()
         if operation == "future_archive_finish":
-            assert pair.archived_at == future and pair.retired_at >= future, (
+            assert pair == written[0], "the observed finish pair commits unchanged"
+            assert pair.archived_at == future
+            assert pair.retired_at is not None and pair.retired_at >= future, (
                 "a future archive is a valid completion bound"
             )
         elif operation.startswith("clear_") or operation == "provision_live":
@@ -1487,6 +1511,7 @@ async def test_lifecycle_timestamp_writers_preserve_the_pair(
                 "a status archive clears stale completion"
             )
         elif operation == "provision_completed":
+            assert pair.archived_at is not None, "reinstall retains a restarted archive"
             assert pair.archived_at > clock and pair.retired_at is None, (
                 "reinstall starts a distinct incomplete archive"
             )
@@ -2159,6 +2184,223 @@ async def test_retirement_of_an_already_retired_tenant_does_not_requeue(
         )
 
 
+@pytest.mark.parametrize("state", ["live", "at_cutoff", "completed"])
+async def test_locked_start_rechecks_eligibility(db_clean, db_committing_engine, state):
+    sm = _erasure_sessions(db_committing_engine)
+    cutoff = datetime(2026, 1, 2, tzinfo=UTC)
+    old = cutoff - timedelta(days=1)
+    async with sm.begin() as writer:
+        row = await make_tenant(writer, workspace_id="1")
+        await make_account(writer, id=uuid.UUID(int=1), tenant=row)
+        await writer.execute(
+            update(Tenant)
+            .where(Tenant.id == row.id)
+            .values(
+                archived_at={"live": None, "at_cutoff": cutoff, "completed": old}[state],
+                retired_at=old if state == "completed" else None,
+            )
+        )
+        target = await tenants.read_tenant_target(writer, tenant_id=row.id)
+    assert target is not None
+    async with sm.begin() as caller:
+        result = await store.begin_retirement(
+            caller,
+            tenant_id=row.id,
+            doors=(make_erasure_receiver(),),
+            archived_before=cutoff,
+            expected=target,
+        )
+        assert result is None, "the locked start independently enforces the retirement cutoff"
+    async with sm() as observer:
+        assert await tenants.read_tenant_target(observer, tenant_id=row.id) == target
+        assert await observer.get(Account, uuid.UUID(int=1)) is not None
+        assert await observer.get(TenantRetirement, row.id) is None
+        assert tuple(await observer.scalars(select(ErasureWork.request_id))) == ()
+
+
+@pytest.mark.parametrize(
+    "change", ["principal", "missing_parent", "moved_home", "late_batch_link", "after_web"]
+)
+async def test_locked_relationship_comparisons(db_clean, db_committing_engine, monkeypatch, change):
+    from dataclasses import replace
+
+    from daimon.core.stores import erasure_capture, tenant_erasure
+
+    sm = _erasure_sessions(db_committing_engine)
+    account_id = uuid.UUID(int=1)
+    async with sm.begin() as writer:
+        target = await make_tenant(writer, workspace_id="1")
+        foreign = await make_tenant(writer, workspace_id="2")
+    async with sm.begin() as writer:
+        start = await store.begin_retirement(writer, tenant_id=target.id, doors=())
+    assert isinstance(start, store.RetirementStart)
+    async with sm.begin() as writer:
+        account = await make_account(writer, id=account_id, tenant=target)
+        if change == "principal":
+            principal = await make_platform_principal(
+                writer,
+                tenant=target,
+                account=account,
+                platform=target.platform,
+                external_id="user-1",
+            )
+
+    real_principals = tenant_erasure._lock_principals
+    real_accounts = tenant_erasure.lock_capture_accounts
+    real_web = tenant_erasure.lock_erasure_web_rows
+    real_direct_web = erasure_capture.lock_tenant_erasure_web_rows
+    real_discover = tenant_erasure.discover_tenant_capture
+    trace = []
+
+    async def principals(session, **kwargs):
+        trace.append("principals")
+        if change != "after_web":
+            pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            async with sm.begin() as writer:
+                assert await writer.scalar(text("SELECT pg_backend_pid()")) != pid
+                if change == "principal":
+                    await writer.execute(
+                        delete(PlatformPrincipal).where(PlatformPrincipal.id == principal.id)
+                    )
+                elif change == "missing_parent":
+                    await writer.execute(delete(Account).where(Account.id == account_id))
+                elif change == "moved_home":
+                    await writer.execute(
+                        update(Account).where(Account.id == account_id).values(tenant_id=foreign.id)
+                    )
+                else:
+                    await make_platform_principal(
+                        writer,
+                        tenant=foreign,
+                        account=account,
+                        platform=foreign.platform,
+                        external_id="user-2",
+                    )
+        await real_principals(session, **kwargs)
+
+    async def accounts(session, **kwargs):
+        trace.append("accounts")
+        return await real_accounts(session, **kwargs)
+
+    async def web(session, **kwargs):
+        trace.append("web")
+        return await real_web(session, **kwargs)
+
+    async def direct_web(session, **kwargs):
+        result = await real_direct_web(session, **kwargs)
+        trace.append("direct web")
+        return result
+
+    async def discover(session, **kwargs):
+        found = await real_discover(session, **kwargs)
+        if "direct web" in trace:
+            trace.append("post-web projection")
+            return replace(found, home_accounts=frozenset())
+        return found
+
+    async def unexpected_preservation(session, **kwargs):
+        pytest.fail("changed relationships must restart before preservation")
+
+    monkeypatch.setattr(tenant_erasure, "_lock_principals", principals)
+    monkeypatch.setattr(tenant_erasure, "lock_capture_accounts", accounts)
+    monkeypatch.setattr(tenant_erasure, "lock_erasure_web_rows", web)
+    monkeypatch.setattr(erasure_capture, "lock_tenant_erasure_web_rows", direct_web)
+    monkeypatch.setattr(tenant_erasure, "discover_tenant_capture", discover)
+    monkeypatch.setattr(tenant_erasure, "preserve_tenant_receivers", unexpected_preservation)
+    with pytest.raises(erasure.ErasureMembershipChanged):
+        async with sm.begin() as caller:
+            if change == "after_web":
+                await tenants.delete_tenant(caller, tenant_id=target.id, doors=())
+            else:
+                await store.purge_batch(
+                    caller, start=start, table=Account.__table__, limit=2, doors=()
+                )
+    assert (
+        trace
+        == {
+            "principal": ["principals"],
+            "missing_parent": ["principals", "accounts"],
+            "moved_home": ["principals", "accounts"],
+            "late_batch_link": ["principals", "accounts", "web"],
+            "after_web": ["principals", "accounts", "direct web", "post-web projection"],
+        }[change]
+    ), "the first applicable relationship comparison owns the refusal"
+    async with sm() as observer:
+        assert await get_tenant(observer, target.id) is not None
+        assert tuple(await observer.scalars(select(ErasureWork.request_id))) == ()
+        current = await observer.get(Account, account_id)
+        if change == "missing_parent":
+            assert current is None
+        else:
+            assert current is not None
+            assert current.tenant_id == (foreign.id if change == "moved_home" else target.id)
+        if change == "late_batch_link":
+            assert await observer.scalar(select(PlatformPrincipal.tenant_id)) == foreign.id
+        elif change == "principal":
+            assert await observer.get(PlatformPrincipal, principal.id) is None
+
+
+@pytest.mark.parametrize("field", ["created_at", "archived_at", "retired_at"])
+async def test_provider_reads_require_the_expected_retirement(
+    db_clean, db_committing_engine, field
+):
+    sm = _erasure_sessions(db_committing_engine)
+    archive = datetime(2026, 1, 1, tzinfo=UTC)
+    completion = archive + timedelta(days=1)
+    async with sm.begin() as writer:
+        row = await make_tenant(writer, workspace_id="1")
+        await writer.execute(
+            update(Tenant)
+            .where(Tenant.id == row.id)
+            .values(archived_at=archive, retired_at=completion)
+        )
+        writer.add(
+            TenantRetirement(tenant_id=row.id, pending={"sessions": ["item-1"]}, created_at=archive)
+        )
+        target = await tenants.read_tenant_target(writer, tenant_id=row.id)
+    assert target is not None
+    expected = tenant_retirement.Retirement(target, "discord:1", archive, completion)
+    async with sm.begin() as reader:
+        batch = await store.read_provider_batch(reader, tenant_id=row.id, expected=expected)
+        assert batch is not None
+        assert await store.provider_count(reader, expected=expected, batch=batch) == 1
+    changed = {
+        "created_at": target.created_at + timedelta(microseconds=1),
+        "archived_at": archive - timedelta(seconds=1),
+        "retired_at": completion + timedelta(seconds=1),
+    }
+    async with sm.begin() as writer:
+        await writer.execute(
+            update(Tenant).where(Tenant.id == row.id).values(**{field: changed[field]})
+        )
+    async with sm.begin() as reader:
+        assert await store.read_provider_batch(reader, tenant_id=row.id, expected=expected) is None
+        assert await store.provider_count(reader, expected=expected, batch=batch) is None
+        assert not await store.lock_item(
+            reader, tenant_id=row.id, kind="sessions", item="item-1", batch=batch
+        )
+        current = await store.read_provider_batch(reader, tenant_id=row.id)
+        assert current is not None and current.created_at == batch.created_at
+    delete_resource = AsyncMock()
+    assert not await tenant_retirement.clean_upstream(
+        sm,
+        tenant_id=row.id,
+        deleters=dict.fromkeys(store.PENDING_KINDS, delete_resource),
+        expected=expected,
+        batch=current,
+    )
+    delete_resource.assert_not_awaited()
+    async with sm() as observer:
+        queue = await observer.get(TenantRetirement, row.id)
+        assert queue is not None
+        assert (queue.pending, queue.failures, queue.tries, queue.next_attempt_at) == (
+            {"sessions": ["item-1"]},
+            0,
+            {},
+            None,
+        )
+
+
 @pytest.mark.parametrize("kind", ["home_only", "platform", "cli"])
 async def test_retirement_finish_revisits_an_identity_added_after_the_last_batch(
     db_clean: None,
@@ -2804,7 +3046,7 @@ async def test_tenant_capture_rejects_bad_persisted_workspace(
     engine = db_committing_engine.sync_engine
     event.listen(engine, "before_cursor_execute", observe_writes)
     try:
-        with pytest.raises(StoreError) as failure:
+        with pytest.raises((StoreError, DBAPIError)) as failure:
             async with sm.begin() as session:
                 if operation == "start":
                     await store.begin_retirement(session, tenant_id=target_id, doors=doors)
@@ -2828,6 +3070,9 @@ async def test_tenant_capture_rejects_bad_persisted_workspace(
                     await tenants.delete_tenant(session, tenant_id=target_id, doors=doors)
     finally:
         event.remove(engine, "before_cursor_execute", observe_writes)
+    assert isinstance(failure.value, StoreError), (
+        "invalid persisted workspace identity must refuse recording before database cleanup"
+    )
     assert str(failure.value) == (
         "Could not save connected-server deletion requests. The current step was rolled back."
     )
@@ -2889,13 +3134,21 @@ async def test_account_batch_revisits_a_late_local_principal(
         return_exceptions=True,
     )
     assert restarted, "the restricted account delete was not attempted before revisiting principals"
-    assert result is True, (
-        "the restarted traversal removes the verified local principal and account"
+    second_pass = steps[steps.index(Account.__table__) + 1 :]
+    assert second_pass and second_pass[0] is first, (
+        "the second traversal starts at the first purge table"
+    )
+    assert Account.__table__ in second_pass
+    assert PlatformPrincipal.__table__ in second_pass[: second_pass.index(Account.__table__)], (
+        "the second traversal revisits platform principals before accounts"
     )
     assert [index for index, table in enumerate(steps) if table is first] == [
         0,
         steps.index(Account.__table__) + 1,
     ]
+    assert result is True, (
+        "the restarted traversal removes the verified local principal and account"
+    )
     async with sm() as observer:
         assert await observer.get(Account, account_id) is None
         assert await observer.get(PlatformPrincipal, principal_ids[0]) is None
@@ -3734,7 +3987,41 @@ async def test_github_cleanup_serializes_the_last_links(
         if task.get_name() != "retiring-first" and not release.is_set():
             loser_pid = await session.scalar(text("SELECT pg_backend_pid()"))
             assert loser_pid != first_pid, "overlapping removals run on different connections"
-        locked = await original_lock(session, **kwargs)
+        if operation == "two_starts" and task.get_name() == "retiring-first":
+            real_scalars = session.scalars
+            statements = []
+            returned = []
+            connection = (await session.connection()).sync_connection
+
+            def observe_users(conn, cursor, statement, params, context, executemany):
+                if "FROM github_user_links" in statement and "FOR UPDATE" in statement:
+                    statements.append(" ".join(statement.split()))
+
+            async def ordered_users(statement, *args, **options):
+                rows = await real_scalars(statement, *args, **options)
+                if "FROM github_user_links" not in str(statement):
+                    return rows
+                ids = tuple(rows)
+                returned.append(ids)
+                assert ids == expected_users, (
+                    "the user locking query returns both users in ascending numeric order"
+                )
+                assert len(statements) == 1
+                assert (
+                    "ORDER BY github_user_links.github_user_id FOR UPDATE NOWAIT" in statements[0]
+                ), "the database orders the nonblocking user acquisition"
+                return ids
+
+            event.listen(connection, "before_cursor_execute", observe_users)
+            try:
+                with monkeypatch.context() as patch:
+                    patch.setattr(session, "scalars", ordered_users)
+                    locked = await original_lock(session, **kwargs)
+            finally:
+                event.remove(connection, "before_cursor_execute", observe_users)
+            assert returned == [expected_users]
+        else:
+            locked = await original_lock(session, **kwargs)
         acquisitions.append(locked)
         if task.get_name() == "retiring-first":
             first_pid = await session.scalar(text("SELECT pg_backend_pid()"))
@@ -3797,6 +4084,36 @@ async def test_github_cleanup_serializes_the_last_links(
             )
             == expected_users
         ), "the first removal leaves the second owner's credentials"
+    if operation == "two_starts":
+
+        async def check_pair_read(changed_read):
+            async with sm() as probe:
+                execute = probe.execute
+                reads = []
+
+                async def observe_pairs(statement, *args, **kwargs):
+                    sql = str(statement)
+                    if "FROM account_github_links" in sql:
+                        reads.append("FOR UPDATE" in sql)
+                        if len(reads) == changed_read:
+                            statement = statement.where(text("false"))
+                    return await execute(statement, *args, **kwargs)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(probe, "execute", observe_pairs)
+                    with pytest.raises(erasure.ErasureMembershipChanged):
+                        await original_lock(
+                            probe,
+                            tenant_id=second.id,
+                            account_ids=tuple(
+                                accounts[(second.id, user)] for user in expected_users
+                            ),
+                        )
+                assert reads == [False, True, False]
+                await probe.rollback()
+
+        await check_pair_read(2)
+        await check_pair_read(3)
     await run(second.id)
     assert acquisitions == [
         expected_users,
@@ -4173,10 +4490,10 @@ async def test_retirement_generation_is_checked_at_every_step(
     async with sm.begin() as writer:
         initial = await make_tenant(writer, workspace_id="1")
         await _archive(writer, initial.id, archived)
-    entered = asyncio.Event()
-    release = asyncio.Event()
-    check_pid = None
-    outcome = []
+    expected_rows = []
+    decisions = []
+    writes = []
+    watched = None
     real_batch = store.purge_batch
     real_finish = store.finish_retirement
     tables = {
@@ -4188,39 +4505,14 @@ async def test_retirement_generation_is_checked_at_every_step(
         "account": Account.__table__,
     }
 
-    async def hold(session):
-        nonlocal check_pid
+    def observe_sql(conn, cursor, statement, params, context, executemany):
+        if conn is watched and statement.startswith(("INSERT ", "UPDATE ", "DELETE ")):
+            writes.append(statement)
+
+    async def observe_step(session, operation, kwargs, expected):
+        nonlocal watched
+        assert not expected_rows, "the old traversal reaches this decision only once"
         check_pid = await session.scalar(text("SELECT pg_backend_pid()"))
-        entered.set()
-        await release.wait()
-
-    async def before_batch(session, **kwargs):
-        if kwargs["table"] is tables.get(where):
-            await hold(session)
-            stopped = await real_batch(session, **kwargs)
-            outcome.append(stopped)
-            return stopped
-        return await real_batch(session, **kwargs)
-
-    async def before_finish(session, **kwargs):
-        if where == "finish":
-            await hold(session)
-            stopped = await real_finish(session, **kwargs)
-            outcome.append(stopped)
-            return stopped
-        return await real_finish(session, **kwargs)
-
-    monkeypatch.setattr(store, "purge_batch", before_batch)
-    monkeypatch.setattr(store, "finish_retirement", before_finish)
-    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
-        retiring = tasks.create_task(
-            tenant_retirement.retire_with_result(
-                sm,
-                tenant_id=initial.id,
-                doors=(make_erasure_receiver(),),
-            )
-        )
-        await entered.wait()
         async with sm.begin() as writer:
             assert await writer.scalar(text("SELECT pg_backend_pid()")) != check_pid
             changes = {
@@ -4236,12 +4528,42 @@ async def test_retirement_generation_is_checked_at_every_step(
             )
             current = await get_tenant(writer, initial.id)
             assert current is not None
+            expected_rows.append(current)
             await make_account(writer, id=replacement_id, tenant=current)
-        release.set()
-    assert retiring.result() is None
-    assert outcome == ([False] if where == "finish" else [None]), (
-        "the first locked decision stops the old traversal"
-    )
+        watched = (await session.connection()).sync_connection
+        try:
+            stopped = await operation(session, **kwargs)
+        except tenant_retirement.RetirementNeedsPass as movement:
+            stopped = movement
+        decisions.append(stopped)
+        assert stopped is expected, "the first locked decision stops the old traversal"
+        assert writes == [], "a stopped operation submits no destructive statement"
+        return stopped
+
+    async def before_batch(session, **kwargs):
+        if kwargs["table"] is tables.get(where):
+            return await observe_step(session, real_batch, kwargs, None)
+        return await real_batch(session, **kwargs)
+
+    async def before_finish(session, **kwargs):
+        if where == "finish":
+            return await observe_step(session, real_finish, kwargs, False)
+        return await real_finish(session, **kwargs)
+
+    monkeypatch.setattr(store, "purge_batch", before_batch)
+    monkeypatch.setattr(store, "finish_retirement", before_finish)
+    engine = db_committing_engine.sync_engine
+    event.listen(engine, "before_cursor_execute", observe_sql)
+    try:
+        result = await tenant_retirement.retire_with_result(
+            sm, tenant_id=initial.id, doors=(make_erasure_receiver(),)
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", observe_sql)
+    assert result is None
+    assert len(decisions) == 1
+    assert writes == [], "the stopped transaction ends without a destructive statement"
+    [current] = expected_rows
     async with sm() as observer:
         assert await get_tenant(observer, initial.id) == current
         assert await observer.get(Account, replacement_id) is not None

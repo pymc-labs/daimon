@@ -1395,6 +1395,7 @@ def test_tenant_commands_explain_the_consequences_before_confirmation(
         "missing",
         "provider_window",
         "blocked_replacement",
+        "blocked_restore",
         "blocked_archive",
         "blocked_completion",
         "unchanged",
@@ -1481,7 +1482,11 @@ def test_reinstall_between_retirement_and_delete_preserves_new_tenant(
             )
         row = await get_tenant(writer, tenant_id)
         replacement_pairs.append(row)
-        if row is not None and change != "unchanged":
+        if change == "blocked_restore":
+            assert row is not None
+            assert (row.archived_at, row.retired_at) == (None, None)
+            assert not await tenant_erasure.has_local_identities(writer, tenant_id=tenant_id)
+        elif row is not None and change != "unchanged":
             account = await make_account(writer, id=replacement_id, tenant=row)
             if change in ("reinstall", "blocked_replacement", "provider_window"):
                 await make_web_person(writer, tenant=row, account=account)
@@ -1503,6 +1508,8 @@ def test_reinstall_between_retirement_and_delete_preserves_new_tenant(
         return await real_preserve(session, **kwargs)
 
     def observe_sql(conn, cursor, statement, params, context, executemany):
+        if conn is final_connection and locked_pairs and change == "blocked_restore":
+            final_mutations.append("SQL after the refreshed restore")
         if conn is final_connection and statement.startswith(("DELETE ", "UPDATE ", "INSERT ")):
             final_mutations.append(statement.split(None, 2)[1])
 
@@ -1515,9 +1522,14 @@ def test_reinstall_between_retirement_and_delete_preserves_new_tenant(
                 await writer.execute(
                     text("SELECT id FROM tenants WHERE id = :id FOR UPDATE"), {"id": tenant_id}
                 )
-                if change == "blocked_replacement":
+                if change in ("blocked_replacement", "blocked_restore"):
                     bound = async_sessionmaker(await writer.connection(), expire_on_commit=False)
-                    await reinstall(bound)
+                    if change == "blocked_replacement":
+                        await reinstall(bound)
+                    else:
+                        assert await set_provision_status(
+                            bound, tenant_id=tenant_id, clear_archive=True
+                        )
                 await replacement(writer, reviewed)
                 final_task = asyncio.create_task(final(*args, **kwargs))
                 try:
@@ -1615,8 +1627,20 @@ def test_reinstall_between_retirement_and_delete_preserves_new_tenant(
             else:
                 [replacement] = replacement_pairs
                 assert await get_tenant(session, tenant_id) == replacement
-                assert await accounts.account_exists(session, account_id=replacement_id)
-                assert await erasure_work.for_account(session, account_id=replacement_id) == ()
+                if change == "blocked_restore":
+                    assert (replacement.archived_at, replacement.retired_at) == (None, None)
+                    assert not await tenant_erasure.has_local_identities(
+                        session, tenant_id=tenant_id
+                    )
+                    assert (
+                        await tenants_mod.tenant_retirement_store.get_work(
+                            session, tenant_id=tenant_id
+                        )
+                        is None
+                    )
+                else:
+                    assert await accounts.account_exists(session, account_id=replacement_id)
+                    assert await erasure_work.for_account(session, account_id=replacement_id) == ()
             assert await erasure_work.pending_ids(session) == (request_id,)
 
     asyncio.run(observe())
@@ -1708,6 +1732,8 @@ def test_final_delete_rechecks_command_protections(reviewed_cli, monkeypatch, de
         "live_to_live",
         "balance",
         "counts",
+        "counts_no_cascade",
+        "blocked_creation",
         "missing",
         "identity",
         "creation",
@@ -1733,11 +1759,58 @@ def test_tenant_review_is_rechecked_under_lock(reviewed_cli, monkeypatch, change
                     ),
                     {"id": tenant_id},
                 )
+            elif change not in ("live_to_live", "missing", "settlement"):
+                await writer.execute(
+                    text(
+                        "UPDATE tenants SET archived_at = TIMESTAMPTZ '2026-01-01 00:00:00+00' "
+                        "WHERE id = :id"
+                    ),
+                    {"id": tenant_id},
+                )
 
     call = tenants_mod._retire_and_clean
     expected_rows = []
 
     async def change_since_review(*args, **kwargs):
+        if change == "blocked_creation":
+            from daimon.core.stores import tenant_erasure
+
+            real_lock = tenant_erasure.lock_lifecycle_tenant
+
+            async def block_start(session, **options):
+                if expected_rows:
+                    return await real_lock(session, **options)
+                reader_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+                async with sm.begin() as writer:
+                    writer_pid = await writer.scalar(text("SELECT pg_backend_pid()"))
+                    assert reader_pid != writer_pid
+                    await writer.execute(
+                        text(
+                            "UPDATE tenants SET created_at = created_at + interval '1 second' "
+                            "WHERE id = :id"
+                        ),
+                        {"id": tenant_id},
+                    )
+                    expected_rows.append(await get_tenant(writer, tenant_id))
+                    locking = asyncio.create_task(real_lock(session, **options))
+                    try:
+                        async with asyncio.timeout(4):
+                            for _ in range(80):
+                                blockers = await writer.scalar(
+                                    text("SELECT pg_blocking_pids(:pid)"), {"pid": reader_pid}
+                                )
+                                if writer_pid in blockers:
+                                    break
+                            else:
+                                pytest.fail("the reviewed start never blocked on the writer")
+                    except BaseException:
+                        locking.cancel()
+                        await asyncio.gather(locking, return_exceptions=True)
+                        raise
+                return await locking
+
+            monkeypatch.setattr(tenant_erasure, "lock_lifecycle_tenant", block_start)
+            return await call(*args, **kwargs)
         if change == "live_to_live":
             await set_provision_status(sm, tenant_id=tenant_id, archive=True)
             await set_provision_status(sm, tenant_id=tenant_id, clear_archive=True)
@@ -1751,7 +1824,7 @@ def test_tenant_review_is_rechecked_under_lock(reviewed_cli, monkeypatch, change
                         reason="manual",
                         idempotency_key="review-change",
                     )
-                elif change == "counts":
+                elif change in ("counts", "counts_no_cascade"):
                     await scoped_config_write.set_fields(
                         writer,
                         scope=TenantScopeRef(tenant_id=tenant_id),
@@ -1787,9 +1860,11 @@ def test_tenant_review_is_rechecked_under_lock(reviewed_cli, monkeypatch, change
 
     asyncio.run(seed())
     monkeypatch.setattr(tenants_mod, "_retire_and_clean", change_since_review)
-    arguments = {"counts": ["delete", "--cascade"], "force_creation": ["retire", "--force"]}.get(
-        change, ["retire"]
-    )
+    arguments = {
+        "counts": ["delete", "--cascade"],
+        "counts_no_cascade": ["delete"],
+        "force_creation": ["retire", "--force"],
+    }.get(change, ["retire"])
     command, *flags = arguments
     result = CliRunner().invoke(main_mod.app, ["tenants", command, "discord", "1", "--yes", *flags])
     output = " ".join(result.output.split())
@@ -1797,6 +1872,7 @@ def test_tenant_review_is_rechecked_under_lock(reviewed_cli, monkeypatch, change
     expected = {
         "missing": f"tenant {tenant_id} not found",
         "settlement": f"tenant {tenant_id} has usage waiting to settle",
+        "counts_no_cascade": "tenant has dependents (use --cascade to force):",
     }.get(change, "This tenant changed after you reviewed it. Check it before trying again.")
     assert f"✗ {expected}" in output
     assert "✓ retired" not in output and "✓ deleted" not in output

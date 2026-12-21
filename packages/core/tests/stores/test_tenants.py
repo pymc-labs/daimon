@@ -115,10 +115,13 @@ async def test_delete_tenant_removes_row_and_cascades(
         session.add(TenantConfig(tenant_id=home_id, agent_name="cascade-test"))
 
     async with sm.begin() as session:
-        assert (
-            await delete_tenant(session, tenant_id=home_id, doors=(make_erasure_receiver(),))
-            is None
-        )
+        try:
+            outcome = await delete_tenant(
+                session, tenant_id=home_id, doors=(make_erasure_receiver(),)
+            )
+        except StoreError as error:
+            outcome = error
+        assert outcome is None, "unrestricted direct deletion accepts a live tenant"
 
     async with sm() as session:
         assert await get_tenant(session, home_id) is None, (
@@ -1007,6 +1010,55 @@ async def test_tenant_cascade_locks_sessions_before_people(
         assert await observer.get(WebSession, membership_only.id) is not None
         assert await observer.get(WebSession, tenant_membership.id) is not None
         assert await observer.get(WebPerson, excluded.id) is not None
+
+
+@pytest.mark.parametrize("changed", ["retirement", "review", "counts", "invalid_pair"])
+async def test_guarded_delete_checks_each_input(db_clean, db_committing_engine, changed):
+    from dataclasses import replace
+
+    from daimon.core.stores import tenants
+    from daimon.core.stores.tenant_erasure import OperatorReview, Retirement
+
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    archive = datetime(2026, 1, 1, tzinfo=UTC)
+    completion = archive + timedelta(seconds=1)
+    if changed == "invalid_pair":
+        completion = archive - timedelta(seconds=1)
+    async with sm.begin() as writer:
+        row = await make_tenant(writer, workspace_id="1")
+        await writer.execute(
+            update(Tenant)
+            .where(Tenant.id == row.id)
+            .values(archived_at=archive, retired_at=completion)
+        )
+        target = await tenants.read_tenant_target(writer, tenant_id=row.id)
+        counts = await get_tenant_dependent_counts(writer, tenant_id=row.id)
+    assert target is not None
+    different = replace(target, created_at=target.created_at + timedelta(microseconds=1))
+    retirement = Retirement(
+        different if changed == "retirement" else target,
+        "discord:1",
+        archive,
+        completion,
+    )
+    review = OperatorReview(
+        different if changed == "review" else target,
+        Decimal(0),
+        None if changed == "counts" else counts,
+        True,
+        True,
+    )
+    with pytest.raises(StoreError) as failure:
+        async with sm.begin() as caller:
+            await tenants.delete_retired_tenant(
+                caller, retirement=retirement, review=review, doors=()
+            )
+    assert str(failure.value) == (
+        "The reviewed retirement no longer matches. This command did not delete the tenant."
+    )
+    async with sm() as observer:
+        assert await tenants.read_tenant_target(observer, tenant_id=row.id) == target
+        assert await erasure_work.pending_ids(observer) == ()
 
 
 async def test_direct_delete_refreshes_cached_lifecycle(
