@@ -778,8 +778,10 @@ def test_an_admin_card_without_details_posts_no_empty_section():
     assert all(texts), f"every section has text: {texts}"
 
 
+@pytest.mark.parametrize("mode", ["complete", "cancel", "construction-failure"])
 async def test_blocked_always_save_does_not_block_retirement(
     monkeypatch: pytest.MonkeyPatch,
+    mode: str,
 ) -> None:
     prompt = _prompt().model_copy(
         update={
@@ -798,25 +800,70 @@ async def test_blocked_always_save_does_not_block_retirement(
         "rule_subject",
         AsyncMock(return_value=Subject(is_admin=True, platform_user_id="U2")),
     )
-    entered = asyncio.Event()
-    release = asyncio.Event()
+    from daimon.core.posted_controls import tool_rule_confirmation as rules
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    registered, constructed, registrations_at_edit, completed_saves = [], [], [], []
+    save_task = None
+    real_edit = confirmation_module._card_update
+
+    def register(write):
+        task = rules.start_rule_save(write)
+        registered.append(task)
+        return task
+
+    def observe_edit(*args, **kwargs):
+        if args[1] == "approved":
+            constructed.append(kwargs)
+            registrations_at_edit.append(len(registered))
+            if mode == "construction-failure":
+                assert len(registered) == 1
+                raise RuntimeError("answer edit construction failed")
+        return real_edit(*args, **kwargs)
 
     async def blocked_save(*_args: object, **_kwargs: object) -> str:
+        nonlocal save_task
+        save_task = asyncio.current_task()
         entered.set()
         await release.wait()
+        completed_saves.append("saved")
         return "saved"
 
     monkeypatch.setattr(confirmation_module, "save_always_allow", blocked_save)
+    monkeypatch.setattr(confirmation_module, "start_rule_save", register, raising=False)
+    monkeypatch.setattr(confirmation_module, "_card_update", observe_edit)
     click = asyncio.create_task(cards.handle_click(_click(f"dcf:{token}:always", "U2")))
-    await entered.wait()
-    result = await asyncio.wait_for(waiting, 1)
-    assert isinstance(result, ApprovedConfirmation)
-    await asyncio.wait_for(result.retire_unsent(), 0.5)
-    assert not click.done()
-    release.set()
-    await click
-    assert await drain_card_edits(1) == 0
-    assert client.chat_update.await_args.kwargs["text"].startswith("Stopped")
+    ready = asyncio.create_task(entered.wait())
+    try:
+        await asyncio.wait({ready, click}, return_when=asyncio.FIRST_COMPLETED)
+        if mode == "construction-failure":
+            assert registrations_at_edit == [1]
+            assert posted.answered_edit_done.is_set()
+        assert entered.is_set()
+        assert save_task is not None
+        assert save_task is not click
+        assert registrations_at_edit == [1]
+        result = await waiting
+        assert isinstance(result, ApprovedConfirmation)
+        await result.retire_unsent()
+        assert not click.done()
+        if mode == "cancel":
+            click.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await click
+            assert not save_task.cancelled()
+        release.set()
+        assert await asyncio.shield(save_task) == "saved"
+        if mode != "cancel":
+            await click
+        assert len(completed_saves) == 1
+        assert await drain_card_edits(0) == 0
+        assert client.chat_update.await_args.kwargs["text"].startswith("Stopped")
+    finally:
+        release.set()
+        ready.cancel()
+        waiting.cancel()
+        await asyncio.gather(waiting, ready, click, *registered, return_exceptions=True)
 
 
 async def test_turn_cancel_after_always_settle_keeps_stopped_card(
@@ -843,11 +890,19 @@ async def test_turn_cancel_after_always_settle_keeps_stopped_card(
     release = asyncio.Event()
 
     async def blocked_save(*_args: object, **_kwargs: object) -> str:
-        waiting.cancel()
         entered.set()
         await release.wait()
         return "saved"
 
+    claim = cards._controls.claim_admin
+
+    def claim_and_cancel(*args):
+        refusal = claim(*args)
+        if refusal is None:
+            waiting.cancel()
+        return refusal
+
+    monkeypatch.setattr(cards._controls, "claim_admin", claim_and_cancel)
     monkeypatch.setattr(confirmation_module, "save_always_allow", blocked_save)
     click = asyncio.create_task(cards.handle_click(_click(f"dcf:{token}:always", "U2")))
     await entered.wait()
@@ -994,3 +1049,58 @@ async def test_always_click_carries_the_clicks_own_channel_as_its_origin(
         place=Place(),
     )
     assert bool(decision) is inside, decision.reason
+
+
+async def test_runtime_drains_rule_saves_before_disposal(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from daimon.adapters.slack import runtime
+    from daimon.core.scope import DeploymentDefault
+    from daimon.core.turn import lifecycle
+    from daimon.testing.turn_fakes import deps_for
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def shutdown(budget):
+        calls.append(("drain", budget))
+        entered.set()
+        await release.wait()
+
+    async def dispose():
+        calls.append(("dispose",))
+
+    settings = MagicMock()
+    settings.crypto.keys = ()
+    settings.anthropic.skills_requests_per_minute = 10
+    monkeypatch.setattr(runtime, "open_slack_http_session", nullcontext)
+    monkeypatch.setattr(
+        runtime, "build_engine", lambda *_args, **_kw: SimpleNamespace(dispose=dispose)
+    )
+    monkeypatch.setattr(runtime, "build_session_factory", lambda *_args, **_kw: None)
+    monkeypatch.setattr(runtime, "build_turn_deps", lambda *_args, **_kw: deps_for())
+    monkeypatch.setattr(runtime, "parse_deployment_default", lambda _root: DeploymentDefault())
+    monkeypatch.setattr(runtime, "load_billing_config", lambda: None)
+    monkeypatch.setattr(runtime, "AsyncAnthropic", lambda **_kw: nullcontext())
+    monkeypatch.setattr(runtime, "open_legacy_client", lambda _settings: nullcontext())
+    monkeypatch.setattr(runtime, "shutdown_rule_saves", shutdown, raising=False)
+
+    context = runtime.build_runtime(settings)
+    await context.__aenter__()
+    exiting = asyncio.create_task(context.__aexit__(None, None, None))
+    barrier = asyncio.create_task(entered.wait())
+    try:
+        done, _ = await asyncio.wait({exiting, barrier}, return_when=asyncio.FIRST_COMPLETED)
+        if exiting in done:
+            await exiting
+        assert barrier in done
+        assert calls == [("drain", lifecycle.CLEANUP_BUDGET_S)]
+        release.set()
+        await exiting
+        assert calls == [("drain", lifecycle.CLEANUP_BUDGET_S)] + [("dispose",)] * 1
+    finally:
+        release.set()
+        barrier.cancel()
+        await asyncio.gather(barrier, exiting, return_exceptions=True)

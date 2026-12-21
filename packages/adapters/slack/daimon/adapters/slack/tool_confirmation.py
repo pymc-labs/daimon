@@ -63,6 +63,7 @@ from daimon.core.posted_controls.tool_rule_confirmation import (
     allowed_rule_scope,
     save_always_allow,
     snapshot_tool_rule,
+    start_rule_save,
 )
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
@@ -393,21 +394,28 @@ class SlackConfirmationCards:
         if refusal := self._controls.claim_admin(token):
             await _ephemeral(posted, clicker, refusal)
             return
-        queue_card_edit(
-            _card_update(posted, "approved", answered_by=clicker, how="once"),
-            card_key=("slack", posted.channel, posted.ts),
-            failure_errors=(SlackApiError,),
-            failed_event="slack.tool_confirmation.edit_failed",
-        )
-        posted.answered_edit_done.set()
-        try:
-            result = await save_always_allow(
+        save = start_rule_save(
+            save_always_allow(
                 posted.rule_factory,
                 reference=reference,
                 scope=scope,
                 subject=subject,
                 clicker=clicker,
             )
+        )
+        try:
+            queue_card_edit(
+                _card_update(posted, "approved", answered_by=clicker, how="once"),
+                card_key=("slack", posted.channel, posted.ts),
+                failure_errors=(SlackApiError,),
+                failed_event="slack.tool_confirmation.edit_failed",
+            )
+        except Exception:
+            log.warning("slack.tool_confirmation.edit_failed", exc_info=True)
+        finally:
+            posted.answered_edit_done.set()
+        try:
+            result = await asyncio.shield(save)
         except Exception:
             result = "failed"
         if result == "saved" and not posted.retired.is_set():

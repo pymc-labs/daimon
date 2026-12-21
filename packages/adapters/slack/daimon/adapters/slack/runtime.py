@@ -27,11 +27,13 @@ from daimon.core.mcp_oauth import McpTokenProbe, probe_bearer_token
 from daimon.core.native_admins import GroupMembersCache
 from daimon.core.ops_events import drain_ops_events
 from daimon.core.output_delivery import NoticedFiles
+from daimon.core.posted_controls.tool_rule_confirmation import shutdown_rule_saves
 from daimon.core.scope import DeploymentDefault
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.slack_mrkdwn import escape_mrkdwn
 from daimon.core.turn.deps import TurnDeps, build_turn_deps
 from daimon.core.turn.errors import AdmissionDenialReason, BackendRefusalCause
+from daimon.core.turn.lifecycle import CLEANUP_BUDGET_S
 from daimon.core.turn.notices import RefusalNouns, admission_refusal_text
 from daimon.core.turn.outcomes import drain_outcomes
 from daimon.core.turn_origin import ResponderAccount
@@ -245,4 +247,5 @@ async def build_runtime(settings: Settings) -> AsyncIterator[SlackRuntime]:
             await drain_outcomes()
             await drain_ops_events()
             await drain_budget_notices()
+            await shutdown_rule_saves(CLEANUP_BUDGET_S)
             await engine.dispose()

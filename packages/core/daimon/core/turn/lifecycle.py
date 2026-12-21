@@ -86,6 +86,9 @@ from daimon.core.turn.state import TurnState
 ReconnectReason = Literal["connection_dropped", "clean_close", "read_timeout"]
 InterruptSource = Literal["sigint", "cancel_event"]
 
+#: Maximum wait for one independently retained cleanup step.
+CLEANUP_BUDGET_S: float = 3.0
+
 
 class TurnLifecycle(Protocol):
     async def on_render(self, state: TurnState) -> None: ...

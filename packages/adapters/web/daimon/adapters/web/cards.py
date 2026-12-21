@@ -6,6 +6,7 @@ Cards wait in this process, like the turns they belong to: a restart ends both.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ from daimon.core.posted_controls.tool_rule_confirmation import (
     allowed_rule_scope,
     save_always_allow,
     snapshot_tool_rule,
+    start_rule_save,
 )
 from daimon.core.stores import web_chat as chat_store
 from daimon.core.stores.domain import WebApprovalCard, WebMessageRow
@@ -118,18 +120,24 @@ class WebCards:
         answer: ConfirmationAnswer = "denied" if choice == "deny" else "approved"
         if refusal := self._controls.claim(card_id, clicker, answer):
             return refusal
+        reference = posted.prompt.tool_rule
+        save = None
+        if choice == "always" and reference is not None and posted.rule_scope is not None:
+            save = start_rule_save(
+                save_always_allow(
+                    self._sessionmaker,
+                    reference=reference,
+                    scope=posted.rule_scope,
+                    subject=posted.subject,
+                    clicker=clicker,
+                )
+            )
+
         state: Literal["approved", "always", "denied"] = (
             "denied" if choice == "deny" else "approved"
         )
-        reference = posted.prompt.tool_rule
-        if choice == "always" and reference is not None and posted.rule_scope is not None:
-            saved = await save_always_allow(
-                self._sessionmaker,
-                reference=reference,
-                scope=posted.rule_scope,
-                subject=posted.subject,
-                clicker=clicker,
-            )
+        if save is not None:
+            saved = await asyncio.shield(save)
             if saved == "saved":
                 state = "always"
             else:

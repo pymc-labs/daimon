@@ -388,3 +388,38 @@ async def test_a_retired_auto_approved_card_keeps_its_qa_note(gate) -> None:
     await drain_card_edits(1)
     view = channel.send.return_value.edit.call_args.kwargs["view"]
     assert any(qa.NOTE in text for text in _texts(view))
+
+
+@pytest.mark.parametrize("finish", ["cancel", "fail"])
+async def test_an_interrupted_auto_approval_audit_retires_the_posted_card(gate, finish):
+    _, audit = gate
+    channel = _channel()
+    entered, release = asyncio.Event(), asyncio.Event()
+    failure = RuntimeError("audit failed")
+
+    async def blocked_audit(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        raise failure
+
+    audit.side_effect = blocked_audit
+    waiting = asyncio.create_task(discord_confirmation_hook(channel)(_prompt()))
+    try:
+        await entered.wait()
+        if finish == "cancel":
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
+        else:
+            release.set()
+            with pytest.raises(RuntimeError) as error:
+                await waiting
+            assert error.value is failure
+        edit = channel.send.return_value.edit
+        edit.assert_awaited_once()
+        texts = _texts(edit.await_args.kwargs["view"])
+        assert texts[0] == "**Stopped**"
+        assert any(qa.NOTE in text for text in texts)
+    finally:
+        release.set()
+        await asyncio.gather(waiting, return_exceptions=True)

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Literal
+import asyncio
+from collections.abc import Coroutine
+from typing import Any, Literal
 
 import structlog
 from daimon.core.access_policy import TenantAccessPolicy
@@ -14,6 +16,52 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 _log = structlog.get_logger(__name__)
 SaveResult = Literal["saved", "stale", "failed"]
 RuleScope = Literal["agent", "channel"]
+
+_RULE_SAVES: set[asyncio.Task[SaveResult]] = set()
+
+
+def start_rule_save(
+    write: Coroutine[Any, Any, SaveResult],
+) -> asyncio.Task[SaveResult]:
+    """Own a claimed standing-rule write independently of the click handler."""
+    task = asyncio.create_task(write, name="tool_confirmation.save_rule")
+    _RULE_SAVES.add(task)
+
+    def finished(done: asyncio.Task[SaveResult]) -> None:
+        _RULE_SAVES.discard(done)
+        if done.cancelled():
+            _log.warning("tool_confirmation.rule_save_cancelled")
+            return
+        if (error := done.exception()) is not None:
+            _log.warning("tool_confirmation.rule_save_failed", error=str(error))
+
+    task.add_done_callback(finished)
+    return task
+
+
+async def drain_rule_saves(timeout_s: float) -> int:
+    """Observe this event loop's retained saves under one absolute deadline."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.0, timeout_s)
+    while True:
+        pending = {task for task in _RULE_SAVES if task.get_loop() is loop and not task.done()}
+        if not pending:
+            return 0
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return len(pending)
+        await asyncio.wait(pending, timeout=remaining)
+
+
+async def shutdown_rule_saves(timeout_s: float) -> None:
+    remaining = await drain_rule_saves(timeout_s)
+    if remaining:
+        _log.warning(
+            "tool_confirmation.shutdown_rule_saves_pending",
+            remaining=remaining,
+            budget_s=timeout_s,
+        )
+
 
 ONLY_ADMIN_MESSAGE = "Only an admin can allow this for everyone."
 ASK_ADMIN_MESSAGE = "Ask an admin, or use Approve for just this time."

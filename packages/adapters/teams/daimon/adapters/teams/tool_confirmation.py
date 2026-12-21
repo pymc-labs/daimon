@@ -60,6 +60,7 @@ from daimon.core.posted_controls.tool_rule_confirmation import (
     allowed_rule_scope,
     save_always_allow,
     snapshot_tool_rule,
+    start_rule_save,
 )
 from microsoft_teams.api import (
     Account,
@@ -501,24 +502,34 @@ class TeamsConfirmationCards:
         if refusal := self._controls.claim_admin(token):
             await self._notify_clicker(ctx, refusal)
             return
-        once = build_confirmation_card(
-            posted.prompt, state="approved", answered_by_platform_user_id=clicker, how="once"
-        )
-        queue_card_edit(
-            self._send_card(posted, once, answered_by=ctx.activity.from_.name),
-            card_key=self._card_key(posted),
-            failure_errors=TEAMS_SEND_ERRORS,
-            failed_event="teams.tool_confirmation.edit_failed",
-        )
-        posted.answered_edit_done.set()
-        try:
-            result = await save_always_allow(
+        save = start_rule_save(
+            save_always_allow(
                 posted.rule_factory,
                 reference=reference,
                 scope=scope,
                 subject=subject,
                 clicker=clicker,
             )
+        )
+        try:
+            once = build_confirmation_card(
+                posted.prompt,
+                state="approved",
+                answered_by_platform_user_id=clicker,
+                how="once",
+            )
+            queue_card_edit(
+                self._send_card(posted, once, answered_by=ctx.activity.from_.name),
+                card_key=self._card_key(posted),
+                failure_errors=TEAMS_SEND_ERRORS,
+                failed_event="teams.tool_confirmation.edit_failed",
+            )
+        except Exception:
+            log.warning("teams.tool_confirmation.edit_failed", exc_info=True)
+        finally:
+            posted.answered_edit_done.set()
+        try:
+            result = await asyncio.shield(save)
         except Exception:
             result = "failed"
         if result == "saved" and not posted.retired.is_set():
