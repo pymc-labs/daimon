@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import functools
 from collections.abc import Awaitable, Callable
-from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -125,7 +124,7 @@ async def fire(
     `lead_intake` too. A failure is recorded through `store`. Settlement runs
     last with the status and any interruption whose write was not confirmed.
     A cancel before the turn bound a session ends `unstarted`, whose slot goes
-    back. Once bound, the fire fails and its input is never sent again.
+    back. Once bound, shutdown preserves any saved outcome and never resends input.
     """
     sm = dispatch.sm
     timeout_s = dispatch.timeout_s
@@ -138,7 +137,6 @@ async def fire(
     outcome: FireStatus = "ok"
     skip_reason: str | None = None
     unconfirmed: TerminationReason | None = None
-    grant_budget: asyncio.Timeout | None = None
     try:
         async with dispatch.semaphore:
             try:
@@ -167,16 +165,8 @@ async def fire(
                         await record_fire_error(sm, subject, store, reason, None)
                         return "unreadable" if unreadable else outcome
                 with observation.activate():
-                    async with AsyncExitStack() as grant:
-                        await grant.enter_async_context(store.execution(timeout_s))
-                        try:
-                            await asyncio.wait_for(turn(), timeout=timeout_s)
-                        except asyncio.CancelledError:
-                            # Revoke under the first write's deadline. A failed
-                            # revoke must leave this turn classified as interrupted.
-                            grant_budget = asyncio.timeout(1)
-                            await _revoke_interrupted_grant(grant, subject, grant_budget)
-                            raise
+                    async with store.execution(timeout_s):
+                        await asyncio.wait_for(turn(), timeout=timeout_s)
             except TimeoutError as err:
                 outcome = "failed"
                 observation.finish(error=err, reason=TerminationReason.CEILING)
@@ -219,16 +209,12 @@ async def fire(
             # Its agent may have acted, so it never runs again: a failure its owner hears of,
             # and its room does not (`routine_delivery.NO_ROOM_NOTICE`).
             outcome = "failed"
+            unconfirmed = TerminationReason.INTERRUPTED
             recorded = await record_fire_error(
-                sm,
-                subject,
-                store,
-                INTERRUPTED_ERROR,
-                TerminationReason.INTERRUPTED,
-                deadline=grant_budget.when() if grant_budget is not None else None,
+                sm, subject, store, INTERRUPTED_ERROR, TerminationReason.INTERRUPTED
             )
-            if not recorded:
-                unconfirmed = TerminationReason.INTERRUPTED
+            if recorded is not False:
+                unconfirmed = None
         raise
     finally:
         observation.finish(reason=TerminationReason.UNKNOWN, fallback=True)
@@ -244,24 +230,6 @@ async def fire(
         if settle is not None:
             await settle("unreadable" if unreadable else outcome, unconfirmed)
     return outcome
-
-
-async def _revoke_interrupted_grant(
-    grant: AsyncExitStack, subject: Subject, budget: asyncio.Timeout
-) -> None:
-    """Close the entered grant once, preserving shutdown and its remaining budget."""
-    try:
-        async with budget:
-            await grant.aclose()
-    except (Exception, asyncio.CancelledError) as error:
-        log.warning(
-            "scheduler.execution_grant_revoke_failed",
-            tenant_id=str(subject.tenant_id),
-            routine_id=str(subject.id),
-            error_class=type(error).__name__,
-        )
-        if isinstance(error, asyncio.CancelledError):
-            raise
 
 
 @dataclass(frozen=True)

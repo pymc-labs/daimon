@@ -32,33 +32,37 @@ async def record_fire_error(
     reason: TerminationReason | None,
     *,
     error_class: str | None = None,
-    deadline: float | None = None,
-) -> bool:
-    """Record a failure on a fresh session and tell the owner after commit.
-
-    Return whether the transaction was confirmed. The channel notice is a
-    separate result. The log carries a fixed reason, never exception text.
-    """
+) -> bool | None:
+    """Return True for a confirmed write, False for uncertainty and None for a winner."""
     fixed = reason.value if reason is not None else msg
-    report_failure(
-        sm,
-        subject.tenant_id,
-        fixed,
-        error_class=error_class,
-        agent_id=subject.agent_id,
-        routine_id=subject.id,
-    )
+
+    def report() -> None:
+        report_failure(
+            sm,
+            subject.tenant_id,
+            fixed,
+            error_class=error_class,
+            agent_id=subject.agent_id,
+            routine_id=subject.id,
+        )
+
     try:
-        # A cancelled turn has already spent part of this allowance revoking
-        # its execution grant. Never start another interval after that cleanup.
-        if deadline is not None and deadline <= asyncio.get_running_loop().time():
-            raise TimeoutError
-        budget = asyncio.timeout(1) if deadline is None else asyncio.timeout_at(deadline)
-        async with budget, sm() as s, s.begin():
+        async with asyncio.timeout(1), sm() as s, s.begin():
             told = await store.fail(s, error=msg, reason=reason)
-    except Exception:
-        log.exception("record_result(error) failed", routine_id=str(subject.id))
+    except asyncio.CancelledError:
+        report()
+        raise
+    except Exception as error:
+        report()
+        log.warning(
+            "record_result(error) failed",
+            routine_id=str(subject.id),
+            error_class=type(error).__name__,
+        )
         return False
+    if told is None:
+        return None
+    report()
     store.tell_owner(reason, channel_told=told)
     return True
 
