@@ -24,9 +24,10 @@ import pytest
 from daimon.adapters.scheduler.main import (
     _build_fire,  # pyright: ignore[reportPrivateUsage]
 )
-from daimon.core import scheduler
+from daimon.core import routine_delivery, scheduler
 from daimon.core.config import Settings
 from daimon.core.fire import failure
+from daimon.core.fire import run as fire_run
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.ops_events import drain_ops_events
 from daimon.core.routine_delivery import DeliveryOutcome, poll_deliveries_once
@@ -307,6 +308,88 @@ async def held_deadline(delay):
         yield timer
 
 
+@dataclass
+class GrantExit:
+    delays: list[float] = field(default_factory=list)
+    timers: list[asyncio.Timeout] = field(default_factory=list)
+    deletes: list[int] = field(default_factory=list)
+    room_calls: list[object] = field(default_factory=list)
+    commits: int = 0
+    rollbacks: int = 0
+    entered: bool = False
+
+
+@contextmanager
+def grant_exit(fire_task, fault):
+    """Observe the real DELETE and interrupt it before its transaction commits."""
+    grant = GrantExit()
+    execute = AsyncSession.execute
+    queue = routine_delivery.queue_failure_notice
+
+    def deadline(delay):
+        timer = asyncio.timeout(delay)
+        grant.delays.append(delay)
+        grant.timers.append(timer)
+        return timer
+
+    def committed(session):
+        grant.commits += 1
+
+    def rolled_back(session):
+        grant.rollbacks += 1
+
+    async def executing(session, statement, *args, **kwargs):
+        table = getattr(statement, "table", None)
+        target = (
+            asyncio.current_task() is fire_task
+            and getattr(statement, "is_delete", False)
+            and getattr(table, "name", None) == "lead_intake_executions"
+        )
+        if not target:
+            return await execute(session, statement, *args, **kwargs)
+        event.listen(session.sync_session, "after_commit", committed, once=True)
+        event.listen(session.sync_session, "after_rollback", rolled_back, once=True)
+        result = await execute(session, statement, *args, **kwargs)
+        grant.deletes.append(result.rowcount)
+        grant.entered = bool(grant.timers) and grant.timers[-1].when() is not None
+        if fault == "error":
+            raise RuntimeError("controlled grant revocation failure")
+        if fault == "expire":
+            if not grant.entered:
+                raise RuntimeError("grant DELETE has no deadline")
+            timer = grant.timers[-1]
+            timer.reschedule(asyncio.get_running_loop().time() - 1)
+            await asyncio.Event().wait()
+            raise AssertionError("grant deadline failed to cancel its owner")
+        if fault == "cancel":
+            fire_task.cancel("second shutdown during grant revocation")
+            await asyncio.Event().wait()
+            raise AssertionError("second cancellation did not reach grant revocation")
+        return result
+
+    async def queue_notice(*args, **kwargs):
+        grant.room_calls.append(args[1])
+        return await queue(*args, **kwargs)
+
+    module = SimpleNamespace(**(vars(asyncio) | {"timeout": deadline}))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(fire_run, "asyncio", module)
+        patch.setattr(AsyncSession, "execute", executing)
+        patch.setattr(routine_delivery, "queue_failure_notice", queue_notice)
+        yield grant
+
+
+async def grant_count(fleet):
+    async with fleet.engine.connect() as connection:
+        return await connection.scalar(
+            text(
+                "SELECT count(*) FROM lead_intake_executions "
+                "WHERE tenant_id=:tenant AND routine_id=:routine"
+            ),
+            keys(fleet),
+        )
+
+
 @asynccontextmanager
 async def failure_write(fleet: Fleet, timer_factory=real_deadline, *, fault="none"):
     write = FailureWrite()
@@ -314,8 +397,8 @@ async def failure_write(fleet: Fleet, timer_factory=real_deadline, *, fault="non
     original_tell = RoutineFireStore.tell_owner
 
     @asynccontextmanager
-    async def deadline(delay):
-        write.deadlines.append(delay)
+    async def deadline(delay, *, absolute=None):
+        write.deadlines.append(delay if absolute is None else absolute)
         write.owner = asyncio.current_task()
         try:
             async with timer_factory(delay) as timer:
@@ -365,7 +448,15 @@ async def failure_write(fleet: Fleet, timer_factory=real_deadline, *, fault="non
 
     engine = fleet.engine.sync_engine
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(failure, "asyncio", SimpleNamespace(timeout=deadline))
+
+        def deadline_at(end):
+            remaining = end - asyncio.get_running_loop().time()
+            return deadline(remaining, absolute=end)
+
+        module = SimpleNamespace(
+            **(vars(asyncio) | {"timeout": deadline, "timeout_at": deadline_at})
+        )
+        patch.setattr(failure, "asyncio", module)
         patch.setattr(RoutineFireStore, "fail", fail)
         patch.setattr(RoutineFireStore, "tell_owner", tell)
         event.listen(engine, "before_cursor_execute", executing)
@@ -863,6 +954,7 @@ async def shutdown_case(
     send="accept_hang",
     peer_id=None,
     peer_tenant=None,
+    grant_fault="none",
 ):
     notices = []
     initiations = []
@@ -964,6 +1056,7 @@ async def shutdown_case(
         patch.setattr(scheduler, "tell_owner", tell)
         patch.setattr(RoutineFireStore, "tell_owner", store_tell)
         logs = stack.enter_context(capture_logs())
+        grant = stack.enter_context(grant_exit(fire_task, grant_fault))
         if first in ("checkout", "cancel"):
             stack.enter_context(
                 checkout_gate(fleet, lambda: write.owner, write.checkout_started, checkout_release)
@@ -1000,8 +1093,21 @@ async def shutdown_case(
 
             await wait_parked(observed.entered, shutdown, "shutdown settlement")
             assert write.owner is None
-            assert write.deadlines == [1]
-            assert write.failed.is_set() == (first not in ("confirmed", "cancel"))
+            if first == "exhausted":
+                assert grant.delays == [1]
+                assert grant.timers[0].expired()
+                assert write.deadlines == []
+                assert write.session is None
+                assert not write.acquired
+                assert not write.committed
+                assert write.errors == []
+            else:
+                if grant.timers:
+                    assert grant.delays == [1]
+                    assert write.deadlines == [grant.timers[0].when()]
+                else:
+                    assert write.deadlines == [1]
+                assert write.failed.is_set() == (first not in ("confirmed", "cancel"))
             if first in ("checkout", "lock"):
                 assert write.timer is not None and write.timer.expired()
                 assert write.errors == ["TimeoutError"]
@@ -1069,6 +1175,7 @@ async def shutdown_case(
                 await join_notices(observed)
 
     return SimpleNamespace(
+        grant=grant,
         write=write,
         observed=observed,
         logs=logs,
@@ -1337,6 +1444,130 @@ async def test_r2_input_accepted_but_receipt_never_arrives(fleet, mode):
         mode,
         **summarize(fleet, dead_row, dead, same, after_row, after),
     )
+
+
+@pytest.mark.parametrize("case", ["error", "expire", "outage", "cancel", "confirmed"])
+async def test_shutdown_preserves_interruption_across_grant_exit(fleet, monkeypatch, case):
+    signals = []
+    guarded = scheduler.fire_guarded
+
+    async def observe_signal(*args, **kwargs):
+        try:
+            return await guarded(*args, **kwargs)
+        except asyncio.CancelledError as error:
+            signals.append(error.args)
+            raise
+
+    monkeypatch.setattr(scheduler, "fire_guarded", observe_signal)
+    expired = case in ("expire", "outage")
+    first = "exhausted" if expired else "confirmed" if case == "confirmed" else "rollback"
+    fault = "expire" if expired else "none" if case == "confirmed" else case
+    c = await shutdown_case(
+        fleet,
+        first=first,
+        second="checkout" if case == "outage" else "none",
+        grant_fault=fault,
+    )
+    grant = c.grant
+    assert c.fire_task.cancelled()
+    assert signals == ([("second shutdown during grant revocation",)] if case == "cancel" else [()])
+    assert grant.deletes == [1]
+    assert grant.delays == [1]
+    assert grant.entered
+    assert grant.room_calls == []
+    assert not events(c.logs, "routine.failure_notice_queued")
+    assert len(c.accepted) == len(c.calls) == len(c.created) == 1
+    warnings = events(c.logs, "scheduler.execution_grant_revoke_failed")
+    if case == "confirmed":
+        assert (grant.commits, grant.rollbacks) == (1, 0)
+        assert await grant_count(fleet) == 0
+        assert warnings == []
+        assert c.write.committed
+        assert c.write.notices == 1
+        assert c.first_tells == [(True, True, INTERRUPTED, False)]
+        assert c.observed.matches == []
+        assert_transaction(c, ["lock"], fenced=False)
+        assert c.notices == [(c.row.id, NOW, INTERRUPTED, False)]
+        assert c.row.last_finished_claim_at == NOW
+        assert c.row.last_finished_at is not None
+        assert c.row.last_error == "scheduler_shutdown"
+        assert_preserved(c)
+        await assert_reporting(fleet, c.logs, first_failed=False)
+        await assert_not_replayed(fleet, c, NEXT)
+        return
+
+    assert (grant.commits, grant.rollbacks) == (0, 1)
+    assert await grant_count(fleet) == 1
+    assert len(warnings) == 1
+    warning = warnings[0]
+    assert warning["log_level"] == "warning"
+    assert warning["tenant_id"] == str(fleet.tenant_id)
+    assert warning["routine_id"] == str(fleet.routine.id)
+    assert (
+        warning["error_class"]
+        == {
+            "error": "RuntimeError",
+            "expire": "TimeoutError",
+            "outage": "TimeoutError",
+            "cancel": "CancelledError",
+        }[case]
+    )
+    assert "error" not in warning
+    assert "exc_info" not in warning
+    assert grant.timers[0].expired() == expired
+    if not expired:
+        assert c.write.deadlines == [grant.timers[0].when()]
+        assert c.write.rolled_back
+
+    if case == "outage":
+        assert_bound(c)
+        assert c.observed.matches == []
+        assert c.observed.timer is not None and c.observed.timer.expired()
+        assert c.observed.errors == ["TimeoutError"]
+        assert not c.observed.committed
+        assert c.observed.skip_calls == 0
+        assert c.row == c.claimed
+        assert_preserved(c)
+        assert_quiet(c)
+        assert_diagnostic(fleet, c)
+        await assert_reporting(fleet, c.logs)
+        await assert_not_replayed(fleet, c, NEXT)
+    else:
+        await assert_repaired(fleet, c)
+
+
+async def test_shutdown_grant_error_preserves_an_unstarted_slot(fleet):
+    fleet.world.create_faults.append("hang")
+    await fleet.tick(NOW)
+    await fleet.parked(fleet.world.reached_create.event, "before session binding")
+    task = fleet.tasks[fleet.routine.id]
+    with grant_exit(task, "error") as grant, capture_logs() as logs:
+        await fleet.interrupt("cancel")
+    assert task.cancelled()
+    assert grant.deletes == [1]
+    assert grant.delays == [1]
+    assert grant.entered
+    assert (grant.commits, grant.rollbacks) == (0, 1)
+    assert grant.room_calls == []
+    assert await grant_count(fleet) == 1
+    assert fleet.world.accepted_inputs == []
+    assert fleet.world.model_calls == []
+    row = await fleet.row()
+    assert row.next_fire_at == SLOT
+    assert row.last_error is None
+    assert row.last_finished_at is None
+    assert row.last_finished_claim_at is None
+    assert row.delivery_status is None
+    assert not events(logs, "routine.fire_failed")
+    assert not events(logs, "scheduler.interrupted_completion_unconfirmed")
+    warnings = events(logs, "scheduler.execution_grant_revoke_failed")
+    assert len(warnings) == 1
+    assert warnings[0]["error_class"] == "RuntimeError"
+    same, after, _ = await restart_and_tick_twice(fleet, next_at=NEXT)
+    assert len(same) == 1
+    assert len(fleet.world.accepted_inputs) == 2
+    assert after.last_fired_slot == NEXT
+    assert after.last_error is None
 
 
 async def test_shutdown_expiring_during_checkout_recovers_the_completion(fleet):
