@@ -209,6 +209,89 @@ async def test_a_leave_landing_during_the_reload_write_is_written_again(
     assert "33" not in await _rows(factory), "the leave stands after the reload"
 
 
+@pytest.mark.usefixtures("db_clean")
+@pytest.mark.parametrize("exit", ["normal", "sql", "timeout", "cancelled", "lost_ack"])
+async def test_reload_overlay_completes_the_mirror_at_every_transaction_exit(
+    db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, exit: str
+) -> None:
+    """The reload-overlay family of the writer completion inventory: the late overlay's
+    transaction exits normally, with an SQL error, a timeout, a cancellation or a lost
+    commit acknowledgement, and the reload's mirror activity ends exactly once."""
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with factory.begin() as session:
+        await make_tenant(session, platform="discord", workspace_id=str(_GUILD))
+    tenant = tenant_of(_GUILD)
+    observer = ActiveHandle(OWNER, clock=Clock(), guilds=(_GUILD,))
+    inbox = observer.bind(asyncio.get_running_loop())
+    drain(inbox)
+    sync = MemberSync(
+        factory, clock=lambda: datetime(2026, 5, 1, tzinfo=UTC), signed_observer=observer
+    )
+    real, real_apply, real_begin = (
+        members_store.replace_members,
+        members_store.apply_changes,
+        factory.begin,
+    )
+    failure: BaseException | None = {
+        "sql": OperationalError("UPDATE", {}, Exception("transaction failed")),
+        "timeout": TimeoutError(),
+        "cancelled": asyncio.CancelledError(),
+        "lost_ack": OperationalError("COMMIT", {}, Exception("acknowledgement lost")),
+    }.get(exit)
+    overlay_session: AsyncSession | None = None
+    barrier: list[int] = []
+
+    async def replace_with_a_leave(session: AsyncSession, **kwargs: Any) -> None:
+        await asyncio.wait_for(asyncio.create_task(sync.left(_GUILD, _PLAIN)), 5)
+        await real(session, **kwargs)
+
+    async def overlay(session: AsyncSession, **kwargs: Any) -> None:
+        nonlocal overlay_session
+        overlay_session = session
+        await real_apply(session, **kwargs)
+
+    @asynccontextmanager
+    async def begin():
+        chosen = False
+        async with real_begin() as session:
+            yield session
+            if session is overlay_session:
+                chosen = True
+                barrier.append(observer.writers[tenant].mirror_active)
+                drain(inbox)
+                if failure is not None and exit != "lost_ack":
+                    raise failure
+        if chosen and failure is not None and exit == "lost_ack":
+            raise failure
+
+    monkeypatch.setattr(members_store, "replace_members", replace_with_a_leave)
+    monkeypatch.setattr(members_store, "apply_changes", overlay)
+    monkeypatch.setattr(factory, "begin", begin)
+    try:
+        reload = asyncio.create_task(sync.reload(_guild()))
+        (outcome,) = await asyncio.wait_for(asyncio.gather(reload, return_exceptions=True), 5)
+        assert barrier == [1], "only the reload is active at its overlay's transaction exit"
+        if failure is None:
+            assert outcome is None
+        else:
+            assert type(outcome) is type(failure), "the overlay's failure propagates"
+        notices = drain(inbox)
+        assert [n.kind for n in notices] == ["mirror_finished"] + (
+            ["invalidate"] if failure is not None else []
+        ), "the mirror finishes once, and a failed exit invalidates"
+        finished = notices[0].payload
+        assert (finished.state.mirror_active, finished.ok, finished.is_reload) == (
+            0,
+            failure is None,
+            True,
+        )
+        if failure is not None:
+            assert notices[1].payload == "mirror_failed"
+        assert observer.writers[tenant].mirror_active == 0
+    finally:
+        observer.stop()
+
+
 async def test_a_stuck_or_failing_server_leaves_the_rest_to_load(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
