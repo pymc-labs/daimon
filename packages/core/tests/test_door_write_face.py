@@ -257,6 +257,8 @@ def test_audience() -> None:
         _case("invite", _INVITE | {"guests": list(invalid)}, notifications=invalid).refused()
     one = _case("invite", _INVITE | {"guests": [_MEMBER]}, notifications=(_MEMBER,)).card()
     assert one.warning == "The guest will get an email. You can't unsend the invite."
+    underscore = ("jane_doe@example.org",)
+    _case("invite", _INVITE | {"guests": list(underscore)}, notifications=underscore).card()
     assert _case("invite", _INVITE, notifications=pair[::-1]).card() == case.card()
 
 
