@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -179,6 +180,146 @@ async def test_delete_tenant_removes_row_and_cascades(
             )
             == 2
         ), "foreign parent and neighbor remain usable"
+
+
+@pytest.mark.parametrize("when", ["before_lock", "during_cascade"])
+async def test_direct_delete_cannot_skip_a_concurrent_relationship(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    when: str,
+) -> None:
+    from daimon.core.erasure import ErasureMembershipChanged
+    from daimon.core.stores import tenant_erasure
+
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    doors = (make_erasure_receiver(),)
+    account_id = uuid.UUID(int=1)
+    request_id = uuid.UUID("3732b570-4f02-562a-86b0-cf1b31cef65b")
+    async with sm.begin() as writer:
+        target = await make_tenant(writer, workspace_id="1")
+        home = await make_tenant(writer, workspace_id="2")
+        parent = await make_account(writer, id=account_id, tenant=home)
+        if when == "during_cascade":
+            await make_platform_principal(
+                writer,
+                tenant=target,
+                account=parent,
+                platform=target.platform,
+                external_id="user-1",
+            )
+
+    paused = asyncio.Event()
+    release = asyncio.Event()
+    inserting = asyncio.Event()
+    deleting_pid = None
+    inserting_pid = None
+    work_at_cascade = []
+    real_lock = tenant_erasure.lock_lifecycle_tenant
+    real_preserve = tenant_erasure.preserve_tenant_receivers
+
+    async def hold(session):
+        nonlocal deleting_pid
+        deleting_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+        paused.set()
+        await release.wait()
+
+    async def lock(session, **kwargs):
+        if when == "before_lock" and not paused.is_set():
+            await hold(session)
+        return await real_lock(session, **kwargs)
+
+    async def preserve(session, **kwargs):
+        await real_preserve(session, **kwargs)
+        work_at_cascade.append(
+            await session.scalar(
+                select(ErasureWork.request_id).where(ErasureWork.account_id == account_id)
+            )
+        )
+        if when == "during_cascade":
+            await hold(session)
+
+    async def remove():
+        try:
+            async with sm.begin() as caller:
+                await delete_tenant(caller, tenant_id=target.id, doors=doors)
+        except ErasureMembershipChanged as changed:
+            return changed
+
+    async def write():
+        nonlocal inserting_pid
+        try:
+            async with sm.begin() as writer:
+                inserting_pid = await writer.scalar(text("SELECT pg_backend_pid()"))
+                assert inserting_pid != deleting_pid, "the relationship writer uses another backend"
+                if when == "during_cascade":
+                    with pytest.raises(DBAPIError) as locked:
+                        async with writer.begin_nested():
+                            await writer.execute(
+                                select(Tenant.id)
+                                .where(Tenant.id == target.id)
+                                .with_for_update(read=True, key_share=True, nowait=True)
+                            )
+                    assert sqlstate(locked.value) == "55P03", "the verified cascade holds tenant U"
+                inserting.set()
+                await make_platform_principal(
+                    writer,
+                    tenant=target,
+                    account=parent,
+                    platform=target.platform,
+                    external_id="user-2",
+                )
+        except DBAPIError as rejected:
+            return rejected
+
+    monkeypatch.setattr(tenant_erasure, "lock_lifecycle_tenant", lock)
+    monkeypatch.setattr(tenant_erasure, "preserve_tenant_receivers", preserve)
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        deletion = tasks.create_task(remove())
+        await paused.wait()
+        if when == "before_lock":
+            assert await write() is None, "the new relationship commits before tenant U"
+        else:
+            assert work_at_cascade == [request_id], "capture runs before the cascade"
+            insertion = tasks.create_task(write())
+            await inserting.wait()
+            async with sm() as observer:
+                assert await observer.scalar(text("SELECT pg_backend_pid()")) not in {
+                    deleting_pid,
+                    inserting_pid,
+                }
+                for _ in range(80):
+                    blockers = await observer.scalar(
+                        text("SELECT pg_blocking_pids(:pid)"), {"pid": inserting_pid}
+                    )
+                    if deleting_pid in blockers:
+                        break
+                else:
+                    pytest.fail("the reference insert never waited on the verified cascade")
+        release.set()
+
+    if when == "before_lock":
+        assert isinstance(deletion.result(), ErasureMembershipChanged), (
+            "the caller receives a membership restart before capture"
+        )
+        assert work_at_cascade == [], "an unverified projection performs no capture"
+        async with sm() as observer:
+            assert await get_tenant(observer, target.id) is not None
+            assert await observer.scalar(select(PlatformPrincipal.account_id)) == account_id
+            assert await erasure_work.for_account(observer, account_id=account_id) == ()
+        assert await remove() is None, "a fresh caller transaction captures the committed link"
+    else:
+        assert deletion.result() is None, "the reviewed cascade commits"
+        rejected = insertion.result()
+        assert isinstance(rejected, DBAPIError), "the later reference cannot survive deletion"
+        assert sqlstate(rejected) == "23503", "the insert refers to the deleted tenant"
+    assert work_at_cascade == [request_id], "the captured relationship has exactly one request"
+    async with sm() as observer:
+        assert await get_tenant(observer, target.id) is None
+        assert await observer.get(Account, account_id) is not None
+        assert await observer.scalar(select(PlatformPrincipal.id)) is None
+        assert await observer.scalar(select(ErasureWork.request_id)) == request_id
+        assert await erasure_work.pending_ids(observer) == ()
 
 
 async def test_delete_tenant_raises_when_not_found(
@@ -450,24 +591,31 @@ async def test_delete_tenant_clears_where_its_agent_chat_sessions_came_from(
 
 
 @pytest.mark.parametrize(
-    ("limit", "milliseconds"),
+    ("limit", "milliseconds", "policy"),
     [
-        ("0", 5000),
-        ("1ms", 1),
-        ("250ms", 250),
-        ("1s", 1000),
-        ("5s", 5000),
-        ("1min", 5000),
-        ("1h", 5000),
-        ("1d", 5000),
+        pytest.param("0", 5000, None, id="0-5000"),
+        pytest.param("1ms", 1, None, id="1ms-1"),
+        pytest.param("250ms", 250, None, id="250ms-250"),
+        pytest.param("1s", 1000, None, id="1s-1000"),
+        pytest.param("5s", 5000, None, id="5s-5000"),
+        pytest.param("1min", 5000, None, id="1min-5000"),
+        pytest.param("1h", 5000, None, id="1h-5000"),
+        pytest.param("1d", 5000, None, id="1d-5000"),
+        pytest.param("250ms", 25, "25ms", id="configured-25ms"),
     ],
 )
 async def test_direct_timeout_preserves_the_shorter_limit(
     db_clean: None,
     db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
     limit: str,
     milliseconds: int,
+    policy: str | None,
 ) -> None:
+    from daimon.core import erasure
+
+    if policy is not None:
+        monkeypatch.setattr(erasure, "PURGE_LOCK_TIMEOUT", policy)
     sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     async with sm.begin() as session:
         first = await make_tenant(session, workspace_id="1")
@@ -478,6 +626,17 @@ async def test_direct_timeout_preserves_the_shorter_limit(
         await session.execute(
             text("SELECT set_config('lock_timeout', :setting, true)"), {"setting": limit}
         )
+        observed = {
+            "0": 0,
+            "1ms": 1,
+            "250ms": 250,
+            "1s": 1000,
+            "5s": 5000,
+            "1min": 60000,
+            "1h": 3600000,
+            "1d": 86400000,
+        }
+        assert await session.scalar(setting) == observed[limit]
         await delete_tenant(session, tenant_id=first.id, doors=())
         assert await session.scalar(setting) == milliseconds, (
             "deletion uses the tighter local bound"
@@ -552,14 +711,30 @@ async def test_direct_tenant_delete_rolls_back_receiver_work_on_fk_refusal(
     assert getattr(driver, "constraint_name", None) == f"{kind}_principals_account_id_fkey"
 
 
-@pytest.mark.parametrize("with_home_account", [True, False], ids=["order", "tenant_person_only"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "order",
+        "tenant_person_only",
+        "membership_only",
+        "current_only",
+        "foreign_outside_only",
+        "new_reach",
+        "disappeared",
+    ],
+)
 async def test_tenant_cascade_locks_sessions_before_people(
     db_clean: None,
     db_committing_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
-    with_home_account: bool,
+    case: str,
 ) -> None:
+    from daimon.core.erasure import ErasureMembershipChanged
+    from daimon.core.stores import tenant_erasure, tenant_retirement
+
     sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    with_home_account = case != "tenant_person_only"
+    account_batch = case == "current_only"
     clock = datetime(2026, 1, 1, tzinfo=UTC)
     async with sm.begin() as writer:
         target = await make_tenant(writer, workspace_id="1")
@@ -626,13 +801,35 @@ async def test_tenant_cascade_locks_sessions_before_people(
         tenant_membership.id,
     }
     expected_people = {home_person.id, tenant_person.id}
+    if account_batch:
+        expected_people = {home_person.id}
+        expected_sessions = {membership_only.id, current_only.id}
+        async with sm.begin() as writer:
+            start = await tenant_retirement.begin_retirement(writer, tenant_id=target.id, doors=())
+        assert isinstance(start, tenant_retirement.RetirementStart)
     actual = []
     locks = []
     web_locker = erasure_capture.lock_tenant_erasure_web_rows
+    account_locker = tenant_erasure.lock_erasure_web_rows
+    real_scalars = AsyncSession.scalars
+    projection_read, projection_release = asyncio.Event(), asyncio.Event()
+    projecting = None
+    rejected_reach = []
+    preserved = []
+    projecting_pid = None
+    real_preserve = tenant_erasure.preserve_tenant_receivers
 
     async def observe_web(session, *, tenant_id, account_ids):
+        nonlocal projecting
         assert tenant_id == target.id and set(account_ids) == expected_accounts
-        sessions, people = await web_locker(session, tenant_id=tenant_id, account_ids=account_ids)
+        projecting = session
+        try:
+            sessions, people = await web_locker(
+                session, tenant_id=tenant_id, account_ids=account_ids
+            )
+        except ErasureMembershipChanged as changed:
+            rejected_reach.append(changed)
+            raise
         actual.append((sessions, people))
         purge_pid = await session.scalar(text("SELECT pg_backend_pid()"))
         async with sm() as outsider:
@@ -647,6 +844,38 @@ async def test_tenant_cascade_locks_sessions_before_people(
             ), "the foreign parent's unrelated browser identity stays unlocked"
         return sessions, people
 
+    async def observe_account(session, *, account_ids):
+        assert set(account_ids) == expected_accounts
+        found = await account_locker(session, account_ids=account_ids)
+        actual.append(found)
+        return found
+
+    async def pause_projection(session, statement, *args, **kwargs):
+        nonlocal projecting_pid
+        result = await real_scalars(session, statement, *args, **kwargs)
+        if (
+            case in ("new_reach", "disappeared")
+            and session is projecting
+            and not projection_read.is_set()
+        ):
+            sql = str(statement)
+            if sql.startswith("SELECT web_sessions.id") and "FOR UPDATE" not in sql:
+                projecting_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+                projection_read.set()
+                await projection_release.wait()
+        return result
+
+    async def preserve(session, **kwargs):
+        preserved.append(session)
+        return await real_preserve(session, **kwargs)
+
+    async def remove(session):
+        if account_batch:
+            return await tenant_retirement.purge_batch(
+                session, start=start, table=Account.__table__, limit=2, doors=()
+            )
+        return await delete_tenant(session, tenant_id=target.id, doors=())
+
     def observe_locks(conn, cursor, statement, params, context, executemany):
         if "FOR UPDATE" not in statement:
             return
@@ -654,43 +883,108 @@ async def test_tenant_cascade_locks_sessions_before_people(
             if f"FROM {table}" in statement and f"{table}.id = ANY" in statement:
                 assert "NOWAIT" in statement and f"ORDER BY {table}.id" in statement
                 locks.append(table)
+                if case != "disappeared":
+                    expected = expected_sessions if table == "web_sessions" else expected_people
+                    assert set(params[0]) == expected, (
+                        "the SQL locks exactly the independently seeded reachability set"
+                    )
 
     monkeypatch.setattr(erasure_capture, "lock_tenant_erasure_web_rows", observe_web)
+    monkeypatch.setattr(tenant_erasure, "lock_erasure_web_rows", observe_account)
+    monkeypatch.setattr(AsyncSession, "scalars", pause_projection)
+    monkeypatch.setattr(tenant_erasure, "preserve_tenant_receivers", preserve)
     engine = db_committing_engine.sync_engine
     event.listen(engine, "before_cursor_execute", observe_locks)
     try:
-        async with sm.begin() as writer:
-            writer_pid = await writer.scalar(text("SELECT pg_backend_pid()"))
-            assert (
-                await writer.scalar(
-                    select(WebSession.id)
-                    .where(
-                        WebSession.id == membership_only.id,
-                    )
-                    .with_for_update()
+        if case in ("new_reach", "disappeared"):
+
+            async def delete_while_moving():
+                try:
+                    async with sm.begin() as deletion:
+                        await remove(deletion)
+                except ErasureMembershipChanged as changed:
+                    return changed
+
+            async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+                moving = tasks.create_task(delete_while_moving())
+                await projection_read.wait()
+                async with sm.begin() as writer:
+                    assert await writer.scalar(text("SELECT pg_backend_pid()")) != projecting_pid
+                    if case == "new_reach":
+                        added = await web_sessions.create_session(
+                            writer,
+                            token_sha256=b"6" * 32,
+                            provider="discord",
+                            issuer="",
+                            subject="user-6",
+                            people=[home_person],
+                            ttl=timedelta(days=1),
+                            now=clock,
+                        )
+                    else:
+                        await writer.execute(
+                            delete(WebSession).where(WebSession.id == current_only.id)
+                        )
+                projection_release.set()
+            if case == "new_reach":
+                assert rejected_reach == [moving.result()] and rejected_reach, (
+                    "the browser helper itself rejects the new reachability before preservation"
                 )
-                == membership_only.id
-            )
-            locks.clear()
-            async with sm() as deletion:
-                assert await deletion.scalar(text("SELECT pg_backend_pid()")) != writer_pid
-                with pytest.raises(DBAPIError) as rejected:
-                    await delete_tenant(deletion, tenant_id=target.id, doors=())
-                assert sqlstate(rejected.value) == "55P03"
-            assert locks == ["web_sessions"], (
-                "session verification stops before trying any person lock"
-            )
+                assert preserved == [] and actual == []
+                expected_sessions.add(added.id)
+            else:
+                expected_sessions.remove(current_only.id)
+                assert moving.result() is None and not rejected_reach, (
+                    "a disappeared requirement does not invalidate the remaining locks"
+                )
+        else:
+            for model, ids in ((WebSession, expected_sessions), (WebPerson, expected_people)):
+                for id in sorted(ids):
+                    locks.clear()
+                    async with sm.begin() as writer:
+                        writer_pid = await writer.scalar(text("SELECT pg_backend_pid()"))
+                        held = await writer.scalar(
+                            select(model.id).where(model.id == id).with_for_update()
+                        )
+                        assert held == id
+                        async with sm() as deletion:
+                            assert (
+                                await deletion.scalar(text("SELECT pg_backend_pid()")) != writer_pid
+                            )
+                            with pytest.raises(DBAPIError) as rejected:
+                                await remove(deletion)
+                            assert sqlstate(rejected.value) == "55P03"
+                        expected = (
+                            ["web_sessions"]
+                            if model is WebSession
+                            else ["web_sessions", "web_people"]
+                        )
+                        assert locks == expected, (
+                            "the nonblocking conflict is reached in session-then-person order"
+                        )
+                        assert preserved == [], (
+                            "an unverified browser projection never reaches preservation"
+                        )
+                        assert (
+                            await writer.scalar(
+                                select(Tenant.id)
+                                .where(Tenant.id == target.id)
+                                .with_for_update(nowait=True)
+                            )
+                            == target.id
+                        ), "the failed caller releases tenant U before retry"
         locks.clear()
-        async with sm.begin() as deletion:
-            await delete_tenant(deletion, tenant_id=target.id, doors=())
-        assert locks == ["web_sessions", "web_people"]
+        if case != "disappeared":
+            async with sm.begin() as deletion:
+                await remove(deletion)
+            assert locks == ["web_sessions", "web_people"]
         assert actual == [(expected_sessions, expected_people)]
     finally:
         event.remove(engine, "before_cursor_execute", observe_locks)
 
     async with sm() as observer:
         assert await observer.get(WebSession, current_only.id) is None
-        assert await observer.get(WebSession, tenant_session.id) is None
+        assert (await observer.get(WebSession, tenant_session.id) is not None) is account_batch
         assert await observer.get(WebSession, foreign_only.id) is not None
         assert await observer.get(WebSession, membership_only.id) is not None
         assert await observer.get(WebSession, tenant_membership.id) is not None
@@ -759,23 +1053,56 @@ async def test_direct_delete_refreshes_cached_lifecycle(
         assert restored is not None and restored.archived_at is None and restored.retired_at is None
 
 
+@pytest.mark.parametrize("outcome", ["successful_rollback", "membership_changed", "lock_refused"])
 async def test_direct_store_leaves_transaction_retry_to_its_caller(
     db_clean: None,
     db_committing_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
 ) -> None:
     from daimon.core import erasure
+    from daimon.core.stores import tenant_erasure
 
     sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    account_id = uuid.UUID(int=1)
     request_id = uuid.UUID("3732b570-4f02-562a-86b0-cf1b31cef65b")
     async with sm.begin() as writer:
         target = await make_tenant(writer, workspace_id="1")
         other = await make_tenant(writer, workspace_id="2")
-        await make_account(writer, id=uuid.UUID(int=1), tenant=target)
+        await make_account(writer, id=account_id, tenant=target)
+        survivor = await make_account(writer, tenant=other)
         writer.add(TenantConfig(tenant_id=target.id, agent_name="item-1"))
     await_retry = AsyncMock()
+    ends, attempts = [], []
+    real_lock = tenant_erasure.lock_lifecycle_tenant
+
+    class CallerSession(AsyncSession):
+        async def rollback(self):
+            ends.append("rollback")
+            return await super().rollback()
+
+        async def commit(self):
+            ends.append("commit")
+            return await super().commit()
+
+    async def lock(session, **kwargs):
+        attempts.append(session)
+        if outcome == "membership_changed":
+            async with sm.begin() as writer:
+                assert await writer.scalar(text("SELECT pg_backend_pid()")) != caller_pid
+                await make_platform_principal(
+                    writer,
+                    tenant=target,
+                    account=survivor,
+                    platform=target.platform,
+                    external_id="user-1",
+                )
+        return await real_lock(session, **kwargs)
+
     monkeypatch.setattr(erasure, "pause_before_purge_retry", await_retry)
-    async with sm() as caller:
+    monkeypatch.setattr(tenant_erasure, "lock_lifecycle_tenant", lock)
+    callers = async_sessionmaker(db_committing_engine, class_=CallerSession, expire_on_commit=False)
+    async with callers() as caller:
         caller.add(TenantConfig(tenant_id=other.id, agent_name="item-2"))
         await caller.flush()
         caller_pid = await caller.scalar(text("SELECT pg_backend_pid()"))
@@ -783,16 +1110,48 @@ async def test_direct_store_leaves_transaction_retry_to_its_caller(
         async with sm() as observer:
             assert await observer.scalar(text("SELECT pg_backend_pid()")) != caller_pid
             assert await observer.scalar(marker) is None
-            await delete_tenant(caller, tenant_id=target.id, doors=(make_erasure_receiver(),))
+            doors = (make_erasure_receiver(),)
             assert await caller.scalar(marker) == other.id, (
                 "the store keeps the caller's provisional work"
             )
-            assert await get_tenant(caller, target.id) is None
-            assert await erasure_work.pending_ids(caller) == (request_id,)
+            if outcome == "successful_rollback":
+                await delete_tenant(caller, tenant_id=target.id, doors=doors)
+                assert await caller.scalar(marker) == other.id
+                assert await get_tenant(caller, target.id) is None
+                assert await erasure_work.pending_ids(caller) == (request_id,)
+            elif outcome == "membership_changed":
+                with pytest.raises(erasure.ErasureMembershipChanged):
+                    await delete_tenant(caller, tenant_id=target.id, doors=doors)
+                assert await caller.scalar(marker) == other.id, (
+                    "membership refusal leaves caller work provisional"
+                )
+                assert await get_tenant(caller, target.id) is not None
+                assert await erasure_work.pending_ids(caller) == ()
+            else:
+                async with sm.begin() as owner:
+                    assert await owner.scalar(text("SELECT pg_backend_pid()")) != caller_pid
+                    assert (
+                        await owner.scalar(
+                            select(Account.id)
+                            .where(Account.id == account_id)
+                            .with_for_update(read=True, key_share=True)
+                        )
+                        == account_id
+                    )
+                    with pytest.raises(DBAPIError) as rejected:
+                        await delete_tenant(caller, tenant_id=target.id, doors=doors)
+                    assert sqlstate(rejected.value) == "55P03", (
+                        "the original PostgreSQL lock refusal escapes"
+                    )
+            assert ends == [] and caller.in_transaction(), (
+                "only the caller owns transaction cleanup"
+            )
+            assert attempts == [caller], "the direct store never retries the caller's transaction"
             assert await observer.scalar(marker) is None
             assert await get_tenant(observer, target.id) is not None
             assert await erasure_work.pending_ids(observer) == ()
         await caller.rollback()
+    assert ends == ["rollback"]
     await_retry.assert_not_awaited()
     async with sm() as observer:
         assert await observer.scalar(marker) is None

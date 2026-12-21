@@ -566,11 +566,12 @@ async def test_automatic_retirement_distinguishes_capture_and_warning_failure(
         )
 
     queries = []
+    capture_available = failure != "capture"
     ensure = erasure_work.ensure_work
     has_pending = getattr(erasure_work, "has_pending_for_workspace", None)
 
     async def maybe_fail_capture(session, **kwargs):
-        if failure == "capture":
+        if not capture_available:
             raise ValueError("invalid receiver origin")
         return await ensure(session, **kwargs)
 
@@ -624,6 +625,18 @@ async def test_automatic_retirement_distinguishes_capture_and_warning_failure(
         assert finished[other.id] is not None
         pending = await erasure_work.pending_ids(observer)
         assert pending == ((request_id,) if failure == "status" else ())
+    if failure == "capture":
+        capture_available = True
+        with capture_logs() as recovered:
+            await sweep(sm, settings, now=NOW + timedelta(days=1))
+        assert [line["count"] for line in recovered if line["event"] == "tenants.retired"] == [1]
+        assert [
+            line["tenant_id"]
+            for line in recovered
+            if line["event"] == "tenant_retirement.erasure_pending"
+        ] == [str(target.id)]
+        async with sm() as observer:
+            assert await erasure_work.pending_ids(observer) == (request_id,)
 
 
 async def test_automatic_retirement_logs_no_private_failure_details(
@@ -675,7 +688,16 @@ async def test_automatic_retirement_logs_no_private_failure_details(
 
 @pytest.mark.parametrize(
     "change",
-    ["replaced_due", "restored", "rearchived", "completed", "legacy_rearchive_due", "null_archive"],
+    [
+        "replaced_due",
+        "restored",
+        "rearchived",
+        "completed",
+        "corrupted",
+        "legacy_rearchive_due",
+        "null_archive",
+        "matched_completion",
+    ],
 )
 async def test_retention_rechecks_the_candidate_generation(
     db_clean: None,
@@ -684,6 +706,8 @@ async def test_retention_rechecks_the_candidate_generation(
     monkeypatch: pytest.MonkeyPatch,
     change: str,
 ) -> None:
+    from daimon.core import tenant_retirement
+    from daimon.core.stores import tenant_retirement as store
     from daimon.core.stores import tenants
 
     sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
@@ -704,11 +728,15 @@ async def test_retention_rechecks_the_candidate_generation(
         )
     original = tenants.list_expired_archived_tenants
     observed = []
+    starts, reads, winner = [], [], []
+    real_begin = store.begin_retirement
+    real_batch = store.purge_batch
+    real_pending = erasure_work.has_pending_for_workspace
 
     async def change_after_selection(session, **kwargs):
         picked = await original(session, **kwargs)
         observed.extend(picked)
-        if change not in ("legacy_rearchive_due", "null_archive"):
+        if change not in ("legacy_rearchive_due", "null_archive", "matched_completion"):
             reader_pid = await session.scalar(text("SELECT pg_backend_pid()"))
             async with sm.begin() as writer:
                 assert await writer.scalar(text("SELECT pg_backend_pid()")) != reader_pid
@@ -717,18 +745,51 @@ async def test_retention_rechecks_the_candidate_generation(
                     "restored": {"archived_at": None, "retired_at": None},
                     "rearchived": {"archived_at": old + timedelta(seconds=1)},
                     "completed": {"retired_at": old},
+                    "corrupted": {"retired_at": old - timedelta(seconds=1)},
                 }[change]
                 await writer.execute(update(Tenant).where(Tenant.id == tenant.id).values(**updates))
         return picked
 
+    async def observe_start(session, **kwargs):
+        started = await real_begin(session, **kwargs)
+        if isinstance(started, store.RetirementStart):
+            starts.append(started.archived_at)
+        return started
+
+    async def complete_concurrently(session, **kwargs):
+        if change == "matched_completion" and not winner:
+            waiting_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            async with sm() as observer:
+                assert await observer.scalar(text("SELECT pg_backend_pid()")) != waiting_pid
+            winner.append(None)
+            winner[0] = await tenant_retirement.retire_with_result(
+                sm, tenant_id=tenant.id, doors=settings.mcp_identity.doors
+            )
+            assert winner[0] is not None
+            outcome = await real_batch(session, **kwargs)
+            assert outcome is None, "the automatic batch observes the matching manual completion"
+            return outcome
+        return await real_batch(session, **kwargs)
+
+    async def pending(session, *, workspace):
+        reads.append(workspace)
+        return await real_pending(session, workspace=workspace)
+
     monkeypatch.setattr(tenants, "list_expired_archived_tenants", change_after_selection)
+    monkeypatch.setattr(store, "begin_retirement", observe_start)
+    monkeypatch.setattr(store, "purge_batch", complete_concurrently)
+    monkeypatch.setattr(erasure_work, "has_pending_for_workspace", pending)
     with capture_logs() as logs:
         await sweep(sm, settings, now=NOW)
     assert len(observed) == (0 if change == "null_archive" else 1)
-    should_retire = change == "legacy_rearchive_due"
+    should_retire = change in ("legacy_rearchive_due", "matched_completion")
     assert [item["count"] for item in logs if item["event"] == "tenants.retired"] == (
         [1] if should_retire else []
     )
+    assert starts == {"legacy_rearchive_due": [old], "matched_completion": [old, old]}.get(
+        change, []
+    ), "an altered candidate never writes a fresh start"
+    assert reads == (["discord:1"] if should_retire else [])
     async with sm() as observer:
         pending = await erasure_work.pending_ids(observer)
         assert pending == (
