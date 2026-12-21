@@ -205,6 +205,46 @@ back to a release without it, which refuses to start on the unknown key.
 Only agents on Anthropic Managed Agents can use the relay. Self-hosted harness,
 GPT and Gemini agents cannot.
 
+### Prepare and check a signed receiver
+
+| Step | What to provide or expect |
+| --- | --- |
+| Review the tools | The receiver owner supplies one reviewed JSON file for all deployments. Keep tool order. List each irreversible write once, including an empty list when there are none. Include at least one read. |
+| Supply deployment choices | Give the receiver name, HTTPS endpoint, issuer, one workspace and distinct approved agent names on standard input. A public CA certificate is optional. Omit unused fields instead of supplying null. |
+| Choose permissions | The optional `door` object accepts only `erasure`, `personal_claims` and `private_answers`. Each defaults to false. Only true choices appear in the printed entry. |
+| Check the workspace | The loader accepts Discord, Slack and Teams workspace names. Signed-read placement requires Discord and the exact workspace served by the receiver. Personal reads also require a canonical Discord ID and an HTTPS application root. |
+| Prepare the entry | Run with the target settings. The entry command prints one element for the original server list. Keep the other entries. Review the explanation and registration digest on standard error. |
+| Compare the entry | Give the exact configured receiver name and the same reviewed file. The report on standard output compares names, kinds, order and irreversible warnings. Both commands check enabled registration destinations. |
+| Interpret the result | Exit 0 means the offline check succeeded. Exit 1 means a difference or registration refusal. Exit 2 means invalid input, usage or incomplete evidence. Old settings can produce a warning on standard error. |
+| Before installation | A successful file check does not contact the receiver, verify saved connections or enable signed reads. Verify keys, live discovery, permissions, outbound protection and registration collisions separately. |
+| Read JSON safely | Both command inputs reject duplicate members. The deployment loader validates the last value of a repeated member. |
+
+```json
+{
+  "tools": [
+    ["find_record", "read"],
+    ["change_record", "write"],
+    ["remove_record", "needs_a_person"]
+  ],
+  "cannot_undo": ["remove_record"]
+}
+```
+
+```json
+{
+  "name": "records",
+  "url": "https://records.example/mcp",
+  "issuer": "example-issuer",
+  "workspaces": ["discord:19"],
+  "agents": ["<approved name>"]
+}
+```
+
+```bash
+daimon mcp identity-entry reviewed.json < deployment-input.json
+daimon mcp identity-check-tools records reviewed.json
+```
+
 ### Review outstanding account erasure
 
 Removing a linked identity preserves its workspace's receiver work. The scheduler
