@@ -805,6 +805,103 @@ async def test_a_permanent_client_error_is_dropped_and_a_broken_kind_is_isolated
     )
 
 
+@pytest.mark.parametrize("point", ["limit", "stopped", "tail", "status"])
+async def test_provider_queue_exit_failure_stops_the_pass(
+    own_connections: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    point: str,
+) -> None:
+    sm = own_connections
+    tenant_id = uuid.uuid4()
+    items = ["s1", "s2"] if point in ("stopped", "status") else ["s1"]
+    async with sm.begin() as writer:
+        writer.add(
+            TenantRetirement(
+                tenant_id=tenant_id,
+                pending={"sessions": items, "hosts": ["reports"]},
+            )
+        )
+
+    calls: list[str] = []
+    removals: list[set[str]] = []
+    reads: list[uuid.UUID] = []
+    failure = OSError("queue transaction exit")
+    lock_item = store.lock_item
+    remove_done = store.remove_done
+    get_work = store.get_work
+
+    async def delete(item: str) -> None:
+        calls.append(item)
+
+    async def lock(session: AsyncSession, **kwargs: Any) -> bool:
+        if kwargs["item"] == "s2":
+            pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            async with sm.begin() as writer:
+                assert pid != await writer.scalar(text("SELECT pg_backend_pid()"))
+                await remove_done(
+                    writer,
+                    tenant_id=tenant_id,
+                    kind="sessions",
+                    done={"s2"},
+                    batch=kwargs["batch"],
+                )
+        return await lock_item(session, **kwargs)
+
+    def reject_commit(_session: object) -> None:
+        raise failure
+
+    def fail_close(session: AsyncSession) -> None:
+        close = session.close
+
+        async def close_then_fail() -> None:
+            await close()
+            raise failure
+
+        monkeypatch.setattr(session, "close", close_then_fail)
+
+    async def remove(session: AsyncSession, **kwargs: Any) -> bool:
+        if kwargs["kind"] == "sessions":
+            removals.append(set(kwargs["done"]))
+        removed = await remove_done(session, **kwargs)
+        if kwargs["kind"] == "sessions" and len(removals) == 1:
+            if point == "stopped":
+                fail_close(session)
+            elif point != "status":
+                await session.flush()
+                event.listen(session.sync_session, "before_commit", reject_commit)
+        return removed
+
+    async def read(session: AsyncSession, *, tenant_id: uuid.UUID) -> dict[str, list[str]] | None:
+        reads.append(tenant_id)
+        pending = await get_work(session, tenant_id=tenant_id)
+        if point == "status" and len(reads) == 1:
+            fail_close(session)
+        return pending
+
+    monkeypatch.setattr(tenant_retirement, "_REMOVE_BATCH", 1 if point == "limit" else 50)
+    monkeypatch.setattr(store, "lock_item", lock)
+    monkeypatch.setattr(store, "remove_done", remove)
+    monkeypatch.setattr(store, "get_work", read)
+    caught = None
+    try:
+        await tenant_retirement.clean_upstream(
+            sm, tenant_id=tenant_id, deleters=dict.fromkeys(store.PENDING_KINDS, delete)
+        )
+    except OSError as error:
+        caught = error
+
+    assert removals == [{"s1"}], "one queue removal attempt per completed set"
+    assert reads == ([tenant_id] if point == "status" else []), "no repeated status read"
+    assert caught is failure
+    assert calls == ["s1"]
+    async with sm() as reader:
+        queue = await reader.get(TenantRetirement, tenant_id)
+        assert queue is not None
+        remaining: list[str] = [] if point in ("stopped", "status") else ["s1"]
+        assert queue.pending == {"sessions": remaining, "hosts": ["reports"]}
+        assert (queue.tries, queue.failures, queue.next_attempt_at) == ({}, 0, None)
+
+
 async def test_a_stuck_item_is_passed_over_and_given_up_after_its_tries(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],

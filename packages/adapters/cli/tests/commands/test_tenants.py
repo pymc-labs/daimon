@@ -61,7 +61,7 @@ from daimon.testing.factories import (
     make_usage_event,
 )
 from rich.console import Console
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from typer.main import get_command
 from typer.testing import CliRunner
@@ -1955,6 +1955,9 @@ def test_historical_warning_failure_is_advisory(reviewed_cli, monkeypatch, query
         "replaced_queue",
         "inserted_queue",
         "initial_read",
+        "selection_commit",
+        "selection_close",
+        "count_close",
         "matching_queue",
         "matching_absent",
     ],
@@ -1971,6 +1974,23 @@ def test_provider_warning_failure_preserves_local_success(reviewed_cli, monkeypa
     initial = datetime(2026, 1, 1, tzinfo=UTC)
     replacement = datetime(2026, 1, 2, tzinfo=UTC)
     provider_case = failure not in ("provider_count", "clean_upstream")
+    selection_failed = failure in ("initial_read", "selection_commit", "selection_close")
+    cleanups: list[uuid.UUID] = []
+    exits: list[str] = []
+
+    def reject_commit(_session: object) -> None:
+        exits.append("selection_commit")
+        raise OSError("provider selection commit failed")
+
+    def fail_close(session: AsyncSession, point: str) -> None:
+        close = session.close
+
+        async def close_then_fail() -> None:
+            await close()
+            exits.append(point)
+            raise OSError("provider session close failed")
+
+        monkeypatch.setattr(session, "close", close_then_fail)
 
     async def insert_queue(session, created):
         await session.execute(
@@ -1994,7 +2014,11 @@ def test_provider_warning_failure_preserves_local_success(reviewed_cli, monkeypa
                 await writer.execute(
                     text("DELETE FROM tenant_retirements WHERE tenant_id = :id"), {"id": tenant_id}
                 )
-                if failure in ("replaced_queue", "matching_queue", "initial_read"):
+                if selection_failed or failure in (
+                    "replaced_queue",
+                    "matching_queue",
+                    "count_close",
+                ):
                     await insert_queue(writer, initial)
 
     async def unavailable(*args, **kwargs):
@@ -2010,9 +2034,17 @@ def test_provider_warning_failure_preserves_local_success(reviewed_cli, monkeypa
             reads.append(kwargs["tenant_id"])
             if failure == "initial_read":
                 await session.execute(text("SELECT 1 / 0"))
-            return await original_batch(session, **kwargs)
+            batch = await original_batch(session, **kwargs)
+            if failure in ("selection_commit", "selection_close"):
+                assert batch is not None and batch.pending["sessions"] == ("item-1",)
+                if failure == "selection_commit":
+                    event.listen(session.sync_session, "before_commit", reject_commit)
+                else:
+                    fail_close(session, "selection_close")
+            return batch
 
         async def clean(*args, **kwargs):
+            cleanups.append(kwargs["tenant_id"])
             if failure in ("replaced_queue", "inserted_queue"):
                 async with sm.begin() as writer:
                     if failure == "replaced_queue":
@@ -2026,6 +2058,8 @@ def test_provider_warning_failure_preserves_local_success(reviewed_cli, monkeypa
         async def record_count(*args, **kwargs):
             left = await original_count(*args, **kwargs)
             counts.append(left)
+            if failure == "count_close":
+                fail_close(args[0], "count_close")
             return left
 
         async def delete_item(item):
@@ -2046,16 +2080,22 @@ def test_provider_warning_failure_preserves_local_success(reviewed_cli, monkeypa
     warning = "I couldn't check provider cleanup. Check the tenant's cleanup queue."
     receiver = "Connected servers still owe account deletions."
     assert success in output and receiver in output
+    if provider_case:
+        assert reads == [tenant_id], "manual cleanup selects only one provider batch"
+        if failure in ("selection_commit", "selection_close", "count_close"):
+            assert exits == [failure], "the failure must occur after the real query"
+        expected_calls = ["item-1"] if failure in ("matching_queue", "count_close") else []
+        assert provider_calls == expected_calls, "only an accepted batch permits provider I/O"
+        assert cleanups == ([] if selection_failed else [tenant_id]), "skip failed selection"
+        if selection_failed:
+            assert counts == []
+        if failure == "count_close":
+            assert counts == [0], "the count was available inside the failed transaction"
     if failure in ("matching_queue", "matching_absent"):
         assert warning not in output and counts == [0]
     else:
-        assert warning in output
+        assert output.count(warning) == 1, "failed provider status must be reported once"
         assert output.index(success) < output.index(warning) < output.index(receiver)
-    if provider_case:
-        assert reads == [tenant_id], "manual cleanup selects only one provider batch"
-        assert provider_calls == (["item-1"] if failure == "matching_queue" else []), (
-            "only provider work from the originally selected batch may run"
-        )
 
     async def observe():
         async with sm() as session:
@@ -2067,18 +2107,17 @@ def test_provider_warning_failure_preserves_local_success(reviewed_cli, monkeypa
                 queue = (
                     await session.execute(
                         text(
-                            "SELECT created_at, pending, tries, next_attempt_at FROM tenant_retirements WHERE tenant_id = :id"
+                            "SELECT created_at, pending, tries, failures, next_attempt_at "
+                            "FROM tenant_retirements WHERE tenant_id = :id"
                         ),
                         {"id": tenant_id},
                     )
                 ).one_or_none()
-                if failure in ("replaced_queue", "inserted_queue", "initial_read"):
+                if selection_failed or failure in ("replaced_queue", "inserted_queue"):
                     assert queue is not None
-                    assert queue.created_at == (
-                        initial if failure == "initial_read" else replacement
-                    )
-                    assert queue.pending == {"sessions": ["item-1"]} and queue.tries == {}
-                    assert queue.next_attempt_at is None
+                    assert queue.created_at == (initial if selection_failed else replacement)
+                    assert queue.pending == {"sessions": ["item-1"]}
+                    assert (queue.tries, queue.failures, queue.next_attempt_at) == ({}, 0, None)
                 else:
                     assert queue is None
 

@@ -16,16 +16,21 @@ Integration tests cover:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import cast
 from urllib.parse import parse_qs, urlparse
+from uuid import UUID
 
 import httpx
 import pytest
 from aioresponses import aioresponses
 from cryptography.fernet import Fernet
+from daimon.adapters.mcp import oauth_slack
 from daimon.adapters.mcp.oauth_slack import (
     _enterprise_rejection_html,
     _error_html,
@@ -47,18 +52,30 @@ from daimon.core.config import (
     Settings,
     SlackSettings,
 )
+from daimon.core.defaults import provisioning
 from daimon.core.defaults.provisioning import provision_tenant, teardown_slack_install
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.slack_oauth import SLACK_USER_SCOPES, mint_state
-from daimon.core.stores.slack_bot_tokens import count_slack_bot_tokens, get_slack_bot_token
+from daimon.core.stores.domain import SlackBotTokenRow
+from daimon.core.stores.slack_bot_tokens import (
+    count_slack_bot_tokens,
+    delete_slack_bot_token,
+    get_slack_bot_token,
+)
 from daimon.core.stores.slack_user_tokens import get_slack_user_token
 from daimon.core.stores.tenant_ledger import get_balance
-from daimon.core.stores.tenants import get_tenant, list_tenants_by_platform
+from daimon.core.stores.tenants import (
+    get_tenant,
+    list_expired_archived_tenants,
+    list_tenants_by_platform,
+    set_provision_status,
+)
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from pydantic import HttpUrl, PostgresDsn, SecretStr
+from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 from starlette.routing import Route
 
@@ -611,45 +628,120 @@ async def test_callback_shows_success_without_promo_line_when_promo_lookup_fails
     assert "promo code" not in r.text, "the promo line should be left out"
 
 
+@pytest.mark.parametrize("order", ["sequential", "overlap"])
 async def test_callback_reinstall_after_uninstall_unarchives_tenant(
-    sessionmaker: async_sessionmaker[AsyncSession],
+    pooled_sessionmaker: async_sessionmaker[AsyncSession],
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    order: str,
 ) -> None:
-    """Reinstalling a workspace that uninstalled daimon leaves a live tenant.
-
-    Uninstall soft-archives the tenant; provision_tenant is ON CONFLICT DO
-    NOTHING on the existing row, so without an explicit clear the reinstalled
-    workspace kept archived_at set: its token worked, but the hub and the boot
-    defaults sweep treated it as gone.
-    """
-    await provision_tenant(sessionmaker, platform="slack", workspace_id=_SLACK_TEAM_ID)
-    tenant_id = derive_tenant_uuid(platform="slack", workspace_id=_SLACK_TEAM_ID)
-    await teardown_slack_install(sessionmaker, team_id=_SLACK_TEAM_ID, now=datetime.now(UTC))
-    async with sessionmaker() as session:
-        archived = await get_tenant(session, tenant_id)
-    assert archived is not None and archived.archived_at is not None
-
+    """A delayed uninstall cannot leave the new installation eligible for retirement."""
+    sm = pooled_sessionmaker
+    team = _SLACK_TEAM_ID
+    tenant_id = (await provision_tenant(sm, platform="slack", workspace_id=team)).tenant_id
+    event_time = datetime(2000, 1, 1, tzinfo=UTC)
+    cutoff = datetime(2001, 1, 1, tzinfo=UTC)
     fernet = build_multifernet((Fernet.generate_key().decode(),))
-    handler = _make_slack_exchange_handler()
+    async with sm.begin() as writer:
+        await writer.execute(
+            text(
+                "INSERT INTO slack_bot_tokens (team_id, encrypted_token, created_at, updated_at) "
+                "VALUES (:team, :token, :at, :at)"
+            ),
+            {"team": team, "token": fernet.encrypt(b"old"), "at": event_time},
+        )
+
+    archived = asyncio.Event()
+    clearing: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+    waits: list[bool] = []
+    results: list[bool] = []
+
+    async def read_old(session: AsyncSession, *, team_id: str) -> SlackBotTokenRow:
+        old = await get_slack_bot_token(session, team_id=team_id)
+        assert old is not None and old.updated_at == event_time
+        tasks.create_task(
+            teardown_slack_install(sm, team_id=team, now=event_time, event_time=event_time)
+        )
+        await archived.wait()
+        return old
+
+    async def clear(
+        factory: async_sessionmaker[AsyncSession], *, tenant_id: UUID, clear_archive: bool
+    ) -> bool:
+        assert factory is sm and clear_archive
+        async with db_committing_engine.connect() as connection:
+            pid = await connection.scalar(text("SELECT pg_backend_pid()"))
+            assert isinstance(pid, int)
+            await connection.commit()
+            clearing.set_result(pid)
+            pinned = async_sessionmaker(connection, expire_on_commit=False)
+            result = await set_provision_status(pinned, tenant_id=tenant_id, clear_archive=True)
+            results.append(result)
+            return result
+
+    async def delete_old(
+        session: AsyncSession, *, team_id: str, stored_at_or_before: datetime | None
+    ) -> int:
+        pending = await get_tenant(session, tenant_id)
+        assert pending is not None and pending.archived_at == event_time
+        archived.set()
+        pid = await clearing
+        assert pid != await session.scalar(text("SELECT pg_backend_pid()"))
+        fresh = await get_slack_bot_token(session, team_id=team_id)
+        assert fresh is not None and fresh.updated_at > event_time
+        for _ in range(100):
+            if results:
+                waits.append(False)
+                break
+            if await session.scalar(
+                text("SELECT pg_backend_pid() = ANY(pg_blocking_pids(:pid))"), {"pid": pid}
+            ):
+                waits.append(True)
+                break
+        else:
+            pytest.fail("the clear neither returned nor waited on teardown")
+        return await delete_slack_bot_token(
+            session, team_id=team_id, stored_at_or_before=stored_at_or_before
+        )
+
+    if order == "overlap":
+        monkeypatch.setattr(oauth_slack, "get_slack_bot_token", read_old)
+        monkeypatch.setattr(oauth_slack, "set_provision_status", clear)
+        monkeypatch.setattr(provisioning, "delete_slack_bot_token", delete_old)
+    else:
+        await teardown_slack_install(sm, team_id=team, now=event_time)
+        async with sm() as reader:
+            pending = await get_tenant(reader, tenant_id)
+            assert pending is not None and pending.archived_at == event_time
+            assert await get_slack_bot_token(reader, team_id=team) is None
+
+    handler = cast(Callable[[httpx.Request], httpx.Response], _make_slack_exchange_handler())
 
     def make_client() -> httpx.AsyncClient:
-        return httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=10.0)  # type: ignore[arg-type]
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=10.0)
 
     state = mint_state(signing_secret=_SIGNING_SECRET, now=time.time())
     app = _build_isolated_slack_app(
-        sessionmaker, settings=_build_slack_settings(), fernet=fernet, client_factory=make_client
+        sm, settings=_build_slack_settings(), fernet=fernet, client_factory=make_client
     )
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with (
+        httpx.AsyncClient(transport=transport, base_url="http://test") as client,
+        asyncio.timeout(4),
+        asyncio.TaskGroup() as tasks,
+    ):
         r = await client.get(f"/oauth/slack/callback?code={_SLACK_CODE}&state={state}")
     assert r.status_code == 200, r.text
-
-    async with sessionmaker() as session:
-        token_row = await get_slack_bot_token(session, team_id=_SLACK_TEAM_ID)
-        live = await get_tenant(session, tenant_id)
-    assert token_row is not None, "reinstall must store the fresh bot token"
-    assert live is not None and live.archived_at is None, (
-        "reinstall must clear archived_at left by the uninstall"
-    )
+    if order == "overlap":
+        assert waits == [True], "the clear must wait for the uncommitted archive"
+        assert results == [True]
+    async with sm() as reader:
+        token = await get_slack_bot_token(reader, team_id=team)
+        live = await get_tenant(reader, tenant_id)
+        due = await list_expired_archived_tenants(reader, archived_before=cutoff, limit=10)
+    assert token is not None and fernet.decrypt(token.encrypted_token) == b"xoxb-bot-token"
+    assert live is not None and (live.archived_at, live.retired_at) == (None, None)
+    assert tenant_id not in {row.tenant_id for row in due}
 
 
 async def test_callback_grants_advertised_signup_credit(
