@@ -95,15 +95,37 @@ async def _connections(
     report: SwapReport,
     registration: DoorRegistration,
     addresses: dict[str, str],
-) -> tuple[ConnectionPlan, ...]:
+    by_id: dict[str, BetaManagedAgentsAgent],
+) -> tuple[tuple[ConnectionPlan, ...], dict[str, frozenset[str]]]:
     owners = {
         derive_agent_uuid(tenant_id=report.tenant_id, ma_agent_id=agent.id): agent
         for agent in report.inventory.agents
     }
     records = await list_connection_metadata(session, tenant_id=report.tenant_id)
+    matches = {
+        url: tuple(sorted(key for key, address in addresses.items() if same_mcp_url(url, address)))
+        for url in {record[3] for record in records}
+    }
+    known = {agent.id: set(addresses).union(agent.source_names) for agent in owners.values()}
+    for item in report.outcomes:
+        row = item.source
+        if row.agent_id in known:
+            known[row.agent_id].add(row.tool_key.partition("/")[0])
+    for owner, _, name, url in records:
+        agent = owners.get(owner)
+        if agent is not None and name and matches[url]:
+            known[agent.id].add(name)
+
+    aliases: dict[str, frozenset[str]] = {}
+    for saved in owners.values():
+        bound = {entry.name for entry in by_id[saved.id].mcp_servers}
+        unrelated = bound.difference(saved.source_names)
+        aliases[saved.id] = frozenset(known[saved.id] - unrelated)
+
     endpoints = (registration.local_url, registration.upstream_url)
     plans: list[ConnectionPlan] = []
     for owner, kind, name, url in records:
+        matched = matches[url]
         agent = owners.get(owner)
         who = (
             f"Agent {agent.name} ({agent.id})"
@@ -111,9 +133,6 @@ async def _connections(
             else f"Unknown or inactive agent {owner}"
         )
         prefix = f"{who} saved {kind}"
-        matched = tuple(
-            sorted(key for key, address in addresses.items() if same_mcp_url(url, address))
-        )
         conflict = name == registration.name or any(
             same_receiver_endpoint(url, endpoint) is not False for endpoint in endpoints
         )
@@ -122,7 +141,7 @@ async def _connections(
             lines.append(f"{prefix} conflicts with {registration.name}")
         if matched:
             lines.append(f"{prefix} for {', '.join(matched)} needs review")
-        elif name and (name in addresses or (agent is not None and name in agent.source_names)):
+        elif name and name in (addresses if agent is None else aliases[agent.id]):
             lines.append(f"{prefix} uses an old server name at another address")
         plans.append(
             ConnectionPlan(
@@ -134,7 +153,7 @@ async def _connections(
                 tuple(lines),
             )
         )
-    return tuple(plans)
+    return tuple(plans), aliases
 
 
 def _operator(
@@ -192,18 +211,7 @@ def _resolve_move(
     platform: str,
     policy: ToolSafetyPolicy,
 ) -> ResolvedMove:
-    source = move.sources[0]
-    agent_id = source.agent_id
-    if source.space_id is not None and agent_id == f"space:{source.space_id}":
-        claimant = next(
-            (row.agent_id for row in spaces.bindings if row.id == source.space_id), None
-        )
-        named = next(
-            (item.agent_id for item in spaces.named if item.space_id == source.space_id), None
-        )
-        agent_id = claimant or named or agent_id
-
-    rooms = resolve_rooms(report, move, projected, spaces.routing, platform, agent_id=agent_id)
+    rooms = resolve_rooms(report, move, projected, spaces.routing, platform, spaces.placements)
     evidence = tuple(row for room in rooms for row in room.evidence)
     rows = tuple(dict.fromkeys((*move.sources, *move.existing, *evidence)))
     clash = len({(row.rule, row.scope) for row in rows if row.rule is not None}) > 1
@@ -212,9 +220,11 @@ def _resolve_move(
         if not rooms:
             clash = True
         for room in rooms:
-            clash |= any(
-                (row.rule, row.scope) != (room.rule.rule, room.rule.scope) for row in move.sources
-            )
+            if room.rule is None:
+                clash = True
+                continue
+            effective = room.rule.rule, room.rule.scope
+            clash |= any((row.rule, row.scope) != effective for row in move.sources)
         server, _, tool = move.tool_key.partition("/")
         denied = operator_denied_key(policy, server_name=server, tool_name=tool)
         if denied is not None:
@@ -238,8 +248,19 @@ def _move_line(decision: ResolvedMove) -> str:
         if not decision.rooms:
             result += ", destination placement needs review"
         for room in decision.rooms:
+            place = room.place
+            where = f"room {place.room}" if place.room is not None else "workspace"
+            if place.space is not None:
+                space = f"Space {place.space}"
+                where = space if place.room is None else f"{where} in {space}"
             winner = room.rule
-            result += f", effective saved {winner.rule}/{winner.scope} in room {room.room or 'all'}"
+            if place.agent_id is None:
+                result += f", calling agent needs review in {where}"
+            elif winner is None:
+                result += f", destination placement needs review in {where}"
+            else:
+                setting = f"{winner.rule}/{winner.scope}"
+                result += f", effective saved {setting} in {where} for {place.agent_id}"
         if decision.operator_denial is not None:
             result += f", operator deny {decision.operator_denial}"
     label = "Clash" if decision.clash else "Rule"
@@ -448,26 +469,12 @@ def _plan_agent(
     agent: BetaManagedAgentsAgent,
     record: Agent | None,
     report: SwapReport,
-    connections: tuple[ConnectionPlan, ...],
-    requested: frozenset[str],
+    qualifiers: frozenset[str],
     door: DoorServer,
     names: Table,
 ) -> AgentPlan:
     who = f"Agent {saved.name} ({saved.id}) v{saved.revision}"
     bindings = {server.name: server.url for server in agent.mcp_servers}
-    own = set(saved.source_names)
-    own.update(
-        item.source.tool_key.partition("/")[0]
-        for item in report.outcomes
-        if item.source.agent_id == saved.id
-    )
-    own.update(
-        connection.name
-        for connection in connections
-        if connection.agent_id == saved.id and connection.matched and connection.name
-    )
-    unrelated = set(bindings) - set(saved.source_names)
-    qualifiers = frozenset((own | set(requested)) - unrelated)
 
     source = ", ".join(saved.source_names)
     action = f"would move {source} to {door.name}" if source else "no old connection"
@@ -612,22 +619,21 @@ async def build_plan(rt: CliRuntime, sources: list[str], target: str, names: Tab
             if bound is not None and canonical_mcp_url(row.server_url) != bound:
                 raise IncompleteSwapRead("A saved source name has another address.")
         requested = frozenset(sources)
-        connections = await _connections(session, report, registration, addresses)
         by_id = {agent.id: agent for agent in agents}
+        connections, aliases = await _connections(session, report, registration, addresses, by_id)
         plans = tuple(
             _plan_agent(
                 saved,
                 by_id[saved.id],
                 local.get(saved.id),
                 report,
-                connections,
-                requested,
+                aliases[saved.id],
                 door,
                 names,
             )
             for saved in inventory.agents
         )
-        aliases = {plan.saved.id: plan.qualifiers for plan in plans}
+        # Space settings use the same per-agent names as prompts and saved connections.
         spaces = await plan_spaces(
             session,
             report,

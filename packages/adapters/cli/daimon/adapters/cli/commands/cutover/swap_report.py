@@ -403,9 +403,16 @@ async def _report(
 
 
 @dataclass(frozen=True)
-class RoomResult:
+class RulePlace:
     room: str | None
-    rule: ResolvedAgentToolRule
+    space: str | None
+    agent_id: str | None
+
+
+@dataclass(frozen=True)
+class RoomResult:
+    place: RulePlace
+    rule: ResolvedAgentToolRule | None
     evidence: tuple[StoredAgentToolRule, ...]
     proposed: tuple[WriteTarget, ...]
 
@@ -466,30 +473,21 @@ def resolve_rooms(
     projected: ProjectedRules,
     routing: Spaces,
     platform: str,
-    *,
-    agent_id: str | None = None,
+    placements: tuple[RulePlace, ...],
 ) -> tuple[RoomResult, ...]:
-    """Resolve the switch-day stored placement, without asserting a person's access."""
+    """Project saved restrictions independently at each applicable placement."""
     if move.reason is not None:
         return ()
     source = move.sources[0]
-    owner = agent_id or source.agent_id
     tool = current_tool_key(move.tool_key).partition("/")[2]
-    rooms: set[str | None] = {source.channel_id}
-    if source.channel_id is None:
-        rooms.update(routing.pinned)
-        rooms.update(row.channel_id for _, row in projected.rows if row.channel_id is not None)
-
     results: list[RoomResult] = []
-    for room in sorted(rooms, key=lambda value: value or ""):
+    for placement in placements:
+        room = placement.room
+        if source.channel_id is not None and room != source.channel_id:
+            continue
         standing = WORKSPACE_VIEW
-        if room is None and source.space_id is not None:
-            named = next(
-                (name for name, space in routing.named.items() if space == source.space_id),
-                None,
-            )
-            if named is not None:
-                standing = Standing((named,), "stored Space projection")
+        if placement.space is not None:
+            standing = Standing((placement.space,), "stored Space projection")
         place = Place(
             report.tenant_id,
             platform,
@@ -501,7 +499,15 @@ def resolve_rooms(
         applicable = rule_sources(place, routing)
         if source.space_id is not None and source.space_id not in applicable:
             continue
-        rows = rule_rows_for_agent(projected.rows, agent=owner, spaces=applicable)
+
+        # An unclaimed edit belongs only to its own agent. Placed edits follow the caller.
+        place_key = placement
+        if source.space_id is None:
+            place_key = replace(placement, agent_id=source.agent_id)
+        if place_key.agent_id is None:
+            results.append(RoomResult(place_key, None, (), ()))
+            continue
+        rows = rule_rows_for_agent(projected.rows, agent=place_key.agent_id, spaces=applicable)
         matches = tuple(
             (key, row)
             for key, row in server_matches(
@@ -512,6 +518,7 @@ def resolve_rooms(
         resolved = resolve_server_matches(matches)
         winner = stricter_agent_tool_rule(resolved.get(tool), resolved.get("*"))
         if winner is None:
+            results.append(RoomResult(place_key, None, (), ()))
             continue
         evidence = tuple(
             projected.originals[id(row)] for _, row in matches if id(row) in projected.originals
@@ -519,7 +526,7 @@ def resolve_rooms(
         proposed = tuple(
             projected.targets[id(row)] for _, row in matches if id(row) in projected.targets
         )
-        results.append(RoomResult(room, winner, evidence, proposed))
+        results.append(RoomResult(place_key, winner, evidence, proposed))
     return tuple(results)
 
 

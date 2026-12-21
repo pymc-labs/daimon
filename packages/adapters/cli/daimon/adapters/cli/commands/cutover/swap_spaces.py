@@ -26,7 +26,7 @@ from daimon.core.stores.spaces import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .swap_report import SwapReport
+from .swap_report import RulePlace, SwapReport
 
 
 @dataclass(frozen=True)
@@ -45,6 +45,7 @@ class SpacePlan:
     base: PolicyBase
     enabled: bool
     routing: Spaces
+    placements: tuple[RulePlace, ...]
     bindings: tuple[SpaceBinding, ...]
     pins: tuple[tuple[str, str], ...]
     named: tuple[PlannedSpace, ...]
@@ -75,6 +76,12 @@ async def plan_spaces(
     agents = {agent.id: agent.name for agent in report.inventory.agents}
     names = Counter(agents.values())
     rows = {binding.id: binding for binding in bindings}
+    active = {
+        name: agent_id
+        for agent_id, name in agents.items()
+        if names[name] == 1 and name in door.agents
+    }
+    callers: dict[uuid.UUID, str | None] = {}
     planned: list[PlannedSpace] = []
     if not enabled:
         lines.append("Rule projection uses the stored Space placements for switch day.")
@@ -83,6 +90,13 @@ async def plan_spaces(
         lines.append("The workspace Space row is missing.")
         review = True
     for binding in bindings:
+        declared_space = specs.get(binding.label) if binding.kind == "space" else None
+        selected = declared_space.agent if declared_space is not None else None
+        selected = selected or binding.pinned_agent or default_agent
+        if binding.agent_id is not None:
+            callers[binding.id] = binding.agent_id if binding.agent_id in agents else None
+        else:
+            callers[binding.id] = active.get(selected) if selected is not None else None
         prefix = f"Space {binding.label}"
         lines.append(f"{prefix} row {binding.id} kind {binding.kind}")
         if binding.kind == "space" and binding.label not in specs:
@@ -115,12 +129,10 @@ async def plan_spaces(
             lines.append(f"{prefix} carried setting {key} needs conversion")
             review = True
         binding = rows.get(space_id) if space_id is not None else None
-        owner = binding.agent_id if binding is not None else None
-        selected = spec.agent or (binding.pinned_agent if binding is not None else None)
-        if selected is None and owner is None:
-            selected = default_agent
-        if owner is None and selected is not None and names[selected] == 1:
-            owner = next(key for key, value in agents.items() if value == selected)
+        owner = callers.get(space_id) if space_id is not None else None
+        if binding is None:
+            fallback = spec.agent or default_agent
+            owner = active.get(fallback) if fallback is not None else None
 
         sources = set(requested)
         if owner is not None:
@@ -212,10 +224,30 @@ async def plan_spaces(
         if row.space_id is not None and row.space_id not in rows:
             lines.append(f"Rule {row.tool_key} refers to an unknown Space")
             review = True
+    routing = spaces_from(ids, policy, on=True)
+    workspace_agent = callers.get(routing.workspace) if routing.workspace is not None else None
+    placements = [RulePlace(None, None, workspace_agent)]
+    for name, space_id in sorted(routing.named.items()):
+        placements.append(RulePlace(None, name, callers.get(space_id)))
+
+    # Writer targets keep the source room. Include agent pins even without a saved room rule.
+    rooms = set(routing.pinned) | set(pins)
+    rooms.update(row.channel_id for row in report.saved_rules if row.channel_id is not None)
+    for room in sorted(rooms):
+        if room in routing.pinned:
+            placements.append(RulePlace(room, None, callers.get(routing.pinned[room])))
+            continue
+        caller = active.get(pins[room]) if room in pins else workspace_agent
+        placements.append(RulePlace(room, None, caller))
+        for name, space_id in sorted(routing.named.items()):
+            if not specs[name].rooms:
+                placements.append(RulePlace(room, name, callers.get(space_id)))
+
     return SpacePlan(
         base=base,
         enabled=enabled,
-        routing=spaces_from(ids, policy, on=True),
+        routing=routing,
+        placements=tuple(placements),
         bindings=tuple(bindings),
         pins=tuple(sorted(pins.items())),
         named=tuple(planned),

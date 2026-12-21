@@ -124,7 +124,8 @@ class Table:
         tools_alt = _alternatives(self._tools)
         if qualified_tools is not None:
             declared = _alternatives((*self._tools, *self._qualified_tools))
-            tools_alt = rf"(?:{declared}|[A-Za-z0-9_][A-Za-z0-9_-]*)"
+            # A sentence may end after a known name. Never rewrite a dotted prefix.
+            tools_alt = rf"(?:(?:{declared})(?!\.+[\w-])|[A-Za-z0-9_.-]+)"
         qualified = _alternatives((*self.servers, *qualifiers))
         self._pattern = re.compile(
             _BEFORE
