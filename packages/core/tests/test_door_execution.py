@@ -2897,6 +2897,385 @@ async def test_snapshot_requires_one_completed_entry(
         assert not active
 
 
+_OUTERS = ("transaction", "execution", "read", "personal")
+_INNERS = ("snapshot", "view")
+
+
+def _manager_cases():
+    for target in _OUTERS + _INNERS:
+        for actor in ("owner", "nested", "child"):
+            for stage in ("fresh", "broken", "closed", "thrown", "open"):
+                for op in ("enter", "check", "normal", "throw"):
+                    if stage == "fresh" and op == "enter":
+                        if target not in _INNERS or actor != "child":
+                            continue
+                    if stage == "open" and op != "enter":
+                        if actor != "child" or op != "check":
+                            continue
+                    yield target, f"{stage}-{actor}-{op}"
+            if actor != "owner":
+                for stage in ("starting", "closing"):
+                    for op in ("enter", "check", "normal", "throw"):
+                        yield target, f"{stage}-{actor}-{op}"
+                        if target == "read" and stage == "starting":
+                            yield target, f"reading-{actor}-{op}"
+                            yield target, f"confirming-{actor}-{op}"
+            if target in _INNERS:
+                yield target, f"late-{actor}-enter"
+        yield target, "publishing-child-enter"
+        yield target, "drop"
+    yield "read", "confirming-nested-root"
+    yield "read", "confirming-nested-retire"
+    yield "execution", "release-child-enter"
+    yield "read", "release-child-enter"
+    yield "execution", "compare-child-check"
+
+
+async def _drop_manager(api, make, inner, seen, active, patch):
+    import weakref
+
+    disposed = []
+    dispose = api._Attempt.dispose
+
+    async def record(attempt):
+        disposed.append(attempt)
+        return await dispose(attempt)
+
+    patch.setattr(api._Attempt, "dispose", record)
+
+    async def owner():
+        parent = make()
+        value = await parent.__aenter__()
+        (tx,) = seen
+        if inner:
+            manager = value.snapshot()
+            await manager.__aenter__()
+            assert await tx.inner.scalar(text("SELECT 42")) == 42
+        else:
+            manager = parent
+            del parent
+            if tx.state == "unused":
+                await _snapshot(tx)
+
+        held = dict(active)
+        assert len(held) == 2
+        ends = [side.ending for side in tx.attempt.sides]
+
+        # Retain the private body solely to rescue the unchanged product
+        # without allowing an uncontrolled finalizer to affect another test.
+        body = manager._body
+        reference = weakref.ref(manager)
+        del manager
+        pinned = reference() is not None
+        if not pinned:
+            error = CallerError("rescue")
+            await body.__aexit__(CallerError, error, None)
+            if inner:
+                with pytest.raises(api.ExecutionRefused, match="^invalid$"):
+                    await parent.__aexit__(None, None, None)
+        assert pinned
+        assert active == held
+        assert not tx.attempt.released
+        assert [side.ending for side in tx.attempt.sides] == ends
+        assert disposed == []
+
+        if inner:
+            with pytest.raises(api.ExecutionRefused, match="^invalid$"):
+                await parent.__aexit__(None, None, None)
+            assert reference() is None
+            before = len(disposed)
+            await body.__aexit__(GeneratorExit, GeneratorExit(), None)
+            assert len(disposed) == before
+            return None
+        return body
+
+    task = asyncio.create_task(owner())
+    body = await task
+    (tx,) = seen
+    if not inner:
+        barrier = asyncio.Event()
+        asyncio.get_running_loop().call_soon(barrier.set)
+        await barrier.wait()
+        assert tx.state == "retired"
+        pending = [job for job, attempt in api._disposals.items() if attempt is tx.attempt]
+        if pending:
+            await asyncio.gather(*pending)
+        assert disposed == [tx.attempt]
+        await body.__aexit__(GeneratorExit, GeneratorExit(), None)
+    assert disposed == [tx.attempt]
+    assert tx.attempt.released
+    assert not active
+
+
+async def _exercise_manager(api, run, pin, active, sql, patch, seen, target, mode):
+    inner = target in _INNERS
+    stage, actor, op = mode.split("-") if mode != "drop" else ("drop", "", "")
+    hits = []
+    error = CallerError("owner")
+
+    async def acquire(_db, _principal):
+        return None
+
+    async def read(db, facts, caller):
+        result = await _read_number(db, facts, caller)
+        if stage == "reading":
+            await probe()
+        return result
+
+    def make():
+        common = dict(
+            tenant_id=pin.execution.tenant_id,
+            account_id=pin.execution.account_id,
+            principal_id=run.principal_id,
+            deadline=asyncio.get_running_loop().time() + 3,
+        )
+        if target == "transaction":
+            return api._protected_transaction(run.sessions, acquire_context=acquire, **common)
+        if target in {"personal", "view"}:
+            return api.locked_personal_read(run.sessions, platform_user_id="7", **common)
+        if target == "read":
+            return _lock_read(run, api, pin, phase="release", read_snapshot=read)
+        return run.lock(api, pin.execution, phase="release")
+
+    if stage == "drop":
+        await _drop_manager(api, make, inner, seen, active, patch)
+        return
+
+    async def invoke():
+        try:
+            if stage == "publishing":
+                await seen[0].snapshot().__aenter__()
+            elif op == "enter":
+                await manager.__aenter__()
+            elif op == "check":
+                manager.require_owner()
+            elif op == "throw":
+                await manager.__aexit__(CallerError, CallerError("other"), None)
+            else:
+                await manager.__aexit__(None, None, None)
+        except Exception as exc:
+            return exc
+        return None
+
+    async def nested():
+        return await invoke()
+
+    async def probe():
+        assert not hits
+        hits.append(stage)
+        tx = seen[0] if seen else None
+        held, before = dict(active), len(sql)
+        if tx:
+            root = tx.active_snapshot
+            ends = [side.ending for side in tx.attempt.sides]
+            retired = tx.state == "retired"
+            released = tx.attempt.released
+        if actor == "child":
+            caught = await asyncio.create_task(invoke())
+        elif actor == "nested":
+            caught = await nested()
+        else:
+            caught = await invoke()
+        assert isinstance(caught, api.ExecutionRefused)
+        assert caught.reason == "invalid"
+        if tx:
+            assert tx.state == ("retired" if retired else "failed")
+            assert tx.attempt.released == released
+            assert tx.active_snapshot is root
+            assert [side.ending for side in tx.attempt.sides] == ends
+            if not retired:
+                assert len(held) == 2 and not released
+                if stage != "release":
+                    tx.original.check()
+                if root is not None and tx.snapshot_side.ending is None:
+                    root.check()
+        assert active == held and len(sql) == before
+
+    begin = api._begin
+
+    async def started(db, conn, statement):
+        result = await begin(db, conn, statement)
+        if ("READ ONLY" in statement) == inner:
+            if stage == "broken":
+                raise error
+            await probe()
+        return result
+
+    if stage in {"starting", "broken"}:
+        patch.setattr(api, "_begin", started)
+
+    if target == "read" and stage in {"starting", "confirming"}:
+        required = api._required_stamp
+        stamps = []
+
+        async def stamped(db, *, facts):
+            if stage == "starting":
+                pytest.fail("Invalidated acquisition reached the first stamp")
+            stamp = await required(db, facts=facts)
+            (tx,) = seen
+            assert db is tx.original.db and stamp == pin.stamp
+            stamps.append(tx.state)
+            if len(stamps) == 2:
+                assert stamps == ["unused", "closed"]
+                assert tx.active_snapshot is None
+                if op == "root":
+                    await db.rollback()
+                    replacement = await db.begin()
+                    assert replacement is not tx.original.session_tx
+                    hits.append(stage)
+                elif op == "retire":
+                    tx.state = "retired"
+                    hits.append(stage)
+                else:
+                    await probe()
+            return stamp
+
+        patch.setattr(api, "_required_stamp", stamped)
+
+    if stage == "closing":
+        if inner:
+            obj, name = api._Attempt, "wait_for_end"
+        elif target == "transaction":
+            obj, name = api, "_finish"
+        else:
+            obj, name = api._ProtectedTransaction, "commit"
+        original = getattr(obj, name)
+
+        async def closing(*args, **kwargs):
+            if target == "transaction":
+                try:
+                    await probe()
+                finally:
+                    await original(*args, **kwargs)
+                return None
+            await probe()
+            return await original(*args, **kwargs)
+
+        patch.setattr(obj, name, closing)
+
+    if stage == "release":
+        require = api._require_not_cancelled
+
+        async def after_commit(db, *, pin):
+            await require(db, pin=pin)
+            if seen and db.get_transaction() is not seen[0].original.session_tx:
+                await probe()
+
+        patch.setattr(api, "_require_not_cancelled", after_commit)
+
+    async def exercise():
+        if stage == "fresh":
+            await probe()
+            if inner:
+                return
+        if stage == "broken":
+            with pytest.raises(CallerError) as raised:
+                await manager.__aenter__()
+            assert raised.value is error
+            await probe()
+            return
+        unwound = []
+        if stage == "publishing":
+            body = manager._body
+
+            @asynccontextmanager
+            async def observed():
+                async with body as value:
+                    await probe()
+                    try:
+                        yield value
+                    except BaseException as exc:
+                        unwound.append((asyncio.current_task(), exc))
+                        raise
+
+            patch.setattr(manager, "_body", observed())
+
+        if stage in {"starting", "reading", "confirming", "publishing"}:
+            with pytest.raises(api.ExecutionRefused, match="^invalid$") as caught:
+                async with manager:
+                    pytest.fail("Interrupted entry yielded")
+            if stage == "publishing":
+                assert unwound == [(asyncio.current_task(), caught.value)]
+            if stage in {"confirming", "publishing"}:
+                (tx,) = seen
+                assert manager._use.phase == "spent"
+                if inner:
+                    assert tx.state == "failed"
+                    assert tx.snapshot_side.ending is not None
+                    assert len(active) == 2 and not tx.attempt.released
+                else:
+                    assert tx.state == "retired" and tx.attempt.released
+                    assert not active
+            return
+
+        body_completed = False
+        try:
+            async with manager as value:
+                try:
+                    manager.require_owner()
+                except api.ExecutionRefused:
+                    pytest.fail("The admitted owner lost its continuation")
+                if inner:
+                    assert await seen[0].inner.scalar(text("SELECT 42")) == 42
+                elif target == "read":
+                    assert value[1] == 42
+                else:
+                    await _snapshot(seen[0])
+                if stage == "open":
+                    await probe()
+                elif stage == "compare":
+                    compare = api._compare_execution
+
+                    async def interrupted(*args, **kwargs):
+                        result = await compare(*args, **kwargs)
+                        await probe()
+                        return result
+
+                    patch.setattr(api, "_compare_execution", interrupted)
+                    with pytest.raises(api.ExecutionRefused, match="^invalid$"):
+                        await value.recheck()
+                body_completed = True
+                if stage == "thrown":
+                    raise error
+        except CallerError as raised:
+            assert stage == "thrown" and raised is error
+        except api.ExecutionRefused as refused:
+            assert body_completed
+            assert stage in {"open", "closing", "release", "compare"}
+            assert refused.reason == "invalid"
+            assert target != "transaction" or stage == "open"
+        else:
+            assert stage in {"fresh", "closed"} or (target == "transaction" and stage == "closing")
+        assert body_completed
+        if stage in {"closed", "thrown"}:
+            await probe()
+
+    parent = make()
+    if inner:
+        completed = False
+        with pytest.raises(api.ExecutionRefused, match="^invalid$"):
+            async with parent as locked:
+                manager = locked.snapshot()
+                if stage == "late":
+                    await manager.__aenter__()
+                else:
+                    await exercise()
+                completed = True
+        assert completed
+        if stage == "late":
+            before = len(sql)
+            try:
+                await probe()
+            finally:
+                await manager.__aexit__(None, None, None)
+            assert len(sql) == before
+    else:
+        manager = parent
+        await exercise()
+
+    assert hits == [stage]
+
+
 @pytest.mark.parametrize(
     ("target", "mode"),
     [
@@ -2904,7 +3283,8 @@ async def test_snapshot_requires_one_completed_entry(
         for target in ("transaction", "execution", "read", "snapshot", "retired")
         for mode in ("normal", "throw")
     ]
-    + [("recheck", "call")],
+    + [("recheck", "call")]
+    + list(_manager_cases()),
 )
 async def test_foreign_use_preserves_owner_exit(
     execution_api, running_execution, inspect_pool, monkeypatch, target, mode
@@ -2935,6 +3315,19 @@ async def test_foreign_use_preserves_owner_exit(
     async with running_execution() as run:
         pin, _ = await _identify_read(run, api)
         active, sql = inspect_pool(run.sessions.kw["bind"])
+        if mode == "drop" or "-" in mode:
+            with monkeypatch.context() as patch:
+                patch.setattr(api._ProtectedTransaction, "guard_connections", capture)
+                await _exercise_manager(api, run, pin, active, sql, patch, seen, target, mode)
+            assert not active
+            for tx in seen:
+                assert tx.state == "retired"
+                assert tx.attempt.released
+                assert len(tx.attempt.sides) == 2
+                assert all(side.returned() for side in tx.attempt.sides)
+            await _decision(run, api, pin.execution)
+            assert not active
+            return
         if target == "transaction":
             outer = api._protected_transaction(
                 run.sessions,

@@ -2592,7 +2592,7 @@ async def test_personal_operation_cannot_recover_after_failure_or_retirement(
     _confirmed(await _owned(room, request))
 
 
-@pytest.mark.parametrize("mode", ["normal", "throw", "during"])
+@pytest.mark.parametrize("mode", ["normal", "throw", "during", "enter", "during-enter"])
 async def test_personal_foreign_exit_cannot_accept_evidence(
     certified_room, pinned_identity, owned_clock, monkeypatch, mode
 ):
@@ -2619,18 +2619,20 @@ async def test_personal_foreign_exit_cannot_accept_evidence(
     async def child():
         attempts.append(mode)
         try:
-            if mode == "throw":
+            if mode in {"enter", "during-enter"}:
+                await manager.__aenter__()
+            elif mode == "throw":
                 await manager.__aexit__(ValueError, ValueError("child"), None)
             else:
                 await manager.__aexit__(None, None, None)
         except door_execution.ExecutionRefused as error:
             return error.reason
-        except RuntimeError as error:
+        except (AttributeError, RuntimeError) as error:
             return type(error).__name__
         return None
 
     async def checked_commit(tx):
-        assert mode == "during"
+        assert mode in {"during", "during-enter"}
         assert await asyncio.create_task(child()) == "invalid"
         assert tx.state == "failed"
         await commit(tx)
@@ -2645,7 +2647,7 @@ async def test_personal_foreign_exit_cannot_accept_evidence(
                 await locked.lock_identity(identity)
                 _confirmed(await locked.evidence(request))
                 assert owned_clock == ["A", "B"]
-                if mode != "during":
+                if mode not in {"during", "during-enter"}:
                     reason = await asyncio.create_task(child())
                     assert finishes == []
                     assert reason == "invalid"

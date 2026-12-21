@@ -297,7 +297,7 @@ async def test_personal_snapshot_has_one_owner_and_one_completed_entry(
     else:
         with pytest.raises(door_execution.ExecutionRefused) as refused:
             async with reader.read() as locked:
-                if use in {"child-first", "concurrent", "child-exit"}:
+                if use in {"child-first", "concurrent", "child-exit", "child-throw"}:
                     owner = asyncio.current_task()
                     end = door_execution._Side.end
 
