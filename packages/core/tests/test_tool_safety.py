@@ -1223,9 +1223,9 @@ def test_the_operators_deny_refuses_every_daimon_tool(
 
 
 def test_the_deny_list_is_read_for_a_call_in_one_place() -> None:
-    """Every path asks `operator_denied_key`; a second reading of `denied` is how a path
-    came to skip it. The two readers left project the list, they do not decide a call:
-    the self-hosted harness's own policy and a built-in's `builtin/<name>` entries."""
+    """Every call asks `operator_denied_key`. The harness and built-ins project rules.
+    Personal evidence may copy the complete operator tuple once for validation and
+    comparison. Its call decisions still go through `personal_tools_in`."""
     import ast
     from pathlib import Path
 
@@ -1240,7 +1240,27 @@ def test_the_deny_list_is_read_for_a_call_in_one_place() -> None:
         rel = path.relative_to(root).as_posix()
         if ".venv" in rel:
             continue
-        for node in ast.walk(ast.parse(path.read_text())):
+        tree = ast.parse(path.read_text())
+        projection = None
+        if rel == "packages/core/daimon/core/personal_access.py":
+            (settings,) = (
+                node
+                for node in tree.body
+                if isinstance(node, ast.FunctionDef) and node.name == "_settings_inputs"
+            )
+            (projection,) = (
+                node.value
+                for node in ast.walk(settings)
+                if isinstance(node, ast.Assign) and ast.unparse(node) == "denied = safety.denied"
+            )
+            assert sorted(
+                ast.unparse(node)
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Attribute) and node.attr == "denied"
+            ) == ["safety.denied", "tools.denied"]
+        for node in ast.walk(tree):
+            if node is projection:
+                continue
             if (
                 isinstance(node, ast.Attribute)
                 and node.attr == "denied"
