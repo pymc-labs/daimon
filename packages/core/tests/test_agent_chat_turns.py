@@ -248,6 +248,31 @@ async def turns(world, db_committing_engine, monkeypatch):
         yield work
 
 
+async def test_a_failed_assertion_releases_every_chat_runner(
+    world, db_committing_engine, monkeypatch
+):
+    with pytest.raises(AssertionError, match="deliberate failure"):
+        async with owned_chats(world, db_committing_engine, monkeypatch) as work:
+            stopped = Harness()
+            gone = work.process(stopped)
+            rows = [
+                await gone.start(world.caller, agent_name="helper", message=message)
+                for message in "abc"
+            ]
+            for row in rows:
+                await work.ready(gone, stopped, row)
+            assert len(stopped.waiters) == 6
+            raise AssertionError("deliberate failure")
+
+    assert stopped.release.is_set()
+    assert not stopped.waiters
+    assert len(work.runners) == 3
+    assert all(task.done() for task in work.runners)
+    assert all(task.done() for task in work.beats)
+    assert not gone._tasks
+    assert not gone._runners
+
+
 async def test_a_conversation_runs_its_turns_on_one_session_and_keeps_their_cost(world) -> None:
     harness = Harness()
     harness.release.set()
@@ -712,6 +737,37 @@ async def test_a_stale_turn_of_an_archived_or_stopped_conversation_is_ended_not_
     final = [await sweeper.get(r.tenant_id, r.id) for r in rows]
     assert [(r.status, r.error) for r in final if r] == [("idle", None)] * 3
     assert [r.message for r in harness.requests] == ["queued"]
+
+
+async def test_a_finished_stale_turn_survives_another_transactions_rollback(world, turns):
+    stopped = Harness()
+    gone = turns.process(stopped)
+    row = await gone.start(world.caller, agent_name="helper", message="stop")
+    await turns.ready(gone, stopped, row)
+    assert row.turn_id is not None
+    key = {"tenant_id": row.tenant_id, "conversation_id": row.id}
+    stale = NOW - timedelta(minutes=5)
+    async with world.deps.sessionmaker.begin() as db:
+        await conversations.request_cancel(db, **key, now=stale)
+        await conversations.heartbeat(db, **key, turn_id=row.turn_id, now=stale)
+
+    answering = Harness()
+    answering.release.set()
+    reader = turns.process(answering)
+    before = await reader.get(row.tenant_id, row.id)
+    assert before is not None and before.status == "running"
+
+    async with world.deps.sessionmaker() as other:
+        await other.scalar(text("SELECT pg_backend_pid()"))
+        claim = asyncio.create_task(reader.reattach(before))
+        assert await claim
+        await reader.wait()
+        await other.rollback()
+
+    done = await reader.get(row.tenant_id, row.id)
+    assert done is not None
+    assert (done.status, done.error) == ("idle", None)
+    assert answering.requests == []
 
 
 async def test_an_admission_error_that_is_no_refusal_ends_the_follow_up_with_a_plain_error(
