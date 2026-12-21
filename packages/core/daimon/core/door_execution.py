@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping
 from contextlib import (
     AbstractAsyncContextManager,
     AsyncExitStack,
@@ -36,7 +36,7 @@ from daimon.core.signed_evidence import (
     finite_number,
     valid_evidence_timestamp,
 )
-from daimon.core.stores import UnflushedReadState, mux_state
+from daimon.core.stores import UnflushedReadState, mux_state, write_proofs
 from daimon.core.stores.access_policy import lock_policy_writes_shared_once
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import (
@@ -207,7 +207,13 @@ def _execution_errors() -> Iterator[None]:
 
 
 async def _read_acquisition(
-    session: AsyncSession, slot: Slot, *, session_id: str, pin: ExecutionPin | None, lock: bool
+    session: AsyncSession,
+    slot: Slot,
+    *,
+    session_id: str,
+    pin: ExecutionPin | None,
+    lock: bool,
+    owner: Lease | None = None,
 ) -> tuple[ProviderBinding, Lease]:
     binding = await mux_state.read_execution_binding(session, slot, lock=lock)
     if binding == "missing":
@@ -230,11 +236,17 @@ async def _read_acquisition(
     if isinstance(current, str):
         raise ExecutionRefused(current)
     active, _ = current
+    if owner is not None and _acquisition(owner) != _acquisition(active):
+        raise ExecutionRefused("changed")
     return binding, active
 
 
 async def _compare_execution(
-    session: AsyncSession, identity: DoorAuthority | ExecutionPin, *, lock: Phase | None = None
+    session: AsyncSession,
+    identity: DoorAuthority | ExecutionPin,
+    *,
+    lock: Phase | None = None,
+    owner: Lease | None = None,
 ) -> ExecutionFacts:
     tenant_id, account_id, agent_id = identity.tenant_id, identity.account_id, identity.agent_id
     pin = identity if isinstance(identity, ExecutionPin) else None
@@ -248,6 +260,7 @@ async def _compare_execution(
                 session_id=identity.ma_session_id,
                 pin=identity,
                 lock=lock is not None,
+                owner=owner,
             )
         if lock is not None:
             await lock_origin_grant(session, grant=grant)
@@ -959,16 +972,17 @@ class _ProtectedTransaction:
             raise
 
 
+class _Rediscover(Exception):
+    """Retry after the original transaction and both reservations have ended."""
+
+
 @asynccontextmanager
-async def _transaction_body[T](
+async def _reserved_body[T](
     use: _Use,
     sessions: Sessions,
     *,
-    tenant_id: UUID,
-    account_id: UUID,
-    principal_id: UUID,
     deadline: float,
-    acquire_context: Callable[[AsyncSession, PlatformPrincipalRow], Awaitable[T]],
+    prepare: Callable[[_ProtectedTransaction], Awaitable[T]],
 ) -> AsyncGenerator[tuple[_ProtectedTransaction, T], None]:
     if not finite_number(deadline):
         raise ExecutionRefused("invalid")
@@ -976,7 +990,7 @@ async def _transaction_body[T](
         raise ExecutionRefused("unavailable")
     timeout = asyncio.timeout_at(deadline)
 
-    async def acquire() -> tuple[_ProtectedTransaction, T]:
+    async def reserve() -> tuple[_ProtectedTransaction, T] | None:
         attempt = _Attempt(deadline)
         try:
             with _execution_errors():
@@ -1001,53 +1015,31 @@ async def _transaction_body[T](
                     or a.proxy.dbapi_connection is b.proxy.dbapi_connection
                 ):
                     raise ExecutionRefused("unavailable")
-                outer = AsyncSession(
-                    a.conn,
-                    expire_on_commit=False,
-                    autoflush=False,
-                    close_resets_only=False,
-                    info=dict(information or {}),
-                )
-                a.db = outer
-                inner = AsyncSession(
-                    b.conn,
-                    expire_on_commit=False,
-                    autoflush=False,
-                    close_resets_only=False,
-                    info=dict(information or {}),
-                )
-                b.db = inner
+
+                def session_for(side: _Side) -> AsyncSession:
+                    side.db = AsyncSession(
+                        side.conn,
+                        expire_on_commit=False,
+                        autoflush=False,
+                        close_resets_only=False,
+                        info=dict(information or {}),
+                    )
+                    return side.db
+
+                outer, inner = session_for(a), session_for(b)
                 original = await _begin(
                     outer, a.conn, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE"
                 )
-                try:
-                    await fence_writers(outer, str(account_id), principal_ids=(str(principal_id),))
-                except ScopeViolation:
-                    raise ExecutionRefused("changed") from None
-
-            original.check()
-            await lock_policy_writes_shared_once(outer, tenant_id=tenant_id)
-            original.check()
-            with _execution_errors():
-                try:
-                    await lock_execution_tenant(outer, tenant_id=tenant_id)
-                except NoResultFound:
-                    raise ExecutionRefused("changed") from None
-                original.check()
-                principal = await lock_platform_principal(outer, principal_id=principal_id)
-                original.check()
-                if principal is None or (
-                    principal.id,
-                    principal.tenant_id,
-                    principal.platform,
-                    principal.account_id,
-                    principal.foreign_home_id,
-                ) != (principal_id, tenant_id, "discord", account_id, None):
-                    raise ExecutionRefused("changed")
-
-            context = await acquire_context(outer, principal)
-            original.check()
-            return _ProtectedTransaction(attempt, original, inner, b), context
+            transaction = _ProtectedTransaction(attempt, original, inner, b)
+            try:
+                context = await prepare(transaction)
+            except _Rediscover:
+                transaction.state = "retired"
+            except BaseException:
+                transaction.state = "retired"
+                raise
+            else:
+                return transaction, context
         except BaseException as error:
             if not isinstance(error, FenceUnavailable) and not timeout.expired():
                 timeout.reschedule(None)
@@ -1055,6 +1047,14 @@ async def _transaction_body[T](
             if isinstance(error, FenceUnavailable):
                 raise FenceUnavailable(min(error.deadline, deadline), error.reason) from None
             raise
+        await _finish(attempt)
+        return None
+
+    async def acquire() -> tuple[_ProtectedTransaction, T]:
+        while True:
+            result = await reserve()
+            if result is not None:
+                return result
 
     try:
         async with timeout:
@@ -1067,7 +1067,6 @@ async def _transaction_body[T](
                     label="door_execution",
                 )
             try:
-                transaction.guard_connections()
                 use.bind(transaction)
                 yield transaction, context
                 transaction.require_snapshot()
@@ -1091,6 +1090,55 @@ async def _transaction_body[T](
         if timeout.expired():
             raise ExecutionRefused("unavailable") from None
         raise
+
+
+@asynccontextmanager
+async def _transaction_body[T](
+    use: _Use,
+    sessions: Sessions,
+    *,
+    tenant_id: UUID,
+    account_id: UUID,
+    principal_id: UUID,
+    deadline: float,
+    acquire_context: Callable[[AsyncSession, PlatformPrincipalRow], Awaitable[T]],
+) -> AsyncGenerator[tuple[_ProtectedTransaction, T], None]:
+    async def prepare(transaction: _ProtectedTransaction) -> T:
+        original = transaction.original
+        outer = original.db
+        with _execution_errors():
+            try:
+                await fence_writers(outer, str(account_id), principal_ids=(str(principal_id),))
+            except ScopeViolation:
+                raise ExecutionRefused("changed") from None
+
+        original.check()
+        await lock_policy_writes_shared_once(outer, tenant_id=tenant_id)
+        original.check()
+        with _execution_errors():
+            try:
+                await lock_execution_tenant(outer, tenant_id=tenant_id)
+            except NoResultFound:
+                raise ExecutionRefused("changed") from None
+            original.check()
+            principal = await lock_platform_principal(outer, principal_id=principal_id)
+            original.check()
+            if principal is None or (
+                principal.id,
+                principal.tenant_id,
+                principal.platform,
+                principal.account_id,
+                principal.foreign_home_id,
+            ) != (principal_id, tenant_id, "discord", account_id, None):
+                raise ExecutionRefused("changed")
+
+        context = await acquire_context(outer, principal)
+        original.check()
+        transaction.guard_connections()
+        return context
+
+    async with _reserved_body(use, sessions, deadline=deadline, prepare=prepare) as pair:
+        yield pair
 
 
 _protected_transaction = _owned_context(_transaction_body)
@@ -1401,10 +1449,7 @@ async def _execution_body(
 ) -> AsyncGenerator[LockedExecution, None]:
     if phase not in ("dispatch", "release"):
         raise ExecutionRefused("invalid")
-    try:
-        acquisition_key(pin)
-    except ValueError:
-        raise ExecutionRefused("invalid") from None
+    _acquisition(pin)
 
     async def acquire_execution(
         outer: AsyncSession, _principal: PlatformPrincipalRow
@@ -1438,11 +1483,7 @@ async def _execution_body(
         transaction.require_snapshot()
         with _execution_errors():
             final = await locked.recheck()
-            execution_deadline = final.sampled_at + min(
-                (final.origin.expires_at - final.checked_at).total_seconds(),
-                (final.lease.expires_at - final.checked_at).total_seconds()
-                - LEASE_MARGIN.total_seconds(),
-            )
+            execution_deadline = _execution_deadline(final)
             if loop.time() >= deadline:
                 raise ExecutionRefused("unavailable")
             if loop.time() >= execution_deadline:
@@ -1457,6 +1498,188 @@ async def _execution_body(
 
 
 locked_execution = _owned_context(_execution_body)
+
+
+def _acquisition(value: ExecutionPin | Lease) -> tuple[Slot, str, int, str, datetime]:
+    try:
+        return acquisition_key(value)
+    except ValueError:
+        raise ExecutionRefused("invalid") from None
+
+
+def _execution_deadline(facts: ExecutionFacts) -> float:
+    return facts.sampled_at + min(
+        (facts.origin.expires_at - facts.checked_at).total_seconds(),
+        (facts.lease.expires_at - facts.checked_at).total_seconds() - LEASE_MARGIN.total_seconds(),
+    )
+
+
+async def _stamped_execution_in(db: AsyncSession, pin: ReadPin) -> ExecutionFacts:
+    facts = await _compare_execution(db, pin.execution)
+    await _confirm_stamp(db, facts=facts, expected=pin.stamp)
+    return facts
+
+
+type ProofComparison[T] = Callable[
+    [AsyncSession, ExecutionFacts, T, write_proofs.Subject, Mapping[UUID, write_proofs.Subject]],
+    Awaitable[tuple[write_proofs.LockedAuthority, float]],
+]
+
+
+async def run_proof_transaction[T](
+    sessions: Sessions,
+    *,
+    pin: ReadPin,
+    owner: Lease,
+    run: UUID,
+    deadline: float,
+    build: Callable[[write_proofs.CompareAuthority], write_proofs.AuthorityEvent],
+    observe: Callable[[AsyncSession, ExecutionFacts], Awaitable[T]],
+    confirm: ProofComparison[T],
+) -> write_proofs.Result:
+    """Compare live proof authority in the store's transaction.
+
+    Build once from pinned inputs. Callbacks perform local database work only.
+    Confirm the original credential, candidate and subjects on A, returning
+    authority and its absolute monotonic cutoff. A result conveys no permit.
+    """
+    p = pin.execution
+    _acquisition(p)
+    _acquisition(owner)
+    active: _ProtectedTransaction | None = None
+    recovery: datetime | None = None
+    limit = deadline
+
+    def check_time() -> None:
+        task = asyncio.current_task()
+        if task is None or task.cancelling():
+            raise asyncio.CancelledError
+        if not _remaining(deadline):
+            raise ExecutionRefused("unavailable")
+        if not _remaining(limit):
+            raise ExecutionRefused("expired")
+
+    async def check(db: AsyncSession, *, approval_expiry: datetime | None = None) -> datetime:
+        nonlocal limit
+        tx = active
+        bound = recovery
+        if tx is None or tx.original.db is not db or bound is None:
+            raise ExecutionRefused("changed")
+        tx.check_operation("closed")
+        facts = await _stamped_execution_in(db, pin)
+        sampled = asyncio.get_running_loop().time()
+        now = await mux_state.database_clock(db)
+        if now >= facts.origin.expires_at or facts.lease.expires_at - now <= LEASE_MARGIN:
+            raise ExecutionRefused("expired")
+        if approval_expiry is not None:
+            bound = min(bound, approval_expiry)
+        limit = min(limit, _execution_deadline(facts), sampled + (bound - now).total_seconds())
+        tx.check_operation("closed")
+        check_time()
+        return now
+
+    async def compare(
+        db: AsyncSession,
+        tenant: UUID,
+        reference: write_proofs.Subject,
+        records: Mapping[UUID, write_proofs.Subject],
+    ) -> write_proofs.LockedAuthority:
+        nonlocal limit, recovery
+        tx = active
+        if tx is None or tx.original.db is not db:
+            raise ExecutionRefused("invalid")
+        tx.check_operation("unused")
+        source = reference.evidence.source
+        if (
+            tenant != p.tenant_id
+            or reference.account_id != p.account_id
+            or reference.agent_id != p.agent_id
+            or reference.platform_user_id != pin.stamp.author_id
+            or source.principal_id != str(pin.stamp.principal_id)
+            or source.provider_session_id != p.ma_session_id
+            or source.message_id != p.message_id
+            or source.parent_channel_id != p.parent_id
+            or source.thread_id != p.thread_id
+            or reference.evidence.execution.origin_id != str(p.origin_id)
+            or reference.evidence.execution.mapping_id != str(p.mapping_id)
+        ):
+            raise ExecutionRefused("changed")
+        recovery = reference.evidence.execution.recovery_deadline
+        first = await _compare_execution(db, p, lock="dispatch", owner=owner)
+        with _execution_errors():
+            await _confirm_stamp(db, facts=first, expected=pin.stamp)
+            async with tx.snapshot() as snapshot:
+                candidate = await observe(snapshot, first)
+            tx.check_operation("closed")
+            fresh = await _stamped_execution_in(db, pin)
+            authority, cutoff = await confirm(db, fresh, candidate, reference, records)
+            tx.check_operation("closed")
+            if not finite_number(cutoff):
+                raise ExecutionRefused("invalid")
+            limit = min(limit, cutoff, _execution_deadline(fresh))
+            check_time()
+            return authority
+
+    item = build(compare)
+    if item.compare is not compare:
+        raise ExecutionRefused("invalid")
+
+    async def prepare(tx: _ProtectedTransaction) -> write_proofs.Result:
+        nonlocal active, limit, recovery
+        active, limit, recovery = tx, deadline, None
+        tx.guard_connections()
+        db = tx.original.db
+        after_locks = False
+
+        async def clock(session: AsyncSession) -> datetime:
+            nonlocal after_locks
+            after_locks = True
+            return await check(session)
+
+        def premature_commit(*_args: object) -> Never:
+            tx.refuse_use()
+
+        root = tx.original.conn.sync_connection
+        event.listen(root, "commit", premature_commit)
+        event.listen(db.sync_session, "before_commit", premature_commit)
+        try:
+            result = await write_proofs.apply(
+                db, tenant=p.tenant_id, run=run, event=item, clock=clock
+            )
+        except write_proofs.MissingTenant:
+            raise ExecutionRefused("changed") from None
+        except write_proofs.Rediscover:
+            tx.require_live_owner()
+            tx.original.check()
+            if after_locks:
+                raise ExecutionRefused("unavailable") from None
+            raise _Rediscover from None
+        except FenceUnavailable:
+            if after_locks or tx.state != "unused":
+                raise ExecutionRefused("unavailable") from None
+            raise
+        finally:
+            event.remove(db.sync_session, "before_commit", premature_commit)
+            event.remove(root, "commit", premature_commit)
+        if tx.state == "unused":
+            raise ExecutionRefused("changed")
+        tx.check_operation("closed")
+        return result
+
+    reserve = _owned_context(_reserved_body)
+    async with reserve(sessions, deadline=deadline, prepare=prepare) as (tx, result):
+        with _execution_errors():
+            approval_expiry = None
+            row = result.row
+            if row is not None and (
+                row.status in ("pending", "approved")
+                or result.outcome is write_proofs.Outcome.CLAIMED
+            ):
+                approval_expiry = row.expires_at
+            await check(tx.original.db, approval_expiry=approval_expiry)
+            await tx.commit()
+    check_time()
+    return result
 
 
 @_owned_context

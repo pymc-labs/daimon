@@ -39,6 +39,7 @@ from daimon_door import strict_json
 from mux.errors import ScopeViolation
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import ColumnElement, func, or_, select, text, update
+from sqlalchemy.exc import NoResultFound
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger(__name__)
@@ -199,20 +200,9 @@ class _Sweep(_ForProof):
     """Reconsider a candidate found without locks."""
 
 
+type AuthorityEvent = Issue | Claim | Post | EnableAck | Press | ConfirmUnknown
 type Event = (
-    Issue
-    | Claim
-    | Post
-    | PostFailed
-    | EnableAck
-    | EnableFailed
-    | Press
-    | ConfirmFailed
-    | ConfirmUnknown
-    | Stop
-    | Expire
-    | Settlement
-    | _Sweep
+    AuthorityEvent | PostFailed | EnableFailed | ConfirmFailed | Stop | Expire | Settlement | _Sweep
 )
 
 
@@ -241,6 +231,10 @@ class Result:
 
     outcome: Outcome
     row: WriteProofRow | None = None
+
+
+class MissingTenant(NoResultFound):
+    """The tenant disappeared before a live proof acquired its policy row."""
 
 
 class Rediscover(RuntimeError):
@@ -377,7 +371,7 @@ def _authority_at(authority: Authority, evidence: ProofEvidence, now: datetime) 
 async def _compare(
     session: AsyncSession,
     tenant: UUID,
-    event: Issue | Claim | Post | EnableAck | Press | ConfirmUnknown,
+    event: AuthorityEvent,
     incoming: Subject | None,
     discovery: tuple[FenceInput, ...],
     principals: Mapping[UUID, PlatformPrincipalRow | None],
@@ -465,7 +459,12 @@ async def apply(
         return Result(Outcome.REFUSED)
 
     await lock_policy_writes_shared(session, tenant_id=tenant)
-    await lock_access_policy(session, tenant_id=tenant)
+    try:
+        await lock_access_policy(session, tenant_id=tenant)
+    except NoResultFound as error:
+        if not isinstance(event, _LiveEvent):
+            raise
+        raise MissingTenant from error
     principals = await _lock_principals(session, inputs)
     if await _discover(session, tenant, scope) != discovered:
         raise Rediscover
@@ -474,7 +473,7 @@ async def apply(
 
     authority = (
         await _compare(session, tenant, event, incoming, discovered, principals)
-        if isinstance(event, Issue | Claim | Post | EnableAck | Press | ConfirmUnknown)
+        if isinstance(event, _LiveEvent)
         else LockedAuthority(Unavailable.UNKNOWN, {})
     )
     rows = await _lock_rows(session, tenant, scope, discovered)
