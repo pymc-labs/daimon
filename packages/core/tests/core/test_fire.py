@@ -6,12 +6,17 @@ import asyncio
 import contextlib
 import uuid
 from collections.abc import AsyncIterator
+from types import SimpleNamespace
 
+import pytest
+from daimon.core.fire import run as fire_run
 from daimon.core.fire.run import Dispatch, fire
 from daimon.core.fire.store import FireStatus
 from daimon.core.fire.subject import Subject
+from daimon.core.ops_events import drain_ops_events
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.turn.outcomes import drain_outcomes
 from daimon.core.turn.termination import TerminationReason
 from daimon.testing.factories import make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -72,7 +77,8 @@ async def _fire(
         if turn_error is not None:
             raise turn_error
 
-    async def settle(status: FireStatus) -> None:
+    async def settle(status: FireStatus, unconfirmed: TerminationReason | None = None) -> None:
+        assert unconfirmed is None
         settled.append(status)
 
     status = await fire(
@@ -135,3 +141,64 @@ async def test_lead_intake_off_skips_a_bound_fire(
     assert (status, settled, ran) == ("skipped", ["skipped"], []), "the turn never starts"
     assert store.failures == [("lead_intake_turned_off", None)], store.failures
     assert store.told == [None], "a benign skip carries no reason, so nobody is told"
+
+
+@pytest.mark.parametrize(
+    ("case", "expected", "ran_expected", "error", "reason"),
+    [
+        (
+            "execution",
+            "failed",
+            ["turn"],
+            "RuntimeError: execution failed",
+            TerminationReason.UNKNOWN,
+        ),
+        ("ceiling", "failed", ["turn"], "timeout: exceeded 10s", TerminationReason.CEILING),
+        ("routines_off", "skipped", [], "routines_turned_off", None),
+        ("routines_read", "unreadable", [], "feature_read_failed", None),
+        ("intake_off", "skipped", [], "lead_intake_turned_off", None),
+        ("intake_read", "unreadable", [], "feature_read_failed", None),
+    ],
+    ids=["execution", "ceiling", "routines_off", "routines_read", "intake_off", "intake_read"],
+)
+async def test_an_unconfirmed_execution_error_does_not_request_interruption_recovery(
+    db_session, db_session_factory, monkeypatch, case, expected, ran_expected, error, reason
+):
+    class BrokenStore(RecordingStore):
+        async def fail(self, session, *, error, reason):
+            self.failures.append((error, reason))
+            raise RuntimeError("write failed")
+
+    reads = []
+
+    async def feature(sm, settings, place, key):
+        reads.append(key)
+        selected = "lead_intake" if case.startswith("intake_") else "routines"
+        if key == selected and case.endswith("_read"):
+            return None
+        return SimpleNamespace(on=not (key == selected and case.endswith("_off")))
+
+    monkeypatch.setattr(fire_run, "place_feature_or_none", feature)
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    store = BrokenStore()
+    turn_error = {
+        "execution": RuntimeError("execution failed"),
+        "ceiling": TimeoutError("controlled ceiling"),
+    }.get(case)
+    intake = case.startswith("intake_")
+    try:
+        status, settled, ran = await _fire(
+            db_session_factory,
+            _subject(tenant.id),
+            store,
+            turn_error,
+            intake_bound=intake,
+        )
+        assert (status, settled, ran) == (expected, [expected], ran_expected)
+        assert reads == (["routines", "lead_intake"] if intake else ["routines"])
+        assert store.failures == [(error, reason)]
+        assert store.told == []
+    finally:
+        await drain_outcomes()
+        await drain_ops_events()

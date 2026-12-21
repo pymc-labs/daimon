@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import os
 import unittest.mock
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -24,18 +24,31 @@ import pytest
 from daimon.adapters.scheduler.main import (
     _build_fire,  # pyright: ignore[reportPrivateUsage]
 )
+from daimon.core import scheduler
 from daimon.core.config import Settings
 from daimon.core.fire import failure
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.ops_events import drain_ops_events
 from daimon.core.routine_delivery import DeliveryOutcome, poll_deliveries_once
-from daimon.core.scheduler import RoutineDispatcher, RoutineFireStore, run_one_tick
+from daimon.core.scheduler import OwnerNotifier, RoutineDispatcher, RoutineFireStore, run_one_tick
 from daimon.core.scope import DeploymentDefault
+from daimon.core.stores import routines as routine_store
 from daimon.core.stores import tenant_ledger
 from daimon.core.stores.domain import RoutineRow
-from daimon.core.stores.routines import claim_routine_deliveries, create_routine, get_routine
-from daimon.core.turn.outcomes import drain_outcomes
+from daimon.core.stores.routines import (
+    claim_due_fireable,
+    claim_routine_deliveries,
+    create_routine,
+    get_routine,
+    mark_due,
+    pause_routine,
+    release_claimed_slot,
+    update_routine,
+    update_routine_agent_id,
+)
+from daimon.core.turn.outcomes import current_outcome, drain_outcomes
 from daimon.core.turn.persistence import TurnPersistence
+from daimon.core.turn.termination import TerminationReason
 from daimon.testing.coordination import wait_parked
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -46,7 +59,7 @@ from daimon.testing.recovery import (
     record,
 )
 from sqlalchemy import event, text
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.util import await_only
 from structlog.testing import capture_logs
 
@@ -88,7 +101,15 @@ class Fleet:
     tasks: dict[Any, asyncio.Task[None]] = field(default_factory=dict)
     clients: AsyncExitStack = field(default_factory=AsyncExitStack)
 
-    async def tick(self, at: datetime) -> RoutineDispatcher:
+    samples: list[datetime] = field(default_factory=list)
+
+    def clock(self) -> datetime:
+        self.samples.append(self.instant)
+        return self.instant
+
+    async def tick(
+        self, at: datetime, *, notify_owner: OwnerNotifier | None = None
+    ) -> RoutineDispatcher:
         assert not self.tasks, "join the previous tick first"
         self.instant = at
         if self.sessionmaker is None:
@@ -96,7 +117,7 @@ class Fleet:
         if self.dispatcher is None:
             self.dispatcher = RoutineDispatcher(
                 TICK["max_concurrent_fires"],
-                clock=lambda: self.instant,
+                clock=self.clock,
             )
         client = await self.clients.enter_async_context(self.world.client())
         fire = await _build_fire(
@@ -111,6 +132,7 @@ class Fleet:
             sm=self.sessionmaker,
             fire=fire,
             dispatcher=self.dispatcher,
+            notify_owner=notify_owner,
             **TICK,
         )
         self.tasks = dict(self.dispatcher._tasks)
@@ -166,7 +188,10 @@ class Fleet:
                 await self.dispatcher.close()
             await self.finish(interrupted=True)
         finally:
-            await self.clients.aclose()
+            try:
+                await scheduler.drain_owner_notices(timeout_s=0)
+            finally:
+                await self.clients.aclose()
 
     async def row(self) -> RoutineRow:
         sm = KillableSessionmaker(self.engine, expire_on_commit=False)
@@ -260,6 +285,8 @@ class FailureWrite:
     committed: bool = False
     rolled_back: bool = False
     notices: int = 0
+    session: AsyncSession | None = None
+    returned: bool = False
 
     def expire(self) -> None:
         assert self.timer is not None
@@ -281,7 +308,7 @@ async def held_deadline(delay):
 
 
 @asynccontextmanager
-async def failure_write(fleet: Fleet, timer_factory=real_deadline):
+async def failure_write(fleet: Fleet, timer_factory=real_deadline, *, fault="none"):
     write = FailureWrite()
     original_fail = RoutineFireStore.fail
     original_tell = RoutineFireStore.tell_owner
@@ -294,6 +321,9 @@ async def failure_write(fleet: Fleet, timer_factory=real_deadline):
             async with timer_factory(delay) as timer:
                 write.timer = timer
                 yield timer
+            if fault == "answer_lost":
+                assert write.committed
+                raise RuntimeError("failure commit answer lost")
         except Exception as error:
             write.errors.append(type(error).__name__)
             write.failed.set()
@@ -312,10 +342,15 @@ async def failure_write(fleet: Fleet, timer_factory=real_deadline):
         write.rolled_back = True
 
     async def fail(store, session, *, error, reason):
+        write.session = session
         event.listen(session.sync_session, "after_begin", began, once=True)
         event.listen(session.sync_session, "after_commit", committed, once=True)
         event.listen(session.sync_session, "after_rollback", rolled_back, once=True)
-        return await original_fail(store, session, error=error, reason=reason)
+        told = await original_fail(store, session, error=error, reason=reason)
+        write.returned = True
+        if fault == "rollback":
+            raise RuntimeError("failure write rolled back")
+        return told
 
     def tell(store, reason, *, channel_told):
         write.notices += 1
@@ -340,14 +375,226 @@ async def failure_write(fleet: Fleet, timer_factory=real_deadline):
             event.remove(engine, "before_cursor_execute", executing)
 
 
-async def until_blocked(engine, holder, writer, shutdown):
+@dataclass
+class Settlement:
+    deadlines: list[float] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    matches: list[int] = field(default_factory=list)
+    order: list[str] = field(default_factory=list)
+    transactions: list[Any] = field(default_factory=list)
+    sessions: list[AsyncSession] = field(default_factory=list)
+    skip_claims: list[RoutineRow | None] = field(default_factory=list)
+    skip_instants: list[datetime] = field(default_factory=list)
+    notice_tasks: list[asyncio.Task[Any]] = field(default_factory=list)
+    checkout_started: asyncio.Event = field(default_factory=asyncio.Event)
+    checkout_release: asyncio.Event = field(default_factory=asyncio.Event)
+    cancelled: bool = False
+    entered: asyncio.Event = field(default_factory=asyncio.Event)
+    proceed: asyncio.Event = field(default_factory=asyncio.Event)
+    stalled: asyncio.Event = field(default_factory=asyncio.Event)
+    release: asyncio.Event = field(default_factory=asyncio.Event)
+    timer: asyncio.Timeout | None = None
+    owner: asyncio.Task[Any] | None = None
+    committed: bool = False
+    rolled_back: bool = False
+    confirmed: bool = False
+    skip_calls: int = 0
+
+    def expire(self) -> None:
+        assert self.timer is not None
+        assert not self.timer.expired()
+        self.timer.reschedule(asyncio.get_running_loop().time() - 1)
+
+
+@asynccontextmanager
+async def settlement(fleet: Fleet, write: FailureWrite, *, fault="none"):
+    observed = Settlement()
+    original_skip = scheduler.skip_slots_during_fire
+
+    @asynccontextmanager
+    async def deadline(delay):
+        observed.deadlines.append(delay)
+        observed.owner = asyncio.current_task()
+        try:
+            async with held_deadline(delay) as timer:
+                observed.timer = timer
+                observed.entered.set()
+                await observed.proceed.wait()
+                yield timer
+            if fault == "answer_lost":
+                assert observed.committed
+                raise RuntimeError("settlement commit answer lost")
+            observed.confirmed = True
+        except asyncio.CancelledError:
+            observed.cancelled = True
+            raise
+        except Exception as error:
+            observed.errors.append(type(error).__name__)
+            raise
+        finally:
+            observed.owner = None
+
+    def committed(session):
+        observed.committed = True
+
+    def rolled_back(session):
+        observed.rolled_back = True
+
+    async def skip(session, **kwargs):
+        observed.sessions.append(session)
+        observed.skip_claims.append(kwargs.get("expected_claim"))
+        observed.skip_instants.append(kwargs["finished_at"])
+        observed.skip_calls += 1
+        event.listen(session.sync_session, "after_commit", committed, once=True)
+        event.listen(session.sync_session, "after_rollback", rolled_back, once=True)
+        await original_skip(session, **kwargs)
+        if fault == "stall":
+            observed.stalled.set()
+            await observed.release.wait()
+
+    def executed(connection, cursor, statement, parameters, context, many):
+        if asyncio.current_task() is not observed.owner:
+            return
+        sql = " ".join(statement.lower().split())
+        if "routines" not in sql:
+            return
+        if sql.startswith("update routines set") and "last_error" in sql:
+            observed.matches.append(cursor.rowcount)
+            observed.order.append("repair")
+        elif sql.startswith("select") and "from routines" in sql:
+            observed.order.append("lock" if "for update" in sql else "read")
+        elif sql.startswith("update routines set") and "last_skipped_from" in sql:
+            observed.order.append("skip")
+        else:
+            observed.order.append("other")
+        observed.transactions.append(connection.get_transaction())
+
+    engine = fleet.engine.sync_engine
+    with pytest.MonkeyPatch.context() as patch:
+
+        def create_task(coro, **kwargs):
+            task = asyncio.create_task(coro, **kwargs)
+            if kwargs.get("name") == "routine.owner_notice":
+                observed.notice_tasks.append(task)
+            return task
+
+        module = SimpleNamespace(
+            **(vars(asyncio) | {"timeout": deadline, "create_task": create_task})
+        )
+        patch.setattr(scheduler, "asyncio", module)
+        patch.setattr(scheduler, "skip_slots_during_fire", skip)
+        event.listen(engine, "after_cursor_execute", executed)
+        try:
+            yield observed
+        finally:
+            observed.proceed.set()
+            observed.release.set()
+            observed.checkout_release.set()
+            event.remove(engine, "after_cursor_execute", executed)
+
+
+async def until_blocked(engine, holder, writer, shutdown, write):
     statement = text("SELECT :holder = ANY(pg_blocking_pids(:writer))")
     async with engine.connect() as observer:
-        while not shutdown.done():
+        while not shutdown.done() and not write.failed.is_set():
             if await observer.scalar(statement, {"holder": holder, "writer": writer}):
                 return
-    await shutdown
+    if shutdown.done():
+        shutdown.result()
     raise AssertionError(f"writer {writer} never waited for holder {holder}")
+
+
+@contextmanager
+def checkout_gate(fleet, owner, reached, release):
+    pool = fleet.engine.sync_engine.pool
+    connect = pool.connect
+
+    async def hold():
+        reached.set()
+        await release.wait()
+
+    def checkout():
+        if asyncio.current_task() is owner():
+            await_only(hold())
+            raise AssertionError("controlled checkout resumed without cancellation")
+        return connect()
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(pool, "connect", checkout)
+        try:
+            yield
+        finally:
+            release.set()
+
+
+async def wait_first(signal, shutdown, observed, name):
+    reached = asyncio.create_task(signal.wait())
+    passed = asyncio.create_task(observed.entered.wait())
+    try:
+        await asyncio.wait((reached, passed, shutdown), return_when=asyncio.FIRST_COMPLETED)
+        if shutdown.done():
+            shutdown.result()
+        assert signal.is_set(), f"{name}: first writer passed the expected boundary"
+    finally:
+        reached.cancel()
+        passed.cancel()
+        await asyncio.gather(reached, passed, return_exceptions=True)
+
+
+async def hold_row(stack, fleet):
+    blocker = await stack.enter_async_context(fleet.engine.connect())
+    transaction = await blocker.begin()
+    holder = await blocker.scalar(text("SELECT pg_backend_pid()"))
+    locked = await blocker.scalar(
+        text("SELECT id FROM routines WHERE tenant_id=:tenant AND id=:routine FOR UPDATE"),
+        keys(fleet),
+    )
+    assert locked == fleet.routine.id
+    return transaction, holder
+
+
+async def join_notices(observed):
+    if observed.notice_tasks:
+        await asyncio.gather(*observed.notice_tasks)
+
+
+def events(logs, name):
+    return [entry for entry in logs if entry["event"] == name]
+
+
+async def assert_reporting(fleet, logs, *, first_failed=True):
+    async with fleet.engine.connect() as connection:
+        result = await connection.execute(
+            text(
+                "SELECT count(*), coalesce(sum(count), 0) FROM ops_events "
+                "WHERE tenant_id=:tenant AND routine_id=:routine "
+                "AND code='routine.fire_failed' AND reason='interrupted'"
+            ),
+            keys(fleet),
+        )
+        assert tuple(result.one()) == (1, 1)
+
+    warnings = [
+        entry
+        for entry in events(logs, "routine.fire_failed")
+        if entry.get("routine_id") == str(fleet.routine.id) and entry.get("reason") == "interrupted"
+    ]
+    assert len(warnings) == 1
+    assert warnings[0]["log_level"] == "warning"
+    failures = [
+        entry
+        for entry in events(logs, "record_result(error) failed")
+        if entry.get("routine_id") == str(fleet.routine.id)
+    ]
+    assert len(failures) == int(first_failed)
+    finished = [
+        entry
+        for entry in events(logs, "routine.finished")
+        if entry.get("routine_id") == str(fleet.routine.id)
+    ]
+    assert len(finished) == 1
+    assert finished[0]["outcome"] == "failed"
+    assert finished[0]["skip_reason"] is None
 
 
 async def wait_for_failure(write: FailureWrite, shutdown: asyncio.Task[None]) -> None:
@@ -368,51 +615,601 @@ async def finish_observer(task: asyncio.Task[None]) -> None:
     await asyncio.gather(task, return_exceptions=True)
 
 
-async def assert_failed_shutdown(fleet, write, logs):
-    assert write.deadlines == [1]
-    assert write.timer is not None and write.timer.expired()
-    assert write.errors == ["TimeoutError"]
-    assert write.notices == 0
-    assert not write.committed
-    failures = [
-        entry
-        for entry in logs
-        if entry["event"] == "record_result(error) failed"
-        and entry["routine_id"] == str(fleet.routine.id)
-    ]
-    assert len(failures) == 1
-    assert any(
-        entry["event"] == "routine.fire_failed"
-        and entry.get("reason") == "interrupted"
-        and entry.get("routine_id") == str(fleet.routine.id)
-        for entry in logs
+SLOT = NOW - timedelta(minutes=1)
+NEXT = NOW + timedelta(minutes=1)
+LATER = NOW + timedelta(minutes=2)
+SHORT = NOW + timedelta(seconds=5)
+ELAPSED = NOW + timedelta(seconds=90)
+PRIOR = NOW - timedelta(minutes=3)
+PRIOR_FINISH = NOW - timedelta(minutes=2)
+INTERRUPTED = TerminationReason.INTERRUPTED
+SKIP_FIELDS = {"next_fire_at", "last_skipped_from", "last_skipped_until", "last_skip_reason"}
+DELIVERY_FIELDS = (
+    "delivery_status",
+    "delivery_payload",
+    "delivery_note",
+    "delivery_hold",
+    "delivery_lease_owner",
+    "delivery_lease_expires_at",
+    "delivered_at",
+)
+
+
+def keys(fleet):
+    return {"tenant": fleet.tenant_id, "routine": fleet.routine.id}
+
+
+def sessions(fleet):
+    return async_sessionmaker(fleet.engine, expire_on_commit=False)
+
+
+async def extra(fleet):
+    async with fleet.engine.connect() as connection:
+        result = await connection.execute(
+            text(
+                "SELECT delivery_status, delivery_payload, delivery_note, delivery_hold, "
+                "delivery_lease_owner, delivery_lease_expires_at, delivered_at, "
+                "last_problem, last_problem_claim_at, owner_notice "
+                "FROM routines WHERE tenant_id=:tenant AND id=:routine"
+            ),
+            keys(fleet),
+        )
+        return dict(result.mappings().one())
+
+
+async def fixed_update(session, fleet, statement, **values):
+    result = await session.execute(text(statement), keys(fleet) | values)
+    assert result.rowcount == 1
+
+
+async def seed_pending(fleet, previous_error):
+    async with sessions(fleet)() as session, session.begin():
+        await fixed_update(
+            session,
+            fleet,
+            """
+            UPDATE routines
+            SET last_fired_at=:prior, last_fired_slot=:prior,
+                last_finished_at=:finish, last_finished_claim_at=:prior,
+                last_result_tail='previous result', last_error=:error,
+                delivery_status='pending', delivery_payload='previous result',
+                delivery_note='previous delivery',
+                delivery_hold=CAST('{"held": false}' AS jsonb),
+                delivery_lease_owner=NULL, delivery_lease_expires_at=NULL,
+                delivered_at=NULL, last_problem='previous problem',
+                last_problem_claim_at=:prior,
+                owner_notice=CAST('{"owner": "U_OWNER", "kind": "failure"}' AS jsonb)
+            WHERE tenant_id=:tenant AND id=:routine
+            """,
+            prior=PRIOR,
+            finish=PRIOR_FINISH,
+            error=previous_error,
+        )
+    prior = await fleet.row()
+    assert prior.last_finished_at == PRIOR_FINISH < NOW
+    assert prior.last_finished_claim_at == prior.last_fired_at == PRIOR
+    assert prior.last_result_tail == "previous result"
+    assert prior.delivery_note == "previous delivery"
+    assert prior.delivery_hold == {"held": False}
+    assert prior.next_fire_at == SLOT
+
+
+async def seed_dm(fleet):
+    async with sessions(fleet)() as session, session.begin():
+        await fixed_update(
+            session,
+            fleet,
+            """
+            UPDATE routines
+            SET created_by_user_id='100000000000000001',
+                destination_kind='dm', destination_id='100000000000000001'
+            WHERE tenant_id=:tenant AND id=:routine
+            """,
+        )
+    fleet.routine = await fleet.row()
+    assert fleet.routine.destination_id == fleet.routine.created_by_user_id
+
+
+ISOLATED = {
+    "owner": "UPDATE routines SET created_by_user_id='U_OTHER' "
+    "WHERE tenant_id=:tenant AND id=:routine",
+    "agent": "UPDATE routines SET agent_name='other_agent' WHERE tenant_id=:tenant AND id=:routine",
+    "destination": "UPDATE routines SET destination_id='444555666' "
+    "WHERE tenant_id=:tenant AND id=:routine",
+    "kind": "UPDATE routines SET destination_kind='thread' WHERE tenant_id=:tenant AND id=:routine",
+    "disabled": "UPDATE routines SET enabled=false WHERE tenant_id=:tenant AND id=:routine",
+    "claim_time": "UPDATE routines SET last_fired_at=:value "
+    "WHERE tenant_id=:tenant AND id=:routine",
+    "claim_slot": "UPDATE routines SET last_fired_slot=:value "
+    "WHERE tenant_id=:tenant AND id=:routine",
+    "finished_at": "UPDATE routines SET last_finished_at=:value "
+    "WHERE tenant_id=:tenant AND id=:routine",
+    "finished_claim": "UPDATE routines SET last_finished_claim_at=:value "
+    "WHERE tenant_id=:tenant AND id=:routine",
+    "both_finished": "UPDATE routines SET last_finished_at=:value, "
+    "last_finished_claim_at=last_fired_at, last_error='winner', "
+    "last_result_tail='winner result' "
+    "WHERE tenant_id=:tenant AND id=:routine",
+}
+
+
+async def compete(fleet, change, row):
+    async with sessions(fleet)() as session, session.begin():
+        expected = dict(tenant_id=row.tenant_id, expected_updated_at=row.updated_at)
+        if change == "edit":
+            changed = await update_routine(session, row.id, name="revised digest", **expected)
+            assert changed is not None and changed.updated_at != row.updated_at
+            assert changed.last_error == row.last_error
+        elif change == "erase":
+            changed = await update_routine(
+                session, row.id, clear_destination=True, edited_by="U_OWNER", **expected
+            )
+            assert changed is not None and changed.updated_at != row.updated_at
+            assert changed.last_error is None
+            assert changed.destination_kind is None
+            assert changed.last_finished_at == row.last_finished_at
+            assert changed.last_finished_claim_at == row.last_finished_claim_at
+        elif change == "pause":
+            changed = await pause_routine(session, row.id, **expected)
+            assert changed is not None and not changed.enabled
+            assert changed.next_fire_at is None
+        elif change == "new_claim":
+            claimed = await claim_due_fireable(session, now=NEXT, limit=1)
+            assert len(claimed) == 1
+            assert claimed[0].id == row.id
+            assert claimed[0].last_fired_at == NEXT
+            assert claimed[0].last_fired_slot == NEXT
+            assert claimed[0].last_finished_at is None
+            assert claimed[0].last_finished_claim_at is None
+        elif change == "returned":
+            assert await release_claimed_slot(session, row)
+        elif change == "heal":
+            assert await update_routine_agent_id(
+                session, row.id, "ag_healed", expected_updated_at=row.updated_at
+            )
+        elif change in ("mark", "future_mark"):
+            instant = SHORT if change == "mark" else NOW + timedelta(seconds=30)
+            changed = await mark_due(session, row.id, tenant_id=row.tenant_id, now=instant)
+            assert changed is not None
+            assert changed.next_fire_at == instant
+            assert changed.updated_at == row.updated_at
+        elif change in ISOLATED:
+            values = {}
+            if change in ("claim_time", "finished_at", "both_finished"):
+                values["value"] = NOW + timedelta(seconds=2)
+            elif change == "claim_slot":
+                values["value"] = SLOT - timedelta(minutes=1)
+            elif change == "finished_claim":
+                values["value"] = NOW
+            await fixed_update(session, fleet, ISOLATED[change], **values)
+        else:
+            raise AssertionError(change)
+    return await fleet.row(), await extra(fleet)
+
+
+def failed_recompute(*args, **kwargs):
+    raise ValueError("controlled recompute failure")
+
+
+@contextmanager
+def missing_captured_slot():
+    original = scheduler.claim_due_fireable
+
+    async def claim(*args, **kwargs):
+        rows = await original(*args, **kwargs)
+        return [row.model_copy(update={"last_fired_slot": None}) for row in rows]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(scheduler, "claim_due_fireable", claim)
+        yield
+
+
+async def make_identity_peer(fleet, foreign=False):
+    row = fleet.routine
+    async with sessions(fleet)() as session, session.begin():
+        tenant_id = (await make_tenant(session)).id if foreign else row.tenant_id
+        peer = await create_routine(
+            session,
+            tenant_id=tenant_id,
+            created_by_user_id=row.created_by_user_id,
+            agent_id=row.agent_id,
+            agent_name=row.agent_name,
+            cron_expr=row.cron_expr,
+            timezone_=row.timezone,
+            trigger_message=row.trigger_message,
+            next_fire_at=NOW + timedelta(days=1),
+            destination_kind=row.destination_kind,
+            destination_id=row.destination_id,
+        )
+    return peer.id, peer.tenant_id
+
+
+async def align_identity_peer(fleet, peer_id, peer_tenant, claimed):
+    async with sessions(fleet)() as session, session.begin():
+        result = await session.execute(
+            text(
+                "UPDATE routines SET updated_at=:revision, last_fired_at=:fired, "
+                "last_fired_slot=:slot, next_fire_at=:next, "
+                "last_finished_at=NULL, last_finished_claim_at=NULL "
+                "WHERE tenant_id=:tenant AND id=:peer"
+            ),
+            dict(
+                revision=claimed.updated_at,
+                fired=NOW,
+                slot=SLOT,
+                next=NEXT,
+                tenant=peer_tenant,
+                peer=peer_id,
+            ),
+        )
+        assert result.rowcount == 1
+
+
+async def read_peer(fleet, peer_id, peer_tenant):
+    async with sessions(fleet)() as session:
+        peer = await get_routine(session, peer_id, tenant_id=peer_tenant)
+        assert peer is not None
+        return peer
+
+
+async def shutdown_case(
+    fleet,
+    *,
+    first="rollback",
+    second="none",
+    change=None,
+    instant=SHORT,
+    setup=None,
+    send="accept_hang",
+    peer_id=None,
+    peer_tenant=None,
+):
+    notices = []
+    initiations = []
+    offered_rows = []
+    first_tells = []
+    ready = asyncio.Event()
+    release_turn = asyncio.Event()
+    checkout_release = asyncio.Event()
+    original_tell = scheduler.tell_owner
+    original_store_tell = RoutineFireStore.tell_owner
+
+    async def notify(row, reason, channel_told):
+        notices.append((row.id, row.last_fired_at, reason, channel_told))
+
+    async def bound_turn(row):
+        observation = current_outcome.get()
+        assert observation is not None
+        observation.session_id = "ses_bound"
+        ready.set()
+        await release_turn.wait()
+
+    if setup == "dm":
+        await seed_dm(fleet)
+        fleet.sessionmaker = KillableSessionmaker(fleet.engine, expire_on_commit=False)
+        fleet.dispatcher = RoutineDispatcher(4, clock=fleet.clock)
+        await run_one_tick(
+            now=NOW,
+            sm=fleet.sessionmaker,
+            fire=bound_turn,
+            dispatcher=fleet.dispatcher,
+            notify_owner=notify,
+            **TICK,
+        )
+        fleet.tasks = dict(fleet.dispatcher._tasks)
+        await fleet.parked(ready, "bound DM turn")
+    else:
+        fleet.world.send_faults.append(send)
+        with pytest.MonkeyPatch.context() as patch:
+            if setup == "null":
+                patch.setattr(routine_store, "next_slot_at_or_after", failed_recompute)
+            if setup == "missing_slot":
+                with missing_captured_slot():
+                    await fleet.tick(NOW, notify_owner=notify)
+            else:
+                await fleet.tick(NOW, notify_owner=notify)
+        await fleet.parked(fleet.world.reached_send.event, "input request")
+
+    fire_task = fleet.tasks[fleet.routine.id]
+    accepted = list(fleet.world.accepted_inputs)
+    calls = list(fleet.world.model_calls)
+    created = list(fleet.world.created_sessions)
+    assert not fire_task.done()
+    if setup == "dm":
+        assert accepted == calls == created == []
+    elif send == "hang":
+        assert accepted == calls == []
+        assert len(created) == 1
+    else:
+        assert len(accepted) == len(calls) == len(created) == 1
+
+    claimed = await fleet.row()
+    assert claimed.last_fired_at == NOW
+    assert claimed.last_fired_slot == SLOT
+    assert claimed.last_finished_at is None
+    assert claimed.last_finished_claim_at is None
+    assert claimed.next_fire_at == (None if setup == "null" else NEXT)
+    captured = claimed.model_copy(
+        update={
+            "next_fire_at": None,
+            "last_fired_slot": None if setup == "missing_slot" else SLOT,
+        }
+    )
+    fleet.samples.clear()
+    timer = real_deadline if first == "confirmed" else held_deadline
+    write_fault = first if first in ("rollback", "answer_lost") else "none"
+    settle_fault = "stall" if second == "cancel" else second
+    transaction = None
+    shutdown = None
+
+    async with (
+        failure_write(fleet, timer, fault=write_fault) as write,
+        settlement(fleet, write, fault=settle_fault) as observed,
+        AsyncExitStack() as stack,
+    ):
+
+        def tell(notifier, row, reason, *, channel_told):
+            initiations.append(
+                (observed.committed, observed.confirmed, row.id, reason, channel_told)
+            )
+            offered_rows.append(row)
+            original_tell(notifier, row, reason, channel_told=channel_told)
+
+        def store_tell(store, reason, *, channel_told):
+            first_tells.append((write.committed, write.owner is None, reason, channel_told))
+            write.notices += 1
+            original_store_tell(store, reason, channel_told=channel_told)
+
+        patch = stack.enter_context(pytest.MonkeyPatch.context())
+        patch.setattr(scheduler, "tell_owner", tell)
+        patch.setattr(RoutineFireStore, "tell_owner", store_tell)
+        logs = stack.enter_context(capture_logs())
+        if first in ("checkout", "cancel"):
+            stack.enter_context(
+                checkout_gate(fleet, lambda: write.owner, write.checkout_started, checkout_release)
+            )
+        if second == "checkout":
+            stack.enter_context(
+                checkout_gate(
+                    fleet,
+                    lambda: observed.owner if observed.proceed.is_set() else None,
+                    observed.checkout_started,
+                    observed.checkout_release,
+                )
+            )
+        if first == "lock":
+            transaction, holder = await hold_row(stack, fleet)
+        try:
+            shutdown = asyncio.create_task(fleet.interrupt("cancel"))
+            if first in ("checkout", "cancel"):
+                await wait_first(write.checkout_started, shutdown, observed, "checkout")
+                assert not write.acquired
+                if first == "cancel":
+                    fire_task.cancel()
+                else:
+                    write.expire()
+            elif first == "lock":
+                await wait_first(write.updating, shutdown, observed, "failure UPDATE")
+                assert write.acquired
+                assert write.pid is not None and write.pid != holder
+                await until_blocked(fleet.engine, holder, write.pid, shutdown, write)
+                write.expire()
+                await wait_for_failure(write, shutdown)
+                assert write.rolled_back
+                await transaction.rollback()
+
+            await wait_parked(observed.entered, shutdown, "shutdown settlement")
+            assert write.owner is None
+            assert write.deadlines == [1]
+            assert write.failed.is_set() == (first not in ("confirmed", "cancel"))
+            if first in ("checkout", "lock"):
+                assert write.timer is not None and write.timer.expired()
+                assert write.errors == ["TimeoutError"]
+                assert not write.returned
+                assert not write.committed
+            if first == "checkout":
+                assert not write.acquired
+            if first == "lock":
+                assert write.acquired and write.rolled_back
+            if first in ("rollback", "answer_lost", "confirmed"):
+                assert write.acquired and write.updating.is_set()
+                assert write.returned
+                assert write.committed == (first != "rollback")
+                assert write.rolled_back == (first == "rollback")
+                assert write.errors == ([] if first == "confirmed" else ["RuntimeError"])
+            if first == "cancel":
+                assert not write.acquired
+                assert not write.committed
+                assert write.errors == []
+
+            original = await fleet.row()
+            if first in ("confirmed", "answer_lost"):
+                assert original.last_error == (claimed.last_error or "scheduler_shutdown")
+                assert original.last_finished_at is not None
+                assert original.last_finished_claim_at == NOW
+                assert original.last_result_tail is None
+            else:
+                assert original == claimed
+
+            winner = original
+            if peer_id is not None:
+                await align_identity_peer(fleet, peer_id, peer_tenant, claimed)
+            before_delivery = await extra(fleet)
+            if change is not None:
+                winner, before_delivery = await compete(fleet, change, original)
+
+            fleet.instant = instant
+            observed.proceed.set()
+            if second == "checkout":
+                await wait_parked(observed.checkout_started, shutdown, "settlement checkout")
+                observed.expire()
+            elif second in ("stall", "cancel"):
+                await wait_parked(observed.stalled, shutdown, "settlement skip")
+                if second == "cancel":
+                    fire_task.cancel()
+                else:
+                    observed.expire()
+
+            await shutdown
+            await join_notices(observed)
+            row = await fleet.row()
+            after_delivery = await extra(fleet)
+        finally:
+            observed.proceed.set()
+            observed.release.set()
+            observed.checkout_release.set()
+            checkout_release.set()
+            release_turn.set()
+            try:
+                if transaction is not None and transaction.is_active:
+                    await transaction.rollback()
+            finally:
+                if shutdown is not None:
+                    await finish_observer(shutdown)
+                await join_notices(observed)
+
+    return SimpleNamespace(
+        write=write,
+        observed=observed,
+        logs=logs,
+        fire_task=fire_task,
+        notices=notices,
+        initiations=initiations,
+        first_tells=first_tells,
+        offered_rows=offered_rows,
+        captured=captured,
+        claimed=claimed,
+        original=original,
+        winner=winner,
+        row=row,
+        before_delivery=before_delivery,
+        after_delivery=after_delivery,
+        accepted=accepted,
+        calls=calls,
+        created=created,
+        samples=list(fleet.samples),
+        instant=instant,
     )
 
-    row = await fleet.row()
+
+def assert_bound(c):
+    fire_task = c.fire_task
+    write = c.write
+    observed = c.observed
+    assert fire_task.cancelled()
+    assert write.notices == 0
+    assert observed.deadlines == [1]
+
+
+def assert_transaction(c, order, *, fenced=True):
+    observed = c.observed
+    assert observed.order == order
+    assert observed.skip_calls == 1
+    assert len(observed.sessions) == 1
+    assert observed.sessions[0] is not c.write.session
+    assert observed.skip_claims == [c.captured if fenced else None]
+    assert observed.skip_instants == [c.instant]
+    assert c.samples == [c.instant]
+    assert observed.transactions
+    assert observed.transactions[0] is not None
+    assert all(t is observed.transactions[0] for t in observed.transactions)
+    assert observed.committed and observed.confirmed
+    assert not observed.rolled_back
+    assert observed.errors == []
+    assert not events(c.logs, "scheduler.interrupted_completion_unconfirmed")
+    assert not events(c.logs, "scheduler.completion_skip_failed")
+
+
+def assert_offer(c, eligible=True):
+    initiations = c.initiations
+    notices = c.notices
+    assert initiations == [(True, True, c.row.id, INTERRUPTED, False)]
+    assert c.offered_rows == [c.captured]
+    assert notices == ([(c.row.id, NOW, INTERRUPTED, False)] if eligible else [])
+
+
+def assert_quiet(c):
+    initiations = c.initiations
+    notices = c.notices
+    assert initiations == []
+    assert notices == []
+    assert c.offered_rows == []
+
+
+def assert_finish(c):
+    row = c.row
     assert row.last_fired_at == NOW
-    assert row.last_finished_at is None
-    assert row.last_finished_claim_at is None
-    assert row.last_error is None
+    assert row.last_fired_slot == SLOT
+    assert row.last_finished_at == c.instant
+    assert row.last_finished_claim_at == NOW
+    assert row.last_error == "scheduler_shutdown"
     assert row.last_result_tail is None
-    assert row.delivery_status is None
-    assert row.next_fire_at is not None and row.next_fire_at > NOW
 
-    async with fleet.engine.connect() as connection:
-        count = await connection.scalar(
-            text(
-                "SELECT coalesce(sum(count), 0) FROM ops_events "
-                "WHERE tenant_id = :tenant AND routine_id = :routine "
-                "AND code = 'routine.fire_failed' AND reason = 'interrupted'"
-            ),
-            {"tenant": fleet.tenant_id, "routine": fleet.routine.id},
-        )
-        assert count == 1
 
-    same, after_row, _ = await restart_and_tick_twice(fleet)
-    assert len(same) == 1
+def assert_elapsed(row, instant, start=NEXT):
+    assert row.next_fire_at == LATER
+    assert row.last_skipped_from == start
+    assert row.last_skipped_until == instant
+    assert row.last_skip_reason == "in_flight"
+
+
+def assert_preserved(c):
+    assert c.after_delivery == c.before_delivery
+    assert all(c.after_delivery[k] is None for k in DELIVERY_FIELDS)
+
+
+def assert_no_extra_work(fleet, c):
+    assert fleet.world.accepted_inputs == c.accepted
+    assert fleet.world.model_calls == c.calls
+    assert fleet.world.created_sessions == c.created
+
+
+async def assert_not_replayed(fleet, c, next_at):
+    assert_no_extra_work(fleet, c)
+    accepted = c.accepted
+    same, after_row, _ = await restart_and_tick_twice(fleet, next_at=next_at)
+    assert same == [value for _, value in accepted]
+    assert fleet.world.accepted_inputs[:1] == accepted
+    assert fleet.world.model_calls[:1] == c.calls
+    assert fleet.world.created_sessions[:1] == c.created
     assert len(fleet.world.accepted_inputs) == 2
+    assert len(fleet.world.model_calls) == 2
+    assert len(fleet.world.created_sessions) == 2
+    assert after_row.last_fired_at == next_at
+    assert after_row.last_fired_slot == next_at
+    assert after_row.last_finished_claim_at == next_at
     assert after_row.last_error is None
     assert after_row.delivery_status == "pending"
+
+
+async def assert_repaired(fleet, c, *, elapsed=False):
+    assert_bound(c)
+    observed = c.observed
+    assert observed.matches == [1]
+    assert_transaction(c, ["repair", "lock", "skip"] if elapsed else ["repair", "lock"])
+    assert_finish(c)
+    assert_offer(c)
+    assert_preserved(c)
+    await assert_reporting(fleet, c.logs)
+    if elapsed:
+        assert_elapsed(c.row, c.instant)
+    else:
+        assert c.row.next_fire_at == NEXT
+    await assert_not_replayed(fleet, c, LATER if elapsed else NEXT)
+
+
+def assert_diagnostic(fleet, c):
+    diagnostics = events(c.logs, "scheduler.interrupted_completion_unconfirmed")
+    assert len(diagnostics) == 1
+    diagnostic = diagnostics[0]
+    assert diagnostic["log_level"] == "warning"
+    assert diagnostic["routine_id"] == str(fleet.routine.id)
+    assert diagnostic["tenant_id"] == str(fleet.tenant_id)
+    assert diagnostic["last_fired_at"] == NOW.isoformat()
+    assert diagnostic["last_fired_slot"] == SLOT.isoformat()
+    assert diagnostic["error_class"] == c.observed.errors[0]
+    assert "error" not in diagnostic
+    assert not events(c.logs, "scheduler.completion_skip_failed")
 
 
 async def run_to(fleet: Fleet, reached: asyncio.Event, mode: Mode):
@@ -423,13 +1220,12 @@ async def run_to(fleet: Fleet, reached: asyncio.Event, mode: Mode):
     return await fleet.row(), await ledger(fleet.engine, fleet.tenant_id)
 
 
-async def restart_and_tick_twice(fleet: Fleet):
-    """New process: the same slot (already claimed), then the next slot."""
+async def restart_and_tick_twice(fleet: Fleet, *, next_at: datetime = NOW + timedelta(minutes=2)):
     fleet.restart()
     await fleet.tick(NOW + timedelta(seconds=30))
     await fleet.drain()
     same_slot_inputs = [t for _, t in fleet.world.accepted_inputs]
-    await fleet.tick(NOW + timedelta(minutes=2))
+    await fleet.tick(next_at)
     await fleet.drain()
     return same_slot_inputs, await fleet.row(), await ledger(fleet.engine, fleet.tenant_id)
 
@@ -486,34 +1282,53 @@ async def test_r1_before_session_creation(
 
 
 @pytest.mark.parametrize("mode", MODES)
-async def test_r2_input_accepted_but_receipt_never_arrives(fleet: Fleet, mode: Mode) -> None:
-    fleet.world.send_faults.append("accept_hang")
-    async with failure_write(fleet) as write:
-        await fleet.tick(NOW)
-        await fleet.parked(fleet.world.reached_send.event, "accepted input")
-        assert fleet.world.reached_send.count == 1
-        assert len(fleet.world.accepted_inputs) == 1
-        assert len(fleet.world.model_calls) == 1
-        accepted = list(fleet.world.accepted_inputs)
-        await fleet.interrupt(mode)
-        dead_row = await fleet.row()
-        dead = await ledger(fleet.engine, fleet.tenant_id)
-
+async def test_r2_input_accepted_but_receipt_never_arrives(fleet, mode):
     if mode == "cancel":
-        assert write.deadlines == [1], write
-        assert write.acquired and write.committed, write
-        assert not write.errors, write
-        assert dead_row.last_error == "scheduler_shutdown", write
+        c = await shutdown_case(fleet, first="confirmed")
+        write = c.write
+        observed = c.observed
+        dead_row = c.row
+        accepted = c.accepted
+        assert c.fire_task.cancelled()
+        assert write.returned
+        assert write.notices == 1
+        assert c.first_tells == [(True, True, INTERRUPTED, False)]
+        assert observed.deadlines == [1]
+        assert observed.matches == []
+        assert_transaction(c, ["lock"], fenced=False)
+        assert c.initiations == [(False, False, dead_row.id, INTERRUPTED, False)]
+        assert c.offered_rows == [c.captured]
+        assert c.notices == [(dead_row.id, NOW, INTERRUPTED, False)]
+        assert dead_row.last_error == "scheduler_shutdown"
         assert dead_row.last_finished_claim_at == dead_row.last_fired_at == NOW
         assert dead_row.last_finished_at is not None
         assert dead_row.last_result_tail is None
-        assert dead_row.delivery_status is None
+        assert_preserved(c)
+        assert_no_extra_work(fleet, c)
+        await assert_reporting(fleet, c.logs, first_failed=False)
+    else:
+        fleet.world.send_faults.append("accept_hang")
+        await fleet.tick(NOW)
+        await fleet.parked(fleet.world.reached_send.event, "accepted input")
+        assert len(fleet.world.accepted_inputs) == 1
+        assert len(fleet.world.model_calls) == 1
+        accepted = list(fleet.world.accepted_inputs)
+        await fleet.interrupt("kill")
+        dead_row = await fleet.row()
+        assert dead_row.last_finished_at is None
+        assert dead_row.last_finished_claim_at is None
 
-    same, after_row, after = await restart_and_tick_twice(fleet)
-    assert same == [text_ for _, text_ in accepted]
+    dead = await ledger(fleet.engine, fleet.tenant_id)
+    assert dead_row.next_fire_at == NEXT
+    same, after_row, after = await restart_and_tick_twice(fleet, next_at=NEXT)
+    assert same == [value for _, value in accepted]
     assert fleet.world.accepted_inputs[:1] == accepted
     assert len(fleet.world.accepted_inputs) == 2
     assert len(fleet.world.model_calls) == 2
+    assert len(fleet.world.created_sessions) == 2
+    assert after_row.last_fired_at == NEXT
+    assert after_row.last_fired_slot == NEXT
+    assert after_row.last_finished_claim_at == NEXT
     assert after_row.last_error is None
     assert after_row.delivery_status == "pending"
     record(
@@ -524,85 +1339,391 @@ async def test_r2_input_accepted_but_receipt_never_arrives(fleet: Fleet, mode: M
     )
 
 
-async def test_shutdown_expiring_during_checkout_leaves_no_false_completion(
-    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    fleet.world.send_faults.append("accept_hang")
-    await fleet.tick(NOW)
-    await fleet.parked(fleet.world.reached_send.event, "accepted input")
-    assert len(fleet.world.accepted_inputs) == 1
-
-    async with failure_write(fleet, held_deadline) as write:
-        pool = fleet.engine.sync_engine.pool
-        connect = pool.connect
-
-        async def hold_checkout():
-            write.checkout_started.set()
-            await asyncio.Event().wait()
-
-        def checkout():
-            if asyncio.current_task() is write.owner:
-                await_only(hold_checkout())
-                raise AssertionError("the checkout unexpectedly resumed")
-            return connect()
-
-        with monkeypatch.context() as patch, capture_logs() as logs:
-            patch.setattr(pool, "connect", checkout)
-            shutdown = asyncio.create_task(fleet.interrupt("cancel"))
-            try:
-                await wait_parked(write.checkout_started, shutdown, "failure checkout")
-                assert not write.acquired
-                write.expire()
-                await shutdown
-            finally:
-                await finish_observer(shutdown)
-
-        assert not write.acquired
-        assert not write.committed
-        await assert_failed_shutdown(fleet, write, logs)
+async def test_shutdown_expiring_during_checkout_recovers_the_completion(fleet):
+    c = await shutdown_case(fleet, first="checkout", instant=SHORT)
+    await assert_repaired(fleet, c)
 
 
-async def test_shutdown_expiring_behind_the_routine_lock_rolls_back(
-    fleet: Fleet,
-) -> None:
-    fleet.world.send_faults.append("accept_hang")
-    await fleet.tick(NOW)
-    await fleet.parked(fleet.world.reached_send.event, "accepted input")
-    assert len(fleet.world.accepted_inputs) == 1
+async def test_shutdown_expiring_behind_the_routine_lock_recovers_after_rollback(fleet):
+    c = await shutdown_case(fleet, first="lock", instant=SHORT)
+    await assert_repaired(fleet, c)
 
-    async with failure_write(fleet, held_deadline) as write:
-        async with fleet.engine.connect() as blocker:
-            transaction = await blocker.begin()
-            shutdown = None
-            try:
-                holder = await blocker.scalar(text("SELECT pg_backend_pid()"))
-                locked = await blocker.scalar(
-                    text(
-                        "SELECT id FROM routines "
-                        "WHERE tenant_id = :tenant AND id = :routine FOR UPDATE"
-                    ),
-                    {"tenant": fleet.tenant_id, "routine": fleet.routine.id},
-                )
-                assert locked == fleet.routine.id
-                with capture_logs() as logs:
-                    shutdown = asyncio.create_task(fleet.interrupt("cancel"))
-                    await wait_parked(write.updating, shutdown, "failure UPDATE")
-                    assert write.pid is not None and write.pid != holder
-                    await until_blocked(fleet.engine, holder, write.pid, shutdown)
-                    write.expire()
-                    await wait_for_failure(write, shutdown)
-                    await transaction.rollback()
-                    await shutdown
-            finally:
-                if transaction.is_active:
-                    await transaction.rollback()
-                if shutdown is not None:
-                    await finish_observer(shutdown)
 
-        assert write.acquired
-        assert write.rolled_back
-        assert not write.committed
-        await assert_failed_shutdown(fleet, write, logs)
+async def test_shutdown_recovers_an_executed_failure_update_that_rolled_back(fleet):
+    c = await shutdown_case(fleet, first="rollback", instant=ELAPSED)
+    await assert_repaired(fleet, c, elapsed=True)
+
+
+@pytest.mark.parametrize("elapsed", [False, True])
+async def test_shutdown_lost_failure_commit_answer_preserves_the_original_completion(
+    fleet, elapsed
+):
+    c = await shutdown_case(fleet, first="answer_lost", instant=ELAPSED if elapsed else SHORT)
+    assert_bound(c)
+    observed = c.observed
+    row = c.row
+    original = c.original
+    assert observed.matches == [0]
+    assert_quiet(c)
+    assert_transaction(c, ["repair", "lock", "skip"] if elapsed else ["repair", "lock"])
+    assert row.last_finished_at == original.last_finished_at
+    assert row.last_finished_claim_at == original.last_finished_claim_at
+    assert row.last_error == original.last_error
+    assert row.last_result_tail == original.last_result_tail
+    assert c.after_delivery == c.before_delivery
+    if elapsed:
+        assert_elapsed(row, ELAPSED)
+        assert row.model_dump(exclude=SKIP_FIELDS) == original.model_dump(exclude=SKIP_FIELDS)
+    else:
+        assert row == original
+    assert_no_extra_work(fleet, c)
+    await assert_reporting(fleet, c.logs)
+
+
+COMPETITORS = [
+    "edit",
+    "erase",
+    "pause",
+    "new_claim",
+    "returned",
+    "owner",
+    "agent",
+    "destination",
+    "kind",
+    "disabled",
+    "claim_time",
+    "claim_slot",
+    "finished_at",
+    "finished_claim",
+    "both_finished",
+]
+
+
+@pytest.mark.parametrize(
+    ("first", "change"),
+    [pytest.param("rollback", value, id=value) for value in COMPETITORS]
+    + [
+        pytest.param("answer_lost", value, id=f"lost-{value}")
+        for value in ("edit", "erase", "pause", "new_claim", "returned", "owner")
+    ],
+)
+async def test_shutdown_recovery_preserves_a_competing_change(fleet, first, change):
+    if change == "new_claim":
+        instant = NOW + timedelta(minutes=3)
+    elif change in ("returned", "finished_at", "finished_claim", "both_finished"):
+        instant = SHORT
+    else:
+        instant = ELAPSED
+    c = await shutdown_case(fleet, first=first, change=change, instant=instant)
+    winner = c.winner
+    observed = c.observed
+    assert_bound(c)
+    if change in ("owner", "agent", "destination", "kind", "claim_time", "claim_slot"):
+        assert winner.enabled
+        assert winner.updated_at == c.claimed.updated_at
+        assert winner.next_fire_at == NEXT <= instant
+    if change == "owner":
+        assert winner.created_by_user_id == "U_OTHER"
+        assert winner.last_fired_at == NOW
+        assert winner.last_fired_slot == SLOT
+    if change == "returned":
+        assert winner.next_fire_at == SLOT <= instant
+    if change == "new_claim":
+        assert winner.last_fired_at == NEXT
+        assert winner.next_fire_at == LATER <= instant
+    if change == "finished_at":
+        assert winner.last_finished_at is not None
+        assert winner.last_finished_claim_at is None
+    if change == "finished_claim":
+        assert winner.last_finished_at is None
+        assert winner.last_finished_claim_at == NOW
+    if first == "answer_lost" and change == "erase":
+        assert c.original.last_error == "scheduler_shutdown"
+        assert winner.last_error is None
+        assert winner.last_finished_at == c.original.last_finished_at
+    assert observed.matches == [0]
+    assert observed.committed and observed.confirmed
+    assert await fleet.row() == winner
+    assert c.after_delivery == c.before_delivery
+    assert_quiet(c)
+    assert_transaction(c, ["repair", "lock"])
+    assert_no_extra_work(fleet, c)
+    await assert_reporting(fleet, c.logs)
+
+
+@pytest.mark.parametrize("previous_error", [None, "scheduler_shutdown", "earlier_failure"])
+async def test_shutdown_recovery_preserves_pending_delivery_and_failure_streak(
+    fleet, previous_error
+):
+    await seed_pending(fleet, previous_error)
+    c = await shutdown_case(fleet, first="rollback", instant=SHORT)
+    assert_bound(c)
+    observed = c.observed
+    row = c.row
+    before_delivery = c.before_delivery
+    after_delivery = c.after_delivery
+    assert c.claimed.last_result_tail == "previous result"
+    assert c.claimed.last_error == previous_error
+    assert before_delivery["last_problem"] == "previous problem"
+    assert before_delivery["last_problem_claim_at"] == PRIOR
+    assert before_delivery["owner_notice"] is not None
+    assert observed.matches == [1]
+    assert row.last_finished_at == c.instant
+    assert row.last_finished_claim_at == NOW
+    assert row.last_result_tail is None
+    assert row.last_error == (previous_error or "scheduler_shutdown")
+    assert row.delivery_status == "pending"
+    assert row.delivery_payload == "previous result"
+    assert after_delivery == before_delivery
+    assert_offer(c, eligible=previous_error is None)
+    assert_transaction(c, ["repair", "lock"])
+    assert_no_extra_work(fleet, c)
+    await assert_reporting(fleet, c.logs)
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        pytest.param(first, second, id=prefix + second)
+        for first, prefix in (("rollback", ""), ("answer_lost", "lost-"))
+        for second in ("checkout", "stall", "answer_lost")
+    ],
+)
+async def test_shutdown_unconfirmed_settlement_is_bounded_and_diagnosed(fleet, first, second):
+    instant = ELAPSED if second == "stall" else SHORT
+    c = await shutdown_case(fleet, first=first, second=second, instant=instant)
+    assert_bound(c)
+    observed = c.observed
+    row = c.row
+    assert not observed.confirmed
+    assert_quiet(c)
+    assert_no_extra_work(fleet, c)
+    if second in ("checkout", "stall"):
+        assert observed.timer is not None and observed.timer.expired()
+        assert observed.errors == ["TimeoutError"]
+        assert not observed.committed
+    else:
+        assert observed.errors == ["RuntimeError"]
+        assert observed.committed
+    if second == "checkout":
+        assert observed.matches == []
+    elif first == "rollback":
+        assert observed.matches == [1]
+    else:
+        assert observed.matches == [0]
+    if second == "stall":
+        assert observed.order == ["repair", "lock", "skip"]
+        assert observed.rolled_back
+        assert all(t is observed.transactions[0] for t in observed.transactions)
+    if second == "answer_lost" and first == "rollback":
+        assert_finish(c)
+        assert row.next_fire_at == NEXT
+    else:
+        assert row == c.original
+    assert c.after_delivery == c.before_delivery
+    assert_diagnostic(fleet, c)
+    if second == "checkout":
+        assert observed.skip_calls == 0
+        assert observed.order == []
+    else:
+        assert observed.skip_calls == 1
+    assert c.samples == [instant]
+    await assert_reporting(fleet, c.logs)
+    await assert_not_replayed(fleet, c, NEXT)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "null",
+        "dm",
+        "heal",
+        "dm_heal",
+        "mark",
+        "future_mark",
+        "finished_elapsed",
+        "missing_slot",
+        "bound_without_acceptance",
+        "identity",
+        "tenant",
+    ],
+)
+async def test_shutdown_recovery_uses_the_captured_claim(fleet, case):
+    setup = {
+        "null": "null",
+        "dm": "dm",
+        "dm_heal": "dm",
+        "missing_slot": "missing_slot",
+    }.get(case)
+    change = {
+        "heal": "heal",
+        "dm_heal": "heal",
+        "mark": "mark",
+        "future_mark": "future_mark",
+        "finished_elapsed": "both_finished",
+    }.get(case)
+    instant = (
+        ELAPSED
+        if case in ("heal", "dm_heal", "finished_elapsed", "missing_slot", "identity")
+        else SHORT
+    )
+    peer_id, peer_tenant = (
+        await make_identity_peer(fleet, foreign=case == "tenant")
+        if case in ("identity", "tenant")
+        else (None, None)
+    )
+    c = await shutdown_case(
+        fleet,
+        first="rollback",
+        setup=setup,
+        change=change,
+        instant=instant,
+        send="hang" if case == "bound_without_acceptance" else "accept_hang",
+        peer_id=peer_id,
+        peer_tenant=peer_tenant,
+    )
+    assert_bound(c)
+    observed = c.observed
+    row = c.row
+    if case == "missing_slot":
+        assert observed.matches == []
+        assert observed.errors == []
+        assert observed.order == []
+        assert observed.skip_calls == 1
+        assert observed.committed and observed.confirmed
+        assert row == c.winner
+        assert_quiet(c)
+    elif case == "finished_elapsed":
+        assert observed.matches == [0]
+        assert_quiet(c)
+        assert_transaction(c, ["repair", "lock", "skip"])
+        assert_elapsed(row, ELAPSED)
+        assert row.model_dump(exclude=SKIP_FIELDS) == c.winner.model_dump(exclude=SKIP_FIELDS)
+    else:
+        assert observed.matches == [1]
+        elapsed = case in ("heal", "dm_heal", "mark", "identity")
+        assert_transaction(c, ["repair", "lock", "skip"] if elapsed else ["repair", "lock"])
+        assert_finish(c)
+        if peer_id is not None:
+            peer = await read_peer(fleet, peer_id, peer_tenant)
+            assert peer.last_finished_at is None
+            assert peer.last_finished_claim_at is None
+            assert peer.last_error is None
+            assert peer.next_fire_at == NEXT
+        assert_offer(c)
+        if case == "null":
+            assert row.next_fire_at is None
+        elif case == "mark":
+            assert row.last_skipped_from == SHORT
+            assert row.last_skipped_until == SHORT
+            assert row.last_skip_reason == "in_flight"
+            assert row.next_fire_at == NEXT
+        elif case == "future_mark":
+            assert row.next_fire_at == NOW + timedelta(seconds=30)
+            assert row.last_skipped_from is None
+        elif case in ("heal", "dm_heal"):
+            assert row.agent_id == "ag_healed"
+            assert row.updated_at == c.claimed.updated_at
+            assert_elapsed(row, ELAPSED)
+        elif case == "identity":
+            assert_elapsed(row, ELAPSED)
+        else:
+            assert row.next_fire_at == NEXT
+        if setup == "dm":
+            assert row.destination_kind == "dm"
+            assert row.destination_id == row.created_by_user_id
+    assert c.after_delivery == c.before_delivery
+    assert_no_extra_work(fleet, c)
+    await assert_reporting(fleet, c.logs)
+    if case == "null":
+        fleet.restart()
+        await fleet.tick(SHORT)
+        await fleet.drain()
+        advanced = await fleet.row()
+        assert advanced.next_fire_at == NEXT
+        assert advanced.last_finished_claim_at == NOW
+        assert_no_extra_work(fleet, c)
+    if case == "bound_without_acceptance":
+        fleet.restart()
+        await fleet.tick(NOW + timedelta(seconds=30))
+        await fleet.drain()
+        assert fleet.world.accepted_inputs == []
+        assert fleet.world.created_sessions == c.created
+
+
+@pytest.mark.parametrize("where", ["first", "settlement"])
+async def test_shutdown_second_cancellation_propagates(fleet, where):
+    c = await shutdown_case(
+        fleet,
+        first="cancel" if where == "first" else "rollback",
+        second="none" if where == "first" else "cancel",
+        instant=SHORT if where == "first" else ELAPSED,
+    )
+    assert_bound(c)
+    observed = c.observed
+    assert_quiet(c)
+    if where == "first":
+        assert observed.matches == []
+        assert_transaction(c, ["lock"], fenced=False)
+        assert not c.write.failed.is_set()
+    else:
+        assert observed.matches == [1]
+        assert observed.cancelled
+        assert observed.rolled_back
+        assert not observed.committed
+        assert not observed.confirmed
+        assert observed.errors == []
+        assert observed.order == ["repair", "lock", "skip"]
+    assert c.row == c.claimed
+    assert c.after_delivery == c.before_delivery
+    assert not events(c.logs, "scheduler.interrupted_completion_unconfirmed")
+    assert not events(c.logs, "scheduler.completion_skip_failed")
+    await assert_reporting(fleet, c.logs, first_failed=where != "first")
+    await assert_not_replayed(fleet, c, NEXT)
+
+
+@pytest.mark.parametrize("case", ["elapsed", "skip_failed", "superseded"])
+async def test_shutdown_confirmed_write_keeps_ordinary_settlement(fleet, case):
+    instant = NOW + timedelta(minutes=3) if case == "superseded" else ELAPSED
+    c = await shutdown_case(
+        fleet,
+        first="confirmed",
+        second="stall" if case == "skip_failed" else "none",
+        change="new_claim" if case == "superseded" else None,
+        instant=instant,
+    )
+    observed = c.observed
+    assert c.fire_task.cancelled()
+    assert c.write.notices == 1
+    assert c.first_tells == [(True, True, INTERRUPTED, False)]
+    assert observed.deadlines == [1]
+    assert observed.matches == []
+    assert observed.skip_claims == [None]
+    assert c.initiations == [(False, False, c.row.id, INTERRUPTED, False)]
+    assert c.notices == [(c.row.id, NOW, INTERRUPTED, False)]
+    assert not events(c.logs, "scheduler.interrupted_completion_unconfirmed")
+    if case == "skip_failed":
+        assert observed.errors == ["TimeoutError"]
+        assert observed.rolled_back
+        assert c.row == c.original
+        ordinary = events(c.logs, "scheduler.completion_skip_failed")
+        assert len(ordinary) == 1
+        assert ordinary[0]["routine_id"] == str(c.row.id)
+    else:
+        assert_transaction(c, ["lock", "skip"], fenced=False)
+        if case == "elapsed":
+            assert_elapsed(c.row, ELAPSED)
+            assert c.row.last_finished_at == c.original.last_finished_at
+        else:
+            assert c.winner.last_fired_at == NEXT
+            assert c.winner.next_fire_at == LATER
+            assert c.row.last_fired_at == NEXT
+            assert c.row.last_finished_at is None
+            assert c.row.last_skipped_from == LATER
+            assert c.row.last_skipped_until == instant
+            assert c.row.next_fire_at == NOW + timedelta(minutes=4)
+    assert_no_extra_work(fleet, c)
+    await assert_reporting(fleet, c.logs, first_failed=False)
 
 
 @pytest.mark.parametrize("mode", MODES)
