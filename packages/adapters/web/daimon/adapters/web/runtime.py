@@ -35,9 +35,11 @@ from daimon.core.ma_resolver import ResolverCache, new_resolver_cache
 from daimon.core.mcp_identity import IdentitySigner, identity_signer
 from daimon.core.mcp_tool_listing import McpToolLister
 from daimon.core.ops_events import drain_ops_events
+from daimon.core.posted_controls.tool_rule_confirmation import shutdown_rule_saves
 from daimon.core.scope import DeploymentDefault
 from daimon.core.specs import AgentSpec
 from daimon.core.turn.deps import build_turn_deps
+from daimon.core.turn.lifecycle import CLEANUP_BUDGET_S, finish_cleanup
 from daimon.core.turn.outcomes import drain_outcomes
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -197,8 +199,11 @@ async def build_runtime(settings: Settings) -> AsyncIterator[WebRuntime]:
                 listener.cancel()
                 await deps.provider_clients.aclose()
     finally:
-        await drain_outcomes()
-        await drain_ops_events()
-        await drain_budget_notices()
-        await engine.dispose()
-        await page_engine.dispose()
+        await finish_cleanup(
+            drain_outcomes,
+            drain_ops_events,
+            drain_budget_notices,
+            lambda: shutdown_rule_saves(CLEANUP_BUDGET_S),
+            engine.dispose,
+            page_engine.dispose,
+        )

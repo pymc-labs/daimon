@@ -1304,6 +1304,10 @@ async def _admit_gates(
                 known=person if helper is None and not foreign else None,
             )
         client = requester_org is not RequesterOrg.HOST or foreign
+        # Web combines the account role with workspace grants and chat membership.
+        # Writing that result back would make a grant survive revocation.
+        # A foreign principal still needs the forced demotion to USER.
+        role_to_store = None if platform == "web" and not foreign else role
         if principal is not None:
             await _record_requester(
                 session,
@@ -1311,7 +1315,7 @@ async def _admit_gates(
                 account_id=account_id,
                 requester_org=requester_org,
                 requester_home_id=requester_home_id,
-                role=role,
+                role=role_to_store,
                 already_foreign=foreign,
             )
         shared = False
@@ -1409,7 +1413,11 @@ async def _admit_gates(
         subject = replace(subject, is_admin=platform_admin and hold is None, client=client)
         # Stored authority belongs only to live platform admins. A grant affects
         # this subject, never the hub's account/transcript admin exception.
-        if role is not None and requester_org is RequesterOrg.HOST and principal is not None:
+        if (
+            role_to_store is not None
+            and requester_org is RequesterOrg.HOST
+            and principal is not None
+        ):
             await set_role(session, account_id, Role.ADMIN if platform_admin else Role.USER)
         await session.commit()
         if (

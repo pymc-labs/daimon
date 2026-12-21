@@ -24,6 +24,7 @@ from daimon.adapters.mcp.tools.routines import _viewed  # pyright: ignore[report
 from daimon.core import web_roles_rules as rules
 from daimon.core.config import WebSettings
 from daimon.core.stores import accounts as accounts_store
+from daimon.core.stores import agent_owners as owners_store
 from daimon.core.stores import web_people as people_store
 from daimon.core.stores import web_roles as roles_store
 from daimon.core.stores.domain import Role, RoutineRow
@@ -66,6 +67,11 @@ def web_role(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(rules, "role_of", role)
     monkeypatch.setattr(roles_store, "get_workspace_role", grant)
     monkeypatch.setattr(accounts_store, "list_roles", no_platform_roles)
+
+    async def no_foreign_principal(*_a: Any, **_k: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(owners_store, "has_foreign_principal", no_foreign_principal)
 
     async def aware(_rt: Any, _auth: Any, links: Any) -> Any:
         return links

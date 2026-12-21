@@ -6,9 +6,10 @@ Cards wait in this process, like the turns they belong to: a restart ends both.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 import structlog
@@ -19,10 +20,14 @@ from daimon.core.posted_controls.confirmation import ConfirmationCardState
 from daimon.core.posted_controls.lifecycle import PostedConfirmations
 from daimon.core.posted_controls.tool_rule_confirmation import (
     ONLY_ADMIN_MESSAGE,
+    RuleReader,
     RuleScope,
+    SaveResult,
     allowed_rule_scope,
     save_always_allow,
+    save_and_present,
     snapshot_tool_rule,
+    start_rule_save,
 )
 from daimon.core.stores import web_chat as chat_store
 from daimon.core.stores.domain import WebApprovalCard, WebMessageRow
@@ -41,18 +46,22 @@ class _PostedCard:
     card: WebApprovalCard
     row: WebMessageRow
     rule_scope: RuleScope | None
-    subject: Subject
+    retired: bool = False
+    edit_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     async def settle(
         self, factory: async_sessionmaker[AsyncSession], card: WebApprovalCard
     ) -> None:
-        self.card = card
-        async with factory.begin() as session:
-            await chat_store.update_blocks(
-                session,
-                message_id=self.row.id,
-                blocks=self.row.blocks.model_copy(update={"card": card}),
-            )
+        async with self.edit_lock:
+            if self.retired and card.state != "denied":
+                return
+            async with factory.begin() as session:
+                await chat_store.update_blocks(
+                    session,
+                    message_id=self.row.id,
+                    blocks=self.row.blocks.model_copy(update={"card": card}),
+                )
+            self.card = card
 
 
 class WebCards:
@@ -86,9 +95,10 @@ class WebCards:
                     always_allowed=scope is not None,
                 )
                 row = await lifecycle().end_segment(card)
-                return _PostedCard(prompt, thread_id, card, row, scope, subject)
+                return _PostedCard(prompt, thread_id, card, row, scope)
 
             async def retire(posted: _PostedCard, state: ConfirmationCardState) -> None:
+                posted.retired = True
                 ended = posted.card.model_copy(
                     update={"state": "denied", "footer": _ENDED.get(state)}
                 )
@@ -107,34 +117,64 @@ class WebCards:
         return next((t for t, c in self._controls.cards.items() if c.thread_id == thread_id), None)
 
     async def answer(
-        self, *, thread_id: uuid.UUID, card_id: str, clicker: str, choice: CardChoice
+        self,
+        *,
+        thread_id: uuid.UUID,
+        card_id: str,
+        clicker: str,
+        choice: CardChoice,
+        subject: Subject | None = None,
+        reload_subject: RuleReader | None = None,
     ) -> str | None:
-        """Answer an open card; a refusal to show, or None once the turn carries on."""
+        """Answer an open card, retaining an authorized rule save and its settlement."""
         posted = self._controls.cards.get(card_id)
         if posted is None or posted.thread_id != thread_id:
             return self._controls.missing_message(card_id)
-        if choice == "always" and posted.rule_scope is None:
-            return ONLY_ADMIN_MESSAGE
+        if choice == "always":
+            reference = posted.prompt.tool_rule
+            scope = posted.rule_scope
+            if (
+                reference is None
+                or scope is None
+                or subject is None
+                or reload_subject is None
+                or subject.platform_user_id != clicker
+                or allowed_rule_scope(reference, subject) != scope
+            ):
+                return ONLY_ADMIN_MESSAGE
+            if refusal := self._controls.claim(card_id, clicker, "approved"):
+                return refusal
+
+            async def present(result: SaveResult) -> None:
+                if posted.retired:
+                    return
+                state = "always" if result == "saved" else "approved"
+                if result != "saved":
+                    log.info("web.card.always_not_saved", result=result)
+                await posted.settle(
+                    self._sessionmaker, posted.card.model_copy(update={"state": state})
+                )
+
+            save = start_rule_save(
+                save_and_present(
+                    save_always_allow(
+                        self._sessionmaker,
+                        reference=reference,
+                        scope=scope,
+                        subject=subject,
+                        clicker=clicker,
+                        reload_subject=reload_subject,
+                    ),
+                    present,
+                )
+            )
+            await asyncio.shield(save)
+            return None
+
         answer: ConfirmationAnswer = "denied" if choice == "deny" else "approved"
         if refusal := self._controls.claim(card_id, clicker, answer):
             return refusal
-        state: Literal["approved", "always", "denied"] = (
-            "denied" if choice == "deny" else "approved"
-        )
-        reference = posted.prompt.tool_rule
-        if choice == "always" and reference is not None and posted.rule_scope is not None:
-            saved = await save_always_allow(
-                self._sessionmaker,
-                reference=reference,
-                scope=posted.rule_scope,
-                subject=posted.subject,
-                clicker=clicker,
-            )
-            if saved == "saved":
-                state = "always"
-            else:
-                log.info("web.card.always_not_saved", result=saved)
-        await posted.settle(self._sessionmaker, posted.card.model_copy(update={"state": state}))
+        await posted.settle(self._sessionmaker, posted.card.model_copy(update={"state": answer}))
         return None
 
     async def deny_open(self, thread_id: uuid.UUID, clicker: str) -> None:

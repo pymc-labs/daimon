@@ -185,6 +185,7 @@ from daimon.core.lead_intake_notices import run_lead_notice_poller
 from daimon.core.ma import ORPHAN_INTERRUPT_TIMEOUT_S, interrupt_orphaned_session
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_resolver import MAResolverMissError
+from daimon.core.membership import Membership
 from daimon.core.model_reactions import model_marks
 from daimon.core.ops_alerts import alert_ops
 from daimon.core.ops_events import OpsEvent, report_ops_event
@@ -784,13 +785,27 @@ async def requester_role(guild: discord.Guild, external_user_id: str) -> tuple[R
     -- left the guild, a Discord error, a malformed id -- is USER with no
     roles: a continuation never runs with more than its requester provably holds.
     """
+    facts = await requester_membership(guild, external_user_id)
+    return (Role.ADMIN if facts.is_admin else Role.USER), list(facts.role_ids)
+
+
+async def requester_membership(guild: discord.Guild, external_user_id: str) -> Membership:
+    """Preserve the distinction between an ordinary member and no live evidence."""
     try:
         member = await guild.fetch_member(int(external_user_id))
+    except discord.NotFound:
+        return Membership(is_member=False)
     except (discord.HTTPException, ValueError) as exc:
         log.warning("continuation.requester_role_lookup_failed", exc_info=exc)
-        return Role.USER, []
-    is_admin = is_member_guild_admin(member, guild_owner_id=guild.owner_id)
-    return (Role.ADMIN if is_admin else Role.USER), member_role_ids(member)
+        return Membership()
+    if str(member.id) != external_user_id:
+        return Membership()
+    return Membership(
+        is_member=True,
+        is_admin=is_member_guild_admin(member, guild_owner_id=guild.owner_id),
+        is_bot=member.bot is True,
+        role_ids=tuple(member_role_ids(member)),
+    )
 
 
 # Existing continuation callers retain the same live member lookup.

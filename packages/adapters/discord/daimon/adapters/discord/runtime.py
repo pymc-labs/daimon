@@ -30,6 +30,7 @@ from daimon.core.ma_resolver import ResolverCache, new_resolver_cache
 from daimon.core.mcp_oauth import McpTokenProbe, probe_bearer_token
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.ops_events import drain_ops_events
+from daimon.core.posted_controls.tool_rule_confirmation import shutdown_rule_saves
 from daimon.core.scope import DeploymentDefault
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.stores.discord_gateway_lease import GatewayLease, GatewayLeaseLost
@@ -40,6 +41,7 @@ from daimon.core.stores.worker_ownership import (
     OWNER_RETRY_BUDGET_S,
 )
 from daimon.core.turn.deps import TurnDeps, build_turn_deps
+from daimon.core.turn.lifecycle import CLEANUP_BUDGET_S, finish_cleanup
 from daimon.core.turn.outcomes import drain_outcomes
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -351,10 +353,13 @@ async def build_runtime(
                 if signed_observer is not None:
                     guard_observation(signed_observer, signed_observer._end_scheduling)  # pyright: ignore[reportPrivateUsage]
             finally:
-                await turn_deps.context_providers.aclose()
-                await turn_deps.provider_clients.aclose()
-                await drain_outcomes()
-                await drain_ops_events()
-                await drain_budget_notices()
-                await owner_engine.dispose()
-                await engine.dispose()
+                await finish_cleanup(
+                    turn_deps.context_providers.aclose,
+                    turn_deps.provider_clients.aclose,
+                    drain_outcomes,
+                    drain_ops_events,
+                    drain_budget_notices,
+                    lambda: shutdown_rule_saves(CLEANUP_BUDGET_S),
+                    owner_engine.dispose,
+                    engine.dispose,
+                )

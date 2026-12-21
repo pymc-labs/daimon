@@ -783,6 +783,7 @@ async def test_button_when_an_uncached_admin_has_no_credits_then_the_form_opens(
     await _seed(db_session_factory, menu=False, per_person=D("0.1"))
     bot = _cold_bot(db_session_factory)
     admin = MagicMock(spec=discord.Member)
+    admin.id = 7
     admin.guild_permissions = discord.Permissions(administrator=True)
     bot.get_guild.return_value.fetch_member = AsyncMock(return_value=admin)
     interaction = await _press(bot)

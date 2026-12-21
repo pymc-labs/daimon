@@ -282,6 +282,109 @@ async def test_a_suspended_owner_does_not_count_as_the_workspace_owner(
     assert step_down_again.status_code == 200, "with another active owner they can"
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["suspend", "restore", "revoke-admin", "revoke-owner", "promote", "foreign"],
+)
+async def test_people_manage_the_grant_after_chat_membership_changes(
+    web_client: WebClientFactory,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    case: str,
+) -> None:
+    from daimon.core.stores import workspace_members
+    from daimon.core.stores.identity import create_platform_principal, mark_principal_foreign
+
+    async with signed_in_admin(web_client, db_session_factory, tmp_path) as admin:
+        tenant_id = admin.ws.tenant_id
+        target = admin.member
+        url = f"/api/admin/people/{target.id}"
+        held = "admin" if case == "revoke-admin" else "owner"
+        if case != "promote":
+            granted = await admin.client.patch(url, json={"role": held})
+            assert granted.status_code == 200, granted.text
+        if case == "restore":
+            suspended = await admin.client.patch(url, json={"status": "suspended"})
+            assert suspended.status_code == 200, suspended.text
+
+        async with db_session_factory.begin() as db:
+            principal = await create_platform_principal(
+                db,
+                tenant_id=tenant_id,
+                account_id=target.account_id,
+                platform="discord",
+                external_id="u-linked",
+            )
+            await workspace_members.replace_members(
+                db,
+                tenant_id=tenant_id,
+                members={"u-linked": case == "foreign"},
+                workspace_name="Acme",
+                now=datetime.now(UTC),
+            )
+            if case == "foreign":
+                await mark_principal_foreign(db, principal_id=principal.id, home_id="elsewhere")
+            else:
+                await workspace_members.delete_member(
+                    db, tenant_id=tenant_id, platform_user_id="u-linked"
+                )
+            if case in {"suspend", "restore"}:
+                await roles_store.set_workspace_role(
+                    db,
+                    tenant_id=tenant_id,
+                    account_id=admin.ws.person.account_id,
+                    role="admin",
+                    granted_by_account_id=None,
+                )
+
+        if case in {"suspend", "restore"}:
+            status = "suspended" if case == "suspend" else "active"
+            refused = await admin.client.patch(url, json={"status": status})
+            assert refused.status_code == 403, refused.text
+            unchanged = (await admin.client.get(url)).json()
+            assert unchanged["role"] == "owner"
+            assert unchanged["status"] == ("active" if case == "suspend" else "suspended")
+            return
+
+        if case == "promote":
+            changed = await admin.client.patch(url, json={"role": "admin"})
+            assert changed.status_code == 200, changed.text
+            assert changed.json()["role"] == "admin"
+            return
+
+        if case == "foreign":
+            admin.as_member()
+            refused = await admin.client.get("/api/admin/settings")
+            assert refused.status_code == 403, refused.text
+            token = await signed_in(db_session_factory, admin.ws.person)
+            admin.client.cookies.set(COOKIE, token, domain="web.example.com")
+
+        listed = (await admin.client.get("/api/admin/people")).json()
+        assert next(p["role"] for p in listed if p["id"] == str(target.id)) == held
+        assert (await admin.client.get(url)).json()["role"] == held
+        changed = await admin.client.patch(url, json={"role": "member"})
+        assert changed.status_code == 200, changed.text
+        assert changed.json()["role"] == "member"
+        async with db_session_factory.begin() as db:
+            assert (
+                await roles_store.get_workspace_role(
+                    db, tenant_id=tenant_id, account_id=target.account_id
+                )
+                is None
+            )
+            await workspace_members.upsert_member(
+                db,
+                tenant_id=tenant_id,
+                platform_user_id="u-linked",
+                is_admin=False,
+                now=datetime.now(UTC),
+            )
+        assert (await admin.client.get(url)).json()["role"] == "member"
+        admin.as_member()
+        assert (await admin.client.get("/api/me")).json()["role"] == "member"
+        assert (await admin.client.get("/api/admin/settings")).status_code == 403
+
+
 async def test_invites_are_created_listed_and_revoked(
     web_client: WebClientFactory,
     db_session_factory: async_sessionmaker[AsyncSession],

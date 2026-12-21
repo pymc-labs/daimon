@@ -30,6 +30,12 @@ from daimon.core.posted_controls.confirmation import (
 )
 from daimon.core.posted_controls.lifecycle import drain_card_edits
 from daimon.core.tool_safety import ToolCall
+from daimon.testing.coordination import (
+    MEMBERSHIP_APPROVAL_CASES,
+    SHUTDOWN_CASES,
+    ApprovalRace,
+    check_rule_shutdown,
+)
 from daimon.testing.slack_notices import shown_text
 from slack_sdk.web.async_client import AsyncWebClient
 
@@ -37,14 +43,14 @@ _tool_rule_card_reference = partial(
     ToolRuleCardReference,
     agent_id="ma-1",
     agent_name="Helper",
-    tool_key="linear/create_issue",
+    tool_key="issues/create_issue",
     server_url="https://example.test/mcp",
 )
 
 
 def _prompt(*, expires_in: timedelta = timedelta(minutes=10)) -> ConfirmationPrompt:
     call = ToolCall(
-        tool_use_id="tu_1", server_name="linear", tool_name="create_issue", input={"title": "Bug"}
+        tool_use_id="tu_1", server_name="issues", tool_name="create_issue", input={"title": "Bug"}
     )
     prompt = prompt_for_tool_call(call, requester_platform_user_id="U1", now=datetime.now(UTC))
     return prompt.model_copy(update={"expires_at": datetime.now(UTC) + expires_in})
@@ -283,7 +289,7 @@ async def test_always_role_check_loses_to_deny_and_saves_nothing(
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def role(_clicker: str) -> Subject:
+    async def role(_clicker: str, _db: object = None) -> Subject:
         started.set()
         await release.wait()
         return Subject(is_admin=True, platform_user_id="U2")
@@ -464,7 +470,7 @@ async def _run_turn_with_stalled_card_retire(
                     type="agent.mcp_tool_use",
                     name="create_issue",
                     input={"title": "x"},
-                    mcp_server_name="linear",
+                    mcp_server_name="issues",
                     processed_at=at,
                 )
             ),
@@ -778,45 +784,71 @@ def test_an_admin_card_without_details_posts_no_empty_section():
     assert all(texts), f"every section has text: {texts}"
 
 
-async def test_blocked_always_save_does_not_block_retirement(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    prompt = _prompt().model_copy(
-        update={
-            "tool_rules_enabled": True,
-            "tool_rule": _tool_rule_card_reference(tenant_id=uuid.uuid4()),
-        }
-    )
+@pytest.mark.parametrize("mode", MEMBERSHIP_APPROVAL_CASES)
+async def test_blocked_always_save_does_not_block_retirement(monkeypatch, db_session_factory, mode):
+    from daimon.adapters.slack.admin import WorkspaceWebClient
+
+    race = ApprovalRace(db_session_factory, mode, "U2")
+    prompt = await race.prompt(_prompt(), platform="slack", workspace_id="T_HOST")
+    assert prompt.tool_rule is not None
     cards = SlackConfirmationCards()
-    client = _client()
-    waiting, approve_id = await _post(cards, client, prompt)
-    token = approve_id.split(":")[1]
-    posted = cards._controls.cards[token]
-    object.__setattr__(posted, "rule_factory", MagicMock())
-    object.__setattr__(
-        posted,
-        "rule_subject",
-        AsyncMock(return_value=Subject(is_admin=True, platform_user_id="U2")),
+    runtime = MagicMock(sessionmaker=db_session_factory)
+    runtime.settings.turn = TurnSettings(channel_backends=False)
+    client = MagicMock(spec=WorkspaceWebClient)
+    client.team_id = "T_HOST"
+    client.runtime = runtime
+    client.chat_postMessage = AsyncMock(return_value={"ts": "1700.1"})
+    client.chat_update = AsyncMock()
+    client.chat_postEphemeral = AsyncMock()
+
+    async def users_info(*, user):
+        assert user == "U2"
+        if race.release.is_set() and mode == "lookup-failed":
+            raise TimeoutError("membership unavailable")
+        return {
+            "ok": True,
+            "user": {
+                "id": user,
+                "team_id": "T_HOST",
+                "deleted": race.release.is_set() and mode == "departed",
+                "is_bot": False,
+                "is_admin": mode == "native",
+            },
+        }
+
+    client.users_info = AsyncMock(side_effect=users_info)
+    hook = cards.hook(
+        client,
+        team_id="T_HOST",
+        channel="C1",
+        thread_ts="1699.9",
+        runtime=runtime,
+        tenant_id=prompt.tool_rule.tenant_id,
     )
-    entered = asyncio.Event()
-    release = asyncio.Event()
+    waiting = asyncio.create_task(hook(prompt))
+    async with asyncio.timeout(2):
+        while not client.chat_postMessage.await_count:
+            await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    (token,) = cards._controls.cards
+    await race.arm(monkeypatch, confirmation_module, prompt)
+    payload = _click(f"dcf:{token}:always", "U2")
+    click = asyncio.create_task(cards.handle_click(payload))
 
-    async def blocked_save(*_args: object, **_kwargs: object) -> str:
-        entered.set()
-        await release.wait()
-        return "saved"
+    def rendered():
+        update = client.chat_update.await_args.kwargs
+        blocks = update["attachments"][0]["blocks"]
+        return update["text"] + "\n" + str(blocks)
 
-    monkeypatch.setattr(confirmation_module, "save_always_allow", blocked_save)
-    click = asyncio.create_task(cards.handle_click(_click(f"dcf:{token}:always", "U2")))
-    await entered.wait()
-    result = await asyncio.wait_for(waiting, 1)
-    assert isinstance(result, ApprovedConfirmation)
-    await asyncio.wait_for(result.retire_unsent(), 0.5)
-    assert not click.done()
-    release.set()
-    await click
-    assert await drain_card_edits(1) == 0
-    assert client.chat_update.await_args.kwargs["text"].startswith("Stopped")
+    def notice():
+        update = client.chat_postEphemeral.await_args.kwargs
+        assert update["user"] == "U2"
+        return shown_text(update)
+
+    await race.check(prompt, waiting, click, rendered, notice)
+    if mode == "cancel-live":
+        blocks = client.chat_update.await_args.kwargs["attachments"][0]["blocks"]
+        assert blocks[-1]["elements"][0]["text"] == "Always allowed by <@U2>"
 
 
 async def test_turn_cancel_after_always_settle_keeps_stopped_card(
@@ -843,11 +875,19 @@ async def test_turn_cancel_after_always_settle_keeps_stopped_card(
     release = asyncio.Event()
 
     async def blocked_save(*_args: object, **_kwargs: object) -> str:
-        waiting.cancel()
         entered.set()
         await release.wait()
         return "saved"
 
+    claim = cards._controls.claim_admin
+
+    def claim_and_cancel(*args):
+        refusal = claim(*args)
+        if refusal is None:
+            waiting.cancel()
+        return refusal
+
+    monkeypatch.setattr(cards._controls, "claim_admin", claim_and_cancel)
     monkeypatch.setattr(confirmation_module, "save_always_allow", blocked_save)
     click = asyncio.create_task(cards.handle_click(_click(f"dcf:{token}:always", "U2")))
     await entered.wait()
@@ -963,7 +1003,7 @@ async def test_always_click_carries_the_clicks_own_channel_as_its_origin(
                 tenant_id=uuid.uuid4(),
                 agent_id="ma-1",
                 agent_name="Helper",
-                tool_key="linear/create_issue",
+                tool_key="issues/create_issue",
                 server_url="https://example.test/mcp",
             ),
         }
@@ -994,3 +1034,18 @@ async def test_always_click_carries_the_clicks_own_channel_as_its_origin(
         place=Place(),
     )
     assert bool(decision) is inside, decision.reason
+
+
+@pytest.mark.parametrize("mode", SHUTDOWN_CASES)
+async def test_runtime_drains_rule_saves_before_disposal(monkeypatch, mode):
+    from contextlib import nullcontext
+
+    from daimon.adapters.slack import runtime
+
+    settings = MagicMock()
+    settings.crypto.keys = ()
+    settings.anthropic.skills_requests_per_minute = 10
+    monkeypatch.setattr(runtime, "open_slack_http_session", nullcontext)
+    await check_rule_shutdown(
+        monkeypatch, runtime, lambda: runtime.build_runtime(settings), mode=mode, engines=1
+    )

@@ -1058,8 +1058,11 @@ async def _drain_background_tasks() -> None:
     from daimon.core.agent_identity import cancel_and_wait_pending_agent_faces
     from daimon.core.channel_budget_notice import drain_budget_notices
     from daimon.core.ops_events import drain_ops_events
+    from daimon.core.posted_controls.tool_rule_confirmation import drain_rule_saves
     from daimon.core.turn.outcomes import drain_outcomes
 
+    if remaining := await drain_rule_saves(0.1):
+        raise RuntimeError(f"{remaining} rule saves still own the test database")
     await cancel_and_wait_pending_agent_faces()
     await drain_outcomes()
     await drain_ops_events()

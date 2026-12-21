@@ -26,7 +26,8 @@ from daimon.adapters.teams.card_actions import (
     toast,
 )
 from daimon.adapters.teams.deployment_admins import admin_team_owners, is_deployment_admin
-from daimon.adapters.teams.identity import canonical_uuid
+from daimon.adapters.teams.direct_chats import BotNotInTeam, DirectChats
+from daimon.adapters.teams.identity import canonical_uuid, foreign_tenant
 from daimon.adapters.teams.lifecycle import TEAMS_SEND_ERRORS, TeamsSender
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import Subject
@@ -36,7 +37,8 @@ from daimon.core.confirmation import (
     ConfirmationHook,
     ConfirmationPrompt,
 )
-from daimon.core.native_admins import load_live_subject
+from daimon.core.membership import Membership
+from daimon.core.native_admins import GroupLookupFailed
 from daimon.core.outbound.opt_out import tag_opt_outs
 from daimon.core.posted_controls.confirmation import (
     NOT_YOURS_MESSAGE,
@@ -57,9 +59,14 @@ from daimon.core.posted_controls.tool_rule_confirmation import (
     ONLY_ADMIN_MESSAGE,
     SAVE_FAILED_MESSAGE,
     STALE_RULE_MESSAGE,
+    RuleReader,
+    SaveResult,
     allowed_rule_scope,
+    rule_reader,
     save_always_allow,
+    save_and_present,
     snapshot_tool_rule,
+    start_rule_save,
 )
 from microsoft_teams.api import (
     Account,
@@ -230,15 +237,23 @@ class _PostedCard:
     retired: asyncio.Event = field(default_factory=asyncio.Event)
     check_admin: Callable[[ConfirmationPrompt, str], Awaitable[str | None]] | None = None
     rule_factory: async_sessionmaker[AsyncSession] | None = None
-    rule_subject: Callable[[str], Awaitable[Subject]] | None = None
+    rule_subject: RuleReader | None = None
+    entra_tenant_id: str | None = None
 
 
 class TeamsConfirmationCards:
     """Posted confirmation cards awaiting a click, keyed by token."""
 
-    def __init__(self, sender: TeamsSender, *, feed: ActivityFeed | None = None) -> None:
+    def __init__(
+        self,
+        sender: TeamsSender,
+        *,
+        feed: ActivityFeed | None = None,
+        direct: DirectChats | None = None,
+    ) -> None:
         self._sender = sender
         self._feed = feed
+        self._direct = direct
         self._controls = PostedConfirmations[_PostedCard]()
         self._always_tasks: set[asyncio.Task[None]] = set()
 
@@ -302,24 +317,61 @@ class TeamsConfirmationCards:
 
         rule_factory = runtime.sessionmaker if runtime is not None else None
 
-        async def rule_subject(clicker: str) -> Subject:
-            from daimon.adapters.teams.admin_caller import admin_caller
+        async def read_membership(clicker: str, db: AsyncSession) -> Membership:
+            from daimon.adapters.teams.deployment_admins import deployment_role
+            from daimon.adapters.teams.team_owners import team_member_lookup
+            from daimon.core.stores.domain import Role
+            from daimon.core.stores.teams_installations import list_teams_installations
+            from daimon.core.stores.tenants import get_tenant
 
             if runtime is None or tenant_id is None:
-                return Subject()
-            await _is_admin_now(runtime, clicker)
-            caller = await admin_caller(
-                runtime,
-                user_id=clicker,
+                return Membership()
+            settings = runtime.settings.teams
+            tenant = await get_tenant(db, tenant_id)
+            if settings is None or tenant is None or tenant.external_id != settings.tenant_id:
+                return Membership()
+            role = await deployment_role(
+                settings, admin_team_owners(runtime, fresh=True), user_id=clicker
             )
-            async with runtime.sessionmaker() as session:
-                return await load_live_subject(
-                    session,
-                    tenant_id=tenant_id,
-                    platform="teams",
-                    caller=caller,
-                    action=DelegatedAction.TOOL_RULES,
-                )
+            if role is Role.ADMIN:
+                return Membership(is_member=True, is_admin=True)
+            if team_group_id is None and self._direct is not None:
+                try:
+                    member = await self._direct.member(conversation_id, clicker, strict=True)
+                except (BotNotInTeam, *TEAMS_SEND_ERRORS):
+                    # An unavailable conversation roster proves nothing. An
+                    # installed team can independently confirm membership.
+                    pass
+                else:
+                    return Membership(is_member=member is not None)
+            members = team_member_lookup(runtime, fresh=True)
+            if members is None:
+                return Membership()
+            groups = (
+                [team_group_id]
+                if team_group_id is not None
+                else [
+                    installation.group_id
+                    for installation in await list_teams_installations(db, tenant_id=tenant_id)
+                ]
+            )
+            failed = False
+            for group_id in groups:
+                try:
+                    roster = await members(group_id)
+                except GroupLookupFailed:
+                    failed = True
+                    continue
+                if clicker in roster:
+                    return Membership(is_member=True)
+            return Membership() if failed else Membership(is_member=False)
+
+        rule_subject = rule_reader(
+            rule_factory,
+            tenant_id=tenant_id,
+            platform="teams",
+            read_membership=read_membership,
+        )
 
         async def _confirm(prompt: ConfirmationPrompt) -> ConfirmationAnswer | ApprovedConfirmation:
             if prompt.admin:
@@ -357,6 +409,11 @@ class TeamsConfirmationCards:
                     check_admin=check_admin,
                     rule_factory=rule_factory,
                     rule_subject=rule_subject,
+                    entra_tenant_id=(
+                        runtime.settings.teams.tenant_id
+                        if runtime is not None and runtime.settings.teams is not None
+                        else None
+                    ),
                 )
                 posted_cards.append(posted)
                 return posted
@@ -482,10 +539,18 @@ class TeamsConfirmationCards:
         clicker = canonical_uuid(ctx.activity.from_.aad_object_id)
         if clicker is None:
             return
+        host = canonical_uuid(ctx.activity.conversation.tenant_id)
+        if (
+            host is None
+            or (posted.entra_tenant_id is not None and host != posted.entra_tenant_id)
+            or foreign_tenant(ctx.activity.from_, ctx.activity.channel_data, ours=host) is not None
+        ):
+            await self._notify_clicker(ctx, ONLY_ADMIN_MESSAGE)
+            return
         try:
             # Where the click came from is the origin; the card never names it.
             subject = replace(
-                await posted.rule_subject(clicker),
+                await posted.rule_subject(clicker, None),
                 origin_channel_ids=conversation_origin(ctx.activity.conversation.id),
             )
             scope = allowed_rule_scope(reference, subject)
@@ -501,33 +566,15 @@ class TeamsConfirmationCards:
         if refusal := self._controls.claim_admin(token):
             await self._notify_clicker(ctx, refusal)
             return
-        once = build_confirmation_card(
-            posted.prompt, state="approved", answered_by_platform_user_id=clicker, how="once"
-        )
-        queue_card_edit(
-            self._send_card(posted, once, answered_by=ctx.activity.from_.name),
-            card_key=self._card_key(posted),
-            failure_errors=TEAMS_SEND_ERRORS,
-            failed_event="teams.tool_confirmation.edit_failed",
-        )
-        posted.answered_edit_done.set()
-        try:
-            result = await save_always_allow(
-                posted.rule_factory,
-                reference=reference,
-                scope=scope,
-                subject=subject,
-                clicker=clicker,
-            )
-        except Exception:
-            result = "failed"
-        if result == "saved" and not posted.retired.is_set():
-            how = "always" if scope == "agent" else "channel"
+
+        async def present(result: SaveResult) -> None:
+            if result != "saved" or posted.retired.is_set():
+                return
             card = build_confirmation_card(
                 posted.prompt,
                 state="approved",
                 answered_by_platform_user_id=clicker,
-                how=how,
+                how="always" if scope == "agent" else "channel",
             )
             queue_card_edit(
                 self._send_card(posted, card, answered_by=ctx.activity.from_.name),
@@ -535,6 +582,38 @@ class TeamsConfirmationCards:
                 failure_errors=TEAMS_SEND_ERRORS,
                 failed_event="teams.tool_confirmation.edit_failed",
             )
+
+        save = start_rule_save(
+            save_and_present(
+                save_always_allow(
+                    posted.rule_factory,
+                    reference=reference,
+                    scope=scope,
+                    subject=subject,
+                    clicker=clicker,
+                    reload_subject=posted.rule_subject,
+                ),
+                present,
+            )
+        )
+        try:
+            once = build_confirmation_card(
+                posted.prompt,
+                state="approved",
+                answered_by_platform_user_id=clicker,
+                how="once",
+            )
+            queue_card_edit(
+                self._send_card(posted, once, answered_by=ctx.activity.from_.name),
+                card_key=self._card_key(posted),
+                failure_errors=TEAMS_SEND_ERRORS,
+                failed_event="teams.tool_confirmation.edit_failed",
+            )
+        except Exception:
+            log.warning("teams.tool_confirmation.edit_failed", exc_info=True)
+        finally:
+            posted.answered_edit_done.set()
+        result = await asyncio.shield(save)
         if result != "saved":
             await self._notify_clicker(
                 ctx, STALE_RULE_MESSAGE if result == "stale" else SAVE_FAILED_MESSAGE

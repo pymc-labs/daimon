@@ -251,6 +251,8 @@ async def roles_of(
     session: AsyncSession,
     people: Sequence[WebPersonRow],
     standings: Mapping[uuid.UUID, ChatStandingRow] | None = None,
+    *,
+    for_management: bool = False,
 ) -> dict[uuid.UUID, Role]:
     """The role each person holds in their workspace, from grants held now rather than at
     sign-in. A few reads however many people, so a listing never costs a query per person."""
@@ -264,11 +266,18 @@ async def roles_of(
     for tenant_id, members in by_tenant.items():
         grants = await roles_store.list_workspace_roles(session, tenant_id=tenant_id)
         for person in members:
+            standing = standings.get(person.id)
+            foreign = standing is not None and standing.foreign_home_id is not None
+            # People must see and be able to remove a grant even when its
+            # holder cannot exercise it. A foreign principal supplies no
+            # platform authority, including on the management screen.
+            grant = grants.get(person.account_id)
             roles[person.id] = role_for(
                 kind=person.kind,
-                workspace_grant=grants.get(person.account_id),
-                platform_admin=accounts.get(person.account_id) == AccountRole.ADMIN,
-                chat_admin=(standing := standings.get(person.id)) is not None
+                workspace_grant=grant if for_management or not foreign else None,
+                platform_admin=not foreign and accounts.get(person.account_id) == AccountRole.ADMIN,
+                chat_admin=not foreign
+                and standing is not None
                 and standing.admitted
                 and standing.is_admin,
             )
@@ -276,19 +285,24 @@ async def roles_of(
 
 
 async def server_admin(session: AsyncSession, person: WebPersonRow) -> bool:
-    """Whether the person is a platform admin or an admin of the chat workspace itself, as
-    chat's own admin check is; a workspace grant alone is not enough."""
+    """Whether the person is a platform admin or an admin of the chat workspace itself."""
+    if person.kind == "visitor" or person.status == "suspended":
+        return False
+    standing = (await chat_standings(session, [person])).get(person.id)
+    if standing is not None and standing.foreign_home_id is not None:
+        return False
     if (await accounts_store.list_roles(session, {person.account_id})).get(
         person.account_id
     ) == AccountRole.ADMIN:
         return True
-    standing = (await chat_standings(session, [person])).get(person.id)
     return standing is not None and standing.admitted and standing.is_admin
 
 
-async def role_of(session: AsyncSession, person: WebPersonRow) -> Role:
-    """The person's role in their workspace."""
-    return (await roles_of(session, [person]))[person.id]
+async def role_of(
+    session: AsyncSession, person: WebPersonRow, *, for_management: bool = False
+) -> Role:
+    """The person's role, including an unusable grant when managing its holder."""
+    return (await roles_of(session, [person], for_management=for_management))[person.id]
 
 
 async def role_of_account(
@@ -302,6 +316,10 @@ async def role_of_account(
     )
     if person is not None:
         return None if person.status == "suspended" else await role_of(session, person)
+    from daimon.core.stores.agent_owners import has_foreign_principal
+
+    if await has_foreign_principal(session, tenant_id, account_id):
+        return "member"
     return role_for(
         kind="member",
         workspace_grant=await roles_store.get_workspace_role(

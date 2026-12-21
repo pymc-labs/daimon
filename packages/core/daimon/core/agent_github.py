@@ -39,7 +39,8 @@ from daimon.core.skill_listing import library_rows, reads_catalog
 from daimon.core.skill_sync.orchestrator import SyncReport, sync_agent_skills
 from daimon.core.skill_sync.resync_lock import hold_resync_locks
 from daimon.core.specs import SkillRepo
-from daimon.core.stores.accounts import get_account_with_tenant
+from daimon.core.stores.accounts import get_account
+from daimon.core.stores.agent_owners import has_foreign_principal
 from daimon.core.stores.domain import GitHubPushResyncRow, Role, UserSkillRow
 from daimon.core.stores.github_access import (
     AgentRepo,
@@ -64,6 +65,7 @@ from daimon.core.stores.neutral_catalog import version_created_at
 from daimon.core.stores.security_audit import append_event
 from daimon.core.stores.user_skills import list_user_skills_for_agent_name
 from daimon.core.stores.web_people import get_people_for_accounts
+from daimon.core.stores.workspace_members import list_chat_standings
 from mux.errors import MuxError
 from pydantic import BaseModel, ConfigDict, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -466,15 +468,24 @@ async def github_authority(
     count. Connecting also needs the chat account a live admin check can attest: the
     connect link's confirm step refuses anyone else, so the panel never offers it.
     """
-    if not target.sees_setup:
-        return GitHubAuthority(manage=False, connect=False)
-    identity = await get_account_with_tenant(session, account_id=actor.account_id)
-    if identity is not None and identity.tenant_id != actor.tenant_id:
-        identity = None
-    user_id = identity.platform_user_id if identity is not None else None
+    refused = GitHubAuthority(manage=False, connect=False)
+    if not target.sees_setup or actor.subject.client:
+        return refused
+    account = await get_account(session, actor.account_id)
+    if account is None or account.tenant_id != actor.tenant_id:
+        return refused
+    if await has_foreign_principal(session, actor.tenant_id, actor.account_id):
+        return refused
+    key = (actor.tenant_id, actor.account_id)
+    standing = (await list_chat_standings(session, people={key})).get(key)
+    if standing is not None and (standing.foreign_home_id is not None or not standing.admitted):
+        return refused
+    user_id = standing.platform_user_id if standing is not None else None
     if target.owned and target.agent.metadata.get(MA_METADATA_KEY_MANAGED) != "true":
         return GitHubAuthority(manage=True, connect=True, platform_user_id=user_id)
-    admin = identity is not None and identity.role is Role.ADMIN
+    admin = account.role is Role.ADMIN or (
+        standing is not None and standing.member and standing.is_admin
+    )
     return GitHubAuthority(
         manage=admin, connect=admin and user_id is not None, platform_user_id=user_id
     )

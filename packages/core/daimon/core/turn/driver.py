@@ -95,7 +95,13 @@ from daimon.core.turn.io import (
     TurnStream,
     turn_io,
 )
-from daimon.core.turn.lifecycle import ReconnectReason, TurnLifecycle, acknowledge, stop_rendering
+from daimon.core.turn.lifecycle import (
+    CLEANUP_BUDGET_S,
+    ReconnectReason,
+    TurnLifecycle,
+    acknowledge,
+    stop_rendering,
+)
 from daimon.core.turn.mutation_gate import (
     initial_send_check,
     initial_send_prefix,
@@ -290,11 +296,6 @@ async def _retire_unsent(
         if isinstance(error, BaseException):
             log.warning("turn.confirmation_retire_failed", session_id=session_id, error=str(error))
 
-
-#: Most time one cleanup step (joining a cancelled card hook, sending the
-#: best-effort deny) may take before it is abandoned. Module-level so a test
-#: can shorten it.
-CLEANUP_BUDGET_S: float = 3.0
 
 # Explicit alternate providers must finish post-run reconciliation within a
 # bound, including when the parent turn has already failed or been cancelled.
