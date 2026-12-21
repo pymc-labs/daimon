@@ -46,6 +46,7 @@ from daimon_door import (
     read_document,
 )
 from sqlalchemy import event, text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from .stores.test_discord_signed_evidence import _at, _clock
 from .test_config import _personal_receiver, _personal_registration_settings
@@ -288,14 +289,19 @@ def _request(identity: PersonalIdentity, **changes: object):
 
 
 @asynccontextmanager
-async def _locked(room: CertifiedRoom, identity: PersonalIdentity):
+async def _locked(
+    room: CertifiedRoom,
+    identity: PersonalIdentity,
+    *,
+    deadline: float | None = None,
+):
     async with locked_personal_read(
         room.sessions,
         tenant_id=identity.tenant_id,
         account_id=identity.account_id,
         principal_id=identity.principal_id,
         platform_user_id=identity.platform_user_id,
-        deadline=asyncio.get_running_loop().time() + 3,
+        deadline=asyncio.get_running_loop().time() + 3 if deadline is None else deadline,
     ) as locked:
         yield locked
 
@@ -320,6 +326,13 @@ def _candidate(result):
 def _confirmed(result):
     assert isinstance(result, personal_access.ConfirmedPersonalScope), result
     return result
+
+
+def _forbid_personal_call(monkeypatch, name):
+    def forbidden(*args, **kwargs):
+        pytest.fail(f"{name} was called before refusal")
+
+    monkeypatch.setattr(personal_access, name, forbidden)
 
 
 async def _set_spaces(room: CertifiedRoom, spaces: dict, **overrides: object) -> int:
@@ -439,6 +452,7 @@ async def test_personal_read_rejects_missing_or_inconsistent_space_identity(
     _candidate(await _observe(room, request))
     if fault == "absent":
         await room.write("DELETE FROM spaces WHERE tenant_id=:tenant AND label=:name", name=name)
+        _forbid_personal_call(monkeypatch, "_member_attachments")
     elif fault == "wrong UUID":
         await room.write(
             "UPDATE spaces SET id=:id WHERE tenant_id=:tenant AND label=:name",
@@ -1149,12 +1163,14 @@ async def test_personal_email_absence_is_distinct_from_failed_evidence(
     "misuse", ["no lock", "after snapshot", "repeat", "snapshot after evidence", "child", "retired"]
 )
 async def test_personal_evidence_has_no_second_snapshot_or_escaped_session(
-    certified_room, pinned_identity, owned_clock, misuse
+    certified_room, pinned_identity, owned_clock, monkeypatch, misuse
 ):
     room, identity = certified_room, pinned_identity
     request = _request(identity)
     _confirmed(await _owned(room, request))
     owned_clock.clear()
+    if misuse == "child":
+        _forbid_personal_call(monkeypatch, "prepare_personal_evidence")
     if misuse == "retired":
         async with _locked(room, identity) as locked:
             await locked.lock_identity(identity)
@@ -1422,6 +1438,7 @@ async def test_personal_registration_and_rule_inputs_cannot_disappear(
             "_door_entries",
             ((0, declaration), (1, declaration.model_copy())),
         )
+        _forbid_personal_call(monkeypatch, "personal_registration")
     elif fault == "stale":
         request = replace(
             request,
@@ -2260,6 +2277,15 @@ async def test_personal_operation_cannot_recover_after_failure_or_retirement(
         patch.setattr(door_execution._ProtectedTransaction, "guard_connections", capture)
         if at == "B begin":
             wrap(patch, door_execution, "_begin", lambda args, kw: "READ ONLY" in args[2])
+            snapshot = door_execution._ProtectedTransaction.snapshot
+
+            @asynccontextmanager
+            async def checked_snapshot(transaction):
+                async with snapshot(transaction) as db:
+                    assert not fired, "an interrupted B entry yielded its snapshot"
+                    yield db
+
+            patch.setattr(door_execution._ProtectedTransaction, "snapshot", checked_snapshot)
         elif at == "calculate":
             wrap(patch, personal_access, "calculate_place_in")
         elif at == "digest":
@@ -2270,8 +2296,6 @@ async def test_personal_operation_cannot_recover_after_failure_or_retirement(
                 lambda args, kw: args[0] is signed_evidence._contents_digest,
             )
         elif at in ("probe", "final"):
-            from sqlalchemy.ext.asyncio import AsyncSession
-
             wrap(
                 patch,
                 AsyncSession,
@@ -2284,8 +2308,18 @@ async def test_personal_operation_cannot_recover_after_failure_or_retirement(
             )
         elif at == "B close":
             wrap(patch, door_execution._Attempt, "wait_for_end")
+            _forbid_personal_call(patch, "begin_personal_confirmation")
         elif at == "owner":
             wrap(patch, discord_signed_evidence, "observe_confirmation_owner")
+        elif at == "commit" and fault == "child":
+            commit = door_execution._ProtectedTransaction.commit
+            wrap(patch, AsyncSession, "commit", lambda args, kw: args[0] is actual[0].original.db)
+
+            async def checked_commit(transaction):
+                await commit(transaction)
+                pytest.fail("the protected commit returned after child misuse")
+
+            patch.setattr(door_execution._ProtectedTransaction, "commit", checked_commit)
         elif at == "commit":
             wrap(patch, door_execution._ProtectedTransaction, "commit")
         else:
@@ -2296,11 +2330,16 @@ async def test_personal_operation_cannot_recover_after_failure_or_retirement(
             async with _locked(room, identity) as locked_read:
                 await locked_read.lock_identity(identity)
                 try:
-                    _confirmed(await locked_read.evidence(request))
+                    result = await locked_read.evidence(request)
                 except BaseException:
                     if fired and fault == "retired":
                         assert actual[0].state == "retired"
+                    if fired and at == "final" and fault == "root":
+                        assert actual[0].state == "failed"
                     raise
+                if at == "final":
+                    pytest.fail("evidence returned after interrupted final confirmation")
+                _confirmed(result)
 
         if fault == "cancel":
             with pytest.raises(asyncio.CancelledError) as caught:
@@ -2335,6 +2374,7 @@ async def test_personal_operation_cannot_recover_after_failure_or_retirement(
         "after cleanup",
         "evidence before commit",
         "evidence after cleanup",
+        "outer before commit",
         "caller error",
         "cancel",
         "pending and unattached",
@@ -2366,6 +2406,7 @@ async def test_personal_result_survives_only_a_complete_current_exit(
         return
 
     now = asyncio.get_running_loop().time()
+    outer_deadline = now + (30 if change.startswith("evidence ") else 3)
     monkeypatch.setattr(signed_evidence, "_monotonic", lambda: now)
     monkeypatch.setattr(discord_signed_evidence, "_monotonic", lambda: now)
     original_commit = door_execution._ProtectedTransaction.commit
@@ -2375,6 +2416,7 @@ async def test_personal_result_survives_only_a_complete_current_exit(
     seen = []
 
     async def commit(transaction):
+        assert change not in ("evidence before commit", "outer before commit"), "expired commit"
         committed.append(True)
         await original_commit(transaction)
         if change == "during commit":
@@ -2423,17 +2465,22 @@ async def test_personal_result_survives_only_a_complete_current_exit(
 
     async def attempt():
         nonlocal now, evidence_deadline
-        async with _locked(room, identity) as locked:
+        async with _locked(room, identity, deadline=outer_deadline) as locked:
             await locked.lock_identity(identity)
             result = await locked.evidence(request)
             if change in ("during B", "after owner", "deny after owner"):
                 assert result == "unavailable"
                 return
             evidence_deadline = _confirmed(result).deadline
+            if change.startswith("evidence "):
+                assert now < evidence_deadline < outer_deadline
             if change == "before commit":
                 request.settings.mcp.public_url = None
             if change == "evidence before commit":
                 now = evidence_deadline
+            if change == "outer before commit":
+                assert now < outer_deadline < evidence_deadline
+                now = outer_deadline
             if change == "caller error":
                 raise caller_error
 
@@ -2449,8 +2496,10 @@ async def test_personal_result_survives_only_a_complete_current_exit(
         if change == "during B":
             assert seen == [{}]
     else:
-        with pytest.raises(door_execution.ExecutionRefused):
+        with pytest.raises(door_execution.ExecutionRefused) as refused:
             await attempt()
+        if change.startswith("evidence ") or change == "outer before commit":
+            assert refused.value.reason == "unavailable"
         assert bool(committed) == (
             change in ("during commit", "after cleanup", "evidence after cleanup")
         )
