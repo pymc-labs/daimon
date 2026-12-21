@@ -541,9 +541,6 @@ async def _retire_and_clean(
     if retirement is None:
         raise StoreError("This tenant changed during cleanup. This command stopped.")
 
-    batch = None
-    count_available = True
-    left = None
     try:
         async with rt.sessionmaker() as session, session.begin():
             batch = await tenant_retirement_store.read_provider_batch(
@@ -551,14 +548,6 @@ async def _retire_and_clean(
                 tenant_id=tenant_id,
                 expected=retirement,
             )
-    except Exception as error:
-        log.warning(
-            "tenant_retirement.provider_status_unavailable",
-            phase="provider_cleanup",
-            error_type=type(error).__name__,
-        )
-        count_available = False
-    try:
         async with httpx.AsyncClient() as http:
             deleters = tenant_retirement.deleters(
                 rt.anthropic, rt.settings, http, tenant_id, legacy_anthropic=rt.legacy_anthropic
@@ -570,18 +559,17 @@ async def _retire_and_clean(
                 expected=retirement,
                 batch=batch,
             )
-        if count_available:
-            async with rt.sessionmaker() as session, session.begin():
-                left = await tenant_retirement_store.provider_count(
-                    session, expected=retirement, batch=batch
-                )
+        async with rt.sessionmaker() as session, session.begin():
+            left = await tenant_retirement_store.provider_count(
+                session, expected=retirement, batch=batch
+            )
     except Exception as error:
         log.warning(
             "tenant_retirement.provider_status_unavailable",
             phase="provider_cleanup",
             error_type=type(error).__name__,
         )
-        left = None
+        return retirement, None
     return retirement, left
 
 

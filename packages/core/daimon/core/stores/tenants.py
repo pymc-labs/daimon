@@ -165,11 +165,15 @@ async def set_provision_status(
     if not values:
         return False
     update_status = update(Tenant).where(Tenant.id == tenant_id)
-    if clear_archive and status is None and reason is None and not clear_reason:
-        update_status = update_status.where(
-            or_(Tenant.archived_at.is_not(None), Tenant.retired_at.is_not(None))
-        )
     async with session_factory() as session, session.begin():
+        if clear_archive and status is None and reason is None and not clear_reason:
+            # A conditional update alone can skip an archive that has yet to commit.
+            lock = select(Tenant.id).where(Tenant.id == tenant_id).with_for_update()
+            if await session.scalar(lock) is None:
+                return False
+            update_status = update_status.where(
+                or_(Tenant.archived_at.is_not(None), Tenant.retired_at.is_not(None))
+            )
         updated = await session.scalar(update_status.values(**values).returning(Tenant.id))
         if clear_archive and updated is not None:
             await drop_retirement_queue(session, tenant_id=tenant_id)

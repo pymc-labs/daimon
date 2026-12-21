@@ -529,25 +529,26 @@ async def clean_upstream(
     for kind in store.PENDING_KINDS:
         done: set[str] = set()
         kind_failed = finished = False
-        try:
-            for item in batch.pending.get(kind, ()):
+        for item in batch.pending.get(kind, ()):
+            try:
                 outcome = await _clean_item(sm, tenant_id, kind, item, deleters[kind], batch=batch)
-                if outcome == "stopped":
-                    await _remove(sm, tenant_id, kind, done, batch=batch)
-                    return await _finished(sm, tenant_id)
-                if outcome != "done":
-                    kind_failed = True
-                    if outcome == "stop_kind":
-                        break
-                    continue
-                done.add(item)
-                finished = True
-                if len(done) >= _REMOVE_BATCH:
-                    await _remove(sm, tenant_id, kind, done, batch=batch)
-        # Boundary: one kind failing in an unforeseen way must not starve the others.
-        except Exception:
-            kind_failed = True
-            log.exception("tenant_retirement.kind_failed", tenant_id=str(tenant_id), kind=kind)
+            except Exception:
+                # Isolate a broken item kind. A failed queue flush must escape this pass.
+                kind_failed = True
+                log.exception("tenant_retirement.kind_failed", tenant_id=str(tenant_id), kind=kind)
+                break
+            if outcome == "stopped":
+                await _remove(sm, tenant_id, kind, done, batch=batch)
+                return await _finished(sm, tenant_id)
+            if outcome != "done":
+                kind_failed = True
+                if outcome == "stop_kind":
+                    break
+                continue
+            done.add(item)
+            finished = True
+            if len(done) >= _REMOVE_BATCH:
+                await _remove(sm, tenant_id, kind, done, batch=batch)
         await _remove(sm, tenant_id, kind, done, batch=batch)
         failed |= kind_failed
         progressed |= kind_failed and finished
