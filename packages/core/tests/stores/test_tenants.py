@@ -621,7 +621,7 @@ async def test_direct_timeout_preserves_the_shorter_limit(
         first = await make_tenant(session, workspace_id="1")
         second = await make_tenant(session, workspace_id="2")
     setting = text("SELECT setting::bigint FROM pg_settings WHERE name = 'lock_timeout'")
-    async with sm() as session:
+    async with db_committing_engine.connect() as connection, AsyncSession(connection) as session:
         baseline = await session.scalar(setting)
         await session.execute(
             text("SELECT set_config('lock_timeout', :setting, true)"), {"setting": limit}
@@ -637,12 +637,30 @@ async def test_direct_timeout_preserves_the_shorter_limit(
             "1d": 86400000,
         }
         assert await session.scalar(setting) == observed[limit]
-        await delete_tenant(session, tenant_id=first.id, doors=())
-        assert await session.scalar(setting) == milliseconds, (
-            "deletion uses the tighter local bound"
-        )
-        await delete_tenant(session, tenant_id=second.id, doors=())
-        assert await session.scalar(setting) == milliseconds, "repeat entry keeps the same bound"
+        writes: list[str] = []
+
+        def observe_timeout(conn, cursor, statement, params, context, executemany):
+            if "set_config(" in statement and "lock_timeout" in statement:
+                writes.append(statement)
+
+        expected_writes = int(observed[limit] == 0 or observed[limit] > milliseconds)
+        sync = connection.sync_connection
+        event.listen(sync, "before_cursor_execute", observe_timeout)
+        try:
+            await delete_tenant(session, tenant_id=first.id, doors=())
+            assert await session.scalar(setting) == milliseconds, (
+                "deletion uses the tighter local bound"
+            )
+            assert len(writes) == expected_writes, (
+                "an equal or shorter bound requires no timeout write"
+            )
+            await delete_tenant(session, tenant_id=second.id, doors=())
+            assert await session.scalar(setting) == milliseconds, (
+                "repeat entry keeps the same bound"
+            )
+            assert len(writes) == expected_writes, "repeat entry does not reset the timeout"
+        finally:
+            event.remove(sync, "before_cursor_execute", observe_timeout)
         await session.rollback()
         assert await session.scalar(setting) == baseline, "no session-level timeout leaked"
 
@@ -1120,8 +1138,19 @@ async def test_direct_store_leaves_transaction_retry_to_its_caller(
                 assert await get_tenant(caller, target.id) is None
                 assert await erasure_work.pending_ids(caller) == (request_id,)
             elif outcome == "membership_changed":
-                with pytest.raises(erasure.ErasureMembershipChanged):
+                assert (
+                    await observer.scalar(
+                        select(Account.id)
+                        .where(Account.id == account_id)
+                        .with_for_update(nowait=True)
+                    )
+                    == account_id
+                )
+                with pytest.raises((erasure.ErasureMembershipChanged, DBAPIError)) as refusal:
                     await delete_tenant(caller, tenant_id=target.id, doors=doors)
+                assert isinstance(refusal.value, erasure.ErasureMembershipChanged), (
+                    "changed membership must be refused before locking the original account"
+                )
                 assert await caller.scalar(marker) == other.id, (
                     "membership refusal leaves caller work provisional"
                 )

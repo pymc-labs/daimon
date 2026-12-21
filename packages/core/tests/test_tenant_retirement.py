@@ -904,12 +904,31 @@ async def test_retiring_at_once_refuses_settling_usage_unless_forced(
             assert await observer.get(Account, uuid.UUID(int=1)) is not None
         return
 
+    request_id = uuid.UUID("3732b570-4f02-562a-86b0-cf1b31cef65b")
+    real_traversal = tenant_retirement._finish_traversal
+    start_work = []
+    ledger = select(TenantLedger.id).where(TenantLedger.tenant_id == tenant_id)
+    async with sm() as observer:
+        original_entries = set(await observer.scalars(ledger))
+
+    async def observe_start(sm, **kwargs):
+        async with sm() as observer:
+            row = await get_tenant(observer, tenant_id)
+            assert row is not None and row.archived_at is not None and row.retired_at is None
+            start_work.append(await erasure_work.get_pending(observer, request_id=request_id))
+            assert start_work == ["live"], "forced start commits the request before traversal"
+            assert await observer.get(SessionSettleState, "sesn_now") is None
+        return await real_traversal(sm, **kwargs)
+
+    monkeypatch.setattr(tenant_retirement, "_finish_traversal", observe_start)
     assert await tenant_retirement.retire(
         sm, tenant_id=tenant_id, doors=(make_erasure_receiver(),), force=True
     ), "force goes ahead"
+    assert start_work == ["live"]
     async with sm() as observer:
-        assert await erasure_work.pending_ids(observer) == (
-            uuid.UUID("3732b570-4f02-562a-86b0-cf1b31cef65b"),
+        assert await erasure_work.pending_ids(observer) == (request_id,)
+        assert set(await observer.scalars(ledger)) == original_entries, (
+            "forcing retirement adds no charge for the unsettled usage"
         )
 
 
@@ -2388,11 +2407,12 @@ async def test_provider_cleanup_is_bound_to_the_observed_queue(
         if change == "replaced_before_defer":
             raise httpx.ConnectError("unavailable")
 
-    await tenant_retirement.clean_upstream(
-        sm,
-        tenant_id=tenant_id,
-        deleters=dict.fromkeys(store.PENDING_KINDS, delete_resource),
-    )
+    deleters = dict.fromkeys(store.PENDING_KINDS, delete_resource)
+    await tenant_retirement.clean_upstream(sm, tenant_id=tenant_id, deleters=deleters)
+    if change == "invalidated_after_selection":
+        assert replaced and calls == [], "the selected batch stops after the lifecycle changes"
+        await tenant_retirement.clean_upstream(sm, tenant_id=tenant_id, deleters=deleters)
+        assert calls == [], "a fresh scheduler selection rejects completion before archive"
     async with sm() as observer:
         queue = await observer.get(TenantRetirement, tenant_id)
         if change == "absent_original":
@@ -4362,10 +4382,12 @@ async def test_retirement_interruption_inside_identity_batch_is_atomic(
         )
 
 
+@pytest.mark.parametrize("fail_close", [False, True], ids=["normal", "close_before_cleanup"])
 async def test_lifecycle_cancellation_releases_the_transaction(
     db_clean: None,
     db_committing_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
+    fail_close: bool,
 ) -> None:
     from daimon.core.stores import tenant_erasure
 
@@ -4390,36 +4412,61 @@ async def test_lifecycle_cancellation_releases_the_transaction(
             inserted = True
         return await real_batch(session, **kwargs)
 
+    held: list[tuple[AsyncSession, int]] = []
+    failed_close = AsyncMock(side_effect=OSError("close failed before releasing the transaction"))
+
     async def pause_with_work(session, **kwargs):
         await real_preserve(session, **kwargs)
         if account_id in kwargs["homes"]:
             assert await erasure_work.for_account(session, account_id=account_id) != ()
+            held.append((session, await session.scalar(text("SELECT pg_backend_pid()"))))
             preserved.set()
             await release.wait()
 
+    async def probe(observer, column, value):
+        try:
+            async with observer.begin_nested():
+                return await observer.scalar(
+                    select(column).where(column == value).with_for_update(nowait=True)
+                )
+        except DBAPIError as error:
+            if sqlstate(error) != "55P03":
+                raise
+            return None
+
     monkeypatch.setattr(store, "purge_batch", insert_after_start)
     monkeypatch.setattr(tenant_erasure, "preserve_tenant_receivers", pause_with_work)
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
-        retiring = tasks.create_task(tenant_retirement.retire(sm, tenant_id=target.id, doors=doors))
-        await preserved.wait()
-        retiring.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await retiring
-
     async with sm() as observer:
-        assert (
-            await observer.scalar(
-                select(Tenant.id).where(Tenant.id == target.id).with_for_update(nowait=True)
+        observer_pid = await observer.scalar(text("SELECT pg_backend_pid()"))
+        try:
+            async with asyncio.TaskGroup() as tasks:
+                retiring = tasks.create_task(
+                    tenant_retirement.retire(sm, tenant_id=target.id, doors=doors)
+                )
+                async with asyncio.timeout(4):
+                    await preserved.wait()
+                [(active, owner_pid)] = held
+                assert observer_pid != owner_pid
+                assert await probe(observer, Tenant.id, target.id) is None
+                assert await probe(observer, Account.id, account_id) is None
+                if fail_close:
+                    monkeypatch.setattr(active, "close", failed_close)
+                retiring.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await retiring
+
+            if fail_close:
+                failed_close.assert_awaited_once_with()
+            assert await probe(observer, Tenant.id, target.id) == target.id, (
+                "the tenant lock is free when the caller receives cancellation"
             )
-            == target.id
-        )
-        assert (
-            await observer.scalar(
-                select(Account.id).where(Account.id == account_id).with_for_update(nowait=True)
+            assert await probe(observer, Account.id, account_id) == account_id, (
+                "the account lock is free when the caller receives cancellation"
             )
-            == account_id
-        )
-        assert await erasure_work.for_account(observer, account_id=account_id) == ()
+            assert await erasure_work.for_account(observer, account_id=account_id) == ()
+        finally:
+            if fail_close and held:
+                await AsyncSession.close(held[0][0])
 
 
 async def test_identity_batch_rejects_a_different_returned_id_set(
@@ -5356,7 +5403,11 @@ async def test_retirement_identity_batch_deletes_exactly_what_it_captured(
         except erasure.ErasureMembershipChanged as changed:
             return changed
 
+    row_locks: list[str] = []
+
     def observe_delete(conn, cursor, statement, params, context, executemany):
+        if conn is deleting_conn and "FOR UPDATE" in statement:
+            row_locks.append(" ".join(statement.split()))
         if conn is deleting_conn and statement.startswith(f"DELETE FROM {table.name}"):
             assert (
                 f"RETURNING {table.name}.id" in statement
@@ -5391,6 +5442,10 @@ async def test_retirement_identity_batch_deletes_exactly_what_it_captured(
         assert isinstance(moving.result(), erasure.ErasureMembershipChanged), (
             "a changed candidate or parent invalidates the bounded selection"
         )
+        assert len(row_locks) == 1 and "FROM tenants " in row_locks[0], (
+            "a changed selection must restart under tenant U before any relationship row lock"
+        )
+        assert len(discovery) == 2, "the first locked selection detects the movement"
         assert deletes == [], "an unverified batch deletes nothing"
         async with sm() as observer:
             assert tuple(await observer.scalars(select(ErasureWork.request_id))) == ()
