@@ -4211,46 +4211,59 @@ async def test_production_retirement_keeps_the_time_of_an_already_submitted_writ
     initial = await case.confirm(1)
     fixed = await _saved_production_proof(readers)
     assert isinstance(await _confirm_production_proof(readers, fixed), ProofConfirmation)
-    loop = asyncio.get_running_loop()
-    submitted, withdrawing = asyncio.Event(), asyncio.Event()
-    resolve_write, resolve_withdrawal = threading.Event(), threading.Event()
+    commit, withdrawal = PhaseGate(), PhaseGate()
     original_write = getattr(proof, operation)
     original_withdraw = proof.withdraw
+    original_exit = proof.SignedProof._exit
     frozen = []
 
-    async def hold_write(session, **values):
+    async def record_write(session, **values):
         result = await original_write(session, **values)
         certification = (
             values["sample"].certification if operation == "grant" else values["certification"]
         )
         frozen.append((certification, values["generation"], values["confirmed_at"], result))
-        loop.call_soon_threadsafe(submitted.set)
-        resolve_write.wait()
         return result
 
+    async def hold_commit(stack, error):
+        # The statement and every check passed; only the commit is still in flight.
+        if error is None and frozen and case.driver._phase == operation and commit.future is None:
+            await commit.hold()
+        await original_exit(stack, error)
+
     async def hold_withdrawal(session, **values):
-        loop.call_soon_threadsafe(withdrawing.set)
-        resolve_withdrawal.wait()
+        # Hold only the withdrawal that follows the released commit, once.
+        if commit.future is not None and withdrawal.future is None:
+            await withdrawal.hold()
         return await original_withdraw(session, **values)
 
-    monkeypatch.setattr(proof, operation, hold_write)
+    released = []
+
+    def release(gate):
+        if gate.future is not None and gate not in released:
+            released.append(gate)
+            gate.release()
+
+    monkeypatch.setattr(proof, operation, record_write)
+    monkeypatch.setattr(proof.SignedProof, "_exit", staticmethod(hold_commit))
     monkeypatch.setattr(proof, "withdraw", hold_withdrawal)
     try:
         if operation == "grant":
             await case.advance(1)
             assert await sync.reconcile(guild), "the second ordinary scan committed independently"
+            case.steps.wake()
         else:
             await case.advance(3)
             await case.advance(2, settle=False)
-        await asyncio.wait_for(submitted.wait(), HANG_S)
+        await commit.wait_at(case, f"{operation} commit")
         ((certification, generation, timestamp, result),) = frozen
         assert result is None, "the submitted statement succeeded before retirement"
         assert timestamp == case.started + timedelta(seconds=1 if operation == "grant" else 5)
         bot._retire_signed()
         assert case.handle._retired() and lease.held and not case.handle.stopped
         await case.primary.set(timestamp + timedelta(seconds=2))
-        resolve_write.set()
-        await asyncio.wait_for(withdrawing.wait(), HANG_S)
+        release(commit)
+        await withdrawal.wait_at(case, "withdrawal")
         stored = await case.evidence()
         assert (stored.certification, stored.generation, stored.confirmed_at) == (
             certification,
@@ -4265,8 +4278,8 @@ async def test_production_retirement_keeps_the_time_of_an_already_submitted_writ
         else:
             assert stored.certification > initial.certification and stored.generation == 2
     finally:
-        resolve_write.set()
-        resolve_withdrawal.set()
+        release(commit)
+        release(withdrawal)
     assert (await case.withdrawn()).certification == certification
 
 
@@ -4328,6 +4341,10 @@ async def test_production_reader_checks_each_earlier_deadline(
                 assert isinstance(fresh, EvidenceCandidate) and isinstance(
                     await confirm(fresh), SignedEvidence
                 )
+                # The elapsed jump left both services stale. Service them at the new
+                # time so the worker can complete its withdrawal.
+                case.handle._emit_report()
+                await case.steps.tick()
             else:
                 cutoff = (
                     case.started + timedelta(seconds=8)
