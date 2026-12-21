@@ -57,7 +57,7 @@ from daimon.testing.factories import (
 from mux.contracts.errors import ProviderError, ScopeViolation
 from pydantic import SecretStr, ValidationError
 from sqlalchemy import event, literal, text
-from sqlalchemy.exc import MultipleResultsFound, SQLAlchemyError
+from sqlalchemy.exc import DisconnectionError, MultipleResultsFound, SQLAlchemyError
 
 if TYPE_CHECKING:
     from daimon.core.door_execution import Sessions
@@ -818,7 +818,7 @@ async def test_account_signing_uses_encoded_bytes_and_the_configured_secret(keys
 @pytest.mark.parametrize(
     "failure",
     [
-        lambda: SQLAlchemyError("registry"),
+        lambda: DisconnectionError("registry"),
         lambda: MultipleResultsFound(),
         lambda: asyncpg.InterfaceError("registry"),
         lambda: asyncpg.QueryCanceledError("registry"),
@@ -1074,7 +1074,7 @@ async def test_verification_matches_workspace_move(keys, monkeypatch):
         reading = AsyncMock()
         patch.setattr(personal_auth, "retrieve_agent", reading)
         failing = _fail_read(
-            patch, verification, "matches_workspace_move", SQLAlchemyError("workspace move")
+            patch, verification, "matches_workspace_move", DisconnectionError("workspace move")
         )
         assert await keys.inspect(token) == "unavailable"
         failing.assert_awaited_once()

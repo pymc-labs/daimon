@@ -12,8 +12,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
+import httpx
 import pytest
-from daimon.adapters.mcp.door_transport import DoorRequest
+from daimon.adapters.mcp.door_transport import DoorRequest, buffer_door_reply
 from daimon.adapters.mcp.hub.identity import HubIdentity
 from daimon.adapters.mcp.hub.personal import current_personal_login
 from daimon.adapters.mcp.personal_auth import PersonalAccountVerifier
@@ -38,7 +39,7 @@ from daimon.testing.ma_models import ma_agent
 from daimon_door import Document, document_text
 from pydantic import SecretStr
 from sqlalchemy import event, text
-from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+from sqlalchemy.exc import ArgumentError, DBAPIError, DisconnectionError
 from starlette.responses import Response
 
 from packages.core.tests import test_personal_access as private
@@ -387,10 +388,19 @@ async def test_personal_erasure_and_dispatch_are_ordered(build, monkeypatch, fam
 
 
 @pytest.mark.parametrize(
-    "method",
-    ["initialize", "notifications/initialized", "ping", "tools/list", "tools/call"],
+    ("method", "variant"),
+    [
+        pytest.param("initialize", None, id="initialize"),
+        pytest.param("notifications/initialized", None, id="notifications/initialized"),
+        pytest.param("ping", None, id="ping"),
+        pytest.param("tools/list", None, id="tools/list"),
+        pytest.param("tools/call", "omitted", id="tools/call"),
+        pytest.param("tools/call", "null", id="null"),
+        pytest.param("tools/call", "empty", id="empty"),
+        pytest.param("tools/call", "ordered", id="ordered"),
+    ],
 )
-async def test_personal_protocol_decisions(build, monkeypatch, method):
+async def test_personal_protocol_decisions(build, monkeypatch, method, variant):
     case = await build()
     api = case.api
     compare = Mock(wraps=api.personal_scope_covers)
@@ -401,7 +411,13 @@ async def test_personal_protocol_decisions(build, monkeypatch, method):
     monkeypatch.setattr(personal_access, "observe_personal_confirmation", confirm)
     request = _call() if method == "tools/call" else _discovery(method)
     if method == "tools/call":
-        del request.body["params"]["arguments"]
+        params = request.body["params"]
+        if variant == "omitted":
+            del params["arguments"]
+        elif variant == "ordered":
+            params["arguments"] = {"z": 1, "a": {"z": "é", "a": True}}
+        else:
+            params["arguments"] = None if variant == "null" else {}
     elif method == "initialize":
         request.body["params"]["capabilities"] = {"roots": {"listChanged": True}}
     elif method == "ping":
@@ -413,7 +429,36 @@ async def test_personal_protocol_decisions(build, monkeypatch, method):
     assert calculate.await_count == confirm.await_count == 1
     compare.assert_not_called()
     if method == "tools/call":
-        assert first.admitted.body["params"]["arguments"] == {}
+        if variant == "ordered":
+            encoded = b'{"z":1,"a":{"z":"\xc3\xa9","a":true}}'
+        else:
+            assert first.admitted.body["params"]["arguments"] == {}
+            encoded = b"{}"
+        prefix = (
+            b'{"jsonrpc":"2.0","method":"tools/call","id":"09",'
+            b'"params":{"name":"summary","arguments":'
+        )
+        expected = prefix + encoded + b"}}"
+        assert first.body == expected
+        sent = []
+
+        def receive(post):
+            sent.append(post.content)
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": "09", "result": {}})
+
+        signer = Mock()
+        signer.door_token.return_value = ("example", "signed", "digest")
+        reply = await buffer_door_reply(
+            first.admitted,
+            first.server,
+            signer,
+            f"discord:{GUILD}",
+            _at(0),
+            first.document,
+            transport=httpx.MockTransport(receive),
+        )
+        assert reply.status == 200
+        assert sent == [prefix + encoded + b',"_meta":{"daimon/audience":"signed"}}}']
     elif method == "initialize":
         assert first.admitted.body["params"]["capabilities"] == {}
     elif method == "ping":
@@ -629,6 +674,8 @@ async def test_personal_catalogue_never_grows_or_loses_a_read(build):
         "workspace",
         "user",
         "arguments",
+        "order",
+        "nested-order",
         "id",
         "method",
         "protocol",
@@ -640,6 +687,8 @@ async def test_personal_release_binding(build, monkeypatch, change):
     case = await build("hub")
     if change == "method":
         case.options["admitted"] = _discovery("tools/list")
+    elif change in ("order", "nested-order"):
+        case.options["admitted"].body["params"]["arguments"] = {"z": 1, "a": {"z": "é", "a": True}}
     first = await case.decide()
     hub = case.options["entrance"]
     changes = {}
@@ -665,6 +714,12 @@ async def test_personal_release_binding(build, monkeypatch, change):
         request = first.admitted
         request.body["params"]["arguments"]["filter"]["active"] = 1
         changes["admitted"] = request
+    elif change in ("order", "nested-order"):
+        request = deepcopy(case.options["admitted"])
+        arguments = request.body["params"]["arguments"]
+        target = arguments if change == "order" else arguments["a"]
+        target["z"] = target.pop("z")
+        changes["admitted"] = request
     elif change == "id":
         request = first.admitted
         request.body["id"] = 9
@@ -679,6 +734,8 @@ async def test_personal_release_binding(build, monkeypatch, change):
         first = replace(first, credential_deadline=asyncio.get_running_loop().time())
     await _refused(case, "changed", previous=first, **changes)
     assert len(case.seen) == 1
+    if change in ("order", "nested-order"):
+        assert len(hub.calls) == 1
 
 
 @pytest.mark.parametrize("result", ["renew", "release", "relink", "budget"])
@@ -738,6 +795,8 @@ async def test_personal_sync_restarts_cleanly(build, monkeypatch, result):
         ("expired", "invalid"),
         ("protocol", "unavailable"),
         ("body", "unavailable"),
+        ("tuple", "unavailable"),
+        ("metadata", "unavailable"),
         ("challenge", "hub"),
         ("cli-user", "membership"),
         ("document", "unavailable"),
@@ -809,6 +868,10 @@ async def test_personal_dispatch_refusal(build, monkeypatch, fault, expected):
         options["admitted"] = replace(_call(), protocol="unsupported")
     elif fault == "body":
         options["admitted"] = DoorRequest({"jsonrpc": "2.0"}, PROTOCOL_VERSION)
+    elif fault == "tuple":
+        options["admitted"].body["params"]["arguments"]["items"] = (1, 2)
+    elif fault == "metadata":
+        options["admitted"].body["params"]["_meta"] = {}
     elif fault == "challenge":
         hub.failure = response
     elif fault == "cli-user":
@@ -1135,17 +1198,24 @@ async def test_personal_cancellation(build, monkeypatch, phase, stage):
 
 
 @pytest.mark.parametrize("phase", _PHASES)
-@pytest.mark.parametrize("fault", ["provider", "database", "commit", "defect"])
+@pytest.mark.parametrize(
+    "fault",
+    ["provider", "database", "commit", "defect", "identity", "inspect", "lock", "argument"],
+)
 async def test_personal_failed_observation(build, monkeypatch, phase, fault):
     case = await build()
     previous = await _previous(case, phase)
     api = case.api
     calls = []
+    defects = ("argument", "inspect", "lock")
+    bug = ArgumentError("invalid query")
 
     async def failure(*args, **kwargs):
         calls.append(fault)
-        if fault == "database":
-            raise SQLAlchemyError("database unavailable")
+        if fault in defects:
+            raise bug
+        if fault in ("database", "identity"):
+            raise DisconnectionError("database unavailable")
         if fault == "defect":
             raise RuntimeError("unexpected defect")
         raise OSError("provider unavailable")
@@ -1160,11 +1230,21 @@ async def test_personal_failed_observation(build, monkeypatch, phase, fault):
     with monkeypatch.context() as patch:
         if fault == "commit":
             patch.setattr(door_execution._ProtectedTransaction, "commit", uncertain)
-        elif fault == "database":
+        elif fault in ("database", "argument"):
             patch.setattr(personal_access, "observe_personal_confirmation", failure)
+        elif fault == "identity":
+            patch.setattr(api, "personal_identity", failure)
+        elif fault == "inspect":
+            patch.setattr(mcp_tokens, "read_personal_key", failure)
+        elif fault == "lock":
+            patch.setattr(mcp_tokens, "lock_personal_key", failure)
         else:
             patch.setattr(api, "list_agents_by_tenants", failure)
-        if fault == "defect":
+        if fault in defects:
+            with pytest.raises(ArgumentError) as caught:
+                await case.decide(previous=previous)
+            assert caught.value is bug
+        elif fault == "defect":
             with pytest.raises(RuntimeError, match="unexpected defect"):
                 await case.decide(previous=previous)
         else:
