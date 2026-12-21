@@ -9,6 +9,7 @@ import subprocess
 import sys
 import uuid
 from collections.abc import AsyncIterator, Callable
+from contextlib import ExitStack
 from itertools import product
 from pathlib import Path
 from typing import Any, cast
@@ -22,6 +23,7 @@ from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsVault
 from anthropic.types.beta.beta_managed_agents_model_config import BetaManagedAgentsModelConfig
 from click.testing import Result
 from daimon.adapters.cli import main as main_mod
+from daimon.adapters.cli.commands import mcp_registration
 from daimon.adapters.cli.commands.mcp import (
     mcp_sweep_credentials,
     mcp_url,
@@ -40,7 +42,13 @@ from daimon.core.config import (
     load_settings,
 )
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_TENANT
-from daimon.core.door_registration import eligible_door_registrations, registration_digest
+from daimon.core.door_registration import (
+    eligible_door_registrations,
+    erasure_destination,
+    erasure_receivers,
+    personal_registrations,
+    registration_digest,
+)
 from daimon.core.errors import ConfigError
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.shared_helpers import cred_wire as _cred_wire
@@ -1332,6 +1340,11 @@ def test_identity_entry_deployment_input(
     ("case", "message", "commands"),
     [
         ("settings", _SETTINGS_ERROR, ("identity-entry", "identity-check-tools")),
+        (
+            "invalid-partition",
+            "The combined server list is invalid. Check its names, audiences and bearer assignments.",
+            ("identity-entry", "identity-check-tools"),
+        ),
         ("ordinary-selection", _ORDINARY_SERVER, ("identity-check-tools",)),
         ("missing-selection", _NO_RECEIVER, ("identity-check-tools",)),
         ("exact-selection", _NO_RECEIVER, ("identity-check-tools",)),
@@ -1379,6 +1392,16 @@ def test_identity_entry_and_check_eligibility(
     if case == "settings":
         monkeypatch.setenv("DAIMON_DATABASE__URL", "withheld-settings-value")
         ordinary["routine_claims"] = True
+    elif case == "invalid-partition":
+
+        def damaged_settings() -> Settings:
+            settings = load_settings(_env_file=None)
+            # Simulate mutation after the loader separated ordinary servers from doors.
+            door = DoorServer.model_validate(_configured_receiver(choices))
+            settings.mcp_identity.servers.append(door)
+            return settings
+
+        monkeypatch.setattr(mcp_registration, "load_settings", damaged_settings)
     elif case == "ordinary-selection":
         selected = "archive"
     elif case == "exact-selection":
@@ -1606,6 +1629,15 @@ def test_identity_entry_preserves_destinations(
     target = _configured_receiver(choices, **configured)
     _configure_receivers(monkeypatch, ordinary, old_receiver)
     before = os.environ["DAIMON_MCP_IDENTITY__SERVERS"]
+    proposals: list[Settings] = []
+    if case == "distinct":
+        preserve = mcp_registration.preserve_registrations
+
+        def observe_proposal(current: Settings, proposed: Settings) -> None:
+            preserve(current, proposed)
+            proposals.append(proposed)
+
+        monkeypatch.setattr(mcp_registration, "preserve_registrations", observe_proposal)
     entry = _invoke_registration(runner, "identity-entry", reviewed_file, choices)
 
     if entry_expected is None:
@@ -1615,6 +1647,34 @@ def test_identity_entry_preserves_destinations(
         assert os.environ["DAIMON_MCP_IDENTITY__SERVERS"] == before
     else:
         _assert_registration_refusal(entry, 1, entry_expected)
+
+    if case == "distinct":
+        (proposed,) = proposals
+        current = load_settings(_env_file=None)
+        original = current.mcp_identity
+        combined = proposed.mcp_identity
+        assert combined.ordinary_servers == original.ordinary_servers
+        assert combined.doors == (*original.doors, DoorServer.model_validate(target))
+        assert combined.bearers.keys() == original.bearers.keys() == {"archive"}
+        assert combined.bearers == original.bearers
+
+        (registration,) = eligible_door_registrations(current)
+        assert registration.name == "spare"
+        assert registration in eligible_door_registrations(proposed)
+        (personal,) = personal_registrations(current)
+        assert personal.registration == registration
+        assert personal.key_url == "https://gateway.example/personal/discord/mcp-identity/19/spare"
+        assert personal.hub_url == "https://signin.example/discord/mcp-identity/19/spare"
+        assert personal in personal_registrations(proposed)
+
+        workspaces = frozenset({"discord:19"})
+        (route,) = erasure_receivers(original.doors, workspaces=workspaces)
+        assert route in erasure_receivers(combined.doors, workspaces=workspaces)
+        (old_door,) = original.doors
+        work = mcp_registration.deletion_work(old_door)
+        destination = erasure_destination(current, work=work)
+        assert destination == (old_door, "https://spare.example:443/daimon/v1/erasure")
+        assert erasure_destination(proposed, work=work) == destination
 
     _configure_receivers(monkeypatch, ordinary, old_receiver, target)
     check = _invoke_registration(runner, "identity-check-tools", reviewed_file, choices)
@@ -1787,6 +1847,9 @@ def test_identity_entry_and_check_output(
 
         monkeypatch.setattr(mcp_cmd, "build_runtime", forbid_boundary)
         monkeypatch.setattr(CliRuntime, "__init__", forbid_boundary)
+        monkeypatch.setattr("daimon.core.db.create_async_engine", forbid_boundary)
+        monkeypatch.setattr("sqlalchemy.ext.asyncio.create_async_engine", forbid_boundary)
+        monkeypatch.setattr("sqlalchemy.engine.Engine.__init__", forbid_boundary)
         monkeypatch.setattr(asyncpg, "connect", forbid_boundary)
         monkeypatch.setattr(AsyncSession, "connection", forbid_boundary)
         monkeypatch.setattr(socket.socket, "connect", forbid_boundary)
@@ -1833,41 +1896,115 @@ def test_identity_entry_and_check_output(
 
 
 @pytest.mark.parametrize(
-    "case", ["entry", "check", "differences", "malformed", "settings", "usage"]
+    ("case", "fault"),
+    [
+        ("entry", "ok"),
+        ("check", "ok"),
+        ("differences", "ok"),
+        ("malformed", "ok"),
+        ("settings", "ok"),
+        ("usage", "ok"),
+        *product(("entry", "check"), ("write", "flush", "pipe")),
+        ("differences", "flush"),
+        ("entry-help", "pipe"),
+        ("check-help", "pipe"),
+        ("entry", "stderr"),
+        ("notice", "stderr"),
+        ("check-notice", "stderr"),
+        ("refusal", "stderr"),
+        ("malformed", "stderr"),
+        ("settings", "stderr"),
+        ("usage", "stderr"),
+        ("check-usage", "stderr"),
+        ("entry", "both"),
+    ],
 )
 def test_identity_entry_and_check_process(
     monkeypatch: pytest.MonkeyPatch,
     registration_env: dict[str, Any],
     reviewed_file: Path,
     case: str,
+    fault: str,
 ) -> None:
-    # Each case pays the installed CLI’s cold import cost to verify its process exit and streams.
+    # Each case pays the installed CLI's cold import cost to verify process shutdown.
     executable = Path(sys.executable).with_name("daimon")
     choices = registration_env
     target = _configured_receiver(choices)
-    if case in ("check", "differences"):
+    ordinary = _ordinary_receiver(name="withheld-ordinary")
+    if case in ("notice", "check-notice"):
+        ordinary.update(routine_claims=True, wake_claims=True)
+    if case in ("check", "differences", "check-help", "check-notice", "check-usage"):
         if case == "differences":
             target["door"]["cannot_undo"] = []
-        _configure_receivers(monkeypatch, _ordinary_receiver(), target)
+        _configure_receivers(monkeypatch, ordinary, target)
         args = ["identity-check-tools", "records", str(reviewed_file)]
         stdin = ""
     else:
-        _configure_receivers(monkeypatch, _ordinary_receiver())
+        _configure_receivers(monkeypatch, ordinary)
         args = ["identity-entry", str(reviewed_file)]
         stdin = json.dumps(choices)
         if case == "malformed":
             stdin = '{"withheld":'
         elif case == "settings":
             monkeypatch.setenv("DAIMON_DATABASE__URL", "withheld-settings-value")
-        elif case == "usage":
-            args.append("--withheld=withheld-secret")
-    result = subprocess.run(
-        [str(executable), "mcp", *args],
-        input=stdin,
-        encoding="utf-8",
-        capture_output=True,
-        check=False,
-    )
+        elif case == "refusal":
+            _configure_receivers(monkeypatch, ordinary, target)
+    if case in ("usage", "check-usage"):
+        args.append("--withheld=withheld-secret")
+    elif case in ("entry-help", "check-help"):
+        args = [args[0], "--help"]
+
+    with ExitStack() as stack:
+        stdout = subprocess.PIPE
+        stderr = subprocess.PIPE
+        if fault in ("write", "flush"):
+            # A read-only descriptor rejects writes. Unbuffered output fails on write.
+            # Both reports fit in the default buffer, so buffered output fails on flush.
+            if fault == "write":
+                monkeypatch.setenv("PYTHONUNBUFFERED", "1")
+            else:
+                monkeypatch.delenv("PYTHONUNBUFFERED", raising=False)
+            stdout = stack.enter_context(reviewed_file.open("rb")).fileno()
+        elif fault in ("pipe", "stderr", "both"):
+            # Close the reader before starting the child. No scheduling race or sleep.
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            broken = stack.enter_context(os.fdopen(write_fd, "wb")).fileno()
+            if fault in ("pipe", "both"):
+                stdout = broken
+            if fault in ("stderr", "both"):
+                stderr = broken
+        result = subprocess.run(
+            [str(executable), "mcp", *args],
+            input=stdin,
+            encoding="utf-8",
+            stdout=stdout,
+            stderr=stderr,
+            check=False,
+            timeout=30,
+        )
+
+    if fault != "ok":
+        observed = (result.stdout or "") + (result.stderr or "")
+        assert result.returncode == 2, (result.returncode, observed)
+        assert "Traceback" not in observed
+        assert "Exception ignored" not in observed
+        assert "withheld" not in observed
+        assert "Nothing was stored." not in observed
+        assert "The server was not contacted." not in observed
+        if fault in ("write", "flush", "pipe"):
+            assert result.stderr == _INCOMPLETE + "\n"
+            assert result.stdout is None
+        elif fault == "stderr":
+            assert result.stderr is None
+            if case == "entry":
+                assert result.stdout == json.dumps(target, sort_keys=True, indent=2) + "\n"
+            else:
+                assert result.stdout == ""
+        else:
+            assert fault == "both"
+            assert result.stdout is None and result.stderr is None
+        return
 
     if case == "entry":
         assert result.returncode == 0, result.stderr
