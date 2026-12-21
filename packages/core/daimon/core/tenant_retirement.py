@@ -47,6 +47,7 @@ from daimon.core.stores.tenant_erasure import (
     RetirementNeedsPass,
     TenantMissingError,
     TenantTarget,
+    matches_retirement,
 )
 from daimon.core.stores.tenants import delete_retired_tenant
 from mux.contracts.ids import Scope
@@ -77,6 +78,25 @@ class TenantCommitUncertainError(StoreError):
     """A destructive commit may have completed."""
 
 
+def _dependency_refusal(error: DBAPIError) -> bool:
+    state = sqlstate(error)
+    if state == "23503":
+        return True
+    if state != "23001":
+        return False
+
+    # The append-only workflow ledger also raises restrict_violation.
+    restrictions = {
+        "cli_principals_account_id_fkey",
+        "platform_principals_account_id_fkey",
+        "support_menu_places_menu_id_fkey",
+    }
+    return any(
+        getattr(source, "constraint_name", None) in restrictions
+        for source in (error.orig, getattr(error.orig, "__cause__", None))
+    )
+
+
 async def _run_step[T](
     sm: async_sessionmaker[AsyncSession],
     *,
@@ -102,7 +122,7 @@ async def _run_step[T](
                 log.warning(
                     "tenant_retirement.step_failed", phase=phase, error_type=type(error).__name__
                 )
-                if sqlstate(error) == "23503":
+                if _dependency_refusal(error):
                     raise StoreError(
                         "Other records still depend on this tenant's data. "
                         "The current step was rolled back."
@@ -487,12 +507,22 @@ async def clean_upstream(
     tenant_id: uuid.UUID,
     deleters: Mapping[str, Deleter],
     expected: Retirement | None = None,
+    batch: store.ProviderBatch | None = None,
 ) -> bool:
-    """Delete one tenant's queued upstream resources, one transaction per item, each
-    re-checking that the tenant is still retired. A failed item is passed over; a kind
-    stops at a provider-wide failure, and the queue backs off. True when nothing is left."""
-    async with sm() as session, session.begin():
-        batch = await store.read_provider_batch(session, tenant_id=tenant_id, expected=expected)
+    """Clean the observed queue, checking its identity again for every item.
+
+    The scheduler selects its own batch. A manual command supplies the batch
+    it observed for its completed retirement, including an absent queue.
+    """
+    if expected is None:
+        async with sm() as session, session.begin():
+            batch = await store.read_provider_batch(session, tenant_id=tenant_id)
+    elif batch is not None and (
+        batch.tenant_id != tenant_id
+        or batch.target is None
+        or not matches_retirement(batch.target, expected)
+    ):
+        return False
     if batch is None:
         return await _finished(sm, tenant_id)
     failed = progressed = False

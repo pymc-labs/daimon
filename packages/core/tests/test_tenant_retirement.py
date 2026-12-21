@@ -1373,22 +1373,27 @@ async def test_lifecycle_timestamp_writers_preserve_the_pair(
             )
 
 
+@pytest.mark.parametrize("kind", ["platform", "cli"])
 async def test_retirement_keeps_foreign_principal_refusal(
     db_clean: None,
     db_committing_engine: AsyncEngine,
+    kind: str,
 ) -> None:
     sm = _erasure_sessions(db_committing_engine)
     async with sm.begin() as session:
         home = await make_tenant(session, workspace_id="1")
         other = await make_tenant(session, workspace_id="2")
         account = await make_account(session, id=uuid.UUID(int=1), tenant=home)
-        foreign = await make_platform_principal(
-            session,
-            tenant=other,
-            account=account,
-            platform=other.platform,
-            external_id="user-1",
-        )
+        if kind == "platform":
+            foreign = await make_platform_principal(
+                session,
+                tenant=other,
+                account=account,
+                platform=other.platform,
+                external_id="user-1",
+            )
+        else:
+            foreign = await make_cli_principal(session, tenant=other, account=account)
     failure = None
     try:
         await tenant_retirement.retire(sm, tenant_id=home.id, doors=(make_erasure_receiver(),))
@@ -1398,9 +1403,17 @@ async def test_retirement_keeps_foreign_principal_refusal(
         "the foreign-key refusal has the authored store category"
     )
     async with sm() as observer:
-        assert await observer.get(PlatformPrincipal, foreign.id) is not None
+        if kind == "platform":
+            principal = await observer.get(PlatformPrincipal, foreign.id)
+        else:
+            principal = await observer.get(CliPrincipal, foreign.id)
+        assert principal is not None
+        assert (principal.tenant_id, principal.account_id) == (other.id, account.id)
         assert await observer.get(Account, account.id) is not None
-        assert (await get_tenant(observer, home.id)).retired_at is None
+        assert await get_tenant(observer, other.id) is not None
+        remaining = await get_tenant(observer, home.id)
+        assert remaining is not None
+        assert remaining.archived_at is not None and remaining.retired_at is None
         rows = await erasure_work.for_account(observer, account_id=account.id)
         assert rows == (
             erasure_work.ErasureWorkRow(
@@ -1417,6 +1430,11 @@ async def test_retirement_keeps_foreign_principal_refusal(
     assert str(failure) == (
         "Other records still depend on this tenant's data. The current step was rolled back."
     )
+    cause = failure.__cause__
+    assert isinstance(cause, DBAPIError)
+    assert sqlstate(cause) == "23001"
+    driver = getattr(cause.orig, "__cause__", None)
+    assert getattr(driver, "constraint_name", None) == f"{kind}_principals_account_id_fkey"
 
 
 async def test_retirement_of_an_already_retired_tenant_does_not_requeue(
@@ -1873,7 +1891,18 @@ async def test_retirement_capture_retries_database_locks_before_translation(
 
 @pytest.mark.parametrize(
     "failure",
-    ["configuration", "malformed_work", "42501", "57014", "driver_timeout", "pool_timeout"],
+    [
+        "configuration",
+        "malformed_work",
+        "42501",
+        "57014",
+        "23001",
+        "23503",
+        "23505",
+        "23514",
+        "driver_timeout",
+        "pool_timeout",
+    ],
 )
 async def test_retirement_does_not_retry_permanent_capture_failures(
     db_clean: None,
@@ -2861,7 +2890,10 @@ async def test_identity_batch_rejects_a_different_returned_id_set(
         assert tuple(await observer.scalars(select(ErasureWork.request_id))) == ()
 
 
-@pytest.mark.parametrize("failure", ["database", "programming", "mixed"])
+@pytest.mark.parametrize(
+    "failure",
+    ["database", "23001", "23502", "23505", "23514", "23P01", "programming", "mixed"],
+)
 async def test_retirement_does_not_mislabel_unrelated_failures(
     db_clean: None,
     db_committing_engine: AsyncEngine,
@@ -2884,10 +2916,14 @@ async def test_retirement_does_not_mislabel_unrelated_failures(
 
     async def fail_after_recording(session, **kwargs):
         calls.append(await erasure_work.for_account(session, account_id=account_id))
+        if failure in unrecoverable:
+            raise unrecoverable[failure]
         if failure == "database":
             await session.execute(text("SELECT 1 / 0"))
         else:
-            raise unrecoverable[failure]
+            await session.execute(
+                text(f"DO $$ BEGIN RAISE EXCEPTION 'injected' USING ERRCODE='{failure}'; END $$")
+            )
 
     monkeypatch.setattr(store, "collect_upstream", fail_after_recording)
     monkeypatch.setattr(erasure, "pause_before_purge_retry", pause)
@@ -2895,9 +2931,12 @@ async def test_retirement_does_not_mislabel_unrelated_failures(
         tenant_retirement.retire(sm, tenant_id=target.id, doors=(make_erasure_receiver(),)),
         return_exceptions=True,
     )
-    if failure == "database":
+    if failure not in unrecoverable:
         assert isinstance(outcome, StoreError)
         assert str(outcome) == "Could not finish cleanup. The current step was rolled back."
+        cause = outcome.__cause__
+        assert isinstance(cause, DBAPIError)
+        assert sqlstate(cause) == ("22012" if failure == "database" else failure)
     else:
         assert outcome is unrecoverable[failure], (
             "programming failures cross the owned attempt unchanged"

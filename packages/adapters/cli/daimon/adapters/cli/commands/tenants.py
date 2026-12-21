@@ -568,6 +568,7 @@ async def _retire_and_clean(
                 tenant_id=tenant_id,
                 deleters=deleters,
                 expected=retirement,
+                batch=batch,
             )
         if count_available:
             async with rt.sessionmaker() as session, session.begin():

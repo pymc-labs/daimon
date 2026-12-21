@@ -11,6 +11,7 @@ import pytest
 from daimon.core._models import (
     Account,
     AccountGitHubLink,
+    CliPrincipal,
     ErasureWork,
     GitHubUserLink,
     PlatformPrincipal,
@@ -33,6 +34,7 @@ from daimon.core.stores.tenants import (
 )
 from daimon.testing.factories import (
     make_account,
+    make_cli_principal,
     make_erasure_receiver,
     make_platform_principal,
     make_tenant,
@@ -486,9 +488,11 @@ async def test_direct_timeout_preserves_the_shorter_limit(
         assert await session.scalar(setting) == baseline, "no session-level timeout leaked"
 
 
+@pytest.mark.parametrize("kind", ["platform", "cli"])
 async def test_direct_tenant_delete_rolls_back_receiver_work_on_fk_refusal(
     db_clean: None,
     db_committing_engine: AsyncEngine,
+    kind: str,
 ) -> None:
     sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     account_id = uuid.UUID(int=1)
@@ -496,13 +500,16 @@ async def test_direct_tenant_delete_rolls_back_receiver_work_on_fk_refusal(
         target = await make_tenant(writer, workspace_id="1")
         survivor = await make_tenant(writer, workspace_id="2")
         account = await make_account(writer, id=account_id, tenant=target)
-        foreign = await make_platform_principal(
-            writer,
-            tenant=survivor,
-            account=account,
-            platform=survivor.platform,
-            external_id="user-1",
-        )
+        if kind == "platform":
+            foreign = await make_platform_principal(
+                writer,
+                tenant=survivor,
+                account=account,
+                platform=survivor.platform,
+                external_id="user-1",
+            )
+        else:
+            foreign = await make_cli_principal(writer, tenant=survivor, account=account)
         historical = await erasure_work.ensure_work(
             writer,
             account_id=account_id,
@@ -532,9 +539,17 @@ async def test_direct_tenant_delete_rolls_back_receiver_work_on_fk_refusal(
         assert await erasure_work.for_account(observer, account_id=account_id) == (historical,)
         assert await get_tenant(observer, target.id) is not None
         assert await get_tenant(observer, survivor.id) is not None
-        assert await observer.get(PlatformPrincipal, foreign.id) is not None
+        if kind == "platform":
+            principal = await observer.get(PlatformPrincipal, foreign.id)
+        else:
+            principal = await observer.get(CliPrincipal, foreign.id)
+        assert principal is not None
+        assert (principal.tenant_id, principal.account_id) == (survivor.id, account_id)
         assert await observer.get(Account, account_id) is not None
-    assert sqlstate(failure.value) == "23503", "the real foreign dependency refuses deletion"
+        assert await erasure_work.pending_ids(observer) == ()
+    assert sqlstate(failure.value) == "23001", "the real foreign dependency refuses deletion"
+    driver = getattr(failure.value.orig, "__cause__", None)
+    assert getattr(driver, "constraint_name", None) == f"{kind}_principals_account_id_fkey"
 
 
 @pytest.mark.parametrize("with_home_account", [True, False], ids=["order", "tenant_person_only"])

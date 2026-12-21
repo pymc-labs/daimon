@@ -589,6 +589,8 @@ async def _provider_rows(
     ):
         return target, None
     if batch is not None:
+        if batch.tenant_id != tenant_id:
+            return target, None
         previous = batch.target
         if (previous is None) != (target is None) or (
             previous is not None
@@ -639,7 +641,13 @@ async def provider_count(
         return None
     if queue is None:
         return 0
-    if batch is None or queue.created_at != batch.created_at:
+    if (
+        batch is None
+        or batch.tenant_id != expected.target.tenant_id
+        or batch.target is None
+        or not tenant_erasure.matches_retirement(batch.target, expected)
+        or queue.created_at != batch.created_at
+    ):
         return None
     return sum(len(items) for items in queue.pending.values())
 
