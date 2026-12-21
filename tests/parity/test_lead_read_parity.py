@@ -778,6 +778,64 @@ async def test_a_submit_through_mcp_cannot_fail_on_its_shape_and_a_refusal_is_re
     assert health["status_counts"].get("rejected") == 1  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
 
 
+async def test_a_submit_through_mcp_reaches_gmail_only_through_lead_intakes_own_requests(
+    sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The registered tool with the real ports: a mail that is not a lead is read whole once,
+    then marked read and archived, and Gmail is asked nothing else."""
+    import base64
+
+    from daimon.adapters.mcp.tools import lead_intake as tools
+
+    world = await _world(sessions)
+    config, _ = await world.store.configuration()
+    await world.store.configure(
+        config.model_copy(update={"mode": "active"}),
+        {"hubspot_access_token": "synthetic", "gmail_access_token": "synthetic"},
+    )
+    message_id = "18c2f0a1b2c3d4e5"
+    mail = "From: Pat <pat@vendor.example>\nTo: intake@example.test\n\nA link-building offer"
+    sent: list[tuple[str, str, dict[str, str], object]] = []
+
+    def gmail(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "gmail.googleapis.com", "only Gmail is asked"
+        path = request.url.path.removeprefix("/gmail/v1/users/me/")
+        body = json.loads(request.content) if request.content else None
+        sent.append((request.method, path, dict(request.url.params), body))
+        # Gmail API v1 reference fields, values made up (shape not observed).
+        answers: dict[str, dict[str, object]] = {
+            "profile": {"emailAddress": config.gmail_mailbox, "historyId": "1"},
+            f"messages/{message_id}": {
+                "id": message_id,
+                "threadId": message_id,
+                "labelIds": ["INBOX", "UNREAD"],
+                "internalDate": str(int(dt.datetime.now(dt.UTC).timestamp() * 1000)),
+                "raw": base64.urlsafe_b64encode(mail.encode()).decode(),
+            },
+            f"messages/{message_id}/modify": {"id": message_id, "labelIds": []},
+        }
+        return httpx.Response(200, json=answers[path])
+
+    def real_ports(_client: httpx.AsyncClient, **kwargs: Any) -> HttpIntakePorts:
+        return HttpIntakePorts(httpx.AsyncClient(transport=httpx.MockTransport(gmail)), **kwargs)
+
+    monkeypatch.setattr(tools, "HttpIntakePorts", real_ports)
+    refused, text = await world.mcp(
+        BOTH,
+        "lead_intake_submit",
+        draft={"message_id": message_id, "classification": "other", "reason": "an offer"},
+    )
+    assert not refused, text
+    assert sent == [
+        ("GET", "profile", {}, None),
+        ("GET", f"messages/{message_id}", {"format": "raw"}, None),
+        ("GET", "profile", {}, None),
+        ("GET", f"messages/{message_id}", {"format": "minimal"}, None),
+        ("GET", "profile", {}, None),
+        ("POST", f"messages/{message_id}/modify", {}, {"removeLabelIds": ["INBOX", "UNREAD"]}),
+    ]
+
+
 async def _bind_flow(
     world: World, owner: uuid.UUID, do: dict[str, Any], home: str | None, items: str, as_: str
 ) -> uuid.UUID:

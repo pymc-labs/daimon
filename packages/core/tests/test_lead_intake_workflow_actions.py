@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
 from cryptography.fernet import Fernet
 from daimon.core import lead_intake_workflow as flow
@@ -19,6 +21,7 @@ from daimon.core.github_credentials import build_multifernet
 from daimon.core.lead_intake import IntakeConfig, LeadDraft, LeadSource
 from daimon.core.lead_intake_access import NativeChannel
 from daimon.core.lead_intake_notices import due_lead_notices
+from daimon.core.lead_intake_ports import HttpIntakePorts
 from daimon.core.lead_intake_service import EffectRequest, IntakeService, VerifiedSource
 from daimon.core.membership import Membership
 from daimon.core.stores import identity
@@ -635,3 +638,69 @@ async def test_apply_wraps_its_leads_while_archives_still_wait(
     handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet, _no_agent)
     assert (await handlers["lead_intake_apply"](_work(world, run_id)))["more"] is True
     assert await store.apply_cursor(config) is None, "the leads start over next run"
+
+
+_MAIL_ID = "18c2f0a1b2c3d4e5"
+_NEWSLETTER = "From: News <news@synthetic.example>\nTo: intake@example.test\n\nThis week's news."
+
+
+async def test_scan_decide_and_apply_reach_gmail_only_through_lead_intakes_own_requests(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The workflow's steps with the real ports: the mailbox is listed, the one mail is read
+    whole, and a mail that is not a lead is marked read and archived, nothing else."""
+    world, store, run_id, fernet = await _setup(db_session, monkeypatch, Ports())
+    sent: list[tuple[str, str, dict[str, str], object]] = []
+
+    def gmail(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "gmail.googleapis.com", "only Gmail is asked"
+        path = request.url.path.removeprefix("/gmail/v1/users/me/")
+        body = json.loads(request.content) if request.content else None
+        sent.append((request.method, path, dict(request.url.params), body))
+        # Gmail API v1 reference fields, values made up (shape not observed).
+        answers: dict[str, dict[str, object]] = {
+            "profile": {"emailAddress": "owner@example.test", "historyId": "1"},
+            "messages": {"messages": [{"id": _MAIL_ID, "threadId": _MAIL_ID}]},
+            f"messages/{_MAIL_ID}": {
+                "id": _MAIL_ID,
+                "threadId": _MAIL_ID,
+                "labelIds": ["INBOX", "UNREAD"],
+                "internalDate": str(int(datetime.now(UTC).timestamp() * 1000)),
+                "raw": base64.urlsafe_b64encode(_NEWSLETTER.encode()).decode(),
+            },
+            f"messages/{_MAIL_ID}/modify": {"id": _MAIL_ID, "labelIds": []},
+        }
+        return httpx.Response(200, json=answers[path])
+
+    def real_ports(_client: httpx.AsyncClient, **kwargs: Any) -> HttpIntakePorts:
+        return HttpIntakePorts(httpx.AsyncClient(transport=httpx.MockTransport(gmail)), **kwargs)
+
+    monkeypatch.setattr(flow, "HttpIntakePorts", real_ports)
+    await store.configure(
+        (await store.configuration())[0], {"hubspot_access_token": "h", "gmail_access_token": "g"}
+    )
+    handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet, _no_agent)
+    found = await handlers["lead_intake_scan"](_work(world, run_id))
+    assert isinstance(found, dict) and found["caught_up"] is True
+    async with flow.workflow_intake(
+        world.sm, world.settings, fernet, run_id, world.tenant_id, _no_agent
+    ) as (service, _):
+        await service.decide(
+            LeadDraft(message_id=_MAIL_ID, classification="other", reason="a newsletter"), OWNER
+        )
+    assert await handlers["lead_intake_apply"](_work(world, run_id)) == {
+        "attempted": 0,
+        "more": False,
+    }
+    window = sent[1][2].pop("q")
+    assert window.startswith("in:anywhere after:"), "the scan's own window"
+    assert sent == [
+        ("GET", "profile", {}, None),
+        ("GET", "messages", {"includeSpamTrash": "true", "maxResults": "100"}, None),
+        ("GET", "profile", {}, None),
+        ("GET", f"messages/{_MAIL_ID}", {"format": "raw"}, None),
+        ("GET", "profile", {}, None),
+        ("GET", f"messages/{_MAIL_ID}", {"format": "minimal"}, None),
+        ("GET", "profile", {}, None),
+        ("POST", f"messages/{_MAIL_ID}/modify", {}, {"removeLabelIds": ["INBOX", "UNREAD"]}),
+    ]

@@ -58,7 +58,13 @@ def mint(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> A
                 updated_at=datetime.now(UTC),
             )
 
+        async def no_lead_intake(session: object, email: str) -> None:
+            return None
+
         monkeypatch.setattr("daimon.core.broker.providers.gcloud.get_agent_google_binding", binding)
+        monkeypatch.setattr(
+            "daimon.core.broker.providers.gcloud.lead_intake_mailbox_refusal", no_lead_intake
+        )
         return await dispatch_mint_token(
             service="gcloud",
             account_id=uuid.uuid4(),

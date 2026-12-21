@@ -14,9 +14,11 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+from cryptography.fernet import Fernet
 from daimon.core._models import AgentGoogleBinding
 from daimon.core.broker import dispatch_mint_token
 from daimon.core.broker.errors import NoBindingError, ProviderConfigError
@@ -28,6 +30,10 @@ from daimon.core.config import (
     DatabaseSettings,
     Settings,
 )
+from daimon.core.github_credentials import build_multifernet
+from daimon.core.lead_intake import IntakeConfig
+from daimon.core.stores.lead_intake import IntakeStore
+from daimon.testing.factories import make_tenant
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -281,3 +287,64 @@ async def test_audit_log_never_carries_token_value(
     assert "fake-access-token" not in caplog.text, (
         "broker audit log must never contain the minted token plaintext"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["service_account", "user_sign_in"])
+@pytest.mark.parametrize("email", ["mailbox@example.test", "INTAKE@example.test"])
+async def test_an_agent_bound_to_a_mailbox_lead_intake_reads_gets_no_google_token(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    gcloud_settings: Settings,
+    route: str,
+    email: str,
+) -> None:
+    """A binding saved before lead intake read the mailbox mints nothing: no credential is
+    opened and Google is never asked."""
+    agent_id = uuid.uuid4()
+    await _insert_google_binding(db_session, agent_id=agent_id, email=email)
+    tenant = await make_tenant(db_session)
+    store = IntakeStore(
+        db_session_factory, build_multifernet((Fernet.generate_key().decode(),)), tenant.id
+    )
+    await store.configure(
+        IntakeConfig(
+            agent_id=uuid.uuid4(),
+            guild_id="1",
+            channel_id="2",
+            gmail_mailbox="mailbox@example.test",
+            source_connection_id="gmail-1",
+            crm_connection_id="crm-1",
+            portal_id="3",
+            recipients=("intake@example.test",),
+            reconciliation_start=datetime.now(UTC),
+        ),
+        {"hubspot_access_token": "synthetic"},
+    )
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("a Google credential was used")
+
+    monkeypatch.setattr("google.oauth2.service_account.Credentials.refresh", forbidden)
+    monkeypatch.setattr("google.oauth2.credentials.Credentials.refresh", forbidden)
+    if route == "user_sign_in":
+        gcloud_settings.credentials.google_user_email = email
+        gcloud_settings.credentials.google_user_json = SecretStr(
+            json.dumps(
+                {
+                    "type": "authorized_user",
+                    "client_id": "c",
+                    "client_secret": "s",
+                    "refresh_token": "r",
+                }
+            )
+        )
+    with pytest.raises(NoBindingError, match="lead intake reads that mailbox"):
+        await dispatch_mint_token(
+            service="gcloud",
+            account_id=uuid.uuid4(),
+            agent_id=agent_id,
+            sessionmaker=db_session_factory,
+            settings=gcloud_settings,
+        )
