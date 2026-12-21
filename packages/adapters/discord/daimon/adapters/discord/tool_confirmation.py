@@ -61,6 +61,7 @@ from daimon.core.posted_controls.tool_rule_confirmation import (
     allowed_rule_scope,
     save_always_allow,
     snapshot_tool_rule,
+    start_rule_save,
 )
 from daimon.core.turn.output import audience_output_check
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -261,29 +262,45 @@ class _ConfirmationView(discord.ui.LayoutView):
         if refusal := settle_local_admin_confirmation(self._prompt, self._answer):
             await interaction.followup.send(view=notice_card(refusal), ephemeral=True)
             return
-        self.stop()
-        self._queue_always_answer(interaction, clicker, "once")
-        self.answered_edit_done.set()
-        try:
-            result = await save_always_allow(
+        save = start_rule_save(
+            save_always_allow(
                 self._rule_factory,
                 reference=reference,
                 scope=scope,
                 subject=subject,
                 clicker=clicker,
             )
+        )
+        self.stop()
+
+        async def show(how: ConfirmationHow) -> None:
+            if self.retired:
+                return
+            check = self.audience_check
+            if check is not None and not await _audience_allows(check):
+                return
+            if self.retired:
+                return
+            delayed = check is not None or how != "once"
+            if delayed and monotonic() - clicked_at >= INTERACTION_TOKEN_LIFETIME_S:
+                log.info("tool_confirmation.always_edit_token_expired")
+                return
+            try:
+                self._queue_always_answer(interaction, clicker, how)
+            except Exception:
+                log.warning("tool_confirmation.answer_edit_failed", exc_info=True)
+
+        try:
+            await show("once")
+        finally:
+            self.answered_edit_done.set()
+        try:
+            result = await asyncio.shield(save)
         except Exception:
             result = "failed"
-        if (
-            result == "saved"
-            and not self.retired
-            and monotonic() - clicked_at < INTERACTION_TOKEN_LIFETIME_S
-        ):
-            how: ConfirmationHow = "always" if scope == "agent" else "channel"
-            self._queue_always_answer(interaction, clicker, how)
-        elif result == "saved" and not self.retired:
-            log.info("tool_confirmation.always_edit_token_expired")
-        if result != "saved":
+        if result == "saved":
+            await show("always" if scope == "agent" else "channel")
+        elif monotonic() - clicked_at < INTERACTION_TOKEN_LIFETIME_S:
             await interaction.followup.send(
                 view=notice_card(STALE_RULE_MESSAGE if result == "stale" else SAVE_FAILED_MESSAGE),
                 ephemeral=True,
@@ -378,29 +395,34 @@ class _ConfirmationView(discord.ui.LayoutView):
             return
         # Answered: nothing on this card listens any more.
         self.stop()
-        if self.audience_check is not None and not await _audience_allows(self.audience_check):
-            # The room became one outsiders can read: the card keeps what it showed.
-            self.answered_edit_done.set()
-            await interaction.response.send_message(
-                view=notice_card(AUDIENCE_CARD_NOTE),
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        answered = build_confirmation_card(
-            self._prompt,
-            state=answer,
-            answered_by_platform_user_id=str(interaction.user.id),
-            how="once" if self._prompt.tool_rules_enabled else None,
-        )
-        # Same per-card order as `_retire`, registered before any await, so a
-        # Stopped retire that follows can never land before this answer.
         try:
+            check = self.audience_check
+            if check is not None:
+                await interaction.response.defer()
+                if not await _audience_allows(check):
+                    await interaction.followup.send(
+                        view=notice_card(AUDIENCE_CARD_NOTE),
+                        ephemeral=True,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                    return
+            if self.retired:
+                return
+            answered = build_confirmation_card(
+                self._prompt,
+                state=answer,
+                answered_by_platform_user_id=str(interaction.user.id),
+                how="once" if self._prompt.tool_rules_enabled else None,
+            )
+            view = _ConfirmationView(answered, self._prompt, answer=None)
+            mentions = discord.AllowedMentions.none()
+            edit = (
+                interaction.response.edit_message(view=view, allowed_mentions=mentions)
+                if check is None
+                else interaction.edit_original_response(view=view, allowed_mentions=mentions)
+            )
             await edit_card_within(
-                interaction.response.edit_message(
-                    view=_ConfirmationView(answered, self._prompt, answer=None),
-                    allowed_mentions=discord.AllowedMentions.none(),
-                ),
+                edit,
                 card_key=self.card_key,
                 budget_s=RETIRE_TIMEOUT_S,
                 failure_errors=(discord.HTTPException,),
@@ -632,11 +654,16 @@ def discord_confirmation_hook(
             raise
         view.card_key = ("discord", message.id)
         view.answered_edit_done.set()
-        await audit(outcome="allowed", reason="auto-approved for QA")
 
         async def retire_unsent() -> None:
             view.retired = True
             await _retire(message, prompt, "stopped", note=qa.NOTE, check=card_check)
+
+        try:
+            await audit(outcome="allowed", reason="auto-approved for QA")
+        except BaseException:
+            await retire_unsent()
+            raise
 
         return ApprovedConfirmation(answer="approved", retire_unsent=retire_unsent)
 
@@ -696,9 +723,6 @@ def discord_confirmation_hook(
         if result == "approved":
 
             async def retire_unsent() -> None:
-                # Queued behind the Approved edit on the same card.
-                await view.answered_edit_done.wait()
-                view.retired = True
                 await retire("stopped")
 
             return ApprovedConfirmation(answer="approved", retire_unsent=retire_unsent)
