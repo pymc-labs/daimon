@@ -57,7 +57,7 @@ class RecordingStore:
         self.failures.append((error, reason))
         return False
 
-    def tell_owner(self, reason: str | None, *, channel_told: bool) -> None:
+    def tell_owner(self, reason: str | None, *, channel_told: bool | None) -> None:
         self.told.append(reason)
 
 

@@ -291,6 +291,7 @@ async def test_a_give_back_with_no_answer_is_a_cut_run_only_if_it_did_not_happen
         raise lost
 
     monkeypatch.setattr(scheduler, "release_claimed_slot", release)
+    monkeypatch.setattr(scheduler, "release_unstarted_slot", release, raising=False)
     if fault == "database_gone":
         monkeypatch.setattr(scheduler, "record_cut_unless_given_back", no_database)
     await _run_one_tick(
