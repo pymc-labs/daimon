@@ -715,6 +715,28 @@ async def service(
     )
     # The step the admission above admitted, when a workflow's step calls.
     step = admitted[0] if admitted else None
+
+    async def holds() -> None:
+        """A workflow step's call asks Gmail nothing once its attempt no longer runs (its run
+        cancelled or paused, the attempt reclaimed or ended): the same admission, read again
+        before each Gmail request."""
+        if step is None:
+            return
+        assert auth.workflow_run_id is not None and auth.execution_id is not None
+        try:
+            await admit_workflow_step(
+                runtime.session_factory,
+                runtime.settings,
+                config,
+                tenant_id=auth.tenant_id,
+                account_id=auth.account_id,
+                run_id=auth.workflow_run_id,
+                execution_id=auth.execution_id,
+                attempt_id=step.attempt_id,
+            )
+        except PermissionError as exc:
+            raise ToolError(str(exc)) from None
+
     async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
         refresh = None
         if credentials.get("gmail_refresh_token"):
@@ -729,6 +751,7 @@ async def service(
             hubspot_token=credentials["hubspot_access_token"],
             discord_token=token,
             gmail_refresh_credentials=refresh,
+            gmail_holds=holds,
         )
         provenance = _provenance(auth)
         yield IntakeSession(

@@ -5,8 +5,10 @@ from __future__ import annotations
 import base64
 import json
 import re
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from types import MappingProxyType
 from typing import Any, Final, Literal, cast, overload
 from urllib.parse import quote
 
@@ -33,17 +35,19 @@ _DISCORD_LINK = re.compile(
 )
 _GMAIL: Final = "https://gmail.googleapis.com/gmail/v1/users/me/"
 _GMAIL_TOKEN: Final = "https://oauth2.googleapis.com/token"
-_MESSAGE_ID: Final = re.compile(r"[A-Za-z0-9_-]{1,256}")
-_MESSAGE: Final = re.compile(r"messages/[A-Za-z0-9_-]{1,256}")
-_MODIFY: Final = re.compile(r"messages/[A-Za-z0-9_-]{1,256}/modify")
-_WINDOW: Final = re.compile(r"in:anywhere after:\d+ before:\d+")
+#: A Gmail message id as Gmail gives one: checked whole before it goes into a path.
+_ID: Final = r"[A-Za-z0-9_-]{1,256}"
+_MESSAGE_ID: Final = re.compile(_ID)
+_MESSAGE: Final = re.compile(rf"messages/{_ID}")
+_MODIFY: Final = re.compile(rf"messages/{_ID}/modify")
+#: A scan's window in Unix seconds, signed: a window from 1970-01-01 starts `after:-1`.
+_WINDOW: Final = re.compile(r"in:anywhere after:-?\d+ before:-?\d+")
 _LISTING: Final = (
     frozenset({"q", "includeSpamTrash", "maxResults"}),
     frozenset({"q", "includeSpamTrash", "maxResults", "pageToken"}),
 )
 #: The one change lead intake makes to a mail: marked read and archived.
-_ARCHIVE: Final = {"removeLabelIds": ["INBOX", "UNREAD"]}
-"""A Gmail message id as Gmail gives one: checked whole before it goes into a path."""
+_ARCHIVE: Final[Mapping[str, object]] = MappingProxyType({"removeLabelIds": ("INBOX", "UNREAD")})
 
 
 def _deal_for_post(
@@ -80,7 +84,7 @@ def _message_path(message_id: str) -> str:
 
 
 def _allowed(
-    method: str, path: str, params: dict[str, str], payload: dict[str, Any] | None
+    method: str, path: str, params: Mapping[str, str], payload: Mapping[str, object] | None
 ) -> bool:
     """Lead intake's own Gmail requests, and nothing else: the mailbox's address, a listing of
     message ids for a scan's window, one message raw or minimal, and one message marked read
@@ -107,18 +111,42 @@ def _allowed(
     )
 
 
+def _frozen(value: object) -> object:
+    """`value` with every list a tuple and every mapping read-only, so a checked request is
+    sent as it was checked."""
+    if isinstance(value, Mapping):
+        items = cast(Mapping[object, object], value).items()
+        return MappingProxyType({k: _frozen(v) for k, v in items})
+    if isinstance(value, (list, tuple)):
+        return tuple(_frozen(v) for v in cast(list[object], value))
+    return value
+
+
+def _thawed(value: object) -> object:
+    """A frozen payload as JSON for the request body."""
+    if isinstance(value, Mapping):
+        return {k: _thawed(v) for k, v in cast(Mapping[str, object], value).items()}
+    if isinstance(value, tuple):
+        return [_thawed(v) for v in cast(tuple[object, ...], value)]
+    return value
+
+
 @dataclass(frozen=True)
 class _GmailRequest:
     """One request the mailbox may send with lead intake's credential: refused as it is made,
     `ValueError("gmail_request_not_allowed")`, unless it is one of lead intake's own
-    (`_allowed`)."""
+    (`_allowed`). Its parameters and body are copied read-only, so nothing changes it
+    between the check and the send."""
 
     method: Literal["GET", "POST"]
     path: str
-    params: dict[str, str] = field(default_factory=dict[str, str])
-    payload: dict[str, Any] | None = None
+    params: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    payload: Mapping[str, object] | None = None
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "params", _frozen(self.params))
+        if self.payload is not None:
+            object.__setattr__(self, "payload", _frozen(self.payload))
         if not _allowed(self.method, self.path, self.params, self.payload):
             raise ValueError("gmail_request_not_allowed")
 
@@ -128,31 +156,46 @@ class _Mailbox:
     mailbox's address, a bounded listing of message ids, one message whole or its labels, and
     one message marked read and archived. The credential goes with a `_GmailRequest` alone, so
     no other request is ever sent with it; a refresh credential goes once to Google's token
-    endpoint for an access token."""
+    endpoint for an access token.
+
+    `holds`, when given, is awaited before the token refresh and before every Gmail request,
+    and refuses by raising: a workflow step's attempt that was cancelled or reclaimed sends
+    nothing more."""
 
     def __init__(
-        self, client: httpx.AsyncClient, token: str, refresh: dict[str, str] | None
+        self,
+        client: httpx.AsyncClient,
+        token: str,
+        refresh: dict[str, str] | None,
+        holds: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._client = client
         self._token = token
         self._refresh = refresh
+        self._holds = holds
+
+    async def _held(self) -> None:
+        if self._holds is not None:
+            await self._holds()
 
     async def _send(
         self, request: _GmailRequest, *, missing: bool = False
     ) -> dict[str, Any] | None:
         if self._refresh is not None:
+            await self._held()
             refreshed = await self._client.post(
                 _GMAIL_TOKEN, data={"grant_type": "refresh_token", **self._refresh}
             )
             refreshed.raise_for_status()
             self._token = str(refreshed.json()["access_token"])
             self._refresh = None
+        await self._held()
         response = await self._client.request(
             request.method,
             _GMAIL + request.path,
             headers={"Authorization": f"Bearer {self._token}"},
-            json=request.payload,
-            params=request.params,
+            json=_thawed(request.payload),
+            params=dict(request.params),
         )
         if missing and response.status_code == 404:
             return None
@@ -223,9 +266,10 @@ class HttpIntakePorts:
         hubspot_token: str,
         discord_token: str,
         gmail_refresh_credentials: dict[str, str] | None = None,
+        gmail_holds: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.client = client
-        self.mailbox = _Mailbox(client, gmail_token, gmail_refresh_credentials)
+        self.mailbox = _Mailbox(client, gmail_token, gmail_refresh_credentials, gmail_holds)
         self.tokens = {
             "hubspot": hubspot_token,
             "discord": f"Bot {discord_token}",

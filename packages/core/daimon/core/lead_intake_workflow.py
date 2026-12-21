@@ -345,13 +345,20 @@ async def workflow_intake(
     run_id: UUID,
     tenant_id: UUID,
     agent_ref: AgentRefFor,
+    attempt: workflow_runs.StepRow | None = None,
 ) -> AsyncIterator[tuple[IntakeService, Callable[[], AbstractAsyncContextManager[AuthorizeRead]]]]:
     """Lead intake's service for a workflow run's own step, acting as the run's owner, with
     every check the chat path makes, in core and read afresh for each: the run's
     admission, the settings and policy, a home that is not sealed (its parent too), the
     intake actor rule, the one write rule (`authorize_lead_write`) with the owner's
     Discord facts over REST and the workflow's own posting rule, and the one read rule.
-    Yields the service and its read-check factory."""
+    Yields the service and its read-check factory.
+
+    `attempt` is the step as its worker claimed it. Before each Gmail request the step is
+    read again: once it is no longer running under that claim (its generation and lease
+    owner), or its run no longer runs, Gmail is asked nothing more
+    (`PermissionError(WORKFLOW_REFUSED)`). A cancelled or reclaimed attempt so stops at its
+    next Gmail request, whatever it was doing."""
     if settings.discord is None:
         raise PermissionError(WORKFLOW_REFUSED)
     token = settings.discord.bot_token.get_secret_value()
@@ -495,6 +502,22 @@ async def workflow_intake(
             async with reads() as check:
                 await check(target)
 
+        async def holds() -> None:
+            if attempt is None:
+                return
+            async with sessions() as session:
+                step = await workflow_runs.get_step(session, attempt.id)
+                run = await workflow_runs.get_run(session, run_id, tenant_id=tenant_id)
+            if (
+                step is None
+                or run is None
+                or run.status != "running"
+                or step.status != "running"
+                or step.generation != attempt.generation
+                or step.lease_owner != attempt.lease_owner
+            ):
+                raise PermissionError(WORKFLOW_REFUSED)
+
         await live()  # refused before anything is read or written
         refresh = None
         if credentials.get("gmail_refresh_token"):
@@ -509,6 +532,7 @@ async def workflow_intake(
             hubspot_token=credentials["hubspot_access_token"],
             discord_token=token,
             gmail_refresh_credentials=refresh,
+            gmail_holds=holds,
         )
         # The run's own refusals settle what they refuse (a closed route goes to review),
         # and its failures are recorded against it.
@@ -556,7 +580,13 @@ def lead_intake_handlers(
     ]:
         try:
             async with workflow_intake(
-                sessions, settings, fernet, work.run.id, work.run.tenant_id, agent_ref
+                sessions,
+                settings,
+                fernet,
+                work.run.id,
+                work.run.tenant_id,
+                agent_ref,
+                attempt=work.step,
             ) as found:
                 yield found
         except (PermissionError, LeadReadDenied) as exc:
