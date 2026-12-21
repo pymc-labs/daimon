@@ -50,8 +50,8 @@ from daimon.core.signed_evidence import (
     EvidenceRefused,
     SignedEvidence,
     SignedViewer,
-    _confirmed_history,
     confirm_signed_evidence,
+    confirmed_history,
     signed_evidence_in,
 )
 from daimon.core.spaces import from_yaml_spaces
@@ -409,12 +409,23 @@ async def test_evidence_preserves_certificate_failure(certified_room, monkeypatc
     assert_injected()
 
 
+def _advancing_evidence_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 100.0
+
+    def store_sample() -> float:
+        nonlocal now
+        now = 101.0
+        return now
+
+    monkeypatch.setattr(signed_evidence, "_monotonic", lambda: now)
+    monkeypatch.setattr(discord_signed_evidence, "_monotonic", store_sample)
+
+
 async def test_committed_room_is_independently_consumable(
     certified_room: CertifiedRoom, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     room = certified_room
-    monkeypatch.setattr(signed_evidence, "_monotonic", lambda: 100.0)
-    monkeypatch.setattr(discord_signed_evidence, "_monotonic", lambda: 101.0)
+    _advancing_evidence_clock(monkeypatch)
     await _set_tool(room, "tools/write", "deny")
     async with room.sessions() as reader:
         policy, base = await load_access_policy_and_revision(reader, tenant_id=room.tenant_id)
@@ -513,8 +524,7 @@ async def test_confirmed_room_cannot_release_a_restricted_tool_from_other_tool_e
     certified_room: CertifiedRoom, monkeypatch: pytest.MonkeyPatch, rule: str
 ) -> None:
     room = certified_room
-    monkeypatch.setattr(signed_evidence, "_monotonic", lambda: 100.0)
-    monkeypatch.setattr(discord_signed_evidence, "_monotonic", lambda: 101.0)
+    _advancing_evidence_clock(monkeypatch)
     registration = DoorRegistration(
         name="tools",
         digest=digest("registration"),
@@ -758,10 +768,10 @@ def test_confirmed_history_only_closes_threads_it_was_given():
             History((other,), (dest, private), (public,)),
         ),
     ):
-        result = _confirmed_history(history, raw=raw, rows=rows)
+        result = confirmed_history(history, raw=raw, rows=rows)
         assert result == expected
         assert unseen not in result.closed_threads
-        assert _confirmed_history(result, raw=raw, rows=rows) == result
+        assert confirmed_history(result, raw=raw, rows=rows) == result
 
 
 @pytest.mark.parametrize(
@@ -1730,7 +1740,7 @@ async def test_history_can_only_shrink(certified_room: CertifiedRoom, case: str)
         )
         contradictory_history = History((general, small), (unconfirmed,), (hidden, main, other))
         assert (
-            _confirmed_history(
+            confirmed_history(
                 contradictory_history,
                 raw=raw,
                 rows=ordinary_rows,
