@@ -2473,7 +2473,9 @@ class DaimonBot(commands.Bot):
 
         def observe() -> None:
             if connected is False:
-                self._signed_connected_epoch = None
+                # A disconnected epoch cannot become ready again, even if the SDK
+                # retains its socket and delivers a callback during reconnect.
+                self._signed_connected_epoch = -observer.socket_epoch
             elif connected is True:
                 captured = _socket_provenance.get()
                 if (
@@ -2481,6 +2483,7 @@ class DaimonBot(commands.Bot):
                     or captured[0] is not observer
                     or captured[1] is not self.ws
                     or captured[2] != observer.socket_epoch
+                    or self._signed_connected_epoch == -captured[2]
                     or observer.stopped
                     or observer.lost_through
                     or (isinstance(observer, SignedGateway) and observer._retired())  # pyright: ignore[reportPrivateUsage]
@@ -2524,8 +2527,12 @@ class DaimonBot(commands.Bot):
             self._unedited.pop(args[0].id, None)
         elif event in {"connect", "resumed"}:
             self._gateway_live = True
-        if event in {"connect", "disconnect"}:
+        if event == "disconnect":
             self._observe_gateway(connected=False)
+        elif event == "connect":
+            if self._signed_connected_epoch is not None and self._signed_connected_epoch > 0:
+                self._signed_connected_epoch = None
+            self._observe_gateway()
         elif event in {"ready", "resumed"}:
             self._observe_gateway(connected=True)
         elif event in {"guild_available", "guild_unavailable", "guild_join", "guild_remove"}:

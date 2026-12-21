@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
@@ -27,6 +28,7 @@ from discord import ActivityType, EntitlementType, MessageType, utils
 
 if TYPE_CHECKING:
     from daimon.core.stores.audience_facts import StoredRoom
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
     import discord
     from discord.gateway import DiscordWebSocket
@@ -224,6 +226,27 @@ def guard_observation[R](
                 handle.issued += 1
             handle.lost_through = handle.issued
         return default
+
+
+@asynccontextmanager
+async def observed_write(
+    factory: async_sessionmaker[AsyncSession], observer: SignedObservationHandle | None
+) -> AsyncIterator[AsyncSession]:
+    """Disqualify the observation stream if cancellation interrupts transaction exit."""
+    entered = False
+    body_cancel: asyncio.CancelledError | None = None
+    try:
+        async with factory.begin() as session:
+            entered = True
+            try:
+                yield session
+            except asyncio.CancelledError as error:
+                body_cancel = error
+                raise
+    except asyncio.CancelledError as error:
+        if entered and error is not body_cancel and observer is not None:
+            guard_observation(observer, observer._record_loss)  # pyright: ignore[reportPrivateUsage]
+        raise
 
 
 def _message_processor(

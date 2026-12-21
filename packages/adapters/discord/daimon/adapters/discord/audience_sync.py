@@ -110,6 +110,7 @@ from daimon.adapters.discord.signed_events import (
     SignedObservationHandle,
     WriterState,
     guard_observation,
+    observed_write,
 )
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.session_fence_retry import FenceUnavailable
@@ -766,7 +767,7 @@ class AudienceSync:
         async with (
             asyncio.timeout(self._db_wait_s),
             self._lock(tenant_id),
-            self._sessionmaker.begin() as session,
+            observed_write(self._sessionmaker, self._signed_observer) as session,
         ):
             await session.execute(
                 text(f"SET LOCAL lock_timeout = {max(1, int(self._db_wait_s * 500))}")
@@ -1073,7 +1074,7 @@ class AudienceSync:
 
     def _signed_loss(self) -> None:
         observer = self._signed_observer
-        if isinstance(observer, SignedObservationHandle):
+        if isinstance(observer, SignedObservationHandle) and not observer.lost_through:
             guard_observation(observer, lambda: observer._record_loss())  # pyright: ignore[reportPrivateUsage]
 
     def _queue_raw(self, tenant_id: uuid.UUID, event: str, data: Mapping[str, Any]) -> None:
@@ -1177,6 +1178,7 @@ class AudienceSync:
                     self._invalidate(tenant_id, guild_id=guild_id, cause="raw_facts_lost")
             except BaseException:
                 self._signed_invalidate(tenant_id, "raw_failed")
+                self._signed_loss()
                 raise
             finally:
                 self._signed_writer(tenant_id, raw=-1)

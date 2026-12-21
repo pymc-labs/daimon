@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 import structlog
 from daimon.adapters.discord._guild_identity import tenant_of as tenant_of
 from daimon.adapters.discord.checks import is_member_guild_admin
-from daimon.adapters.discord.signed_events import guard_observation
+from daimon.adapters.discord.signed_events import guard_observation, observed_write
 from daimon.core.member_reloads import MemberState, ReloadChanges, overlay
 from daimon.core.stores import workspace_members as members_store
 from daimon.core.stores.tenants import get_tenant
@@ -103,7 +103,7 @@ class MemberSync:
             finally:
                 late = self._changes.finish(tenant_id)
             if loaded and late:
-                async with self._sessionmaker.begin() as session:
+                async with observed_write(self._sessionmaker, self._signed_observer) as session:
                     await members_store.apply_changes(
                         session, tenant_id=tenant_id, changes=late, now=self._clock()
                     )
@@ -115,7 +115,7 @@ class MemberSync:
         """Whether the server is installed, and so its list written."""
         if not guild.chunked:
             await asyncio.wait_for(guild.chunk(cache=True), CHUNK_TIMEOUT_S)
-        async with self._sessionmaker.begin() as session:
+        async with observed_write(self._sessionmaker, self._signed_observer) as session:
             tenant = await get_tenant(session, tenant_id)
             if tenant is None or tenant.archived_at is not None:
                 return False
@@ -158,7 +158,7 @@ class MemberSync:
         try:
             state = member_state(member.guild, member)
             self._changes.note(tenant_id, str(member.id), state)
-            async with self._sessionmaker.begin() as session:
+            async with observed_write(self._sessionmaker, self._signed_observer) as session:
                 await members_store.upsert_member(
                     session,
                     tenant_id=tenant_id,
@@ -178,7 +178,7 @@ class MemberSync:
         self._mirror_started(tenant_id)
         try:
             self._changes.note(tenant_id, str(user_id), None)
-            async with self._sessionmaker.begin() as session:
+            async with observed_write(self._sessionmaker, self._signed_observer) as session:
                 await members_store.delete_member(
                     session, tenant_id=tenant_id, platform_user_id=str(user_id)
                 )
@@ -197,7 +197,7 @@ class MemberSync:
         try:
             for user_id, state in states.items():
                 self._changes.note(tenant_id, user_id, state)
-            async with self._sessionmaker.begin() as session:
+            async with observed_write(self._sessionmaker, self._signed_observer) as session:
                 await members_store.update_member_states(
                     session, tenant_id=tenant_id, states=states, now=self._clock()
                 )
@@ -211,7 +211,7 @@ class MemberSync:
         ok = False
         self._mirror_started(tenant_id)
         try:
-            async with self._sessionmaker.begin() as session:
+            async with observed_write(self._sessionmaker, self._signed_observer) as session:
                 await members_store.clear_members(session, tenant_id=tenant_id)
             ok = True
         finally:
