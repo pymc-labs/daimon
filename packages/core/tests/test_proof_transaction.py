@@ -890,6 +890,8 @@ async def test_claimed(live, kind):
         "rollback",
         "cancel",
         "age",
+        "timely",
+        "publication",
         "margin",
         "lost",
         "late",
@@ -946,6 +948,8 @@ async def test_commit(live, monkeypatch, inspect_pool, stage):
             await live.run.cancel()
         if stage in ("age", "pending", "approved"):
             await live.run.clock.set(result.row.expires_at)
+        if timed:
+            await live.run.clock.set(result.row.expires_at - timedelta(milliseconds=750))
         if stage == "margin":
             await live.run.clock.set(at(60))
         return result
@@ -969,13 +973,51 @@ async def test_commit(live, monkeypatch, inspect_pool, stage):
         authority, _ = await live.confirm(*args)
         return authority, cutoff
 
+    async def timed_claim():
+        stamp = execution.read_stamp_in
+        clock = mux_state.database_clock
+        start = asyncio.get_running_loop().time()
+        elapsed = 0.0
+
+        def monotonic():
+            if stage == "publication" and releases:
+                return start + 0.75
+            return start + elapsed
+
+        async def stamped(db, **kwargs):
+            nonlocal elapsed
+            seen = await stamp(db, **kwargs)
+            if attempts:
+                await live.run.clock.set(live.run.clock.now() + timedelta(milliseconds=500))
+                elapsed = 0.5
+            return seen
+
+        async def sampled(db):
+            nonlocal elapsed
+            now = await clock(db)
+            if elapsed == 0.5:
+                assert now == next(iter(before.values())).expires_at - timedelta(milliseconds=250)
+                elapsed += 0.125
+            return now
+
+        loop = SimpleNamespace(time=monotonic)
+        local = SimpleNamespace(**vars(asyncio))
+        with monkeypatch.context() as patch:
+            patch.setattr(local, "get_running_loop", lambda: loop)
+            patch.setattr(execution, "asyncio", local)
+            patch.setattr(execution, "read_stamp_in", stamped)
+            patch.setattr(mux_state, "database_clock", sampled)
+            return await _apply(live, incoming, confirm=confirm)
+
     _retry_clock(monkeypatch, _no_retry)
     monkeypatch.setattr(execution, "_remaining", available)
     monkeypatch.setattr(execution._Attempt, "dispose", release)
     monkeypatch.setattr(proofs, "_transition", change)
     monkeypatch.setattr(AsyncSession, "commit", acknowledge)
-    work = _apply(live, incoming, confirm=confirm)
-    if stage == "ack":
+    timed = stage in ("timely", "publication")
+    work = timed_claim() if timed else _apply(live, incoming, confirm=confirm)
+    publishes = stage in ("ack", "timely")
+    if publishes:
         answer = await work
         assert answer.outcome is proofs.Outcome.CLAIMED
     elif stage == "rollback":
@@ -992,7 +1034,7 @@ async def test_commit(live, monkeypatch, inspect_pool, stage):
         with pytest.raises(execution.ExecutionRefused) as refused:
             await work
         assert refused.value.reason == expected.get(stage, "expired")
-    committed = stage in ("ack", "lost", "late", "dispose")
+    committed = publishes or stage in ("lost", "late", "dispose", "publication")
     assert len(attempts) == 1 and len(commits) == int(committed)
     assert len(releases) == 1 and not active
     rows = await case.rows()
@@ -1000,7 +1042,7 @@ async def test_commit(live, monkeypatch, inspect_pool, stage):
         assert len(rows) == 1
         stored = next(iter(rows.values()))
         assert stored.status == "claimed" and stored.claimed_at == at(3)
-        if stage == "ack":
+        if publishes:
             assert answer.row == stored
     else:
         assert rows == before
