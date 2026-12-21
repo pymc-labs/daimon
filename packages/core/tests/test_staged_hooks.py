@@ -77,6 +77,10 @@ UNGATED: dict[str, Mention] = {
     "adapters/cli/daimon/adapters/cli/commands/spaces.py": Mention(
         "the Spaces file's `spaces:` key; the commands read the switch with `spaces_on`"
     ),
+    "adapters/cli/daimon/adapters/cli/commands/cutover/swap_spaces.py": Mention(
+        "the access policy's `spaces` field, which the swap preview only reports; it changes "
+        "nothing and reads no switch"
+    ),
     "adapters/cli/daimon/adapters/cli/main.py": Mention(
         "the `daimon spaces` group's name; the group runs before On on purpose "
         "(`adapters/cli/tests/commands/test_staged_groups.py`)"
