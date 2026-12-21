@@ -1504,8 +1504,8 @@ async def test_the_published_workflow_reaches_gmail_only_while_each_attempt_hold
     """The published template as the scheduler runs it, its decide step through the
     registered read and decide tools, Gmail at the network edge: the scan lists its window,
     the step reads the one mail whole, and delivery marks it read and archives it. A delivery
-    whose run is cancelled, or whose step is reclaimed, once Gmail answered its first profile
-    asks Gmail nothing more."""
+    whose run is cancelled, or whose step is reclaimed and taken up by another worker, once
+    Gmail answered its first profile asks Gmail nothing more."""
     from pathlib import Path
 
     import yaml
@@ -1611,6 +1611,11 @@ async def test_the_published_workflow_reaches_gmail_only_while_each_attempt_hold
                 .values(lease_expires_at=now - dt.timedelta(minutes=1))
             )
         await runs.reclaim(sessions, settings, step_id=step_id, now=now)
+        # Another worker takes the step up again while the first is still in its call.
+        again = await runs.claim(
+            sessions, step_id=step_id, owner="w2", lease=dt.timedelta(minutes=5), now=now
+        )
+        assert again is not None and again.step.status == "running"
 
     edge.before = lose
     for _ in range(12):
