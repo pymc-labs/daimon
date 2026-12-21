@@ -469,6 +469,11 @@ async def test_input(live, bad, monkeypatch, inspect_pool):
     elif bad == "event":
         options["build"] = lambda _: live.case.issue()
     elif bad == "elapsed":
+
+        async def unexpected_checkout(_attempt: object, _engine: object) -> None:
+            pytest.fail("An expired request reached checkout")
+
+        monkeypatch.setattr(execution._Attempt, "checkout", unexpected_checkout)
         options["deadline"] = asyncio.get_running_loop().time()
     else:
         options["deadline"] = float("nan")
@@ -797,12 +802,14 @@ async def test_boundary(live, stage, monkeypatch, inspect_pool):
         transitions.append(1)
         pytest.fail("The store used a replaced transaction")
 
-    monkeypatch.setattr(execution._ProtectedTransaction, "snapshot", replaced)
-    monkeypatch.setattr(proofs, "_lock_rows", locked)
-    monkeypatch.setattr(mux_state, "database_clock", sampled)
-    monkeypatch.setattr(proofs, "_transition", unexpected)
-    with pytest.raises(execution.ExecutionRefused, match="^invalid$"):
-        await _apply(live)
+    with monkeypatch.context() as patch:
+        patch.setattr(execution._ProtectedTransaction, "snapshot", replaced)
+        patch.setattr(proofs, "_lock_rows", locked)
+        patch.setattr(mux_state, "database_clock", sampled)
+        patch.setattr(proofs, "_transition", unexpected)
+        with pytest.raises(execution.ExecutionRefused, match="^invalid$"):
+            await _apply(live)
+    assert mux_state.database_clock is clock
     assert checkpoints == [len(sql)]
     assert not transitions and not active and not await live.case.rows()
 
