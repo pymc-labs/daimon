@@ -37,7 +37,8 @@ InitialProducer(p) ==
      binding |-> FALSE, bound |-> ActiveOld(p), first |-> IF ActiveOld(p) THEN "report" ELSE "none",
      startAttempted |-> ActiveOld(p), verified |-> ActiveOld(p),
      socket |-> IF ActiveOld(p) THEN 1 ELSE 0, assigned |-> IF ActiveOld(p) THEN 1 ELSE 0,
-     ready |-> IF ActiveOld(p) THEN 1 ELSE 0, delayedReady |-> 0, intent |-> ~IsLegacy(p),
+     ready |-> IF ActiveOld(p) THEN 1 ELSE 0, delayedReady |-> 0,
+     disconnected |-> 0, intent |-> ~IsLegacy(p),
      observedConnected |-> ActiveOld(p), scheduleAttached |-> ActiveOld(p), stopRequested |-> FALSE,
      localAcquisition |-> IF ActiveOld(p) THEN 1 ELSE 0, releaseAck |-> FALSE,
      ownerUnlock |-> "none", ownerUnlockAck |-> FALSE, fallbackCommitAck |-> FALSE,
@@ -51,10 +52,11 @@ InitialWorker(p) ==
     [life |-> IF ActiveOld(p) THEN "running" ELSE "not_started",
      threadAlive |-> ActiveOld(p), applied |-> Applied(p),
      pending |-> 0, selected |-> 0, submitted |-> {}, eligible |-> {},
-     writer |-> FALSE, offer |-> ActiveOld(p), ticket |-> FALSE,
+     writer |-> FALSE, offer |-> FALSE, ticket |-> FALSE,
      highest |-> IF ActiveOld(p) /\ initialIssued THEN 1 ELSE 0,
      allocations |-> IF ActiveOld(p) /\ initialIssued THEN 1 ELSE 0,
-     scanSample |-> 2, publication |-> 0,
+     offeredCert |-> 0, scanSample |-> 0, publication |-> 0,
+     renewable |-> IF ActiveOld(p) /\ initialIssued THEN InitialProof ELSE NoProof,
      stalled |-> FALSE, launchFailed |-> FALSE]
 
 WorkerInit ==
@@ -69,7 +71,7 @@ WorkerInit ==
                 row |-> IF initialIssued THEN InitialProof ELSE NoProof,
                 positive |-> initialIssued,
                 nextCert |-> IF initialIssued THEN 2 ELSE 1,
-                received |-> NoProof, checking |-> NoProof]
+                received |-> NoProof, checking |-> NoProof, writerExit |-> "idle"]
     /\ monitor = CleanHistory
 
 Max(a,b) == IF a >= b THEN a ELSE b
@@ -207,7 +209,8 @@ InstallSocket(p) ==
     /\ history \in socketService /\ gw[p] /\ P(p).bound /\ P(p).socket < 2
     /\ (history = "handover" => p = New /\ P(p).socket = 0)
     /\ Local(p, [P(p) EXCEPT !.socket = @ + 1, !.observedConnected = FALSE,
-                             !.delayedReady = P(p).ready], W(p))
+                             !.delayedReady = IF P(p).ready # 0
+                                             THEN P(p).ready ELSE @], W(p))
     /\ UNCHANGED monitor
 
 AssignSocket(p) ==
@@ -218,22 +221,40 @@ AssignSocket(p) ==
 Emit(p, genuinelyReady, proposed) ==
     LET positive == proposed /\ (~GuardRetiredChange \/ ~P(p).retired)
     IN /\ Local(p, [P(p) EXCEPT !.ready = genuinelyReady, !.observedConnected = positive], W(p))
-       /\ Mark((IF positive /\ (genuinelyReady # P(p).socket \/ P(p).assigned # P(p).socket
-                                 \/ P(p).socket = 0) THEN {"badEpoch"} ELSE {})
+       /\ Mark((IF positive /\ (genuinelyReady # P(p).socket
+                                 \/ P(p).assigned # P(p).socket
+                                 \/ P(p).socket = 0
+                                 \/ P(p).disconnected = P(p).socket)
+                THEN {"badEpoch"} ELSE {})
                \cup (IF positive /\ P(p).retired THEN {"retiredAdmission"} ELSE {}), {})
+
+DisconnectSocket(p) ==
+    /\ history = "socket" /\ gw[p] /\ LocalService(p) /\ ~P(p).retired
+    /\ ConfigReady(p) /\ P(p).disconnected # P(p).socket
+    /\ Local(p, [P(p) EXCEPT !.disconnected = P(p).socket,
+                             !.delayedReady = P(p).socket,
+                             !.ready = 0, !.observedConnected = FALSE], W(p))
+    /\ UNCHANGED monitor
 
 Ready(p) ==
     /\ history \in socketService /\ gw[p] /\ LocalService(p) /\ ~P(p).retired
     /\ P(p).assigned = P(p).socket /\ P(p).socket > 0 /\ P(p).ready # P(p).socket
+    /\ P(p).disconnected # P(p).socket
     /\ Emit(p, P(p).socket, TRUE)
 
 Resumed(p) == Ready(p)
 
-DelayedReady(p) ==
+DelayedReady(p, rejectDisconnected) ==
     /\ history = "socket" /\ gw[p] /\ LocalService(p) /\ ~P(p).retired
-    /\ P(p).delayedReady # 0 /\ P(p).delayedReady # P(p).socket /\ P(p).assigned = P(p).socket
-    /\ ~GuardSocketEpoch
-    /\ Emit(p, P(p).ready, TRUE)
+    /\ P(p).delayedReady # 0 /\ P(p).assigned = P(p).socket
+    /\ LET same == P(p).delayedReady = P(p).socket
+           ended == P(p).disconnected = P(p).delayedReady
+           accept == (same \/ ~GuardSocketEpoch)
+                     /\ (~same \/ ~ended \/ ~rejectDisconnected)
+       IN IF accept
+          THEN Emit(p, P(p).ready, TRUE)
+          ELSE /\ Local(p, [P(p) EXCEPT !.delayedReady = 0], W(p))
+               /\ UNCHANGED monitor
 
 GatewayChanged(p) ==
     /\ history = "socket" /\ gw[p] /\ LocalService(p) /\ ConfigReady(p)
@@ -250,24 +271,51 @@ ApplyReport(p) ==
     /\ UNCHANGED monitor
 
 Offer(p) ==
-    /\ history \in {"submission","handover"} /\ AliveWorker(p) /\ ~P(p).retired
+    /\ history \in {"loss","submission","handover"} /\ AliveWorker(p) /\ ~P(p).retired
     /\ SuccessorService(p)
-    /\ ~W(p).offer /\ ~W(p).ticket /\ W(p).allocations < 2
+    /\ Continuity(p) /\ ~W(p).offer /\ ~W(p).ticket /\ W(p).publication = 0
+    /\ W(p).allocations < 2
     /\ W(p).applied.connected /\ W(p).applied.verified /\ ~W(p).applied.lost
     /\ facts.now < 7
-    /\ worker' = Set(worker,p,[W(p) EXCEPT !.offer = TRUE, !.scanSample = facts.now + 1])
-    /\ facts' = [facts EXCEPT !.now = @+1]
-    /\ UNCHANGED <<vars,producer,monitor,history, initialIssued>>
+    /\ worker' = Set(worker,p,[W(p) EXCEPT !.offer = TRUE,
+                                             !.offeredCert = facts.nextCert,
+                                             !.scanSample = facts.now + 1,
+                                             !.allocations = @ + 1])
+    /\ facts' = [facts EXCEPT !.now = @ + 1, !.nextCert = @ + 1]
+    /\ UNCHANGED <<vars,producer,monitor,history,initialIssued>>
 
 BeginWriter(p) ==
-    /\ history \in {"handover","shutdown"} /\ Running(p) /\ gw[p] /\ ~W(p).writer
+    /\ history \in {"handover","shutdown","commit"} /\ Running(p) /\ gw[p]
+    /\ ~W(p).writer
+    /\ (history = "commit" => p = Old /\ facts.writerExit = "idle")
     /\ Local(p,P(p),[W(p) EXCEPT !.writer = TRUE])
     /\ UNCHANGED monitor
 
 FinishWriter(p) ==
-    /\ history \in {"handover","shutdown"} /\ W(p).writer /\ Running(p)
+    /\ history \in {"handover","shutdown","commit"} /\ W(p).writer /\ Running(p)
+    /\ (history = "commit" => p = Old /\ facts.writerExit = "resolved")
     /\ Local(p,P(p),[W(p) EXCEPT !.writer = FALSE])
     /\ UNCHANGED monitor
+
+BeginWriterExit(p) ==
+    /\ history = "commit" /\ p = Old /\ W(p).writer /\ facts.writerExit = "idle"
+    /\ facts' = [facts EXCEPT !.writerExit = "pending"]
+    /\ UNCHANGED <<vars,producer,worker,monitor,history,initialIssued>>
+
+CancelWriter(p, recordLoss) ==
+    /\ history = "commit" /\ p = Old /\ W(p).writer /\ facts.writerExit = "pending"
+    /\ Local(p, [P(p) EXCEPT !.receiptLost = IF recordLoss THEN TRUE ELSE @,
+                             !.scheduleAttached = IF recordLoss THEN FALSE ELSE @],
+                [W(p) EXCEPT !.writer = FALSE,
+                             !.pending = IF recordLoss THEN Max(@,W(p).highest) ELSE @])
+    /\ UNCHANGED monitor
+
+ResolveWriterExit(p) ==
+    /\ history = "commit" /\ p = Old /\ facts.writerExit = "pending"
+    /\ facts' = [facts EXCEPT !.writerExit = "resolved",
+                             !.ordinaryGeneration = @ + 1,
+                             !.rawGeneration = @ + 1]
+    /\ UNCHANGED <<vars,producer,worker,monitor,history,initialIssued>>
 
 TakePositive(p) ==
     /\ history \in {"loss","submission","handover"} /\ AliveWorker(p) /\ ~P(p).retired /\ ConfigReady(p)
@@ -284,7 +332,8 @@ ReplaceOrdinary(p) ==
     /\ W(p).publication = 0 /\ facts.ordinaryGeneration < 3
     /\ facts' = [facts EXCEPT !.ordinaryGeneration = @+1, !.rawGeneration = @+1,
                              !.ordinaryComplete = TRUE, !.ordinaryFresh = TRUE]
-    /\ worker' = Set(worker,p,[W(p) EXCEPT !.publication = facts.ordinaryGeneration+1])
+    /\ worker' = Set(worker,p,[W(p) EXCEPT !.publication = facts.ordinaryGeneration + 1,
+                                             !.ticket = FALSE])
     /\ UNCHANGED <<vars, producer, monitor, history, initialIssued>>
 
 SubmissionReady(p) ==
@@ -295,28 +344,44 @@ SubmissionReady(p) ==
 
 VerifiedInputs(p) == P(p).verified /\ W(p).applied.verified
 
+SubmissionReference(p) ==
+    LET view == W(p).applied
+    IN /\ P(p).verified /\ view.verified /\ ~view.lost
+       /\ P(p).intent /\ view.intent
+       /\ P(p).observedConnected /\ view.connected
+       /\ P(p).socket # 0 /\ P(p).assigned = P(p).socket
+       /\ P(p).ready = P(p).socket /\ P(p).disconnected # P(p).socket
+       /\ view.epoch = P(p).socket
+       /\ P(p).localAcquisition # 0
+       /\ view.acquisition = P(p).localAcquisition
+
 Submit(p, renewal) ==
     /\ history \in {"submission","handover"} /\ AliveWorker(p) /\ ~W(p).stalled
     /\ SuccessorService(p)
     /\ ~P(p).retired /\ Continuity(p) /\ ~W(p).writer
-    /\ ((W(p).ticket /\ W(p).publication # 0) \/ (renewal /\ W(p).highest # 0))
     /\ SubmissionReady(p)
     /\ (VerifiedInputs(p) \/ (~GuardVerifiedSubmission /\ ~W(p).applied.verified))
     /\ IF renewal THEN
-          /\ W(p).highest # 0 /\ facts.now > 2
+          /\ W(p).renewable.cert # 0 /\ W(p).renewable.cert = W(p).highest
+          /\ W(p).renewable.acquired = P(p).localAcquisition
+          /\ W(p).renewable.generation = facts.ordinaryGeneration
+          /\ facts.now > W(p).renewable.confirmedAt
           /\ ~(\E r \in W(p).submitted : r.renewal)
-       ELSE W(p).allocations < 2
-    /\ LET cert == IF renewal THEN W(p).highest ELSE facts.nextCert
-           scan == IF renewal THEN 2 ELSE W(p).scanSample
-           generation == IF renewal THEN 1 ELSE W(p).publication
+       ELSE /\ W(p).publication # 0 /\ W(p).offeredCert # 0
+            /\ ~W(p).ticket /\ ~W(p).offer
+    /\ LET previous == W(p).renewable
+           cert == IF renewal THEN previous.cert ELSE W(p).offeredCert
+           scan == IF renewal THEN previous.scanAt ELSE W(p).scanSample
+           generation == IF renewal THEN previous.generation ELSE W(p).publication
            r == [proof |-> Proof(cert,p,P(p).localAcquisition,generation,scan,facts.now),
                  renewal |-> renewal]
        IN /\ worker' = Set(worker,p,[W(p) EXCEPT !.submitted = @ \cup {r},
                                                  !.highest = Max(@,cert),
-                                                 !.allocations = IF renewal THEN @ ELSE @+1])
-          /\ facts' = [facts EXCEPT !.nextCert = IF renewal THEN @ ELSE @+1]
-          /\ Mark(IF VerifiedInputs(p) THEN {} ELSE {"unverified"}, {})
-    /\ UNCHANGED <<vars, producer, history, initialIssued>>
+                                                 !.publication = IF renewal THEN @ ELSE 0,
+                                                 !.offeredCert = IF renewal THEN @ ELSE 0,
+                                                 !.scanSample = IF renewal THEN @ ELSE 0])
+          /\ Mark(IF SubmissionReference(p) THEN {} ELSE {"unverified"}, {})
+    /\ UNCHANGED <<vars,producer,facts,history,initialIssued>>
 
 RequiredLocks(p) == IF p \in Procs THEN conn[p] /\ lockHolder = p ELSE FALSE
 LeaseMatches(p, scan) == leaseHolder = p /\ ~leaseRel /\ facts.acquiredAt < scan
@@ -353,7 +418,17 @@ CommitPositive(p, op) ==
                 ELSE (~GuardGrantOrder \/ facts.row.cert < r.cert)
        IN /\ facts' = IF eligible THEN [facts EXCEPT !.row = r, !.positive = TRUE] ELSE facts
           /\ Mark(IF eligible /\ facts.row.cert > r.cert THEN {"lowerGrant"} ELSE {}, {})
-    /\ worker' = Set(worker,p,[W(p) EXCEPT !.eligible = @ \ {op}, !.submitted = @ \ {op}])
+    /\ LET r == op.proof
+           accepted == IF op.renewal
+                       THEN facts.positive /\ facts.row.cert = r.cert
+                            /\ facts.row.confirmedAt < r.confirmedAt /\ ProofTimeCurrent(facts.row)
+                       ELSE ~GuardGrantOrder \/ facts.row.cert < r.cert
+       IN worker' = Set(worker,p,[W(p) EXCEPT !.eligible = @ \ {op},
+                                             !.submitted = @ \ {op},
+                                             !.renewable =
+                                                IF accepted /\ AliveWorker(p)
+                                                   /\ r.cert = W(p).highest
+                                                THEN r ELSE @])
     /\ UNCHANGED <<vars, producer, history, initialIssued>>
 
 ReceiveRevocation(p) ==
@@ -511,7 +586,9 @@ RecoverWorker(p) ==
     /\ Recover(p)
     /\ producer' = Set(producer,p,[P(p) EXCEPT !.verified = ~IsLegacy(p),
                                              !.localAcquisition = acquisition[p]])
-    /\ worker' = Set(worker,p,[W(p) EXCEPT !.offer = ~P(p).retired, !.ticket = FALSE])
+    /\ worker' = Set(worker,p,[W(p) EXCEPT !.offer = FALSE, !.ticket = FALSE,
+                                           !.offeredCert = 0, !.scanSample = 0,
+                                           !.publication = 0, !.renewable = NoProof])
     /\ UNCHANGED <<facts,monitor,history, initialIssued>>
 
 GiveUpWorker(p) ==
@@ -543,7 +620,9 @@ FallbackFailure(p) ==
     /\ UNCHANGED monitor
 
 CrashWorker(p) ==
-    /\ history = "crash" /\ AliveWorker(p)
+    /\ AliveWorker(p)
+    /\ (history = "crash" \/
+        (history = "submission" /\ facts.row = NoProof /\ W(p).eligible # {}))
     /\ Local(p,[P(p) EXCEPT !.scheduleAttached = FALSE],
                [W(p) EXCEPT !.life = "crashed", !.threadAlive = FALSE])
     /\ UNCHANGED monitor
@@ -568,7 +647,7 @@ ServerDisconnect(p) ==
                    leaseRel, acquisition, claim, relStage, everConn, lossSeen, killSeen, extra>>
 
 Expire ==
-    /\ history \in {"recovery","revocation","crash","discard"}
+    /\ history \in {"recovery","revocation","crash","discard","submission"}
     /\ \/ /\ facts.now < 7
           /\ facts' = [facts EXCEPT !.now = @+1]
        \/ /\ facts.ordinaryFresh
@@ -619,15 +698,18 @@ OrdinaryNext(p) ==
     \/ Base(AcquireOwner(p) \/ Retake(p) \/ Revalidate(p) \/ RecoveryFailed(p))
     \/ Advance(p) \/ RecoverWorker(p) \/ GiveUpWorker(p)
 
-WorkerNext ==
+WorkerStep(rejectDisconnected, recordExitLoss) ==
     \/ \E p \in Procs :
        \/ OrdinaryNext(p)
        \/ LoseBeforeBind(p) \/ BeginRetirement(p) \/ DirectDrain(p)
        \/ Bind(p) \/ InitialClockFailure(p) \/ FirstReport(p)
        \/ Launch(p) \/ LaunchFailure(p) \/ SkipStartup(p)
-       \/ InstallSocket(p) \/ AssignSocket(p) \/ Ready(p) \/ Resumed(p) \/ DelayedReady(p)
+       \/ InstallSocket(p) \/ AssignSocket(p) \/ Ready(p) \/ Resumed(p)
+       \/ DisconnectSocket(p) \/ DelayedReady(p,rejectDisconnected)
        \/ SampleGateway(p) \/ GatewayChanged(p) \/ ApplyReport(p) \/ Offer(p)
-       \/ BeginWriter(p) \/ FinishWriter(p) \/ TakePositive(p) \/ ReplaceOrdinary(p)
+       \/ BeginWriter(p) \/ FinishWriter(p)
+       \/ BeginWriterExit(p) \/ CancelWriter(p,recordExitLoss) \/ ResolveWriterExit(p)
+       \/ TakePositive(p) \/ ReplaceOrdinary(p)
        \/ Submit(p,FALSE) \/ Submit(p,TRUE)
        \/ (\E op \in W(p).submitted : CheckStatement(p,op) \/ CommitPositive(p,op))
        \/ ReceiveRevocation(p) \/ LoseAfterBind(p) \/ SelectWithdrawal(p) \/ CommitWithdrawal(p)
@@ -638,12 +720,20 @@ WorkerNext ==
        \/ TransportProbeFailure(p) \/ FallbackBegin(p) \/ FallbackCommit(p)
        \/ FallbackSwap(p) \/ FallbackFailure(p) \/ CrashWorker(p) \/ StallWorker(p)
     \/ Expire
+    \/ (history = "submission" /\ W(Old).life = "crashed" /\ Confirm(facts.row))
     \/ (history \in storeHistory
         /\ ( \/ ((history # "revocation" \/ facts.received = NoProof
                    \/ (\E p \in Procs : W(p).selected # 0))
                   /\ (Confirm(facts.row) \/ Confirm(InitialProof) \/ Confirm(facts.received)))
              \/ CheckReadOwner(facts.row)
              \/ FinishEarlierRead))
+
+WorkerNext == WorkerStep(TRUE,TRUE)
+BackoffBugNext == WorkerStep(FALSE,TRUE)
+WriterExitBugNext == WorkerStep(TRUE,FALSE)
+
+BackoffBugSpec == WorkerInit /\ [][BackoffBugNext]_workerVars
+WriterExitBugSpec == WorkerInit /\ [][WriterExitBugNext]_workerVars
 
 WorkerSpec == WorkerInit /\ [][WorkerNext]_workerVars
 
@@ -700,6 +790,8 @@ FirstBoundNoticeIsReport == "firstReport" \notin monitor.violations
 NoBindingAcrossLoss == "prelossBind" \notin monitor.violations
 NoBindingAfterRetirement == "retiredBind" \notin monitor.violations
 ConnectedOnlyOnReadyEpoch == "badEpoch" \notin monitor.violations
+WriterExitCovered ==
+    facts.writerExit = "pending" => W(Old).writer \/ P(Old).receiptLost
 NoPositiveAdmissionAfterRetirement == "retiredAdmission" \notin monitor.violations
 NoPositiveAdmissionAfterLoss == "lossAdmission" \notin monitor.violations
 VerifiedPositiveSubmission == "unverified" \notin monitor.violations
@@ -729,4 +821,19 @@ NoRetirementBeforeBind == "preBindRetirement" \notin monitor.witnesses
 NoDiscardWithLiveLocks == "discardWithLocks" \notin monitor.witnesses
 NoUnobservedServerLoss == "unobservedLoss" \notin monitor.witnesses
 ImmediateRevocation == "revokedRead" \notin monitor.violations
+
+\* Safety configurations using HandoverSpec only.
+\* Submission retains every field. In handover only an unretired New
+\* can submit, and it can submit grants only. Other writer changes
+\* are invisible to these invariants and to ordinary enabledness.
+HandoverSafetyView ==
+    IF history = "handover"
+    THEN LET visibleWorker ==
+                 [p \in Procs |->
+                     [W(p) EXCEPT
+                         !.writer = IF p = New /\ ~P(p).retired
+                                    THEN @ ELSE FALSE,
+                         !.renewable = NoProof]]
+         IN <<vars, producer, visibleWorker, facts, monitor, history, initialIssued>>
+    ELSE workerVars
 =============================================================================
