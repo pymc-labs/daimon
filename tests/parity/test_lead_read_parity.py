@@ -1669,7 +1669,6 @@ async def test_the_published_workflow_reaches_gmail_only_while_each_attempt_hold
     from pathlib import Path
 
     import yaml
-    from daimon.core._models import LeadMailboxScanRecord, WorkflowStep
     from daimon.core.authz import AgentRef
     from daimon.core.lead_intake_workflow import lead_intake_handlers
     from daimon.core.stores import workflow_publish_requests as publish_requests
@@ -1682,7 +1681,7 @@ async def test_the_published_workflow_reaches_gmail_only_while_each_attempt_hold
         _publish,  # pyright: ignore[reportPrivateUsage]
         make_settings,
     )
-    from sqlalchemy import select, update
+    from sqlalchemy import text as sql
 
     world = await _world(sessions, reconfigure=False)
     owner = world.accounts[BOTH]
@@ -1753,28 +1752,25 @@ async def test_the_published_workflow_reaches_gmail_only_while_each_attempt_hold
         now=dt.datetime.now(dt.UTC),
     )  # fmt: skip
     assert isinstance(run, workflow_runs.RunRow), run
-    delivering: list[uuid.UUID] = []
+    delivering: list[workflow_runs.StepRow] = []
     replacements: list[runs.Claimed] = []
 
     async def lose(path: str) -> None:
         """The delivery's attempt loses its run, or its step, once Gmail answered."""
         if not delivering or path != "profile" or lost is None:
             return
-        step_id = delivering.pop()
-        now = dt.datetime.now(dt.UTC)
+        step = delivering.pop()
         if lost == "cancelled":
+            now = dt.datetime.now(dt.UTC)
             await runs.cancel_run(sessions, settings, run_id=run.id, account_id=owner, now=now)
             return
-        async with sessions.begin() as session:  # the worker's lease ran out unrenewed
-            await session.execute(
-                update(WorkflowStep)
-                .where(WorkflowStep.id == step_id)
-                .values(lease_expires_at=now - dt.timedelta(minutes=1))
-            )
-        await runs.reclaim(sessions, settings, step_id=step_id, now=now)
+        # The worker's lease ran out unrenewed: reclaim it a second after it expired.
+        assert step.lease_expires_at is not None
+        expired = step.lease_expires_at + dt.timedelta(seconds=1)
+        await runs.reclaim(sessions, settings, step_id=step.id, now=expired)
         # Another worker takes the step up again while the first is still in its call.
         again = await runs.claim(
-            sessions, step_id=step_id, owner="w2", lease=dt.timedelta(minutes=5), now=now
+            sessions, step_id=step.id, owner="w2", lease=dt.timedelta(minutes=5), now=expired
         )
         if again is not None:
             replacements.append(again)
@@ -1795,7 +1791,7 @@ async def test_the_published_workflow_reaches_gmail_only_while_each_attempt_hold
         )  # fmt: skip
         assert claimed is not None
         if claimed.step.node_id == "apply":
-            delivering.append(claimed.step.id)
+            delivering.append(claimed.step)
             if lost is not None:
                 edge.sent.clear()
         await runs.execute(sessions, settings, {"action": action, "agent": agent}, claimed)
@@ -1815,9 +1811,7 @@ async def test_the_published_workflow_reaches_gmail_only_while_each_attempt_hold
     async with sessions() as session:
         ended = await workflow_runs.get_run(session, run.id, tenant_id=world.tenant_id)
         [(start, end)] = (
-            await session.execute(
-                select(LeadMailboxScanRecord.window_start, LeadMailboxScanRecord.window_end)
-            )
+            await session.execute(sql("SELECT window_start, window_end FROM lead_mailbox_scans"))
         ).all()
     assert ended is not None and ended.status == "succeeded", ended
     window = f"in:anywhere after:{int(start.timestamp()) - 1} before:{int(end.timestamp())}"
