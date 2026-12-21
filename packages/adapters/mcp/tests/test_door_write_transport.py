@@ -319,6 +319,12 @@ class Peer:
                 self.end = error
                 return
             if self.reply.close == "ragged":
+                with socket.socket(fileno=self.tls.detach()) as stream:
+                    stream.setblocking(False)
+                    stream.shutdown(socket.SHUT_WR)
+                    loop = asyncio.get_running_loop()
+                    while await loop.sock_recv(stream, 65536):
+                        pass
                 return
             self.shutdown_started.set()
             try:
@@ -418,6 +424,8 @@ class Rig:
         self.owned_at_send: bool | None = None
         self.guard_open_at_send: list[bool] = []
         self.recv_calls = 0
+        self.received = bytearray()
+        self.read_ends: list[bytes | type[OSError]] = []
         self.on_recv: Callable[[int], None] | None = None
         self.on_recv_eof: Callable[[], None] | None = None
         self.frame_calls = 0
@@ -594,7 +602,17 @@ class Rig:
             rig.recv_calls += 1
             if rig.on_recv is not None:
                 rig.on_recv(rig.recv_calls)
-            data = saved_recv(self, buflen, flags)
+            try:
+                data = saved_recv(self, buflen, flags)
+            except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                raise
+            except OSError as error:
+                rig.read_ends.append(type(error))
+                raise
+            if data:
+                rig.received.extend(data)
+            else:
+                rig.read_ends.append(b"")
             if not data and rig.on_recv_eof is not None:
                 rig.on_recv_eof()
             return data
@@ -1076,6 +1094,7 @@ async def settle_peers(rig: Rig) -> list[BaseException]:
                 await task
             except Exception as error:
                 failures.append(error)
+        assert task in done, "watchdog: a receiver did not finish"
     for peer in rig.peers:
         failures.extend(peer.errors)
     return failures
@@ -1192,7 +1211,6 @@ async def test_one_verified_exchange_returns_exact_values(world: World, transpor
     before = await committed(world)
 
     result, error, owner = await run_once(transport, world)
-    failures = await settle_peers(rig)
     peer = peer_at(rig)
 
     assert peer.request == expected_frame, error
@@ -1211,7 +1229,7 @@ async def test_one_verified_exchange_returns_exact_values(world: World, transpor
     assert client.fileno() == -1
     assert await committed(world) == before
     assert rig.lock_calls == [(world.claim.tenant_id, world.claim.run_id, world.claim.id)]
-    assert failures == []
+    assert await settle_peers(rig) == []
     await assert_released(world)
 
 
@@ -1641,7 +1659,6 @@ async def test_connect_uses_one_resolved_address(
             assert result.getblocking() is False
             assert scripted.connected == [(result, socket.AF_INET, socket.SOCK_STREAM, False)]
             return
-        assert result is None
         if name == "fail-first":
             assert endpoints == [first_endpoint]
             assert type(error) is OSError
@@ -1661,6 +1678,7 @@ async def test_connect_uses_one_resolved_address(
         elif name == "connect-expired":
             assert type(error) is TimeoutError
             assert endpoints == [first_endpoint]
+        assert result is None
         assert resolved == expected_resolution
         if name in ("resolver-error", "empty", "dns-expired"):
             assert created == []
@@ -1743,13 +1761,16 @@ async def test_tls_requires_the_registered_trust_and_hostname(
             assert owner.consumptions == 0
             assert_public(error, transport.WriteSuppressed, NOT_SENT)
         else:
-            assert peer.handshake_error is not None or peer.end is not None
             assert peer.application_bytes == 0
+            assert peer.handshake_error is not None or peer.end is not None
             assert owner.consumptions == 0
             assert rig.handshakes == 0
             assert [type(failure) for failure in rig.cert_failures] == [
                 ssl.SSLCertVerificationError
             ]
+            if name == "wrong-host":
+                assert rig.cert_failures[0].verify_code == 64
+            assert failures == []
             assert rig.guard_entries == 0
             assert_public(error, transport.WriteSuppressed, NOT_SENT, world.ca_pem)
         assert rig.clients[0].fileno() == -1
@@ -2323,13 +2344,14 @@ async def blocked_on(
         wait_for_origin_lock(world.case.factory, blocker=blocker, waiter=waiter)
     )
     try:
-        await asyncio.wait(
+        done, _ = await asyncio.wait(
             {observer, *signals}, timeout=WATCHDOG, return_when=asyncio.FIRST_COMPLETED
         )
+        assert done, "watchdog: no lock observation or participant progress"
     finally:
         if not observer.done():
             observer.cancel()
-        with suppress(asyncio.CancelledError, TimeoutError):
+        with suppress(asyncio.CancelledError):
             await observer
     async with world.case.factory() as observer_session:
         return await observer_session.scalar(
@@ -2926,6 +2948,11 @@ async def test_ambiguous_first_attempt_is_never_repeated(
     assert rig.clients[0].fileno() == -1
     assert result is None
     assert_public(error, transport.WriteUnconfirmed, UNCONFIRMED)
+    if name not in ("zero", "over"):
+        expected_fault = FIRST_SEND_FAULTS[name](len(frame))
+        if name == "prefix-loss":
+            expected_fault = expected_fault[2]
+        assert type(error.__context__) is type(expected_fault)
     if name == "prefix-loss":
         assert rig.accepted == [frame[:17]]
         assert peer_at(rig).request == frame[:17]
@@ -3630,11 +3657,21 @@ async def test_incomplete_or_conflicting_http_is_unconfirmed(
             assert_success(result, error, (200, "application/json", False, b"{}"))
             assert peer.records_sent == len(SPLIT_OVER_TLS)
         else:
-            assert type(error) is transport.WriteUnconfirmed
+            assert type(error) is transport.WriteUnconfirmed, (result, world.rig.read_ends)
             assert result is None
             assert_public(error, transport.WriteUnconfirmed, UNCONFIRMED)
             assert peer.records_sent == len(wire_records)
             assert peer.shutdown_started.is_set() is (name != "ragged")
+            assert bytes(world.rig.received) == b"".join(wire_records)
+            if name == "ragged":
+                assert world.rig.read_ends == [ssl.SSLEOFError]
+                assert type(error.__context__) is ssl.SSLEOFError
+            else:
+                assert type(error.__context__) is ValueError
+                if name == "tls-short-body":
+                    assert world.rig.read_ends == [b""]
+                elif name == "surplus-later-record":
+                    assert world.rig.read_ends == []
         assert world.rig.response_entries == 1
         assert owner.consumptions == 1
         assert world.rig.first_attempts == 1
@@ -3730,6 +3767,8 @@ async def test_response_entity_and_headers_are_bounded(
         else:
             assert result is None
             assert_public(error, transport.WriteUnconfirmed, UNCONFIRMED)
+            assert type(error.__context__) is ValueError
+            assert world.rig.read_ends == []
         assert world.rig.response_entries == 1
         assert owner.consumptions == 1
         assert world.rig.first_attempts == 1
@@ -4125,6 +4164,14 @@ async def test_exchange_keeps_the_original_io_budget(
             assert_public(error, transport.WriteUnconfirmed, UNCONFIRMED)
             assert owner.consumptions == 1
             assert rig.first_attempts == 1
+        if name in ("timeout-before", "timeout-after"):
+            assert type(error.__context__) is TimeoutError
+            assert rig.connects == 1
+            assert rig.recv_calls == (1 if name == "timeout-after" else 0)
+        if name == "end-delay":
+            assert rig.read_ends == [b""]
+            assert rig.now == io_limit
+            assert type(error.__context__) is TimeoutError
         if name == "setup-delay":
             assert rig.connects == 0
         if name == "answer-delay":
@@ -4195,6 +4242,8 @@ async def test_loss_never_restores_the_original_right(world: World, transport, n
         snapshots["connects"] = rig.connects
         snapshots["attempts"] = rig.first_attempts
         snapshots["consumptions"] = owner.consumptions
+        snapshots["received"] = bytes(rig.received)
+        snapshots["ends"] = rig.read_ends.copy()
         snapshots["committed"] = await committed(world)
         rig.send_script = None
         rig.provide(world.server_context)
@@ -4210,7 +4259,7 @@ async def test_loss_never_restores_the_original_right(world: World, transport, n
     first_invocation_connects = snapshots["connects"]
     if name == "no-reconnect":
         assert first_invocation_connects == 1
-    assert type(error) is transport.WriteUnconfirmed
+    assert type(error) is transport.WriteUnconfirmed, (result, snapshots["ends"])
     assert error.__suppress_context__ is True
     assert error.args == ("write outcome unconfirmed",)
     assert_public(error, transport.WriteUnconfirmed, UNCONFIRMED, secret, TOKEN)
@@ -4226,6 +4275,20 @@ async def test_loss_never_restores_the_original_right(world: World, transport, n
     assert await committed(world) == world.claim
     if name == "prefix-reset":
         assert rig.accepted == [request_bytes("/tools", "127.0.0.1:9443")[:17]]
+    if name in ("prefix-reset", "continuation-error", "post-secret"):
+        assert error.__context__ is failure
+    if name in ("no-answer", "no-reconnect", "ragged", "terminal-chunk"):
+        peer = rig.peers[0]
+        assert peer.request == request_bytes("/tools", "127.0.0.1:9443")
+        assert peer.records_sent == len(reply.wire)
+        assert peer.shutdown_started.is_set() is (name != "ragged")
+        assert snapshots["received"] == b"".join(reply.wire)
+        if name == "ragged":
+            assert snapshots["ends"] == [ssl.SSLEOFError]
+            assert type(error.__context__) is ssl.SSLEOFError
+        else:
+            assert snapshots["ends"] == [b""]
+            assert type(error.__context__) is ValueError
 
     settled = await world.case.commit(
         settlement(world.claim, proofs.WriteResolution.LOST), seconds=5
@@ -4238,5 +4301,5 @@ async def test_loss_never_restores_the_original_right(world: World, transport, n
     again = await world.case.commit(world.case.claim(), seconds=6)
     assert again.outcome is proofs.Outcome.REFUSED
     assert await committed(world) == uncertain
-    assert all(not isinstance(failure, UnexpectedConnection) for failure in failures)
+    assert failures == []
     await assert_released(world)
