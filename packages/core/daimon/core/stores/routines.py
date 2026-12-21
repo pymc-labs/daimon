@@ -1435,28 +1435,54 @@ async def release_claimed_slot(session: AsyncSession, row: RoutineRow) -> bool:
     return cast(CursorResult[Any], result).rowcount == 1
 
 
-async def record_cut_unless_given_back(session: AsyncSession, row: RoutineRow) -> bool:
-    """Record a run a shutdown stopped before its agent got anything as cut short, when its
-    slot may not have gone back: what `record_result` writes for `INTERRUPTED_ERROR`, in one
-    UPDATE fenced as `release_claimed_slot` is. A give-back that committed though its answer
-    was lost matches nothing, so the run runs again and is never also a failure; a routine
-    changed since its claim keeps that change. Returns whether the run was recorded.
-    """
+async def _record_cut(
+    session: AsyncSession,
+    row: RoutineRow,
+    finished_at: datetime,
+    *conditions: ColumnElement[bool],
+) -> bool:
+    """Record an interruption while the captured claim still owns its advanced slot."""
     if row.last_fired_slot is None:
         return False
     result = await session.execute(
         update(Routine)
-        .where(_slot_moved_on(row, row.last_fired_slot))
+        .where(_slot_moved_on(row, row.last_fired_slot), *conditions)
         .values(
             last_result_tail=None,
             last_error=func.coalesce(Routine.last_error, INTERRUPTED_ERROR),
-            last_finished_at=datetime.now(UTC),
+            last_finished_at=finished_at,
             last_finished_claim_at=Routine.last_fired_at,
         )
         .execution_options(synchronize_session=False)
     )
     await session.flush()
     return cast(CursorResult[Any], result).rowcount == 1
+
+
+async def record_cut_unless_given_back(session: AsyncSession, row: RoutineRow) -> bool:
+    """Record an unstarted run as cut short if its uncertain give-back did not commit.
+
+    A restored slot or a change since the claim wins.
+    """
+    return await _record_cut(session, row, datetime.now(UTC))
+
+
+async def recover_interrupted_completion(
+    session: AsyncSession, row: RoutineRow, *, finished_at: datetime
+) -> bool:
+    """Fill a missing finish after an interrupted fire's first write was unconfirmed.
+
+    An earlier commit, a competing completion or a changed routine wins.
+    The caller owns the transaction and may notify only after commit.
+    """
+    return await _record_cut(
+        session,
+        row,
+        finished_at,
+        _captured_routine(row),
+        Routine.last_finished_at.is_(None),
+        Routine.last_finished_claim_at.is_(None),
+    )
 
 
 async def advance_stale(
@@ -1542,20 +1568,24 @@ async def skip_slots_during_fire(
     routine_id: _uuid.UUID,
     finished_at: datetime,
     expected_updated_at: datetime,
+    expected_claim: RoutineRow | None = None,
 ) -> None:
-    """Skip slots due before completion, unless the user edited this run's schedule."""
-    orm = (
-        await session.execute(
-            select(Routine)
-            .where(
-                Routine.id == routine_id,
-                Routine.enabled.is_(True),
-                Routine.updated_at == expected_updated_at,
-                Routine.next_fire_at <= finished_at,
-            )
-            .with_for_update()
+    """Skip elapsed slots, checking claim ownership when a recovery claim is supplied."""
+    statement = select(Routine).where(
+        Routine.id == routine_id,
+        Routine.enabled.is_(True),
+        Routine.updated_at == expected_updated_at,
+        Routine.next_fire_at <= finished_at,
+    )
+    if expected_claim is not None:
+        slot = expected_claim.last_fired_slot
+        if slot is None:
+            return
+        statement = statement.where(
+            _slot_moved_on(expected_claim, slot),
+            _captured_routine(expected_claim),
         )
-    ).scalar_one_or_none()
+    orm = (await session.execute(statement.with_for_update())).scalar_one_or_none()
     if orm is None:
         return
     skipped_from = orm.next_fire_at

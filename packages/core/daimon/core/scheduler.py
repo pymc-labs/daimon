@@ -36,6 +36,7 @@ from daimon.core.stores.routines import (
     pause_for_lapsed_role,
     record_cut_unless_given_back,
     record_result,
+    recover_interrupted_completion,
     release_claimed_slot,
     skip_slots_during_fire,
     update_routine_agent_id,
@@ -510,17 +511,43 @@ async def run_one_tick(
         rid = generate_request_id()
         structlog.contextvars.bind_contextvars(rid=rid, tenant_id=str(row.tenant_id))
 
-        async def settle(status: FireStatus) -> None:
+        async def settle(status: FireStatus, unconfirmed: TerminationReason | None) -> None:
+            recovered = False
             try:
                 async with asyncio.timeout(1), sm() as session, session.begin():
+                    finished_at = clock()
+                    if unconfirmed is TerminationReason.INTERRUPTED:
+                        recovered = await recover_interrupted_completion(
+                            session, row, finished_at=finished_at
+                        )
                     await skip_slots_during_fire(
                         session,
                         routine_id=row.id,
-                        finished_at=clock(),
+                        finished_at=finished_at,
                         expected_updated_at=row.updated_at,
+                        expected_claim=(
+                            row if unconfirmed is TerminationReason.INTERRUPTED else None
+                        ),
                     )
-            except Exception:
-                log.exception("scheduler.completion_skip_failed", routine_id=str(row.id))
+            except Exception as exc:
+                if unconfirmed is TerminationReason.INTERRUPTED:
+                    log.warning(
+                        "scheduler.interrupted_completion_unconfirmed",
+                        tenant_id=str(row.tenant_id),
+                        routine_id=str(row.id),
+                        last_fired_at=(
+                            row.last_fired_at.isoformat() if row.last_fired_at else None
+                        ),
+                        last_fired_slot=(
+                            row.last_fired_slot.isoformat() if row.last_fired_slot else None
+                        ),
+                        error_class=type(exc).__name__,
+                    )
+                else:
+                    log.exception("scheduler.completion_skip_failed", routine_id=str(row.id))
+            else:
+                if recovered:
+                    tell_owner(notify_owner, row, TerminationReason.INTERRUPTED, channel_told=False)
             finally:
                 # After the skip, which would otherwise pass over the restored slot. An
                 # unreadable feature's failure is already recorded.

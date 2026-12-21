@@ -32,11 +32,12 @@ async def record_fire_error(
     reason: TerminationReason | None,
     *,
     error_class: str | None = None,
-) -> None:
-    """Record a failure on a FRESH session (never reuse fire's session), then tell the owner.
+) -> bool:
+    """Record a failure on a fresh session and tell the owner after commit.
 
-    The log line carries only a fixed reason and the exception class, never `msg`,
-    which may hold exception text."""
+    Return whether the transaction was confirmed. The channel notice is a
+    separate result. The log carries a fixed reason, never exception text.
+    """
     fixed = reason.value if reason is not None else msg
     report_failure(
         sm,
@@ -51,8 +52,9 @@ async def record_fire_error(
             told = await store.fail(s, error=msg, reason=reason)
     except Exception:
         log.exception("record_result(error) failed", routine_id=str(subject.id))
-        return
+        return False
     store.tell_owner(reason, channel_told=told)
+    return True
 
 
 def report_failure(

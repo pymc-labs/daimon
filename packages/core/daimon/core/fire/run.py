@@ -116,15 +116,15 @@ async def fire(
     dispatch: Dispatch,
     *,
     intake_bound: bool,
-    settle: Callable[[FireStatus], Awaitable[None]] | None = None,
+    settle: Callable[[FireStatus, TerminationReason | None], Awaitable[None]] | None = None,
 ) -> FireStatus:
     """Run `turn` under the feature gates, the execution grant and the dispatch bound.
 
     It reads the `routines` feature first; `intake_bound` (bound as lead intake) reads
-    `lead_intake` too. A failure is recorded through `store`; `settle` runs
-    last, with the status, even when the fire is cancelled. A cancel before the turn
-    bound a session ends `unstarted`, whose slot goes back; after, it is an `INTERRUPTED`
-    failure and never runs again.
+    `lead_intake` too. A failure is recorded through `store`. Settlement runs
+    last with the status and any interruption whose write was not confirmed.
+    A cancel before the turn bound a session ends `unstarted`, whose slot goes
+    back. Once bound, the fire fails and its input is never sent again.
     """
     sm = dispatch.sm
     timeout_s = dispatch.timeout_s
@@ -136,6 +136,7 @@ async def fire(
     started = loop.time()
     outcome: FireStatus = "ok"
     skip_reason: str | None = None
+    unconfirmed: TerminationReason | None = None
     try:
         async with dispatch.semaphore:
             try:
@@ -208,9 +209,11 @@ async def fire(
             # Its agent may have acted, so it never runs again: a failure its owner hears of,
             # and its room does not (`routine_delivery.NO_ROOM_NOTICE`).
             outcome = "failed"
-            await record_fire_error(
+            recorded = await record_fire_error(
                 sm, subject, store, INTERRUPTED_ERROR, TerminationReason.INTERRUPTED
             )
+            if not recorded:
+                unconfirmed = TerminationReason.INTERRUPTED
         raise
     finally:
         observation.finish(reason=TerminationReason.UNKNOWN, fallback=True)
@@ -224,7 +227,7 @@ async def fire(
             duration_ms=int((loop.time() - started) * 1000),
         )
         if settle is not None:
-            await settle("unreadable" if unreadable else outcome)
+            await settle("unreadable" if unreadable else outcome, unconfirmed)
     return outcome
 
 
