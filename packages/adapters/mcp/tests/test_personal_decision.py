@@ -878,8 +878,7 @@ async def test_personal_credential_race(build, monkeypatch, fault, expected):
             )
         elif fault == "member":
             await room.write(
-                "DELETE FROM workspace_members "
-                "WHERE tenant_id=:tenant AND platform_user_id=:user",
+                "DELETE FROM workspace_members WHERE tenant_id=:tenant AND platform_user_id=:user",
                 user=ASKER,
             )
         else:
@@ -1042,17 +1041,16 @@ async def test_personal_confirmation_observes_competing_writer(build, monkeypatc
         )
         calls.append("committed")
 
-    with monkeypatch.context() as patch:
-        with pytest.raises(case.api.PersonalRefused) as refused:
-            await _at_barrier(
-                case,
-                patch,
-                personal_access,
-                "observe_personal_confirmation",
-                replace_email,
-                previous=previous,
-                before=True,
-            )
+    with monkeypatch.context() as patch, pytest.raises(case.api.PersonalRefused) as refused:
+        await _at_barrier(
+            case,
+            patch,
+            personal_access,
+            "observe_personal_confirmation",
+            replace_email,
+            previous=previous,
+            before=True,
+        )
     assert calls == ["committed"]
     assert refused.value.reason == ("changed" if previous is not None else "unavailable")
     assert case.pool.checkedout() == 1
@@ -1100,17 +1098,16 @@ async def test_personal_cancellation(build, monkeypatch, phase, stage):
         assert owner.cancel()
         cancelled.append(stage)
 
-    with monkeypatch.context() as patch:
-        with pytest.raises(asyncio.CancelledError):
-            await _at_barrier(
-                case,
-                patch,
-                module,
-                name,
-                cancel,
-                previous=previous,
-                before=stage == "sleep",
-            )
+    with monkeypatch.context() as patch, pytest.raises(asyncio.CancelledError):
+        await _at_barrier(
+            case,
+            patch,
+            module,
+            name,
+            cancel,
+            previous=previous,
+            before=stage == "sleep",
+        )
     assert cancelled == [stage]
     assert case.pool.checkedout() == 1
     assert len(case.seen) == (2 if previous is not None else 1)
