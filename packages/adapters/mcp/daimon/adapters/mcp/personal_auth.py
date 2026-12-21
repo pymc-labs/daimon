@@ -28,6 +28,7 @@ from daimon.adapters.mcp.auth.verifier import (
 from daimon.core.admin_actions import is_personal_user_credential
 from daimon.core.anthropic_guard import AnthropicDisabled
 from daimon.core.config import Settings
+from daimon.core.db_transient import is_database_io_failure
 from daimon.core.defaults.metadata import MA_METADATA_KEY_CONVERTED_FROM
 from daimon.core.door_execution import LockedPersonalRead, Sessions
 from daimon.core.evals.eval_tenant import is_eval_tenant
@@ -78,17 +79,22 @@ class _ClockUnavailable(Exception):
     """A clock reading or time conversion failed."""
 
 
-_OPERATION_ERRORS = (
-    _ClockUnavailable,
-    SQLAlchemyError,
-    asyncpg.PostgresError,
-    asyncpg.InterfaceError,
-    asyncpg.InternalClientError,
-    OSError,
-    UnflushedReadState,
-    ValidationError,
-    UnicodeDecodeError,
-)
+def _operation_unavailable(error: Exception) -> bool:
+    if isinstance(error, SQLAlchemyError):
+        return isinstance(error, MultipleResultsFound) or is_database_io_failure(error)
+    return isinstance(
+        error,
+        (
+            _ClockUnavailable,
+            asyncpg.PostgresError,
+            asyncpg.InterfaceError,
+            asyncpg.InternalClientError,
+            OSError,
+            UnflushedReadState,
+            ValidationError,
+            UnicodeDecodeError,
+        ),
+    )
 
 
 def _bad_record(exc: Exception) -> bool:
@@ -365,7 +371,9 @@ async def inspect_account_credential(
         return PersonalCliFacts(row, signed_expiry, platform_user_id)
     except (PersonalKeyUnavailable, pyjwt.InvalidKeyError):
         return "setup"
-    except _OPERATION_ERRORS:
+    except Exception as error:
+        if not _operation_unavailable(error):
+            raise
         return "unavailable"
 
 
@@ -428,5 +436,7 @@ async def confirm_account_credential(
         return deadline if now < deadline else "invalid"
     except (PersonalKeyUnavailable, pyjwt.InvalidKeyError):
         return "setup"
-    except _OPERATION_ERRORS:
+    except Exception as error:
+        if not _operation_unavailable(error):
+            raise
         return "unavailable"

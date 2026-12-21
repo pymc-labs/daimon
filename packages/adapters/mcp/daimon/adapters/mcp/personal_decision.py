@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from asyncio import sleep
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -16,6 +15,8 @@ import httpx
 from anthropic import AnthropicError, AsyncAnthropic
 from daimon.adapters.mcp.door_transport import (
     DoorRequest,
+    encode_door_body,
+    normalize_door_body,
     request_envelope,
     supported_door_protocol,
 )
@@ -63,7 +64,6 @@ from daimon.core.stores.audience_facts import FACTS_WAIT_POLL_S, FACTS_WAIT_S
 from daimon.core.stores.identity import PersonalIdentity, personal_identity
 from daimon_door import Document, JsonValue, document_text, read_document
 from mux.contracts.errors import MuxError
-from sqlalchemy.exc import SQLAlchemyError
 from starlette.responses import Response
 
 
@@ -128,23 +128,12 @@ class PersonalRelease:
     deadline: float
 
 
-def _encode(body: dict[str, JsonValue]) -> bytes:
-    return json.dumps(
-        body,
-        ensure_ascii=False,
-        allow_nan=False,
-        separators=(",", ":"),
-        sort_keys=True,
-    ).encode("utf-8")
-
-
 def _normalize(admitted: DoorRequest) -> tuple[DoorRequest, bytes]:
     if not supported_door_protocol(admitted.protocol):
         raise PersonalRefused("unavailable")
     try:
-        normalized = request_envelope(_encode(admitted.body))
-        request = DoorRequest(normalized, admitted.protocol)
-        return request, _encode(request.body)
+        body = encode_door_body(normalize_door_body(admitted.body))
+        return DoorRequest(request_envelope(body), admitted.protocol), body
     except (ValueError, TypeError, RecursionError):
         raise PersonalRefused("unavailable") from None
 
@@ -451,13 +440,7 @@ async def decide_personal(
                 raise PersonalRefused("invalid") from None
             raise PersonalRefused("unavailable") from None
     except Exception as error:
-        operational = (
-            AnthropicDisabled,
-            AnthropicError,
-            MuxError,
-            httpx.HTTPError,
-            SQLAlchemyError,
-        )
+        operational = (AnthropicDisabled, AnthropicError, MuxError, httpx.HTTPError)
         if not isinstance(error, operational) and not is_database_io_failure(error):
             raise
         if previous is None:

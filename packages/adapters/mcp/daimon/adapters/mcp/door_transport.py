@@ -62,6 +62,17 @@ def request_envelope(content: bytes) -> dict[str, JsonValue]:
     return _request_body(strict_json(content.decode("utf-8")))
 
 
+def normalize_door_body(body: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    _validate_json(body)
+    return _request_body(body)
+
+
+def encode_door_body(body: dict[str, JsonValue]) -> bytes:
+    return json.dumps(body, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode(
+        "utf-8"
+    )
+
+
 def _validate_json(value: object) -> None:
     if value is None or type(value) is bool:
         return
@@ -568,8 +579,7 @@ async def buffer_door_reply(
 ) -> BufferedDoorReply:
     """Buffer one exchange using an authorized audience. The caller must recheck before release."""
     try:
-        _validate_json(admitted.body)
-        body = _request_body(admitted.body)
+        body = normalize_door_body(admitted.body)
     except (ValueError, RecursionError):
         return BufferedDoorReply(400)
     method = body["method"]
@@ -597,9 +607,7 @@ async def buffer_door_reply(
         params = body["params"]
         assert isinstance(params, dict)
         params["_meta"] = {"daimon/audience": audience}
-    outbound = json.dumps(body, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode(
-        "utf-8"
-    )
+    outbound = encode_door_body(body)
     if len(outbound) > MAX_RESPONSE_BYTES:
         return BufferedDoorReply(413)
     trust = ssl.create_default_context()
