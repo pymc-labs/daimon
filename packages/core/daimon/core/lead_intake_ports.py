@@ -6,7 +6,7 @@ import base64
 import json
 import re
 from datetime import datetime, timedelta
-from typing import Any, Literal, cast, overload
+from typing import Any, Final, Literal, cast, overload
 from urllib.parse import quote
 
 import httpx
@@ -30,6 +30,10 @@ from daimon.core.lead_source import decode_email, has_registration_request
 _DISCORD_LINK = re.compile(
     r"https://(?:\w+\.)?discord(?:app)?\.com/channels/(\d+)/(\d+)(?:/(\d+))?/?"
 )
+_GMAIL: Final = "https://gmail.googleapis.com/gmail/v1/users/me/"
+_GMAIL_TOKEN: Final = "https://oauth2.googleapis.com/token"
+_MESSAGE_ID: Final = re.compile(r"[A-Za-z0-9_-]{1,256}")
+"""A Gmail message id as Gmail gives one: checked whole before it goes into a path."""
 
 
 def _deal_for_post(
@@ -59,8 +63,97 @@ def _deal_for_post(
     return linked[0] if len(linked) == 1 else None
 
 
+def _message_path(message_id: str) -> str:
+    if _MESSAGE_ID.fullmatch(message_id) is None:
+        raise ValueError("message_id_invalid")
+    return f"messages/{message_id}"
+
+
+class _Mailbox:
+    """Lead intake's one way into Gmail with its own credential, and only for its own work: the
+    mailbox's address, a bounded listing of message ids, one message whole or its labels, and
+    one message marked read and archived. No other request is ever sent with the credential."""
+
+    def __init__(
+        self, client: httpx.AsyncClient, token: str, refresh: dict[str, str] | None
+    ) -> None:
+        self._client = client
+        self._token = token
+        self._refresh = refresh
+
+    async def _send(
+        self,
+        method: Literal["GET", "POST"],
+        path: str,
+        *,
+        params: dict[str, str] | None = None,
+        payload: dict[str, Any] | None = None,
+        missing: bool = False,
+    ) -> dict[str, Any] | None:
+        if self._refresh is not None:
+            refreshed = await self._client.post(
+                _GMAIL_TOKEN, data={"grant_type": "refresh_token", **self._refresh}
+            )
+            refreshed.raise_for_status()
+            self._token = str(refreshed.json()["access_token"])
+            self._refresh = None
+        response = await self._client.request(
+            method,
+            _GMAIL + path,
+            headers={"Authorization": f"Bearer {self._token}"},
+            json=payload,
+            params=params,
+        )
+        if missing and response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return response.json() if response.content else {}
+
+    async def address(self) -> str:
+        profile = await self._send("GET", "profile")
+        assert profile is not None
+        return str(profile["emailAddress"])
+
+    async def ids(
+        self, start: datetime, end: datetime, cursor: str | None
+    ) -> tuple[list[str], str | None]:
+        params = {
+            "q": f"in:anywhere after:{int(start.timestamp()) - 1} before:{int(end.timestamp())}",
+            "includeSpamTrash": "true",
+            "maxResults": "100",
+        }
+        if cursor:
+            params["pageToken"] = cursor
+        page = await self._send("GET", "messages", params=params)
+        assert page is not None
+        return [str(item["id"]) for item in page.get("messages", [])], page.get("nextPageToken")
+
+    async def message(self, message_id: str) -> dict[str, Any]:
+        found = await self._send("GET", _message_path(message_id), params={"format": "raw"})
+        assert found is not None
+        return found
+
+    async def labels(self, message_id: str) -> set[str] | None:
+        """The message's labels; None when it is gone."""
+        found = await self._send(
+            "GET", _message_path(message_id), params={"format": "minimal"}, missing=True
+        )
+        return None if found is None else set(found.get("labelIds", []))
+
+    async def archive(self, message_id: str) -> None:
+        await self._send(
+            "POST",
+            f"{_message_path(message_id)}/modify",
+            payload={"removeLabelIds": ["INBOX", "UNREAD"]},
+        )
+
+
+Provider = Literal["hubspot", "discord"]
+
+
 class HttpIntakePorts:
-    """Credentials are coordinator-owned, never mounted in an agent vault.
+    """Credentials are coordinator-owned, never mounted in an agent vault. Gmail is reached
+    only through the mailbox's own requests (`_Mailbox`); `request` serves HubSpot and Discord.
 
     No automatic HTTP retries: every create has a committed durable intent and
     uncertain responses return to the coordinator's recovery path.
@@ -76,15 +169,12 @@ class HttpIntakePorts:
         gmail_refresh_credentials: dict[str, str] | None = None,
     ) -> None:
         self.client = client
-        self.refresh_credentials = gmail_refresh_credentials
-        self.gmail_refreshed = False
+        self.mailbox = _Mailbox(client, gmail_token, gmail_refresh_credentials)
         self.tokens = {
-            "gmail": gmail_token,
             "hubspot": hubspot_token,
             "discord": f"Bot {discord_token}",
         }
         self.hosts = {
-            "gmail": "https://gmail.googleapis.com/gmail/v1/users/me/",
             "hubspot": "https://api.hubapi.com/",
             "discord": "https://discord.com/api/v10/",
         }
@@ -92,7 +182,7 @@ class HttpIntakePorts:
     @overload
     async def request(
         self,
-        provider: str,
+        provider: Provider,
         method: str,
         path: str,
         payload: dict[str, Any] | None = None,
@@ -103,7 +193,7 @@ class HttpIntakePorts:
     @overload
     async def request(
         self,
-        provider: str,
+        provider: Provider,
         method: str,
         path: str,
         payload: dict[str, Any] | None = None,
@@ -114,21 +204,16 @@ class HttpIntakePorts:
 
     async def request(
         self,
-        provider: str,
+        provider: Provider,
         method: str,
         path: str,
         payload: dict[str, Any] | None = None,
         params: dict[str, str] | None = None,
         missing: bool = False,
     ) -> dict[str, Any] | None:
-        if provider == "gmail" and self.refresh_credentials and not self.gmail_refreshed:
-            response = await self.client.post(
-                "https://oauth2.googleapis.com/token",
-                data={"grant_type": "refresh_token", **self.refresh_credentials},
-            )
-            response.raise_for_status()
-            self.tokens["gmail"] = str(response.json()["access_token"])
-            self.gmail_refreshed = True
+        if provider not in self.hosts:
+            # The mailbox's credential never rides a general request (`_Mailbox`).
+            raise ValueError("provider_not_allowed")
         response = await self.client.request(
             method,
             self.hosts[provider] + path,
@@ -148,20 +233,16 @@ class HttpIntakePorts:
         self, config: IntakeConfig, source: LeadSource, actor_id: str | None
     ) -> VerifiedSource:
         if source.kind == "gmail":
-            profile = await self.request("gmail", "GET", "profile")
-            if (
-                str(profile["emailAddress"]).strip().casefold()
-                != (source.mailbox or "").strip().casefold()
-            ):
+            _message_path(source.message_id)
+            address = await self.mailbox.address()
+            if address.strip().casefold() != (source.mailbox or "").strip().casefold():
                 raise ValueError("mailbox_mismatch")
-            message = await self.request(
-                "gmail", "GET", f"messages/{source.message_id}", params={"format": "raw"}
-            )
+            message = await self.mailbox.message(source.message_id)
             if message["id"] != source.message_id:
                 raise ValueError("message_mismatch")
             if int(message["internalDate"]) < int(config.reconciliation_start.timestamp() * 1000):
                 raise ValueError("source_before_activation")
-            if str(profile["emailAddress"]).strip().casefold() != config.gmail_mailbox.casefold():
+            if address.strip().casefold() != config.gmail_mailbox.casefold():
                 raise ValueError("configured_mailbox_mismatch")
             decoded = decode_email(str(message["raw"]))
             # Retain a reconstructed MIME without any attachment payloads.
@@ -197,23 +278,14 @@ class HttpIntakePorts:
 
     async def _require_mailbox(self, config: IntakeConfig, error: type[Exception]) -> None:
         """The Gmail token must still belong to the configured mailbox."""
-        profile = await self.request("gmail", "GET", "profile")
-        if str(profile["emailAddress"]).casefold() != config.gmail_mailbox.casefold():
+        if (await self.mailbox.address()).casefold() != config.gmail_mailbox.casefold():
             raise error("configured_mailbox_mismatch")
 
     async def scan(
         self, config: IntakeConfig, start: datetime, end: datetime, cursor: str | None
     ) -> tuple[list[str], str | None]:
         await self._require_mailbox(config, ValueError)
-        params = {
-            "q": f"in:anywhere after:{int(start.timestamp()) - 1} before:{int(end.timestamp())}",
-            "includeSpamTrash": "true",
-            "maxResults": "100",
-        }
-        if cursor:
-            params["pageToken"] = cursor
-        page = await self.request("gmail", "GET", "messages", params=params)
-        return [str(item["id"]) for item in page.get("messages", [])], page.get("nextPageToken")
+        return await self.mailbox.ids(start, end, cursor)
 
     async def _crm_check(self, config: IntakeConfig) -> None:
         portal = await self.request("hubspot", "GET", "account-info/v3/details")
@@ -386,17 +458,11 @@ class HttpIntakePorts:
                 return None
             raise ReviewRequired("dossier_history_review")
         if step == "archive":
+            _message_path(p["message"])
             await self._require_mailbox(config, ReviewRequired)
-            message = await self.request(
-                "gmail",
-                "GET",
-                f"messages/{p['message']}",
-                params={"format": "minimal"},
-                missing=True,
-            )
-            if message is None:  # deleted: nothing is left to mark read or archive
+            labels = await self.mailbox.labels(p["message"])
+            if labels is None:  # deleted: nothing is left to mark read or archive
                 return p["message"]
-            labels = set(message.get("labelIds", []))
             return p["message"] if not labels & {"INBOX", "UNREAD"} else None
         await self._crm_check(config)
         if step.startswith("association:"):
@@ -599,14 +665,10 @@ class HttpIntakePorts:
             )
             return str(response["id"])
         if step == "archive":
+            _message_path(p["message"])
             await self._require_mailbox(config, ReviewRequired)
             # Read and archived: the mail leaves the inbox decided.
-            await self.request(
-                "gmail",
-                "POST",
-                f"messages/{p['message']}/modify",
-                {"removeLabelIds": ["INBOX", "UNREAD"]},
-            )
+            await self.mailbox.archive(p["message"])
             return p["message"]
         await self._crm_check(config)
         if step.startswith("association:"):

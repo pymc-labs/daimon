@@ -7,19 +7,57 @@ refreshing the operator's authorized-user credential (when the email matches
 tenant service account. Written by
 the admin CLI (`daimon agents bind-google`); read by the GWS token
 broker provider.
+
+No agent acts as a mailbox lead intake reads: binding one is refused, and a binding saved
+before lead intake read it mints nothing (`lead_intake_mailbox_refusal`).
 """
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
+from typing import Any, cast
 
-from daimon.core._models import AgentGoogleBinding
+from daimon.core._models import AgentGoogleBinding, LeadIntakeConfig
 from daimon.core.errors import StoreError
 from daimon.core.stores.domain import AgentGoogleBindingRow
-from sqlalchemy import func
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+
+LEAD_INTAKE_MAILBOX = (
+    "lead intake reads that mailbox, so no agent may act as it: bind the agent to "
+    "another Google address"
+)
+LEAD_INTAKE_UNREADABLE = (
+    "lead intake's mailboxes could not be read, so no Google identity is bound or used "
+    "until its setting is fixed"
+)
+
+
+def _addresses(config: dict[str, Any]) -> set[str] | None:
+    mailbox, recipients = config.get("gmail_mailbox"), config.get("recipients", [])
+    if not isinstance(mailbox, str) or not isinstance(recipients, list):
+        return None
+    listed = cast(list[object], recipients)
+    if not all(isinstance(address, str) for address in listed):
+        return None
+    return {str(address).strip().casefold() for address in [mailbox, *listed]}
+
+
+async def lead_intake_mailbox_refusal(session: AsyncSession, email: str) -> str | None:
+    """Why `email` may not be an agent's Google identity, or None when it may.
+
+    Every workspace's lead intake counts: its mailbox and the addresses it reads mail to.
+    A setting that cannot be read refuses every address rather than guess.
+    """
+    reserved: set[str] = set()
+    for config in await session.scalars(select(LeadIntakeConfig.config)):
+        addresses = _addresses(config)
+        if addresses is None:
+            return LEAD_INTAKE_UNREADABLE
+        reserved |= addresses
+    return LEAD_INTAKE_MAILBOX if email.strip().casefold() in reserved else None
 
 
 async def get_agent_google_binding(
@@ -49,6 +87,9 @@ async def upsert_agent_google_binding(
     """
     if len(scopes) == 0:
         raise StoreError("scopes must not be empty")
+    refusal = await lead_intake_mailbox_refusal(session, email)
+    if refusal is not None:
+        raise StoreError(refusal)
 
     stmt = (
         pg_insert(AgentGoogleBinding)
