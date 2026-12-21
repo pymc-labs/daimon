@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
+import structlog
 from cryptography.fernet import MultiFernet
 from daimon.core._models import (
     LeadIntakeConfig,
@@ -1110,35 +1111,44 @@ def _effect_state(row: LeadIntakeEffect) -> LeadEffectState:
 
 
 @asynccontextmanager
-async def _grant(
+async def bind_routine_execution(
     sessions: async_sessionmaker[AsyncSession],
     tenant_id: UUID,
+    routine_id: UUID,
+    execution_id: UUID,
+    *,
     lifetime_s: float,
-    routine_revision: str | None = None,
-    **holder: UUID,
-) -> AsyncIterator[UUID]:
-    """A grant row for `holder` (a routine or a workflow run) while the block runs."""
-    identity = uuid4()
+    revision: str | None = None,
+) -> AsyncIterator[None]:
+    """Issue a known grant and bind it to the turn. Its caller owns retirement."""
     async with sessions() as session, session.begin():
         session.add(
             LeadIntakeExecution(
                 tenant_id=tenant_id,
-                id=identity,
+                id=execution_id,
+                routine_id=routine_id,
                 expires_at=datetime.now(UTC) + timedelta(seconds=lifetime_s),
-                routine_revision=routine_revision,
-                **holder,
+                routine_revision=revision,
             )
         )
+    token = current_intake_execution.set((routine_id, execution_id))
     try:
-        yield identity
+        yield
     finally:
-        async with sessions() as session, session.begin():
-            await session.execute(
-                delete(LeadIntakeExecution).where(
-                    LeadIntakeExecution.tenant_id == tenant_id,
-                    LeadIntakeExecution.id == identity,
-                )
-            )
+        current_intake_execution.reset(token)
+
+
+async def retire_routine_execution(
+    session: AsyncSession, tenant_id: UUID, routine_id: UUID, execution_id: UUID
+) -> None:
+    """Retire only this fire's grant in the caller's transaction."""
+    await session.execute(
+        delete(LeadIntakeExecution).where(
+            LeadIntakeExecution.tenant_id == tenant_id,
+            LeadIntakeExecution.routine_id == routine_id,
+            LeadIntakeExecution.id == execution_id,
+        )
+    )
 
 
 @asynccontextmanager
@@ -1150,21 +1160,33 @@ async def routine_execution(
     lifetime_s: float,
     revision: str | None = None,
 ) -> AsyncIterator[None]:
-    """A live grant ends with the scheduler fire, including cancellation.
-
-    Every fire holds one: lead intake tools and `report_routine_problem` check it
-    (`execution_is_active`). `lifetime_s` is the fire's own outer bound, so a grant
-    a dead process left behind expires no later than its fire would have been stopped.
-    `revision` is the routine's revision as the fire claimed it (`fire_revision`).
-    """
-    async with _grant(
-        sessions, tenant_id, lifetime_s, routine_revision=revision, routine_id=routine_id
-    ) as identity:
-        token = current_intake_execution.set((routine_id, identity))
-        try:
+    """A standalone routine grant. Dispatched fires retire it with their outcome."""
+    identity = uuid4()
+    completed = False
+    try:
+        async with bind_routine_execution(
+            sessions,
+            tenant_id,
+            routine_id,
+            identity,
+            lifetime_s=lifetime_s,
+            revision=revision,
+        ):
             yield
-        finally:
-            current_intake_execution.reset(token)
+        completed = True
+    finally:
+        try:
+            async with sessions() as session, session.begin():
+                await retire_routine_execution(session, tenant_id, routine_id, identity)
+        except Exception as error:
+            if completed:
+                raise
+            structlog.get_logger(__name__).warning(
+                "scheduler.standalone_grant_cleanup_failed",
+                tenant_id=str(tenant_id),
+                routine_id=str(routine_id),
+                error_class=type(error).__name__,
+            )
 
 
 @asynccontextmanager

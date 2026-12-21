@@ -10,7 +10,7 @@ import asyncio
 import functools
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import structlog
@@ -98,6 +98,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
+type UnconfirmedWrite = Literal["failure", TerminationReason.INTERRUPTED] | None
+
 
 @dataclass(frozen=True)
 class Dispatch:
@@ -116,15 +118,15 @@ async def fire(
     dispatch: Dispatch,
     *,
     intake_bound: bool,
-    settle: Callable[[FireStatus], Awaitable[None]] | None = None,
+    settle: Callable[[FireStatus, UnconfirmedWrite], Awaitable[None]] | None = None,
 ) -> FireStatus:
     """Run `turn` under the feature gates, the execution grant and the dispatch bound.
 
     It reads the `routines` feature first; `intake_bound` (bound as lead intake) reads
-    `lead_intake` too. A failure is recorded through `store`; `settle` runs
-    last, with the status, even when the fire is cancelled. A cancel before the turn
-    bound a session ends `unstarted`, whose slot goes back; after, it is an `INTERRUPTED`
-    failure and never runs again.
+    `lead_intake` too. A failure is recorded through `store`. Settlement runs
+    last with the status and the kind of write that needs recovery.
+    A cancel before the turn bound a session ends `unstarted`, whose slot goes
+    back. Once bound, shutdown preserves any saved outcome and never resends input.
     """
     sm = dispatch.sm
     timeout_s = dispatch.timeout_s
@@ -136,6 +138,17 @@ async def fire(
     started = loop.time()
     outcome: FireStatus = "ok"
     skip_reason: str | None = None
+    unconfirmed: UnconfirmedWrite = None
+
+    async def record(
+        msg: str, why: TerminationReason | None, *, error_class: str | None = None
+    ) -> UnconfirmedWrite:
+        recorded = await record_fire_error(sm, subject, store, msg, why, error_class=error_class)
+        # An unreadable gate returns its slot instead of settling a failed occurrence.
+        if recorded is False and not unreadable:
+            return "failure"
+        return None
+
     try:
         async with dispatch.semaphore:
             try:
@@ -153,7 +166,7 @@ async def fire(
                     unreadable = routines is None
                     reason = "feature_read_failed" if unreadable else "routines_turned_off"
                     outcome, skip_reason = "skipped", reason
-                    await record_fire_error(sm, subject, store, reason, None)
+                    unconfirmed = await record(reason, None)
                     return "unreadable" if unreadable else outcome
                 if intake_bound:
                     intake = await place_feature_or_none(sm, None, place, "lead_intake")
@@ -161,7 +174,7 @@ async def fire(
                         unreadable = intake is None
                         reason = "feature_read_failed" if unreadable else "lead_intake_turned_off"
                         outcome, skip_reason = "skipped", reason
-                        await record_fire_error(sm, subject, store, reason, None)
+                        unconfirmed = await record(reason, None)
                         return "unreadable" if unreadable else outcome
                 with observation.activate():
                     async with store.execution(timeout_s):
@@ -173,16 +186,13 @@ async def fire(
                 # sibling tasks continue and the result is still recorded.
                 dispatch.capture(err)
                 timeout = f"timeout: exceeded {timeout_s}s"
-                await record_fire_error(sm, subject, store, timeout, TerminationReason.CEILING)
+                unconfirmed = await record(timeout, TerminationReason.CEILING)
             except Exception as err:
                 outcome = "failed"
                 reason = termination_reason(err)
                 observation.finish(error=err, reason=reason)
                 dispatch.capture(err)
-                await record_fire_error(
-                    sm,
-                    subject,
-                    store,
+                unconfirmed = await record(
                     "execution_failed"
                     if subject.destination_kind == "dm"
                     else f"{type(err).__name__}: {err}"[:500],
@@ -208,9 +218,12 @@ async def fire(
             # Its agent may have acted, so it never runs again: a failure its owner hears of,
             # and its room does not (`routine_delivery.NO_ROOM_NOTICE`).
             outcome = "failed"
-            await record_fire_error(
+            unconfirmed = TerminationReason.INTERRUPTED
+            recorded = await record_fire_error(
                 sm, subject, store, INTERRUPTED_ERROR, TerminationReason.INTERRUPTED
             )
+            if recorded is not False:
+                unconfirmed = None
         raise
     finally:
         observation.finish(reason=TerminationReason.UNKNOWN, fallback=True)
@@ -224,7 +237,7 @@ async def fire(
             duration_ms=int((loop.time() - started) * 1000),
         )
         if settle is not None:
-            await settle("unreadable" if unreadable else outcome)
+            await settle("unreadable" if unreadable else outcome, unconfirmed)
     return outcome
 
 

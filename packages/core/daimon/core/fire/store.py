@@ -45,12 +45,12 @@ class FireGuardStore(Protocol):
 
     async def fail(
         self, session: AsyncSession, *, error: str, reason: TerminationReason | None
-    ) -> bool:
-        """Record a failed or skipped fire on `session`; returns whether its channel is told."""
+    ) -> bool | None:
+        """Return whether the room was told, or None if an existing outcome won."""
         ...
 
-    def tell_owner(self, reason: str | None, *, channel_told: bool) -> None:
-        """Tell the owner of a failed fire, once per failing streak."""
+    def tell_owner(self, reason: str | None, *, channel_told: bool | None) -> None:
+        """Offer a notice for a recorded failure. A rejected write tells nobody."""
         ...
 
 

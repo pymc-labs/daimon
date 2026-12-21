@@ -1,23 +1,28 @@
 """Persistent dispatch must keep ticking while routines run, without duplicate fires."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from types import SimpleNamespace
 
 import pytest
 from daimon.core import scheduler
+from daimon.core.fire import run as fire_run
 from daimon.core.scheduler import (
     RoutineDispatcher,
     _record_fire_error,
     drain_owner_notices,
     run_one_tick,
 )
+from daimon.core.stores import routines as routine_store
 from daimon.core.stores.domain import CatchUpPolicy, RoutineRow, TenantRow
 from daimon.core.stores.routines import get_routine, update_routine
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn.outcomes import current_outcome
 from daimon.core.turn.termination import TerminationReason
 from daimon.testing.builders import new_routine
+from daimon.testing.coordination import wait_parked
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.testing.drivers.anthropic.ma import MARouter
@@ -227,6 +232,37 @@ async def test_a_give_back_with_no_answer_is_a_cut_run_only_if_it_did_not_happen
     routine = await seed(db_session, due=NOW - timedelta(minutes=1))
     dispatcher = RoutineDispatcher(1, clock=lambda: NOW)
     waiting, written = asyncio.Event(), asyncio.Event()
+    timers = []
+    deadlines = []
+    finish = NOW + timedelta(seconds=7)
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            assert tz is UTC
+            return finish
+
+    @asynccontextmanager
+    async def deadline(delay):
+        deadlines.append(delay)
+        async with asyncio.timeout(None) as timer:
+            timers.append(timer)
+            yield timer
+
+    monkeypatch.setattr(routine_store, "datetime", FixedDateTime)
+    notice_tasks = []
+
+    def create_task(coro, **kwargs):
+        task = asyncio.create_task(coro, **kwargs)
+        if kwargs.get("name") == "routine.owner_notice":
+            notice_tasks.append(task)
+        return task
+
+    monkeypatch.setattr(
+        scheduler,
+        "asyncio",
+        SimpleNamespace(**(vars(asyncio) | {"timeout": deadline, "create_task": create_task})),
+    )
     told: list[str] = []
     give_back = scheduler.release_claimed_slot
     lost = OperationalError("UPDATE routines", {}, Exception("connection lost"))
@@ -247,14 +283,15 @@ async def test_a_give_back_with_no_answer_is_a_cut_run_only_if_it_did_not_happen
             raise lost
         await give_back(session, row)
         written.set()
-        await asyncio.Event().wait()  # no answer within the limit: rolled back
-        return True
+        timers[-1].reschedule(asyncio.get_running_loop().time() - 1)
+        await asyncio.Event().wait()
+        raise AssertionError("controlled expiry did not interrupt the release")
 
     async def no_database(_session: AsyncSession, _row: RoutineRow) -> bool:
         raise lost
 
     monkeypatch.setattr(scheduler, "release_claimed_slot", release)
-    monkeypatch.setattr(scheduler, "SLOT_RELEASE_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(scheduler, "release_unstarted_slot", release, raising=False)
     if fault == "database_gone":
         monkeypatch.setattr(scheduler, "record_cut_unless_given_back", no_database)
     await _run_one_tick(
@@ -265,10 +302,15 @@ async def test_a_give_back_with_no_answer_is_a_cut_run_only_if_it_did_not_happen
         dispatcher=dispatcher,
         notify_owner=notify,
     )
-    await asyncio.wait_for(waiting.wait(), timeout=10)
-    with capture_logs() as logs:
+    task = dispatcher._tasks[routine.id]
+    try:
+        await wait_parked(waiting, task, "unstarted fire")
+        with capture_logs() as logs:
+            await dispatcher.close()
+        await asyncio.gather(*notice_tasks)
+    finally:
         await dispatcher.close()
-    await drain_owner_notices(timeout_s=5)
+        await drain_owner_notices(timeout_s=0)
 
     async with db_session_factory() as session:
         row = await get_routine(session, routine.id, tenant_id=routine.tenant_id)
@@ -284,6 +326,17 @@ async def test_a_give_back_with_no_answer_is_a_cut_run_only_if_it_did_not_happen
     assert "release_claimed_slot failed" in events
     assert ("routine.fire_failed" in events) == (fault == "rolled_back"), "an issue iff recorded"
     assert ("record_cut_unless_given_back failed" in events) == (fault == "database_gone")
+    assert deadlines == [1, scheduler.SLOT_RELEASE_TIMEOUT_S, scheduler.CUT_RECORD_TIMEOUT_S]
+    assert task.cancelled()
+    if fault == "rolled_back":
+        assert timers[1].expired()
+        assert row.last_finished_at == finish
+        assert row.last_finished_claim_at == NOW
+        assert row.last_result_tail is None
+    else:
+        assert row.last_finished_at is None
+        assert row.last_finished_claim_at is None
+    assert "scheduler.interrupted_completion_unconfirmed" not in events
 
 
 async def test_slots_due_between_ticks_are_skipped_when_fire_completes(
@@ -428,6 +481,7 @@ async def test_dispatch_timeout_through_headless_records_ceiling(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     turn_io_used: TurnIOSpy,
+    monkeypatch: pytest.MonkeyPatch,
     stalls_in: str,
 ) -> None:
     """A fire that outlives the dispatch timeout is recorded as a ceiling breach,
@@ -444,6 +498,20 @@ async def test_dispatch_timeout_through_headless_records_ceiling(
     account = await make_account(db_session, tenant=tenant)
     routine = await seed(db_session, due=NOW - timedelta(minutes=1), tenant=tenant)
     started = asyncio.Event()
+    timers = []
+    requested = []
+
+    async def controlled_wait_for(awaitable, timeout):
+        requested.append(timeout)
+        async with asyncio.timeout(None) as timer:
+            timers.append(timer)
+            return await awaitable
+
+    monkeypatch.setattr(
+        fire_run,
+        "asyncio",
+        SimpleNamespace(**(vars(asyncio) | {"wait_for": controlled_wait_for})),
+    )
     router = MARouter()
     router.add(
         "GET",
@@ -477,6 +545,7 @@ async def test_dispatch_timeout_through_headless_records_ceiling(
         )
         if stalled_leg:
             started.set()
+            timers[-1].reschedule(asyncio.get_running_loop().time() - 1)
             await asyncio.Event().wait()
             raise AssertionError("unreachable")
         return router.dispatch(request)
@@ -502,11 +571,15 @@ async def test_dispatch_timeout_through_headless_records_ceiling(
             sm=db_session_factory,
             fire=fire,
             max_concurrent_fires=1,
-            dispatch_timeout_s=0.1,
+            dispatch_timeout_s=60,
         )
-        await dispatcher.drain()
-        await dispatcher.close()
+        try:
+            await dispatcher.drain()
+        finally:
+            await dispatcher.close()
     assert started.is_set()
+    assert requested == [60]
+    assert len(timers) == 1 and timers[0].expired()
     await drain_outcomes()
     async with db_session_factory() as session:
         rows = await list_for_tenant(session, routine.tenant_id)

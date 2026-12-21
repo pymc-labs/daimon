@@ -1,92 +1,120 @@
 # Routine scheduler model
 
-Set `TLA2TOOLS_JAR` to a local TLC 2.19+ `tla2tools.jar` path, then run from
-the repository root. This uses `java` from `PATH` and writes TLC state files
-under the temporary directory:
+The model follows a routine across two occurrences. Two scheduler processes contend for one
+advisory lock. A claim advances the schedule. A dispatch counts once even if its finish is lost.
+
+A dispatched fire holds an execution grant. A committed ordinary result, interruption,
+recovery, slot return or fallback retires the grant in the same transaction. An acknowledged
+write and a committed write whose answer was lost have the same durable effect.
+
+An unfinished claim can receive its completion after an edit or pause. Its old content,
+error and notices remain subject to their own checks. A returned occurrence or a different
+claim cannot receive that completion.
+
+Before dispatch, an admission failure can finish the claim. Shutdown attempts to return
+an unstarted occurrence. A successful return keeps it runnable. If an edit or pause
+prevents the return, the same transaction records completion and preserves the edit.
+
+An ordinary failure can lose its write or just its commit acknowledgement. Recovery finishes
+the same open claim without rewriting its content or offering another notice. It checks the
+captured configuration and claim before advancing elapsed slots. A configuration lookup
+failure before dispatch uses the same completion guard without advancing the schedule.
+
+The focused ordinary model starts after a claim. It covers admission with a grant, feature
+gates without a grant, a dispatched failure and a failed batch configuration check. It lets
+one competitor act before the first write or between that write and settlement. It checks
+both missing and partial finish markers, a lost commit answer, settlement rollback and
+cancellation while joining settlement. Feature-read slot returns remain a separate path.
+
+An ordinary result survives a later cancellation. The dispatcher joins bounded settlement,
+including when another shutdown arrives during the grant deletion or schedule update.
+A committing settlement advances eligible elapsed occurrences. Recovery and rejected
+interruption writes also check the captured claim before advancing. An unavailable database
+or process death can prevent settlement.
+
+A failed settlement can leave an execution grant live. A separate deletion can retire it
+without writing a completion or changing the routine. If that deletion also fails, the grant
+can survive until expiry. Process death can leave a missing completion or a live grant.
+
+The focused model permits one competing change, including an edit, erasure, owner change,
+claim replacement, slot return or completion. It also checks the unstarted path. Both committed
+fallback successors must be enabled after an unsuccessful return. Only an acknowledged
+matching fallback offers a notice.
+
+The model treats each transaction as atomic. It abstracts the execution identity to one grant
+per modeled occurrence. It excludes SQL isolation, driver cancellation, expiry timing, actual
+tool calls, notice delivery, multiple simultaneous competitors and outbox leases.
+
+Every in-flight skip excludes a returned occurrence. Confirmed settlement otherwise retains
+its existing ownership assumptions. The focused return model separates the dispatcher's
+active snapshot from the tick's locking read. It explores a recorded or missing failure,
+first-attempt success, rollback, lost acknowledgement, one retry and a later eligible claim.
+It also requires genuine elapsed slots to advance. The inactive tick in this exploration
+represents an occurrence eligible under the catch-up policy. Expiry is covered by database
+tests.
+
+Progress assumes fair scheduling and recurring opportunities to repair a NULL schedule.
+It establishes no real-time bound.
+
+## Source
+
+- [Claim and schedule storage](../../packages/core/daimon/core/stores/routines.py)
+- [Dispatch and settlement](../../packages/core/daimon/core/scheduler.py)
+- [Turn guard](../../packages/core/daimon/core/fire/run.py)
+- [Failure recording](../../packages/core/daimon/core/fire/failure.py)
+- [Execution grants](../../packages/core/daimon/core/stores/lead_intake.py)
+- [Scheduler recovery tests](../../packages/adapters/scheduler/tests/test_recovery_matrix.py)
+- [Routine tool tests](../../packages/adapters/mcp/tests/tools/test_routine_run.py)
+
+## TLC results
+
+Use the verified TLA+ tools release in the [formal instructions](../README.md).
 
 ```sh
-set -eu
-: "${TLA2TOOLS_JAR:?Set TLA2TOOLS_JAR to the path of tla2tools.jar}"
-TLC_META_DIR="${TMPDIR:-/tmp}/daimon-scheduler-tlc"
-mkdir -p "$TLC_META_DIR/safety" "$TLC_META_DIR/progress"
-java -jar "$TLA2TOOLS_JAR" -metadir "$TLC_META_DIR/safety" -config formal/scheduler/RoutineScheduler.cfg formal/scheduler/RoutineScheduler.tla
-java -jar "$TLA2TOOLS_JAR" -metadir "$TLC_META_DIR/progress" -config formal/scheduler/RoutineSchedulerProgress.cfg formal/scheduler/RoutineScheduler.tla
+FORMAL_CHECK_FILTER=scheduler/ TLC_JOBS=1 bash formal/check.sh
 ```
 
-The finite model checks one routine, two scheduler processes contending for one
-session-scoped advisory lock, and two consecutive recurrence slots. `Acquire`
-and `Release` abstract `_acquire_advisory_lock` and the `finally` unlock in
-`packages/adapters/scheduler/daimon/adapters/scheduler/main.py` (lock acquisition
-around lines 419–425; release around 496–504). A process can claim only while it
-owns the lock.
+| Configuration | Expected verdict | Distinct states |
+| --- | --- | ---: |
+| RoutineScheduler | clean | 11972 |
+| RoutineSchedulerProgress | clean | 11972 |
+| InterruptedRecovery | clean | 18465 |
+| InterruptedBefore | MissingCompletionRecovered | 1392 |
+| InterruptedOverwrite | NoDuplicateCompletion | 1392 |
+| InterruptedSkip | WinningSchedulePreserved | 2150 |
+| InterruptedFirstGrant | FirstCommitRetiresGrant | 152 |
+| InterruptedRecoveryGrant | SettlementRetiresGrant | 2248 |
+| InterruptedNormalGrant | NormalCommitRetiresGrant | 31 |
+| InterruptedLateOverwrite | LateCancellationPreservesResult | 110 |
+| InterruptedLateSkip | ElapsedScheduleAdvanced | 961 |
+| InterruptedCleanupGrant | CleanupRetiresGrant | 5082 |
+| InterruptedNormalAdvance | NormalAdvance | 219 |
+| InterruptedUnstarted | UnstartedCompletion | 864 |
+| OrdinaryRecovery | clean | 4770 |
+| OrdinaryBefore | FailureCompleted | 4 |
+| OrdinarySkip | FailureSchedule | 4 |
+| OrdinaryOverwrite | NoDuplicateCompletion | 3 |
+| ReturnedRecovery | clean | 98 |
+| ReturnedBefore | ReturnPreserved | 5 |
+| ConfirmedReturnBefore | WinningSchedulePreserved | 6 |
 
-`Claim` abstracts `claim_due_fireable` in
-`packages/core/daimon/core/stores/routines.py` (328–388) and its caller in
-`packages/core/daimon/core/scheduler.py` (65–75). SQL `FOR UPDATE SKIP LOCKED`,
-the null-out/`last_fired_at` update, and per-row recomputation are one transaction;
-the model treats their committed effect as one step. `recomputeOk = FALSE` models
-the caught per-row recomputation error leaving `next_fire_at` NULL. `RecoverNull`
-abstracts `advance_stale` (391–426) on a later tick.
+The named invariants are the expected first violations in deliberately unsafe configurations.
 
-`DispatchSuccess`, `DispatchError`, and `DispatchErrorRecordLost` abstract the
-guarded fire and result write in `packages/core/daimon/core/scheduler.py`
-(107–123). Failure is a terminal attempt for the claimed occurrence; there is no
-immediate retry in this code path. A later cron occurrence is modeled by
-`NextOccurrence`. The two error actions cover recorded dispatch failure and the
-swallowed failure to persist the error result. `ProcessDiesAfterClaim` abstracts
-the scheduler process exiting after the claim transaction commits but before
-the fire starts. PostgreSQL releases the process's session-scoped advisory lock;
-the already-advanced `next_fire_at` means the next scheduler does not reclaim
-that occurrence.
+## Counterexamples to retain
 
-## Bounds and assumptions
-
-- One routine and two schedulers are enough to expose same-row competing claims;
-  independent rows, batch limits, ordering, caps, and semaphore capacity are
-  abstracted away.
-- Two recurrence slots allow checking that a later retry is a distinct
-  occurrence. Cron arithmetic and wall-clock passage are abstracted as
-  `NextOccurrence`.
-- Claim and result operations are modeled at transaction/await boundaries. SQL
-  isolation, database crashes, network ambiguity after a commit, and process
-  death outside the modeled window are abstracted; there is no lease in the
-  current implementation. The model includes process death in the specific
-  window after claim commit and before dispatch. It confirms that this
-  occurrence is skipped while the next occurrence remains schedulable. This
-  matches the documented no-catch-up behavior: each slot is attempted at most
-  once, and a missed slot is not queued. Retrying that slot after an ambiguous
-  later crash could repeat an external Managed Agents turn and its billable
-  work, so adding recovery would require durable attempt state and an explicit
-  idempotency or delivery policy. The current schema has no such state. This
-  at-most-once choice can lose an occurrence if the process dies after claim
-  commit and before the turn begins; it does not guarantee that every scheduled
-  slot is attempted.
-- Safety checking uses no fairness assumptions. TLC checks the declared state
-  invariants over all reachable states in the finite model.
-
-The progress configuration assumes weak fairness for acquire, release, claim,
-dispatch, and the next recurrence. `PendingEventuallyCompletes` checks that a
-pending occurrence eventually reaches the model's terminal state, either by
-completion or by the modeled process death; `FirstOccurrenceAdvances` checks
-that the first occurrence advances to the next. This does not guarantee
-upstream calls or database operations complete in the real system.
-
-## Local TLC evidence
-
-Checked on 2026-09-24 with TLC 2.19 and the local Java 21 runtime. Exact local
-commands:
-
-```sh
-/tmp/daimon-tla-tools/jdk-21.0.12.1+1-jre/bin/java -jar /tmp/daimon-tla-tools/tla2tools.jar -metadir /tmp/daimon-tla-tools/scheduler-states -config formal/scheduler/RoutineScheduler.cfg formal/scheduler/RoutineScheduler.tla
-/tmp/daimon-tla-tools/jdk-21.0.12.1+1-jre/bin/java -jar /tmp/daimon-tla-tools/tla2tools.jar -metadir /tmp/daimon-tla-tools/scheduler-progress-states -config formal/scheduler/RoutineSchedulerProgress.cfg formal/scheduler/RoutineScheduler.tla
-```
-
-Both runs completed with no error: 257 states generated, 110 distinct states,
-depth 9. The safety run checked the invariants; the progress run also checked
-both temporal properties. The local paths above are evidence of that run, not
-requirements for using the portable command.
-
-The checked safety properties are: one dispatch attempt per occurrence, only a
-claimed occurrence can finish, consistent terminal results, and claim ownership
-by the lock holder. This is a bounded abstraction of the implementation, not a
-proof of Python, SQLAlchemy, PostgreSQL, or external turn execution.
+- Missing recovery leaves an interrupted claim unfinished after a successful settlement.
+- An unconfirmed admission failure can leave an edited claim unfinished after settlement.
+- An unfenced ordinary settlement can consume a returned occurrence.
+- An active snapshot taken before a successful retry can consume the returned occurrence.
+- A confirmed settlement can skip a returned occurrence even without requesting recovery.
+- Ignoring the finish markers can finish an ordinary failure twice after a lost commit answer.
+- Removing the completion guards lets recovery overwrite a committed first write.
+- Removing the recovery schedule fence consumes an elapsed slot under a changed owner.
+- Omitting retirement from a first write, recovery or ordinary result leaves its grant live.
+- A late cancellation without the completion guard replaces a committed success.
+- Suppressing settlement after a preserved success leaves an elapsed slot due.
+- After both completion writes fail, a successful grant-only transaction that omits its
+  deletion leaves a live grant.
+- Cancelling ordinary settlement without joining its writer leaves an elapsed occurrence due
+  despite a committed result and an available database.
+- Treating a refused return as a successful return leaves an edited claim unfinished.

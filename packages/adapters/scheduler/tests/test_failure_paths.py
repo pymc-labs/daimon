@@ -29,6 +29,7 @@ from .test_main import _make_test_settings  # pyright: ignore[reportPrivateUsage
         "dm_files_error",
         "heal_then_fail",
         "heal_edit_then_fail",
+        "pause_timeout",
         "heal_refused",
         "dm_fail",
         "dm_busy",
@@ -46,6 +47,9 @@ async def test_routine_failure_paths_preserve_the_finished_reply_or_error(
     from daimon.core.membership import CachedMembershipResolver, Membership
     from daimon.core.routine_delivery import DeliveryOutcome, poll_deliveries_once
     from daimon.core.stores.direct_messages import set_dm_enabled
+    from daimon.core.stores.routines import pause_routine, reword_blocked_by
+    from sqlalchemy import text
+    from structlog.testing import capture_logs
 
     now = datetime.now(UTC)
     private = case.startswith("dm_")
@@ -76,6 +80,12 @@ async def test_routine_failure_paths_preserve_the_finished_reply_or_error(
         return Membership(is_member=True)
 
     async def turn(**kwargs: Any) -> str:
+        if case == "pause_timeout":
+            kwargs["on_session"]("ses_paused")
+            async with db_session_factory.begin() as session:
+                paused = await pause_routine(session, row.id, tenant_id=row.tenant_id)
+                assert paused is not None and not paused.enabled
+            raise TimeoutError("controlled dispatch timeout")
         if case == "heal_edit_then_fail":
             async with db_session_factory.begin() as session:
                 await update_routine(
@@ -109,6 +119,8 @@ async def test_routine_failure_paths_preserve_the_finished_reply_or_error(
             membership_resolver=CachedMembershipResolver(member),
         )
         with (
+            capture_logs() as logs,
+            unittest.mock.patch("daimon.core.fire.failure.report_ops_event") as report,
             unittest.mock.patch(
                 "daimon.adapters.scheduler.main.resolve_agent",
                 return_value="healed_agent" if case.startswith("heal_") else "old_agent",
@@ -164,10 +176,45 @@ async def test_routine_failure_paths_preserve_the_finished_reply_or_error(
         assert saved.last_error == "routine_changed"
         assert saved.last_finished_at is not None
         assert saved.last_finished_claim_at == saved.last_fired_at
-    elif case == "heal_edit_then_fail":
-        assert saved.trigger_message == "new configuration"
+    elif case in ("heal_edit_then_fail", "pause_timeout"):
+        assert saved.last_finished_at is not None
+        assert saved.last_finished_claim_at == saved.last_fired_at == now
         assert saved.last_error is None
         assert saved.delivery_status is None
+        assert saved.delivery_payload is None
+        assert reword_blocked_by(saved) is None
+        if case == "heal_edit_then_fail":
+            assert saved.trigger_message == "new configuration"
+            assert saved.agent_id == "healed_agent"
+            assert saved.enabled
+        else:
+            assert saved.trigger_message == "summary"
+            assert not saved.enabled
+            assert saved.next_fire_at is None
+        async with db_session_factory() as session:
+            grants = await session.scalar(
+                text(
+                    "SELECT count(*) FROM lead_intake_executions "
+                    "WHERE tenant_id=:tenant AND routine_id=:routine"
+                ),
+                {"tenant": row.tenant_id, "routine": row.id},
+            )
+        assert grants == 0
+        failures = [
+            entry
+            for entry in logs
+            if entry["event"] == "routine.fire_failed" and entry.get("routine_id") == str(row.id)
+        ]
+        expected = "ceiling" if case == "pause_timeout" else "upstream"
+        assert [entry["reason"] for entry in failures] == [expected]
+        issues = [
+            call.args[1]
+            for call in report.call_args_list
+            if call.args[1].code == "routine.fire_failed" and call.args[1].routine_id == row.id
+        ]
+        assert [issue.reason for issue in issues] == [
+            "ceiling" if case == "pause_timeout" else "TurnError"
+        ]
     elif case == "heal_then_fail":
         assert saved.agent_id == "healed_agent"
         assert saved.last_error == "TurnError: upstream: provider failed"
