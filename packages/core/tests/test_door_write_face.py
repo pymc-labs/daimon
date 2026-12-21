@@ -16,10 +16,10 @@ from daimon.core.stores.domain import ProofDeclaration, WriteProofStatus
 if TYPE_CHECKING:
     from daimon.core.door_write_face import Card, Facts, Refusal, Review
 
-_ACCOUNT = "alex@example.org"
+_ACCOUNT = "owner@example.org"
 _CALENDAR = "team@example.org"
-_ANA = "ana@example.org"
-_JO = "jo@outside.example.org"
+_MEMBER = "member@example.org"
+_VISITOR = "visitor@outside.example.org"
 _EXPIRY = 1799373600
 _SETTLED = 1799373420
 _INVITE: dict[str, object] = {
@@ -27,7 +27,7 @@ _INVITE: dict[str, object] = {
     "event": "Draft review",
     "start": 1799375400,
     "minutes": 30,
-    "guests": [_ANA, _JO],
+    "guests": [_MEMBER, _VISITOR],
     "updates": "all",
 }
 _LOG: dict[str, object] = {
@@ -136,7 +136,7 @@ def _case(
         expires_at=_EXPIRY,
         finished_at=_SETTLED if status in ("done", "failed", "unconfirmed") else None,
         notifications=notifications,
-        insiders=(_ANA,) if _ANA in notifications else (),
+        insiders=(_MEMBER,) if _MEMBER in notifications else (),
     )
     return Case(args, declaration, (review,), facts)
 
@@ -145,11 +145,11 @@ def _case(
 def test_invitation(status: WriteProofStatus) -> None:
     from daimon.core.door_write_face import Button, Card, Group, Line, Notice
 
-    case = _case("invite", _INVITE, status=status, notifications=(_ANA, _JO))
+    case = _case("invite", _INVITE, status=status, notifications=(_MEMBER, _VISITOR))
     event = Line("Event", "Draft review")
     start = Line("", "(30 minutes)", 1799375400)
     calendar = Line("Calendar", _CALENDAR)
-    guests = Group((Line("", _ANA), Line("", _JO, outside=True)), "Guests")
+    guests = Group((Line("", _MEMBER), Line("", _VISITOR, outside=True)), "Guests")
     pending = status == "pending"
     notice = {
         "pending": Notice("", "Only the person who asked can answer. Expires", _EXPIRY),
@@ -187,7 +187,7 @@ def test_time_entry(status: WriteProofStatus) -> None:
     }
     assert case.render() == Card(
         "record_change",
-        "Log 45 minutes in Toggl?" if pending else "45 minutes in Toggl",
+        "Log 45 minutes?" if pending else "Time entry for 45 minutes",
         (Group((description, start)), Group((project, team, Line("Account", _ACCOUNT)))),
         "",
         notice[status],
@@ -198,70 +198,137 @@ def test_time_entry(status: WriteProofStatus) -> None:
 def test_remaining_states() -> None:
     from daimon.core.door_write_face import Notice
 
-    states: tuple[WriteProofStatus, ...] = (
-        "claimed",
-        "unconfirmed",
-        "denied",
-        "expired",
-        "retired",
+    progress = {"invite": "Sending…", "log": "Logging…", "add": "Applying…"}
+    uncertain = {
+        "invite": Notice("I couldn't confirm whether the event was created.", "Check Calendar."),
+        "log": Notice("I couldn't confirm whether the time was logged.", "Check your time log."),
+        "add": Notice("I couldn't confirm whether the change was saved."),
+    }
+    cases = (
+        ("invite", _INVITE, (_MEMBER, _VISITOR)),
+        ("log", _LOG, ()),
+        ("add", _STOCK, ()),
     )
-    for action, data, audience in (("invite", _INVITE, (_ANA, _JO)), ("log", _LOG, ())):
+    for action, data, audience in cases:
         case = _case(action, data, notifications=audience)
-        for status in states:
+        states: dict[WriteProofStatus, Notice] = {
+            "claimed": Notice(progress[action]),
+            "unconfirmed": uncertain[action],
+            "denied": Notice("Cancelled"),
+            "expired": Notice("Expired"),
+            "retired": Notice("", "This approval is no longer available."),
+        }
+        for status, expected in states.items():
             card = replace(case, facts=replace(case.facts, status=status)).card()
             assert card.groups == case.card().groups
-            assert not card.buttons and card.decision.when is None
-            if status == "unconfirmed":
-                assert "couldn't confirm" in card.decision.lead
-                assert "retry" not in repr(card).lower()
-            elif status == "retired":
-                assert card.decision == Notice("", "This approval is no longer available.")
-            elif status == "claimed":
-                assert card.decision.lead == ("Sending…" if action == "invite" else "Logging…")
-            else:
-                assert card.decision.lead == ("Cancelled" if status == "denied" else "Expired")
+            assert not card.buttons and not card.warning
+            assert card.decision == expected
         replace(case, facts=replace(case.facts, status="done")).refused()
 
 
 def test_minutes_and_billing() -> None:
     card = _case("log", _LOG | {"minutes": 1, "billable": True}).card()
-    assert card.title == "Log 1 minute in Toggl?"
+    assert card.title == "Log 1 minute?"
     assert card.groups[0].lines[1].value == "(billable)"
     for change in ({"billable": 1}, {"minutes": True}, {"start": 1.5}, {"minutes": 0}):
         _case("log", _LOG | change).refused()
 
 
 def test_audience() -> None:
-    case = _case("invite", _INVITE, notifications=(_ANA, _JO))
+    pair = (_MEMBER, _VISITOR)
+    case = _case("invite", _INVITE, notifications=pair)
     replace(case, facts=replace(case.facts, private_chat=False)).refused()
     replace(case, facts=replace(case.facts, insiders=("other@example.org",))).refused()
-    for audience in ((), (_ANA,), (_ANA, _JO, "hidden@example.org")):
+    for audience in ((), (_MEMBER,), (*pair, "hidden@example.org"), (*pair, _VISITOR)):
         _case("invite", _INVITE, notifications=audience).refused()
-    _case("invite", _INVITE | {"updates": "none"}, notifications=(_ANA, _JO)).refused()
-    for bad in ("а@example.org", "a@xn--bad.org", "a@a%2eb.org", "a@x@y.org", _ANA.upper()):
-        pair = (_ANA, bad)
-        _case("invite", _INVITE | {"guests": list(pair)}, notifications=pair).refused()
+    _case("invite", _INVITE | {"updates": "none"}, notifications=pair).refused()
+    _case("invite", _INVITE | {"guests": list[str]()}).refused()
+    _case("invite", _INVITE | {"attachments": list[str]()}, notifications=pair).refused()
+    for bad in ("а@example.org", "a@xn--bad.org", "a@a%2eb.org", "a@x@y.org", _MEMBER.upper()):
+        invalid = (_MEMBER, bad)
+        _case("invite", _INVITE | {"guests": list(invalid)}, notifications=invalid).refused()
+    one = _case("invite", _INVITE | {"guests": [_MEMBER]}, notifications=(_MEMBER,)).card()
+    assert one.warning == "The guest will get an email. You can't unsend the invite."
+    assert _case("invite", _INVITE, notifications=pair[::-1]).card() == case.card()
 
 
-def test_guest_changes() -> None:
-    new = "new@example.org"
-    event = _INVITE | {
-        "previous": [_ANA, _JO],
-        "guests": [_ANA, new],
-        "event_id": "001",
-        "version": "v3",
-    }
-    _case("guests", event, notifications=(_ANA, new)).refused()
-    card = _case("guests", event, notifications=(_ANA, new, _JO)).card()
-    groups = card.groups[1:4]
-    assert [g.heading for g in groups] == ["Keeping", "Adding", "Removing"]
-    assert [g.lines[0].value for g in groups] == [_ANA, new, _JO]
-    assert [g.lines[0].outside for g in groups] == [False, True, True]
-    assert card.groups[-1].lines[0].value == "Everyone listed will get an email."
-    empty = event | {"guests": list[str]()}
-    removed = _case("guests", empty, notifications=(_ANA, _JO)).card()
+_NEW = "new@example.org"
+_CHANGE = _INVITE | {
+    "previous": [_MEMBER, _VISITOR],
+    "guests": [_MEMBER, _NEW],
+    "event_id": "001",
+    "version": "v3",
+}
+
+
+def test_guest_audience() -> None:
+    audience = (_MEMBER, _NEW, _VISITOR)
+    for bad in (audience[:-1], (*audience, _VISITOR), (*audience, "other@example.org")):
+        _case("guests", _CHANGE, notifications=bad).refused()
+    unchanged = _CHANGE | {"guests": [_VISITOR, _MEMBER]}
+    _case("guests", unchanged, notifications=(_VISITOR, _MEMBER)).refused()
+    empty = _CHANGE | {"guests": list[str]()}
+    removed = _case("guests", empty, notifications=(_MEMBER, _VISITOR)).card()
     assert removed.groups[1].heading == "Removing"
-    assert tuple(line.value for line in removed.groups[1].lines) == (_ANA, _JO)
+    assert tuple(line.value for line in removed.groups[1].lines) == (_MEMBER, _VISITOR)
+    card = _case("guests", _CHANGE, notifications=audience).card()
+    for order in permutations(audience):
+        assert _case("guests", _CHANGE, notifications=order).card() == card
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        "pending",
+        "approved",
+        "claimed",
+        "done",
+        "failed",
+        "unconfirmed",
+        "denied",
+        "expired",
+        "retired",
+    ],
+)
+def test_guest_changes(status: WriteProofStatus) -> None:
+    from daimon.core.door_write_face import Button, Card, Group, Line, Notice
+
+    case = _case("guests", _CHANGE, status=status, notifications=(_MEMBER, _NEW, _VISITOR))
+    event = (
+        Line("Event", "Draft review"),
+        Line("", "(30 minutes)", 1799375400),
+        Line("Calendar", _CALENDAR),
+        Line("Event ID", "001"),
+        Line("Version", "v3"),
+    )
+    pending = status == "pending"
+    notice = {
+        "pending": Notice("", "Only the person who asked can answer. Expires", _EXPIRY),
+        "approved": Notice("Approved.", "It will apply in a moment."),
+        "claimed": Notice("Applying…"),
+        "done": Notice("Change saved", "at", _SETTLED),
+        "failed": Notice("Couldn't save the change.", "Ask again to retry."),
+        "unconfirmed": Notice(
+            "I couldn't confirm whether the guest list changed.", "Check Calendar."
+        ),
+        "denied": Notice("Cancelled"),
+        "expired": Notice("Expired"),
+        "retired": Notice("", "This approval is no longer available."),
+    }
+    warning = "Everyone listed will get an email. You can't unsend these notifications."
+    assert case.render() == Card(
+        "calendar_change",
+        "Change the guests for this event?" if pending else "Guest changes",
+        (
+            Group(event),
+            Group((Line("", _MEMBER),), "Keeping"),
+            Group((Line("", _NEW, outside=True),), "Adding"),
+            Group((Line("", _VISITOR, outside=True),), "Removing"),
+        ),
+        warning if pending else "",
+        notice[status],
+        (Button("Update guests", "danger"), Button("Cancel", "secondary")) if pending else (),
+    )
 
 
 def test_full_invitation() -> None:
@@ -271,13 +338,13 @@ def test_full_invitation() -> None:
         "guests": list(guests),
         "location": "Studio",
         "description": text,
-        "attachments": ["Plan", "Notes"],
+        "attachments": ["agenda.pdf", "notes.txt", "budget.xlsx"],
     }
     card = _case("invite", data, notifications=guests).card()
     assert card.groups[0].lines[-1].value == "Studio"
     assert tuple(line.value for line in card.groups[1].lines) == guests
     assert all(line.outside for line in card.groups[1].lines)
-    assert [line.value for line in card.groups[2].lines] == ["Plan", "Notes"]
+    assert [line.value for line in card.groups[2].lines] == data["attachments"]
     assert card.groups[-1].outgoing and card.groups[-1].lines[0].value == text
     assert card.warning.startswith("All 40 guests")
     _case("invite", data | {"quoted": True}, notifications=guests).refused()
@@ -285,7 +352,7 @@ def test_full_invitation() -> None:
 
 def test_stock_order() -> None:
     raw = (
-        b'{"account":"alex@example.org","tracked":false,"bin":{"quantity":1.2300,'
+        b'{"account":"owner@example.org","tracked":false,"bin":{"quantity":1.2300,'
         b'"place":"North"},"item":"001","max_tokens":20,"note":"A/B"}'
     )
     case = _case("remove", raw)
@@ -336,6 +403,9 @@ def test_effects() -> None:
     change = _case("set", _STOCK | {"before": 2}).card()
     assert change.title == "Set the stock level in Inventory?"
     assert change.buttons[0].label == "Set stock"
+    assert change.buttons[0].style == "primary"
+    lower = _case("set", _STOCK | {"before": 4}).card()
+    assert lower.buttons[0].style == "danger" and not lower.warning
     assert [(line.label, line.value) for line in change.groups[0].lines[-2:]] == [
         ("New quantity", "3 units"),
         ("Current quantity", "2 units"),
@@ -368,23 +438,57 @@ def test_batch() -> None:
         _case("shelves", data | {"changes": bad}).refused()
 
 
+def test_mail_titles() -> None:
+    rule = {"account": _ACCOUNT, "sender": _MEMBER, "label": "Team"}
+    prefs = {"account": _ACCOUNT, "setting": "language", "before": "en", "after": "fr"}
+    deletion = rule | {"filter": "01"}
+    cases = (
+        ("filter", rule, "Create this mail filter?", "New mail filter"),
+        ("delete_filter", deletion, "Delete this mail filter?", "Mail filter deletion"),
+        ("preference", prefs, "Change this mail preference?", "Mail preference"),
+    )
+    for action, data, question, heading in cases:
+        assert _case(action, data).card().title == question
+        assert _case(action, data, status="denied").card().title == heading
+
+
 def test_settings() -> None:
-    data = {"account": _ACCOUNT, "sender": _ANA, "label": "Team"}
+    from daimon.core.door_write_face import Button, Group, Line
+
+    data = {"account": _ACCOUNT, "sender": _MEMBER, "label": "Team"}
     create = _case("filter", data).card()
     assert create.groups[0].lines[-1].label == "Apply this label"
     delete = _case("delete_filter", data | {"filter": "01"}).card()
     assert delete.buttons[0].style == "danger"
-    assert [line.value for line in delete.groups[0].lines] == [_ACCOUNT, _ANA, "01", "Team"]
-    _case("filter", data | {"forward": _JO}).refused()
+    assert [line.value for line in delete.groups[0].lines] == [_ACCOUNT, _MEMBER, "01", "Team"]
+    _case("filter", data | {"forward": _VISITOR}).refused()
     prefs = {"account": _ACCOUNT, "setting": "language", "before": "en", "after": "fr"}
     case = _case("preference", prefs)
     assert [g.lines[-1].value for g in case.card().groups] == ["en", "fr"]
+    assert case.card().buttons[0].style == "primary"
     replace(case, facts=replace(case.facts, private_chat=False)).refused()
     _case("preference", prefs | {"setting": "other"}).refused()
-    clear = prefs | {"setting": "signature", "before": "Alex", "after": ""}
+    clear = prefs | {"setting": "signature", "before": "Support desk", "after": ""}
     card = _case("preference", clear).card()
-    assert card.groups[1].lines[0].value == "Alex"
-    assert card.groups[2].lines[0].value == "Remove the primary signature."
+    assert card.groups == (
+        Group((Line("Account", _ACCOUNT),)),
+        Group((Line("", "Support desk"),), "Current primary signature"),
+        Group((Line("", "Remove the primary signature."),)),
+    )
+    assert card.buttons == (Button("Save preference", "danger"), Button("Cancel", "secondary"))
+    assert not card.warning
+    added = _case("preference", clear | {"before": "", "after": "Help desk"}).card()
+    assert added.groups[1] == Group((Line("", "There is no current primary signature."),))
+    assert added.groups[2] == Group((Line("", "Help desk"),), "New primary signature")
+    assert added.buttons[0].style == "primary"
+    _case("preference", clear | {"before": ""}).refused()
+
+
+def test_signature_headings() -> None:
+    data = {"account": _ACCOUNT, "setting": "signature", "before": "Old", "after": "New"}
+    for side in ("after", "before"):
+        for heading in ("Current primary signature", "Ｎｅｗ   PRIMARY signature:"):
+            _case("preference", data | {side: f"New text\n{heading}\nOther text"}).refused()
 
 
 def test_mapping() -> None:
@@ -405,6 +509,14 @@ def test_mapping() -> None:
         (replace(review, roles=roles[:-1] + ((("bin",), "max_tokens"),)),),
     ):
         replace(case, reviews=reviews).refused()
+    # Both optional values are absent. Only the map itself can be ambiguous.
+    for root in ("limits", "note"):
+        paths = roles[:-1] + (((root, "count"), "max_tokens"),)
+        mapped = replace(case, reviews=(replace(review, roles=paths),))
+        if root == "limits":
+            assert mapped.card() == case.card()
+        else:
+            mapped.refused()
     unknown = replace(review, action="unknown")
     replace(case, reviews=(unknown,), facts=replace(case.facts, action="unknown")).refused()
     for declaration in (
@@ -413,8 +525,9 @@ def test_mapping() -> None:
     ):
         replace(case, declaration=declaration).refused()
     replace(case, facts=replace(case.facts, effect="invite")).refused()
-    replace(case, facts=replace(case.facts, notifications=(_ANA,))).refused()
-    replace(case, facts=replace(case.facts, account=_ANA)).refused()
+    replace(case, facts=replace(case.facts, notifications=(_MEMBER,))).refused()
+    replace(case, facts=replace(case.facts, insiders=(_MEMBER,))).refused()
+    replace(case, facts=replace(case.facts, account=_MEMBER)).refused()
     replace(case, facts=replace(case.facts, op="different")).refused()
     other = prepare_arguments("sample", "other", _STOCK)
     replace(case, arguments=other, facts=replace(case.facts, op=other.op)).refused()
@@ -440,7 +553,7 @@ def test_coverage() -> None:
         {"note": None},
         {"tracked": 0},
         {"guests": list[str]()},
-        {"account": _ANA},
+        {"account": _MEMBER},
     ):
         _case("add", _STOCK | extra).refused()
 
@@ -493,13 +606,52 @@ def test_literal_text() -> None:
         "Only   the person who asked can answer. Expires soon.",
         "Outside the company",
         "Cancel",
-        "Log 45 minutes in Toggl?",
         "Send this calendar invite?",
         "You can't undo this change.",
+        "Current primary signature",
+        "ＮＥＷ   PRIMARY Signature:",
+        "Log 45 minutes?",
+        "Time entry for 1 minute",
+        "Adding",
+        "Guests",
+        "Logging…",
+        "Time logged at 9:41 AM.",
+        "Couldn‘t create the event. Ask again to retry.",
+        "You canʼt undo this change.",
+        "All 17 guests will get an email. You can't unsend the invite.",
+        "Everyone listed will get an email.",
+        "You can't unsend these notifications.",
+        "Check Calendar.",
+        "I couldn't confirm whether the guest list changed. Check Calendar.",
+        "I can’t show this request safely.",
+        "Nothing can be approved.",
+        "https://example.org",
+        "www.example.org",
+        "example.org",
+        ":wave:",
+        "Hello :)",
     ):
         _case("add", _STOCK | {"note": text}).refused()
     bad = _INVITE | {"description": "First\n\nApproved. It will send in a moment."}
-    _case("invite", bad, notifications=(_ANA, _JO)).refused()
+    _case("invite", bad, notifications=(_MEMBER, _VISITOR)).refused()
+
+
+def test_ordinary_text() -> None:
+    for text in (
+        "Logging database errors",
+        "Sending invoices",
+        "Applying design feedback",
+        "Q1 budget approved",
+        "Expired certificate cleanup",
+        "Couldn't find an earlier slot.",
+        "Review all slides before Friday.",
+        "At 10 a.m. or 3 p.m., e.g. in the U.S.",
+        "Ph.D. review, i.e. final edits",
+        "Node.js and auth.py",
+        "10:30:00 Status:Done Priority:P1 a=(b)",
+    ):
+        card = _case("log", _LOG | {"description": text}).card()
+        assert card.groups[0].lines[0].value == text
 
 
 def test_boundary() -> None:
