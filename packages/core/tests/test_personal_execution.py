@@ -911,7 +911,14 @@ async def test_personal_identity_lock(personal_reader: PersonalReader) -> None:
         )
     async with reader.open() as locked:
         public = {name for name in dir(locked) if not name.startswith("_")}
-        assert public == {"lock_identity", "snapshot", "evidence"}
+        assert public == {
+            "lock_key",
+            "lock_cli",
+            "lock_hub",
+            "lock_identity",
+            "snapshot",
+            "evidence",
+        }
         await locked.lock_identity(_identity(reader))
         async with reader.sessions() as probe:
             account = select(Account.id).where(Account.id == reader.account_id)

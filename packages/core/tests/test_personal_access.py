@@ -186,6 +186,9 @@ async def test_personal_evidence_is_an_owned_operation(
             from daimon.core.personal_access import ConfirmedPersonalScope, PersonalEvidenceRequest
 
             assert {name for name in dir(locked) if not name.startswith("_")} == {
+                "lock_key",
+                "lock_cli",
+                "lock_hub",
                 "lock_identity",
                 "snapshot",
                 "evidence",
@@ -282,6 +285,74 @@ async def test_personal_document_has_no_room_or_comparison_authority(
         personal_read_document(candidate)
     document.place.spaces[0].settings["added"] = True
     assert document_text(personal_read_document(result)) == encoded
+
+
+async def test_personal_release_compares_setting_types(
+    certified_room,
+    pinned_identity,
+    owned_clock,
+):
+    covers = getattr(personal_access, "personal_scope_covers", None)
+    assert callable(covers), "missing personal scope comparison"
+    room = certified_room
+    await _set_spaces(room, {"north": _member(attachments={"tools": {"limit": 1}})})
+    original = _confirmed(await _owned(room, _request(pinned_identity))).scope
+    (space,) = original.spaces
+    assert space.settings_json == '{"limit":1}'
+    assert covers(original, original)
+
+    for changed in (
+        replace(original, policy_rev=original.policy_rev + 1),
+        replace(original, policy_digest="other"),
+        replace(original, identity=replace(original.identity, principal_id=uuid4())),
+        replace(original, person=Person(str(uuid4()), None, None)),
+        replace(original, spaces=(replace(space, settings_json='{"limit":true}'),)),
+        replace(original, spaces=(replace(space, id=uuid4()),)),
+        replace(original, spaces=(replace(space, name="south"),)),
+        replace(original, tools=replace(original.tools, agents=("agent-b",))),
+        replace(original, registration=replace(original.registration, hub_url=None)),
+    ):
+        assert not covers(original, changed), "a changed authority was accepted"
+
+    registered = original.registration.registration
+    for field in ("digest", "local_url", "upstream_url"):
+        changed = replace(registered, **{field: "different"})
+        selected = replace(original.registration, registration=changed)
+        assert not covers(original, replace(original, registration=selected)), field
+
+    general = _history_key(GENERAL)
+    small = _history_key(SMALL)
+    thread = _history_key(THREAD)
+    before = replace(
+        original,
+        history=History((general, small), (), (thread,), "closed"),
+        thread_parents=((thread, general),),
+    )
+    assert covers(before, before)
+    assert not covers(before, replace(before, thread_parents=((thread, small),)))
+    assert not covers(before, replace(before, thread_parents=()))
+    assert not covers(before, replace(before, thread_parents=before.thread_parents * 2))
+    assert not covers(
+        before,
+        replace(before, history=History((general,), (), (thread,), "closed")),
+    )
+    assert not covers(
+        before,
+        replace(
+            before,
+            history=History((general, small), (thread,), (), "closed"),
+            thread_parents=(),
+        ),
+    )
+    assert not covers(
+        before,
+        replace(before, history=History((general, small), (), (thread,), "public_only")),
+    )
+    extra = _history_key("95")
+    assert covers(
+        before,
+        replace(before, history=History((general, small, extra), (), (thread,), "closed")),
+    )
 
 
 def _request(identity: PersonalIdentity, **changes: object):

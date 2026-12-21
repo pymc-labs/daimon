@@ -208,9 +208,13 @@ async def test_account_entrance_accepts_only_its_two_registered_personal_credent
     cli_facts = await keys.inspect(cli)
     assert dedicated_facts == dedicated.facts, "dedicated account facts"
     assert isinstance(cli_facts, PersonalCliFacts), "ordinary CLI account facts"
-    assert cli_facts == PersonalCliFacts(row, keys.now + timedelta(days=1)), (
-        "ordinary CLI facts should refer to the issued registration"
+    assert getattr(cli_facts, "platform_user_id", None) == keys.owner.platform_user_id
+    expected = PersonalCliFacts(
+        row,
+        keys.now + timedelta(days=1),
+        keys.owner.platform_user_id,
     )
+    assert cli_facts == expected, "the CLI registration must retain the verified user"
     bearers_are_hidden = dedicated.token not in repr(dedicated_facts) and cli not in repr(cli_facts)
     assert bearers_are_hidden, "credential facts must omit both bearers"
 
