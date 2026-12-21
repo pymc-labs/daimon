@@ -49,7 +49,7 @@ from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.errors import ScopeViolation
 from mux.profiles.anthropic import MANAGED_AGENTS
-from mux.state.lease import Lease, Slot
+from mux.state.lease import Lease, Slot, acquisition_key, lease_instant
 from pydantic import ValidationError
 from sqlalchemy import Connection, event, text
 from sqlalchemy.exc import DBAPIError, MultipleResultsFound, NoResultFound
@@ -71,7 +71,7 @@ type RefusalReason = Literal[
 ]
 
 
-_LEASE_MARGIN = timedelta(seconds=30)
+LEASE_MARGIN = timedelta(seconds=30)
 
 
 @dataclass(frozen=True)
@@ -94,6 +94,7 @@ class ExecutionPin:
     holder: str
     fence: int
     turn_id: str
+    acquired_at: datetime
 
 
 @dataclass(frozen=True)
@@ -181,19 +182,12 @@ async def _read_acquisition(
     ):
         raise ExecutionRefused("changed")
 
-    current = await mux_state.current_lease(session, slot, lock=lock)
+    current = await mux_state.current_lease(session, slot, lock=lock, expected=pin)
     if current == "missing":
         raise ExecutionRefused("changed")
     if isinstance(current, str):
         raise ExecutionRefused(current)
     active, _ = current
-    if pin is not None and (active.slot, active.holder, active.fence, active.turn_id) != (
-        pin.slot,
-        pin.holder,
-        pin.fence,
-        pin.turn_id,
-    ):
-        raise ExecutionRefused("changed")
     return binding, active
 
 
@@ -278,6 +272,14 @@ async def _compare_execution(
             raise ExecutionRefused("invalid")
         if pin is not None and (holder, fence) != (pin.holder, pin.fence):
             raise ExecutionRefused("changed")
+        if pin is not None:
+            if not origin.responder_name.strip() or not origin.responder_ma_agent_id.strip():
+                raise ExecutionRefused("invalid")
+            if (origin.responder_name, origin.responder_ma_agent_id) != (
+                pin.agent_name,
+                pin.ma_agent_id,
+            ):
+                raise ExecutionRefused("changed")
 
         mapping = await read_execution_mapping(
             session,
@@ -352,6 +354,7 @@ async def _compare_execution(
             holder=holder,
             fence=fence,
             turn_id=active.turn_id,
+            acquired_at=lease_instant(active.acquired_at),
         )
         if pin is not None and current_pin != pin:
             raise ExecutionRefused("changed")
@@ -359,7 +362,7 @@ async def _compare_execution(
         await _require_not_cancelled(session, pin=current_pin)
         sampled_at = asyncio.get_running_loop().time()
         checked_at = await mux_state.database_clock(session)
-        if not (origin.expires_at > checked_at and active.expires_at > checked_at + _LEASE_MARGIN):
+        if not (origin.expires_at > checked_at and active.expires_at - checked_at > LEASE_MARGIN):
             raise ExecutionRefused("expired")
         return ExecutionFacts(current_pin, origin, mapping, active, checked_at, sampled_at)
 
@@ -984,6 +987,10 @@ async def locked_execution(
 ) -> AsyncIterator[LockedExecution]:
     if phase not in ("dispatch", "release"):
         raise ExecutionRefused("invalid")
+    try:
+        acquisition_key(pin)
+    except ValueError:
+        raise ExecutionRefused("invalid") from None
 
     async def acquire_execution(
         outer: AsyncSession, _principal: PlatformPrincipalRow
@@ -1022,7 +1029,7 @@ async def locked_execution(
             execution_deadline = final.sampled_at + min(
                 (final.origin.expires_at - final.checked_at).total_seconds(),
                 (final.lease.expires_at - final.checked_at).total_seconds()
-                - _LEASE_MARGIN.total_seconds(),
+                - LEASE_MARGIN.total_seconds(),
             )
             if loop.time() >= deadline:
                 raise ExecutionRefused("unavailable")

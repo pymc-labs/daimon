@@ -374,7 +374,10 @@ async def test_identify_read_pins_the_original_author_and_principal(
         active, sql = inspect_pool(run.sessions.kw["bind"])
         pin, facts = await _identify_read(run, api)
 
-        assert getattr(pin.execution, "acquired_at", None) == run.lease.acquired_at
+        assert pin.execution.acquired_at == run.lease.acquired_at
+        assert pin.execution != replace(
+            pin.execution, acquired_at=pin.execution.acquired_at + timedelta(microseconds=1)
+        )
         assert pin.execution == api.ExecutionPin(
             tenant_id=run.authority.tenant_id,
             account_id=run.authority.account_id,
@@ -394,6 +397,7 @@ async def test_identify_read_pins_the_original_author_and_principal(
             holder="worker-1",
             fence=1,
             turn_id="turn-1",
+            acquired_at=run.lease.acquired_at,
         )
         assert pin.stamp == ReadStamp(
             run.origin_id, "13", "7", run.principal_id, run.authority.relay.grant, "worker-1", 1
@@ -924,7 +928,7 @@ async def test_locked_read_distinguishes_acquisition_time(
         else:
             assert (answer, calls) == (42, 1)
             assert stored == INSTANT and returned_pin == pin.execution
-            assert getattr(returned_pin, "acquired_at", None) == INSTANT
+            assert returned_pin.acquired_at == INSTANT
 
 
 async def test_execution_pin_preserves_database_precision(execution_api, running_execution) -> None:
@@ -933,7 +937,7 @@ async def test_execution_pin_preserves_database_precision(execution_api, running
     async with running_execution(initial=instant) as run:
         assert run.lease.acquired_at == instant
         found = await run.identify(api)
-        assert getattr(found.pin, "acquired_at", None) == instant
+        assert found.pin.acquired_at == instant
         async with run.lock(api, found.pin) as locked:
             await _snapshot(locked)
             assert locked.facts.pin.acquired_at == instant
@@ -952,7 +956,7 @@ async def test_execution_pin_normalizes_acquisition_instant(
             )
         found = await run.identify(api)
         assert found.lease.acquired_at.utcoffset() == timedelta(hours=5, minutes=30)
-        assert getattr(found.pin, "acquired_at", None) == INSTANT
+        assert found.pin.acquired_at == INSTANT
         assert found.pin.acquired_at.tzinfo is UTC and found.pin == original
         async with run.lock(api, original) as locked:
             await _snapshot(locked)
@@ -1026,6 +1030,9 @@ async def test_execution_pin_rejects_unrepresentable_acquisition(
         "responder-name",
         "responder-agent",
         "blank-responder",
+        "naive-pin",
+        "overflowing-pin",
+        "malformed-key",
     ],
 )
 async def test_execution_refuses_before_unneeded_locks(
@@ -1034,6 +1041,27 @@ async def test_execution_refuses_before_unneeded_locks(
     api = execution_api
     async with running_execution() as run:
         pin, _ = await _identify_read(run, api)
+        bad_pin = {
+            "naive-pin": {"acquired_at": INSTANT.replace(tzinfo=None)},
+            "overflowing-pin": {
+                "acquired_at": datetime(9999, 12, 31, 23, 59, tzinfo=timezone(-timedelta(hours=2))),
+            },
+            "malformed-key": {"fence": True},
+        }.get(case)
+        if bad_pin is not None:
+            reserved = []
+            protected = api._protected_transaction
+
+            def observe_reservation(*args, **kwargs):
+                reserved.append("reserved")
+                return protected(*args, **kwargs)
+
+            monkeypatch.setattr(api, "_protected_transaction", observe_reservation)
+            with pytest.raises(api.ExecutionRefused) as refused:
+                await _decision(run, api, replace(pin.execution, **bad_pin), phase=phase)
+            assert refused.value.reason == "invalid" and refused.value.args == ("invalid",)
+            assert str(refused.value) == "invalid" and reserved == []
+            return
         origin_cases = ("responder-name", "responder-agent", "blank-responder")
         if case == "expired-origin":
             await run.set_origin(expires_at=INSTANT)
@@ -1221,7 +1249,7 @@ async def test_locked_read_accepts_renewal_but_never_a_new_acquisition(
         async with _lock_read(run, api, pin, phase=phase) as (locked, answer):
             assert answer == 42
             assert locked.facts.lease.expires_at == INSTANT + timedelta(seconds=135)
-            assert getattr(locked.facts.pin, "acquired_at", None) == original.lease.acquired_at
+            assert locked.facts.pin.acquired_at == original.lease.acquired_at
             assert locked.facts.pin == pin.execution
         assert observed_expiries == [INSTANT + timedelta(seconds=135)] * 2
         await run.clock.set(INSTANT + timedelta(seconds=105))
@@ -1548,7 +1576,7 @@ async def test_identification_pins_only_the_current_personal_execution(
         relay = run.authority.relay
         if reason is None:
             found = await run.identify(api)
-            assert getattr(found.pin, "acquired_at", None) == run.lease.acquired_at
+            assert found.pin.acquired_at == run.lease.acquired_at
             assert found.pin == api.ExecutionPin(
                 tenant_id=run.authority.tenant_id,
                 account_id=run.authority.account_id,
@@ -1568,6 +1596,7 @@ async def test_identification_pins_only_the_current_personal_execution(
                 holder="worker-1",
                 fence=1,
                 turn_id="turn-1",
+                acquired_at=run.lease.acquired_at,
             )
             assert found.lease == run.lease and found.checked_at == INSTANT
             return

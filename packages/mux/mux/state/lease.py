@@ -13,12 +13,13 @@ reconciles before it resends.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from typing import Protocol, cast
 
 from pydantic import Field
 
 from mux.contracts._base import Contract
-from mux.contracts.ids import ThreadRef
+from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.errors import MuxError, ScopeViolation
 
 
@@ -74,6 +75,84 @@ class LeaseState(Contract):
     active: Lease | None = None
 
 
+class Acquisition(Protocol):
+    @property
+    def slot(self) -> Slot: ...
+
+    @property
+    def holder(self) -> str: ...
+
+    @property
+    def fence(self) -> int: ...
+
+    @property
+    def turn_id(self) -> str: ...
+
+    @property
+    def acquired_at(self) -> datetime: ...
+
+
+def lease_instant(value: object) -> datetime:
+    if isinstance(value, datetime):
+        try:
+            if value.utcoffset() is not None:
+                return value.astimezone(UTC)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("invalid lease instant") from None
+    raise ValueError("invalid lease instant") from None
+
+
+def _key_text(value: object) -> bool:
+    return type(value) is str and bool(value.strip())
+
+
+def _valid_slot(value: object) -> bool:
+    if not isinstance(value, Slot):
+        return False
+    thread = cast(object, value.thread)
+    if not isinstance(thread, ThreadRef):
+        return False
+    channel = cast(object, thread.channel)
+    return (
+        isinstance(channel, ChannelRef)
+        and _key_text(channel.tenant_id)
+        and _key_text(channel.platform)
+        and type(channel.channel_id) is str
+        and (channel.channel_id == "" or _key_text(channel.channel_id))
+        and _key_text(thread.thread_id)
+        and (value.account_id is None or _key_text(value.account_id))
+    )
+
+
+def _validate_acquisition(slot: object, holder: object, fence: object, turn_id: object) -> None:
+    if (
+        not _valid_slot(slot)
+        or not _key_text(holder)
+        or not _key_text(turn_id)
+        or type(fence) is not int
+        or fence <= 0
+    ):
+        raise ValueError("invalid lease acquisition")
+
+
+def acquisition_key(value: Acquisition) -> tuple[Slot, str, int, str, datetime]:
+    try:
+        slot, holder, fence, turn_id = value.slot, value.holder, value.fence, value.turn_id
+        _validate_acquisition(slot, holder, fence, turn_id)
+        return slot, holder, fence, turn_id, lease_instant(value.acquired_at)
+    except AttributeError:
+        raise ValueError("invalid lease acquisition") from None
+
+
+def _stale(lease: Lease) -> StaleFence:
+    try:
+        if _valid_slot(lease.slot) and type(lease.fence) is int:
+            return StaleFence(lease.slot.describe(), lease.fence)
+    except AttributeError:
+        pass
+    return StaleFence("slot", 0)
+
+
 def acquire(
     state: LeaseState | None,
     slot: Slot,
@@ -90,10 +169,19 @@ def acquire(
     """
     state = state or LeaseState(slot=slot)
     active = state.active
-    if active is not None and active.expires_at > now:
-        if active.holder == holder and active.turn_id == turn_id:
-            return state, active
-        raise LeaseBusy(slot.describe(), active.holder)
+    checked_at = lease_instant(now)
+    _validate_acquisition(slot, holder, state.last_fence + 1, turn_id)
+    if active is not None:
+        if state.slot != slot or not _is_active(state, active):
+            raise _stale(active)
+        try:
+            expiry = lease_instant(active.expires_at)
+        except ValueError:
+            raise _stale(active) from None
+        if expiry > checked_at:
+            if active.holder == holder and active.turn_id == turn_id:
+                return state, active
+            raise LeaseBusy(slot.describe(), active.holder)
     lease = Lease(
         slot=slot,
         holder=holder,
@@ -106,20 +194,32 @@ def acquire(
     return LeaseState(slot=slot, last_fence=lease.fence, active=lease), lease
 
 
-def _is_active(active: Lease | None, lease: Lease) -> bool:
-    return (
-        active is not None
-        and active.fence == lease.fence
-        and active.holder == lease.holder
-        and active.turn_id == lease.turn_id
-    )
+def _is_active(state: LeaseState, lease: Lease) -> bool:
+    active = cast(object, state.active)
+    if not isinstance(active, Lease):
+        return False
+    try:
+        return (
+            state.slot == active.slot
+            and type(state.last_fence) is int
+            and state.last_fence == active.fence
+            and acquisition_key(active) == acquisition_key(lease)
+        )
+    except (AttributeError, ValueError):
+        return False
 
 
 def check(state: LeaseState | None, lease: Lease, now: datetime) -> None:
     """Raise `StaleFence` unless `lease` is its slot's active, unexpired lease."""
     active = state.active if state else None
-    if active is None or not _is_active(active, lease) or active.expires_at <= now:
-        raise StaleFence(lease.slot.describe(), lease.fence)
+    if state is None or active is None or not _is_active(state, lease):
+        raise _stale(lease)
+    try:
+        live = lease_instant(active.expires_at) > lease_instant(now)
+    except ValueError:
+        raise _stale(lease) from None
+    if not live:
+        raise _stale(lease)
 
 
 def check_target(
@@ -146,31 +246,40 @@ def renew(
     state: LeaseState | None, lease: Lease, *, now: datetime, ttl: timedelta
 ) -> tuple[LeaseState, Lease]:
     check(state, lease, now)
-    renewed = lease.model_copy(update={"expires_at": now + ttl})
-    return LeaseState(slot=lease.slot, last_fence=lease.fence, active=renewed), renewed
+    assert state is not None and state.active is not None
+    renewed = state.active.model_copy(update={"expires_at": now + ttl})
+    return state.model_copy(update={"active": renewed}), renewed
 
 
 def release(state: LeaseState | None, lease: Lease) -> LeaseState:
     """End the lease. Releasing an already released lease is a no-op; a
     stale one raises, because a newer holder owns the slot."""
-    if state is None or state.last_fence < lease.fence:
-        raise StaleFence(lease.slot.describe(), lease.fence)
-    if state.active is None and state.last_fence == lease.fence:
-        return state
-    if not _is_active(state.active, lease):
-        raise StaleFence(lease.slot.describe(), lease.fence)
+    if state is None:
+        raise _stale(lease)
+    if state.active is None:
+        try:
+            slot, _, fence, _, _ = acquisition_key(lease)
+        except ValueError:
+            raise _stale(lease) from None
+        if type(state.last_fence) is int and state.last_fence == fence and state.slot == slot:
+            return state
+    if not _is_active(state, lease):
+        raise _stale(lease)
     return state.model_copy(update={"active": None})
 
 
 __all__ = [
+    "Acquisition",
     "Lease",
     "LeaseBusy",
     "LeaseState",
     "Slot",
     "StaleFence",
     "acquire",
+    "acquisition_key",
     "check",
     "check_target",
+    "lease_instant",
     "release",
     "renew",
 ]

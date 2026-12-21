@@ -1426,8 +1426,8 @@ async def test_binding_commit_at_expiry_rejected_by_second_lease_check(
             first_checked.set()
             await allow_origin_read.wait()
 
-    async def observe_current_lease(db: AsyncSession, slot: Slot, *, lock: bool):
-        result = await current_lease(db, slot, lock=lock)
+    async def observe_current_lease(db: AsyncSession, slot: Slot, *, lock: bool, **kwargs):
+        result = await current_lease(db, slot, lock=lock, **kwargs)
         if asyncio.current_task() is reader:
             assert db is reader_db and not lock
             assert order[-1] == "matching origin observed"
@@ -1741,7 +1741,7 @@ async def test_read_confirmation_fails_closed(
         from sqlalchemy import text
         from sqlalchemy.exc import DBAPIError
 
-        async def failed_lease_read(db: AsyncSession, slot: Slot, *, lock: bool):
+        async def failed_lease_read(db: AsyncSession, slot: Slot, *, lock: bool, **kwargs):
             if case == "cancelled":
                 asyncio.current_task().cancel()
                 await asyncio.sleep(0)

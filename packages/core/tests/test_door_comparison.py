@@ -221,6 +221,7 @@ def execution(mapping):
         holder=lease.holder,
         fence=lease.fence,
         turn_id=lease.turn_id,
+        acquired_at=lease.acquired_at,
     )
     return ExecutionFacts(pin, origin, mapping, lease, NOW, 100.0)
 
@@ -300,7 +301,6 @@ def _refused_proof(inputs, reason):
 
 
 def test_write_execution_vector(settings, execution, token, monkeypatch):
-    assert callable(getattr(door_comparison, "write_execution", None))
     inputs = _proof_inputs(settings, execution, token)
     bodies = []
     digest = door_comparison.digest
@@ -377,7 +377,6 @@ _REGISTRATION = (*_AUTHORITY, "registration")
     ],
 )
 def test_write_execution_binds_each_attempt_input(settings, execution, token, case):
-    assert callable(getattr(door_comparison, "write_execution", None))
     inputs = _proof_inputs(settings, execution, token)
     identity = json.loads(_ATTEMPT_BYTES)
     slot = identity[18]
@@ -543,7 +542,6 @@ def test_write_execution_binds_each_attempt_input(settings, execution, token, ca
     ],
 )
 def test_write_execution_rejects_foreign_installation(settings, execution, token, choices, case):
-    assert callable(getattr(door_comparison, "write_execution", None))
     inputs = _proof_inputs(settings, execution, token)
     if case == "agent_name":
         settings = _settings(
@@ -640,7 +638,6 @@ def _proof_path_id(path):
     ids=_proof_path_id,
 )
 def test_write_execution_rejects_mixed_facts(settings, execution, token, path):
-    assert callable(getattr(door_comparison, "write_execution", None))
     inputs = _proof_inputs(settings, execution, token)
     if path == ("equivalent-offset",):
         offset = NOW.astimezone(timezone(timedelta(hours=2)))
@@ -893,7 +890,6 @@ _CONTAINER_PATHS = (
     ],
 )
 def test_write_execution_rejects_malformed_facts(settings, execution, token, path, value):
-    assert callable(getattr(door_comparison, "write_execution", None))
     if value == "duplicate":
         slot = execution.mapping.effective_config.door_mount.slots[0]
         value = (slot, slot)
@@ -967,7 +963,6 @@ def test_write_execution_rejects_malformed_facts(settings, execution, token, pat
     ],
 )
 def test_write_execution_deadline(settings, execution, token, case, path, offset, expected):
-    assert callable(getattr(door_comparison, "write_execution", None))
     inputs = _proof_inputs(settings, execution, token)
     changed = _with_proof_value(inputs, path, NOW + offset)
     if case == "changed_before_expired":
@@ -997,7 +992,6 @@ def test_write_execution_deadline(settings, execution, token, case, path, offset
     ids=["renewal", "sample", "observation", "takeover"],
 )
 def test_write_execution_ignores_renewal(settings, execution, token, path, value):
-    assert callable(getattr(door_comparison, "write_execution", None))
     inputs = _proof_inputs(settings, execution, token)
     original = door_comparison.write_execution(**inputs)
     renewed = door_comparison.write_execution(**_with_proof_value(inputs, path, value))

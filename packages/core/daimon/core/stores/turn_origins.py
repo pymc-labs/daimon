@@ -345,15 +345,6 @@ async def mark_serving_helpers(
     )
 
 
-def _same_acquisition(active: Lease, supplied: Lease) -> bool:
-    return (
-        active.slot == supplied.slot
-        and active.holder == supplied.holder
-        and active.fence == supplied.fence
-        and active.turn_id == supplied.turn_id
-    )
-
-
 def _stamp_clock() -> ScalarSelect[datetime]:
     clock = (
         select(func.clock_timestamp(type_=DateTime(timezone=True)).label("sampled_at"))
@@ -431,13 +422,10 @@ async def read_stamp_in(
         uuid.UUID(slot.account_id)
     except ValueError:
         return None
-    current = await current_lease(session, slot, lock=False)
+    current = await current_lease(session, slot, lock=False, expected=lease)
     if isinstance(current, str):
         return None
     active, _ = current
-    if not _same_acquisition(active, lease):
-        return None
-
     principal = _eligible_principal(
         active=active,
         now=_stamp_clock(),
@@ -560,10 +548,10 @@ async def bind_origin_session(
             and lease.slot.thread.channel.platform == "discord"
         ):
             try:
-                current = await current_lease(session, lease.slot, lock=True)
+                current = await current_lease(session, lease.slot, lock=True, expected=lease)
             except ScopeViolation as exc:
                 raise StaleFence(lease.slot.describe(), lease.fence) from exc
-            if isinstance(current, str) or not _same_acquisition(current[0], lease):
+            if isinstance(current, str):
                 raise StaleFence(lease.slot.describe(), lease.fence)
             active, _ = current
         else:
