@@ -28,12 +28,14 @@ from daimon.adapters.mcp.auth.verifier import (
 from daimon.core.admin_actions import is_personal_user_credential
 from daimon.core.anthropic_guard import AnthropicDisabled
 from daimon.core.config import Settings
+from daimon.core.db_transient import is_database_io_failure
 from daimon.core.defaults.metadata import MA_METADATA_KEY_CONVERTED_FROM
-from daimon.core.door_execution import Sessions
+from daimon.core.door_execution import LockedPersonalRead, Sessions
 from daimon.core.evals.eval_tenant import is_eval_tenant
 from daimon.core.mcp_auth import (
     PersonalKeyFacts,
     PersonalKeyUnavailable,
+    confirm_personal_key_status,
     confirm_personal_read_key,
     inspect_personal_read_key,
 )
@@ -59,6 +61,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 class PersonalCliFacts:
     row: McpTokenRow
     signed_expiry: datetime
+    platform_user_id: str
 
 
 type AccountCredential = PersonalKeyFacts | PersonalCliFacts
@@ -76,17 +79,22 @@ class _ClockUnavailable(Exception):
     """A clock reading or time conversion failed."""
 
 
-_OPERATION_ERRORS = (
-    _ClockUnavailable,
-    SQLAlchemyError,
-    asyncpg.PostgresError,
-    asyncpg.InterfaceError,
-    asyncpg.InternalClientError,
-    OSError,
-    UnflushedReadState,
-    ValidationError,
-    UnicodeDecodeError,
-)
+def _operation_unavailable(error: Exception) -> bool:
+    if isinstance(error, SQLAlchemyError):
+        return isinstance(error, MultipleResultsFound) or is_database_io_failure(error)
+    return isinstance(
+        error,
+        (
+            _ClockUnavailable,
+            asyncpg.PostgresError,
+            asyncpg.InterfaceError,
+            asyncpg.InternalClientError,
+            OSError,
+            UnflushedReadState,
+            ValidationError,
+            UnicodeDecodeError,
+        ),
+    )
 
 
 def _bad_record(exc: Exception) -> bool:
@@ -118,7 +126,7 @@ def _bad_role(exc: ValueError) -> bool:
 
 def _core_clock_failed(exc: Exception) -> bool:
     return any(
-        frame.f_code is confirm_personal_read_key.__code__
+        frame.f_code is confirm_personal_key_status.__code__
         and "parsed" in frame.f_locals
         and "sampled_at" not in frame.f_locals
         for frame, _ in walk_tb(exc.__traceback__)
@@ -357,17 +365,20 @@ async def inspect_account_credential(
             return "invalid"
         if verified.get(FOREIGN_HOME_CLAIM) is not None or is_eval_tenant(row.tenant_id):
             return "membership"
-        if not verified.get("platform_user_id"):
+        platform_user_id = verified.get("platform_user_id")
+        if not isinstance(platform_user_id, str) or not platform_user_id:
             return "link"
-        return PersonalCliFacts(row=row, signed_expiry=signed_expiry)
+        return PersonalCliFacts(row, signed_expiry, platform_user_id)
     except (PersonalKeyUnavailable, pyjwt.InvalidKeyError):
         return "setup"
-    except _OPERATION_ERRORS:
+    except Exception as error:
+        if not _operation_unavailable(error):
+            raise
         return "unavailable"
 
 
 async def confirm_account_credential(
-    session: AsyncSession,
+    session: AsyncSession | LockedPersonalRead,
     *,
     settings: Settings,
     token: str,
@@ -380,6 +391,8 @@ async def confirm_account_credential(
     try:
         if isinstance(expected, PersonalKeyFacts):
             try:
+                if isinstance(session, LockedPersonalRead):
+                    return await session.lock_key(settings, token, expected)
                 confirmed = await confirm_personal_read_key(
                     session, settings=settings, token=token, expected=expected
                 )
@@ -398,6 +411,12 @@ async def confirm_account_credential(
             signed_expiry = _signed_expiry(cast("int", claims["exp"]))
             if signed_expiry != expected.signed_expiry:
                 return "invalid"
+            if isinstance(session, LockedPersonalRead):
+                return await session.lock_cli(
+                    expected.row,
+                    signed_expiry,
+                    expected.platform_user_id,
+                )
             sampled_at = _sample(loop)
             if not isfinite(sampled_at):
                 return "unavailable"
@@ -417,5 +436,7 @@ async def confirm_account_credential(
         return deadline if now < deadline else "invalid"
     except (PersonalKeyUnavailable, pyjwt.InvalidKeyError):
         return "setup"
-    except _OPERATION_ERRORS:
+    except Exception as error:
+        if not _operation_unavailable(error):
+            raise
         return "unavailable"

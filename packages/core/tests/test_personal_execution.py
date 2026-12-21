@@ -911,7 +911,14 @@ async def test_personal_identity_lock(personal_reader: PersonalReader) -> None:
         )
     async with reader.open() as locked:
         public = {name for name in dir(locked) if not name.startswith("_")}
-        assert public == {"lock_identity", "snapshot", "evidence"}
+        assert public == {
+            "lock_key",
+            "lock_cli",
+            "lock_hub",
+            "lock_identity",
+            "snapshot",
+            "evidence",
+        }
         await locked.lock_identity(_identity(reader))
         async with reader.sessions() as probe:
             account = select(Account.id).where(Account.id == reader.account_id)
@@ -930,6 +937,20 @@ async def test_personal_identity_lock(personal_reader: PersonalReader) -> None:
             with pytest.raises(door_execution.ExecutionRefused, match="^invalid$"):
                 async with locked.snapshot():
                     pytest.fail("A mismatched identity must prevent snapshot entry")
+
+
+async def test_personal_credential_requires_original_transaction(personal_reader, monkeypatch):
+    async def unexpected(_session):
+        pytest.fail("A credential reached the database clock after rollback")
+
+    refused = door_execution.ExecutionRefused
+    with pytest.raises(refused, match="^invalid$"):
+        async with personal_reader.read() as probe:
+            await probe.outer.rollback()
+            with monkeypatch.context() as patch, pytest.raises(refused, match="^invalid$"):
+                patch.setattr(door_execution.mux_state, "database_clock", unexpected)
+                await probe.locked.lock_hub(datetime(2099, 1, 1, tzinfo=UTC))
+    await _reuse(personal_reader)
 
 
 async def test_personal_snapshot_surface(personal_reader, monkeypatch):

@@ -57,7 +57,7 @@ from daimon.testing.factories import (
 from mux.contracts.errors import ProviderError, ScopeViolation
 from pydantic import SecretStr, ValidationError
 from sqlalchemy import event, literal, text
-from sqlalchemy.exc import MultipleResultsFound, SQLAlchemyError
+from sqlalchemy.exc import DisconnectionError, MultipleResultsFound, SQLAlchemyError
 
 if TYPE_CHECKING:
     from daimon.core.door_execution import Sessions
@@ -208,9 +208,13 @@ async def test_account_entrance_accepts_only_its_two_registered_personal_credent
     cli_facts = await keys.inspect(cli)
     assert dedicated_facts == dedicated.facts, "dedicated account facts"
     assert isinstance(cli_facts, PersonalCliFacts), "ordinary CLI account facts"
-    assert cli_facts == PersonalCliFacts(row, keys.now + timedelta(days=1)), (
-        "ordinary CLI facts should refer to the issued registration"
+    assert getattr(cli_facts, "platform_user_id", None) == keys.owner.platform_user_id
+    expected = PersonalCliFacts(
+        row,
+        keys.now + timedelta(days=1),
+        keys.owner.platform_user_id,
     )
+    assert cli_facts == expected, "the CLI registration must retain the verified user"
     bearers_are_hidden = dedicated.token not in repr(dedicated_facts) and cli not in repr(cli_facts)
     assert bearers_are_hidden, "credential facts must omit both bearers"
 
@@ -814,7 +818,7 @@ async def test_account_signing_uses_encoded_bytes_and_the_configured_secret(keys
 @pytest.mark.parametrize(
     "failure",
     [
-        lambda: SQLAlchemyError("registry"),
+        lambda: DisconnectionError("registry"),
         lambda: MultipleResultsFound(),
         lambda: asyncpg.InterfaceError("registry"),
         lambda: asyncpg.QueryCanceledError("registry"),
@@ -1070,7 +1074,7 @@ async def test_verification_matches_workspace_move(keys, monkeypatch):
         reading = AsyncMock()
         patch.setattr(personal_auth, "retrieve_agent", reading)
         failing = _fail_read(
-            patch, verification, "matches_workspace_move", SQLAlchemyError("workspace move")
+            patch, verification, "matches_workspace_move", DisconnectionError("workspace move")
         )
         assert await keys.inspect(token) == "unavailable"
         failing.assert_awaited_once()

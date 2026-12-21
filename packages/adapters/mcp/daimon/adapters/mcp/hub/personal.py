@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Literal, cast
 from urllib.parse import ParseResult, urlparse, urlsplit, urlunparse
+from uuid import UUID
 
 import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import httpx
@@ -171,6 +172,7 @@ class PersonalLogin:
     resource: PersonalResource
     platform_user_id: str
     tenant: HubTenant
+    principal_id: UUID
 
 
 def configured_root(app_root_url: object, platform: HubPlatform) -> str:
@@ -266,7 +268,7 @@ async def current_personal_login(
     )
     if tenant.id in synced and tenant.id not in members:
         return None
-    return PersonalLogin(resource, identity.platform_user_id, selected)
+    return PersonalLogin(resource, identity.platform_user_id, selected, principal.id)
 
 
 async def personal_login_for_grant(
