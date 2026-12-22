@@ -777,19 +777,35 @@ async def test_the_relay_address_refuses_what_the_mount_refuses(world):
 
     world.while_running = refused_while_running
     await world.ask(prepared)
+
+    def tool_error(mount_error: bytes) -> tuple[int, bytes]:
+        message = json.loads(mount_error)["error"]["message"]
+        return (
+            200,
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "result": {"isError": True, "content": [{"type": "text", "text": message}]},
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode(),
+        )
+
     assert seen == {
         "web handshake": 200,
         "web list": (200, EMPTY),
-        "web call": (200, relay.MENTION),
+        "web call": tool_error(relay.MENTION),
         "held handshake": (200, b'{"jsonrpc":"2.0","id":9,"result":{}}'),
         "held list": (200, EMPTY),
         "no session": (403, b""),
-        "held": (200, relay.GENERIC),
+        "held": tool_error(relay.GENERIC),
         "expired": (401, b""),
         "expired handshake": (401, b""),
         "revoked": (401, b""),
         "receiver token": (401, b""),
-        "undeclared tool": (200, relay.GENERIC),
+        "undeclared tool": tool_error(relay.GENERIC),
         "undeclared name": (
             200,
             b'{"jsonrpc":"2.0","id":9,'
@@ -800,7 +816,7 @@ async def test_the_relay_address_refuses_what_the_mount_refuses(world):
 
     # The turn is over: its own credential reads nothing until the next mention.
     sent = len(world.wire.posts)
-    assert await world.at_relay(relay.CALL) == (200, relay.MENTION)
+    assert await world.at_relay(relay.CALL) == tool_error(relay.MENTION)
     assert len(world.wire.posts) == sent
 
 
@@ -826,5 +842,14 @@ async def test_an_undeclared_agent_gets_nothing_at_the_relay_address(world):
     prepared = await world.bind()
     token, _ = await world.mint(chat_session_id=prepared.snapshot.chat_session_id)
     assert await world.at_relay(relay.LIST, token=token) == (200, EMPTY)
-    assert await world.at_relay(relay.CALL, token=token) == (200, relay.MENTION)
+    status, content = await world.at_relay(relay.CALL, token=token)
+    assert status == 200
+    assert json.loads(content) == {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "result": {
+            "isError": True,
+            "content": [{"type": "text", "text": json.loads(relay.MENTION)["error"]["message"]}],
+        },
+    }
     assert not world.wire.posts

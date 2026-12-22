@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Final, cast
 import httpx
 import structlog
 from daimon.adapters.mcp.auth.verifier import CHAT_EXECUTION_CLAIM, TOKEN_JTI_CLAIM
-from daimon.adapters.mcp.door_relay import SessionRequest, served_receiver
+from daimon.adapters.mcp.door_relay import SessionRequest, receiver_tool_error, served_receiver
 from daimon.adapters.mcp.eval_mcp import answer_relayed
 from daimon.adapters.mcp.identity_relay import read_capped_body
 from daimon.adapters.mcp.middleware.host_call_gate import schema_problem
@@ -377,13 +377,11 @@ class ConnectorRelay:
             return answer
         served = served_receiver(self._settings, key)
         workspace = f"{claims.get('platform')}:{claims.get('external_id')}"
-        if (
-            self._signed_door is not None
-            and served is not None
-            and served[1].workspaces == frozenset({workspace})
-            and not is_eval_tenant(credential.tenant_id)
-        ):
-            return await self._signed_door(SessionRequest(credential, *served, message))
+        if served is not None and not is_eval_tenant(credential.tenant_id):
+            if self._signed_door is not None and served[1].workspaces == frozenset({workspace}):
+                return await self._signed_door(SessionRequest(credential, *served, message))
+            if method == "tools/call":
+                return receiver_tool_error(request_id, REFUSED_TEXT)
         if method == "tools/list":
             return _reply(request_id, {"tools": []})
         return _error(request_id, -32001, REFUSED_TEXT)

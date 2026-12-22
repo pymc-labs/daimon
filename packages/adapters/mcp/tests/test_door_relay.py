@@ -1018,13 +1018,71 @@ async def test_a_session_tool_list_answers_whatever_fails(discovery, wire, case)
     assert "private-error" not in repr(logs)
 
 
-async def test_a_malformed_session_call_reaches_nobody(discovery, wire):
+@pytest.mark.parametrize(
+    ("reason", "message"),
+    [
+        ("access", "I can’t use this data server here."),
+        ("changed", "I can’t use this data server here."),
+        ("invalid", "I can’t use this data server here."),
+        ("invocation", "Please mention me once more in this thread so I can check the data."),
+        (
+            "incapable",
+            "I can’t use this data server in this conversation. "
+            "Please start a new conversation and mention me there.",
+        ),
+        (
+            "uncategorized",
+            "I can only use this data server in a channel with a confirmed category. "
+            "Please mention me in an eligible channel.",
+        ),
+        ("cancelled", "I couldn’t use this data server. Please try again."),
+        ("expired", "I couldn’t use this data server. Please try again."),
+        ("unavailable", "I couldn’t use this data server. Please try again."),
+    ],
+)
+async def test_a_session_call_returns_decision_refusals_as_tool_errors(
+    entry, monkeypatch, admitted_session_credential, reason, message
+):
+    async def refuse(*args, **kwargs):
+        raise door_relay.ReadRefused(reason)
+
+    monkeypatch.setattr(door_relay, "decide_read", refuse)
+    response = await entry.request(CALL, path=RELAY, credential=admitted_session_credential)
+    assert response.status_code == 200
+    assert response.json() == {
+        "jsonrpc": "2.0",
+        "id": CALL["id"],
+        "result": {"isError": True, "content": [{"type": "text", "text": message}]},
+    }
+
+
+@pytest.fixture
+def admitted_session_credential():
+    return SessionCredential(
+        tenant_id=uuid4(),
+        account_id=uuid4(),
+        agent_id=uuid4(),
+        grant="session-grant",
+        hold=None,
+        jti=uuid4(),
+        expires_at=_at(10),
+        asker_user_id=None,
+    )
+
+
+async def test_a_malformed_session_call_reaches_nobody(
+    entry, admitted_session_credential, monkeypatch
+):
+    async def unexpected(*args, **kwargs):
+        pytest.fail("A malformed request reached the read decision")
+
+    monkeypatch.setattr(door_relay, "decide_read", unexpected)
     for params in ({"name": "read", "arguments": {}, "extra": 1}, {"arguments": {}}, []):
-        response = await discovery.entry.request(
-            CALL | {"params": params}, path=RELAY, credential=_session_credential(discovery)
+        response = await entry.request(
+            CALL | {"params": params}, path=RELAY, credential=admitted_session_credential
         )
-        assert (response.status_code, response.content) == (400, b"")
-    assert not wire.posts and not discovery.script.requests
+        assert response.status_code == 200
+        assert response.json()["result"]["isError"] is True
 
 
 @pytest.mark.parametrize("proof", ["receiver-token", "session"])

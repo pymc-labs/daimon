@@ -349,7 +349,8 @@ def test_snapshot_from_created_session_captures_every_resource_handle() -> None:
     assert "github_mode" not in identity_change_reasons(backfilled, snapshot)
 
 
-def test_snapshot_survives_a_json_round_trip() -> None:
+@pytest.mark.parametrize("has_declared_receiver", [False, True])
+def test_snapshot_survives_a_json_round_trip(has_declared_receiver: bool) -> None:
     snapshot = _desired_snapshot(
         _agent(),
         hidden_mcp_server_names=frozenset(),
@@ -363,7 +364,13 @@ def test_snapshot_survives_a_json_round_trip() -> None:
         repo_token_issued_at=1789000000,
     )
 
-    restored = SessionSnapshot.model_validate_json(snapshot.model_dump_json())
+    snapshot = SessionSnapshot.model_validate(
+        {**snapshot.model_dump(), "has_declared_receiver": has_declared_receiver}
+    )
+    stored = snapshot.model_dump_json()
+    assert ("has_declared_receiver" in json.loads(stored)) == has_declared_receiver
+    restored = SessionSnapshot.model_validate_json(stored)
+    assert restored.has_declared_receiver is has_declared_receiver
 
     assert restored == snapshot, "a snapshot must survive the JSONB round trip unchanged"
     assert restored.schema_version == 1, "the schema version must round-trip for future migrations"

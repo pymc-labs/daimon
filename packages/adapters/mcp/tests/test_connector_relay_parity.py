@@ -1240,8 +1240,14 @@ async def test_claude_connects_whatever_is_declared(rig: Rig, case: str) -> None
     assert not rig.signed
     if case != "declared":
         assert _result(await rig.send("tools/list", claims=claims)) == {"tools": []}
-        refused = (await rig.send("tools/call", {"name": "read"}, claims=claims)).json()
-        assert refused["error"]["message"] == REFUSED_TEXT
+        refused = await rig.send("tools/call", {"name": "read"}, claims=claims)
+        if case == "another-workspace":
+            assert _result(refused) == {
+                "isError": True,
+                "content": [{"type": "text", "text": REFUSED_TEXT}],
+            }
+        else:
+            assert refused.json()["error"]["message"] == REFUSED_TEXT
         assert not rig.signed
 
 

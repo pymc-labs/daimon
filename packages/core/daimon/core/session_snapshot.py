@@ -204,6 +204,7 @@ class SessionSnapshot(BaseModel):
         for name in (
             "chat_session_id",
             "door_mount",
+            "has_declared_receiver",
             "unavailable_repos",
             "unavailable_notice_pending",
             "unavailable_notice_sent",
@@ -272,6 +273,8 @@ class SessionSnapshot(BaseModel):
     vault_id: str | None
     chat_session_id: str | None = None
     door_mount: DoorMount | None = None
+    # Recovery needs this evidence even after another session replaces this one.
+    has_declared_receiver: bool = False
     # The hold (`daimon.core.mcp_hold.hold_key`) of the Daimon credential the
     # session mounts. None for the ordinary credential, a shared thread's
     # credential-free session and every session from before holds existed. Held

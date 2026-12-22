@@ -1083,6 +1083,7 @@ async def create_ma_session(
                         {
                             **snapshot.model_dump(mode="python"),
                             "door_mount": evidence.door_mount,
+                            "has_declared_receiver": True,
                             "tools_sha256": evidence.tools_sha256,
                             "mcp_servers_sha256": evidence.mcp_servers_sha256,
                         }

@@ -43,7 +43,7 @@ from daimon.core.stores.domain import (
 )
 from daimon.core.stores.worker_ownership import owner_is_alive
 from pydantic import JsonValue, ValidationError
-from sqlalchemy import and_, func, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -297,7 +297,10 @@ async def thread_had_receiver(
             ThreadSession.tenant_id == tenant_id,
             ThreadSession.platform == platform,
             ThreadSession.thread_id == thread_id,
-            ThreadSession.effective_config["door_mount"].astext.is_not(None),
+            or_(
+                ThreadSession.effective_config.contains({"has_declared_receiver": True}),
+                ThreadSession.effective_config["door_mount"].astext.is_not(None),
+            ),
         )
         .limit(1)
     )

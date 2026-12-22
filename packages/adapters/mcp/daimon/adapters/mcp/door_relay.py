@@ -71,11 +71,12 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-__all__ = ["SessionRequest", "build_door_handler", "served_receiver"]
+__all__ = ["SessionRequest", "build_door_handler", "receiver_tool_error", "served_receiver"]
 
 log = structlog.get_logger(__name__)
 
 _CONTRADICTORY_DATA = (ValidationError, UnflushedReadState, MultipleResultsFound)
+_CALL_FAILED = "I couldn’t use this data server. Please try again."
 # Only these resolver operations perform local database I/O.
 _LOCAL_AGENT_READS = (
     SelfHostedAgents.list.__code__,
@@ -92,12 +93,26 @@ def _refuse(
     return Response(status_code=status) if response is None else response
 
 
-def _read_refusal(reason: ReadRefusalReason, admitted: DoorRequest, server: str) -> Response:
+def receiver_tool_error(request_id: JsonValue, message: str) -> Response:
+    return JSONResponse(
+        {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": {"isError": True, "content": [{"type": "text", "text": message}]},
+        }
+    )
+
+
+def _read_refusal(
+    reason: ReadRefusalReason, admitted: DoorRequest, server: str, *, by_session: bool = False
+) -> Response:
     match reason:
         case "credential":
             return _refuse(401, reason, server)
         case "cancelled" | "expired" | "unavailable":
-            return _refuse(503, reason, server)
+            if not by_session:
+                return _refuse(503, reason, server)
+            message = _CALL_FAILED
         case "invocation":
             message = "Please mention me once more in this thread so I can check the data."
         case "incapable":
@@ -117,6 +132,10 @@ def _read_refusal(reason: ReadRefusalReason, admitted: DoorRequest, server: str)
 
     if "id" not in admitted.body:
         return _refuse(403, reason, server)
+    if by_session:
+        return _refuse(
+            200, reason, server, response=receiver_tool_error(admitted.body["id"], message)
+        )
     response = JSONResponse(
         {
             "jsonrpc": "2.0",
@@ -421,6 +440,17 @@ def build_door_handler(
             return await list_for_session(request, request_deadline)
         timeout = asyncio.timeout_at(request_deadline)
         server = None
+
+        def refuse(status: int, reason: str) -> Response:
+            if isinstance(request, SessionRequest) and request.body["method"] == "tools/call":
+                return _refuse(
+                    200,
+                    reason,
+                    server,
+                    response=receiver_tool_error(request.body["id"], _CALL_FAILED),
+                )
+            return _refuse(status, reason, server)
+
         try:
             async with timeout:
                 if by_session:
@@ -433,22 +463,22 @@ def build_door_handler(
                         or not canonical_door_post(request, name)
                         or (served := served_receiver(settings, name)) is None
                     ):
-                        return _refuse(503, "receiver_not_ready", server)
+                        return refuse(503, "receiver_not_ready")
                     registration, declaration = served
                 server = declaration.name
 
                 configured_secret = settings.mcp.jwt_secret
                 if configured_secret is None or server not in signer.door_names:
-                    return _refuse(503, "receiver_not_ready", server)
+                    return refuse(503, "receiver_not_ready")
                 try:
                     secret = configured_secret.get_secret_value().encode("utf-8")
                 except UnicodeError:
-                    return _refuse(503, "receiver_not_ready", server)
+                    return refuse(503, "receiver_not_ready")
                 if len(secret) < 32:
-                    return _refuse(503, "receiver_not_ready", server)
+                    return refuse(503, "receiver_not_ready")
                 token = request.credential if by_session else door_bearer(request)
                 if token is None:
-                    return _refuse(401, "no_bearer", server)
+                    return refuse(401, "no_bearer")
                 if by_session:
                     try:
                         admitted = request.admitted()
@@ -460,7 +490,7 @@ def build_door_handler(
                     reason = {400: "malformed_request", 413: "request_too_large"}.get(
                         admitted.status, "receiver_not_ready"
                     )
-                    return _refuse(admitted.status, reason, server)
+                    return refuse(admitted.status, reason)
 
                 assert declaration.workspaces is not None
                 (workspace,) = declaration.workspaces
@@ -469,10 +499,10 @@ def build_door_handler(
                 if admitted.body["method"] == "tools/call":
                     call = _call_inputs(admitted)
                     if call is None or not call[0] or call[0] != call[0].strip():
-                        return _refuse(400, "malformed_request", server)
+                        return refuse(400, "malformed_request")
                     tool_name, arguments = call
                     if expiry := _expiry_reason(monotonic(), request_deadline):
-                        return _refuse(503, expiry, server)
+                        return refuse(503, expiry)
                     try:
                         dispatch = await decide_read(
                             sessions,
@@ -485,10 +515,12 @@ def build_door_handler(
                             arguments=arguments,
                         )
                     except ReadRefused as refusal:
-                        return _read_refusal(refusal.reason, admitted, server)
+                        return _read_refusal(
+                            refusal.reason, admitted, server, by_session=by_session
+                        )
                     document = dispatch.document
                     if not _matches_dispatch(admitted, dispatch):
-                        return _read_refusal("access", admitted, server)
+                        return _read_refusal("access", admitted, server, by_session=by_session)
                     authority_deadline = dispatch.deadline
                 else:
                     assert isinstance(token, str)  # A session's list is answered above.
@@ -501,13 +533,13 @@ def build_door_handler(
                             secret=secret,
                         )
                     except _CONTRADICTORY_DATA:
-                        return _refuse(503, "unavailable", server)
+                        return refuse(503, "unavailable")
                     except Exception as error:
                         if not is_database_io_failure(error):
                             raise
-                        return _refuse(503, "unavailable", server)
+                        return refuse(503, "unavailable")
                     if discovery_facts is None:
-                        return _refuse(401, "token_rejected", server)
+                        return refuse(401, "token_rejected")
                     confirmed = await _confirm_discovery(
                         sessions,
                         settings=settings,
@@ -521,7 +553,7 @@ def build_door_handler(
 
                 sign_by = min(request_deadline, authority_deadline)
                 if expiry := _expiry_reason(monotonic(), request_deadline, authority_deadline):
-                    return _refuse(503, expiry, server)
+                    return refuse(503, expiry)
                 buffered = await buffer_door_reply(
                     admitted,
                     declaration,
@@ -534,49 +566,51 @@ def build_door_handler(
                 try:
                     if buffered.status not in (200, 202, 204):
                         if buffered.status == 403:
-                            return _read_refusal("access", admitted, server)
+                            return _read_refusal("access", admitted, server, by_session=by_session)
                         if buffered.status == 503:
                             expiry = _expiry_reason(
                                 monotonic(), request_deadline, authority_deadline
                             )
-                            return _refuse(503, expiry or "receiver_not_ready", server)
+                            return refuse(503, expiry or "receiver_not_ready")
                         reason = {400: "malformed_request", 413: "request_too_large"}.get(
                             buffered.status, "exchange_failed"
                         )
-                        return _refuse(buffered.status, reason, server)
+                        return refuse(buffered.status, reason)
 
                     call_id_digest = None
                     if dispatch is not None:
                         if not _correlates(buffered, dispatch):
-                            return _refuse(502, "invalid_response", server)
+                            return refuse(502, "invalid_response")
                         call_id_digest = buffered.call_id_digest
 
                     if expiry := _expiry_reason(monotonic(), request_deadline):
-                        return _refuse(503, expiry, server)
+                        return refuse(503, expiry)
                     try:
                         answer = public_door_answer(admitted, buffered)
                     except (ValueError, RecursionError):
-                        return _refuse(502, "invalid_response", server)
+                        return refuse(502, "invalid_response")
+                    if by_session and answer is not None and "error" in answer:
+                        return refuse(502, "exchange_failed")
                     try:
                         if answer is None:
                             response = Response(status_code=buffered.status)
                         else:
                             response = JSONResponse(answer, status_code=buffered.status)
                     except (TypeError, ValueError, RecursionError):
-                        return _refuse(502, "invalid_response", server)
+                        return refuse(502, "invalid_response")
                     finally:
                         del answer
                 finally:
                     del buffered
 
                 if expiry := _expiry_reason(monotonic(), request_deadline):
-                    return _refuse(503, expiry, server)
+                    return refuse(503, expiry)
                 if call_id_digest is not None:
                     log.info("door.read_released", server=server, call_id_digest=call_id_digest)
                 return response
         except TimeoutError:
             if not timeout.expired():
                 raise
-            return _refuse(503, "request_expired", server)
+            return refuse(503, "request_expired")
 
     return handle_door_request
