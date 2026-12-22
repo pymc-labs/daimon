@@ -103,6 +103,7 @@ class PreparedReplacement:
 
     system_blocks: tuple[BetaManagedAgentsSystemContentBlockParam, ...] = ()
     """Empty when the destination model does not accept `system.message`."""
+    has_previous_session: bool = False
 
 
 class WorkspaceTransfer(Protocol):

@@ -767,6 +767,23 @@ def test_the_personal_store_is_told_apart_by_id_whatever_the_mount_order(
         assert retrieved.shared_memory_read_only is shared_read_only
 
 
+def test_a_read_only_held_web_session_records_channel_memory_only() -> None:
+    session = _session_with_memory(
+        BetaManagedAgentsMemoryStoreResource(
+            memory_store_id="memstore_held", type="memory_store", access="read_only"
+        )
+    )
+    session.metadata["daimon_channel"] = "web:visitor"
+    snapshot = _snapshot_from_created_session(
+        session,
+        repo_token_issued_at=None,
+        vault_id=None,
+        sent_skills=(),
+        memory_scope="channel:web:web:visitor",
+    )
+    assert snapshot.memory_read_only and not snapshot.shared_memory_read_only
+
+
 @pytest.mark.parametrize(
     ("shared", "personal", "read_only"),
     [

@@ -635,6 +635,7 @@ def _replaced_outcome(
         transfer_kind=replacement.transfer_kind,
         user_prefix=replacement.user_prefix,
         system_blocks=replacement.system_blocks,
+        has_previous_session=replacement.has_previous_session,
     )
 
 

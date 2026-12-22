@@ -601,6 +601,7 @@ def snapshot_from_created_session(
         update={
             "mcp_hold": mcp_hold,
             "memory_scope": memory_scope,
+            "shared_memory_read_only": memory_scope is None and snapshot.shared_memory_read_only,
             "identity_features": identity_features,
             "model_effort": model_effort,
             "loadable_skills": skill_versions(loadable_skills),

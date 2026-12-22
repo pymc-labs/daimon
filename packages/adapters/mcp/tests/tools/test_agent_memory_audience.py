@@ -84,6 +84,7 @@ async def _open(
     routine: bool = False,
     write: bool = False,
     personal_on: bool = True,
+    hold: TurnHold | None = None,
 ) -> HostMemoryPlace:
     tenant, account = uuid.uuid4(), uuid.uuid4()
     auth: AuthIdentity = auth_identity(
@@ -95,6 +96,7 @@ async def _open(
         no_confirmation_surface=not selfhosted,
         anthropic_disabled=selfhosted,
         host_builtins=routine,
+        hold=hold,
         **({"workflow_run_id": uuid.uuid4(), "execution_id": uuid.uuid4()} if step else {}),
     )
     runtime = cast(
@@ -261,6 +263,29 @@ async def test_web_memory_refuses_shared_writes_and_ignores_the_dm_only_switch(
     else:
         await write(personal=True)
         store.create.assert_awaited_once()
+
+
+async def test_a_held_web_chat_can_write_its_channel_memory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SimpleNamespace(records=AsyncMock(return_value=[]), create=AsyncMock(return_value=True))
+
+    async def channel_store(memory: host_memory.HostMemory) -> object:
+        assert memory._kind == "channel"  # pyright: ignore[reportPrivateUsage]
+        return store
+
+    monkeypatch.setattr(host_memory.HostMemory, "_store", channel_store)
+    place = await _open(
+        monkeypatch,
+        mode="on",
+        platform="web",
+        parent="web:visitor",
+        thread="web:thread",
+        hold=TurnHold("web", "web:visitor", client=True),
+        write=True,
+    )
+    assert not place.read_only
+    store.create.assert_awaited_once()
 
 
 @pytest.mark.parametrize("destination", ["owner-dm", "room", "own-transcript"])

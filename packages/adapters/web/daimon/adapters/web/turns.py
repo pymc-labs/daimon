@@ -604,7 +604,9 @@ class WebTurns:
                 thread_id=key,
                 external_user_id=principal.external_id,
                 user_message=(
-                    f"{controls}\n\n{prefix}{said(message)}" if prepared.reused else await reseed()
+                    f"{controls}\n\n{prefix}{said(message)}"
+                    if prepared.reused or prepared.continuity.has_previous_session
+                    else await reseed()
                 ),
                 # Page text never briefs the agent's MCP servers or counts as the person's question.
                 request_text=None if message.blocks.from_page or watch else message.content,

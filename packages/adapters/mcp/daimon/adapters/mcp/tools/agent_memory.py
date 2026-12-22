@@ -119,8 +119,10 @@ async def open_host_memory(
                 )
                 or read_only
             )
-    private_shared_read_only = not personal and private_chat_shared_memory_read_only(
-        channel_id=origin.parent_channel_id, is_dm=is_dm
+    private_shared_read_only = (
+        not personal
+        and auth.hold is None
+        and private_chat_shared_memory_read_only(channel_id=origin.parent_channel_id, is_dm=is_dm)
     )
     if personal and chat is not None and not chat.personal_memory:
         # Mounted only for a conversation opened with it (the hub's), as on Claude.

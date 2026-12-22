@@ -198,6 +198,8 @@ class ContinuityOutcome:
     # A moved conversation's files for a self-hosted workspace, sent with the first
     # message (`daimon.core.media.files`). Held in memory, never stored.
     files: tuple[WorkspaceFile, ...] = field(default=(), repr=False)
+    # The prefix includes quoted conversation, which an adapter needn't seed again.
+    has_previous_session: bool = False
 
     def session_state(self) -> SessionState:
         """This bind as `<turn_controls>` facts.

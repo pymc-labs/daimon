@@ -31,6 +31,7 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.artifact_pages.access import PageChange
 from daimon.core.config import ArtifactPagesSettings
 from daimon.core.errors import TurnError
+from daimon.core.handoff_context import TranscriptTurn, render_previous_session
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import accounts, spend_allowances, tenants, turn_outcomes, usage_events
 from daimon.core.stores import artifact_pages as artifact_store
@@ -40,10 +41,12 @@ from daimon.core.stores.agent_memory_stores import insert_memory_store, insert_p
 from daimon.core.stores.domain import FeatureTarget, Role, WebMessageBlocks, WebThreadRow
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.shared_channels import is_channel_shared
+from daimon.core.stores.thread_models import set_thread_model
 from daimon.core.stores.thread_sessions import get_live_thread_session
 from daimon.core.turn.state import TextBlock, TurnState
 from daimon.core.turn.termination import TerminationReason
 from daimon.core.web_identity import place_of, principal_of, thread_key
+from daimon.core.workspace_transfer import TranscriptOnly
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.turn_router import AGENT_ID, AGENT_TEXT, ENV_ID, build_turn_router
 from mux.testing.drivers.anthropic.ma import MARouter, json_body, sse_response
@@ -133,10 +136,44 @@ async def test_a_turn_streams_its_answer_and_saves_it(
     assert turns.streams.running(thread.id) is None, "the stream closes with the turn"
 
 
-@pytest.mark.parametrize("personal_enabled", [True, False], ids=["personal", "shared-only"])
-async def test_an_existing_web_chat_switches_memory_access_once_and_replays_its_text(
-    db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path, personal_enabled: bool
+@pytest.mark.parametrize(
+    ("replacement", "personal_enabled"),
+    [
+        ("memory", True),
+        ("memory", False),
+        ("model-with-transcript", True),
+        ("model-without-transcript", True),
+    ],
+    ids=["private-memory", "shared-only", "model-with-transcript", "model-without-transcript"],
+)
+async def test_a_replaced_web_session_receives_its_history_once(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    personal_enabled: bool,
+    replacement: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    first_question = "remember the first question"
+    next_model = "claude-opus-5-5"
+    change_model = replacement.startswith("model")
+    transferred = []
+
+    async def transfer(*args: Any, **kwargs: Any) -> TranscriptOnly:
+        transferred.append(kwargs["old_session_id"])
+        transcript = (
+            render_previous_session(
+                [
+                    TranscriptTurn(role="user", text=first_question),
+                    TranscriptTurn(role="agent", text=AGENT_TEXT),
+                ],
+                from_agent_name=DEFAULT_AGENT_NAME,
+            )
+            if replacement == "model-with-transcript"
+            else ""
+        )
+        return TranscriptOnly(transcript=transcript, gap_reason="checkpoint_timeout")
+
+    monkeypatch.setattr("daimon.core.workspace_transfer.transfer_workspace", transfer)
     ws = await funded_workspace(db_session_factory)
     agent_uuid = derive_agent_uuid(tenant_id=ws.tenant_id, ma_agent_id=AGENT_ID)
     async with db_session_factory.begin() as session:
@@ -186,7 +223,7 @@ async def test_an_existing_web_chat_switches_memory_access_once_and_replays_its_
         shared_instructions.append(
             next(r["instructions"] for r in resources if r["memory_store_id"] == "mem_shared")
         )
-        if len(mounts) == 1:
+        if len(mounts) == 1 and not change_model:
             # The first response represents a session made by the previous deployment.
             for resource in resources:
                 resource["access"] = "read_write"
@@ -194,6 +231,7 @@ async def test_an_existing_web_chat_switches_memory_access_once_and_replays_its_
             id=f"sess_web_{len(mounts)}",
             agent_id=AGENT_ID,
             environment_id=ENV_ID,
+            model=next_model if change_model and len(mounts) > 1 else None,
             metadata=body["metadata"],
             resources=resources,
         )
@@ -204,7 +242,7 @@ async def test_an_existing_web_chat_switches_memory_access_once_and_replays_its_
     turns = build_turns(db_session_factory, router, tmp_path)
     assert turns.deps.settings is not None
     turns.deps.settings.anthropic.api_key = SecretStr("test")
-    thread, message = await new_thread(db_session_factory, ws, "remember the first question")
+    thread, message = await new_thread(db_session_factory, ws, first_question)
 
     async def send() -> None:
         stream = turns.start(person=ws.person, principal=principal, thread=thread, message=message)
@@ -213,7 +251,16 @@ async def test_an_existing_web_chat_switches_memory_access_once_and_replays_its_
         assert events[-1]["message"]["content"] == AGENT_TEXT, events
 
     await send()
-    for question in ("switch access", "continue once", "continue twice"):
+    if change_model:
+        async with db_session_factory.begin() as session:
+            await set_thread_model(
+                session,
+                tenant_id=ws.tenant_id,
+                platform="web",
+                thread_id=thread_key(thread.id),
+                model=next_model,
+            )
+    for question in ("next question", "continue once", "continue twice"):
         async with db_session_factory.begin() as session:
             message, _ = await chat_store.insert_user_message(
                 session,
@@ -226,6 +273,7 @@ async def test_an_existing_web_chat_switches_memory_access_once_and_replays_its_
         await send()
 
     assert hits == ["sess_web_1", "sess_web_2", "sess_web_2", "sess_web_2"]
+    assert transferred == (["sess_web_1"] if change_model else [])
     assert mounts[1] == {
         "mem_shared": "read_only",
         **({"mem_personal": "read_write"} if personal_enabled else {}),
@@ -256,9 +304,9 @@ async def test_an_existing_web_chat_switches_memory_access_once_and_replays_its_
     ]
     assert len(prompts) == 4
     assert "<previous_session" not in prompts[0], "a new chat has no earlier text to send"
-    assert "<previous_session" in prompts[1]
-    assert "remember the first question" in prompts[1] and AGENT_TEXT in prompts[1]
-    assert all("remember the first question" not in prompt for prompt in prompts[2:])
+    assert prompts[1].count("<previous_session ") == 1
+    assert prompts[1].count(first_question) == 1 and AGENT_TEXT in prompts[1]
+    assert all(first_question not in prompt for prompt in prompts[2:])
 
 
 async def test_a_reply_carries_the_pages_its_turn_published(
