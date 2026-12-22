@@ -9,7 +9,7 @@ import json
 import ssl
 import traceback
 from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
@@ -2284,3 +2284,329 @@ async def test_discovery_deadline_includes_agent_retrieval(discovery, wire, monk
     assert (response.status_code, response.content) == (503, b"")
     assert not wire.calls and not wire.signatures
     _refusal(logs, 503, "request_expired")
+
+
+@pytest.mark.parametrize("read_setup", [True], indirect=True)
+@pytest.mark.parametrize(
+    "case",
+    [
+        "success",
+        "stop_before_send",
+        "stamp_withdrawn",
+        "stop_after_send",
+        "lost_reply",
+        "lost_commit",
+        "commit_deadline",
+        "receiver_refused",
+        "signing_error",
+        "classification_error",
+        "cancel_after_send",
+        "private",
+        "held",
+        "invalid_number",
+    ],
+)
+async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, case, monkeypatch):
+    import socket
+
+    import jwt
+    from daimon.adapters.mcp import door_send, door_write_protocol
+    from daimon.core import door_execution
+    from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
+    from daimon.core.door_issue import IssuedApproval, issue_approval
+    from daimon.core.stores.turn_origins import revoke_origin_read_stamp
+    from daimon_door import CardWrite
+    from sqlalchemy.orm import Session
+
+    from packages.core.tests.test_door_issue import (
+        _rows,
+        approve_write,
+        build_issuer,
+        stop_write_turn,
+    )
+
+    context, ca = _server_tls(tmp_path)
+    listener = socket.create_server(("127.0.0.1", 0))
+    listener.setblocking(False)
+    await_tls = asyncio.Event()
+    connected = asyncio.Event()
+    received = asyncio.Event()
+    send_reply = asyncio.Event()
+    calls = []
+    signed_at = []
+    before_claim = now = datetime.now(UTC)
+    suppressed = case in {"stop_before_send", "stamp_withdrawn"}
+
+    async def serve():
+        loop = asyncio.get_running_loop()
+        connection, _ = await loop.sock_accept(listener)
+        connection.setblocking(False)
+        connected.set()
+        try:
+            await await_tls.wait()
+            reader = asyncio.StreamReader()
+            protocol = asyncio.StreamReaderProtocol(reader)
+            transport, _ = await loop.connect_accepted_socket(
+                lambda: protocol, connection, ssl=context
+            )
+            writer = asyncio.StreamWriter(transport, protocol, reader, loop)
+            try:
+                first_byte = await reader.readexactly(1)
+            except (asyncio.IncompleteReadError, ConnectionResetError):
+                assert suppressed
+                return
+            assert not suppressed
+            head = first_byte + await reader.readuntil(b"\r\n\r\n")
+            headers = {
+                name.lower(): value
+                for name, value in (
+                    line.split(": ", 1) for line in head.decode().rstrip().split("\r\n")[1:]
+                )
+            }
+            envelope = json.loads(await reader.readexactly(int(headers["content-length"])))
+            identity = await receiver.token(headers["authorization"], envelope["method"])
+            signed_at.append(
+                jwt.decode(
+                    headers["authorization"].removeprefix("Bearer "),
+                    key.public_key(),
+                    algorithms=["EdDSA"],
+                    options={"verify_iat": False},
+                    audience=declaration.audience,
+                )["iat"]
+            )
+            checked = receiver.call(identity, envelope["params"])
+            calls.append(checked)
+            received.set()
+            await send_reply.wait()
+            if case not in {"lost_reply", "cancel_after_send"}:
+                reply = RESULT
+                if case == "receiver_refused":
+                    reply = b'{"jsonrpc":"2.0","id":9,"result":{"isError":true,"content":[{"type":"resource_link","name":"Secret","uri":"https://example.test/a"},{"type":"text","text":"Page not found","_meta":{"private":"hidden"}}]}}'
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                    + f"Content-Length: {len(reply)}\r\n\r\n".encode()
+                    + reply
+                )
+                await writer.drain()
+        finally:
+            if "writer" in locals():
+                writer.close()
+                with suppress(ConnectionResetError):
+                    await writer.wait_closed()
+            else:
+                connection.close()
+
+    url = f"https://127.0.0.1:{listener.getsockname()[1]}/mcp"
+    server_task = handler_task = None
+    try:
+        kwargs = await build_issuer(read_setup, receiver_url=url, certificate=ca)
+        kwargs["call"].input["name"] = 1
+        read_setup.queue()
+        approval = await issue_approval(read_setup.sessions, **kwargs)
+        assert isinstance(approval, IssuedApproval)
+        await approve_write(read_setup, approval.row)
+        settings = kwargs["settings"]
+        (declaration,) = settings.mcp_identity.doors
+        (workspace,) = declaration.workspaces
+        key = generate_signing_key()
+        receiver = Door(
+            declaration.name,
+            [key.public_key()],
+            workspace=workspace,
+            issuer=declaration.issuer,
+            spent=MemorySpentIds(),
+            tools=declaration.door.tools,
+        )
+        signer = IdentitySigner(key, door_names=frozenset({declaration.name}), doors=(declaration,))
+
+        def broken_signer(*_args):
+            raise RuntimeError("signing failed")
+
+        def broken_classifier(**_kwargs):
+            raise RuntimeError("answer handling failed")
+
+        if case == "signing_error":
+            monkeypatch.setattr(signer, "approved_write_token", broken_signer)
+        if case == "classification_error":
+            assert door_send.classify_write_response is door_write_protocol.classify_write_response
+            monkeypatch.setattr(door_send, "classify_write_response", broken_classifier)
+        if case == "success":
+
+            async def advance_wall_clock(_request):
+                nonlocal now
+                now += timedelta(seconds=1)
+
+            read_setup.interleave = advance_wall_clock
+        handler = door_relay.build_door_handler(
+            settings=settings,
+            discord=kwargs["discord"],
+            signer=signer,
+            client=kwargs["client"],
+            resolver=new_resolver_cache(),
+            sessions=read_setup.sessions,
+            utc_now=lambda: now,
+        )
+        credential = kwargs["credential"]
+        if case == "private":
+            credential = replace(credential, session_kind="private")
+        if case == "held":
+            credential = replace(credential, hold=TurnHold("discord", GENERAL, False))
+        number = b"1.00000000000000001" if case == "invalid_number" else b"1.0"
+        raw = (
+            b'{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"revise","arguments":{"name":'
+            + number
+            + b"}}}"
+        )
+        request = door_relay.SessionRequest(
+            credential,
+            kwargs["registration"],
+            declaration,
+            json.loads(raw),
+            raw,
+        )
+        async with asyncio.timeout(4):
+            if case in {"private", "held", "invalid_number"}:
+                response = await handler(request)
+            elif case == "signing_error":
+                read_setup.queue()
+                response = await handler(request)
+                with pytest.raises(BlockingIOError):
+                    listener.accept()
+            elif case in {"lost_commit", "commit_deadline"}:
+                read_setup.queue()
+                engine = read_setup.sessions.kw["bind"].sync_engine
+                claim_updated = False
+                claim_committed = False
+                remaining = door_execution._remaining
+
+                if case == "commit_deadline":
+                    monkeypatch.setattr(
+                        door_execution,
+                        "_remaining",
+                        lambda deadline: 0.0 if claim_committed else remaining(deadline),
+                    )
+
+                def observe_update(_conn, _cursor, statement, parameters, *_rest):
+                    nonlocal claim_updated
+                    if statement.startswith("UPDATE write_proofs SET") and "claimed" in parameters:
+                        claim_updated = True
+
+                def lose_ack(_session):
+                    nonlocal claim_committed
+                    if claim_updated:
+                        claim_committed = True
+                        if case == "lost_commit":
+                            raise asyncpg.ConnectionDoesNotExistError("lost claim acknowledgement")
+
+                event.listen(engine, "after_cursor_execute", observe_update)
+                event.listen(Session, "after_commit", lose_ack)
+                try:
+                    response = await handler(request)
+                finally:
+                    event.remove(Session, "after_commit", lose_ack)
+                    event.remove(engine, "after_cursor_execute", observe_update)
+                assert claim_updated
+                with pytest.raises(BlockingIOError):
+                    listener.accept()
+            else:
+                read_setup.queue()
+                server_task = asyncio.create_task(serve())
+                handler_task = asyncio.create_task(handler(request))
+                await connected.wait()
+                assert (await _rows(read_setup))[0].status == "claimed"
+                if case == "success":
+                    read_setup.queue()
+                    duplicate = await handler(request)
+                    assert duplicate.status_code == 200
+                    retry = json.loads(duplicate.body)["result"]
+                    assert (
+                        retry["isError"]
+                        and "may already have been made" in retry["content"][0]["text"]
+                    )
+                    assert calls == []
+                if case == "stop_before_send":
+                    await stop_write_turn(read_setup, credential)
+                if case == "stamp_withdrawn":
+                    lease = read_setup.lease
+                    async with read_setup.sessions.begin() as writer:
+                        await revoke_origin_read_stamp(
+                            writer,
+                            origin_id=read_setup.origin.id,
+                            expected_binding=(credential.grant, lease.holder, lease.fence),
+                        )
+                await_tls.set()
+                if not suppressed:
+                    await received.wait()
+                    if case == "stop_after_send":
+                        await stop_write_turn(read_setup, credential)
+                if case == "cancel_after_send":
+                    import daimon.core.door_send as core_send
+
+                    settlement_started = asyncio.Event()
+                    release_settlement = asyncio.Event()
+                    clock = mux_state.database_clock
+
+                    async def blocked_clock(db):
+                        settlement_started.set()
+                        await release_settlement.wait()
+                        return await clock(db)
+
+                    with monkeypatch.context() as patch:
+                        patch.setattr(core_send.mux_state, "database_clock", blocked_clock)
+                        handler_task.cancel()
+                        await settlement_started.wait()
+                        handler_task.cancel()
+                        await asyncio.sleep(0)
+                        release_settlement.set()
+                        with pytest.raises(asyncio.CancelledError):
+                            await handler_task
+                    send_reply.set()
+                    await server_task
+                    (row,) = await _rows(read_setup)
+                    assert row.status == "unconfirmed" and row.receipt.reason == "answer_lost"
+                    return
+                send_reply.set()
+                response = await handler_task
+                await server_task
+        assert response.status_code == 200
+        result = json.loads(response.body)["result"]
+        (row,) = await _rows(read_setup)
+        if case in {"private", "held", "invalid_number"}:
+            assert row.status == "approved" and calls == []
+            assert result["content"][0]["text"] == REFUSE_WRITE_NEEDS_PERSON
+        elif case == "lost_commit":
+            assert row.status == "claimed" and calls == []
+            assert result["isError"]
+        elif suppressed or case in {"signing_error", "commit_deadline"}:
+            assert row.status == "failed" and row.receipt.reason == "not_sent" and calls == []
+            assert result["isError"] and result["content"][0]["text"].startswith("Couldn't save")
+        else:
+            (call,) = calls
+            assert call.signed_arguments == '{"name":1}'
+            assert isinstance(call.document.operation, CardWrite)
+            assert call.document.operation.id == str(row.id)
+            if case in {"lost_reply", "classification_error"}:
+                assert row.status == "unconfirmed" and row.receipt.reason == "answer_lost"
+                assert result["isError"] and "couldn't confirm" in result["content"][0]["text"]
+            elif case == "receiver_refused":
+                assert row.status == "failed" and row.receipt.reason == "receiver_refused"
+                (summary,) = result["content"]
+                assert summary["text"] == (
+                    "The change was approved but couldn't be saved. A new approval is needed to try again.\n"
+                    "Page not found"
+                )
+            else:
+                assert row.status == "done" and result["content"][0]["text"] == "28"
+            if case == "success":
+                assert signed_at == [int((before_claim + timedelta(seconds=2)).timestamp())]
+            if case in {"success", "lost_reply"}:
+                read_setup.queue()
+                retry = json.loads((await handler(request)).body)["result"]
+                expected = "was already made" if case == "success" else "may already have been made"
+                assert retry["isError"] and expected in retry["content"][0]["text"]
+    finally:
+        listener.close()
+        for task in (handler_task, server_task):
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)

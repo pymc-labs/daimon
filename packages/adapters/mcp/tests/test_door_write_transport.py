@@ -675,13 +675,15 @@ class Rig:
             saved_guard = transport._guard
 
             @asynccontextmanager
-            async def guard(engine: AsyncEngine, claim: WriteProofRow, deadline: float):
+            async def guard(
+                engine: AsyncEngine, claim: WriteProofRow, deadline: float, before_send
+            ):
                 rig.guard_entries += 1
                 rig.trace.append("guard_enter")
                 if rig.on_guard_entry is not None:
                     rig.on_guard_entry()
                 try:
-                    async with saved_guard(engine, claim, deadline):
+                    async with saved_guard(engine, claim, deadline, before_send):
                         rig.guard_open = True
                         yield
                 finally:
@@ -1048,7 +1050,13 @@ def bind(world: World, **changes: Any) -> Owner:
     return Owner(**values)
 
 
-async def exchange(transport: Any, world: World, owner: Owner) -> Any:
+async def _no_stop_check(_session: AsyncSession) -> None:
+    pass
+
+
+async def exchange(
+    transport: Any, world: World, owner: Owner, *, before_send=_no_stop_check
+) -> Any:
     return await transport.exchange_write(
         engine=world.engine,
         claim=owner.claim,
@@ -1059,6 +1067,7 @@ async def exchange(transport: Any, world: World, owner: Owner) -> Any:
         dispatch_deadline=owner.dispatch_deadline,
         request_deadline=owner.request_deadline,
         consume=owner.holder,
+        before_send=before_send,
     )
 
 
@@ -1168,7 +1177,7 @@ def scan(source: str) -> list[int]:
     return found
 
 
-def test_write_transport_has_no_production_importer() -> None:
+def test_write_transport_has_only_the_approved_send_importer() -> None:
     root = Path(__file__).resolve().parents[4]
     target = root / "packages/adapters/mcp/daimon/adapters/mcp/door_write_transport.py"
     assert target.is_file()
@@ -1208,7 +1217,8 @@ def test_write_transport_has_no_production_importer() -> None:
         if "door_write_transport" in source or "exchange_write" in source
         for line in scan(source)
     ]
-    assert importers == []
+    send_path = "packages/adapters/mcp/daimon/adapters/mcp/door_send.py"
+    assert {relative for relative, _ in importers} == {send_path}
 
 
 # Verified exchange and exact response values
@@ -4743,7 +4753,7 @@ async def test_loss_never_restores_the_original_right(world: World, transport, n
     assert uncertain.unconfirmed_at == at(5)
     assert uncertain.receipt is not None and uncertain.receipt.reason == "answer_lost"
     again = await world.case.commit(world.case.claim(), seconds=6)
-    assert again.outcome is proofs.Outcome.REFUSED
+    assert again.outcome is proofs.Outcome.UNCONFIRMED
     assert await committed(world) == uncertain
     assert failures == []
     await assert_released(world)

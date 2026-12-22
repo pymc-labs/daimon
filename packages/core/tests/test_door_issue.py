@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from dataclasses import replace
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
@@ -19,12 +20,13 @@ from daimon.core.mcp_auth import SessionCredential, mint_chat_mcp_token
 from daimon.core.mux_backend import resource_scope
 from daimon.core.session_snapshot import DeclaredReceiver, canonical_json
 from daimon.core.stores import mux_state
+from daimon.core.stores.discord_admission_kv import mark_material_change
 from daimon.core.stores.domain import WriteProofRow
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.platform_names import KnownName, upsert_user_names
 from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
 from daimon_door import digest
-from sqlalchemy import select
+from sqlalchemy import select, update
 from structlog.testing import capture_logs
 
 from .test_door_decision import SECRET, SESSION_PATH, ReadSetup
@@ -47,16 +49,24 @@ pytestmark = pytest.mark.parametrize("read_setup", [True], indirect=True)
 
 @pytest.fixture
 async def issuer(read_setup: ReadSetup, request):
-    setup = read_setup
+    return await build_issuer(read_setup, needs_person=getattr(request, "param", False))
+
+
+async def build_issuer(
+    setup: ReadSetup, *, needs_person=False, receiver_url=None, certificate=None
+):
     authority = setup.issued.facts.authority
     settings = setup.request["settings"]
-    if getattr(request, "param", False):
+    if needs_person or receiver_url is not None:
         (declaration,) = settings.mcp_identity.doors
         amended = declaration.model_dump(mode="json")
-        amended["door"]["tools"] = [
-            [tool, "needs_a_person" if tool == "revise" else kind]
-            for tool, kind in declaration.door.tools
-        ]
+        if needs_person:
+            amended["door"]["tools"] = [
+                [tool, "needs_a_person" if tool == "revise" else kind]
+                for tool, kind in declaration.door.tools
+            ]
+        if receiver_url is not None:
+            amended.update(url=receiver_url, ca_certificate=certificate)
         settings = settings.model_copy(
             update={"mcp_identity": McpIdentitySettings(servers=[amended])}
         )
@@ -483,3 +493,219 @@ async def test_needs_a_person_issues_a_card_with_bounded_timeout(
     assert result.row.evidence.declaration.kind == "needs_a_person"
     assert result.row.expires_at == _at(expected)
     assert result.row.evidence.execution.recovery_deadline == _at(90)
+
+
+async def stop_write_turn(read_setup, credential):
+    scope = resource_scope(
+        tenant_id=str(credential.tenant_id),
+        account_id=str(credential.account_id),
+        authorization_id="admitted-turn",
+    )
+    async with read_setup.sessions.begin() as writer:
+        await mux_state.begin_operation(
+            writer,
+            scope,
+            key="turn-1:cancel:0",
+            request_digest="stopped",
+            operation_id="stop",
+            now=read_setup.clock.now(),
+            slot=read_setup.lease.slot,
+        )
+
+
+async def approve_write(read_setup, row, *, deny=False):
+    from daimon.core.stores import write_proofs
+
+    async def compare(db, tenant, reference, records):
+        # Seed the result of a press through the real store. The send must establish its own authority.
+        live = write_proofs.Live(read_setup.origin.expires_at, read_setup.lease.expires_at)
+        return write_proofs.LockedAuthority(live, {key: live for key in records})
+
+    async def apply(event):
+        async with read_setup.sessions.begin() as writer:
+            return await write_proofs.apply(
+                writer,
+                tenant=row.tenant_id,
+                run=row.run_id,
+                event=event,
+                clock=read_setup.clock.read,
+            )
+
+    assert (await apply(write_proofs.Post(row.id, 0, "333", True, compare=compare))).row.card.posted
+    await apply(write_proofs.EnableAck(row.id, compare=compare))
+    await apply(
+        write_proofs.Press(
+            row.id,
+            ASKER,
+            GUILD,
+            THREAD,
+            "333",
+            True,
+            write_proofs.Answer.DENY if deny else write_proofs.Answer.APPROVE,
+            compare=compare,
+        )
+    )
+    assert (await _rows(read_setup))[0].status == ("denied" if deny else "approved")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "success",
+        "lost",
+        "stop",
+        "renewed",
+        "changed",
+        "expired",
+        "denied",
+        "card_denied",
+        "stored_rendering",
+        "guest",
+        "permission",
+        "seals",
+        "memory",
+    ],
+)
+async def test_send_claims_the_approved_write_once(read_setup, issuer, case):
+    from daimon.core.door_issue import IssuedApproval, issue_approval
+    from daimon.core.door_send import ClaimedWrite, claim_write, settle_write
+    from daimon.core.stores import write_proofs
+
+    issuer["call"].input["name"] = 1
+    read_setup.queue()
+    result = await issue_approval(read_setup.sessions, **issuer)
+    assert isinstance(result, IssuedApproval)
+    row = result.row
+
+    await approve_write(read_setup, row, deny=case == "card_denied")
+
+    if case == "stored_rendering":
+        async with read_setup.sessions.begin() as writer:
+            await writer.execute(
+                update(WriteProof).where(WriteProof.id == row.id).values(arguments='{ "name":1}')
+            )
+
+    credential = issuer["credential"]
+    if case == "stop":
+        await stop_write_turn(read_setup, credential)
+    elif case == "renewed":
+        async with read_setup.sessions.begin() as writer:
+            _, jti, expiry = await mint_chat_mcp_token(
+                writer,
+                account_id=credential.account_id,
+                agent_id=credential.agent_id,
+                secret=SECRET.encode(),
+                now=_at(4),
+                chat_session_id=credential.grant,
+                session_kind="room",
+            )
+        credential = replace(credential, jti=jti, expires_at=expiry)
+    elif case == "expired":
+        await read_setup.clock.set(_at(91))
+    elif case == "denied":
+        await _set_tool(read_setup.room, "tools/revise", "deny")
+    elif case == "guest":
+        read_setup.discord.member(OTHER)["roles"] = []
+        read_setup.discord.channel(GENERAL)["permission_overwrites"].append(
+            {
+                "id": OTHER,
+                "type": 1,
+                "allow": str(DISCORD_VIEW_CHANNEL | DISCORD_READ_HISTORY),
+                "deny": "0",
+            }
+        )
+        await mark_material_change(read_setup.sessions, read_setup.room.tenant_id)
+    elif case == "permission":
+        await _stored_change(read_setup.room, agent_rules={"reader": {"runs_in": []}})
+    elif case == "seals":
+        await _stored_change(read_setup.room, channel_rules={GENERAL: {"readers": "inside"}})
+    elif case == "memory":
+        read_setup.effective["resources"][0]["access"] = "read_write"
+
+    async def claim():
+        if case not in {"stop", "expired"}:
+            read_setup.queue()
+        return await claim_write(
+            read_setup.sessions,
+            settings=issuer["settings"],
+            discord=issuer["discord"],
+            client=issuer["client"],
+            credential=credential,
+            registration=issuer["registration"],
+            tool="revise",
+            arguments=prepare_arguments(
+                "tools",
+                "revise",
+                {"name": 2 if case == "changed" else 1.0},
+            ),
+            deadline=asyncio.get_running_loop().time() + 60,
+        )
+
+    if case not in {"success", "lost"}:
+        assert isinstance(await claim(), Refusal)
+        (stored,) = await _rows(read_setup)
+        if case == "stored_rendering":
+            assert stored.status == "failed" and stored.receipt.reason == "not_sent"
+        else:
+            assert stored.claimed_at is None
+        return
+    first, second = await asyncio.gather(claim(), claim())
+    assert sum(isinstance(item, ClaimedWrite) for item in (first, second)) == 1
+    claimed = first if isinstance(first, ClaimedWrite) else second
+    assert isinstance(claimed, ClaimedWrite)
+    assert claimed.arguments.ordered == '{"name":1}'
+    assert claimed.document.operation.op == claimed.arguments.op
+    assert claimed.document.operation.id == str(row.id)
+    resolution = (
+        write_proofs.Success("Updated") if case == "success" else write_proofs.WriteResolution.LOST
+    )
+    await settle_write(read_setup.sessions, claimed.row, resolution)
+    assert (await _rows(read_setup))[0].status == ("done" if case == "success" else "unconfirmed")
+    assert isinstance(await claim(), Refusal)
+
+
+async def test_claim_dispatch_uses_the_lease_renewed_during_the_provider_read(read_setup, issuer):
+    from daimon.core.door_issue import IssuedApproval, issue_approval
+    from daimon.core.door_send import ClaimedWrite, claim_write
+
+    read_setup.queue()
+    approval = await issue_approval(read_setup.sessions, **issuer)
+    assert isinstance(approval, IssuedApproval)
+    await approve_write(read_setup, approval.row)
+    # Start with seven dispatch seconds after the lease margin. Renew the same
+    # acquisition while the claim is collecting the provider records.
+    async with read_setup.sessions.begin() as writer:
+        lease = await mux_state.renew_lease(
+            writer,
+            read_setup.lease,
+            clock=read_setup.clock.read,
+            ttl=timedelta(seconds=37),
+        )
+
+    async def renew(request):
+        if request.url.path == SESSION_PATH:
+            await read_setup.clock.set(_at(16))
+            async with read_setup.sessions.begin() as writer:
+                await mux_state.renew_lease(
+                    writer,
+                    lease,
+                    clock=read_setup.clock.read,
+                    ttl=timedelta(seconds=90),
+                )
+
+    read_setup.interleave = renew
+    read_setup.queue()
+    deadline = asyncio.get_running_loop().time() + 10
+    result = await claim_write(
+        read_setup.sessions,
+        settings=issuer["settings"],
+        discord=issuer["discord"],
+        client=issuer["client"],
+        credential=issuer["credential"],
+        registration=issuer["registration"],
+        tool="revise",
+        arguments=prepare_arguments("tools", "revise", {"name": "First"}),
+        deadline=deadline,
+    )
+    assert isinstance(result, ClaimedWrite)
+    assert result.dispatch_deadline == deadline

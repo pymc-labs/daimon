@@ -48,6 +48,7 @@ from daimon.core.stores.domain import (
     Role,
     ThreadSessionRow,
     TurnOriginRow,
+    WriteProofRow,
 )
 from daimon.core.stores.external_ids import personal_email
 from daimon.core.stores.identity import (
@@ -603,6 +604,25 @@ async def _require_not_cancelled(session: AsyncSession, *, pin: ExecutionPin | L
         if record == "invalid" or record.operation.key != key or record.slot != pin.slot:
             raise ExecutionRefused("invalid")
         raise ExecutionRefused("cancelled")
+
+
+async def require_write_dispatch(session: AsyncSession, *, pin: ExecutionPin) -> None:
+    """Check both forms of Stop on the first-send guard's transaction."""
+    origin = await read_execution_origin(
+        session,
+        tenant_id=pin.tenant_id,
+        account_id=pin.account_id,
+        grant=pin.grant,
+        lock="none",
+    )
+    if isinstance(origin, str) or (
+        origin.id,
+        origin.direct_mention_message_id,
+        origin.lease_holder,
+        origin.lease_fence,
+    ) != (pin.origin_id, pin.message_id, pin.holder, pin.fence):
+        raise ExecutionRefused("changed")
+    await _require_not_cancelled(session, pin=pin)
 
 
 @dataclass(frozen=True)
@@ -1658,12 +1678,14 @@ async def run_proof_transaction[T](
     build: Callable[[write_proofs.CompareAuthority], write_proofs.AuthorityEvent],
     observe: Callable[[AsyncSession, ExecutionFacts], Awaitable[T]],
     confirm: ProofComparison[T],
+    claim_committed: Callable[[WriteProofRow], None] | None = None,
 ) -> write_proofs.Result:
     """Compare live proof authority in the store's transaction.
 
     Build once from pinned inputs. Callbacks perform local database work only.
     Confirm the original credential, candidate and subjects on A, returning
-    authority and its absolute monotonic cutoff. A result conveys no permit.
+    authority and its absolute monotonic cutoff. Record an acknowledged claim before
+    cleanup so its caller can settle it even if cleanup exceeds the deadline.
     """
     p = pin.execution
     _acquisition(p)
@@ -1800,6 +1822,12 @@ async def run_proof_transaction[T](
                 approval_expiry = row.expires_at
             await check(tx.original.db, approval_expiry=approval_expiry)
             await tx.commit()
+            if (
+                claim_committed is not None
+                and row is not None
+                and result.outcome is write_proofs.Outcome.CLAIMED
+            ):
+                claim_committed(row)
     check_time()
     return result
 

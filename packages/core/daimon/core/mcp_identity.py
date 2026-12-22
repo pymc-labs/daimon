@@ -38,7 +38,7 @@ from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url, same_as
 from daimon.core.stores.domain import ContinuationReason, TurnOriginRow
 from daimon.core.token_exchange import SUBJECT_TOKEN_TTL
 from daimon.core.turn_origin import origin_place
-from daimon_door import Document, Read, digest, document_text, key_id
+from daimon_door import CardWrite, Document, Read, digest, document_text, key_id
 
 if TYPE_CHECKING:
     from daimon.core.config import DoorServer, McpIdentitySettings, Settings
@@ -802,15 +802,26 @@ class IdentitySigner:
         def encode_door(
             server: DoorServer, workspace: str, now: datetime, document: Document | None
         ) -> tuple[str, str | None, str]:
+            if document is not None and not isinstance(document.operation, Read):
+                raise ReservedAudience("receiver registration differs")
+            return encode_document(server, workspace, now, document)
+
+        def encode_approved_write(
+            server: DoorServer, workspace: str, now: datetime, document: Document
+        ) -> tuple[str, str | None, str]:
+            if not isinstance(document.operation, CardWrite):
+                raise ReservedAudience("approved write required")
+            return encode_document(server, workspace, now, document)
+
+        def encode_document(
+            server: DoorServer, workspace: str, now: datetime, document: Document | None
+        ) -> tuple[str, str | None, str]:
             """Bind the audience bytes and return only a digest for call correlation."""
             if (
                 server not in doors
                 or server.workspaces is None
                 or workspace not in server.workspaces
-                or (
-                    document is not None
-                    and (document.server != server.name or not isinstance(document.operation, Read))
-                )
+                or (document is not None and document.server != server.name)
             ):
                 raise ReservedAudience("receiver registration differs")
             issued = int(now.timestamp())
@@ -880,6 +891,7 @@ class IdentitySigner:
             return target, door.ca_certificate, token, body
 
         self.door_token = encode_door
+        self.approved_write_token = encode_approved_write
         self.erasure_request = encode_erasure
         self._encode = encode
         self._door_names = door_names

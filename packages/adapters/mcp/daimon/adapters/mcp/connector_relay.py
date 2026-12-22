@@ -273,7 +273,9 @@ def _tool_text(text: str) -> dict[str, JsonValue]:
     return {"content": [{"type": "text", "text": text}], "isError": True}
 
 
-async def _read_message(request: Request) -> dict[str, JsonValue] | Response:
+async def _read_message(
+    request: Request,
+) -> tuple[dict[str, JsonValue], bytes] | Response:
     body = await read_capped_body(request)
     if body is None:
         return Response(status_code=413)
@@ -283,7 +285,7 @@ async def _read_message(request: Request) -> dict[str, JsonValue] | Response:
         return _error(None, -32700, "Parse error")
     if not isinstance(message, dict) or not isinstance(message.get("method"), str):
         return _error(None, -32600, "Invalid request")
-    return message
+    return message, body
 
 
 class ConnectorRelay:
@@ -335,9 +337,10 @@ class ConnectorRelay:
                 except Exception as error:
                     if request.method != "POST" or not is_database_io_failure(error):
                         raise
-                    message = await _read_message(request)
-                    if not isinstance(message, dict):
+                    parsed = await _read_message(request)
+                    if isinstance(parsed, Response):
                         raise
+                    message, _ = parsed
                     method = message["method"]
                     answer: Response | None = None
                     if "id" not in message:
@@ -384,9 +387,10 @@ class ConnectorRelay:
                 return Response(status_code=404)
         if request.method != "POST":
             return Response(status_code=405)
-        message = await _read_message(request)
-        if isinstance(message, Response):
-            return message
+        parsed = await _read_message(request)
+        if isinstance(parsed, Response):
+            return parsed
+        message, raw_body = parsed
         method = str(message["method"])
         request_id = message.get("id")
         if unverified and not hosted_receiver:
@@ -408,7 +412,7 @@ class ConnectorRelay:
         if "id" not in message:
             return Response(status_code=202)  # A notification: nothing upstream needs it.
         if credential is not None:
-            return await self._session_request(key, credential, claims, message)
+            return await self._session_request(key, credential, claims, message, raw_body)
         if turn is not None and is_eval_tenant(turn.tenant_id):
             return await answer_relayed(self._world, claims, key, message)
         if hosted_receiver and (answer := _handshake(request_id, method, key)) is not None:
@@ -470,6 +474,7 @@ class ConnectorRelay:
         credential: SessionCredential,
         claims: Mapping[str, object],
         message: dict[str, JsonValue],
+        raw_body: bytes,
     ) -> Response:
         """A Managed Agents session's request. It calls its connectors itself, so the only
         thing here for it is a declared signed receiver of its own workspace. The signed
@@ -485,7 +490,9 @@ class ConnectorRelay:
         workspace = f"{claims.get('platform')}:{claims.get('external_id')}"
         if served is not None and not is_eval_tenant(credential.tenant_id):
             if self._signed_door is not None and served[1].workspaces == frozenset({workspace}):
-                return await self._signed_door(SessionRequest(credential, *served, message))
+                return await self._signed_door(
+                    SessionRequest(credential, *served, message, raw_body)
+                )
             if method == "tools/call":
                 return receiver_tool_error(request_id, REFUSED_TEXT)
         if method == "tools/list":

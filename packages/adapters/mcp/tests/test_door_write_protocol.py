@@ -40,7 +40,10 @@ PARAMS = b'{"name":"change"'
 OK = b'{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"Added."}]}}'
 ERROR = b'{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"refused"}}'
 LOST = (WriteResolution.LOST, None)
-REFUSED = (WriteResolution.REFUSED, None)
+
+
+def _refused(reason: str | None = None) -> tuple[WriteResolution, str | None]:
+    return WriteResolution.REFUSED, reason
 
 
 def _call(raw: bytes | None = None, *, request_id: bytes = b"1") -> bytes:
@@ -119,7 +122,9 @@ def _answer(
     assert type(answer[0]) in (Success, WriteResolution)
     if type(answer[0]) is WriteResolution:
         assert answer[0] in (WriteResolution.REFUSED, WriteResolution.LOST)
-        assert answer[1] is None
+        assert answer[1] is None or (
+            answer[0] is WriteResolution.REFUSED and isinstance(answer[1], str)
+        )
     return answer
 
 
@@ -619,7 +624,7 @@ def test_write_answer_projects_public_content_and_removes_receiver_links() -> No
 
 
 def test_write_answer_distinguishes_tool_failure_and_uncertainty() -> None:
-    assert _answer(_result(write_result("Refused.", outcome="failed"))) == REFUSED
+    assert _answer(_result(write_result("Refused.", outcome="failed"))) == _refused("Refused.")
     assert _answer(_result(write_result("Sent.", outcome="unconfirmed"))) == LOST
 
     content = [{"type": "text", "text": "Added."}]
@@ -631,8 +636,8 @@ def test_write_answer_distinguishes_tool_failure_and_uncertainty() -> None:
     assert _answer(_result(with_link)) == LOST
     for marker in ("fine", "UNCONFIRMED"):
         result = {"content": content, "isError": True, "_meta": {"daimon/outcome": marker}}
-        assert _answer(_result(result)) == REFUSED, marker
-    assert _answer(_result({"content": content, "isError": True})) == REFUSED
+        assert _answer(_result(result)) == _refused("Added."), marker
+    assert _answer(_result({"content": content, "isError": True})) == _refused("Added.")
     for expected in ({"content": content, "isError": False}, {"content": content}):
         result = {**expected, "_meta": {"daimon/outcome": "unconfirmed"}}
         assert _answer(_result(result)) == (Success("Added."), expected), expected
@@ -640,20 +645,20 @@ def test_write_answer_distinguishes_tool_failure_and_uncertainty() -> None:
     template = _result({"content": [], "isError": True, "_meta": {"n": 0}})
     for token in (b"0e9999999", b"0E-9999999"):
         body = template.replace(b'"n":0', b'"n":' + token)
-        assert _answer(body) == REFUSED, token
+        assert _answer(body) == _refused(), token
     for token in (b"0e10000000", b"0E-10000000"):
         body = template.replace(b'"n":0', b'"n":' + token)
         _before_answer_json(body)
         _before_answer_json(b"data: " + body + b"\n\n", media=SSE)
 
 
-def test_write_answer_validates_rpc_refusals_without_returning_their_details() -> None:
-    assert _answer(ERROR) == REFUSED
+def test_write_answer_keeps_only_the_public_rpc_refusal_message() -> None:
+    assert _answer(ERROR) == _refused("refused")
 
     error = {"code": -32000, "message": "refused", "data": {"x": 1}, "_meta": {"x": "private"}}
     root = {"jsonrpc": "2.0", "id": 1, "error": error}
-    assert _answer(_json(root)) == REFUSED
-    assert _answer(ERROR.replace(b"-32000", b"-0")) == REFUSED
+    assert _answer(_json(root)) == _refused("refused")
+    assert _answer(ERROR.replace(b"-32000", b"-0")) == _refused("refused")
     for bad in (
         {"message": "refused"},
         {**error, "code": True},
@@ -670,7 +675,7 @@ def test_write_answer_validates_rpc_refusals_without_returning_their_details() -
     digits = b"9" * 640
     for sign in (b"", b"-"):
         code = sign + digits
-        assert _answer(ERROR.replace(b"-32000", code)) == REFUSED
+        assert _answer(ERROR.replace(b"-32000", code)) == _refused("refused")
         over = ERROR.replace(b"-32000", code + b"9")
         _before_answer_json(over)
         _before_answer_json(b"data: " + over + b"\n\n", media=SSE)
@@ -681,7 +686,7 @@ def test_write_answer_validates_rpc_refusals_without_returning_their_details() -
 
 
 def test_write_answer_limits_definitive_http_refusal_to_the_original_shape() -> None:
-    assert _answer(b"{}", status=403) == REFUSED
+    assert _answer(b"{}", status=403) == _refused()
 
     for body in (b"", b" {", b" {}", b"{ }", b"{}\n", b"null", b'{"error":1}', ERROR, OK):
         assert _answer(body, status=403) == LOST, body
@@ -693,12 +698,12 @@ def test_write_answer_limits_definitive_http_refusal_to_the_original_shape() -> 
     assert _answer(b"{}", status=403, request_id="\ud800") == LOST
     assert _answer(b"{}", status=403, request_id=10**10000) == LOST
     for original in (10**640 - 1, 1 - 10**640):
-        assert _answer(b"{}", status=403, request_id=original) == REFUSED
+        assert _answer(b"{}", status=403, request_id=original) == _refused()
         body = _result({"content": []}, request_id=original)
         assert _answer(body, request_id=original) == (Success(None), {"content": []})
     for original in (10**640, -(10**640)):
         assert _answer(b"{}", status=403, request_id=original) == LOST
-    assert _answer(b"{}", status=403, request_id="9" * 10_000) == REFUSED
+    assert _answer(b"{}", status=403, request_id="9" * 10_000) == _refused()
 
 
 def test_write_answer_rejects_unexpected_http_and_session_evidence() -> None:
@@ -744,7 +749,7 @@ def test_write_answer_bounds_the_complete_entity_before_interpretation() -> None
     assert _answer(b":" + event, media=SSE) == LOST
 
     error = ERROR + b" " * (MAX_RESPONSE_BYTES - len(ERROR))
-    assert _answer(error) == REFUSED
+    assert _answer(error) == _refused("refused")
     assert _answer(error + b" ") == LOST
 
 
@@ -899,7 +904,7 @@ def test_write_answer_accepts_one_complete_event_stream_answer() -> None:
     assert _answer(b": before\n" + frame + b": after\n\n", media=SSE) == expected
     assert _answer(b"id: 7\nretry: 0\nevent: message\n" + frame, media=SSE) == expected
     assert _answer(b"data: " + OK + b"\nevent:message\n\n", media=SSE) == expected
-    assert _answer(b"data: " + ERROR + b"\n\n", media=SSE) == REFUSED
+    assert _answer(b"data: " + ERROR + b"\n\n", media=SSE) == _refused("refused")
     marked = _result(write_result("Sent.", outcome="unconfirmed"))
     assert _answer(b"data: " + marked + b"\n\n", media=SSE) == LOST
 
@@ -997,7 +1002,14 @@ def test_write_answer_matches_every_frozen_receiver_outcome() -> None:
                 assert resolution == Success("Added."), case["case"]
                 assert result == {"content": [{"type": "text", "text": "Added."}]}
             case "failed":
-                assert (resolution, result) == REFUSED, case["case"]
+                response = json.loads(case["body"])
+                if "error" in response:
+                    expected_reason = response["error"]["message"]
+                elif "result" in response:
+                    expected_reason = "Added."
+                else:
+                    expected_reason = None
+                assert (resolution, result) == _refused(expected_reason), case["case"]
             case "unconfirmed":
                 assert (resolution, result) == LOST, case["case"]
             case _:
@@ -1014,7 +1026,7 @@ def test_write_answer_matches_every_frozen_receiver_outcome() -> None:
         ((200, JSON, True, answer), LOST),
         ((200, "", False, b""), LOST),
         ((200, "application/octet-stream", False, b"\xff\x00"), LOST),
-        ((403, JSON, False, b"{}"), REFUSED),
+        ((403, JSON, False, b"{}"), _refused()),
         ((502, JSON, False, b"{}"), LOST),
         ((307, "", False, b""), LOST),
         ((204, "", False, b""), LOST),
@@ -1091,7 +1103,7 @@ def test_write_protocol_import_scan_recognizes_every_spelling() -> None:
         assert sample_findings(_protocol_references, source) == []
 
 
-def test_write_protocol_has_no_production_importer() -> None:
+def test_write_protocol_has_only_the_approved_send_importer() -> None:
     source = Path(protocol.__file__).resolve()
     files = set(_product_sources())
     assert source in files
@@ -1107,4 +1119,5 @@ def test_write_protocol_has_no_production_importer() -> None:
             continue
         for line in _protocol_references(ast.parse(text, filename=str(path))):
             importers.append((path.relative_to(REPO_ROOT).as_posix(), line))
-    assert importers == []
+    send_path = "packages/adapters/mcp/daimon/adapters/mcp/door_send.py"
+    assert {path for path, _ in importers} == {send_path}

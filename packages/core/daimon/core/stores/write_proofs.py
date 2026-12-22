@@ -220,6 +220,8 @@ class Outcome(StrEnum):
     PROOF_UNVERIFIED = "proof_unverified"
     CLAIMED = "claimed"
     WAIT = "wait"
+    UNCONFIRMED = "unconfirmed"
+    ALREADY_DONE = "already_done"
     EXPIRED = "expired"
     RETIRED = "retired"
     SETTLED = "settled"
@@ -864,9 +866,13 @@ async def _claim(session: AsyncSession, event: Claim, facts: _Facts) -> Result:
     if not isinstance(authority, Live):
         return Result(Outcome.REFUSED)
     # Claim against a blocked key, including pending and different-attempt siblings.
-    if any(row.unconfirmed_at is not None for row in group):
+    done = any(row.status == "done" and _subject(row) == subject for row in group)
+    uncertain = [row for row in group if row.unconfirmed_at is not None]
+    if uncertain:
         await _retire_unused(session, group, facts.now)
-        return Result(Outcome.REFUSED)
+        if any(row.status == "unconfirmed" or _subject(row) != subject for row in uncertain):
+            return Result(Outcome.UNCONFIRMED)
+        return Result(Outcome.ALREADY_DONE if done else Outcome.REFUSED)
     # Identical claim outstanding. The caller waits outside locks within its budget.
     if any(row.status == "claimed" for row in group):
         return Result(Outcome.WAIT)
@@ -879,6 +885,8 @@ async def _claim(session: AsyncSession, event: Claim, facts: _Facts) -> Result:
                 session, chosen, status="claimed", claimed_at=_transition_time(facts.now, chosen)
             ),
         )
+    if done:
+        return Result(Outcome.ALREADY_DONE)
     return Result(Outcome.PROOF_UNVERIFIED if proof_unverified else Outcome.UNCHANGED)
 
 
