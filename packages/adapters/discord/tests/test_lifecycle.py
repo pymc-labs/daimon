@@ -579,7 +579,9 @@ async def test_ceiling_render_supersedes_retained_terminal_replacement(
         deadline=datetime.now(UTC) + timedelta(seconds=30),
     )
     assert result.state.error is not None and result.state.error.kind == "ceiling"
-    assert reconciled == ["fake-session"], "the billing catch-up still runs after a ceiling"
+    # Before the turn holds the session's lease, its usage is another turn's to settle.
+    expected = [] if held_stage == "confirmation_lookup" else ["fake-session"]
+    assert reconciled == expected
     assert len(cards) == 1
     release.set()
     await asyncio.wait_for(asyncio.gather(*lc._card_writes.terminal_tasks), 1)
