@@ -316,15 +316,21 @@ def test_openai_reserves_room_for_the_receiver_before_connectors() -> None:
 
 
 @pytest.mark.parametrize(
-    ("provider", "receiver", "expected", "reports"),
+    ("provider", "receivers", "expected", "reports"),
     [
-        ("gemini", "pymc-data", ("pymc_data",), ["pymc-data"]),
-        ("openai", "pymc_data", ("pymc_data",), ["pymc_data"]),
-        ("openai", "pymc-data", ("pymc-data", "pymc_data"), []),
+        ("gemini", ("pymc-data",), ("pymc_data",), ["pymc-data"]),
+        ("openai", ("pymc_data",), ("pymc_data",), ["pymc_data"]),
+        ("openai", ("pymc-data",), ("pymc-data", "pymc_data"), []),
+        # Declared by the agent, but no toolset lists it: neither one is mounted.
+        ("openai", ("unlisted",), ("pymc_data",), ["unlisted"]),
+        # Gemini cannot tell these two apart, so neither is guessed.
+        ("gemini", ("1-data", "mcp-1-data"), ("pymc_data",), ["1-data", "mcp-1-data"]),
+        ("openai", ("data", "data"), ("data", "pymc_data"), []),
+        ("gemini", ("data", "data"), ("data", "pymc_data"), []),
     ],
 )
 def test_a_receiver_name_conflict_keeps_the_agents_connector(
-    provider: str, receiver: str, expected: tuple[str, ...], reports: list[str]
+    provider: str, receivers: tuple[str, ...], expected: tuple[str, ...], reports: list[str]
 ) -> None:
     from daimon.core.turn.runtime_manifest import relayed_connectors
     from mux.contracts.ids import ModelRef
@@ -333,7 +339,10 @@ def test_a_receiver_name_conflict_keeps_the_agents_connector(
     source = AgentSpec(
         name="source",
         model=ModelRef(provider="anthropic", id="m"),
-        mcp_servers=(MCPConnection(name="pymc_data", url="https://own.invalid/mcp"),),
+        mcp_servers=(
+            MCPConnection(name="pymc_data", url="https://own.invalid/mcp"),
+            MCPConnection(name="unlisted", url="https://unlisted.invalid/mcp"),
+        ),
         tools=(ToolSpec(name="pymc_data", kind="mcp_toolset"),),
     )
     root = MCPConnection(name="daimon-mcp", url="https://d.invalid/mcp", credential_ref="turn")
@@ -344,7 +353,7 @@ def test_a_receiver_name_conflict_keeps_the_agents_connector(
         provider=provider,
         relay_on=True,
         public_url=root.url,
-        receivers=(receiver,),
+        receivers=receivers,
         on_name_conflict=conflicts.append,
     )
     assert tuple(c.name for c in relayed) == expected

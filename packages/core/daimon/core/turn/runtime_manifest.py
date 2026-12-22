@@ -531,9 +531,14 @@ def relayed_connectors(
     names = sorted(n for n in connectors_of(source) if _CONNECTOR_NAME.fullmatch(n))
     gemini = provider == INLINE_REUSE.provider
     if receivers:
-        taken = {daimon.name, *names}
+        receivers = tuple(dict.fromkeys(receivers))
+        # A server the agent declares keeps its name even while no toolset lists it.
+        declared = (server.name for server in source.mcp_servers or ())
+        taken = {DAIMON_SERVER_NAME, daimon.name, *names, *declared}
         if gemini:
+            natives = [native_server_name(name) for name in receivers]
             taken = {native_server_name(name) for name in taken}
+            taken |= {native for native in natives if natives.count(native) > 1}
         receiver_names: list[str] = []
         for name in receivers:
             if (native_server_name(name) if gemini else name) in taken:
@@ -1110,7 +1115,10 @@ async def _capture_source_capabilities(
                     settings, "mcp_connector_relay", request.answers_on or (request.platform,)
                 ),
                 public_url=str(request.deps.mcp.public_url),
-                on_name_conflict=partial(
+                # A preview reads only: it must not record anything.
+                on_name_conflict=None
+                if capability_preview
+                else partial(
                     report_receiver_name_conflict,
                     request.deps.sessionmaker,
                     source.tenant_id,
