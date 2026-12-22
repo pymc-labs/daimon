@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import contextmanager
+from uuid import uuid4
 
 import httpx
+from daimon.adapters.discord.signed_events import GatewayState, SignedObservationHandle
 from daimon.core.config import DiscordSettings
 from pydantic import SecretStr
 from sqlalchemy import event, text
@@ -17,7 +20,11 @@ from .test_signed_evidence import BOT, GUILD
 
 class DiscordAPI:
     def __init__(self, monkeypatch, settings, raw):
-        settings.discord = DiscordSettings(bot_token=SecretStr("offline-discord"))
+        self.token = SecretStr(f"example-{uuid4().hex}")
+        settings.discord = DiscordSettings(bot_token=self.token)
+        self.observer = SignedObservationHandle()
+        self.observer.socket_epoch = 1
+        self.connected = True
         self.server = RestServer(int(GUILD))
         self.api = RestDiscord(self.server)
         self.bot = {"id": BOT, "bot": True}
@@ -31,18 +38,48 @@ class DiscordAPI:
             if request.url.host != "discord.com":
                 return await original(transport, request)
             assert request.method == "GET"
-            assert request.headers["Authorization"] == "Bot offline-discord"
+            assert request.headers["Authorization"] == f"Bot {self.token.get_secret_value()}"
             if self.before is not None:
-                await self.before(request)
+                reply = await self.before(request)
+                if reply is not None:
+                    return reply
             if request.url.path == "/api/v10/users/@me":
                 self.bot_reads += 1
                 if self.bot_response is not None:
                     return self.bot_response
                 return httpx.Response(200, json=self.bot)
-            assert request.url.path.startswith(f"/api/v10/guilds/{GUILD}")
+            assert request.url.path.startswith("/api/v10/guilds/")
             return await self.api.handler(request)
 
         monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", answer)
+
+    def bind(self):
+        from daimon.adapters.discord.admission import admission_reader
+        from daimon.core.discord_admission import using_discord_reader
+
+        return using_discord_reader(admission_reader(self.token, self.observer, self.state))
+
+    def state(self):
+        return GatewayState(
+            allowed_available=frozenset(int(gid) for gid in self.api.servers),
+            members_intent=True,
+            bot_user_id=self.bot["id"],
+            connected=self.connected,
+            leased=True,
+            hook_current=True,
+            socket_epoch=self.observer.socket_epoch,
+        )
+
+    def frame(self, name, data):
+        self.observer.frame(json.dumps({"op": 0, "s": 1, "t": name, "d": data}))
+
+    def another_server(self):
+        server = RestServer(4001)
+        server.channels.clear()
+        server.threads.clear()
+        server.members.append(rest_member(int(BOT), bot=True))
+        self.api.servers[str(server.guild_id)] = server
+        return server
 
     def load(self, raw):
         server = self.server

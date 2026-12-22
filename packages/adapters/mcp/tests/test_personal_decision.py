@@ -203,7 +203,8 @@ def build(certified_room, pinned_identity, monkeypatch):
         }
 
         async def decide(**changes):
-            return await api.decide_personal(room.sessions, **(options | changes))
+            with discord.bind():
+                return await api.decide_personal(room.sessions, **(options | changes))
 
         return SimpleNamespace(
             api=api,
@@ -750,6 +751,12 @@ async def test_personal_release_binding(build, monkeypatch, change):
         ("coded", "membership"),
         ("uncoded", "unavailable"),
         ("history", "unavailable"),
+        ("empty-internal", "unavailable"),
+        ("marked-without-internal", "unavailable"),
+        ("excluded-parent", None),
+        ("excluded-thread", None),
+        ("stored-admin", "membership"),
+        ("manage-guild", None),
     ],
 )
 async def test_live_discord_private_admission(
@@ -759,19 +766,40 @@ async def test_live_discord_private_admission(
     case,
     reason,
 ):
-    from daimon.core.channel_visibility import DISCORD_VIEW_CHANNEL
+    from daimon.core.channel_visibility import DISCORD_MANAGE_GUILD, DISCORD_VIEW_CHANNEL
+    from daimon.core.scope import DeploymentDefault
     from daimon.testing.db import statements
     from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 
-    from packages.core.tests.test_signed_evidence import BOT, NONVIEWER
+    from packages.core.tests.test_signed_evidence import BOT, NONVIEWER, TEAM
 
     api = _api()
     room = certified_room
     identity = pinned_identity
     request = private._request(identity)
-    if case in ("clear", "history"):
-        await private._set_spaces(room, {"north": private._member(rooms=(SMALL,))})
+    if case in ("clear", "history", "excluded-parent", "excluded-thread"):
+        excluded = {
+            "excluded-parent": (GENERAL,),
+            "excluded-thread": (THREAD,),
+        }.get(case, ())
+        await private._set_spaces(
+            room,
+            {"north": private._member(rooms=(SMALL,))},
+            excluded_room_ids=excluded,
+        )
+    if case in ("empty-internal", "marked-without-internal"):
+        await private._set_spaces(
+            room,
+            {"north": private._member(rooms=(SMALL,))},
+            internal_role_ids=(),
+            team_room_ids=(GENERAL,) if case == "marked-without-internal" else (),
+        )
+    if case in ("stored-admin", "manage-guild"):
+        request = replace(request, deployment_default=DeploymentDefault())
+        await room.write("UPDATE accounts SET role='admin' WHERE id=:id", id=identity.account_id)
     discord = DiscordAPI(monkeypatch, request.settings, room.raw)
+    if case == "manage-guild":
+        discord.server.roles[int(TEAM)] |= DISCORD_MANAGE_GUILD
     router = MARouter()
     router.add_agent_list(*request.agents)
     engine = room.sessions.kw["bind"]
@@ -821,15 +849,27 @@ async def test_live_discord_private_admission(
                 admitted=_call(),
             )
 
-        with statements(engine) as sql:
+        with statements(engine) as sql, discord.bind():
             if reason is None:
                 decision = await decide()
                 assert decision.scope.identity == identity
                 assert decision.reads == ("summary",)
                 assert decision.document is not None
                 assert decision.scope.history.unlisted_threads == "closed"
-                assert decision.scope.history.rooms == (private._history_key(GENERAL),)
-                assert decision.scope.history.open_threads == (private._history_key(THREAD),)
+                history = decision.scope.history
+                if case == "excluded-parent":
+                    assert history.rooms == ()
+                    assert history.open_threads == ()
+                    assert private._history_key(THREAD) in history.closed_threads
+                elif case == "excluded-thread":
+                    assert history.rooms == (private._history_key(GENERAL),)
+                    assert history.open_threads == ()
+                    assert private._history_key(THREAD) in history.closed_threads
+                elif case == "manage-guild":
+                    assert decision.scope.tools.agents == ("agent-a",)
+                else:
+                    assert history.rooms == (private._history_key(GENERAL),)
+                    assert history.open_threads == (private._history_key(THREAD),)
                 assert_live_queries(sql)
             else:
                 with pytest.raises(api.PersonalRefused) as refused:
@@ -849,12 +889,13 @@ async def test_live_discord_relink_after_snapshot(certified_room, pinned_identit
     identity = pinned_identity
     request = private._request(identity)
     discord = DiscordAPI(monkeypatch, request.settings, room.raw)
-    live = await read_discord(
-        request.settings,
-        tenant_id=room.tenant_id,
-        guild_id=GUILD,
-        ready_by=asyncio.get_running_loop().time() + 3,
-    )
+    with discord.bind():
+        live = await read_discord(
+            request.settings,
+            tenant_id=room.tenant_id,
+            guild_id=GUILD,
+            ready_by=asyncio.get_running_loop().time() + 3,
+        )
     assert isinstance(live, LiveGuild), live
     candidate = private._candidate(await private._observe(room, replace(request, live=live)))
     assert candidate.proof is live
