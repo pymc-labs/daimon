@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import TypeGuard, cast
 from uuid import UUID
@@ -41,6 +41,7 @@ from daimon.core.door_selection import (
     declared_door_choice,
     door_conflicts,
     door_declaration,
+    door_pair,
     door_pair_present,
     installed_door_choice,
     saved_agent_matches,
@@ -935,6 +936,60 @@ def relay_scope_clear(
         return not agent_has_identity_relay(urls, public_url=public_url, unscoped=unscoped)
     except (AttributeError, RecursionError, TypeError, ValueError):
         return False
+
+
+def installed_door_pairs(
+    settings: Settings,
+    snapshot: SessionSnapshot,
+    saved: BetaManagedAgentsAgent,
+    session: BetaManagedAgentsSession,
+    *,
+    servers: Sequence[BetaManagedAgentsMCPServerURLDefinition],
+    tools: Sequence[MaTool],
+) -> tuple[tuple[BetaManagedAgentsMCPServerURLDefinition, BetaManagedAgentsMCPToolset], ...]:
+    """The receivers a session keeps when its ordinary `servers` and `tools` are replaced.
+
+    Each is exactly what the session has now, and only while its recorded slot still
+    matches the current registration. A server the agent has under that name or address
+    takes its place. Nothing is ever installed here.
+    """
+    mount = _validated_mount(snapshot)
+    if mount is None:
+        return ()
+    try:
+        live_servers, live_tools = _effective_arrays(session)
+    except ValueError:
+        return ()
+    slots = {slot.name: slot for slot in mount.slots}
+    offered = {
+        tool.mcp_server_name: tool.configs[0].name
+        for tool in live_tools
+        if isinstance(tool, BetaManagedAgentsMCPToolset) and tool.configs
+    }
+    kept: list[tuple[BetaManagedAgentsMCPServerURLDefinition, BetaManagedAgentsMCPToolset]] = []
+    for registration in eligible_door_registrations(settings):
+        slot, tool_name = slots.get(registration.name), offered.get(registration.name)
+        declaration = door_declaration(settings, registration)
+        if (
+            slot is None
+            or tool_name is None
+            or declaration is None
+            or not _slot_matches(slot, registration, declaration)
+            or snapshot.agent_name not in declaration.agents
+        ):
+            continue
+        choice = installed_door_choice(
+            registration, declaration, servers=live_servers, tools=live_tools, tool_name=tool_name
+        )
+        if choice is not None and not door_conflicts(
+            registration,
+            saved=saved,
+            servers=servers,
+            tools=tools,
+            connections=DoorConnections(frozenset(), frozenset()),
+        ):
+            kept.append(door_pair(choice))
+    return tuple(kept)
 
 
 def seals_match(

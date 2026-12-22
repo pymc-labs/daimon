@@ -445,6 +445,8 @@ def _public_result(method: str, result: dict[str, JsonValue]) -> dict[str, JsonV
             _public_object(capabilities["tools"])
             public_capabilities["tools"] = {}
         public = _public_fields(result, "protocolVersion")
+        if public["protocolVersion"] not in _PROTOCOLS:
+            raise ValueError("invalid receiver response")
         public["capabilities"] = public_capabilities
         public["serverInfo"] = _public_fields(
             _public_object(result.get("serverInfo")), "name", "version"
@@ -616,6 +618,12 @@ async def buffer_door_reply(
     protocol = admitted.protocol
     if not supported_door_protocol(protocol):
         return BufferedDoorReply(400)
+    if method == "initialize":
+        # The header names the version the body asks for.
+        params = body["params"]
+        assert isinstance(params, dict)
+        protocol = params["protocolVersion"]
+        assert isinstance(protocol, str)
     reads = frozenset(tool for tool, kind in server.door.tools if kind == "read")
     if method == "tools/call":
         params = body["params"]
