@@ -179,7 +179,6 @@ _VALIDATION_CAUSES = frozenset(
         "channel_flags",
         "channel_masked",
         "permission_shape",
-        "channel_type",
         "overwrite_type",
         "overwrite_duplicate",
         "overwrite_role_unresolved",
