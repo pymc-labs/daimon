@@ -316,6 +316,7 @@ async def test_a_read_ends_with_the_credential(api, read_setup, monkeypatch):
         (None, None, False),
         ("room", "private", False),
         ("private", "room", True),
+        ("replacement", "room", True),
     ],
 )
 async def test_a_tool_list_uses_the_stored_thread_or_precreate_claim(
@@ -350,14 +351,37 @@ async def test_a_tool_list_uses_the_stored_thread_or_precreate_claim(
         credential = replace(credential, grant=str(uuid4()))
     elif stored_kind == "private":
         await setup.change_mapping(thread_id="dm:one-person")
+    elif stored_kind == "replacement":
+        from daimon.testing.builders import new_thread_session
+
+        async with setup.sessions.begin() as writer:
+            await new_thread_session(
+                writer,
+                tenant_id=setup.mapping.tenant_id,
+                account_id=setup.mapping.account_id,
+                thread_id="dm:newest",
+                ma_session_id="session_newest",
+                effective_config=setup.snapshot,
+                created_at=setup.mapping.created_at + timedelta(seconds=1),
+            )
     expected = ("read", *personal) if private else ("read",)
     assert (
-        await listed_reads(setup.sessions, declaration=declaration, credential=credential)
+        await listed_reads(
+            setup.sessions,
+            declaration=declaration,
+            credential=credential,
+            policy=setup.request["settings"].tool_safety,
+        )
         == expected
     )
     await setup.change_origin(direct_mention_message_id=None, expires_at=_at(2))
     assert (
-        await listed_reads(setup.sessions, declaration=declaration, credential=credential)
+        await listed_reads(
+            setup.sessions,
+            declaration=declaration,
+            credential=credential,
+            policy=setup.request["settings"].tool_safety,
+        )
         == expected
     )
     assert not setup.script.requests and setup.discord.bot_reads == 0

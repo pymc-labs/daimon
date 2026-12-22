@@ -285,14 +285,17 @@ async def get_thread_session_at(
 async def thread_id_for_chat_grant(
     session: AsyncSession, *, tenant_id: _uuid.UUID, account_id: _uuid.UUID, grant: str
 ) -> str | None:
-    """Find the conversation recorded for this account's provider session grant."""
+    """Find the newest conversation row recorded for this account's session grant."""
     return (
         await session.execute(
-            select(ThreadSession.thread_id).where(
+            select(ThreadSession.thread_id)
+            .where(
                 ThreadSession.tenant_id == tenant_id,
                 ThreadSession.account_id == account_id,
                 ThreadSession.effective_config["chat_session_id"].astext == grant,
             )
+            .order_by(ThreadSession.created_at.desc(), ThreadSession.id.desc())
+            .limit(1)
         )
     ).scalar_one_or_none()
 

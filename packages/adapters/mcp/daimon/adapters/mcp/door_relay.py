@@ -388,7 +388,12 @@ def build_door_handler(
         tools: list[JsonValue] = []
         try:
             async with asyncio.timeout_at(deadline):
-                reads = await listed_reads(sessions, declaration=declaration, credential=credential)
+                reads = await listed_reads(
+                    sessions,
+                    declaration=declaration,
+                    credential=credential,
+                    policy=settings.tool_safety,
+                )
                 if reads:
                     assert declaration.workspaces is not None
                     (workspace,) = declaration.workspaces

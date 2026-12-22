@@ -989,9 +989,13 @@ async def test_a_session_tool_list_answers_whatever_fails(discovery, wire, case)
     if case == "disconnected":
         event.remove(engine, "before_cursor_execute", drop)
     tools = (
-        b'{"name":"summary","inputSchema":{}},{"name":"read","inputSchema":{}}'
-        if case in listed
-        else b""
+        b'{"name":"summary","inputSchema":{}}'
+        if case == "operator-denied"
+        else (
+            b'{"name":"summary","inputSchema":{}},{"name":"read","inputSchema":{}}'
+            if case in listed
+            else b""
+        )
     )
     assert (response.status_code, response.content) == (
         200,

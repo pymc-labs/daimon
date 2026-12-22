@@ -230,6 +230,8 @@ class SessionSnapshot(BaseModel):
         ):
             if not data.get(name):
                 data.pop(name, None)
+        if self.legacy_receiver_names is None:
+            data.pop("legacy_receiver_names", None)
         # Absent means direct, so every snapshot written before routing existed,
         # and every direct one since, keeps its stored and compared JSON.
         if data.get("github_transport") == "direct":
@@ -279,6 +281,9 @@ class SessionSnapshot(BaseModel):
     vault_id: str | None
     chat_session_id: str | None = None
     door_mount: DoorMount | None = None
+    # Older snapshots offered every slot. An empty tuple records that none remain
+    # attached, while the mount still records the session's original vaults.
+    legacy_receiver_names: tuple[_DoorText, ...] | None = None
     # Recovery needs this evidence even after another session replaces this one.
     has_declared_receiver: bool = False
     declared_receivers: tuple[DeclaredReceiver, ...] = ()
@@ -337,12 +342,29 @@ class SessionSnapshot(BaseModel):
     @property
     def receiver_bindings(self) -> tuple[DeclaredReceiver, ...]:
         if self.door_mount is not None:
-            return self.door_mount.slots
+            return self.active_legacy_receiver_slots
         return self.declared_receivers
+
+    @property
+    def active_legacy_receiver_slots(self) -> tuple[DoorSlot, ...]:
+        if self.door_mount is None:
+            return ()
+        if self.legacy_receiver_names is None:
+            return self.door_mount.slots
+        return tuple(
+            slot for slot in self.door_mount.slots if slot.name in self.legacy_receiver_names
+        )
 
     @model_validator(mode="after")
     def _valid_door_mount(self) -> Self:
         mount = self.door_mount
+        active = self.legacy_receiver_names
+        if active is not None and (
+            mount is None
+            or len(set(active)) != len(active)
+            or not set(active).issubset(slot.name for slot in mount.slots)
+        ):
+            raise ValueError("invalid active legacy receivers")
         if self.declared_receivers or self.receiver_only:
             if (
                 mount is not None

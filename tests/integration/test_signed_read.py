@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from contextvars import Context
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from uuid import UUID, uuid4
 
 import httpx
@@ -18,6 +19,7 @@ from daimon.adapters.mcp.server import create_mcp_app
 from daimon.core._models import OpsEvent
 from daimon.core.authz import AgentRef, Place, Subject, Surface
 from daimon.core.config import McpIdentitySettings
+from daimon.core.direct_messages import admit_cold_dm, reply_to_dm_result, start_cold_dm
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.mcp_identity import RECEIVER_SESSION_CLAIM, encode_seed, generate_signing_key
@@ -30,7 +32,7 @@ from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import Role
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.stores.thread_sessions import get_thread_session_by_id
+from daimon.core.stores.thread_sessions import get_live_thread_session, get_thread_session_by_id
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.admission import AdmissionGrant
@@ -42,13 +44,13 @@ from daimon.core.workspace_transfer import PreparedReplacement
 from daimon.testing.db import db_committing_engine as db_committing_engine
 from daimon.testing.db import db_committing_pool as db_committing_pool
 from daimon.testing.db import statements
-from daimon.testing.factories import make_platform_principal
-from daimon.testing.ma_models import ma_agent
+from daimon.testing.factories import make_ledger_entry, make_platform_principal, make_tenant_config
+from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.ma_sessions import session_turn_sse
 from daimon.testing.membership import FixtureMembershipResolver
 from daimon.testing.turn_fakes import RecordingLifecycle
 from daimon_door import Door, MemorySpentIds
-from mux.testing.drivers.anthropic.ma import NotHandled
+from mux.testing.drivers.anthropic.ma import NotHandled, list_response
 from pydantic import SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -181,6 +183,7 @@ class World:
         self.catalogue = None
         self.reads = []
         self.cards = []
+        self.own_connector_call = False
         self.key = generate_signing_key()
         self.monkeypatch = monkeypatch
         self.wire = wire
@@ -196,6 +199,7 @@ class World:
         legacy=True,
         reads=("read",),
         other_servers=(),
+        dm=False,
     ):
         if legacy:
             from daimon.core.turn import prepare
@@ -225,6 +229,20 @@ class World:
         self.room, self.admission = await _admitted_room(
             self.sessions, self.transport, attended=attended, management=management
         )
+        if dm:
+            environment = ma_environment(
+                id="env_private", name="default", tenant_id=self.room.tenant_id
+            )
+
+            def dm_environment(request):
+                if request.method == "GET":
+                    if request.url.path == "/v1/environments":
+                        return list_response([environment.model_dump(mode="json")])
+                    if request.url.path == f"/v1/environments/{environment.id}":
+                        return httpx.Response(200, json=environment.model_dump(mode="json"))
+                raise NotHandled
+
+            self.transport.extra_handlers.insert(0, dm_environment)
         self.discord = DiscordAPI(self.monkeypatch, settings, self.room.raw, self.sessions)
         self.deps = replace(
             _deps(self.sessions, self.transport),
@@ -285,7 +303,8 @@ class World:
                 if event["type"] == "user.tool_confirmation" and event["result"] == "allow":
                     if self.while_running is not None:
                         await asyncio.create_task(self.while_running(), context=Context())
-                    await asyncio.create_task(self._read(), context=Context())
+                    if not self.own_connector_call:
+                        await asyncio.create_task(self._read(), context=Context())
             return
         if (request.method, request.url.path) != ("POST", "/v1/sessions"):
             return
@@ -411,10 +430,11 @@ class World:
                 await bind_origin_session(db, origin_id=origin.id, chat_session_id=grant)
             yield
 
-    async def ask(self, prepared, *, refused=False):
+    async def ask(self, prepared, *, refused=False, own_connector=False):
         """Run the mention's turn. The agent calls the read, and the provider pauses on it."""
         admission = prepared.admission
-        call = f"sevt_read_{len(self.reads)}"
+        call = f"sevt_read_{len(self.transport.state.sent_batches)}"
+        self.own_connector_call = own_connector
         self.transport.state.stream_scripts[prepared.ma_session_id] = [
             session_turn_sse(
                 make_mcp_tool_use(
@@ -434,6 +454,8 @@ class World:
 
         async def card(prompt):
             self.cards.append(prompt)
+            if own_connector:
+                return "approved"
             raise AssertionError("the read asked a person")
 
         async def same_question():
@@ -481,6 +503,11 @@ class World:
             if event["type"] == "user.tool_confirmation"
         ]
         assert answers == [(call, "allow")]
+        if own_connector:
+            assert not self.reads
+            self.cards.clear()
+            self.own_connector_call = False
+            return
         status, content = self.reads.pop()
         assert status == 200
         if refused:
@@ -847,7 +874,7 @@ async def test_a_cold_dm_lists_personal_reads_before_creating_its_mapping(world,
         "google_calendar_free_busy",
         "google_tasks_read",
     )
-    await world.start(management=management, legacy=False, reads=("read", *personal))
+    await world.start(management=management, legacy=False, reads=("read", *personal), dm=True)
     world.catalogue = json.dumps(
         {
             "jsonrpc": "2.0",
@@ -860,40 +887,116 @@ async def test_a_cold_dm_lists_personal_reads_before_creating_its_mapping(world,
             },
         }
     ).encode()
-    admission = world.admission
-    thread_id = f"dm:{ASKER}"
-    private = Place(channel_id=thread_id, own_dm=True)
+    tenant_id = world.room.tenant_id
     async with world.sessions.begin() as db:
-        await set_dm_enabled(db, tenant_id=world.room.tenant_id, enabled=True)
-    grant = replace(
-        admission.grant,
-        turn_place=private,
-        run_place=private,
-        thread_id=thread_id,
-        surface=Surface.DM,
-        is_dm=True,
-        cold_dm=True,
-        dm_no_source=True,
-        public_thread=False,
-    )
-    admission = replace(admission, grant=grant, private_dm_id=thread_id, origin_thread_id=thread_id)
+        tenant = await get_tenant(db, tenant_id)
+        assert tenant is not None
+        await make_tenant_config(db, tenant=tenant, agent_name="reader", environment_name="default")
+        await make_ledger_entry(db, tenant=tenant, delta_usd=Decimal("100"))
+        await set_dm_enabled(db, tenant_id=tenant_id, enabled=True)
+    route = "730000000000000090"
 
-    prepared = await world.bind(admission, thread_id=thread_id)
-    row = await world.stored(prepared)
-    assert row.thread_id == thread_id and prepared.snapshot.declared_receivers
-    assert prepared.snapshot.receiver_only is not management
+    async def open_chat(expected=None):
+        admission = await admit_cold_dm(
+            world.deps,
+            tenant_id=tenant_id,
+            external_user_id=ASKER,
+            channel_id=route,
+            role=Role.USER,
+            role_ids=(TEAM,),
+            verified_membership=True,
+            agent_name="reader",
+        )
+        conversation = await start_cold_dm(
+            world.deps,
+            admission,
+            tenant_id=tenant_id,
+            workspace_id=GUILD,
+            route_key=route,
+            external_user_id=ASKER,
+            expected_scope_id=expected,
+        )
+        assert conversation is not None
+        return conversation
+
+    async def reply_in(conversation, suffix):
+        async def before_mapping():
+            async with world.sessions() as db:
+                assert (
+                    await get_live_thread_session(
+                        db,
+                        tenant_id=tenant_id,
+                        platform="discord",
+                        thread_id=conversation.scope_id,
+                        account_id=conversation.account_id,
+                    )
+                    is None
+                )
+
+        world.while_creating = before_mapping
+        reply = await reply_to_dm_result(
+            world.deps,
+            platform="discord",
+            route_key=route,
+            external_user_id=ASKER,
+            message_id=f"73000000000000009{suffix}",
+            expected_scope_id=conversation.scope_id,
+            text=f"Message {suffix}",
+            role=Role.USER,
+            role_ids=(TEAM,),
+            verified_membership=True,
+            platform_channel_id=route,
+        )
+        assert reply is not None and reply.grant.is_dm
+        async with world.sessions() as db:
+            row = await get_live_thread_session(
+                db,
+                tenant_id=tenant_id,
+                platform="discord",
+                thread_id=conversation.scope_id,
+                account_id=conversation.account_id,
+            )
+        assert row is not None and row.effective_config is not None
+        return row
+
+    def assert_catalogue(content):
+        assert tuple(tool["name"] for tool in json.loads(content)["result"]["tools"]) == (
+            "read",
+            *personal,
+        )
+
+    chat = await open_chat()
+    first = await reply_in(chat, 1)
+    assert first.effective_config.declared_receivers
+    assert first.effective_config.receiver_only is not management
     status, content = world.discovered[3][1:]
     assert status == 200
-    assert tuple(tool["name"] for tool in json.loads(content)["result"]["tools"]) == (
-        "read",
-        *personal,
-    )
-    assert world.discord.bot_reads == 0
+    assert_catalogue(content)
+
+    second = await reply_in(chat, 2)
+    assert second.id == first.id and len(world.creates) == 1
+    world.wire.replies.append(relay._json_reply(world.catalogue))
+    status, content = await world.at_relay(relay.LIST, token=world.shared_auth["token"])
+    assert status == 200
+    assert_catalogue(content)
+
+    replacement = await open_chat(chat.scope_id)
+    newest = await reply_in(replacement, 3)
+    assert newest.id != first.id and newest.thread_id == replacement.scope_id
+    assert newest.effective_config.declared_receivers
+    status, content = world.discovered[8][1:]
+    assert status == 200
+    assert_catalogue(content)
+    assert len(world.creates) == 2 and world.discord.bot_reads == 0
 
 
-@pytest.mark.parametrize("existing", [False, True])
-async def test_an_agents_connector_shadows_the_receiver(world, existing):
-    await world.start(management=True, legacy=False)
+@pytest.mark.parametrize(
+    ("existing", "legacy"),
+    [(False, False), (True, False), (True, True)],
+    ids=["fresh", "existing-shared", "existing-legacy"],
+)
+async def test_an_agents_connector_shadows_the_receiver(world, existing, legacy):
+    await world.start(management=True, legacy=legacy)
     prepared = await world.bind() if existing else None
     admission = world.admission
     agent = ma_agent(
@@ -904,11 +1007,18 @@ async def test_an_agents_connector_shadows_the_receiver(world, existing):
             *(server.model_dump(mode="json") for server in admission.agent.mcp_servers),
             {"name": "tools", "type": "url", "url": "https://own.example/mcp"},
         ],
-        tools=admission.agent.tools,
+        tools=[
+            *admission.agent.tools,
+            {
+                **_OWN_TOOLS,
+                "mcp_server_name": "tools",
+                "default_config": {"enabled": True, "permission_policy": {"type": "always_ask"}},
+            },
+        ],
     )
     _register(world.transport.state, agent)
 
-    if prepared is not None:
+    if prepared is not None and not legacy:
         sent = len(world.wire.posts)
         await world.ask(prepared, refused=True)
         assert len(world.wire.posts) == sent
@@ -935,6 +1045,16 @@ async def test_an_agents_connector_shadows_the_receiver(world, existing):
         servers = world.transport.state.ma.agents[agent.id]["mcp_servers"]
     (own,) = [server for server in servers if server["name"] == "tools"]
     assert own["url"] == "https://own.example/mcp"
+    if existing:
+        assert result.reused
+        stored = await world.stored(result)
+        assert not stored.effective_config.receiver_bindings
+        if legacy:
+            assert stored.effective_config.door_mount == prepared.snapshot.door_mount
+            assert stored.effective_config.legacy_receiver_names == ()
+        resumed = await world.bind(replace(admission, agent=agent))
+        assert resumed.reused and resumed.mapping_id == result.mapping_id
+        await world.ask(resumed, own_connector=True)
 
 
 async def test_the_relay_address_answers_as_the_mount_does(world):

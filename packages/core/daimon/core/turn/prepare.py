@@ -486,7 +486,7 @@ def _private_receiver_listing(admission: Admission, thread_id: str) -> bool:
         and not admission.routine_sandbox_tools
         and admission.dm_routine_relay is None
         and admission.slack_turn_context_id is None
-        and admission.config.thread_binding_kind is None
+        and admission.config.thread_binding_kind in (None, "handoff")
         and admission.config.responder_ma_agent_id == admission.agent.id
         and not admission.agent.id.startswith(DAIMON_ID_PREFIXES)
     )

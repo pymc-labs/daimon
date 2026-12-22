@@ -476,6 +476,16 @@ async def apply_update_ops(
                     }
                 )
                 kept = {server.name for server, _ in pairs}
+                if recorded.door_mount is not None:
+                    old_slots = recorded.active_legacy_receiver_slots
+                    active = tuple(slot.name for slot in old_slots if slot.name in kept)
+                    if len(active) != len(old_slots):
+                        snapshot = snapshot.model_copy(
+                            update={
+                                "legacy_receiver_names": active,
+                                "has_declared_receiver": True,
+                            }
+                        )
                 declared = tuple(item for item in recorded.declared_receivers if item.name in kept)
                 if scoped_vault is not None and has_daimon_toolset(servers, tools):
                     assert mcp.public_url is not None and mcp.jwt_secret is not None

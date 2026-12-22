@@ -437,6 +437,7 @@ async def listed_reads(
     *,
     declaration: DoorServer,
     credential: SessionCredential,
+    policy: ToolSafetyPolicy,
 ) -> tuple[str, ...]:
     """Filter the declaration using the stored conversation or the pre-create claim."""
     async with read_only_snapshot(sessions) as db:
@@ -450,7 +451,9 @@ async def listed_reads(
     return tuple(
         name
         for name, tool_kind in declaration.door.tools
-        if tool_kind == "read" and (kind == "private" or name not in PERSONAL_GOOGLE_TOOLS)
+        if tool_kind == "read"
+        and (kind == "private" or name not in PERSONAL_GOOGLE_TOOLS)
+        and operator_permits_door_read(policy, server=declaration.name, tool=name, arguments=None)
     )
 
 

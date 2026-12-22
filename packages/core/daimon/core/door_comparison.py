@@ -173,7 +173,9 @@ def installed_slot(
     mount = _validated_mount(snapshot)
     if mount is None:
         return None
-    slots = [slot for slot in mount.slots if slot.name == registration.name]
+    slots = [
+        slot for slot in snapshot.active_legacy_receiver_slots if slot.name == registration.name
+    ]
     if len(slots) != 1:
         return None
     (slot,) = slots
@@ -624,7 +626,7 @@ def same_installation(original: ThreadSessionRow, current: ThreadSessionRow) -> 
         (first_mount is None) == (first.door_mount is None)
         and (latest_mount is None) == (latest.door_mount is None)
         and first_mount == latest_mount
-        and first.declared_receivers == latest.declared_receivers
+        and first.receiver_bindings == latest.receiver_bindings
         and first.receiver_vault_id == latest.receiver_vault_id
         and first.receiver_only == latest.receiver_only
         and (
@@ -947,7 +949,7 @@ def relay_scope_clear(
                     mount is not None
                     and not any(
                         slot.name == name and _slot_matches(slot, registration, declaration)
-                        for slot in mount.slots
+                        for slot in snapshot.active_legacy_receiver_slots
                     )
                 )
                 or saved.name != snapshot.agent_name
