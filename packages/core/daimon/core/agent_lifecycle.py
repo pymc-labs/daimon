@@ -86,16 +86,18 @@ async def create_user_agent(
     apply because it is not in the seeded spec list.
     """
     async with contextlib.AsyncExitStack() as stack:
+        records = None
         if sessionmaker is not None:
-            await stack.enter_async_context(
+            session = await stack.enter_async_context(
                 agent_name_lock(sessionmaker, tenant_id=tenant_id, name=spec.name)
             )
+            records = await agent_records_in_transaction(session)
         if await find_agents_by_daimon_tag(
-            anthropic, tenant_id=tenant_id, name=spec.name, records=sessionmaker
+            anthropic, tenant_id=tenant_id, name=spec.name, records=records
         ):
             raise AgentNameCollision(taken_message)
         await refuse_reader_name_in_tenant(
-            anthropic, tenant_id=tenant_id, name=spec.name, records=sessionmaker
+            anthropic, tenant_id=tenant_id, name=spec.name, records=records
         )
         try:
             outcome = await reconcile_agent(
@@ -108,18 +110,18 @@ async def create_user_agent(
                 door_names=door_names,
                 managed=False,
                 create_only=True,
-                sessions=sessionmaker,
+                sessions=records,
             )
         except AgentNameTaken as exc:
             raise AgentNameCollision(taken_message) from exc
         if (
-            sessionmaker is not None
+            records is not None
             and creator_account_id is not None
             and outcome.action == Action.CREATED
             and outcome.anthropic_id is not None
         ):
             await record_agent_creator(
-                sessionmaker,
+                records,
                 tenant_id=tenant_id,
                 agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=outcome.anthropic_id),
                 account_id=creator_account_id,
