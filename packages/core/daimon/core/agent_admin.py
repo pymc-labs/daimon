@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import uuid
 from collections.abc import Sequence
 
@@ -21,6 +20,7 @@ from daimon.core.agent_lifecycle import (
     AgentArchiveChanged,
     archive_agent_and_cleanup,
     archive_sealed_refusal,
+    clean_up_failed_creation,
 )
 from daimon.core.agent_ownership import agent_name_lock
 from daimon.core.agent_target import AgentTarget, ChangeRecorder, load_target
@@ -190,10 +190,16 @@ async def copy(
         raise AgentEditError(
             f"{target.agent.name} runs on another provider. Copy it from a chat.", kind="invalid"
         )
-    async with contextlib.AsyncExitStack() as stack:
-        await stack.enter_async_context(
-            agent_name_lock(deps.session_factory, tenant_id=actor.tenant_id, name=spec.name)
-        )
+    async with (
+        clean_up_failed_creation(
+            deps.client,
+            deps.session_factory,
+            tenant_id=actor.tenant_id,
+            name=spec.name,
+            scope=actor.scope(),
+        ) as creation,
+        agent_name_lock(deps.session_factory, tenant_id=actor.tenant_id, name=spec.name) as session,
+    ):
         await reject_name_taken(deps, tenant_id=actor.tenant_id, name=spec.name)
         try:
             made = await copy_agent(
@@ -206,13 +212,13 @@ async def copy(
                 subject=actor.subject,
                 default_agent_name=deps.deployment_default.agent_name,
                 owner=actor.account_id,
+                on_provider_create=creation.remember,
             )
         except AgentEditError:
             raise
         except DaimonError as exc:
             raise AgentEditError(str(exc), kind="invalid") from exc
-    if audited is not None:
-        async with deps.session_factory() as session, session.begin():
+        if audited is not None:
             await audited(session, spec.name)
     return made
 

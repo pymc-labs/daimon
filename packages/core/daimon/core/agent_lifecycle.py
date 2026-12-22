@@ -118,7 +118,7 @@ async def clean_up_failed_creation(
     sessionmaker: async_sessionmaker[AsyncSession] | None,
     *,
     tenant_id: uuid.UUID,
-    name: str,
+    name: str | None,
     scope: Scope,
     discard_error: Callable[[], Exception] | None = None,
 ) -> AsyncIterator[AgentCreation]:

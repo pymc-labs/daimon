@@ -43,7 +43,7 @@ from daimon.core.agent_convert import (
 )
 from daimon.core.agent_fork import copy_agent
 from daimon.core.agent_identity import ensure_agent_face
-from daimon.core.agent_lifecycle import archive_agent_and_cleanup
+from daimon.core.agent_lifecycle import archive_agent_and_cleanup, clean_up_failed_creation
 from daimon.core.agent_ownership import agent_name_lock
 from daimon.core.agent_rename import AgentRenamePlan, rename_user_agent
 from daimon.core.authz import Subject
@@ -1494,8 +1494,16 @@ async def agents_fork(
         await get_or_create_cli_principal(
             session, tenant_id=tenant_id, os_user=rt.settings.cli.local_user
         )
-    async with agent_name_lock(rt.sessionmaker, tenant_id=tenant_id, name=dst):
-        # Session closed. MA calls below.
+    async with (
+        clean_up_failed_creation(
+            rt.anthropic,
+            rt.sessionmaker,
+            tenant_id=tenant_id,
+            name=dst,
+            scope=resource_scope(tenant_id=str(tenant_id)),
+        ) as creation,
+        agent_name_lock(rt.sessionmaker, tenant_id=tenant_id, name=dst),
+    ):
         # Tenant-scoped collision pre-check on the destination name.
         # ANY match in this tenant blocks the fork regardless of owner.
         dst_matches = await find_agents_by_daimon_tag(
@@ -1523,6 +1531,7 @@ async def agents_fork(
             # The CLI is the deployment operator.
             subject=Subject(is_admin=True, operator=True),
             default_agent_name=rt.deployment_default.agent_name,
+            on_provider_create=creation.remember,
         )
     await ensure_agent_face(
         rt.sessionmaker,

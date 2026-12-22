@@ -1536,10 +1536,10 @@ async def _fork_agent_impl(
                 # A member's copy keeps the source's setup an admin's to read.
                 hide_setup=not auth.is_admin,
                 queue_face=False,
+                on_provider_create=creation.remember,
             )
         except DaimonError as exc:
             raise ToolError(f"fork_agent: {exc} Nothing was created. Do not retry.") from exc
-        creation.remember(copy.agent.id)
     # Startup reads committed records and can take its own connection.
     started = await start_copy_on_source_backend(
         runtime, auth, carry=carry, copy_name=new_name, copy_ma_agent_id=copy.agent.id

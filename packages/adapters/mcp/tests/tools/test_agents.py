@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 import uuid
 from collections.abc import AsyncIterator
@@ -9,6 +10,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
+import anyio
 import httpx
 import pytest
 from anthropic import AsyncAnthropic
@@ -69,6 +71,7 @@ from mux.testing.drivers.anthropic.ma import (
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.pool import AsyncAdaptedQueuePool
 from starlette.types import ASGIApp
+from structlog.testing import capture_logs
 
 from ..harness import auth_identity, production_identity_middleware
 
@@ -1377,6 +1380,41 @@ async def test_a_copy_of_a_members_hidden_copy_stays_hidden_and_counts(
         )
 
 
+async def test_a_copy_is_archived_when_recording_its_owner_fails(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, auth, created, runtime = await _member_copy(db_session_factory, monkeypatch)
+    error = RuntimeError("owner store down")
+    monkeypatch.setattr(agent_fork, "_record_copy_owner", AsyncMock(side_effect=error))
+
+    with pytest.raises(RuntimeError, match="owner store down") as failed:
+        await _fork_agent_impl(
+            runtime, auth, source_name="src", new_name="mycopy", expected_ma_agent_id="ag_src"
+        )
+
+    assert failed.value is error
+    assert created[1:] == [{"archived": "ag_new1"}]
+
+
+async def test_a_cancelled_copy_is_archived_after_the_provider_creates_it(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, auth, created, runtime = await _member_copy(db_session_factory, monkeypatch)
+
+    async def cancel_after_create(*_args: Any, **_kwargs: Any) -> None:
+        assert len(created) == 1
+        cancel_scope.cancel()
+        await anyio.lowlevel.checkpoint()
+
+    monkeypatch.setattr(agent_fork, "_record_copy_owner", cancel_after_create)
+    with anyio.CancelScope() as cancel_scope, pytest.raises(asyncio.CancelledError):
+        await _fork_agent_impl(
+            runtime, auth, source_name="src", new_name="mycopy", expected_ma_agent_id="ag_src"
+        )
+
+    assert created[1:] == [{"archived": "ag_new1"}]
+
+
 async def test_a_copy_that_cant_take_its_sources_rules_is_never_kept(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1388,11 +1426,12 @@ async def test_a_copy_that_cant_take_its_sources_rules_is_never_kept(
         raise RuntimeError("rules store down")
 
     monkeypatch.setattr(agent_tool_rules, "copy_rules", broken)
-    with pytest.raises(ToolError, match="tool rules"):
+    with capture_logs() as logs, pytest.raises(ToolError, match="tool rules"):
         await _fork_agent_impl(
             runtime, auth, source_name="src", new_name="mycopy", expected_ma_agent_id="ag_src"
         )
-    assert created[-1] == {"archived": "ag_new1"}, "the new copy is archived"
+    assert created[1:] == [{"archived": "ag_new1"}], "the new copy is archived once"
+    assert not any(entry["log_level"] == "error" for entry in logs)
     async with db_session_factory() as session:
         owner = await agent_owners.owner_of(
             session, tenant_id, derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="ag_new1")
