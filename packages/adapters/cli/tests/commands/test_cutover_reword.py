@@ -83,6 +83,7 @@ def test_the_table_renames_in_place_and_leaves_the_rest_for_a_person() -> None:
     "text",
     [
         "See https://example.com/acme_send and https://example.com/old-tools/acme_send.",
+        "See https://example.com/acme_read) now.",
         "Call other.acme_send, my-acme_send, acme_send.v2, acme_send-x or acme_sender.",
         "Use x/acme_send, a@acme_send, ?q=acme_send and #acme_send.",
         "I read the report yesterday; read it again.",
@@ -92,6 +93,57 @@ def test_the_table_renames_in_place_and_leaves_the_rest_for_a_person() -> None:
 def test_a_name_inside_another_reference_or_an_ordinary_word_stays(text: str) -> None:
     assert TABLE.reword(text) == text
     assert not [h for h in TABLE.hits("p", text) if h.new is not None]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Mail acme_send+weekly@example.test", "Mail acme_send+weekly@example.test"),
+        ("See https://example.test/a'acme_send now", "See https://example.test/a'acme_send now"),
+        ("|https://example.test/a|acme_send|", "|https://example.test/a|new_send|"),
+        (
+            "Open 'https://example.test/acme_send' then acme_send",
+            "Open 'https://example.test/acme_send' then new_send",
+        ),
+        ("['https://example.test/a','acme_send']", "['https://example.test/a','new_send']"),
+        ("https://example.test/a,'acme_send'", "https://example.test/a,'new_send'"),
+        ("`acme_send`=ops@example.test", "`new_send`=ops@example.test"),
+        ("'acme_send'", "'new_send'"),
+        (
+            "Mail acme_send+weekly@example.test acme_send",
+            "Mail acme_send+weekly@example.test new_send",
+        ),
+        (
+            "See https://example.test/acme_send acme_send",
+            "See https://example.test/acme_send new_send",
+        ),
+    ],
+    ids=[
+        "email",
+        "apostrophe-in-url",
+        "table-cells",
+        "quoted-url",
+        "quoted-list",
+        "quoted-after-comma",
+        "code-before-email",
+        "quoted-tool",
+        "after-email",
+        "after-url",
+    ],
+)
+def test_reword_masks_addresses_and_links(text: str, expected: str) -> None:
+    table = parse_table(
+        {
+            "servers": {"acme": "new_acme"},
+            "renames": {"acme_send": "new_send"},
+            "gone": {},
+            "after_server": [],
+        }
+    )
+    assert table.reword(text) == expected
+    expected_hits = [("acme_send", "new_send")] if expected != text else []
+    assert [(hit.old, hit.new) for hit in table.hits("routine", text)] == expected_hits
+    assert table.reword(expected) == expected
 
 
 @pytest.mark.parametrize("separator", ["/", ".", ":", "__"])
