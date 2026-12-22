@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Annotated, Any
 from urllib.parse import quote
 
+import structlog
 from daimon.adapters.web.admin_common import listed_agents
 from daimon.adapters.web.caller import WebCaller, artifacts_here, requires
 from daimon.adapters.web.faces import avatars_of
@@ -50,6 +51,8 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse, Response
 from pydantic import JsonValue, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
+
+log = structlog.get_logger(__name__)
 
 Caller = Annotated[WebCaller, Depends(requires("artifacts.view"))]
 _STATUS: dict[ErrorCode, int] = {
@@ -252,6 +255,20 @@ def artifacts_router(runtime: WebRuntime) -> APIRouter:
         details["agent"] = agents.get(artifact.agent_id, details["agent"])
         return details
 
+    async def with_agent_after_write(
+        artifact: ArtifactRow, details: dict[str, Any]
+    ) -> dict[str, Any]:
+        try:
+            return await with_agent(artifact, details)
+        except Exception as exc:
+            # The write already committed. Return its response, including any one-time link.
+            log.warning(
+                "web.artifacts.agent_details_unavailable",
+                artifact_id=str(artifact.id),
+                error_type=type(exc).__name__,
+            )
+            return details
+
     @router.get("")
     async def list_artifacts(caller: Caller) -> list[dict[str, Any]]:  # pyright: ignore[reportUnusedFunction]
         now, tenant_id = runtime.now(), caller.person.tenant_id
@@ -330,7 +347,7 @@ def artifacts_router(runtime: WebRuntime) -> APIRouter:
             except ArtifactError as exc:
                 raise _refused(exc) from exc
             details = await detail(db, artifact, role, caller)
-        return await with_agent(artifact, details)
+        return await with_agent_after_write(artifact, details)
 
     @router.post("/{artifact_id}/people")
     async def share_by_email(  # pyright: ignore[reportUnusedFunction]
@@ -389,7 +406,7 @@ def artifacts_router(runtime: WebRuntime) -> APIRouter:
                 except ArtifactError as exc:
                     raise _refused(exc) from exc
             details = await detail(db, artifact, role, caller)
-        return {**await with_agent(artifact, details), "invite_link": link}
+        return {**await with_agent_after_write(artifact, details), "invite_link": link}
 
     @router.delete("/{artifact_id}", status_code=204)
     async def delete(artifact_id: uuid.UUID, caller: Caller) -> Response:  # pyright: ignore[reportUnusedFunction]
@@ -411,7 +428,7 @@ def artifacts_router(runtime: WebRuntime) -> APIRouter:
             except ArtifactError as exc:
                 raise _refused(exc) from exc
             details = await detail(db, artifact, role, caller)
-        return await with_agent(artifact, details)
+        return await with_agent_after_write(artifact, details)
 
     @router.post("/{artifact_id}/transfer")
     async def transfer(  # pyright: ignore[reportUnusedFunction]
@@ -426,8 +443,9 @@ def artifacts_router(runtime: WebRuntime) -> APIRouter:
                 )
             except ArtifactError as exc:
                 raise _refused(exc) from exc
+            role = role_for(artifact, await viewer_of(db, caller))
             details = await detail(db, artifact, role, caller)
-        return await with_agent(artifact, details)
+        return await with_agent_after_write(artifact, details)
 
     @router.get("/{artifact_id}/versions")
     async def versions(artifact_id: uuid.UUID, caller: Caller) -> list[dict[str, Any]]:  # pyright: ignore[reportUnusedFunction]
@@ -480,7 +498,7 @@ def artifacts_router(runtime: WebRuntime) -> APIRouter:
             except ArtifactError as exc:
                 raise _refused(exc) from exc
             details = await detail(db, artifact, role, caller)
-        return await with_agent(artifact, details)
+        return await with_agent_after_write(artifact, details)
 
     @router.get("/{artifact_id}/data")
     async def collections(artifact_id: uuid.UUID, caller: Caller) -> list[dict[str, Any]]:  # pyright: ignore[reportUnusedFunction]

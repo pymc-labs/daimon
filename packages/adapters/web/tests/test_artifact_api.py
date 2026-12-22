@@ -6,6 +6,7 @@ import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from urllib.parse import unquote
 
 import httpx
@@ -18,6 +19,7 @@ from daimon.core.stores import web_invites, web_people
 from daimon.core.stores.domain import ArtifactRow, WebPersonRow
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 from .agent_support import OWN, make_admin
 from .artifact_support import COOKIE, member_of, page_client, page_settings, publish, team
@@ -167,7 +169,9 @@ async def test_a_page_transfers_to_an_editor_only(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     t = await team(db_session_factory)
-    page = await publish(db_session_factory, t.owner, editors=(t.member.account_id,))
+    page = await publish(
+        db_session_factory, t.owner, editors=(t.member.account_id,), editors_can_share=False
+    )
     other = await publish(db_session_factory, t.owner, slug="other")
 
     async with page_client(db_session_factory, t.owner) as client:
@@ -175,12 +179,15 @@ async def test_a_page_transfers_to_an_editor_only(
         refused = await client.post(url, json={"person": str(t.member.account_id)}, headers=OWN)
         url = f"/api/artifacts/{page.id}/transfer"
         moved = await client.post(url, json={"person": str(t.member.account_id)}, headers=OWN)
+        current = await client.get(f"/api/artifacts/{page.id}")
 
     assert refused.status_code == 422, refused.text
     assert moved.status_code == 200, moved.text
     body = moved.json()
     assert body["owner"]["id"] == str(t.member.account_id)
     assert [e["id"] for e in body["editors"]] == [str(t.owner.account_id)]
+    assert body["role"] == current.json()["role"] == "editor"
+    assert body["can"] == {"edit": True, "share": False, "delete": False, "transfer": False}
 
 
 async def test_restore_refuses_the_current_version(
@@ -213,8 +220,11 @@ async def test_a_data_write_over_the_document_cap_is_refused(
     assert refused.status_code == 422 and "limit" in refused.json()["detail"]
 
 
+@pytest.mark.parametrize("directory_unavailable", [False, True])
 async def test_sharing_by_email_makes_a_visitor_who_reaches_only_the_page(
     db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    directory_unavailable: bool,
 ) -> None:
     """A new address becomes a visitor with no agents and a sign-in link that lands on the
     page; a known address is added with no link; the sharer's daily cap holds."""
@@ -228,7 +238,19 @@ async def test_sharing_by_email_makes_a_visitor_who_reaches_only_the_page(
     )
     url = f"/api/artifacts/{page.id}/people"
     async with page_client(db_session_factory, t.owner, settings=capped) as client:
-        made = await client.post(url, json={"email": " New@Example.com "}, headers=OWN)
+        email = " New@Example.com "
+        with monkeypatch.context() as patch, capture_logs() as logs:
+            if directory_unavailable:
+                patch.setattr(
+                    web_artifacts,
+                    "listed_agents",
+                    AsyncMock(side_effect=RuntimeError(f"Directory lookup failed for {email}")),
+                )
+            made = await client.post(url, json={"email": email}, headers=OWN)
+            if directory_unavailable:
+                with pytest.raises(RuntimeError, match="Directory lookup failed"):
+                    await client.get(f"/api/artifacts/{page.id}")
+
         known = await client.post(url, json={"email": "BEA@example.com"}, headers=OWN)
         over = await client.post(url, json={"email": "other@example.com"}, headers=OWN)
         public = await client.post(
@@ -239,6 +261,19 @@ async def test_sharing_by_email_makes_a_visitor_who_reaches_only_the_page(
     link = made.json()["invite_link"]
     token, next_page = link.split("/invite/")[1].split("?next=")
     assert unquote(next_page) == f"/a/{page.public_id}/poll", link
+    if directory_unavailable:
+        warnings = [
+            entry for entry in logs if entry["event"] == "web.artifacts.agent_details_unavailable"
+        ]
+        assert warnings == [
+            {
+                "event": "web.artifacts.agent_details_unavailable",
+                "log_level": "warning",
+                "artifact_id": str(page.id),
+                "error_type": "RuntimeError",
+            }
+        ]
+
     assert known.status_code == 200 and known.json()["invite_link"] is None, known.text
     assert sorted(p["kind"] for p in known.json()["people"]) == ["member", "visitor"]
     assert over.status_code == 429 and public.status_code == 422, (over.text, public.text)
