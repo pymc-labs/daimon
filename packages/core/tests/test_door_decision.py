@@ -1430,6 +1430,7 @@ async def test_live_discord_reparented_thread_requires_actual_parent(read_setup)
         ("absent-thread", "access"),
         ("parent", "access"),
         ("mirror", "access"),
+        ("list-cleared", "unavailable"),
         ("outsider", "access"),
         ("bot", "access"),
         ("wrong-bot", "access"),
@@ -1439,6 +1440,8 @@ async def test_live_discord_reparented_thread_requires_actual_parent(read_setup)
     ],
 )
 async def test_live_discord_validates_the_actual_audience(api, read_setup, fault, reason):
+    from daimon.core.stores.workspace_members import clear_members
+
     from .test_signed_evidence import BOT, NONVIEWER, SECOND_BOT, TEAM, VR
 
     setup = read_setup
@@ -1465,6 +1468,13 @@ async def test_live_discord_validates_the_actual_audience(api, read_setup, fault
         server.threads[0]["parent_id"] = SMALL
     elif fault == "mirror":
         server.members.remove(discord.member(NONVIEWER))
+    elif fault == "list-cleared":
+
+        async def clear(request):
+            async with setup.sessions.begin() as writer:
+                await clear_members(writer, tenant_id=setup.room.tenant_id)
+
+        server.hooks["members"] = clear
     elif fault == "outsider":
         discord.channel(GENERAL)["permission_overwrites"].append(
             {"id": NONVIEWER, "type": 1, "allow": str(VR), "deny": "0"}
