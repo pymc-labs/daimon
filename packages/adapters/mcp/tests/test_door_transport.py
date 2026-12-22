@@ -300,8 +300,7 @@ async def test_only_one_complete_matching_response_is_buffered(body, media, stat
         ("POST", PATH, CALL.replace(b'"count":7', b'"count":1e400'), 400),
         ("POST", PATH, CALL.replace(b'"count":7', b'"count":7,"count":8'), 400),
         ("POST", PATH, CALL.replace(b'"arguments":{"count":7}', b'"arguments":[]'), 400),
-        ("POST", PATH, CALL.replace(b'"arguments":{"count":7}', b'"_meta":{}'), 400),
-        ("POST", PATH, CALL.replace(b'"arguments":{"count":7}', b'"_meta":null'), 400),
+        ("POST", PATH, CALL.replace(b'"arguments":{"count":7}', b'"extra":{}'), 400),
         ("POST", PATH, CALL.replace(b'"summary"', b'"rewrite"'), 403),
         ("POST", PATH, CALL.replace(b'"summary"', b'"undeclared"'), 403),
         ("POST", PATH, b" " * (MAX_RESPONSE_BYTES + 1), 413),
@@ -334,8 +333,7 @@ async def test_only_one_complete_matching_response_is_buffered(body, media, stat
         "nonfinite-number",
         "duplicate-argument",
         "array-arguments",
-        "caller-metadata",
-        "null-caller-metadata",
+        "extra-call-parameter",
         "declared-write",
         "undeclared-tool",
         "body-too-large",
@@ -967,7 +965,6 @@ INIT_RESULT = {
                 None,
                 {},
                 *[{k: v for k, v in INIT_PARAMS.items() if k != field} for field in INIT_PARAMS],
-                INIT_PARAMS | {"protocolVersion": "unsupported"},
                 INIT_PARAMS | {"protocolVersion": 1},
                 INIT_PARAMS | {"capabilities": []},
                 INIT_PARAMS | {"clientInfo": []},
@@ -975,13 +972,10 @@ INIT_RESULT = {
                 INIT_PARAMS | {"clientInfo": {"version": "1"}},
                 INIT_PARAMS | {"clientInfo": {"name": 1, "version": "1"}},
                 INIT_PARAMS | {"clientInfo": {"name": "editor", "version": 1}},
-                INIT_PARAMS | {"_meta": {}},
             )
         ],
-        {"jsonrpc": "2.0", "id": 0, "method": "ping", "params": {"_meta": None}},
-        {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {"_meta": {}}},
-        json.loads(LIST) | {"params": {"_meta": {}}},
         json.loads(LIST) | {"params": {"extra": "ignored"}},
+        json.loads(LIST) | {"params": {"cursor": "more", "_meta": {}}},
         INIT | {"extra": "ignored"},
     ],
 )
@@ -996,6 +990,119 @@ async def test_bad_discovery_stops_before_signing(body, monkeypatch):
     assert await buffer_door_reply(
         request, REGISTRATION, signer, "discord:19", NOW, None, transport=wire
     ) == BufferedDoorReply(400)
+
+
+def _capture(sent: list[httpx.Request], version: str = "2025-06-18") -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        envelope = json.loads(request.content)
+        if "id" not in envelope:
+            return httpx.Response(202)
+        result = {
+            "initialize": INIT_RESULT | {"protocolVersion": version},
+            "tools/list": {"tools": []},
+        }.get(envelope["method"], {})
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": envelope["id"], "result": result})
+
+    return httpx.MockTransport(respond)
+
+
+@pytest.mark.parametrize(
+    ("body", "forwarded"),
+    [
+        (INIT | {"params": INIT_PARAMS | {"_meta": {}}}, INIT),
+        (
+            {"jsonrpc": "2.0", "id": 9, "method": "ping", "params": {"_meta": None}},
+            {"jsonrpc": "2.0", "id": 9, "method": "ping"},
+        ),
+        (
+            {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {"_meta": []}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        ),
+        (
+            json.loads(LIST) | {"params": {"_meta": {"progressToken": 1}}},
+            json.loads(LIST) | {"params": {}},
+        ),
+    ],
+    ids=["initialize", "ping", "notification", "list"],
+)
+async def test_caller_metadata_is_accepted_and_never_forwarded(body, forwarded):
+    sent: list[httpx.Request] = []
+    async with _mounted_sender(_capture(sent), document=None) as (client, _):
+        response = await client.post(PATH, json=body)
+    assert response.status_code == (200 if "id" in body else 202)
+    direct = await buffer_door_reply(
+        DoorRequest(body, "2025-06-18"),
+        REGISTRATION,
+        _test_signer(),
+        "discord:19",
+        NOW,
+        None,
+        transport=_capture(sent),
+    )
+    assert direct.status == response.status_code
+    assert [json.loads(request.content) for request in sent] == [forwarded, forwarded]
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [{"daimon/audience": "caller-value", "progressToken": 1}, "caller-value", None],
+    ids=["audience", "string", "null"],
+)
+async def test_caller_metadata_on_a_call_is_replaced_by_the_signed_audience(metadata):
+    body = json.loads(CALL)
+    body["params"]["_meta"] = metadata
+    sent: list[httpx.Request] = []
+    async with _mounted_sender(_capture(sent)) as (client, _):
+        await client.post(PATH, json=body)
+    (request,) = sent
+    assert json.loads(request.content)["params"] == {
+        "name": "summary",
+        "arguments": {"count": 7},
+        "_meta": {"daimon/audience": AUDIENCE},
+    }
+
+
+@pytest.mark.parametrize("header", ["2025-06-18", "2099-01-01"])
+async def test_unknown_initialize_version_is_settled_on_one_both_sides_support(header):
+    """Daimon asks for its newest version, and the client goes on with the receiver's."""
+    sent: list[httpx.Request] = []
+    async with _mounted_sender(_capture(sent, "2025-03-26"), document=None) as (client, _):
+        response = await client.post(
+            PATH,
+            json=INIT | {"params": INIT_PARAMS | {"protocolVersion": "2099-01-01"}},
+            headers={"MCP-Protocol-Version": header},
+        )
+        assert response.status_code == 200
+        agreed = response.json()["result"]["protocolVersion"]
+        assert agreed == "2025-03-26"
+        listed = await client.post(PATH, content=LIST, headers={"MCP-Protocol-Version": agreed})
+    assert (listed.status_code, listed.json()["result"]) == (200, {"tools": []})
+    first, second = sent
+    assert json.loads(first.content) == INIT
+    assert first.headers["mcp-protocol-version"] == INIT_PARAMS["protocolVersion"] == "2025-11-25"
+    assert second.headers["mcp-protocol-version"] == "2025-03-26"
+
+
+async def test_an_initialize_answer_in_an_unsupported_version_is_refused():
+    sent: list[httpx.Request] = []
+    async with _mounted_sender(_capture(sent, "2099-01-01"), document=None) as (client, _):
+        response = await client.post(PATH, json=INIT)
+    assert (response.status_code, response.content) == (502, b"")
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize(
+    "content",
+    [CALL, LIST, b'{"jsonrpc":"2.0","id":9,"method":"ping"}'],
+    ids=["call", "list", "ping"],
+)
+async def test_unknown_protocol_header_is_refused_after_initialization(content):
+    async with _mounted_sender(httpx.MockTransport(lambda _: pytest.fail("sent"))) as (client, _):
+        response = await client.post(
+            PATH, content=content, headers={"MCP-Protocol-Version": "2099-01-01"}
+        )
+    assert (response.status_code, response.content) == (400, b"")
 
 
 async def test_direct_bad_protocol_stops_before_signing(monkeypatch):
@@ -1259,7 +1366,8 @@ async def test_only_protocol_fields_reach_the_receiver(expected):
 
     def respond(request):
         seen.append(json.loads(request.content))
-        assert request.headers["mcp-protocol-version"] == "2025-06-18"
+        version = "2025-11-25" if expected == INIT else "2025-06-18"
+        assert request.headers["mcp-protocol-version"] == version
         if "id" not in expected:
             return httpx.Response(204)
         result = INIT_RESULT if expected == INIT else {}

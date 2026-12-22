@@ -826,8 +826,8 @@ def create_mcp_app(
                 from daimon.adapters.mcp.personal_decision import decide_personal
                 from daimon.core.discord_admission import DiscordAdmission
 
-                # Built with their one Discord reader, and reachable by no route: the
-                # middleware below keeps every signed receiver closed.
+                # Both decisions share one Discord reader. The middleware below serves the
+                # room handler; the personal one is reachable by no route.
                 discord = DiscordAdmission(effective_settings)
                 app.state.signed_room = build_door_handler(
                     settings=effective_settings,
@@ -852,6 +852,7 @@ def create_mcp_app(
                     Route(RELAY_ROUTE + "/", relay_handler, methods=RELAY_METHODS),
                 ),
                 doors={door.name: door for door in identity.doors},
+                signed_room=app.state.signed_room if signer is not None else None,
             )
     if github_router_client is not None:
         assert fernet is not None

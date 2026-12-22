@@ -36,7 +36,9 @@ from daimon.core.discord_card import component_text
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.scope import DeploymentDefault
+from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores.domain import TurnCardIntentRow
+from daimon.core.stores.thread_session_lineage import mark_retired
 from daimon.core.stores.thread_sessions import (
     get_thread_session_by_id,
     list_orphaned_turns,
@@ -57,6 +59,8 @@ from mux.testing.drivers.anthropic.ma_models import ma_session
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
+
+from packages.core.tests.test_session_compat import receiver_snapshot as receiver_snapshot
 
 
 def _make_bot(
@@ -1067,19 +1071,79 @@ async def test_two_workers_close_an_orphan_card_once(
     assert await list_orphaned_turns(db_session, platform="discord") == []
 
 
-@pytest.mark.parametrize("card", [False, True], ids=["older-card", "card"])
+@pytest.mark.parametrize(
+    ("case", "card"),
+    [
+        ("ordinary", False),
+        ("ordinary", True),
+        ("other-thread", True),
+        ("other-tenant", False),
+        ("own", False),
+        ("retired", True),
+        ("other-account", False),
+        ("unreadable", True),
+    ],
+)
 async def test_restart_delivers_a_completed_current_turn_in_the_existing_card(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    receiver_snapshot: dict[str, Any],
+    case: str,
     card: bool,
 ) -> None:
+    """An answer comes back unless a session of its thread had a signed receiver."""
     from daimon.testing.turn_router import turn_events
     from mux.testing.drivers.anthropic.ma import MARouter, list_response
 
-    await _make_orphan(db_session, ma_session_id="sesn_completed")
+    now = datetime.now(UTC)
+    tenant = await make_tenant(db_session)
+    account_id = uuid.uuid4()
+    signed = SessionSnapshot.model_validate(receiver_snapshot)
+    if case not in ("ordinary", "own"):
+        elsewhere = await make_tenant(db_session) if case == "other-tenant" else tenant
+        earlier = await new_thread_session(
+            db_session,
+            tenant_id=elsewhere.id,
+            account_id=uuid.uuid4() if case == "other-account" else account_id,
+            thread_id="556" if case == "other-thread" else "555",
+            ma_session_id="sesn_earlier",
+            effective_config=signed,
+            created_at=now - timedelta(seconds=3),
+        )
+        if case == "retired":
+            await mark_retired(db_session, id=earlier.id)
+    if case == "unreadable":
+        await db_session.execute(
+            text(
+                "UPDATE thread_sessions SET effective_config = "
+                "jsonb_set(effective_config, '{schema_version}', '2')"
+            )
+        )
+    current = await new_thread_session(
+        db_session,
+        tenant_id=tenant.id,
+        account_id=account_id,
+        thread_id="555",
+        ma_session_id="sesn_completed",
+        # An ordinary session's stored JSON may spell out that it has no receiver.
+        effective_config=signed
+        if case == "own"
+        else signed.model_copy(update={"door_mount": None}),
+        created_at=now - timedelta(seconds=1),
+    )
+    if case != "own":
+        await db_session.execute(
+            text(
+                "UPDATE thread_sessions SET effective_config = "
+                "effective_config || '{\"door_mount\": null}' WHERE id = :id"
+            ),
+            {"id": current.id},
+        )
+    await mark_turn_active(db_session, id=current.id, active_turn_message_id="777", now=now)
+    await db_session.commit()
+
     router = MARouter()
     router.add_session(ma_session(id="sesn_completed", status="idle"))
-    now = datetime.now(UTC)
     events = [
         {
             "id": "evt_user",
@@ -1088,23 +1152,45 @@ async def test_restart_delivers_a_completed_current_turn_in_the_existing_card(
             "content": [{"type": "text", "text": "question"}],
         }
     ]
-    events.extend(turn_events(agent_text="Recovered current answer", now=now))
+    ordinary = case in ("ordinary", "other-thread", "other-tenant")
+    answer = "Recovered current answer" if ordinary else "private answer " * 2000
+    events.extend(turn_events(agent_text=answer, now=now))
     router.add("GET", r"/v1/sessions/sesn_completed/events", lambda _r, _m: list_response(events))
-    anthropic = build_fake_anthropic(router.dispatch)
-    bot = _make_bot(db_session_factory, anthropic=anthropic)
-    thread = _reachable_thread(card=card)
-    bot.get_channel = MagicMock(return_value=thread)
-    await bot._retire_orphaned_turns()
-    kwargs = thread.fetch_message.return_value.edit.await_args.kwargs
+    reads: list[str] = []
+    interrupts = _InterruptRecorder()
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return interrupts(request)
+        reads.append(request.url.path)
+        return router.dispatch(request)
+
+    async with build_fake_anthropic(provider) as anthropic:
+        bot = _make_bot(db_session_factory, anthropic=anthropic)
+        thread = _reachable_thread(card=card)
+        bot.get_channel = MagicMock(return_value=thread)
+        await bot._retire_orphaned_turns()
+    thread.send.assert_not_called()
+    assert await list_orphaned_turns(db_session, platform="discord") == []
+    message = thread.fetch_message.return_value
+    message.edit.assert_awaited_once()
+    kwargs = message.edit.await_args.kwargs
+    if not ordinary:
+        assert reads == []
+        assert kwargs["content"] is None and kwargs["embeds"] == []
+        assert not kwargs.get("attachments")
+        words = "\n".join(component_text(kwargs["view"].to_components()))
+        assert "Daimon restarted before this request finished." in words
+        assert "private answer" not in words
+        assert interrupts.sent == [("sesn_completed", "user.interrupt")]
+        return
+    assert interrupts.sent == []
     if card:
-        # A card can never become plain text again, so the answer goes into the card.
         assert kwargs["content"] is None and kwargs["embeds"] == []
         assert component_text(kwargs["view"].to_components()) == ["Recovered current answer"]
     else:
         assert kwargs["content"] == "Recovered current answer"
         assert kwargs["embeds"] == [] and kwargs["view"] is None
-    thread.send.assert_not_called()
-    assert await list_orphaned_turns(db_session, platform="discord") == []
 
 
 async def test_recovery_leaves_another_workers_live_turn_and_card_alone(

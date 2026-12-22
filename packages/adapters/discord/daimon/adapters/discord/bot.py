@@ -239,6 +239,7 @@ from daimon.core.stores.thread_sessions import (
     mark_dead,
     mark_turn_active,
     record_model_marks,
+    thread_had_receiver,
     update_watermark,
 )
 from daimon.core.stores.turn_card_intents import (
@@ -2043,7 +2044,18 @@ class DaimonBot(commands.Bot):
                                 )
                                 await session.commit()
                                 return
-                            result = await completed_orphan_text(self.runtime.anthropic, locked)
+                            # The people a signed read was checked for are lost with the
+                            # process, so no answer that could hold one is posted.
+                            result = (
+                                None
+                                if await thread_had_receiver(
+                                    session,
+                                    tenant_id=locked.tenant_id,
+                                    platform=locked.platform,
+                                    thread_id=locked.thread_id,
+                                )
+                                else await completed_orphan_text(self.runtime.anthropic, locked)
+                            )
                             transport = DiscordPostTransport(
                                 self, channel, name="Daimon", avatar_url=None, builtin=False
                             )

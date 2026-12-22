@@ -48,7 +48,7 @@ from daimon.core.agent_mcp_credentials import (
     sync_agent_mcp_credentials,
 )
 from daimon.core.channel_backend import backend_refusal_causes
-from daimon.core.config import GithubAppSettings, McpSettings
+from daimon.core.config import GithubAppSettings, McpSettings, Settings
 from daimon.core.credential_env import assemble_env_bytes, upload_env_file
 from daimon.core.errors import DaimonError
 from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
@@ -270,6 +270,7 @@ async def apply_update_ops(
     legacy_memory_servers: tuple[str, ...] = (),
     hold: TurnHold | None = None,
     slack_turn_context_id: uuid.UUID | None = None,
+    settings: Settings | None = None,
 ) -> AppliedOps | SessionBusy:
     """Run `ops` against the live session and return what it runs afterwards.
 
@@ -382,6 +383,20 @@ async def apply_update_ops(
                     github_transport=recorded.github_transport,
                     toolset=toolset,
                 )
+                # The update replaces both arrays, so an installed receiver is sent again.
+                # The hashes below stay those of the ordinary arrays.
+                pairs = ()
+                if recorded.door_mount is not None and settings is not None:
+                    from daimon.core.door_comparison import installed_door_pairs
+
+                    pairs = installed_door_pairs(
+                        settings,
+                        recorded,
+                        agent,
+                        await retrieve_session_record(anthropic, session_id, scope=scope),
+                        servers=servers,
+                        tools=tools,
+                    )
                 try:
                     await update_session_record(
                         anthropic,
@@ -391,7 +406,10 @@ async def apply_update_ops(
                         revision=Revision(
                             local=snapshot.agent_version, native=str(snapshot.agent_version)
                         ),
-                        agent=_agent_update(tools, servers),
+                        agent=_agent_update(
+                            (*tools, *(toolset for _, toolset in pairs)),
+                            (*servers, *(server for server, _ in pairs)),
+                        ),
                     )
                 except APIStatusError as error:
                     if not _is_session_running(error):

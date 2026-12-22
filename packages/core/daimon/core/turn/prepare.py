@@ -53,7 +53,7 @@ from daimon.core.door_creation import (
     revoke_app_chat,
     revoke_session_doors,
 )
-from daimon.core.door_registration import DoorRegistration
+from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
 from daimon.core.features.eval_key import EvalKey
 from daimon.core.github_app_session import AppSessionAccess, token_scopes_for_tokens
 from daimon.core.ma_identity import derive_agent_uuid
@@ -1945,6 +1945,14 @@ async def bind_session_impl(
 
             return seed
 
+        # Only a person's own turn in an existing public Discord thread may open a session
+        # with a signed receiver, and only a declared one; `_door_request` decides the rest.
+        candidates = (
+            eligible_door_registrations(deps.settings)
+            if deps.settings is not None
+            and is_direct_mention_admission(current, thread_id=thread_id)
+            else ()
+        )
         # `SessionOps` is built here rather than at import time so that
         # `create_session` and the store helpers resolve from this module's
         # globals when the bind runs, which is what keeps them patchable.
@@ -1953,7 +1961,11 @@ async def bind_session_impl(
             current,
             ops=SessionOps(
                 read_live_row=get_live_thread_session,
-                create_fresh=create_fresh_session,
+                create_fresh=(
+                    functools.partial(create_fresh_session, door_candidates=candidates)
+                    if candidates
+                    else create_fresh_session
+                ),
                 bind_record=bind_recorder,
             ),
             tenant_id=tenant_id,
