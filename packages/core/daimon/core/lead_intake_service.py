@@ -373,7 +373,6 @@ RESEARCH_PAGE: Final = 100
 RESEARCH_PAGES: Final = 10
 #: The Discord tools' refusals of a member, by their words, and the code each is kept as.
 _MEMBER_REFUSALS: dict[str, str] = {
-    "guild not found": "discord_guild_missing",
     "caller is not a member of this guild": "discord_not_member",
 }
 _TOKEN_HOST = "oauth2.googleapis.com"
@@ -422,7 +421,7 @@ def access_refusal(exc: BaseException) -> bool:
     text = str(exc)
     if isinstance(exc, PermissionError) or text in _KNOWN_CODES - _PASSING_CODES:
         return True
-    if text in _MEMBER_REFUSALS:  # the owner left the server, or the bot did
+    if text in _MEMBER_REFUSALS:  # the owner left the server
         return True
     status = getattr(getattr(exc, "response", None), "status_code", None)
     if isinstance(status, int) and 400 <= status < 500 and _token_refused(exc):

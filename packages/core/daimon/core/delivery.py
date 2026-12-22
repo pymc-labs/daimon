@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from daimon.core.owner_notices import OwnerDm
 
 __all__ = [
+    "CREATOR_ACCESS_UNAVAILABLE",
     "DELIVERY_LEASE",
     "DELIVERY_POLL_INTERVAL_S",
     "NOTE_WORDS",
@@ -72,6 +73,7 @@ RUN_CARD_INTERVAL_S: Final[float] = 3.0
 FILES_FAILED: Final[str] = "File delivery failed or was interrupted; it will not be retried."
 #: The note of a post whose first send failed: none of it landed, so a post step may retry.
 NOT_SENT: Final[str] = "post_not_sent"
+CREATOR_ACCESS_UNAVAILABLE: Final[str] = "creator_access_unavailable"
 
 #: Skip notes that mean a rule refused the post, recorded `refused` on a workflow post.
 REFUSALS: Final[frozenset[str]] = frozenset(
@@ -96,6 +98,7 @@ NOTE_WORDS: Final[dict[str, str]] = {
     "not_a_destination": "the post went to a place this workflow does not list",
     "protected_channel": "the channel does not take Daimon's posts",
     "creator_cannot_post": "{who} cannot post there",
+    CREATOR_ACCESS_UNAVAILABLE: "Daimon could not check whether {who} can post there",
     "invoker_not_allowed": "{who} is no longer allowed to use Daimon in this team",
     "access_policy_unreadable": "the team's access settings could not be read",
     "audience_contained": "the channel's audience rules keep it there",
@@ -318,7 +321,9 @@ def _settled_status(outcome: DeliveryOutcome) -> SettledStatus:
         return "sent"
     if outcome.note in REFUSALS:
         return "refused"
-    return "failed" if outcome.note in ("post_failed", FILES_FAILED, NOT_SENT) else "skipped"
+    if outcome.note in ("post_failed", FILES_FAILED, NOT_SENT, CREATOR_ACCESS_UNAVAILABLE):
+        return "failed"
+    return "skipped"
 
 
 async def _settle(

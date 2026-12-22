@@ -15,6 +15,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._admin import current_admin
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools._owner import caller_owns_agent, may_own
 from daimon.adapters.mcp.tools.discord._card import card_rows, card_view
 from daimon.adapters.mcp.tools.discord._client import (
@@ -117,14 +118,17 @@ async def share_secret_with_impl(
         raise ToolError(words.BAD_VALUE)
     held = recipient != asker
     async with rest_client(_require_bot_token(runtime)) as client:
-        guild = await client.fetch_guild(int(_require_guild_id(auth)))
+        try:
+            guild = await client.fetch_guild(int(_require_guild_id(auth)))
+        except discord.NotFound as exc:
+            raise ToolFailedForNow("Daimon couldn't check Discord membership. Try again.") from exc
         try:
             member = await guild.fetch_member(int(recipient))
             card_to = await guild.fetch_member(int(asker)) if held else member
         except discord.NotFound as exc:
             if classify_discord_member_404(exc.status, {"code": exc.code}) == "not_member":
                 raise ToolError(words.NOT_A_PERSON) from None
-            raise ToolError("Daimon couldn't check Discord membership. Try again.") from exc
+            raise ToolFailedForNow("Daimon couldn't check Discord membership. Try again.") from exc
         if member.bot:
             raise ToolError(words.NOT_A_PERSON)
 

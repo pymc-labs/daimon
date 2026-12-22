@@ -14,7 +14,7 @@ from daimon.adapters.discord import workflow_delivery
 from daimon.core import routine_delivery
 from daimon.core.agent_identity import AgentIdentity
 from daimon.core.config import AgentIdentitySettings
-from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
+from daimon.core.delivery import DeliveryOutcome, JobPoster, note_words, poll_once
 from daimon.core.discord_card import component_text
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.stores import accounts, tenants, workflow_waits
@@ -50,6 +50,7 @@ async def _all_delivered(
     identity: bool | None = None,
     inputs: Callable[[World], Awaitable[dict[str, Any]]] | None = None,
     worlds: list[World] | None = None,
+    creator_post_access: bool | None = True,
 ) -> tuple[DiscordMessageCapture, ...]:
     """Every message the run sent, as `_delivered` runs it; `worlds` collects the world."""
     harness = DiscordSurfaceHarness(evidence_id="wf", session_id="s", root_turn_id="r")
@@ -85,8 +86,8 @@ async def _all_delivered(
         assert channel_id == thread.id, "only the home thread is fetched"
         return thread
 
-    async def may_post(channel: object, source: object, user_id: int) -> bool:
-        return user_id == 103
+    async def may_post(channel: object, source: object, user_id: int) -> bool | None:
+        return creator_post_access if user_id == 103 else False
 
     async def membership(tenant_id: object, guild_id: object, user_id: object) -> Membership:
         return Membership(is_member=True)
@@ -369,6 +370,25 @@ async def test_a_bot_discord_will_not_let_post_is_told_apart_not_raised(
         text("SELECT note FROM workflow_deliveries WHERE kind = 'finish'")
     )
     assert list(notes) == ["bot_missing_permissions"]
+
+
+@pytest.mark.parametrize(
+    ("access", "status", "note", "message"),
+    [
+        (False, "refused", "creator_cannot_post", "cannot post there"),
+        (None, "failed", "creator_access_unavailable", "could not check"),
+    ],
+)
+async def test_workflow_reports_failed_check_separately_from_a_posting_refusal(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, access, status, note, message
+) -> None:
+    nodes = {"f": {"kind": "finish", "deliver": {"to": "home", "message": "Hi"}}}
+    assert await _all_delivered(db_session, nodes, monkeypatch, creator_post_access=access) == ()
+    outcome = await db_session.execute(
+        text("SELECT status, note FROM workflow_deliveries WHERE kind = 'finish'")
+    )
+    assert list(outcome) == [(status, note)]
+    assert message in note_words(note)
 
 
 async def _in_channel(

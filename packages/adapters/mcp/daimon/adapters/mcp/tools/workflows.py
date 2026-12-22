@@ -20,6 +20,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import get_session_turn_origin
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools._own_card import post_own_card
 from daimon.adapters.mcp.tools._web_url import tenant_links
 from daimon.adapters.mcp.tools.routines import PlaceUnchecked, resolve_place
@@ -91,7 +92,7 @@ def _destinations(runtime: McpRuntime, auth: AuthIdentity) -> DestinationCheck |
     async def check(kind: Literal["channel", "thread"] | None, place: str) -> object:
         try:
             return await resolve_place(runtime, auth, kind, place)
-        except PlaceUnchecked as err:
+        except (PlaceUnchecked, ToolFailedForNow) as err:
             raise PlacementUnchecked(str(err)) from err
         except ToolError as err:
             raise UserFacingError(str(err)) from err

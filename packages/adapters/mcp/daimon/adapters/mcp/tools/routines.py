@@ -44,6 +44,7 @@ from daimon.adapters.mcp.tools.discord._client import (
 )
 from daimon.adapters.mcp.tools.discord._visibility import (
     _ensure_thread_parent_cached,  # pyright: ignore[reportPrivateUsage]
+    _is_thread_member,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools.setup_target import origin_channel_id
 from daimon.adapters.mcp.tools.slack._client import (
@@ -67,7 +68,6 @@ from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import Action, Subject, authorize, build_subject
 from daimon.core.channel_changes import ChannelChangeRefused
 from daimon.core.discord_membership import verify_discord_source
-from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.errors import RoutineMoved, StoreError
 from daimon.core.features.service import FeatureActor
 from daimon.core.features.snapshot import FeaturePlace, place_guardrail
@@ -184,14 +184,7 @@ async def _discord_caller_may_post(
         perms = (await _ensure_thread_parent_cached(channel)).permissions_for(member)
         is_private_thread = channel.type is discord.ChannelType.private_thread
         if is_private_thread and not (administrator or perms.manage_threads):
-            try:
-                await channel.fetch_member(int(caller))
-                is_thread_member = True
-            except discord.NotFound as exc:
-                if classify_discord_member_404(exc.status, {"code": exc.code}) != "not_member":
-                    raise ToolError(
-                        "Daimon couldn't check your Discord thread membership. Try again."
-                    ) from exc
+            is_thread_member = await _is_thread_member(channel, int(caller))
     else:
         perms = channel.permissions_for(member)
     return discord_creator_may_post(

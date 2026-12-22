@@ -354,7 +354,7 @@ async def test_blocked_always_save_does_not_block_retirement(monkeypatch, db_ses
         assert user_id == 222
         if race.release.is_set():
             if mode == "departed":
-                raise discord.NotFound(MagicMock(status=404, reason="gone"), "gone")
+                raise discord.NotFound(MagicMock(status=404, reason="gone"), {"code": 10007})
             if mode == "lookup-failed":
                 raise discord.HTTPException(MagicMock(status=503, reason="busy"), "busy")
         return member

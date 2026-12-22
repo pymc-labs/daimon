@@ -447,7 +447,8 @@ async def test_private_thread_requires_known_membership(
     )
     thread.guild._add_channel(parent)  # pyright: ignore[reportPrivateUsage]
 
-    with pytest.raises(ToolError, match=message):
+    expected = ToolError if payload == {"code": 10007} else ToolFailedForNow
+    with pytest.raises(expected, match=message):
         await _check_thread_view(c, thread, member, "42")
 
     assert thread_members_route_hit, (

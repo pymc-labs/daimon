@@ -7,10 +7,12 @@ import uuid
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
+import pytest
 from daimon.adapters.discord.lead_notice import discord_lead_notifier
 from daimon.core.config import DirectMessagePolicy
 from daimon.core.discord_card import component_text
 from daimon.core.lead_intake_notices import LeadNotice
+from daimon.core.stores.lead_intake_notices import Outcome
 
 
 def _notice(*, failure: bool = False, channel: str | None = None) -> LeadNotice:
@@ -66,3 +68,24 @@ async def test_a_card_with_a_button_reaches_one_person_or_is_refused() -> None:
         await discord_lead_notifier(open_dm, can_read, lambda: False, blocked)(notice, "400")
         == "refused"
     )
+
+
+@pytest.mark.parametrize("stage", ["read", "open"])
+@pytest.mark.parametrize(
+    ("payload", "outcome"),
+    [
+        ({"code": 10004}, "retry"),
+        ("<html>gone</html>", "retry"),
+        ({"code": 10007}, "refused"),
+        ({"code": 10013}, "refused"),
+        ({"code": 10003}, "refused"),
+    ],
+)
+async def test_a_lead_notice_retries_an_unverified_404(
+    stage: str, payload: dict[str, int] | str, outcome: Outcome
+) -> None:
+    error = discord.NotFound(MagicMock(status=404, reason="Not Found"), payload)
+    can_read = AsyncMock(return_value=True, side_effect=error if stage == "read" else None)
+    open_dm = AsyncMock(side_effect=error if stage == "open" else None)
+    send = discord_lead_notifier(open_dm, can_read, lambda: False, {})
+    assert await send(_notice(channel="2"), "400") == outcome

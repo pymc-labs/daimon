@@ -15,6 +15,7 @@ import discord.http
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import OPEN_READ_POLICY, ChannelReadPolicy
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools.discord._client import (
     _fetch_known_channels,  # pyright: ignore[reportPrivateUsage]
     _require_bot_token,  # pyright: ignore[reportPrivateUsage]
@@ -33,6 +34,7 @@ from daimon.adapters.mcp.tools.discord._visibility import (
     _check_thread_view,  # pyright: ignore[reportPrivateUsage]
     _check_view_permission,  # pyright: ignore[reportPrivateUsage]
     _history_allowed,  # pyright: ignore[reportPrivateUsage]
+    _is_thread_member,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.core.discord_card import component_text
 from fastmcp.exceptions import ToolError
@@ -336,11 +338,10 @@ async def _search_messages_impl(  # pyright: ignore[reportUnusedFunction]
                                 try:
                                     raw_thread = await _resolve_channel(c, ch_id)
                                     if isinstance(raw_thread, discord.Thread):
-                                        await raw_thread.fetch_member(int(user_id))
-                                        can_view = True
-                                    else:
-                                        can_view = False
-                                except (discord.NotFound, ToolError):
+                                        can_view = await _is_thread_member(raw_thread, int(user_id))
+                                except ToolFailedForNow:
+                                    raise
+                                except ToolError:
                                     can_view = False
                             else:
                                 can_view = True
@@ -354,18 +355,17 @@ async def _search_messages_impl(  # pyright: ignore[reportUnusedFunction]
                         parent_by_channel_id[ch_id] = str(raw_ch.parent_id)
                         if raw_ch.type.value in _PUBLIC_THREAD_TYPES:
                             public_threads.add(ch_id)
-                        try:
-                            await _check_thread_view(c, raw_ch, member, user_id)
-                            _check_history_permission(raw_ch, member)
-                            can_view = True
-                        except ToolError:
-                            can_view = False
+                        await _check_thread_view(c, raw_ch, member, user_id)
+                        _check_history_permission(raw_ch, member)
+                        can_view = True
                     elif isinstance(raw_ch, discord.DMChannel):
                         can_view = False
                     else:
                         _check_view_permission(raw_ch, member)
                         _check_history_permission(raw_ch, member)
                         can_view = True
+                except ToolFailedForNow:
+                    raise
                 except ToolError:
                     can_view = False
 

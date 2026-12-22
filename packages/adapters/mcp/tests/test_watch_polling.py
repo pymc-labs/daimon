@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 import discord
 import pytest
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools.watches import manage_watch_impl, rotate_watch_impl
 from daimon.adapters.mcp.watch_polling import poll_read_place as real_poll_read_place
 from daimon.adapters.mcp.watch_polling import run_poll
@@ -390,6 +391,46 @@ async def test_revoked_exact_destination_stops_poll_before_source(runtime_watch)
         source.assert_not_called()
     async with runtime.session_factory() as db:
         assert (await watches.get_watch(db, watch.id)).status == "paused"
+
+
+@pytest.mark.parametrize("past_threshold", [False, True])
+async def test_unavailable_membership_uses_watch_failure_backoff(runtime_watch, past_threshold):
+    runtime, watch, _ = runtime_watch
+    if past_threshold:
+        async with runtime.session_factory.begin() as db:
+            await db.execute(
+                text(
+                    "UPDATE watches SET consecutive_errors = :errors, "
+                    "source_state = source_state || jsonb_build_object('failing_since', "
+                    "CAST(:since AS text)) WHERE id = :id"
+                ),
+                {
+                    "errors": watches.FAIL_AFTER_ERRORS - 1,
+                    "since": (datetime.now(UTC) - timedelta(days=2)).isoformat(),
+                    "id": watch.id,
+                },
+            )
+    with (
+        patch(
+            "daimon.adapters.mcp.watch_polling.poll_read_place",
+            AsyncMock(side_effect=ToolFailedForNow("Daimon couldn't check your membership.")),
+        ),
+        patch("daimon.adapters.mcp.watch_polling._read_thread_impl", AsyncMock()) as source,
+    ):
+        assert not await run_poll(runtime, watch.id, await lease(runtime, watch))
+        source.assert_not_called()
+    async with runtime.session_factory() as db:
+        current = await watches.get_watch(db, watch.id)
+        assert current is not None
+        assert current.lease_owner is None
+        if past_threshold:
+            assert current.status == "paused"
+            assert current.source_state["reason"] == "failed"
+        else:
+            assert current.status == "active"
+            assert current.consecutive_errors == 1
+            assert current.backoff_until == current.next_check_at
+            assert current.backoff_until > datetime.now(UTC)
 
 
 async def test_a_destination_the_bot_cannot_reach_defers_the_poll_without_pausing(runtime_watch):

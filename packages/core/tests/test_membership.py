@@ -9,9 +9,10 @@ from uuid import uuid4
 import httpx
 import pytest
 from daimon.core.channel_member_check import fetch_member_reads
-from daimon.core.config import DiscordSettings, Settings
+from daimon.core.config import DiscordSettings
 from daimon.core.discord_membership import DiscordRestMembershipResolver
 from daimon.core.membership import CachedMembershipResolver, Membership
+from daimon.testing.settings_mock import bare_settings
 from pydantic import SecretStr
 
 
@@ -168,7 +169,9 @@ async def test_workflow_private_thread_read_distinguishes_absence_from_unavailab
         assert request.url.path.endswith("/channels/3/thread-members/2")
         return httpx.Response(404, content=body)
 
-    settings = Settings.model_construct(discord=DiscordSettings(bot_token=SecretStr("test")))
+    settings = bare_settings().model_copy(
+        update={"discord": DiscordSettings(bot_token=SecretStr("test"))}
+    )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
         assert (
             await fetch_member_reads(

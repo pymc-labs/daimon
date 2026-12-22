@@ -112,7 +112,7 @@ async def dispatch_pending_continuations(
             authorization = OutputAuthorization(check_watch_notice)
             try:
                 await authorization.check()
-            except (AdmissionDenied, BotAccessUnavailable):
+            except (AdmissionDenied, BotAccessUnavailable, discord.HTTPException):
                 log.info("continuation.notice_withheld", thread_id=row.thread_id, reason=reason)
                 return
             allowed = True
@@ -163,7 +163,7 @@ async def dispatch_pending_continuations(
                     try:
                         with output_authorization(authorization):
                             await transport.send(view=notice_card(text))
-                    except AdmissionDenied:
+                    except (AdmissionDenied, BotAccessUnavailable, discord.HTTPException):
                         log.info(
                             "continuation.notice_withheld", thread_id=row.thread_id, reason=reason
                         )

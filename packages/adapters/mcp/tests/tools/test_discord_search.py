@@ -21,6 +21,7 @@ import discord.http
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
@@ -700,10 +701,15 @@ async def test_search_thread_hit_survives_visibility_filter(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("listed", [True, False])
+@pytest.mark.parametrize(
+    "payload", [{"code": 10007}, {"code": 10004}, {"code": 10013}, "<html>gone</html>"]
+)
 async def test_search_private_thread_hit_dropped_for_non_member(
     monkeypatch: pytest.MonkeyPatch,
+    payload: dict[str, int] | str,
+    listed: bool,
 ) -> None:
-    """Private-thread hit (type 12) where thread-members 404s is silently dropped."""
 
     async def handler(route: discord.http.Route, kwargs: dict[str, Any]) -> Any:
         if route.path in _standard_guild_member_routes():
@@ -718,7 +724,9 @@ async def test_search_private_thread_hit_dropped_for_non_member(
                 total_results=30,
                 threads=[
                     _thread_payload(thread_id="900", parent_id="222", thread_type=12),
-                ],
+                ]
+                if listed
+                else [],
             )
         if route.path == "/channels/{channel_id}":
             ch_id = kwargs.get("channel_id") or route.channel_id
@@ -726,12 +734,14 @@ async def test_search_private_thread_hit_dropped_for_non_member(
                 return _thread_payload(thread_id="900", parent_id="222", thread_type=12)
             return _text_channel_payload(channel_id=str(ch_id))
         if route.path == "/channels/{channel_id}/thread-members/{user_id}":
-            raise discord.NotFound(
-                MagicMock(status=404), {"code": 10007, "message": "Unknown Member"}
-            )
+            raise discord.NotFound(MagicMock(status=404), payload)
         raise AssertionError(f"unexpected route {route.method} {route.path}")
 
     patch_discord_http(monkeypatch, handler)
+    if payload != {"code": 10007}:
+        with pytest.raises(ToolFailedForNow, match="Try again"):
+            await _search_messages_impl(_runtime_with_discord_token(), _auth(), content="x")
+        return
     result = await _search_messages_impl(_runtime_with_discord_token(), _auth(), content="x")
     assert len(result.rows) == 0, "private-thread hit must be silently dropped for non-member"
     assert result.total_results == 0, (
