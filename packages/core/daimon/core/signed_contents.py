@@ -85,11 +85,9 @@ def _validate_preview_features(features: Sequence[object]) -> None:
         raise ValueError("expected sorted unique preview features")
 
 
-def _validate_scan_facts(facts: ScanFacts, *, raw: RawFacts | None) -> None:
+def _validate_scan_facts(facts: ScanFacts, *, raw: RawFacts) -> None:
     _validate_categories(facts.categories.items())
     _validate_preview_features(facts.preview_features)
-    if raw is None:
-        return
 
     seen: set[str] = set()
     for channel in raw.channels:
@@ -119,15 +117,6 @@ def _validate_scan_facts(facts: ScanFacts, *, raw: RawFacts | None) -> None:
         parent = channels.get(parent_id)
         if parent is None or parent.type not in parent_types:
             raise ValueError("unresolved thread parent")
-
-
-def encode_scan_facts(facts: ScanFacts) -> dict[str, object]:
-    _validate_scan_facts(facts, raw=None)
-    return {
-        "v": 3,
-        "categories": dict(sorted(facts.categories.items())),
-        "preview_features": list(facts.preview_features),
-    }
 
 
 def decode_scan_facts(value: object, *, raw: RawFacts) -> ScanFacts:

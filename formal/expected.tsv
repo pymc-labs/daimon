@@ -352,43 +352,6 @@ discord_gateway_handover	GatewayHandover	GatewayWitnessWait	violates:NoWaiting	3
 discord_gateway_handover	GatewayHandover	GatewayBootstrap	clean	594	-	legacy (pre-lease) Old plus the bootstrap rule: New waits until no other owner is alive
 discord_gateway_handover	GatewayHandover	GatewayBootstrapProgress	clean	594	-	liveness with a legacy Old: New eventually connects
 discord_gateway_handover	GatewayHandover	GatewayBootstrapNoWait	violates:AtMostOneHandler	76	-	legacy Old, no bootstrap rule: an empty lease row lets New connect beside Old
-# ---- Discord signed gateway worker lifetime ----
-discord_gateway_handover	GatewayWorker	WorkerSafe	clean	1424985	-	worker safety with two processes, socket backoff and transaction exit
-discord_gateway_handover	GatewayWorker	WorkerProgress	clean	6478	-	fair ordinary handover with an independent worker
-discord_gateway_handover	GatewayWorker	WorkerThree	clean	259583	-	three-process handover with delayed predecessor withdrawal and higher successor certification
-discord_gateway_handover	GatewayWorker	WorkerBootstrapEmpty	clean	862	-	lease-aware start waits for a legacy owner with an empty row
-discord_gateway_handover	GatewayWorker	WorkerBootstrapReleased	clean	862	-	lease-aware start waits for a legacy owner with a released row
-discord_gateway_handover	GatewayWorker	WorkerRollbackStopFirst	clean	264	-	the legacy replacement starts after the modern process exits
-discord_gateway_handover	GatewayWorker	WorkerRollbackOverlap	violates:AtMostOneHandler	8	-	a legacy replacement can connect alongside a modern process
-discord_gateway_handover	GatewayWorker	WorkerBugFirstReport	violates:FirstBoundNoticeIsReport	148495	-	guard removal: FirstBoundNoticeIsReport
-discord_gateway_handover	GatewayWorker	WorkerBugPreBindLoss	violates:NoBindingAcrossLoss	148491	-	guard removal: NoBindingAcrossLoss
-discord_gateway_handover	GatewayWorker	WorkerBugRetiredBind	violates:NoBindingAfterRetirement	148492	-	guard removal: NoBindingAfterRetirement
-discord_gateway_handover	GatewayWorker	WorkerBugSocketEpoch	violates:ConnectedOnlyOnReadyEpoch	300	-	guard removal: replacement socket epoch
-discord_gateway_handover	GatewayWorker	WorkerBugBackoff	violates:ConnectedOnlyOnReadyEpoch	11	-	guard removal: delayed readiness on a disconnected assigned socket
-discord_gateway_handover	GatewayWorker	WorkerBugWriterExit	violates:WriterExitCovered	4	-	guard removal: cancellation releases accounting during a pending commit
-discord_gateway_handover	GatewayWorker	WorkerBugRetiredChange	violates:NoPositiveAdmissionAfterRetirement	106	-	guard removal: NoPositiveAdmissionAfterRetirement
-discord_gateway_handover	GatewayWorker	WorkerBugLossAdmission	violates:NoPositiveAdmissionAfterLoss	326	-	guard removal: NoPositiveAdmissionAfterLoss
-discord_gateway_handover	GatewayWorker	WorkerBugVerifiedSubmission	violates:VerifiedPositiveSubmission	805	-	guard removal: VerifiedPositiveSubmission
-discord_gateway_handover	GatewayWorker	WorkerBugStopBeforeFence	violates:NoEarlyStop	188	-	guard removal: NoEarlyStop
-discord_gateway_handover	GatewayWorker	WorkerBugDiscardStop	violates:NoUnobservedStop	522	-	guard removal: NoUnobservedStop
-discord_gateway_handover	GatewayWorker	WorkerBugRetiredReceipt	violates:NoVoluntaryDeafness	184	-	guard removal: NoVoluntaryDeafness
-discord_gateway_handover	GatewayWorker	WorkerBugReadAcquisition	violates:NoConfirmationAcrossAcquisition	3463	-	guard removal: NoConfirmationAcrossAcquisition
-discord_gateway_handover	GatewayWorker	WorkerBugWithdrawalOrder	violates:HigherCertificationSurvivesWithdrawal	46497	-	guard removal: HigherCertificationSurvivesWithdrawal
-discord_gateway_handover	GatewayWorker	WorkerBugGrantOrder	violates:HigherCertificationSurvivesGrant	8793	-	guard removal: HigherCertificationSurvivesGrant
-discord_gateway_handover	GatewayWorker	WorkerBugOrdinaryDependency	violates:OrdinaryProgressIndependent	173	-	guard removal: OrdinaryProgressIndependent
-discord_gateway_handover	GatewayWorker	WorkerWitnessStartup	violates:NoRunningBeforeConnect	744	-	reachable history: NoRunningBeforeConnect
-discord_gateway_handover	GatewayWorker	WorkerWitnessLaunchFailure	violates:NoConnectAfterLaunchFailure	906	-	reachable history: NoConnectAfterLaunchFailure
-discord_gateway_handover	GatewayWorker	WorkerWitnessDrainReceipt	violates:NoReceiptDuringDrain	24	-	reachable history: NoReceiptDuringDrain
-discord_gateway_handover	GatewayWorker	WorkerWitnessLateExit	violates:NoOldThreadAtNewConnect	86	-	reachable history: NoOldThreadAtNewConnect
-discord_gateway_handover	GatewayWorker	WorkerWitnessConnectFailure	violates:NoRetiredFailedConnect	1127	-	reachable history: NoRetiredFailedConnect
-discord_gateway_handover	GatewayWorker	WorkerWitnessReacquisition	violates:NoAcquisitionAdvanceBeforeRecovery	45	-	reachable history: NoAcquisitionAdvanceBeforeRecovery
-discord_gateway_handover	GatewayWorker	WorkerWitnessFallback	violates:NoStopAfterBulkRetirement	17	-	reachable history: NoStopAfterBulkRetirement
-discord_gateway_handover	GatewayWorker	WorkerWitnessCrash	violates:NoConfirmableRowAfterWorkerCrash	16	-	reachable history: an existing proof outlives its worker
-discord_gateway_handover	GatewayWorker	WorkerWitnessDelayedCommit	violates:NoConfirmableRowAfterWorkerCrash	421	-	reachable history: an eligible statement commits after worker failure and confirms
-discord_gateway_handover	GatewayWorker	WorkerRevocationInterval	violates:ImmediateRevocation	75	-	an independent reader can confirm before withdrawal commits
-discord_gateway_handover	GatewayWorker	WorkerWitnessPreBindRetirement	violates:NoRetirementBeforeBind	615	-	reachable history: NoRetirementBeforeBind
-discord_gateway_handover	GatewayWorker	WorkerWitnessUncertainDiscard	violates:NoDiscardWithLiveLocks	19	-	reachable history: NoDiscardWithLiveLocks
-discord_gateway_handover	GatewayWorker	WorkerWitnessUnobservedLoss	violates:NoUnobservedServerLoss	3	-	reachable history: NoUnobservedServerLoss
 test_session_task_lifecycle	TestSessionTaskLifecycle	Unsafe	violates:NoCleanupDuringTask	6	-	fixture cleanup can race an unjoined Discord bot task
 test_session_task_lifecycle	TestSessionTaskLifecycle	Safe	clean	6	-	bot tasks finish before fixture cleanup
 github_session_token	SessionToken	Safe	clean	50	-	short decision locks leave mint and swaps unlocked

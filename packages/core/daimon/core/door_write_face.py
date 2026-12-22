@@ -1,37 +1,24 @@
-"""Build the complete review of a signed operation from its recorded values."""
+"""Render one complete approval from the registration and the recorded arguments.
+
+A receiver declares the words. Daimon adds the values exactly as recorded, the requester,
+the warning and Cancel. A value that cannot be shown refuses the whole card, with a
+fixed reason that never holds a value or a name.
+"""
 
 from __future__ import annotations
 
 import json
 import re
 import unicodedata
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from decimal import Decimal
-from enum import StrEnum
 from typing import Literal, cast
 
-from daimon.core.door_arguments import ExactArguments, prepare_arguments
-from daimon.core.stores.domain import ProofDeclaration, WriteProofRow, WriteProofStatus
-
-type Kind = Literal[
-    "calendar_change",
-    "record_change",
-    "batch_change",
-    "delete_item",
-    "generic_change",
-]
-type Roles = tuple[tuple[tuple[str, ...], str], ...]
-
-
-@dataclass(frozen=True)
-class Review:
-    server: str
-    tool: str
-    action: str
-    declaration: ProofDeclaration
-    schema: str
-    revision: int
-    roles: Roles
+from daimon.core.config import DoorCard, DoorServer
+from daimon.core.door_arguments import prepare_arguments
+from daimon.core.door_registration import registration_digest
+from daimon.core.stores.domain import WriteProofRow, WriteProofStatus
 
 
 @dataclass(frozen=True)
@@ -42,29 +29,18 @@ class Requester:
 
 @dataclass(frozen=True)
 class Facts:
-    """Verified independently of the proposed values. Times are recorded Unix seconds."""
-
-    op: str
     requester: Requester
-    account: str
-    action: str
-    schema: str
-    revision: int
-    effect: Literal["local", "invite", "settings"]
-    private_chat: bool
     status: WriteProofStatus
     expires_at: int
     finished_at: int | None = None
-    notifications: tuple[str, ...] = ()
-    insiders: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class Quote:
-    """One bounded, direction-isolated block of literal rows, including wraps.
+    """Words that are not Daimon's own: declared by a receiver, recorded, or a person's name.
 
-    Render each row as inert text. Never parse markup, links, mentions or emoji.
-    If the client cannot preserve the entire block, refuse the approval.
+    Isolate direction and render every row literally, including wraps. Never parse markup,
+    links, mentions or emoji. Refuse if the client cannot preserve it.
     """
 
     rows: tuple[str, ...]
@@ -72,41 +48,29 @@ class Quote:
 
 @dataclass(frozen=True)
 class Line:
-    label: str
-    value: Quote | str
-    when: int | None = None
-    outside: bool = False
+    """A plain label is Daimon's own. A value's rows have a gutter that no label has."""
 
-    @property
-    def annotation(self) -> str:
-        return _OUTSIDE if self.outside else ""
-
-
-@dataclass(frozen=True)
-class Group:
-    lines: tuple[Line, ...]
-    heading: str = ""
-    outgoing: bool = False
+    label: str | Quote
+    value: Quote
 
 
 @dataclass(frozen=True)
 class Notice:
-    lead: str
+    lead: str | Quote
     detail: str = ""
     when: int | None = None
 
 
 @dataclass(frozen=True)
 class Button:
-    label: str
+    label: str | Quote
     style: Literal["primary", "danger", "secondary"]
 
 
 @dataclass(frozen=True)
 class Card:
-    kind: Kind
-    title: str
-    groups: tuple[Group, ...]
+    title: Quote
+    lines: tuple[Line, ...]
     warning: str
     decision: Notice
     buttons: tuple[Button, ...]
@@ -120,208 +84,64 @@ class ThreadApproval:
 
 @dataclass(frozen=True)
 class Refusal:
-    title: str = "I can’t show this request safely."
-    detail: str = "Nothing can be approved."
+    title: str
+    detail: str
 
 
-@dataclass(frozen=True)
-class _Plan:
-    kind: Kind
-    question: str
-    heading: str
-    button: str
-    required: tuple[str, ...]
-    optional: tuple[str, ...] = ()
-    destructive: bool = False
-    effect: Literal["local", "invite", "settings"] = "local"
+Reason = Literal[
+    "It has no approval card for a shared thread.",
+    "The request is too long to show in full.",
+    "The receiver declares no label for one of the arguments.",
+    "The request has text that can’t be shown safely.",
+    "The requester’s name can’t be shown safely.",
+    "The recorded arguments can’t be read back exactly.",
+    "The approval has no valid time.",
+    "This approval was already posted or answered.",
+    "The request doesn’t match its requester or the current registration.",
+]
 
 
-_STOCK = ("item", "location", "quantity")
-_OPTIONS = ("tracked", "max_tokens", "note")
-_FILTER = ("sender", "label")
-_PLANS = {
-    "invite": _Plan(
-        "calendar_change",
-        "Send this calendar invite?",
-        "Calendar invite",
-        "Send invite",
-        ("event", "start", "minutes", "guests", "updates"),
-        ("location", "description", "attachments"),
-        effect="invite",
-    ),
-    "guests": _Plan(
-        "calendar_change",
-        "Change the guests for this event?",
-        "Guest changes",
-        "Update guests",
-        ("event", "start", "minutes", "guests", "updates", "previous", "event_id", "version"),
-        effect="invite",
-    ),
-    "log": _Plan(
-        "record_change",
-        "Log {duration}?",
-        "Time entry for {duration}",
-        "Log time",
-        ("description", "start", "minutes", "billable", "project", "team"),
-    ),
-    "shelves": _Plan(
-        "batch_change",
-        "Update these shelves?",
-        "Shelf categories",
-        "Update shelves",
-        ("aisle", "changes"),
-    ),
-    "delete": _Plan(
-        "delete_item",
-        "Delete this item from Inventory?",
-        "Inventory deletion",
-        "Delete item",
-        ("item", "location", "contents"),
-        destructive=True,
-    ),
-    "add": _Plan(
-        "generic_change",
-        "Add stock in Inventory?",
-        "Stock addition",
-        "Add stock",
-        _STOCK,
-        _OPTIONS,
-    ),
-    "remove": _Plan(
-        "generic_change",
-        "Remove stock from Inventory?",
-        "Stock removal",
-        "Remove stock",
-        _STOCK,
-        _OPTIONS,
-        destructive=True,
-    ),
-    "set": _Plan(
-        "generic_change",
-        "Set the stock level in Inventory?",
-        "Stock level",
-        "Set stock",
-        (*_STOCK, "before"),
-        _OPTIONS,
-    ),
-    "filter": _Plan(
-        "generic_change",
-        "Create this mail filter?",
-        "New mail filter",
-        "Create filter",
-        _FILTER,
-        effect="settings",
-    ),
-    "delete_filter": _Plan(
-        "delete_item",
-        "Delete this mail filter?",
-        "Mail filter deletion",
-        "Delete filter",
-        (*_FILTER, "filter"),
-        destructive=True,
-        effect="settings",
-    ),
-    "preference": _Plan(
-        "record_change",
-        "Change this mail preference?",
-        "Mail preference",
-        "Save preference",
-        ("setting", "before", "after"),
-        effect="settings",
-    ),
-}
+class _Unshowable(Exception):
+    def __init__(self, reason: Reason) -> None:
+        super().__init__(reason)
+        self.reason: Reason = reason
 
 
-def _require(condition: bool) -> None:
+def _require(condition: bool, reason: Reason) -> None:
     if not condition:
-        raise ValueError("undisplayable")
+        raise _Unshowable(reason)
 
 
-class _Heading(StrEnum):
-    KEEPING = "Keeping"
-    ADDING = "Adding"
-    REMOVING = "Removing"
-    GUESTS = "Guests"
-    ATTACHMENTS = "Attachments"
-    DESCRIPTION = "Description"
-    CURRENT = "Current primary signature"
-    NEW = "New primary signature"
+def _refusal(server: DoorServer, tool: str, reason: Reason) -> Refusal:
+    """Name the write only as the receiver declares it."""
+    write = f'"{tool}"' if tool in dict(server.door.tools) else "This tool"
+    return Refusal(f"{write} can’t be approved here.", reason)
 
 
-_CANCEL = "Cancel"
-_OUTSIDE = "outside the company"
-_UNDO = "You can't undo this change."
-_NO_SIGNATURE = "There is no current primary signature."
-_REMOVE_SIGNATURE = "Remove the primary signature."
-_DELIVERY = {1: "The guest will get an email.", 2: "Both guests will get an email."}
-_MANY = "All {count} guests will get an email."
-_NOTIFY_ALL = "Everyone listed will get an email."
-_UNSEND_INVITE = "You can't unsend the invite."
-_UNSEND_CHANGES = "You can't unsend these notifications."
-_RESTRICTION = "Only the person who asked can answer."
-_EXPIRY = "Expires"
+_LAST_INSTANT = 253402300799
 
 
-def _notices(action: str) -> dict[WriteProofStatus, Notice]:
-    invite = action == "invite"
-    log = action == "log"
-    verb = "send" if invite else "log" if log else "apply"
-    progress = "Sending…" if invite else "Logging…" if log else "Applying…"
-    success = "Event created" if invite else "Time logged" if log else "Change saved"
-    what = "create the event" if invite else "log the time" if log else "save the change"
-    if invite:
-        uncertain = Notice("I couldn't confirm whether the event was created.", "Check Calendar.")
-    elif action == "guests":
-        uncertain = Notice("I couldn't confirm whether the guest list changed.", "Check Calendar.")
-    elif log:
-        uncertain = Notice(
-            "I couldn't confirm whether the time was logged.", "Check your time log."
-        )
-    else:
-        uncertain = Notice("I couldn't confirm whether the change was saved.")
+def _notices(done: str, expires_at: int, finished_at: int) -> dict[WriteProofStatus, Notice]:
     return {
-        "pending": Notice("", f"{_RESTRICTION} {_EXPIRY}"),
-        "approved": Notice("Approved.", f"It will {verb} in a moment."),
-        "claimed": Notice(progress),
-        "done": Notice(success, "at"),
-        "failed": Notice(f"Couldn't {what}.", "Ask again to retry."),
-        "unconfirmed": uncertain,
+        "pending": Notice("", "Only the person who asked can answer. Expires", expires_at),
+        "approved": Notice("Approved.", "The change will start in a moment."),
+        "claimed": Notice("Making the change…"),
+        "done": Notice(_quote(done), "at", finished_at),
+        "failed": Notice("Couldn't save the change.", "Ask again to retry."),
+        "unconfirmed": Notice("I couldn't confirm whether the change was saved."),
         "denied": Notice("Cancelled"),
         "expired": Notice("Expired"),
         "retired": Notice("", "This approval is no longer available."),
     }
 
 
-_NOTICES = {action: _notices(action) for action in _PLANS}
+def _quote(words: str, gutter: str = "│ ") -> Quote:
+    return Quote(tuple(f"{gutter}{row}" for row in words.split("\n")))
 
 
-def _quote(value: str) -> Quote:
-    return Quote(tuple(f"│ {row}" for row in value.split("\n")))
-
-
-def _text(value: object, *, prose: bool = False) -> Quote:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError
-    _require(prose or "\n" not in value)
-    directions: set[str] = set()
-    for line in value.split("\n"):
-        _require("\u2800" not in line)
-        marks = 0
-        base = False
-        for char in line:
-            category = unicodedata.category(char)
-            _require(char == " " or category[0] not in "CZ")
-            if category.startswith("M"):
-                marks += 1
-                _require(base and marks <= 3)
-            else:
-                marks = 0
-                base = char != " "
-            direction = unicodedata.bidirectional(char)
-            if direction in ("R", "AL", "L"):
-                directions.add("L" if direction == "L" else "R")
-    _require("R" not in directions or (prose and "L" not in directions))
-    return _quote(value)
+def _value(text: str) -> Quote:
+    """A value has its own gutter, so no row of it can pass for a label."""
+    return _quote(text, "┃ ")
 
 
 #: Characters that override or isolate direction, and could close the quote's own isolation.
@@ -330,6 +150,34 @@ _DIRECTION = frozenset({"LRE", "RLE", "LRO", "RLO", "PDF", "LRI", "RLI", "FSI", 
 
 #: Letters and symbols that show nothing: the Hangul fillers and the empty braille cell.
 _BLANK = frozenset("\u115f\u1160\u2800\u3164\uffa0")
+
+
+#: Unassigned and private characters, unusual spaces and line separators.
+_UNSEEN = frozenset({"Cn", "Co", "Zs", "Zl", "Zp"})
+
+
+def _string(value: str) -> str:
+    """A recorded string in quotation marks, which keep "", "null" and null apart."""
+    unsafe: Reason = "The request has text that can’t be shown safely."
+    directions: set[str] = set()
+    for line in value.split("\n"):
+        marks = 0
+        base = False
+        for char in line:
+            category = unicodedata.category(char)
+            # Hidden and control characters never get this far: `prepare_arguments` refuses them.
+            _require(char not in _BLANK and (char in " \u00a0" or category not in _UNSEEN), unsafe)
+            if category.startswith("M"):
+                marks += 1
+                _require(base and marks <= 3, unsafe)
+            else:
+                marks = 0
+                base = not char.isspace()
+            direction = unicodedata.bidirectional(char)
+            if direction in ("R", "AL", "L"):
+                directions.add("L" if direction == "L" else "R")
+    _require(len(directions) < 2 and unicodedata.is_normalized("NFC", value), unsafe)
+    return f'"{value}"'
 
 
 def _visible(char: str) -> bool:
@@ -341,329 +189,140 @@ def _requester_name(facts: Facts) -> Quote:
     """The requester's name as their chat app shows it, in any script.
 
     It is a person's own name and not a proposed value, so only what could leave the quote
-    is refused, with a name that shows nothing and their address, which is no name.
+    is refused, with a name that shows nothing or carries an address.
     """
     name = facts.requester.name
-    _require(any(map(_visible, name)) and facts.account.casefold() not in name.casefold())
+    unsafe: Reason = "The requester’s name can’t be shown safely."
+    _require(any(map(_visible, name)) and not re.search(r"\S+@\S+\.\S+", name), unsafe)
     for char in name:
-        _require(unicodedata.category(char) not in ("Cc", "Cs", "Zl", "Zp"))
-        _require(unicodedata.bidirectional(char) not in _DIRECTION)
-    return _quote(name)
+        _require(unicodedata.category(char) not in ("Cc", "Cs", "Zl", "Zp"), unsafe)
+        _require(unicodedata.bidirectional(char) not in _DIRECTION, unsafe)
+    return _value(name)
 
 
-def _address(value: object) -> str:
-    if not isinstance(value, str) or not value.isascii():
-        raise ValueError
-    local, host = value.split("@")
-    _require(len(value) <= 254 and len(local) <= 64)
-    _require(bool(re.fullmatch(r"[a-zA-Z0-9_+-]+(?:\.[a-zA-Z0-9_+-]+)*", local)))
-    labels = host.lower().split(".")
-    _require(len(labels) > 1 and labels[-1].isalpha() and len(labels[-1]) >= 2)
-    for label in labels:
-        _require(not label.startswith("xn--"))
-        _require(bool(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)))
-    return value
+def _lines(card: DoorCard, ordered: str) -> list[Line]:
+    """Every recorded value under its declared label, in declared order.
+
+    A list sits where its first label is, with each item's lines together.
+    """
+    labels = dict(card.fields)
+    unlabelled: Reason = "The receiver declares no label for one of the arguments."
+    order = {path: index for index, path in enumerate(labels)}
+    first: dict[str, int] = {}
+    for path, index in order.items():
+        first.setdefault(path.partition("[]")[0], index)
+    found: list[tuple[tuple[int, int, int], Line]] = []
+
+    def visit(value: object, path: str, number: int = 0) -> None:
+        if isinstance(value, dict) and (value or not path):
+            for key, child in cast("dict[str, object]", value).items():
+                _require(bool(key) and "." not in key, unlabelled)
+                visit(child, f"{path}.{key}" if path else key, number)
+            return
+        if isinstance(value, list):
+            path += "[]"
+            if value:
+                for index, item in enumerate(cast("list[object]", value), 1):
+                    visit(item, path, number or index)
+                return
+        _require(path in labels, unlabelled)
+        label = " ".join(labels[path].replace("{n}", str(number or "")).split())
+        if isinstance(value, str):
+            shown = _string(value)
+        elif isinstance(value, Decimal):
+            shown = format(value, "f")
+        else:
+            shown = json.dumps(value)
+        place = (first[path.partition("[]")[0]], number, order[path])
+        found.append((place, Line(_quote(label), _value(shown))))
+
+    visit(json.loads(ordered, parse_float=Decimal), "")
+    return [line for _, line in sorted(found, key=lambda item: item[0])]
 
 
-def _positive(value: object) -> int:
-    if type(value) is not int or value <= 0:
-        raise ValueError
-    return value
+def _units(*texts: str | Quote) -> int:
+    """UTF-16 code units, as the chat app counts them, with one more for each row."""
+    rows = (row for text in texts for row in (text.rows if isinstance(text, Quote) else (text,)))
+    return sum(len(row.encode("utf-16-le")) // 2 + 1 for row in rows)
 
 
-def _instant(value: object) -> int:
-    seconds = _positive(value)
-    _require(seconds <= 253402300799)
-    return seconds
+def _largest(card: Card, notices: Mapping[WriteProofStatus, Notice]) -> int:
+    """The size of the card in its longest state, so an approved card never stops fitting.
 
-
-def _minutes(value: object) -> str:
-    count = _positive(value)
-    return f"{count} minute" if count == 1 else f"{count} minutes"
-
-
-def _items(value: object) -> list[object]:
-    if not isinstance(value, list):
-        raise ValueError
-    return cast("list[object]", value)
-
-
-def _members(value: object) -> dict[str, object]:
-    if not isinstance(value, dict) or not value:
-        raise ValueError
-    return cast("dict[str, object]", value)
-
-
-def _fields(review: Review, plan: _Plan, ordered: str) -> dict[str, object]:
-    paths = dict(review.roles)
-    required = {"account", *plan.required}
-    _require(len(paths) == len(review.roles) == len(set(paths.values())))
-    _require(set(paths.values()) == required.union(plan.optional))
-    for path in paths:
-        _require(bool(path) and all(path))
-        _require(all(path[:i] not in paths for i in range(1, len(path))))
-    fields: dict[str, object] = {}
-
-    def visit(node: object, parent: tuple[str, ...]) -> None:
-        for name, value in _members(node).items():
-            path = (*parent, name)
-            if path in paths:
-                fields[paths[path]] = value
-            else:
-                visit(value, path)
-
-    visit(json.loads(ordered, parse_float=Decimal), ())
-    _require(required <= fields.keys())
-    return fields
-
-
-def _invite(fields: dict[str, object], facts: Facts) -> tuple[tuple[Group, ...], str]:
-    guests = tuple(_address(item) for item in _items(fields["guests"]))
-    _require(fields["updates"] == "all")
-    previous = tuple(_address(item) for item in _items(fields.get("previous", list[str]())))
-    current, old = set(guests), set(previous)
-    _require(len(current) == len(guests) and len(old) == len(previous))
-    _require(len({g.lower() for g in current | old}) == len(current | old))
-    _require(current != old)
-    removed = tuple(g for g in previous if g not in current)
-    recipients = set(facts.notifications)
-    _require(len(recipients) == len(facts.notifications))
-    _require(recipients == current | old)
-    _require(set(facts.insiders) <= current | old)
-    duration = _minutes(fields["minutes"])
-    lines = [
-        Line("Event", _text(fields["event"])),
-        Line("", f"({duration})", _instant(fields["start"])),
-        Line("Calendar", _quote(facts.account)),
-    ]
-    if "location" in fields:
-        lines.append(Line("Location", _text(fields["location"])))
-    inside = set(facts.insiders)
-
-    def people(names: tuple[str, ...], title: str) -> Group:
-        members = tuple(Line("", _quote(g), outside=g not in inside) for g in names)
-        return Group(members, title)
-
-    if facts.action == "guests":
-        lines.append(Line("Event ID", _text(fields["event_id"])))
-        lines.append(Line("Version", _text(fields["version"])))
-        groups = [Group(tuple(lines))]
-        for label, names in (
-            (_Heading.KEEPING, tuple(g for g in guests if g in old)),
-            (_Heading.ADDING, tuple(g for g in guests if g not in old)),
-            (_Heading.REMOVING, removed),
-        ):
-            if names:
-                groups.append(people(names, label))
-        return tuple(groups), f"{_NOTIFY_ALL} {_UNSEND_CHANGES}"
-    groups = [Group(tuple(lines)), people(guests, _Heading.GUESTS)]
-    if "attachments" in fields:
-        files = tuple(Line("", _text(name)) for name in _items(fields["attachments"]))
-        _require(bool(files))
-        groups.append(Group(files, _Heading.ATTACHMENTS))
-    if "description" in fields:
-        description = Line("", _text(fields["description"], prose=True))
-        groups.append(Group((description,), _Heading.DESCRIPTION, outgoing=True))
-    count = len(guests)
-    delivery = _DELIVERY.get(count, _MANY).format(count=count)
-    return tuple(groups), f"{delivery} {_UNSEND_INVITE}"
-
-
-def _log(fields: dict[str, object], requester: Line) -> tuple[Group, ...]:
-    _require(type(fields["billable"]) is bool)
-    billing = "billable" if fields["billable"] else "non-billable"
-    description = Line("Description", _text(fields["description"]))
-    start = Line("", f"({billing})", _instant(fields["start"]))
-    project = Line("Project", _text(fields["project"]))
-    team = Line("Team", _text(fields["team"]))
-    return Group((description, start)), Group((project, team, requester))
-
-
-def _batch(fields: dict[str, object], account: Line) -> tuple[Group, ...]:
-    rows = _items(fields["changes"])
-    _require(bool(rows))
-    seen: set[Quote] = set()
-    aisle = Line("Aisle", _text(fields["aisle"]))
-    groups = [Group((account, aisle, Line("Shelves", str(len(rows)))))]
-    for item in rows:
-        row = _members(item)
-        _require(row.keys() == {"shelf", "before", "after"})
-        shelf = _text(row["shelf"])
-        _require(shelf not in seen)
-        seen.add(shelf)
-        before = Line("Current category", _text(row["before"]))
-        after = Line("New category", _text(row["after"]))
-        groups.append(Group((Line("Shelf", shelf), before, after)))
-    return tuple(groups)
-
-
-def _quantity(value: object) -> int | Decimal:
-    if not isinstance(value, int | Decimal) or isinstance(value, bool) or value < 0:
-        raise ValueError
-    return value
-
-
-def _units(value: object) -> str:
-    amount = _quantity(value)
-    number = format(amount, "f") if isinstance(amount, Decimal) else str(amount)
-    return f"{number} unit" if amount == 1 else f"{number} units"
-
-
-def _inventory(action: str, fields: dict[str, object], account: Line) -> tuple[Group, ...]:
-    lines = [account]
-    for role, value in fields.items():
-        match role:
-            case "item" | "location" | "note":
-                lines.append(Line(role.capitalize(), _text(value)))
-            case "quantity":
-                label = "New quantity" if action == "set" else "Quantity"
-                lines.append(Line(label, _units(value)))
-            case "before":
-                lines.append(Line("Current quantity", _units(value)))
-            case "tracked":
-                _require(type(value) is bool)
-                lines.append(Line("Track inventory", "Yes" if value else "No"))
-            case "max_tokens":
-                lines.append(Line("Token limit", str(_positive(value))))
-            case "contents":
-                contents = _items(value)
-                if not contents:
-                    lines.append(Line("Contents", "Empty"))
-                lines.extend(Line("Also deleted", _text(item)) for item in contents)
-            case _:
-                raise ValueError
-    return (Group(tuple(lines)),)
-
-
-def _settings(action: str, fields: dict[str, object], account: Line) -> tuple[Group, ...]:
-    if action == "preference":
-        setting = fields["setting"]
-        _require(setting in ("language", "signature"))
-        before, after = fields["before"], fields["after"]
-        if setting == "language":
-            return (
-                Group((account, Line("Current display language", _text(before)))),
-                Group((Line("New display language", _text(after)),)),
-            )
-        _require(before != "" or after != "")
-        old = Group((Line("", _NO_SIGNATURE),))
-        new = Group((Line("", _REMOVE_SIGNATURE),))
-        if before != "":
-            old = Group((Line("", _text(before, prose=True)),), _Heading.CURRENT)
-        if after != "":
-            new = Group((Line("", _text(after, prose=True)),), _Heading.NEW)
-        return Group((account,)), old, new
-    lines = [account, Line("Incoming mail from", _quote(_address(fields["sender"])))]
-    if action == "delete_filter":
-        lines.append(Line("Filter to delete", _text(fields["filter"])))
-        label = "Stop applying this label"
-    else:
-        label = "Apply this label"
-    lines.append(Line(label, _text(fields["label"])))
-    return (Group(tuple(lines)),)
-
-
-def _removes_value(action: str, fields: dict[str, object]) -> bool:
-    if action == "set":
-        return _quantity(fields["quantity"]) < _quantity(fields["before"])
-    return action == "preference" and fields["setting"] == "signature" and fields["after"] == ""
-
-
-def _decision(facts: Facts) -> Notice:
-    notice = _NOTICES[facts.action][facts.status]
-    if facts.status == "pending":
-        return Notice(notice.lead, notice.detail, facts.expires_at)
-    if facts.status == "done":
-        return Notice(notice.lead, notice.detail, _instant(facts.finished_at))
-    return notice
-
-
-def _card(review: Review, facts: Facts, ordered: str) -> Card:
-    plan = _PLANS[review.action]
-    _require(review.action == facts.action and plan.effect == facts.effect)
-    _require(bool(review.schema) and review.schema == facts.schema)
-    _require(_positive(review.revision) == _positive(facts.revision))
-    _instant(facts.expires_at)
-    if plan.effect != "local":
-        _require(facts.private_chat is True and review.declaration.kind == "needs_a_person")
-    if plan.effect != "invite":
-        _require(facts.notifications == () and facts.insiders == ())
-    fields = _fields(review, plan, ordered)
-    _require(_address(fields.pop("account")) == facts.account)
-    account = Line("Account", _quote(facts.account))
-    irreversible = review.declaration.cannot_undo
-    warning = _UNDO if irreversible else ""
-    question, heading = plan.question, plan.heading
-    if plan.effect == "invite":
-        _require(irreversible)
-        groups, warning = _invite(fields, facts)
-    elif plan.effect == "settings":
-        groups = _settings(review.action, fields, account)
-    elif review.action == "log":
-        duration = _minutes(fields["minutes"])
-        heading = plan.heading.format(duration=duration)
-        question = plan.question.format(duration=duration)
-        groups = _log(fields, Line("Requester", _requester_name(facts)))
-    elif review.action == "shelves":
-        groups = _batch(fields, account)
-    else:
-        groups = _inventory(review.action, fields, account)
-    buttons: tuple[Button, ...] = ()
-    if facts.status == "pending":
-        danger = irreversible or plan.destructive or _removes_value(review.action, fields)
-        accept = Button(plan.button, "danger" if danger else "primary")
-        buttons = (accept, Button(_CANCEL, "secondary"))
-    elif plan.effect == "invite":
-        warning = ""
-    title = question if buttons else heading
-    return Card(plan.kind, title, groups, warning, _decision(facts), buttons)
+    Each state counts what it shows: buttons while pending, and a time only where it has one.
+    """
+    parts = (part for line in card.lines for part in (line.label, line.value))
+    buttons = _units(*(button.label for button in card.buttons))
+    when = _units(f"<t:{_LAST_INSTANT}:F>")
+    return _units(card.title, card.warning, *parts) + max(
+        _units(notice.lead, notice.detail)
+        + (buttons if status == "pending" else 0)
+        + (when if notice.when is not None else 0)
+        for status, notice in notices.items()
+    )
 
 
 def render_write_face(
-    *,
-    server: str,
-    tool: str,
-    arguments: ExactArguments,
-    declaration: ProofDeclaration,
-    reviews: tuple[Review, ...],
-    facts: Facts,
+    *, server: DoorServer, tool: str, arguments: str, facts: Facts
 ) -> Card | Refusal:
-    """No fallback. Only a complete, uniquely reviewed interpretation can yield a card."""
+    """Show the recorded `arguments` on a declared public card, whole or not at all.
+
+    Later states need the same requester's name as the first one.
+    """
+    words = server.door.public_card(tool)
+    if words is None:
+        return _refusal(server, tool, "It has no approval card for a shared thread.")
     try:
-        matches = [r for r in reviews if (r.server, r.tool) == (server, tool)]
-        _require(len(matches) == 1)
-        review = matches[0]
-        _require(declaration == review.declaration)
-        _require(type(review.declaration.cannot_undo) is bool)
-        _require(declaration.kind in ("write", "needs_a_person"))
-        _require(type(declaration.cannot_undo) is bool)
-        _require(prepare_arguments(server, tool, arguments.ordered.encode()) == arguments)
-        _require(arguments.op == facts.op)
-        return _card(review, facts, arguments.ordered)
-    except (ArithmeticError, AttributeError, LookupError, RecursionError, TypeError, ValueError):
-        return Refusal()
+        exact = prepare_arguments(server.name, tool, arguments.encode()).ordered == arguments
+    except (ArithmeticError, LookupError, RecursionError, TypeError, ValueError):
+        exact = False
+    try:
+        _require(exact, "The recorded arguments can’t be read back exactly.")
+        notices = _notices(words.done, facts.expires_at, facts.finished_at or 0)
+        decision = notices[facts.status]
+        _require(
+            decision.when is None or 0 < decision.when <= _LAST_INSTANT,
+            "The approval has no valid time.",
+        )
+        irreversible = tool in server.door.cannot_undo
+        accept = Button(_quote(words.button), "danger" if irreversible else "primary")
+        card = Card(
+            _quote(words.question),
+            (*_lines(words, arguments), Line("Requester", _requester_name(facts))),
+            "You can't undo this change." if irreversible else "",
+            decision,
+            (accept, Button("Cancel", "secondary")),
+        )
+        # Six messages, each with room for 2,000 UTF-16 code units.
+        _require(_largest(card, notices) <= 6 * 2_000, "The request is too long to show in full.")
+        return card if facts.status == "pending" else replace(card, buttons=())
+    except _Unshowable as error:
+        return _refusal(server, tool, error.reason)
 
 
 def render_stored_approval(
-    row: WriteProofRow, *, reviews: tuple[Review, ...], facts: Facts
+    row: WriteProofRow, *, server: DoorServer, facts: Facts
 ) -> ThreadApproval | Refusal:
-    """The first message of a pending time entry, built from its own record. No other has one."""
-    try:
-        _require(facts.action == "log")
-        _require(row.status == "pending" and not row.card.message_ids)
-        _require(row.platform_user_id == facts.requester.discord_id)
-        arguments = prepare_arguments(row.server, row.tool, row.arguments.encode())
-        _require(arguments.ordered == row.arguments)
-        face = render_write_face(
-            server=row.server,
-            tool=row.tool,
-            arguments=arguments,
-            declaration=row.evidence.declaration,
-            reviews=reviews,
-            facts=replace(facts, status=row.status, expires_at=int(row.expires_at.timestamp())),
+    """The first message of a pending approval, built from its own record. No other has one."""
+    if row.status != "pending" or row.card.message_ids:
+        return _refusal(server, row.tool, "This approval was already posted or answered.")
+    if (
+        row.platform_user_id != facts.requester.discord_id
+        or row.server != server.name
+        # The digest covers the card words, the tool's kind and its undo mark.
+        or row.evidence.attachment.registration_digest != registration_digest(server)
+    ):
+        return _refusal(
+            server,
+            row.tool,
+            "The request doesn’t match its requester or the current registration.",
         )
-        if isinstance(face, Refusal):
-            return face
-        return ThreadApproval(row.evidence.source.thread_id, face)
-    except (ArithmeticError, AttributeError, LookupError, RecursionError, TypeError, ValueError):
-        return Refusal()
+    face = render_write_face(
+        server=server,
+        tool=row.tool,
+        arguments=row.arguments,
+        facts=replace(facts, status=row.status, expires_at=int(row.expires_at.timestamp())),
+    )
+    return (
+        face if isinstance(face, Refusal) else ThreadApproval(row.evidence.source.thread_id, face)
+    )

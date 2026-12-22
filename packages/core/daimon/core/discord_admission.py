@@ -31,7 +31,8 @@ from daimon_door import strict_json
 
 log = structlog.get_logger(__name__)
 
-type DiscordFailure = Literal["denied", "unavailable"]
+#: `bot_refused`: Discord refused the bot's own read, which says nothing about a person.
+type DiscordFailure = Literal["denied", "bot_refused", "unavailable"]
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -212,7 +213,7 @@ class DiscordAdmission:
             async with asyncio.timeout_at(ready_by):
                 return await reader.scan(guild_id, ready_by)
         except ReadFailed as failed:
-            outcome = "denied" if isinstance(failed, _ScopeDenied) else "unavailable"
+            outcome = "bot_refused" if isinstance(failed, _ScopeDenied) else "unavailable"
             return _failed(guild_id, outcome, failed.reason)
         except httpx.HTTPError as failed:
             return _failed(guild_id, "unavailable", type(failed).__name__)

@@ -244,6 +244,47 @@ def test_argument_control_characters(code: int) -> None:
             prepare_arguments("sample", "change", {"text": f"a{char}b"})
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Thank you \u2764\ufe0f all",
+        "\u26a1\ufe0f",
+        "1\ufe0f\u20e3 first",
+        "\U0001f469\u200d\U0001f4bb",
+        "\U0001f469\U0001f3fd\u200d\u2695\ufe0f",
+        "\U0001f468\u200d\U0001f469\u200d\U0001f467",
+        "\U0001f3f3\ufe0f\u200d\U0001f308",
+        "a\u00a0b\tc",
+    ],
+    ids=ascii,
+)
+def test_ordinary_emoji_and_spaces_stay_exact(text: str) -> None:
+    assert strict_json(prepare_arguments("sample", "change", {"x": text}).ordered) == {"x": text}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "a\u200db",
+        "\u200d\U0001f469",
+        "\U0001f469\u200d",
+        "\U0001f469\u200da",
+        "\U0001f469\u200d\u200d\U0001f4bb",
+        "\u2764\ufe0f\ufe0f",
+        "\u2764 \ufe0f",
+        "1\ufe0f",
+        "\U0001f469\u200b\U0001f4bb",
+        "\u2764\ufe0f\u202e",
+        "\U0001f3f4\U000e0061\U000e007f",
+    ],
+    ids=ascii,
+)
+def test_text_a_person_cannot_see_is_refused(text: str) -> None:
+    for value in ({"x": text}, {text: "x"}):
+        with pytest.raises(ValueError, match="unsafe argument"):
+            prepare_arguments("sample", "change", value)
+
+
 def test_native_values_and_unicode() -> None:
     args = prepare_arguments(
         "sample",

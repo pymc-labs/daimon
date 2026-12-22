@@ -577,7 +577,7 @@ async def decide_read(
                     tenant_id=execution.tenant_id, guild_id=guild_id, ready_by=ready_by
                 )
                 if isinstance(observed, str):
-                    raise ReadRefused("access" if observed == "denied" else "unavailable")
+                    raise ReadRefused("unavailable" if observed == "unavailable" else "access")
                 live = observed
 
             decision = None

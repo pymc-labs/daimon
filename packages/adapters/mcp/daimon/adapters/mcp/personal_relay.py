@@ -18,7 +18,7 @@ from daimon.adapters.mcp.door_transport import (
     buffer_door_reply,
     door_bearer,
 )
-from daimon.adapters.mcp.personal_decision import PersonalDecision, PersonalRefused
+from daimon.adapters.mcp.personal_decision import PersonalDecision, PersonalRefused, Reason
 from daimon.adapters.mcp.personal_protocol import parse_personal_request, public_personal_answer
 from daimon.core.mcp_identity import IdentitySigner
 from starlette.requests import Request
@@ -33,7 +33,10 @@ log = structlog.get_logger(__name__)
 
 _MEMBERSHIP = "You don’t have access to company data in this server."
 _UNAVAILABLE = "Daimon can’t check your access right now. Try again later."
-_REFUSALS: dict[str, tuple[int, str]] = {
+_SIGN_IN = "Sign in to Daimon again, or reconnect with your personal key."
+_REFUSALS: dict[Reason, tuple[int, str]] = {
+    "invalid": (401, _SIGN_IN),
+    "coding": (401, _SIGN_IN),
     "link": (
         403,
         "Daimon can’t match this key to your work account. Sign in with your work account.",
@@ -47,6 +50,11 @@ _REFUSALS: dict[str, tuple[int, str]] = {
 }
 
 
+def refusal_answer(reason: Reason) -> tuple[int, str]:
+    """401 for an unusable sign-in, 403 for a known denial, 503 when access is not known."""
+    return _REFUSALS.get(reason, (503, _UNAVAILABLE))
+
+
 def _log_refusal(status: int, reason: str, server: str) -> None:
     log.info("personal.relay_refused", status=status, reason=reason, server=server)
 
@@ -58,13 +66,10 @@ def _refusal(admitted: DoorRequest, refusal: PersonalRefused) -> Response:
         return detail
     if reason == "tool" and isinstance(detail, dict):
         return JSONResponse(detail)
-    if reason in ("invalid", "coding"):
-        return PlainTextResponse(
-            "Sign in to Daimon again, or reconnect with your personal key.",
-            status_code=401,
-        )
 
-    status, message = _REFUSALS.get(reason, (503, _UNAVAILABLE))
+    status, message = refusal_answer(reason)
+    if status == 401:
+        return PlainTextResponse(message, status_code=status)
     if "id" not in admitted.body:
         return Response(status_code=status)
     return JSONResponse(

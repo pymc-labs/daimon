@@ -48,7 +48,12 @@ from daimon_door import (
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .stores.test_discord_signed_evidence import _at, _clock
+from .stores.test_discord_signed_evidence import (
+    _at,
+    _clock,
+    renew_certificate,
+    withdraw_certificate,
+)
 from .test_config import _personal_receiver, _personal_registration_settings
 from .test_place_decision import _rule
 from .test_signed_evidence import (
@@ -1060,19 +1065,12 @@ async def test_personal_proof_and_member_mirror_are_required(
     certified_room, pinned_identity, fault, expected
 ):
     room, request = certified_room, _request(pinned_identity)
-    proof = _candidate(await _observe(room, request)).proof
+    _candidate(await _observe(room, request))
     if fault == "absent":
         await room.write("DELETE FROM discord_signed_evidence WHERE tenant_id=:tenant")
     elif fault == "withdrawn":
         async with room.sessions.begin() as writer:
-            assert (
-                await discord_signed_evidence.withdraw(
-                    writer,
-                    tenant_id=room.tenant_id,
-                    certification=proof.certification,
-                )
-                is None
-            )
+            await withdraw_certificate(writer, room.tenant_id)
     elif fault == "older":
         await room.publish(room.raw, room.rows)
     elif fault == "future":
@@ -1211,7 +1209,7 @@ async def test_personal_proof_replacement_requires_a_new_snapshot(
     certified_room, pinned_identity, owned_clock, monkeypatch, placement, change
 ):
     room, request = certified_room, _request(pinned_identity)
-    proof = _candidate(await _observe(room, request)).proof
+    _candidate(await _observe(room, request))
     _confirmed(await _owned(room, request))
     owned_clock.clear()
 
@@ -1221,22 +1219,9 @@ async def test_personal_proof_replacement_requires_a_new_snapshot(
         else:
             async with room.sessions.begin() as session:
                 if change == "renew":
-                    await _clock(session, 4)
-                    outcome = await discord_signed_evidence.renew(
-                        session,
-                        tenant_id=room.tenant_id,
-                        certification=proof.certification,
-                        generation=proof.generation,
-                        owner_key=room.owner_key,
-                        confirmed_at=_at(4),
-                    )
+                    await renew_certificate(session, room.tenant_id, 4)
                 else:
-                    outcome = await discord_signed_evidence.withdraw(
-                        session,
-                        tenant_id=room.tenant_id,
-                        certification=proof.certification,
-                    )
-                assert outcome is None
+                    await withdraw_certificate(session, room.tenant_id)
 
     assert await _race(room, request, monkeypatch, placement, writer) == "synchronizing"
     assert owned_clock == ["A", "B"]
