@@ -415,7 +415,7 @@ async def test_web_delete_waits_for_tool_page_lock_before_touching_watches(
         assert not web.done()
         finish_mcp.set()
 
-    assert web.result().status_code == 204
+    assert web.result().status_code == 404
     assert "Deleted page" in tool.result()
     async with db_session_factory() as db:
         assert await artifact_store.get(db, page.id) is None

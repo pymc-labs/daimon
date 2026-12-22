@@ -1203,8 +1203,8 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
         "direct_message_conversations": "account_id FK -> accounts.id",
         # The web app: a person, with their identities, tokens and browser sessions, and
         # the admin grants of the account.
-        "artifacts": "owner_account_id FK cascade; artifact_pages.delete_owned drops page watches",
-        "artifact_documents": "updated_by_account_id SET NULL; artifact_pages.scrub_account",
+        "artifacts": "owner_account_id FK cascade; erasure drops page watches",
+        "artifact_documents": "updated_by_account_id SET NULL; artifact_pages.erase_account_pages",
         "web_people": "account_id FK -> accounts.id",
         "monitored_events": "account_id FK -> accounts.id; monitoring.delete_for_account",
         # workflows.erase_for_account: private workflows (with runs) deleted, shared ones

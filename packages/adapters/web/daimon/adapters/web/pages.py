@@ -279,22 +279,27 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
     own_hosts = [netloc_of(o) for o in (origin, site) if o is not None]
 
     async def opennotice(
-        db: AsyncSession, request: Request, public_id: str, link: str | None
+        db: AsyncSession,
+        request: Request,
+        public_id: str,
+        link: str | None,
+        *,
+        for_update: bool = False,
     ) -> tuple[ArtifactRow | None, PageVisitor, Role]:
         """The page, its viewer and their role: `none` when the page is missing, expired,
         switched off or not theirs."""
-        artifact = await artifact_store.get_by_public_id(db, public_id)
+        artifact = await artifact_store.get_by_public_id(db, public_id, for_update=for_update)
         visitor = await resolve_viewer(runtime, db, request, artifact, link=link)
         if artifact is None or not await page_on(runtime, db, artifact):
             return artifact, visitor, "none"
         return artifact, visitor, admit(artifact, visitor.viewer, runtime.now())
 
     async def admitted(
-        db: AsyncSession, request: Request, public_id: str
+        db: AsyncSession, request: Request, public_id: str, *, for_update: bool = False
     ) -> tuple[ArtifactRow, PageVisitor]:
         """For `_api`: the page and viewer, else the refusal everyone not let in gets."""
         artifact, visitor, role = await opennotice(
-            db, request, public_id, request.headers.get(LINK_HEADER)
+            db, request, public_id, request.headers.get(LINK_HEADER), for_update=for_update
         )
         if artifact is None or role == "none":
             if not visitor.signed_in:
@@ -465,7 +470,7 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
         """The viewer's Allow on the shell's own sheet: page code has no way to call this."""
         try:
             async with runtime.pages_db.begin() as db:
-                artifact, visitor = await admitted(db, request, public_id)
+                artifact, visitor = await admitted(db, request, public_id, for_update=True)
                 _check_capability(artifact, "ask")
                 if visitor.caller is None:
                     raise ArtifactError("forbidden", "Sign in to ask the agent.")
@@ -479,7 +484,12 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
         try:
             body = await _read_capped(request)
             async with runtime.pages_db.begin() as db:
-                artifact, visitor = await admitted(db, request, public_id)
+                artifact, visitor = await admitted(
+                    db,
+                    request,
+                    public_id,
+                    for_update=method in {"db.set", "db.add", "db.delete", "notify"},
+                )
                 throttle(request, artifact, visitor, ask=False)
                 return JSONResponse(
                     await call(db, artifact, visitor, method, body), headers=_HEADERS
