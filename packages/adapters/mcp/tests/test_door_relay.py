@@ -1487,12 +1487,7 @@ async def test_signed_read_maps_every_decision_refusal(
     elif reason == "invocation":
         await read_setup.change_origin(direct_mention_message_id=None)
     elif reason == "uncategorized":
-        from packages.core.tests.test_signed_evidence import CATEGORY, SCAN_FACTS, SMALL
-
-        room = read_setup.room
-        await room.republish(
-            room.raw, room.rows, scan_facts=replace(SCAN_FACTS, categories={SMALL: CATEGORY})
-        )
+        read_setup.discord.channel(GENERAL)["parent_id"] = None
         read_setup.queue()
     elif reason == "incapable":
         await read_setup.change_mapping(
@@ -1998,7 +1993,7 @@ async def test_signed_read_checks_authority_at_signing_projection_and_return(
         nonlocal now, release_deadline
         decision = await real_decide(*args, **kwargs)
         if decision.phase == stage:
-            assert decision.deadline == 119.0
+            assert decision.deadline == (120.0 if stage == "dispatch" else 119.0)
             now = decision.deadline
         if decision.phase == "release":
             release_deadline = decision.deadline
@@ -2169,7 +2164,7 @@ async def test_door_handler_bounds_the_entire_request(
         if case == "body":
             during_body.set()
             await unblocked.wait()
-        now = 100.0 if case not in ("authority", "sender-rejected") else 99.0
+        now = {"signing-handoff": 99.0, "authority": 98.0}.get(case, 100.0)
         # A 50-second admission leaves time for two requests with shorter limits.
         yield json.dumps(CALL).encode()
 

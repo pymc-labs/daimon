@@ -43,6 +43,7 @@ from sqlalchemy.exc import ArgumentError, DBAPIError, DisconnectionError
 from starlette.responses import Response
 
 from packages.core.tests import test_personal_access as private
+from packages.core.tests.discord_admission import DiscordAPI, assert_live_queries, evidence_clock
 from packages.core.tests.stores import test_discord_signed_evidence as proof
 from packages.core.tests.stores.test_discord_signed_evidence import _at, _clock
 from packages.core.tests.test_config import _personal_receiver, _personal_registration_settings
@@ -74,17 +75,11 @@ def _api():
 
 
 @pytest.fixture(autouse=True)
-def evidence_time(monkeypatch):
+def evidence_time(monkeypatch, db_committing_engine):
     now = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=2)
     monkeypatch.setattr(proof, "_NOW", now)
-    begin = door_execution._begin
-
-    async def timed(db, connection, statement):
-        transaction = await begin(db, connection, statement)
-        await _clock(db, 3 if "READ ONLY" in statement else 5)
-        return transaction
-
-    monkeypatch.setattr(door_execution, "_begin", timed)
+    with evidence_clock(db_committing_engine.sync_engine, outer=5):
+        yield
 
 
 def _call(name="summary"):
@@ -144,6 +139,7 @@ def build(certified_room, pinned_identity, monkeypatch):
         identity = pinned_identity
         request = private._request(identity)
         settings = request.settings
+        discord = DiscordAPI(monkeypatch, settings, room.raw)
         settings.mcp.jwt_secret = SecretStr(_SECRET.decode())
         entrance = PersonalAccountVerifier(
             secret=_SECRET,
@@ -221,6 +217,7 @@ def build(certified_room, pinned_identity, monkeypatch):
             seen=seen,
             agents=agents,
             decide=decide,
+            discord=discord,
         )
 
     return create
@@ -490,6 +487,7 @@ async def test_personal_tool_refusal(build, fault):
         )
         settings = _personal_registration_settings([receiver])
         settings.mcp.jwt_secret = SecretStr(_SECRET.decode())
+        settings.discord = case.options["settings"].discord
         case.options["settings"] = settings
         case.options["target"] = personal_registration(
             settings,
@@ -547,6 +545,7 @@ async def test_personal_release_rechecks_identity_policy_records_and_history(
     room = case.room
     raw = await private._readable_parents(room)
     await room.republish(raw, _ordinary(raw))
+    case.discord.load(raw)
     first = await case.decide()
     assert private._history_key(SMALL) in first.scope.history.rooms
     assert private._history_key(THREAD) in first.scope.history.open_threads
@@ -617,10 +616,12 @@ async def test_personal_release_refuses_a_reparented_thread(build):
     case = await build()
     raw = await private._readable_parents(case.room)
     await case.room.republish(raw, _ordinary(raw))
+    case.discord.load(raw)
     first = await case.decide()
     channels = tuple(replace(c, parent_id=SMALL) if c.id == THREAD else c for c in raw.channels)
     changed = replace(raw, channels=channels)
     await case.room.republish(changed, _ordinary(changed))
+    case.discord.load(changed)
     fresh = await case.decide()
     assert first.scope.history == fresh.scope.history
     assert first.scope.thread_parents != fresh.scope.thread_parents
@@ -631,6 +632,7 @@ async def test_personal_release_accepts_healthy_proof_renewal(build):
     case = await build()
     raw = await private._readable_parents(case.room)
     await case.room.republish(raw, _ordinary(raw))
+    case.discord.load(raw)
     first = await case.decide()
     original = document_text(first.document)
     first.document.place.spaces[0].settings["added"] = True
@@ -639,6 +641,7 @@ async def test_personal_release_accepts_healthy_proof_renewal(build):
     assert first.admitted.body["params"]["arguments"]["filter"]["active"] is True
     more = replace(raw, channels=(*raw.channels, Channel("95", 0)))
     await case.room.republish(more, _ordinary(more), confirmed=3)
+    case.discord.load(more)
     fresh = await case.decide()
     assert private._history_key("95") in fresh.scope.history.rooms
     assert private._history_key("95") not in first.scope.history.rooms
@@ -738,12 +741,108 @@ async def test_personal_release_binding(build, monkeypatch, change):
         assert len(hub.calls) == 1
 
 
-@pytest.mark.parametrize("result", ["renew", "release", "relink", "budget"])
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("clear", None),
+        ("mirror", "membership"),
+        ("relink", "membership"),
+        ("coded", "membership"),
+        ("uncoded", "unavailable"),
+        ("history", "unavailable"),
+    ],
+)
+async def test_live_discord_private_admission(
+    certified_room,
+    pinned_identity,
+    monkeypatch,
+    case,
+    reason,
+):
+    from daimon.testing.db import statements
+    from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
+
+    from packages.core.tests.test_signed_evidence import BOT, NONVIEWER, VR
+
+    api = _api()
+    room = certified_room
+    identity = pinned_identity
+    request = private._request(identity)
+    discord = DiscordAPI(monkeypatch, request.settings, room.raw)
+    router = MARouter()
+    router.add_agent_list(*request.agents)
+    engine = room.sessions.kw["bind"]
+    pool = engine.sync_engine.pool
+    baseline = pool.checkedout()
+    changed = []
+
+    async def member_page(http_request):
+        assert pool.checkedout() == baseline
+        if case == "relink":
+            await room.write(
+                "UPDATE platform_principals SET id=:new WHERE id=:old",
+                new=uuid4(),
+                old=identity.principal_id,
+            )
+            changed.append(True)
+        if case == "coded":
+            return httpx.Response(404, json={"code": 10007})
+        if case == "uncoded":
+            return httpx.Response(404, json={"message": "unknown"})
+        return None
+
+    discord.server.hooks["members"] = member_page
+    if case == "mirror":
+        discord.server.members.remove(discord.member(NONVIEWER))
+    if case == "history":
+        discord.channel(GENERAL)["permission_overwrites"].append(
+            {"id": BOT, "type": 1, "allow": "0", "deny": str(VR)}
+        )
+    if case == "clear":
+        await room.write("DELETE FROM discord_signed_evidence WHERE tenant_id=:tenant")
+        await room.write(
+            "UPDATE discord_audience_state SET fresh_until=NULL WHERE tenant_id=:tenant"
+        )
+
+    async with build_fake_anthropic(router.dispatch) as client:
+
+        async def decide():
+            return await api.decide_personal(
+                room.sessions,
+                settings=request.settings,
+                client=client,
+                deployment=request.deployment_default,
+                entrance=Hub(room, identity),
+                token="synthetic-hub-access",
+                target=request.registration,
+                admitted=_call(),
+            )
+
+        with statements(engine) as sql:
+            if reason is None:
+                decision = await decide()
+                assert decision.scope.identity == identity
+                assert decision.reads == ("summary",)
+                assert decision.document is not None
+                assert decision.scope.history.unlisted_threads == "closed"
+                assert_live_queries(sql)
+            else:
+                with pytest.raises(api.PersonalRefused) as refused:
+                    await decide()
+                assert refused.value.reason == reason
+    assert discord.bot_reads == 1
+    assert discord.server.reads["members"] == 1
+    assert changed == ([True] if case == "relink" else [])
+    assert "discord_signed_evidence" not in "\n".join(sql)
+    assert pool.checkedout() == baseline
+
+
+@pytest.mark.parametrize("result", ["release", "relink", "budget"])
 async def test_personal_sync_restarts_cleanly(build, monkeypatch, result):
     case = await build("cli")
     api = case.api
     room = case.room
-    first = await case.decide() if result == "release" else None
+    first = await case.decide()
     generation = await room.publish(room.raw, room.rows)
     polls = []
     compare = Mock(wraps=api.personal_scope_covers)
@@ -764,21 +863,21 @@ async def test_personal_sync_restarts_cleanly(build, monkeypatch, result):
     monkeypatch.setattr(api, "sleep", settle)
     if result == "budget":
         monkeypatch.setattr(api, "FACTS_WAIT_POLL_S", 30.0)
-        await _refused(case, "unavailable")
+        await _refused(case, "changed", previous=first)
         assert polls == []
+        assert case.seen == [("agent-a",)] * 2
+        compare.assert_not_called()
     elif result == "relink":
-        await _refused(case, "membership")
-        assert len(case.seen) == 1
+        await _refused(case, "changed", previous=first)
+        assert polls == [api.FACTS_WAIT_POLL_S]
+        assert case.seen == [("agent-a",)] * 2
+        compare.assert_not_called()
     else:
         decision = await case.decide(previous=first)
-        if first is None:
-            assert decision.reads == ("summary",)
-            compare.assert_not_called()
-        else:
-            assert decision.original is first
-            compare.assert_called_once()
+        assert decision.original is first
+        compare.assert_called_once()
         assert polls == [api.FACTS_WAIT_POLL_S]
-        assert case.seen == [("agent-a",)] * (3 if first is not None else 2)
+        assert case.seen == [("agent-a",)] * 3
 
 
 @pytest.mark.parametrize(
@@ -1137,19 +1236,23 @@ async def test_personal_confirmation_observes_competing_writer(build, monkeypatc
     assert case.pool.checkedout() == 1
 
 
-@pytest.mark.parametrize("phase", _PHASES)
 @pytest.mark.parametrize(
-    "stage",
+    ("phase", "stage"),
     [
-        "provider",
-        "key",
-        "cli",
-        "hub",
-        "identity",
-        "snapshot",
-        "confirmation",
-        "commit",
-        "sleep",
+        (phase, stage)
+        for phase in _PHASES
+        for stage in (
+            "provider",
+            "key",
+            "cli",
+            "hub",
+            "identity",
+            "snapshot",
+            "confirmation",
+            "commit",
+            "sleep",
+        )
+        if stage != "sleep" or phase == "release"
     ],
 )
 async def test_personal_cancellation(build, monkeypatch, phase, stage):

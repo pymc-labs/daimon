@@ -316,6 +316,15 @@ async def test_429_cooldowns_are_shared_kept_between_reads_and_survive_a_cancel(
         await reader_two.read(4001, now=NOW)
     assert failed.value.reason == "rate_limited" and len(delays) == before_waits
 
+    reader.limits.global_until = now + 30.0
+    before_waits = len(delays)
+    before_requests = len(discord_api.log)
+    with pytest.raises(ReadFailed) as failed:
+        await reader.read(4001, now=NOW, ready_by=now + 20.0)
+    assert failed.value.reason == "rate_limited"
+    assert len(delays) == before_waits
+    assert len(discord_api.log) == before_requests
+
 
 async def test_a_waiting_request_honours_a_cooldown_that_grew_while_it_slept(
     monkeypatch: pytest.MonkeyPatch,
