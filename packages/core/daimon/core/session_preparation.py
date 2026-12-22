@@ -472,7 +472,6 @@ async def _run_replacement(
     desired: SessionSnapshot,
     reasons: tuple[ChangeReason, ...],
     fresh_start: bool,
-    receiver_replacement: bool,
     transfer: WorkspaceTransfer | None,
     tenant_id: uuid.UUID,
     platform: str,
@@ -480,6 +479,7 @@ async def _run_replacement(
     session_account_id: uuid.UUID,
     deadline: dt.datetime,
     now: dt.datetime,
+    receiver_replacement: bool = False,
 ) -> _Replaced | PreparationFailure:
     """Create the successor, carry the work into it, then retire the old row.
 
