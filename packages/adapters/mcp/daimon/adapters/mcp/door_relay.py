@@ -660,7 +660,11 @@ def build_door_handler(
                             admitted,
                             server,
                             by_session=by_session,
-                            detail=refusal.message,
+                            detail=(
+                                "This run was stopped before I could return the answer."
+                                if refusal.reason == "cancelled"
+                                else refusal.message
+                            ),
                         )
                     if expiry := _expiry_reason(monotonic(), request_deadline, authority_deadline):
                         return refuse(503, expiry)

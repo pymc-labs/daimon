@@ -259,7 +259,10 @@ async def claim_message(
         )
     row.claimed_at = claimed_at
     row.updated_at = func.now()
-    row.recent_message_ids = [*row.recent_message_ids, *unseen][-50:]
+    recent = [*row.recent_message_ids, *unseen][-50:]
+    # The running turn uses the first message as its private read authority.
+    trigger = message_ids[0]
+    row.recent_message_ids = recent if trigger in recent else [trigger, *recent[-49:]]
     await session.flush()
     return DirectMessageRow.model_validate(row)
 

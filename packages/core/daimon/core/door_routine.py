@@ -84,7 +84,7 @@ from daimon.core.stores.access_policy import (
     spaces_on,
 )
 from daimon.core.stores.direct_messages import DirectMessageRow, get_conversation_by_scope
-from daimon.core.stores.domain import RoutineRow, TurnOriginRow
+from daimon.core.stores.domain import Role, RoutineRow, TurnOriginRow
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.stores.lead_intake import RoutineExecutionRead, read_routine_execution
 from daimon.core.stores.mcp_tokens import read_locked_door_token
@@ -480,6 +480,17 @@ async def decide_private_read(
         )
         if subject is None:
             raise ReadRefused("access", unverified)
+        # The live helper reads no admin fact. Only the owner's own live chat keeps admin rights.
+        subject = replace(
+            subject,
+            is_admin=(
+                claim is None
+                and current.role is Role.ADMIN
+                and scope.asker_platform_admin
+                and not current.sender_foreign
+                and not current.shared_channel
+            ),
+        )
         require_run_agent(
             policy,
             AdmissionGrant(

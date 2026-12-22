@@ -38,12 +38,13 @@ from daimon.core.direct_messages import (
     start_dm,
 )
 from daimon.core.door_decision import ReadRefused, decide_read
-from daimon.core.door_execution import LEASE_MARGIN, identify_private_read
+from daimon.core.door_execution import LEASE_MARGIN, ExecutionRefused, identify_private_read
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.door_selection import PERSONAL_GOOGLE_TOOLS
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.mcp_identity import RECEIVER_SESSION_CLAIM, encode_seed, generate_signing_key
+from daimon.core.membership import Membership
 from daimon.core.mux_backend import resource_scope
 from daimon.core.native_admins import AdminCaller
 from daimon.core.ops_catalog import fingerprint_of
@@ -72,6 +73,7 @@ from daimon.core.stores.routines import create_routine, get_routine
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.shared_channels import mark_channel_shared
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.stores.thread_agent_bindings import upsert_responder_binding
 from daimon.core.stores.thread_sessions import (
     clear_active_turn,
     get_live_thread_session,
@@ -79,7 +81,7 @@ from daimon.core.stores.thread_sessions import (
     mark_turn_active,
     record_snapshot,
 )
-from daimon.core.stores.turn_origins import bind_origin_session
+from daimon.core.stores.turn_origins import bind_origin_session, revoke_origin_read_stamp
 from daimon.core.thread_handoff import switch_thread_on_request
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn import prepare
@@ -1790,9 +1792,19 @@ async def test_an_existing_receiver_session_can_add_daimons_toolset(world, seale
 
 
 @pytest.mark.parametrize("management", [True, False], ids=["ordinary", "receiver-only"])
-@pytest.mark.parametrize("existing", [False, True], ids=["first", "replacement"])
+@pytest.mark.parametrize("prior", ["first", "replacement", "installed"])
 @pytest.mark.parametrize("sourced", [False, True], ids=["cold", "dm-me"])
-async def test_private_dm_lists_and_reads_in_its_next_message(world, management, existing, sourced):
+async def test_private_dm_lists_and_reads_in_its_next_message(world, management, prior, sourced):
+    fresh = prior == "first"
+    existing = prior == "replacement"
+    installed = prior == "installed"
+    admin_case = installed and sourced and management
+    agent_change = installed and not sourced and management
+    merged_ids = (
+        tuple(f"730000000000001{number:03d}" for number in range(50))
+        if fresh and not sourced and management
+        else ()
+    )
     personal = (
         "google_mail_find",
         "google_mail_labels",
@@ -1802,7 +1814,22 @@ async def test_private_dm_lists_and_reads_in_its_next_message(world, management,
         "google_calendar_free_busy",
         "google_tasks_read",
     )
-    await world.start(management=management, legacy=False, reads=("read", *personal), dm=True)
+    await world.start(
+        management=management,
+        legacy=False,
+        reads=("read", *personal),
+        dm=True,
+        agents=("reader", "second-reader") if agent_change else ("reader",),
+    )
+    if agent_change:
+        _register(
+            world.transport.state,
+            ma_agent(
+                id="agent_second",
+                name="second-reader",
+                tenant_id=world.room.tenant_id,
+            ),
+        )
     world.catalogue = json.dumps(
         {
             "jsonrpc": "2.0",
@@ -1829,6 +1856,26 @@ async def test_private_dm_lists_and_reads_in_its_next_message(world, management,
         },
         "guest": {"member_roles": ["721"], "guest_roles": [TEAM], "mcp_servers": ["tools"]},
     }
+    admin_raw = None
+    if admin_case:
+        admin_role = "730000000000000078"
+        raw = world.room.raw
+        admin_raw = replace(
+            raw,
+            roles=raw.roles | {admin_role: 8},
+            members=tuple(
+                replace(member, role_ids=(*member.role_ids, admin_role))
+                if member.id == ASKER
+                else member
+                for member in raw.members
+            ),
+        )
+        world.discord.load(admin_raw)
+        resolver = world.deps.membership_resolver
+        assert isinstance(resolver, FixtureMembershipResolver)
+        resolver.members[ASKER] = Membership(
+            is_member=True, role_ids=(TEAM, admin_role), is_admin=True
+        )
     await _set_spaces(world.room, spaces)
     await _tie_address(world.room)
     route = "730000000000000090"
@@ -1912,6 +1959,7 @@ async def test_private_dm_lists_and_reads_in_its_next_message(world, management,
             role_ids=(TEAM,),
             verified_membership=True,
             platform_channel_id=route,
+            merged_message_ids=merged_ids if suffix == 1 else (),
         )
         assert reply is not None and reply.grant.is_dm
         async with world.sessions() as db:
@@ -1939,6 +1987,24 @@ async def test_private_dm_lists_and_reads_in_its_next_message(world, management,
     )
     if old is not None:
         assert not old.effective_config.receiver_bindings
+
+    if installed:
+        # Seed a receiver session before the live stamp exists, as on the previous release.
+        async def bind_without_live_stamp(*args, **kwargs):
+            return await bind_origin_session(*args, **(kwargs | {"private_user_id": None}))
+
+        with world.monkeypatch.context() as patch:
+            patch.setattr("daimon.core.turn.run.bind_origin_session", bind_without_live_stamp)
+            old = await reply_in(chat, 0)
+        assert old.effective_config.declared_receivers
+
+    if admin_case:
+        await _set_spaces(
+            world.room,
+            spaces,
+            agent_rules={"reader": {"invoker_role_ids": [TEAM]}},
+            invoker_user_ids=("730000000000000079",),
+        )
 
     stamps = []
     checked = set()
@@ -1971,10 +2037,23 @@ async def test_private_dm_lists_and_reads_in_its_next_message(world, management,
                     relay.CALL | {"params": {"name": "google_mail_find", "arguments": {}}},
                     token=world.shared_auth["token"],
                 ) == (200, relay.PROJECTED)
-                if not sourced and not existing and management:
+                if merged_ids:
                     await _live_dm_read_refusals(world, spaces)
                     checked.add("dispatch refusals")
-            elif not existing and management:
+                if admin_case:
+                    assert admin_raw is not None
+                    world.discord.load(world.room.raw)
+                    await mark_material_change(world.sessions, tenant_id)
+                    count = len(world.wire.calls)
+                    status, content = await world.at_relay(
+                        relay.CALL, token=world.shared_auth["token"]
+                    )
+                    assert status == 200 and json.loads(content)["result"]["isError"]
+                    assert len(world.wire.calls) == count
+                    world.discord.load(admin_raw)
+                    await mark_material_change(world.sessions, tenant_id)
+                    checked.add("admin demotion")
+            elif fresh and management:
                 await _withhold_private_dm_reply(world, cancel=sourced)
                 checked.add("release refusal")
 
@@ -1991,14 +2070,19 @@ async def test_private_dm_lists_and_reads_in_its_next_message(world, management,
     assert [(space.name, space.standing) for space in document.place.spaces] == [
         ("member", "member")
     ]
-    assert first.predecessor_id == (old.id if old else None)
+    if installed:
+        assert first.id == old.id and first.ma_session_id == old.ma_session_id
+    else:
+        assert first.predecessor_id == (old.id if old else None)
+    if admin_case:
+        assert "admin demotion" in checked
     assert first.effective_config.declared_receivers
     assert first.effective_config.receiver_only is not management
     status, content = world.discovered[3][1:]
     assert status == 200
     assert_catalogue(content)
 
-    if not existing and not sourced and management:
+    if merged_ids:
         sends = len(world.wire.calls)
         status, content = await world.at_relay(relay.CALL, token=world.shared_auth["token"])
         assert status == 200 and json.loads(content)["result"] == {
@@ -2008,7 +2092,8 @@ async def test_private_dm_lists_and_reads_in_its_next_message(world, management,
         assert len(world.wire.calls) == sends
 
     second = await reply_in(chat, 2)
-    assert second.id == first.id and len(world.creates) == 1 + existing
+    assert (second.id, second.ma_session_id) == (first.id, first.ma_session_id)
+    assert len(world.creates) == 1 + existing
     assert world.reads == [(200, relay.PROJECTED)] * 2
     assert [stamp[0] for stamp in stamps] == ["730000000000000091", "730000000000000092"]
     assert all(
@@ -2016,7 +2101,7 @@ async def test_private_dm_lists_and_reads_in_its_next_message(world, management,
         for _, holder, fence, mention, author in stamps
     )
     assert stamps[0][2] != stamps[1][2]
-    if not existing and management:
+    if fresh and management:
         assert "release refusal" in checked
         if not sourced:
             assert "dispatch refusals" in checked
@@ -2026,7 +2111,31 @@ async def test_private_dm_lists_and_reads_in_its_next_message(world, management,
     assert status == 200
     assert_catalogue(content)
 
-    compare_sources = not existing and not management
+    if admin_case:
+        return
+
+    if agent_change:
+        async with world.sessions.begin() as db:
+            await upsert_responder_binding(
+                db,
+                tenant_id=tenant_id,
+                platform="discord",
+                parent_channel_id=route,
+                thread_id=chat.scope_id,
+                responder_ma_agent_id="agent_second",
+                responder_name="second-reader",
+                created_by_account_id=chat.account_id,
+                now=await mux_state.database_clock(db),
+            )
+        world.while_routine_running = world._read
+        switched = await reply_in(chat, 7, previous=second.id, check_creation=False)
+        assert switched.thread_id == chat.scope_id and switched.ma_agent_id == "agent_second"
+        assert switched.ma_session_id != second.ma_session_id
+        assert world.reads[-1] == (200, relay.PROJECTED)
+        assert len(world.reads) == 3
+        world.while_routine_running = None
+
+    compare_sources = fresh and not management
     rebuilt = compare_sources and not sourced
     if rebuilt:
         world.lose_first_send = True
@@ -2141,6 +2250,7 @@ async def _live_dm_read_refusals(world, spaces):
         assert failure.value.message == message
 
     await refused(REFUSE_UNVERIFIED_PRIVATE_CHAT, token=replace(credential, account_id=uuid4()))
+    await refused(REFUSE_UNVERIFIED_PRIVATE_CHAT, token=replace(credential, grant=str(uuid4())))
     await refused(REFUSE_UNVERIFIED_PRIVATE_CHAT, token=replace(credential, asker_user_id="wrong"))
     await refused(
         REFUSE_UNVERIFIED_PRIVATE_CHAT,
@@ -2225,28 +2335,22 @@ async def _live_dm_read_refusals(world, spaces):
 async def _withhold_private_dm_reply(world, *, cancel):
     credential = await _verified_dm_credential(world)
     async with world.sessions() as db:
-        pin, _, _ = await identify_private_read(db, credential=credential)
+        pin, origin, _ = await identify_private_read(db, credential=credential)
 
     buffer_reply = door_relay.buffer_door_reply
 
     async def change_while_answer_is_buffered(*args, **kwargs):
         answer = await buffer_reply(*args, **kwargs)
         if cancel:
-            scope = resource_scope(
-                tenant_id=str(credential.tenant_id),
-                account_id=str(credential.account_id),
-                authorization_id="admitted-turn",
-            )
             async with world.sessions.begin() as db:
-                await mux_state.begin_operation(
+                await revoke_origin_read_stamp(
                     db,
-                    scope,
-                    key=f"{pin.lease.turn_id}:cancel:0",
-                    request_digest="cancel",
-                    operation_id="cancel",
-                    now=await mux_state.database_clock(db),
-                    slot=pin.lease.slot,
+                    origin_id=origin.id,
+                    expected_binding=(pin.grant, pin.lease.holder, pin.lease.fence),
                 )
+            with pytest.raises(ExecutionRefused, match="changed"):
+                async with world.sessions() as db:
+                    await identify_private_read(db, credential=credential)
         else:
             await mark_material_change(world.sessions, credential.tenant_id)
         return answer
@@ -2256,7 +2360,7 @@ async def _withhold_private_dm_reply(world, *, cancel):
         patch.setattr(door_relay, "buffer_door_reply", change_while_answer_is_buffered)
         status, content = await world.at_relay(relay.CALL, token=world.shared_auth["token"])
     expected = (
-        "This run was stopped before reading company data."
+        "This run was stopped before I could return the answer."
         if cancel
         else REFUSE_DISCORD_ACCESS_UNAVAILABLE
     )
@@ -2264,6 +2368,31 @@ async def _withhold_private_dm_reply(world, *, cancel):
         "isError": True,
         "content": [{"type": "text", "text": expected}],
     }
+    if cancel:
+        scope = resource_scope(
+            tenant_id=str(credential.tenant_id),
+            account_id=str(credential.account_id),
+            authorization_id="admitted-turn",
+        )
+        async with world.sessions.begin() as db:
+            await mux_state.begin_operation(
+                db,
+                scope,
+                key=f"{pin.lease.turn_id}:cancel:0",
+                request_digest="cancel",
+                operation_id="cancel",
+                now=await mux_state.database_clock(db),
+                slot=pin.lease.slot,
+            )
+        sent = len(world.wire.calls)
+        status, content = await world.at_relay(relay.CALL, token=world.shared_auth["token"])
+        assert status == 200 and json.loads(content)["result"] == {
+            "isError": True,
+            "content": [
+                {"type": "text", "text": "This run was stopped before reading company data."}
+            ],
+        }
+        assert len(world.wire.calls) == sent
 
 
 @pytest.mark.parametrize(

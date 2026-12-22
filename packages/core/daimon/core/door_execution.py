@@ -152,6 +152,7 @@ async def read_private_stamp(
     origin = await read_execution_origin(
         session, tenant_id=tenant_id, account_id=UUID(slot.account_id), grant=pin.grant, lock="none"
     )
+    confirming = locked_lease is not None
     if locked_lease is None:
         active = await mux_state.current_lease(session, slot, lock=False, expected=pin.lease)
         if isinstance(active, str):
@@ -162,7 +163,6 @@ async def read_private_stamp(
         or origin.id != pin.origin_id
         or origin.thread_id != slot.thread.thread_id
         or not origin.own_dm_reach
-        or (origin.lease_holder, origin.lease_fence) != (locked_lease.holder, locked_lease.fence)
     ):
         raise ExecutionRefused("changed")
     if pin.message_id is not None and (
@@ -172,6 +172,15 @@ async def read_private_stamp(
         or origin.helper_key is not None
     ):
         raise ExecutionRefused("changed")
+    stamp = origin.lease_holder, origin.lease_fence
+    if stamp != (locked_lease.holder, locked_lease.fence):
+        # The same locked execution already had a live stamp. Stop can
+        # withdraw it before the turn loop records the cancellation.
+        raise ExecutionRefused(
+            "cancelled"
+            if confirming and pin.message_id is not None and stamp == (None, None)
+            else "changed"
+        )
     return origin
 
 
