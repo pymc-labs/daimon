@@ -3929,3 +3929,19 @@ async def test_each_read_logs_how_the_folded_events_compare(
         "step2_exact",
         "computes",
     }, "counts, kinds and reasons only: no member, name or payload"
+
+
+@pytest.mark.timeout(5)
+async def test_settle_yields_to_a_finished_reconciles_removal(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A reconcile can be done while the callback that frees its slot is still queued."""
+    world = World()
+    audience = AudienceSync(db_session_factory, reader=None, clock=Clock(), debounce_s=0)
+    audience.connected()
+    before = asyncio.all_tasks()
+    await audience.resumed([world.guild])
+    (task,) = asyncio.all_tasks() - before
+    while not task.done():
+        await asyncio.sleep(0)
+    await audience.settle()
