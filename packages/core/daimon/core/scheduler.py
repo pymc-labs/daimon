@@ -59,6 +59,10 @@ log = structlog.get_logger(__name__)
 
 
 FireFn = Callable[[RoutineRow], Awaitable[None]]
+# The adapter builds its result store inside the dispatched turn.
+_completion_clock: contextvars.ContextVar[Callable[[], datetime] | None] = contextvars.ContextVar(
+    "routine_completion_clock", default=None
+)
 #: Tells a routine's owner that a run failed: the routine, why (a `TerminationReason` or a
 #: refusal's fixed word), and whether its channel was told.
 OwnerNotifier = Callable[[RoutineRow, str, bool], Awaitable[None]]
@@ -449,6 +453,8 @@ class RoutineFireStore:
         the room: the result goes as it would."""
         row = self._row
         destination = (row.destination_kind, row.destination_id)
+        clock = _completion_clock.get()
+        completion = {"finished_at": clock()} if clock is not None else {}
         async with self._sm() as s, s.begin():
             if row.destination_kind is None:
                 first_problem = await self._record(
@@ -458,6 +464,7 @@ class RoutineFireStore:
                     error=None,
                     problem=result.problem,
                     expected_row=row,
+                    **completion,
                 )
             elif row.destination_kind == "dm":
                 first_problem = await self._record(
@@ -472,6 +479,7 @@ class RoutineFireStore:
                     expected_destination=destination,
                     expected_private=row,
                     expected_row=row,
+                    **completion,
                 )
             else:
                 first_problem = await self._record(
@@ -486,6 +494,7 @@ class RoutineFireStore:
                     delivery_note=result.note,
                     expected_destination=destination,
                     expected_row=row,
+                    **completion,
                 )
             await self.retire(s)
         if result.problem is not None and first_problem:
@@ -713,6 +722,13 @@ async def run_one_tick(
 
         store = _ClaimedFire(sm, row, notify_owner)
 
+        async def turn() -> None:
+            token = _completion_clock.set(clock)
+            try:
+                await fire(row)
+            finally:
+                _completion_clock.reset(token)
+
         async def settle(status: FireStatus, unconfirmed: UnconfirmedWrite) -> None:
             recovered = False
             retired = False
@@ -797,7 +813,7 @@ async def run_one_tick(
             await fire_guarded(
                 routine_subject(row),
                 store,
-                lambda: fire(row),
+                turn,
                 Dispatch(sm, sem, dispatch_timeout_s, capture=capture_exception_with_scope),
                 intake_bound=(row.tenant_id, row.id) in intake_bindings,
                 settle=join_settlement,

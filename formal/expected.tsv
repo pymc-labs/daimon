@@ -92,6 +92,8 @@ scheduler	RoutineScheduler	OrdinaryOverwrite	violates:NoDuplicateCompletion	3	-	
 scheduler	RoutineScheduler	ReturnedRecovery	clean	98	-	return and active tick
 scheduler	RoutineScheduler	ReturnedBefore	violates:ReturnPreserved	5	-	stale snapshot
 scheduler	RoutineScheduler	ConfirmedReturnBefore	violates:WinningSchedulePreserved	6	-	confirmed skip
+scheduler	RoutineScheduler	SuccessfulCompletion	clean	16	-	completed result protects elapsed slot even if settlement times out
+scheduler	RoutineScheduler	SuccessfulCompletionBefore	violates:NoExtraElapsedDispatch	17	-	elapsed slot starts after a committed result and cleanup timeout
 # ---- session preparation ----
 session_preparation	SessionPreparation	SessionPreparation	clean	3532	-	per-thread advisory lock, reuse/replace/handoff safety
 session_preparation	SessionPreparation	SessionPreparationProgress	clean	3532	-	liveness: every started caller returns

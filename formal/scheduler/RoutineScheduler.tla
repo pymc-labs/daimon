@@ -82,15 +82,22 @@ CurrentClaim(r) ==
     /\ r.claimedSlot = 1
     /\ r.next # 1
 
-Attempt(r, retire, lost) ==
+AdvanceRow(r, t) ==
+    [r EXCEPT !.skipped = r.next, !.until = t, !.next = t + 1]
+
+AttemptAt(r, retire, lost, t, advance) ==
     /\ status = Pending
     /\ (h.stage = "sent" \/ (h.stage = "unstarted" /\ r # Success))
     /\ r \in {Success, Error, NoResult}
     /\ LET saved == r # NoResult /\ CurrentClaim(db) /\ Missing(db)
-           finished == [db EXCEPT !.finish = 1, !.marker = db.claim]
+           finished == [db EXCEPT !.finish = t, !.marker = db.claim]
            content == [finished EXCEPT !.err = IF r = Error THEN 2 ELSE 0,
                                          !.preview = (r = Success)]
-           row == IF saved THEN IF Captured(db) THEN content ELSE finished ELSE db
+           elapsed == db.claimedSlot < db.next /\ db.next <= t
+           success == IF advance /\ r = Success /\ elapsed
+                      THEN AdvanceRow(content, t)
+                      ELSE content
+           row == IF saved THEN IF Captured(db) THEN success ELSE finished ELSE db
        IN /\ db' = row
           /\ h' = [h EXCEPT !.stage = "committed",
                              !.ordinary = IF lost THEN NoResult ELSE r,
@@ -98,6 +105,8 @@ Attempt(r, retire, lost) ==
                              !.live = IF saved /\ retire THEN FALSE ELSE @,
                              !.writes = @ + (IF saved THEN 1 ELSE 0)]
     /\ UNCHANGED <<lockOwner, status, claimedBy, dispatches, result, slot>>
+
+Attempt(r, retire, lost) == AttemptAt(r, retire, lost, 1, TRUE)
 
 Complete(r, retire) == Attempt(r, retire, FALSE)
 DispatchSuccess == Complete(Success, TRUE)
@@ -201,9 +210,6 @@ InFlightDue(r, t) ==
     /\ r.next > 0
     /\ r.next <= t
     /\ (~FenceSkip \/ r.next # r.claimedSlot)
-
-AdvanceRow(r, t) ==
-    [r EXCEPT !.skipped = r.next, !.until = t, !.next = t + 1]
 
 SkipMatches(r, t) ==
     /\ r.enabled
@@ -945,4 +951,31 @@ ConfirmedReturnNext ==
 
 ConfirmedReturnSpec ==
     FailureStart("sent", TRUE, FALSE, 2) /\ [][ConfirmedReturnNext]_vars
+
+\* The first result commits at 2, the next cron slot from its claim at 1.
+\* After settlement returns or times out, the inactive tick can claim at 2.
+TickElapsed ==
+    /\ h.stage \in {"closed", "cleanup", "settled"}
+    /\ dispatches = 1
+    /\ db.enabled
+    /\ db.next = 2
+    /\ dispatches' = 2
+    /\ UNCHANGED <<lockOwner, status, claimedBy, result, slot, db, h>>
+
+SuccessfulCompletionNext(advance) ==
+    \/ Acquire(P1)
+    \/ Claim(P1, TRUE)
+    \/ Send(P1)
+    \/ \E lost \in BOOLEAN : AttemptAt(Success, TRUE, lost, 2, advance)
+    \/ LateCancel(TRUE)
+    \/ \E a \in Answers : NormalExit(a, 2, FALSE, TRUE)
+    \/ \E a \in Answers : Settle(a, 2, TRUE, TRUE)
+    \/ TickElapsed
+    \/ UNCHANGED vars
+
+SuccessfulCompletionSpec == Init /\ [][SuccessfulCompletionNext(TRUE)]_vars
+SuccessfulCompletionBeforeSpec == Init /\ [][SuccessfulCompletionNext(FALSE)]_vars
+
+NoExtraElapsedDispatch == dispatches <= 1
+
 =============================================================================

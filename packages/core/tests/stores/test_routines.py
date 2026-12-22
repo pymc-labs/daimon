@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
-from daimon.core._models import Tenant
+from daimon.core._models import Routine, Tenant
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.stores.routines import (
     advance_stale,
@@ -32,8 +32,9 @@ from daimon.core.stores.routines import (
 )
 from daimon.testing.builders import new_routine
 from daimon.testing.factories import make_tenant
-from sqlalchemy import text, update
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 
 @pytest_asyncio.fixture
@@ -227,6 +228,87 @@ async def test_a_pending_result_stores_its_fires_hold_and_a_newer_one_replaces_i
     await record_result(db_session, row.id, tail="e", error=None)
     stored = await get_routine(db_session, row.id, tenant_id=tenant_id)
     assert stored is not None and stored.delivery_hold == held
+
+
+@pytest.mark.parametrize(
+    "change", ["run_now", "edited", "paused", "returned", "replaced", "future", "null", "bad_zone"]
+)
+async def test_success_only_advances_elapsed_slots_for_its_current_claim(
+    db_session: AsyncSession, tenant_id: uuid.UUID, change: str
+) -> None:
+    now = datetime(2026, 5, 8, 12, 0, tzinfo=UTC)
+    finish = now + timedelta(minutes=2)
+    row = await new_routine(
+        db_session, tenant_id, next_fire_at=now, destination_kind="channel", destination_id="c1"
+    )
+    [claimed] = await claim_due_fireable(db_session, now=now)
+    assert claimed.next_fire_at is None
+    if change == "run_now":
+        await mark_due(db_session, row.id, tenant_id=tenant_id, now=now + timedelta(seconds=10))
+    elif change == "edited":
+        await update_routine(
+            db_session, row.id, tenant_id=tenant_id, cron_expr="0 9 * * *", next_fire_at=finish
+        )
+    elif change == "paused":
+        await pause_routine(db_session, row.id, tenant_id=tenant_id)
+    elif change == "returned":
+        assert await release_claimed_slot(db_session, claimed)
+    elif change == "replaced":
+        await claim_due_fireable(db_session, now=now + timedelta(minutes=1))
+    elif change == "future":
+        finish = now + timedelta(seconds=59)
+    elif change in {"null", "bad_zone"}:
+        values = {"next_fire_at": None} if change == "null" else {"timezone": "missing/zone"}
+        await db_session.execute(update(Routine).where(Routine.id == row.id).values(**values))
+
+    before = await get_routine(db_session, row.id, tenant_id=tenant_id)
+    assert before is not None
+    with capture_logs() as logs:
+        first_problem = await record_result(
+            db_session,
+            row.id,
+            tail="ready",
+            error=None,
+            problem="missing_input",
+            delivery="pending",
+            expected_row=claimed,
+            finished_at=finish,
+        )
+    saved = await get_routine(db_session, row.id, tenant_id=tenant_id)
+    assert saved is not None
+    assert saved.updated_at == before.updated_at
+    assert saved.cron_expr == before.cron_expr
+    assert saved.enabled is before.enabled
+    accepted = change in {"run_now", "future", "null", "bad_zone"}
+    assert first_problem is accepted
+    if accepted:
+        assert saved.last_result_tail == "ready"
+        assert saved.delivery_status == "pending"
+        assert saved.last_problem == "missing_input"
+        problem_claim = await db_session.scalar(
+            select(Routine.last_problem_claim_at).where(Routine.id == row.id)
+        )
+        assert problem_claim == now
+        assert saved.last_finished_at == finish
+        assert saved.last_finished_claim_at == now
+    else:
+        assert saved.last_result_tail is None
+        assert saved.delivery_status is None
+        assert saved.last_problem is None
+        expected_completion = now if change in {"edited", "paused"} else None
+        assert saved.last_finished_claim_at == expected_completion
+    if change == "run_now":
+        assert saved.next_fire_at == finish + timedelta(minutes=1)
+        assert saved.last_skipped_from == now + timedelta(seconds=10)
+        assert saved.last_skipped_until == finish
+        assert saved.last_skip_reason == "in_flight"
+    else:
+        assert saved.next_fire_at == before.next_fire_at
+        assert saved.last_skipped_from is None
+    assert [entry["event"] for entry in logs] == {
+        "bad_zone": ["scheduler.completion_schedule_failed"],
+        "run_now": ["scheduler.slots_skipped"],
+    }.get(change, [])
 
 
 async def test_routine_persists_across_session_reopen(
