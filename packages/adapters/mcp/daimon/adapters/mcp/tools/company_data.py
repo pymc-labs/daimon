@@ -1,9 +1,9 @@
 """List and check the company-data connections one signed-in person may read.
 
 ``register_company_data_tools`` serves two entrances: the platform hub, whose login covers
-several workspaces, and ``/mcp``, where a person's own CLI sign-in covers one. Every
-connection passes ``decide_personal`` once, which also refuses any credential that is not a
-person's own. Nothing registers these tools yet.
+several workspaces, and ``/mcp``, where a person's own CLI sign-in covers one. The credential
+is judged before any registration is looked at. Every connection then passes
+``decide_personal`` once. Nothing registers these tools yet.
 """
 
 from __future__ import annotations
@@ -27,7 +27,10 @@ from daimon.adapters.mcp.hub.personal import (
     current_personal_login,
     select_workspace,
 )
-from daimon.adapters.mcp.personal_auth import PersonalAccountVerifier
+from daimon.adapters.mcp.personal_auth import (
+    PersonalAccountVerifier,
+    inspect_account_credential,
+)
 from daimon.adapters.mcp.personal_decision import (
     Entrance,
     PersonalDecision,
@@ -77,7 +80,7 @@ class _Decide(Protocol):
 class _HubLogin:
     """The platform hub's verified login, read again for one of its own workspaces."""
 
-    def __init__(self, sessions: Sessions, identity: HubIdentity, expires_at: int | None) -> None:
+    def __init__(self, sessions: Sessions, identity: HubIdentity, expires_at: int) -> None:
         self._sessions = sessions
         self._identity = identity
         self._expires_at = expires_at
@@ -87,14 +90,15 @@ class _HubLogin:
         if selected is None:
             raise PersonalRefused("membership")
         identity = replace(self._identity, tenants=(selected,))
+        # `decide_personal` repeats these refusals; this read supplies the principal id it compares.
         async with read_only_snapshot(self._sessions) as session:
             login = await current_personal_login(session, resource, identity)
         if login is None:
             raise PersonalRefused("membership")
         return login
 
-    def access_expiry(self, resource: PersonalResource, token: str) -> datetime | None:
-        return None if self._expires_at is None else datetime.fromtimestamp(self._expires_at, UTC)
+    def access_expiry(self, resource: PersonalResource, token: str) -> datetime:
+        return datetime.fromtimestamp(self._expires_at, UTC)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -148,8 +152,18 @@ def register_company_data_tools(
         if access is None:
             raise _refused("invalid")
         if accounts is not None:
+            account = await inspect_account_credential(
+                runtime.session_factory,
+                settings=runtime.settings,
+                verifier=accounts,
+                token=access.token,
+            )
+            if isinstance(account, str):
+                raise _refused(account)
             workspaces = frozenset({(await _auth(ctx)).external_id})
             return _Caller(accounts, access.token, workspaces)
+        if access.expires_at is None:
+            raise _refused("invalid")
         hub = await _hub_auth(ctx)
         login = _HubLogin(runtime.session_factory, hub, access.expires_at)
         return _Caller(login, access.token, frozenset(t.workspace_id for t in hub.tenants))
@@ -245,5 +259,7 @@ def register_company_data_tools(
         status = await _stopped_by(decision, signer, transport)
         if status is not None:
             log.info("company_data.check_failed", server=server, status=status)
+            if status == 503:  # the decision ran out before the next message was signed
+                raise _refused("unavailable")
             raise ToolError(_NO_ANSWER)
         return company_checked(connection)

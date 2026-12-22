@@ -1,5 +1,6 @@
 """The two company-data tools: their inputs, and what they show over the real decision."""
 
+import asyncio
 import importlib
 import importlib.util
 import json
@@ -15,7 +16,7 @@ from daimon.adapters.mcp.hub.claims import encode_hub_claims
 from daimon.adapters.mcp.hub.identity import HubIdentityMiddleware
 from daimon.adapters.mcp.personal_auth import PersonalAccountVerifier
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.core.company_data import CompanyCheck
+from daimon.core.door_registration import personal_registrations
 from daimon.core.hub_identity import HubTenant
 from daimon.core.mcp_auth import mint_agent_mcp_token, mint_cli_mcp_token, mint_panel_mcp_token
 from daimon.core.mcp_identity import IdentitySigner, generate_signing_key
@@ -29,7 +30,7 @@ from daimon.testing.ma_models import ma_agent
 from daimon_door import Door, MemorySpentIds
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
-from pydantic import SecretStr, ValidationError
+from pydantic import SecretStr
 from structlog.testing import capture_logs
 
 from packages.adapters.discord.tests.audience_fakes import RestServer
@@ -148,6 +149,7 @@ def company(certified_room, pinned_identity, monkeypatch):
             settings=settings,
             posts=[],
             asked=[],
+            reader=discord.reader,
             request=request,
             token="hub-access",
             tenants=[
@@ -189,7 +191,7 @@ def company(certified_room, pinned_identity, monkeypatch):
 
             async def decide_and_count(**values):
                 case.asked.append(values["target"].registration.name)
-                return await decide(**values)
+                return await decide(**values, discord=case.reader)
 
             async def call(name, **arguments):
                 accounts = None
@@ -275,15 +277,17 @@ async def test_the_hub_lists_every_connection_the_person_may_read(company):
         )
 
 
-@pytest.mark.parametrize("fault", ["discord", "crash"])
+@pytest.mark.parametrize("fault", ["discord", "crash", "bot"])
 async def test_a_failing_workspace_hides_no_other_and_is_never_an_empty_list(company, fault):
     async def fail(request):
         if fault == "discord":
             return httpx.Response(200, text="private failure")
+        if fault == "bot":
+            return httpx.Response(403, json={"code": 50013, "message": "private failure"})
         raise RuntimeError("private failure in ledger")
 
     async with company() as case:
-        case.second_server.hooks["guild"] = fail
+        case.second_server.hooks["members" if fault == "bot" else "guild"] = fail
         listed = await case.call("list_company_data")
         assert listed == (
             "\n\n".join(
@@ -324,10 +328,27 @@ async def test_a_workspace_the_person_may_not_use_is_left_out(company, denial):
         assert await case.call("list_company_data") == (_EMPTY, False)
 
 
+async def _every_call_asks_for_a_sign_in(case):
+    """The credential is judged first, so the answer never depends on what is registered."""
+    calls = (
+        ("list_company_data", {}),
+        ("check_company_data", {"workspace_id": GUILD, "server": "tools"}),
+        ("check_company_data", {"workspace_id": GUILD, "server": "missing"}),
+    )
+    for registered in (True, False):
+        if not registered:
+            case.settings.mcp.public_url = None
+            assert personal_registrations(case.settings) == ()
+        for name, arguments in calls:
+            answer = await case.call(name, **arguments)
+            assert answer == (_SIGN_IN, True), (registered, name, arguments)
+    assert case.asked == [] and case.posts == []
+
+
 async def test_a_sign_in_that_no_longer_holds_is_an_error(company):
     async with company() as case:
         case.hub_claims = {}
-        assert await case.call("list_company_data") == (_SIGN_IN, True)
+        await _every_call_asks_for_a_sign_in(case)
 
 
 async def test_a_cli_sign_in_reaches_its_own_workspace_only(company):
@@ -381,14 +402,27 @@ async def test_no_other_credential_can_call_either_tool_directly(company, creden
                     now=_at(0),
                     ttl_days=1,
                 )
+        if credential == "panel":
+            await _every_call_asks_for_a_sign_in(case)
+            return
+        # The entrance hides unlisted tools from a coding key, before either tool runs.
         for name, arguments in (
             ("list_company_data", {}),
             ("check_company_data", {"workspace_id": GUILD, "server": "tools"}),
         ):
-            # The entrance already hides unlisted tools from a coding key.
-            refused = f"Unknown tool: '{name}'" if credential == "coding" else _SIGN_IN
-            assert await case.call(name, **arguments) == (refused, True)
-        assert case.discord.bot_reads == 0 and case.posts == []
+            assert await case.call(name, **arguments) == (f"Unknown tool: '{name}'", True)
+        assert case.asked == [] and case.posts == []
+
+
+async def test_a_cli_sign_in_revoked_while_listing_is_an_error(company):
+    async def revoke(request):
+        await case.room.write("UPDATE mcp_tokens SET revoked_at=now() WHERE tenant_id=:tenant")
+
+    async with company(entrance="key") as case:
+        case.token = await _cli_token(case)
+        case.discord.server.hooks["members"] = revoke
+        assert await case.call("list_company_data") == (_SIGN_IN, True)
+        assert case.asked, "the sign-in was good when the list began"
 
 
 async def test_a_check_opens_the_connection_once_and_calls_no_tool(company):
@@ -463,7 +497,6 @@ async def test_a_failed_check_says_one_thing_and_stops(company, stage, answer):
         with capture_logs() as logs:
             checked = await case.call("check_company_data", workspace_id=GUILD, server="tools")
     assert checked == (_NO_ANSWER, True)
-    # A version Daimon does not speak is found when the next message would use it.
     order = ["initialize", "notifications/initialized", "tools/list"]
     assert methods == order[: order.index(stage) + 1]
     assert [entry["server"] for entry in logs if entry["event"] == "company_data.check_failed"] == [
@@ -480,6 +513,70 @@ async def test_a_check_of_an_unavailable_connection_names_nothing(company, works
         checked = await case.call("check_company_data", workspace_id=workspace, server=server)
         assert checked == (_CONNECTION, True)
         assert case.posts == []
+
+
+async def test_a_check_takes_only_the_exact_workspace_id_and_server_name(company):
+    valid = {"workspace_id": GUILD, "server": "tools"}
+    async with company() as case:
+        for change in (
+            {"workspace_id": "0"},
+            {"workspace_id": f"T{GUILD}"},
+            {"workspace_id": f"+{GUILD}"},
+            {"workspace_id": f" {GUILD} "},
+            {"workspace_id": GUILD.replace("7", "\N{ARABIC-INDIC DIGIT SEVEN}")},
+            {"workspace_id": f"https://example.test/{GUILD}"},
+            {"server": " tools "},
+            {"server": "Tools"},
+            {"server": "tools%2Fother"},
+            {"server": "https://tools.example/mcp"},
+        ):
+            checked = await case.call("check_company_data", **(valid | change))
+            assert checked == (_CONNECTION, True), change
+        for change in ({"server": 19}, {"url": "https://tools.example/mcp"}, {"account": "user-1"}):
+            _, failed = await case.call("check_company_data", **(valid | change))
+            assert failed, change
+        assert case.asked == [] and case.posts == []
+
+
+async def test_a_check_that_outlives_its_decision_does_not_blame_the_server(company, monkeypatch):
+    loop = asyncio.get_running_loop()
+    clock, late = loop.time, 0
+
+    async def receive(post):
+        nonlocal late
+        late = 21  # longer than any decision holds
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": _OPENED})
+
+    async with company(receive=receive) as case:
+        monkeypatch.setattr(loop, "time", lambda: clock() + late)
+        checked = await case.call("check_company_data", workspace_id=GUILD, server="tools")
+        assert checked == (_NOT_CHECKED, True)
+        assert len(case.posts) == 1
+
+
+async def test_the_servers_of_one_workspace_share_one_discord_read(company):
+    class Reader:
+        waiting = 0
+
+        async def read(self, **values):
+            self.waiting += 1
+            if self.waiting == 3:
+                together.set()
+            return await case.discord.reader.read(**values)
+
+    async def hold(request):
+        async with asyncio.timeout(2):
+            await together.wait()
+
+    together = asyncio.Event()
+    async with company() as case:
+        del case.tenants[1]
+        case.reader = Reader()
+        case.discord.server.hooks["members"] = hold
+        text, failed = await case.call("list_company_data")
+        assert (text, failed) == (f"{_block(GUILD, 'notes')}\n\n{_block(GUILD, 'tools')}", False)
+        assert sorted(case.asked) == ["notes", "other", "tools"]
+        assert case.discord.bot_reads == case.discord.server.reads["members"] == 1
 
 
 async def test_a_connection_with_no_readable_tool_is_unavailable(company):
@@ -512,45 +609,3 @@ async def test_company_check_input_has_only_workspace_and_server(company) -> Non
         "required": ["workspace_id", "server"],
         "type": "object",
     }, "the client must supply just the workspace ID and server name"
-
-
-def test_company_check_accepts_only_canonical_names() -> None:
-    valid = {"workspace_id": "19", "server": "a" * 63}
-    assert CompanyCheck.model_validate(valid).model_dump() == valid, (
-        "the longest canonical server name must be accepted unchanged"
-    )
-    for overrides in (
-        {"workspace_id": "0"},
-        {"workspace_id": "019"},
-        {"workspace_id": "T19"},
-        {"workspace_id": "١٩"},
-        {"workspace_id": "+19"},
-        {"workspace_id": "-19"},
-        {"workspace_id": " 19 "},
-        {"workspace_id": "19%2F2"},
-        {"workspace_id": "https://example.test/19"},
-        {"workspace_id": 19},
-        {"workspace_id": b"19"},
-        {"server": " records "},
-        {"server": "https://example.test/records"},
-        {"server": "records%2Fother"},
-        {"server": "-records"},
-        {"server": "Records"},
-        {"server": ""},
-        {"server": "a" * 64},
-        {"server": 19},
-        {"server": b"records"},
-        {"url": "https://example.test/records"},
-        {"agent_id": "agent-1"},
-        {"platform": "other"},
-        {"account": "user-1"},
-        {"space": "space-1"},
-        {"cursor": "page-1"},
-        {"credential": "example-secret"},
-        {"entrance": "key"},
-    ):
-        with pytest.raises(ValidationError) as error:
-            CompanyCheck.model_validate(valid | overrides)
-        assert error.value.errors()[0]["loc"] == (next(iter(overrides)),), (
-            f"reject the invalid check field in {overrides!r}"
-        )

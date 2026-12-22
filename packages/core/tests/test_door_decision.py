@@ -2590,7 +2590,7 @@ async def test_live_discord_finished_scan_is_not_joined(read_setup, failed):
             discord.server.hooks["channels"] = refuse
         release.set()
         result = await first
-        assert (result == "denied") if failed else isinstance(result, LiveGuild)
+        assert (result == "bot_refused") if failed else isinstance(result, LiveGuild)
         assert isinstance(await late[0], LiveGuild)
     assert discord.server.reads["members"] == 2
 
@@ -2663,7 +2663,7 @@ async def test_live_discord_request_after_an_abandoned_scan_starts_its_own(read_
 @pytest.mark.parametrize(
     ("case", "outcome", "reason"),
     [
-        ("coded", "denied", "http_403"),
+        ("coded", "bot_refused", "http_403"),
         ("changed", "unavailable", "structure_changed"),
         ("uncoded", "unavailable", "http_403"),
         ("complete", None, None),

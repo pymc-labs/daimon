@@ -792,7 +792,7 @@ async def _live_decision(room, request, discord, entrance, asked=None):
         ("asker-left", "membership"),
         ("asker-role", "connection"),
         ("relink", "membership"),
-        ("coded", "membership"),
+        ("coded", "unavailable"),
         ("uncoded", "unavailable"),
         ("history", "unavailable"),
         ("empty-internal", "membership"),

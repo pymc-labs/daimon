@@ -192,7 +192,7 @@ async def test_live_discord_room_factory(read_setup):
         setup.queue()
         response = await http.post(PATH, headers=headers, json=CALL)
     assert (response.status_code, response.content) == (200, GENERIC)
-    assert await asyncio.gather(*shared) == ["denied"]
+    assert await asyncio.gather(*shared) == ["bot_refused"]
     assert setup.discord.bot_reads == 1
     assert setup.discord.server.reads == {"guild": 1, "channels": 1, "threads": 1, "members": 1}
     assert await setup.stored() == (None, None)
