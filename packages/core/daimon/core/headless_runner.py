@@ -1055,11 +1055,8 @@ async def run_turn_impl(
         )
         if room_mount is not None and feature_settings is not None:
             from daimon.core.door_registration import eligible_door_registrations
-            from daimon.core.door_selection import (
-                door_declaration,
-                installed_door_choice,
-                operator_permits_door_read,
-            )
+            from daimon.core.door_selection import door_declaration
+            from daimon.core.turn.approvals import installed_read_pause
 
             assert public_url is not None
             registrations = {
@@ -1072,28 +1069,14 @@ async def run_turn_impl(
             ) -> ToolConfirmationResult:
                 # This opens only the installed read. The relay decides whether it may dispatch.
                 registration = registrations[slot.name]
-                declaration = door_declaration(feature_settings, registration)
-                choice = (
-                    installed_door_choice(
-                        registration,
-                        declaration,
-                        servers=session.agent.mcp_servers,
-                        tools=session.agent.tools,
-                        tool_name=call.tool_name,
-                    )
-                    if declaration is not None
-                    else None
-                )
-                if (
-                    choice is not None
-                    and call.tool_name in choice.reads
-                    and operator_permits_door_read(
-                        tool_safety, server=slot.name, tool=call.tool_name, arguments=call.input
-                    )
-                ):
-                    return ToolConfirmationResult(allow=True)
-                return ToolConfirmationResult(
-                    allow=False, deny_message="You can't use this tool here."
+                return installed_read_pause(
+                    call,
+                    slot,
+                    registration,
+                    door_declaration(feature_settings, registration),
+                    servers=session.agent.mcp_servers,
+                    tools=session.agent.tools,
+                    policy=tool_safety,
                 )
 
             posture = door_posture(

@@ -420,7 +420,7 @@ def room_routine_request(
     settings: Settings, caller: CallPlace, *, agent: BetaManagedAgentsAgent, account_id: uuid.UUID
 ) -> DoorRequest | None:
     candidates = eligible_door_registrations(settings)
-    if is_room_routine(caller) and _agent_doors(settings, candidates, agent):
+    if is_room_routine(caller) and eligible_agent_doors(settings, agent, candidates=candidates):
         return DoorRequest(settings, candidates, caller, run_account=account_id)
     return None
 

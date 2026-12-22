@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 import httpx
 import structlog
-from daimon.core.access_policy import TenantAccessPolicy, agent_invoker_roles
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Action, AgentRef, Decision, Place, Surface, authorize, build_subject
 from daimon.core.authz import Subject as Invoker
 from daimon.core.bot_access import BOT_ACCESS_UNAVAILABLE, bot_access_blocked, bot_access_wait_on

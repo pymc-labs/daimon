@@ -542,19 +542,11 @@ async def _decide_room_routine_read(
         current_proof, expires_at, current = await room_proof(db, now)
         if proof != current_proof:
             raise ReadRefused("changed", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
-        member = next(
-            (m for m in live.raw.members if m.id == current.created_by_user_id and not m.is_bot),
-            None,
-        )
-        if member is None:
+        owner = live_member_subject(live.snapshot.members, current.created_by_user_id)
+        member = next((m for m in live.raw.members if m.id == current.created_by_user_id), None)
+        if owner is None or member is None:
             raise ReadRefused("access", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
-        owner = build_subject(
-            is_admin=certified_platform_admin(member, raw=live.raw),
-            platform_user_id=member.id,
-            role_ids=tuple(member.role_ids),
-            verified_membership=True,
-            membership_fresh=True,
-        )
+        owner = replace(owner, is_admin=certified_platform_admin(member, raw=live.raw))
         if not authorize(
             policy, subject=owner, action=Action.ACT_FOR_CREATOR, surface=Surface.ROUTINE
         ) or not routine_agent_decision(
