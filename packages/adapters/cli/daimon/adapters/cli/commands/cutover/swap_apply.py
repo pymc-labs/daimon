@@ -88,13 +88,19 @@ def _moved(plan: AgentPlan) -> SavedAgent:
 async def _write(
     rt: CliRuntime, tenant: uuid.UUID, agent: SavedAgent, version: int, wanted: AgentSettings
 ) -> None:
+    # A reviewed swap and its saved copy contain only provider-hosted agents.
     # The provider refuses the update when the agent is no longer at `version`.
     await update_agent(
         rt.anthropic,
         agent.id,
         version=version,
-        payload=wanted.model_dump(),
+        payload={
+            "system": wanted.system,
+            "mcp_servers": wanted.mcp_servers,
+            "tools": wanted.tools,
+        },
         scope=resource_scope(tenant_id=str(tenant)),
+        records=None,
     )
 
 
@@ -244,8 +250,12 @@ async def run_restore(rt: CliRuntime, out: Out, path: Path) -> int:
     for agent in copy.agents:
         who = safe(f"{agent.name} ({agent.id})")
         try:
+            # Resolve saved agent IDs in the provider that the swap writes to.
             now = await retrieve_agent(
-                rt.anthropic, agent.id, scope=resource_scope(tenant_id=str(copy.tenant))
+                rt.anthropic,
+                agent.id,
+                scope=resource_scope(tenant_id=str(copy.tenant)),
+                records=None,
             )
             held = _settings(now)
             if held != agent.before:
