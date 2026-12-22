@@ -740,6 +740,38 @@ def is_direct_mention_admission(admission: Admission, *, thread_id: str) -> bool
     )
 
 
+def complete_opened_thread_admission(admission: Admission, *, thread_id: str) -> Admission | None:
+    """Give an admitted channel mention the public thread opened for its answer."""
+    grant, request = admission.grant, admission.request
+    if (
+        grant is None
+        or request is None
+        or admission.origin_thread_id is not None
+        or not thread_id
+        or thread_id == grant.channel_id
+    ):
+        return None
+    place = build_turn_place(
+        channel_id=grant.channel_id,
+        thread_id=thread_id,
+        category_id=request.category_id,
+        category_unresolved=request.category_unresolved,
+    )
+    completed = replace(
+        admission,
+        origin_thread_id=thread_id,
+        request=replace(request, thread_id=thread_id, public_thread=True),
+        grant=replace(
+            grant,
+            thread_id=thread_id,
+            public_thread=True,
+            turn_place=place,
+            run_place=replace(place, setup_thread=admission.config.thread_binding_kind == "setup"),
+        ),
+    )
+    return completed if is_direct_mention_admission(completed, thread_id=thread_id) else None
+
+
 async def counterpart_pin(
     deps: TurnDeps,
     admission: Admission,
