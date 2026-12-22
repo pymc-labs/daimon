@@ -19,9 +19,15 @@ from typing import Any, Literal, cast
 from urllib.parse import parse_qs
 
 import httpx
+import jwt
 import pytest
 from cryptography.fernet import MultiFernet
-from daimon.adapters.mcp.auth.verifier import CHAT_EXECUTION_CLAIM, TOKEN_JTI_CLAIM
+from daimon.adapters.mcp.auth import verifier as auth_verifier
+from daimon.adapters.mcp.auth.verifier import (
+    CHAT_EXECUTION_CLAIM,
+    TOKEN_JTI_CLAIM,
+    DaimonJWTVerifier,
+)
 from daimon.adapters.mcp.connector_relay import (
     CONNECTOR_ROUTE,
     FAILED_TEXT,
@@ -35,6 +41,7 @@ from daimon.adapters.mcp.connector_relay import (
     route_github,
 )
 from daimon.adapters.mcp.door_relay import SessionRequest
+from daimon.adapters.mcp.identity_relay import MAX_BODY_BYTES
 from daimon.core import host_calls
 from daimon.core.authz import Subject
 from daimon.core.config import (
@@ -92,6 +99,7 @@ from fastmcp.server.auth.auth import AccessToken, TokenVerifier
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
 from pydantic import HttpUrl, JsonValue, PostgresDsn, SecretStr
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse, Response
@@ -1143,6 +1151,109 @@ def _receiver(name: str = _KEY, **changes: Any) -> dict[str, Any]:
         "door": {"tools": [["read", "read"]]},
         **changes,
     }
+
+
+@pytest.fixture
+def discovery_app() -> Starlette:
+    sessions = async_sessionmaker()
+
+    async def unreachable(*args: object) -> Any:
+        pytest.fail("Discovery without verified authority reached a connector or receiver")
+
+    identity = McpIdentitySettings.model_validate({"servers": [_receiver()]})
+    settings = _settings().model_copy(update={"mcp_identity": identity})
+    relay = ConnectorRelay(
+        auth=DaimonJWTVerifier(secret=_SECRET.encode(), sessionmaker=sessions),
+        settings=settings,
+        sessionmaker=sessions,
+        public_url=_PUBLIC,
+        load_connectors=unreachable,
+        token_for=unreachable,
+        post_card=unreachable,
+        signed_door=unreachable,
+    )
+    return Starlette(
+        routes=[Route("/mcp" + CONNECTOR_ROUTE, relay.handle, methods=["GET", "POST"])]
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "verb", "method", "status"),
+    [
+        (_KEY, "POST", "tools/list", 200),
+        (_KEY, "POST", "initialize", 200),
+        (_KEY, "POST", "notifications/initialized", 202),
+        (_KEY, "POST", "tools/call", 500),
+        (_KEY, "POST", "oversize", 500),
+        (_KEY, "GET", "tools/list", 500),
+        (f"{_KEY}?other=1", "POST", "tools/list", 500),
+        ("%6eotes", "POST", "tools/list", 500),
+        ("ordinary", "POST", "tools/list", 500),
+    ],
+)
+@pytest.mark.parametrize("failure", ["database", "timeout"])
+async def test_receiver_discovery_during_verifier_failure(
+    discovery_app: Starlette,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    verb: str,
+    method: str,
+    status: int,
+    failure: str,
+) -> None:
+    async def unavailable(*args: object, **kwargs: object) -> None:
+        if failure == "database":
+            raise OperationalError(None, None, ConnectionError())
+        raise TimeoutError
+
+    monkeypatch.setattr(auth_verifier, "get_account_with_tenant", unavailable)
+    bearer = jwt.encode({"sub": _ID}, _SECRET, algorithm="HS256")
+    headers = {"Authorization": f"Bearer {bearer}"}
+    if method == "oversize":
+        headers["Content-Length"] = str(MAX_BODY_BYTES + 1)
+        method = "tools/list"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=discovery_app, raise_app_exceptions=False),
+        base_url="https://daimon.example.com",
+    ) as client:
+        response = await client.request(
+            verb,
+            f"/mcp/connectors/{path}",
+            headers=headers,
+            json={"jsonrpc": "2.0", "method": method}
+            | ({} if method.startswith("notifications/") else {"id": 9}),
+        )
+    assert response.status_code == status
+    if status == 200:
+        assert response.json()["id"] == 9
+        if method == "tools/list":
+            assert _result(response) == {"tools": []}
+        else:
+            assert _result(response)["capabilities"] == {"tools": {}}
+
+
+@pytest.mark.parametrize("bearer", [None, "invalid", "unknown-account"])
+async def test_receiver_discovery_keeps_rejected_credential_responses(
+    discovery_app: Starlette, monkeypatch: pytest.MonkeyPatch, bearer: str | None
+) -> None:
+    async def unknown_account(*args: object, **kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(auth_verifier, "get_account_with_tenant", unknown_account)
+    if bearer == "unknown-account":
+        bearer = jwt.encode({"sub": _ID}, _SECRET, algorithm="HS256")
+    headers = {} if bearer is None else {"Authorization": f"Bearer {bearer}"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=discovery_app), base_url="https://daimon.example.com"
+    ) as client:
+        body = {"jsonrpc": "2.0", "id": 9, "method": "tools/list"}
+        response = await client.post(f"/mcp/connectors/{_KEY}", headers=headers, json=body)
+        assert response.json() == {"jsonrpc": "2.0", "id": 9, "result": {"tools": []}}
+        response = await client.post("/mcp/connectors/ordinary", headers=headers, json=body)
+        assert (response.status_code, response.content) == (401, b"")
+        body["method"] = "tools/call"
+        response = await client.post(f"/mcp/connectors/{_KEY}", headers=headers, json=body)
+        assert (response.status_code, response.content) == (401, b"")
 
 
 def _signed_claims(rig: Rig, **changes: Any) -> dict[str, Any]:
