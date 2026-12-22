@@ -228,10 +228,12 @@ from daimon.core.stores.tenants import (
     set_provision_status,
 )
 from daimon.core.stores.thread_agent_bindings import get_binding, update_lifecycle
+from daimon.core.stores.thread_session_lineage import get_lineage
 from daimon.core.stores.thread_sessions import (
     clear_active_turn,
     clear_active_turn_if_message_id,
     get_live_thread_session,
+    get_thread_session_at,
     last_model_marks,
     list_live_thread_sessions,
     list_orphaned_turns,
@@ -307,7 +309,7 @@ from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Scope
 from mux.errors import ProviderError, ScopeViolation, UnsupportedCapability
 from mux.profiles import get_profile
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -378,6 +380,43 @@ _TURN_CARD_RECOVERY_CONCURRENCY = 4
 
 
 THREAD_OPENING_REACTION = "⌛"
+
+
+async def _signed_receiver_behind(session: AsyncSession, row: ThreadSessionRow) -> bool:
+    """Whether an interrupted turn's answer may hold data read through a signed receiver.
+
+    A restart lost the people that data was checked for, so such an answer isn't posted. The
+    receiver may be mounted on the turn's own session, on one whose work it carries, or on
+    the session the turn started in. History that shows no receiver, or can't be read,
+    leaves the answer recoverable.
+    """
+    original: ThreadSessionRow | None = None
+    started = row.active_turn_started_at
+    if row.account_id is not None and started is not None and started < row.created_at:
+        # A turn whose session died can go on in a session another turn opened, and nothing
+        # links the two rows (`_replace_dead_session_locked` in `daimon.core.turn.run`).
+        with contextlib.suppress(ValidationError):
+            original = await get_thread_session_at(
+                session,
+                tenant_id=row.tenant_id,
+                platform=row.platform,
+                thread_id=row.thread_id,
+                account_id=row.account_id,
+                at=started,
+            )
+    for start in (row, original):
+        if start is None:
+            continue
+        history = [start]
+        if start.predecessor_id is not None:
+            with contextlib.suppress(ValidationError):
+                history = await get_lineage(session, id=start.id)
+        for item in reversed(history):
+            if item.status == "retired" and item.id != row.id:
+                break  # An explicit fresh start carries nothing over.
+            if item.effective_config is not None and item.effective_config.door_mount is not None:
+                return True
+    return False
 
 
 async def _open_thread_with_notice(
@@ -2043,7 +2082,11 @@ class DaimonBot(commands.Bot):
                                 )
                                 await session.commit()
                                 return
-                            result = await completed_orphan_text(self.runtime.anthropic, locked)
+                            result = (
+                                None
+                                if await _signed_receiver_behind(session, locked)
+                                else await completed_orphan_text(self.runtime.anthropic, locked)
+                            )
                             transport = DiscordPostTransport(
                                 self, channel, name="Daimon", avatar_url=None, builtin=False
                             )

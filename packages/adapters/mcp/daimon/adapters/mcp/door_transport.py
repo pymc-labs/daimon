@@ -520,18 +520,25 @@ def project_door_reply(
     return public
 
 
+def canonical_door_path(request: Request, name: str) -> bool:
+    return _canonical_path(request, f"{RELAY_PATH}/{name}")
+
+
 def canonical_door_post(request: Request, name: str) -> bool:
     return canonical_post(request, f"{RELAY_PATH}/{name}")
 
 
 def canonical_post(request: Request, path: str) -> bool:
+    return request.method == "POST" and _canonical_path(request, path)
+
+
+def _canonical_path(request: Request, path: str) -> bool:
     # ASGI routing establishes the mount. A proxy may have terminated TLS or removed
     # a path prefix before handing off the request.
     root = request.scope.get("root_path", "").rstrip("/")
     actual = request.scope["path"]
     return (
-        request.method == "POST"
-        and actual in (path, root + path)
+        actual in (path, root + path)
         and request.scope.get("raw_path") == actual.encode("utf-8")
         and not request.scope.get("query_string")
     )
