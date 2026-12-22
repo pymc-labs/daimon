@@ -5509,7 +5509,11 @@ class DaimonBot(commands.Bot):
         # resume order can leave zero loops, and a tick while disconnected only retries
         # unknown marks (nothing is published or read until `connected`).
         self._admission_events.clear()
-        await self._audience_sync.disconnected([g for g in self.guilds if self._allows_guild(g.id)])
+        guilds = [guild for guild in self.guilds if self._allows_guild(guild.id)]
+        await asyncio.gather(
+            *(self._invalidate_admission(guild.id) for guild in guilds),
+            self._audience_sync.disconnected(guilds),
+        )
 
     async def on_resumed(self) -> None:
         # A resume fires no on_ready, so the renewal starts here too if it is not running,
@@ -5522,7 +5526,11 @@ class DaimonBot(commands.Bot):
     async def on_guild_available(self, guild: discord.Guild) -> None:
         # After an outage the server's members must load again before its facts are
         # published. At startup on_ready's full reload covers every server.
-        if self.is_ready() and self.intents.members and self._allows_guild(guild.id):
+        if not self._allows_guild(guild.id):
+            return
+        self._admission_events.forget(guild.id)
+        await self._invalidate_admission(guild.id)
+        if self.is_ready() and self.intents.members:
             self._spawn(self._member_sync.reload_all([guild]))
 
     def _audience_event(self, event: str, guild_id: int, data: Mapping[str, Any]) -> None:
@@ -5532,16 +5540,24 @@ class DaimonBot(commands.Bot):
             self._spawn(self._invalidate_admission(guild_id))
         self._audience_sync.gateway_event(event, guild_id, data, self.get_guild(guild_id))
 
-    async def _invalidate_admission(self, guild_id: int) -> None:
+    async def _invalidate_admission(
+        self, guild_id: int, *, pause: Callable[[float], Awaitable[None]] = asyncio.sleep
+    ) -> None:
         tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(guild_id))
-        try:
-            await mark_material_change(self.runtime.sessionmaker, tenant_id)
-        except Exception as error:
-            log.warning(
-                "discord.admission.invalidation_failed",
-                guild_id=guild_id,
-                err_type=type(error).__name__,
-            )
+        delays = (0.05, 0.15)
+        for attempt in range(len(delays) + 1):
+            try:
+                await mark_material_change(self.runtime.sessionmaker, tenant_id)
+                return
+            except Exception as error:
+                if attempt == len(delays):
+                    log.warning(
+                        "discord.admission.invalidation_failed",
+                        guild_id=guild_id,
+                        err_type=type(error).__name__,
+                    )
+                    return
+            await pause(delays[attempt])
 
     def _start_audience_renewal(self) -> None:
         if self._audience_renewal is not None and not self._audience_renewal.done():
@@ -5579,7 +5595,10 @@ class DaimonBot(commands.Bot):
         self.membership_resolver.invalidate_guild(str(guild.id))
         if self._allows_guild(guild.id):
             # Its cache is stale until the server's members load again.
-            await self._audience_sync.mark_unknown(guild)
+            self._admission_events.forget(guild.id)
+            await asyncio.gather(
+                self._invalidate_admission(guild.id), self._audience_sync.mark_unknown(guild)
+            )
 
     async def on_member_update(self, before: discord.Member, after: discord.Member) -> None:
         tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(after.guild.id))

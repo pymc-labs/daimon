@@ -2434,6 +2434,7 @@ async def test_a_built_bot_watches_the_raw_gateway_events() -> None:
         settings=mock_settings(), anthropic=AsyncMock(), sessionmaker=MagicMock()
     )
     bot = _bot_class()(runtime=runtime, intents=discord.Intents.default())
+    bot._invalidate_admission = AsyncMock()
     bot._audience_sync = recorder = _Recorder()
     bot._allows_guild = MagicMock(return_value=True)
     data = {"guild_id": str(fake.GUILD), "role_id": "60"}
@@ -3086,3 +3087,14 @@ async def test_settle_yields_to_a_finished_reconciles_removal(
     while not task.done():
         await asyncio.sleep(0)
     await audience.settle()
+
+
+async def test_admission_invalidation_retries_a_failed_write(monkeypatch):
+    from daimon.adapters.discord import bot as bot_module
+
+    invalidate = AsyncMock(side_effect=[RuntimeError("busy"), RuntimeError("busy"), None])
+    pause = AsyncMock()
+    monkeypatch.setattr(bot_module, "mark_material_change", invalidate)
+    await bot_module.DaimonBot._invalidate_admission(_bot(), 1, pause=pause)
+    assert invalidate.await_count == 3
+    assert pause.await_count == 2

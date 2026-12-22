@@ -27,6 +27,11 @@ class AdmissionEvents:
         """Forget member state when the gateway may have missed events."""
         self._members.clear()
 
+    def forget(self, guild_id: int) -> None:
+        """Forget member state for one server that lost gateway coverage."""
+        for key in [key for key in self._members if key[0] == guild_id]:
+            del self._members[key]
+
     def is_material(self, event: str, guild_id: int, data: Mapping[str, object]) -> bool:
         if event not in _MEMBER_EVENTS:
             return event in AUDIENCE_EVENTS

@@ -43,3 +43,13 @@ def test_malformed_member_update_is_material_and_forgets_prior_state(change):
     assert events.is_material(_ADD, 1, payload)
     assert events.is_material(_UPDATE, 1, payload | change)
     assert events.is_material(_UPDATE, 1, payload)
+
+
+def test_forget_evacuates_only_the_unavailable_guild():
+    events = AdmissionEvents()
+    payload = {"user": {"id": "42"}, "roles": []}
+    assert events.is_material(_ADD, 1, payload)
+    assert events.is_material(_ADD, 2, payload)
+    events.forget(1)
+    assert events.is_material(_UPDATE, 1, payload)
+    assert not events.is_material(_UPDATE, 2, payload)
