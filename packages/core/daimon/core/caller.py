@@ -494,6 +494,22 @@ async def routine_run(
     return row
 
 
+def is_dm_routine_turn(origin: TurnOriginRow, *, now: datetime) -> bool:
+    """Whether an origin has the shape and reach of a running owner's DM fire."""
+    return (
+        origin.helper_of is None
+        and origin.human_invocation is False
+        and not origin.attended
+        and origin.own_dm_reach
+        and origin.platform == "discord"
+        and origin.thread_id.startswith(DM_SCOPE_PREFIX)
+        and origin.parent_channel_id == origin.thread_id
+        and origin.platform_channel_id is None
+        and origin.platform_message_id is None
+        and origin.expires_at > now
+    )
+
+
 async def dm_routine_run(
     sessionmaker: async_sessionmaker[AsyncSession],
     binding: RelayBinding,
@@ -520,16 +536,7 @@ async def dm_routine_run(
         or binding.routine_id is None
         or binding.destination != DM_ROUTINE_DESTINATION
         or binding.owner != person
-        or origin.helper_of is not None
-        or origin.human_invocation is not False
-        or origin.attended
-        or not origin.own_dm_reach
-        or origin.platform != "discord"
-        or not origin.thread_id.startswith(DM_SCOPE_PREFIX)
-        or origin.parent_channel_id != origin.thread_id
-        or origin.platform_channel_id is not None
-        or origin.platform_message_id is not None
-        or origin.expires_at <= now
+        or not is_dm_routine_turn(origin, now=now)
     ):
         return None
     async with sessionmaker() as session:
