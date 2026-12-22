@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import TypeGuard, cast
 from uuid import UUID
@@ -985,6 +985,7 @@ def installed_door_pairs(
     *,
     servers: Sequence[BetaManagedAgentsMCPServerURLDefinition],
     tools: Sequence[MaTool],
+    on_name_conflict: Callable[[str], None] | None = None,
 ) -> tuple[tuple[BetaManagedAgentsMCPServerURLDefinition, BetaManagedAgentsMCPToolset], ...]:
     """The receivers a session keeps when its ordinary `servers` and `tools` are replaced.
 
@@ -1028,7 +1029,7 @@ def installed_door_pairs(
             servers=servers,
             tools=tools,
             connections=DoorConnections(frozenset(), frozenset()),
-            warn=bool(snapshot.declared_receivers),
+            on_name_conflict=on_name_conflict,
         ):
             kept.append(door_pair(choice))
     if dropped := sorted(slots.keys() - {server.name for server, _ in kept}):

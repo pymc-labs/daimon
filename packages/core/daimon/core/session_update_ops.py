@@ -25,6 +25,7 @@ import datetime as dt
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import TypedDict, cast
 
 import structlog
@@ -397,6 +398,7 @@ async def apply_update_ops(
                 pairs = ()
                 if recorded.receiver_bindings and settings is not None:
                     from daimon.core.door_comparison import installed_door_pairs
+                    from daimon.core.door_selection import report_receiver_name_conflict
 
                     pairs = installed_door_pairs(
                         settings,
@@ -405,6 +407,9 @@ async def apply_update_ops(
                         await retrieve_session_record(anthropic, session_id, scope=scope),
                         servers=servers,
                         tools=tools,
+                        on_name_conflict=partial(
+                            report_receiver_name_conflict, sessionmaker, tenant_id, agent.id
+                        ),
                     )
                 try:
                     await update_session_record(

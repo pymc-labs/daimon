@@ -14,11 +14,13 @@ import httpx
 import pytest
 from aiohttp import web
 from daimon.adapters.mcp.server import create_mcp_app
+from daimon.core._models import OpsEvent
 from daimon.core.authz import AgentRef, Place, Subject, Surface
 from daimon.core.config import McpIdentitySettings
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.mcp_identity import encode_seed, generate_signing_key
+from daimon.core.ops_events import drain_ops_events
 from daimon.core.scope import ResolvedConfig
 from daimon.core.session_snapshot import hash_mcp_servers, hash_tools
 from daimon.core.stores import audience_facts, discord_raw_facts
@@ -47,6 +49,7 @@ from daimon.testing.turn_fakes import RecordingLifecycle
 from daimon_door import Door, MemorySpentIds
 from mux.testing.drivers.anthropic.ma import NotHandled
 from pydantic import SecretStr
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -820,7 +823,17 @@ async def test_an_agents_connector_shadows_the_receiver(world, existing):
         result = await world.bind(replace(admission, agent=agent))
     assert not result.snapshot.declared_receivers
     assert result.snapshot.has_declared_receiver is existing
-    assert relay._events(logs, "session.receiver_name_conflict")
+    (warning,) = relay._events(logs, "connector.receiver_name_conflict")
+    assert warning["log_level"] == "warning"
+    await drain_ops_events()
+    async with world.sessions() as db:
+        event = await db.scalar(
+            select(OpsEvent).where(
+                OpsEvent.tenant_id == world.room.tenant_id,
+                OpsEvent.code == "connector.receiver_name_conflict",
+            )
+        )
+    assert event is not None and event.subject_key == "tools" and event.severity == "warning"
     body = world.transport.updates[-1] if existing else world.creates[-1]
     if isinstance(body["agent"], dict):
         servers = body["agent"].get("mcp_servers", [])

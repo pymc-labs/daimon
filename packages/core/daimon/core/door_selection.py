@@ -8,7 +8,6 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final, TypeGuard, cast
 
-import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import (
     BetaManagedAgentsAgent,
@@ -31,6 +30,7 @@ from daimon.core.mcp_identity import identity_relay_urls, session_kind_for_threa
 from daimon.core.mcp_server_url import same_receiver_endpoint
 from daimon.core.mcp_vault import lock_agent_vault
 from daimon.core.mux_compat import list_credentials, retrieve_agent
+from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.place_decision import (
     Operation,
     Placed,
@@ -53,7 +53,6 @@ _SERVER: TypeAdapter[BetaManagedAgentsMCPServerURLDefinition] = TypeAdapter(
     BetaManagedAgentsMCPServerURLDefinition
 )
 _TOOL: TypeAdapter[MaTool] = TypeAdapter(MaTool)
-log = structlog.get_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,7 +299,7 @@ def door_conflicts(
     connections: DoorConnections,
     hidden: frozenset[str] = frozenset(),
     vault_urls: Collection[str] = (),
-    warn: bool = False,
+    on_name_conflict: Callable[[str], None] | None = None,
 ) -> bool:
     try:
         saved_servers, saved_tools = agent_arrays(saved)
@@ -317,16 +316,25 @@ def door_conflicts(
         if isinstance(tool, BetaManagedAgentsMCPToolset)
     )
     if registration.name in names:
-        if warn:
-            log.warning(
-                "session.receiver_name_conflict", server=registration.name, agent_id=saved.id
-            )
+        if on_name_conflict is not None:
+            on_name_conflict(registration.name)
         return True
     urls = connections.urls.union(vault_urls, (server.url for server in ordinary_servers))
     return any(
         same_receiver_endpoint(address, url) is not False
         for address in (registration.local_url, registration.upstream_url)
         for url in urls
+    )
+
+
+def report_receiver_name_conflict(
+    sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, agent_id: str, name: str
+) -> None:
+    report_ops_event(
+        sessions,
+        OpsEvent(
+            "connector.receiver_name_conflict", tenant_id, agent_id=agent_id, subject_key=name
+        ),
     )
 
 
@@ -695,6 +703,7 @@ async def select_door_mount(
     hidden: frozenset[str],
     vault_ids: tuple[str, ...],
     use_session_credential: bool = False,
+    on_name_conflict: Callable[[str], None] | None = None,
 ) -> tuple[DoorChoice, ...]:
     """Verify placed operations while the caller holds the agent writer transaction."""
     if not choices or not request.candidates:
@@ -833,6 +842,6 @@ async def select_door_mount(
             connections=connections,
             hidden=hidden,
             vault_urls=vault_urls,
-            warn=use_session_credential,
+            on_name_conflict=on_name_conflict,
         )
     )

@@ -7,6 +7,7 @@ import datetime as dt
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, TypeGuard, cast
 
 import structlog
@@ -40,7 +41,7 @@ from daimon.core.mcp_vault import (
     read_door_vault,
     refresh_agent_mcp_vault,
 )
-from daimon.core.session_exit import ReleaseFailed, check_forward, check_release
+from daimon.core.session_exit import ReleaseFailed, check_forward, check_release, ordinary_factory
 from daimon.core.session_snapshot import (
     DeclaredReceiver,
     DoorMount,
@@ -188,9 +189,16 @@ async def install_session_doors(
     clock: Callable[[], dt.datetime],
     use_session_credential: bool = False,
 ) -> DoorInstallation | None:
-    from daimon.core.door_selection import placed_doors, select_door_mount
+    from daimon.core.door_selection import (
+        placed_doors,
+        report_receiver_name_conflict,
+        select_door_mount,
+    )
 
     check_forward(sessions)
+    on_name_conflict = partial(
+        report_receiver_name_conflict, ordinary_factory(sessions), tenant_id, agent.id
+    )
     issued: list[IssuedDoorToken] = []
     batch: tuple[RelayBinding, dt.datetime, str] | None = None
     try:
@@ -211,6 +219,7 @@ async def install_session_doors(
                 hidden=hidden,
                 vault_ids=ordinary_vault_ids,
                 use_session_credential=use_session_credential,
+                on_name_conflict=on_name_conflict,
             )
             if selected and not use_session_credential:
                 grant = management_grant if management_grant is not None else str(uuid.uuid4())
@@ -369,6 +378,7 @@ async def install_session_doors(
                 tools=tools,
                 hidden=hidden,
                 vault_ids=ordinary_vault_ids,
+                on_name_conflict=on_name_conflict,
             )
             if checked != selected:
                 raise ValueError
