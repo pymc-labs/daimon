@@ -487,7 +487,6 @@ class DiscordTurnLifecycle(OutputGate):
         adopt_pending_progress: DiscordTurnLifecycle | None = None,
         delete: DeleteFn | None = None,
         unprompted: bool = False,
-        defer_initial: bool = False,
         on_first_post: Callable[[discord.Message], Awaitable[None]] | None = None,
         on_replacement: Callable[[discord.Message], Awaitable[None]] | None = None,
         request_id: Callable[[], str] = bound_request_id,
@@ -543,7 +542,6 @@ class DiscordTurnLifecycle(OutputGate):
         # cancelled." left behind, and every message it does post suppresses
         # the push notification.
         self._unprompted = unprompted
-        self._defer_initial = defer_initial
         self._agent_name = agent_name
         self._fallback_active = fallback_active
         self._name_prefix_sent = False
@@ -722,10 +720,10 @@ class DiscordTurnLifecycle(OutputGate):
         before any render tick exists), so this is the one place that
         deliberately flushes directly instead of waiting on `on_render`.
 
-        Unprompted and deferred turns let the render path post their first
+        An unprompted turn posts nothing here: the render path posts the
         card once the turn has content or tool activity.
         """
-        if self._unprompted or self._defer_initial:
+        if self._unprompted:
             return
         await self._mark_model()
         await self._maybe_flush()
@@ -1946,11 +1944,7 @@ class DiscordTurnLifecycle(OutputGate):
                 # Refused for the turn: it ends through its own path; no render asks again.
                 self._output_refused = True
             raise
-        if (
-            (self._unprompted or self._defer_initial)
-            and self._message_ref is None
-            and not _has_visible_output(state)
-        ):
+        if self._unprompted and self._message_ref is None and not _has_visible_output(state):
             return  # nothing to show yet, and nobody asked: stay invisible
         if self._clock() < self._progress_resumes_at:
             return  # a progress update was skipped just now: the next waits a debounce

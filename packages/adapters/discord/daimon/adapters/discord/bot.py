@@ -5139,42 +5139,9 @@ class DaimonBot(commands.Bot):
             if live_role is not role or set(member_role_ids(member)) != set(_role_ids):
                 raise AdmissionDenied(reason="invoker_not_allowed")
 
-        # A wake refused before its send is tried again without a visible card.
-        # Once the agent produces activity, the first post owns the usual marker.
-        session_account_id = admission.account_id
-        defer_initial = self.runtime.turn_deps.membership_resolver is not None
-        deferred_markers: dict[uuid.UUID, str] = {}
-        record_deferred_post: Callable[[discord.Message], Awaitable[None]] | None = None
-
         def _make_lifecycle(
             turn_id: uuid.UUID, on_first_post: Callable[[discord.Message], Awaitable[None]]
         ) -> DiscordTurnLifecycle:
-            nonlocal record_deferred_post
-
-            async def _record_deferred_post(message: discord.Message) -> None:
-                await on_first_post(message)
-                async with self.runtime.sessionmaker.begin() as session:
-                    current = await get_live_thread_session(
-                        session,
-                        tenant_id=tenant_id,
-                        platform="discord",
-                        thread_id=row.thread_id,
-                        account_id=session_account_id,
-                    )
-                    if current is None:
-                        return
-                    await mark_turn_active(
-                        session,
-                        id=current.id,
-                        active_turn_message_id=str(message.id),
-                        now=datetime.now(UTC),
-                        owner_key=self.runtime.owner_key,
-                        deadline=turn_deadline_at,
-                    )
-                    deferred_markers[current.id] = str(message.id)
-
-            if defer_initial:
-                record_deferred_post = _record_deferred_post
             lifecycle = DiscordTurnLifecycle(
                 sessionmaker=self.runtime.sessionmaker,
                 alert_webhook_url=self.runtime.settings.ops.alert_webhook_url,
@@ -5205,8 +5172,7 @@ class DaimonBot(commands.Bot):
                     turn_id=turn_id,
                 ),
                 unprompted=False,
-                defer_initial=defer_initial,
-                on_first_post=record_deferred_post or on_first_post,
+                on_first_post=on_first_post,
                 on_replacement=lambda msg: recorder.message(
                     thread, msg, turn_card_intent_id=turn_id
                 ),
@@ -5281,6 +5247,7 @@ class DaimonBot(commands.Bot):
         )
         prepared_origin = None
 
+        session_account_id = admission.account_id
         prepared = await bind_session(
             self.runtime.turn_deps,
             admission,
@@ -5370,7 +5337,6 @@ class DaimonBot(commands.Bot):
             self._typed_stops.watch(
                 thread.id, requester_id=int(row.requester_external_user_id), cancel=cancel_event
             )
-            adopted_card = lifecycle.release_message_ref()
             new_lifecycle = DiscordTurnLifecycle(
                 sessionmaker=self.runtime.sessionmaker,
                 alert_webhook_url=self.runtime.settings.ops.alert_webhook_url,
@@ -5402,11 +5368,9 @@ class DaimonBot(commands.Bot):
                     cancel=cancel_event,
                     turn_id=turn_card_intent.id,
                 ),
-                adopt_message_ref=adopted_card,
+                adopt_message_ref=lifecycle.release_message_ref(),
                 adopt_pending_progress=lifecycle,
                 unprompted=False,
-                defer_initial=defer_initial,
-                on_first_post=record_deferred_post if adopted_card is None else None,
                 on_replacement=lambda msg: recorder.message(
                     thread, msg, turn_card_intent_id=turn_card_intent.id
                 ),
@@ -5502,8 +5466,7 @@ class DaimonBot(commands.Bot):
             await release_turn_markers(
                 self.runtime.sessionmaker,
                 self.runtime.turn_deps.running_turns,
-                {i: None for i in (prepared.mapping_id, outcome and outcome.mapping_id) if i}
-                | deferred_markers,
+                {i: None for i in (prepared.mapping_id, outcome and outcome.mapping_id) if i},
             )
             if outcome is not None and not lifecycle_holder[0].card_discard_failed:
                 await retire_terminal_turn_card(
