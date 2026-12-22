@@ -891,6 +891,19 @@ def require_current_permission(
     evidence: SignedEvidence,
     saved: BetaManagedAgentsAgent,
 ) -> None:
+    if not saved_agent_matches(
+        saved,
+        tenant_id=origin.tenant_id,
+        ma_agent_id=origin.responder_ma_agent_id,
+        agent_name=origin.responder_name,
+    ):
+        raise AdmissionDenied(reason="invoker_not_allowed")
+    require_room_reader(
+        origin, evidence, build_agent_ref(saved.name, saved.metadata, origin.responder_name)
+    )
+
+
+def require_room_reader(origin: TurnOriginRow, evidence: SignedEvidence, agent: AgentRef) -> None:
     if (
         not isinstance(cast("object", evidence), SignedEvidence)
         or origin.platform != "discord"
@@ -903,12 +916,7 @@ def require_current_permission(
     ):
         raise AdmissionDenied(reason="invoker_not_allowed")
     viewers = [viewer for viewer in evidence.viewers if viewer.discord_id == evidence.asker_id]
-    if len(viewers) != 1 or not saved_agent_matches(
-        saved,
-        tenant_id=origin.tenant_id,
-        ma_agent_id=origin.responder_ma_agent_id,
-        agent_name=origin.responder_name,
-    ):
+    if len(viewers) != 1:
         raise AdmissionDenied(reason="invoker_not_allowed")
     (viewer,) = viewers
     policy = with_public_thread_room(
@@ -931,7 +939,6 @@ def require_current_permission(
         thread_id=evidence.thread_id,
         category_id=evidence.category_id,
     )
-    agent = build_agent_ref(saved.name, saved.metadata, origin.responder_name)
     require_public_discord_permission(policy, subject=subject, agent=agent, place=place)
 
 
@@ -1105,6 +1112,18 @@ def seals_match(
         return False
 
 
+def room_is_narrow(evidence: SignedEvidence) -> bool:
+    policy = with_public_thread_room(
+        evidence.policy, channel_id=evidence.parent_id, thread_id=evidence.thread_id
+    )
+    rule = policy.automatic_channel_rules.get(evidence.parent_id)
+    return (
+        evidence.room_claim == "narrow"
+        or (rule is not None and rule.readers == "inside")
+        or (rule is None and (policy.automatic_unknown_narrow or policy.automatic_facts_missing))
+    )
+
+
 def memory_access_permitted(
     origin: TurnOriginRow,
     snapshot: SessionSnapshot,
@@ -1123,15 +1142,11 @@ def memory_access_permitted(
         thread_id=evidence.thread_id,
         category_id=evidence.category_id,
     )
-    rule = policy.automatic_channel_rules.get(evidence.parent_id)
-    narrow = (
-        evidence.room_claim == "narrow"
-        or (rule is not None and rule.readers == "inside")
-        or (rule is None and (policy.automatic_unknown_narrow or policy.automatic_facts_missing))
-    )
     required = (
         origin.memory_read_only
-        or place_memory_read_only(policy, agent, place, bool(seals), narrow, False)
+        or place_memory_read_only(
+            policy, agent, place, bool(seals), room_is_narrow(evidence), False
+        )
         or inherited_memory_read_only(policy, agent, place, evidence.thread_id, seals)
     )
 

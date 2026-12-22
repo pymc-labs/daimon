@@ -25,6 +25,8 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.x509.oid import NameOID
 from daimon.adapters.mcp import door_relay, door_transport
+from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
+from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE, ConnectorRelay
 from daimon.core.config import DoorServer, Settings
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.ma_identity import derive_agent_uuid
@@ -33,18 +35,25 @@ from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.mcp_auth import (
     DoorAuthority,
     SessionCredential,
+    bind_execution_session,
+    mint_agent_mcp_token,
     mint_chat_mcp_token,
     mint_door_mcp_token,
 )
 from daimon.core.mcp_identity import IdentitySigner, RelayBinding, generate_signing_key
 from daimon.core.mcp_rpc import MAX_RESPONSE_BYTES
+from daimon.core.mux_backend import resource_scope
 from daimon.core.stores import UnflushedReadState, mux_state
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
+from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.turn_hold import TurnHold
+from daimon.core.turn_origin import current_execution_origin_id
 from daimon.testing.db import statements
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon_door import Door, MemorySpentIds
+from mux.profiles.gemini import INLINE_REUSE
+from mux.profiles.openai import PERSISTENT_WORKSPACE
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
 from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
 from mux.testing.isolated_sdk import build_async_anthropic
@@ -1573,6 +1582,287 @@ async def test_installed_write_is_never_signed(signed_call, read_setup, wire):
     response = await signed_call.request(CALL)
     assert (response.status_code, response.content) == (200, RESULT)
     assert len(wire.calls) == 1, "the read beside it still works"
+
+
+@pytest.mark.parametrize("profile", [PERSISTENT_WORKSPACE, INLINE_REUSE])
+@pytest.mark.parametrize("read_setup", [True], indirect=True)
+@pytest.mark.parametrize(
+    "case",
+    [
+        "room",
+        "private",
+        "stopped",
+        "shared",
+        "held",
+        "sealed",
+        "routine",
+        "source-unavailable",
+        "own-url",
+        "withdrawn-room",
+        "withdrawn-private",
+        "parallel",
+    ],
+)
+async def test_hosted_company_reads_through_the_connector_relay(
+    signed_call, read_setup, wire, profile, case
+):
+    from daimon.core.caller_proof import REFUSE_NO_ELIGIBLE_SPACE
+    from daimon.core.stores.direct_messages import DirectMessageRow, start_conversation
+    from daimon.core.stores.domain import Role
+    from daimon.core.stores.turn_origins import create_origin, revoke_origin_read_stamp
+    from mux.contracts.ids import ThreadRef
+    from mux.contracts.resources import ProviderBinding
+    from mux.state.lease import Slot
+
+    setup = read_setup
+    slot, origin, lease = setup.lease.slot, setup.origin, setup.lease
+    settings = signed_call.settings.model_copy(update={"features": {"mcp_connector_relay": "on"}})
+    agent_id = setup.issued.facts.authority.agent_id
+    now = datetime.now(UTC)
+    private = case in ("private", "withdrawn-private")
+    async with setup.sessions.begin() as db:
+        if private:
+            dm = f"dm:{uuid4()}"
+            slot = Slot(
+                thread=ThreadRef(channel=slot.thread.channel, thread_id=dm),
+                account_id=slot.account_id,
+            )
+            lease = await mux_state.acquire_lease(
+                db,
+                slot,
+                holder="private-worker",
+                turn_id="private-turn",
+                clock=setup.clock.read,
+                ttl=timedelta(seconds=90),
+            )
+            origin = await create_origin(
+                db,
+                tenant_id=origin.tenant_id,
+                account_id=origin.account_id,
+                platform="discord",
+                parent_channel_id="510",
+                thread_id=dm,
+                responder_ma_agent_id=AGENT,
+                responder_name="reader",
+                configuration_target_ma_agent_id=None,
+                configuration_target_name=None,
+                role=Role.USER,
+                now=_at(1),
+                expires_at=_at(90),
+                sender_foreign=False,
+                shared_channel=False,
+                own_dm_reach=True,
+                platform_channel_id="510",
+                platform_message_id="511",
+            )
+            await start_conversation(
+                db,
+                conversation=DirectMessageRow(
+                    platform="discord",
+                    route_key="510",
+                    external_user_id=ASKER,
+                    tenant_id=origin.tenant_id,
+                    account_id=origin.account_id,
+                    workspace_id=setup.room.raw.guild_id,
+                    channel_id="510",
+                    scope_id=dm,
+                    source_url="https://discord.example",
+                    context="",
+                    memory_read_only=False,
+                    history=[],
+                    recent_message_ids=["511"],
+                    claimed_at=_at(1),
+                ),
+            )
+        old = await mux_state.read_execution_binding(db, slot, lock=False)
+        generation = 0 if isinstance(old, str) else old.generation
+        await mux_state.put_binding(
+            db,
+            ProviderBinding(
+                id="hosted-private" if isinstance(old, str) else old.id,
+                generation=generation + 1,
+                thread=slot.thread,
+                provider=profile.provider,
+                profile=profile.profile_id,
+                legacy_account_id=slot.account_id,
+                config_revision=1,
+                native_refs={"session": "hosted", "agent": "hosted-agent"},
+            ),
+            expected_generation=generation,
+        )
+        routine = case == "routine"
+        stamp = await bind_origin_session(
+            db,
+            origin_id=origin.id,
+            chat_session_id=str(origin.id),
+            human_invocation=not routine,
+            attended=not routine,
+            lease=lease,
+            direct_mention_message_id=None if private else origin.platform_message_id,
+            direct_mention_user_id=None if private else ASKER,
+            mention_check=lambda: True,
+            private_user_id=ASKER if private else None,
+        )
+        if not routine:
+            assert stamp == (str(origin.id), lease.holder, lease.fence)
+        if case.startswith("withdrawn"):
+            assert stamp is not None
+            await revoke_origin_read_stamp(
+                db, origin_id=origin.id, expected_binding=stamp, hosted=True
+            )
+        token = await mint_agent_mcp_token(
+            db,
+            account_id=origin.account_id,
+            tenant_id=origin.tenant_id,
+            agent_id=agent_id,
+            label="offline provider turn",
+            secret=SECRET.encode(),
+            now=now,
+            ttl_days=0.005,
+            chat_execution=True,
+            surface="provider_turn",
+            hold=TurnHold("discord", GENERAL, False) if case == "held" else None,
+            seal_ids=(GENERAL,) if case == "sealed" else (),
+        )
+    scope = resource_scope(
+        tenant_id=slot.tenant_id, account_id=slot.account_id, authorization_id="admitted-turn"
+    )
+    with current_execution_origin_id.set(origin.id):
+        token = await bind_execution_session(
+            setup.sessions,
+            token=token,
+            secret=SECRET.encode(),
+            scope=scope,
+            agent_id=agent_id,
+            now=_at(3),
+            requester_account_id=origin.account_id if case == "shared" else None,
+        )
+
+    async def connectors(_turn, _origin):
+        return {}
+
+    loads = 0
+
+    async def load_agent(_turn, _origin):
+        from anthropic.types.beta import BetaManagedAgentsAgent
+
+        nonlocal loads
+        loads += 1
+        if case == "source-unavailable":
+            return None
+        saved = setup.saved
+        if case == "own-url":
+            own_url = (
+                f"{str(settings.mcp.public_url).rstrip('/')}/connectors/tools"
+                if profile == INLINE_REUSE
+                else wire.url
+            )
+            saved = saved | {"mcp_servers": [{"type": "url", "name": "own", "url": own_url}]}
+        return {}, BetaManagedAgentsAgent.model_validate(saved)
+
+    async def unexpected(*_args):
+        pytest.fail("the agent's own connector path must not run a signed read")
+
+    async def stop_after_send(_request):
+        async with setup.sessions.begin() as db:
+            await mux_state.begin_operation(
+                db,
+                scope,
+                key=f"{lease.turn_id}:cancel:0",
+                request_digest="cancel",
+                operation_id="stop",
+                now=_at(3),
+                slot=slot,
+            )
+        return _json_reply(RESULT)
+
+    async def parallel_tool(_request):
+        await setup.change_origin(reach_read=True, serves_helpers=True)
+        return _json_reply(RESULT)
+
+    verifier = DaimonJWTVerifier(secret=SECRET.encode(), sessionmaker=setup.sessions)
+    relay = ConnectorRelay(
+        auth=verifier,
+        settings=settings,
+        sessionmaker=setup.sessions,
+        public_url=str(settings.mcp.public_url),
+        load_connectors=connectors,
+        load_hosted_agent=load_agent,
+        token_for=unexpected,
+        post_card=unexpected,
+        clock=lambda: _at(3),
+        signed_door=door_relay.build_door_handler(
+            settings=settings,
+            discord=signed_call.discord,
+            signer=signed_call.signer,
+            client=signed_call.provider,
+            resolver=signed_call.resolver,
+            sessions=setup.sessions,
+        ),
+    )
+    app = Starlette(routes=[Route("/mcp" + CONNECTOR_ROUTE, relay.handle, methods=["POST"])])
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://app.example"
+    ) as client:
+
+        async def send(body):
+            response = await client.post(
+                "/mcp" + CONNECTOR_ROUTE.format(server_key="tools"),
+                json=body,
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert response.status_code == 200
+            return response.json()["result"]
+
+        eligible = case in ("room", "private", "stopped", "parallel")
+        if eligible:
+            wire.replies.extend(
+                (
+                    _json_reply(
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": 9,
+                                "result": {
+                                    "tools": [
+                                        {"name": name, "inputSchema": {"type": "object"}}
+                                        for name in ("read", "google_mail_draft", "revise")
+                                    ]
+                                },
+                            }
+                        )
+                    ),
+                    stop_after_send
+                    if case == "stopped"
+                    else parallel_tool
+                    if case == "parallel"
+                    else _json_reply(RESULT),
+                )
+            )
+        listed = await send(LIST)
+        assert [tool["name"] for tool in listed["tools"]] == (["read"] if eligible else [])
+        refusal = (
+            "I couldn’t use this data server. Please try again."
+            if case in ("stopped", "source-unavailable") or case.startswith("withdrawn")
+            else REFUSE_NO_ELIGIBLE_SPACE
+        )
+        for tool in ("google_mail_draft", "revise"):
+            refused = await send(CALL | {"params": {"name": tool, "arguments": {}}})
+            assert refused["isError"]
+            expected = REFUSE_NO_ELIGIBLE_SPACE if case == "stopped" else refusal
+            assert refused["content"][0]["text"] == expected
+        result = await send(CALL)
+        if case in ("room", "private", "parallel"):
+            assert result == json.loads(RESULT)["result"]
+        else:
+            assert result["isError"] is True
+            assert result["content"][0]["text"] == refusal
+        if case == "stopped":
+            assert await verifier.verify_token(token) is not None
+    if case == "source-unavailable":
+        assert loads == 4, "a failed source read is never cached"
+    assert len(wire.calls) == (2 if eligible else 0)
+    assert not setup.script.requests
 
 
 @pytest.mark.parametrize("lost_ack", [False, True])

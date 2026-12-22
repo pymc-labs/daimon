@@ -4555,7 +4555,7 @@ async def test_prepared_runtime_without_session_reads_refuses_before_the_message
         "no-grant",
     ],
 )
-def test_direct_mention_admission_requires_a_personal_human_managed_agents_turn(case: str) -> None:
+def test_direct_mention_admission_requires_a_personal_human_turn(case: str) -> None:
     from daimon.core.turn.admission import is_direct_mention_admission
     from daimon.core.turn_hold import TurnHold
     from mux.contracts.config import ConfigRevision
@@ -4632,7 +4632,7 @@ def test_direct_mention_admission_requires_a_personal_human_managed_agents_turn(
         case "no-grant":
             admission = dataclasses.replace(admission, grant=None)
     assert is_direct_mention_admission(admission, thread_id="thread-1") is (
-        case in ("personal", "managed-profile", "non-client-hold", "handoff")
+        case in ("personal", "managed-profile", "native-profile", "non-client-hold", "handoff")
     )
 
 

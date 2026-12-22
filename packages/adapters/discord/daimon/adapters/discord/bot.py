@@ -6674,23 +6674,31 @@ class DaimonBot(commands.Bot):
                 and typed_mention(bot_user)
             )
 
-        receiver_settings = self.runtime.turn_deps.settings
-        if (
-            is_opening_mention(thread, self.user)
-            and receiver_settings is not None
-            and eligible_agent_doors(receiver_settings, agent, workspace=f"discord:{guild_id}")
-            and still_original()
-        ):
-            completed = complete_opened_thread_admission(admission, thread_id=str(thread.id))
+        async def open_receiver_place(current: Admission) -> Admission:
+            if not is_opening_mention(thread, self.user) or not still_original():
+                return current
+            completed = complete_opened_thread_admission(current, thread_id=str(thread.id))
             if (
                 completed is not None
                 and await self._opened_thread_facts(
-                    thread, admission, tenant_id=tenant_id, cancel=cancel
+                    thread, current, tenant_id=tenant_id, cancel=cancel
                 )
                 and still_original()
                 and not cancel.is_set()
             ):
-                admission = completed
+                return completed
+            return current
+
+        receiver_settings = self.runtime.turn_deps.settings
+        revision = admission.backend_revision
+        hosted_receiver_backend = revision is not None and revision.backend in ("openai", "gemini")
+        if (
+            not hosted_receiver_backend
+            and is_opening_mention(thread, self.user)
+            and receiver_settings is not None
+            and eligible_agent_doors(receiver_settings, agent, workspace=f"discord:{guild_id}")
+        ):
+            admission = await open_receiver_place(admission)
 
         # --- Stage two: bind_session (find-or-create, mapping write,
         # recorder binding) -- bind_session(). ---
@@ -7085,9 +7093,13 @@ class DaimonBot(commands.Bot):
             session_id=prepared.ma_session_id,
         )
 
+        if prepared.hosted_receiver_mounted:
+            prepared = replace(prepared, admission=await open_receiver_place(prepared.admission))
+
         direct_mention_message_id = (
             str(request.message_id)
-            if typed_mention(self.user)
+            if (not hosted_receiver_backend or prepared.hosted_receiver_mounted)
+            and typed_mention(self.user)
             and is_direct_mention_admission(prepared.admission, thread_id=str(thread.id))
             else None
         )

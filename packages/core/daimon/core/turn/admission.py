@@ -736,6 +736,7 @@ def is_direct_mention_admission(admission: Admission, *, thread_id: str) -> bool
         and (
             admission.backend_revision is None
             or admission.backend_revision.profile == MANAGED_AGENTS.profile_id
+            or admission.backend_revision.backend in ("openai", "gemini")
         )
     )
 
