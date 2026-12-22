@@ -613,8 +613,6 @@ async def test_a_slow_billing_catch_up_neither_fails_nor_holds_the_turn(
     """The catch-up is bounded by its own budget and runs outside the ceiling: a
     stalled MA read cannot turn a healthy turn into a ceiling failure, and the
     turn returns about one budget later, with its outcome intact."""
-    import time
-
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     row = await make_thread_session(
@@ -628,15 +626,29 @@ async def test_a_slow_billing_catch_up_neither_fails_nor_holds_the_turn(
     await db_session.commit()
     router = _router(session_bodies=[], dead_session_ids=set())
 
-    stall_s, budget_s = 30.0, 0.2
+    stream_opened, stalled = asyncio.Event(), asyncio.Event()
+    ceiling_budget_s = 1.0
+    budget_s = 0.2
 
     async def _stalled_list(_request: httpx.Request, _match: object) -> httpx.Response:
-        await asyncio.sleep(stall_s)  # an upstream that never answers in time
-        return list_response([])
+        stalled.set()
+        await asyncio.Future()
+        raise AssertionError("the stalled billing read must be cancelled")
 
     router.routes.insert(
         0, ("GET", re.compile(r"/v1/sessions/(?P<sid>[^/]+)/events"), cast(Any, _stalled_list))
     )
+    if ceiling:
+
+        async def hold_stream(_request: httpx.Request, _match: object) -> httpx.Response:
+            stream_opened.set()
+            await asyncio.Future()
+            raise AssertionError("the turn ceiling must cancel the stream")
+
+        router.routes.insert(
+            0,
+            ("GET", re.compile(r"/v1/sessions/[^/]+/events/stream"), cast(Any, hold_stream)),
+        )
     monkeypatch.setattr(run_module, "SETTLE_BUDGET_S", budget_s)
     deps = _deps(sessionmaker=db_session_factory, router=router)
     prepared = _prepared_turn(
@@ -653,18 +665,25 @@ async def test_a_slow_billing_catch_up_neither_fails_nor_holds_the_turn(
         session_account_id=account.id,
     )
 
-    started = time.monotonic()
-    with structlog.testing.capture_logs() as logs:
-        outcome = await run_prepared(
-            deps,
-            prepared,
-            tenant_id=tenant.id,
-            thread_id="thread-slow-catch-up",
-            deadline=(datetime.now(UTC) - timedelta(seconds=5)) if ceiling else None,
-        )
-
-    elapsed = time.monotonic() - started
-    assert elapsed < budget_s + 2.0 < stall_s, f"the turn was held {elapsed:.2f}s by its catch-up"
+    with stopped_clock("time.monotonic") as clock, structlog.testing.capture_logs() as logs:
+        now = datetime.now(UTC)
+        async with asyncio.TaskGroup() as tasks:
+            turning = tasks.create_task(
+                run_prepared(
+                    deps,
+                    prepared,
+                    tenant_id=tenant.id,
+                    thread_id="thread-slow-catch-up",
+                    deadline=(now + timedelta(seconds=ceiling_budget_s)) if ceiling else None,
+                    now=lambda: now,
+                )
+            )
+            if ceiling:
+                await clock.finish(stream_opened.wait())
+                await clock.advance(ceiling_budget_s + 0.001)
+            await clock.finish(stalled.wait())
+            await clock.advance(budget_s + 0.001)
+            outcome = await clock.finish(turning)
     expected = TerminationReason.CEILING if ceiling else TerminationReason.COMPLETED
     assert outcome.termination is expected
     assert [e["complete"] for e in logs if e["event"] == "billing.settled"] == [False]

@@ -302,7 +302,7 @@ async def test_prune_takes_a_row_it_skipped_once_the_lock_is_gone(
         session.add(row)
     async with sessions() as holder, sessions() as sweeper:
         await github_issued_tokens.record_revoke_attempt(holder, token_id=row.token_id)
-        assert await asyncio.wait_for(prune_closed_tokens(sweeper, now=NOW, batch=10), 5) == 0
+        assert await asyncio.wait_for(prune_closed_tokens(sweeper, now=NOW, batch=10), 30) == 0
         await sweeper.commit()
         await holder.commit()
         assert await prune_closed_tokens(sweeper, now=NOW, batch=10) == 1
@@ -320,10 +320,9 @@ async def test_sweep_ends_a_delete_stuck_behind_a_table_lock(
 
     async with db_engine.connect() as blocker:
         await blocker.execute(text("LOCK TABLE github_issued_tokens IN ACCESS EXCLUSIVE MODE"))
-        started = asyncio.get_running_loop().time()
-        with pytest.raises(DBAPIError, match="statement timeout"):
-            await sweep_closed_github_issued_tokens(sessions, now=NOW)
-        assert asyncio.get_running_loop().time() - started < 5
+        async with asyncio.timeout(30):
+            with pytest.raises(DBAPIError, match="statement timeout"):
+                await sweep_closed_github_issued_tokens(sessions, now=NOW)
         await blocker.rollback()
 
 

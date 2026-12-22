@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
+import select
 import subprocess
 import sys
 import time
@@ -106,60 +106,48 @@ def _process_state(child: subprocess.Popen[bytes]) -> str:
     return f"returncode={child.poll()!r}, /proc cmdline={cmdline!r}"
 
 
-def _wait_for_argv(
-    child: subprocess.Popen[bytes], argv: list[str], *, within: float = 10.0
-) -> None:
-    """Wait until ``/proc/<pid>/cmdline`` shows ``argv``, which ``child`` was started with.
-
-    ``Popen`` returns once ``execve`` has closed its close-on-exec pipe, which the
-    kernel does before it lays out the new program's arguments; for that moment the
-    cmdline reads empty, so the identity check rightly refuses the pid (about 1 run in
-    1,000 when the reap followed straight after).
-    """
-    expected = [os.fsencode(arg) for arg in argv]
-    deadline = time.monotonic() + within
-    cmdline = Path(f"/proc/{child.pid}/cmdline")
-    while cmdline.read_bytes().split(b"\x00")[:-1] != expected:
-        assert time.monotonic() < deadline, (
-            f"the child never showed its argv: {_process_state(child)}"
-        )
-        time.sleep(0.001)
-
-
 @pytest.mark.skipif(sys.platform != "linux", reason="identity check reads /proc, Linux only")
 def test_reap_orphans_kills_live_process_whose_cmdline_matches_slug(tmp_path: Path) -> None:
     """A live PID whose cmdline still identifies it as that slug's marimo is SIGTERM'd."""
     # Spawn a real child we can prove was killed. Its argv carries the same
     # markers spawn_marimo's cmd does (`marimo` + `--base-url /n/<slug>`), so
     # the identity check recognizes it without needing marimo installed.
-    argv = [sys.executable, "-c", "import time; time.sleep(30)", "--base-url", "/n/live", "marimo"]
-    child = subprocess.Popen(argv)
-    try:
-        _wait_for_argv(child, argv)
-        path = tmp_path / "pids.json"
-        save_pids(
-            path,
-            {"live": PidRecord(slug="live", pid=child.pid, port=8100, started_at=time.time())},
-        )
+    argv = [
+        sys.executable,
+        "-c",
+        "import sys; print('ready', flush=True); sys.stdin.read()",
+        "--base-url",
+        "/n/live",
+        "marimo",
+    ]
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+        try:
+            assert child.stdout is not None
+            readable, _, _ = select.select([child.stdout], [], [], 30)
+            assert readable and child.stdout.readline() == b"ready\n", _process_state(child)
+            cmdline = Path(f"/proc/{child.pid}/cmdline").read_bytes().split(b"\x00")[:-1]
+            assert cmdline == [os.fsencode(arg) for arg in argv], _process_state(child)
+            path = tmp_path / "pids.json"
+            save_pids(
+                path,
+                {"live": PidRecord(slug="live", pid=child.pid, port=8100, started_at=time.time())},
+            )
 
-        reaped = reap_orphans(path, term_wait_seconds=3.0)
+            reaped = reap_orphans(path, term_wait_seconds=3.0)
 
-        assert [r.slug for r in reaped] == ["live"], (
-            "a live PID whose cmdline still names this slug's marimo must be reaped; "
-            f"the child's {_process_state(child)}"
-        )
-        # The child should now be dead — give it a moment to exit cleanly
-        # under SIGTERM and confirm via wait().
-        rc = child.wait(timeout=5)
-        assert rc is not None, "reaped child should have a returncode"
-        assert load_pids(path) == {}, (
-            "pids file must be cleared so the next host start sees clean state"
-        )
-    finally:
-        # Defensive cleanup in case the test failed before reap_orphans
-        if child.poll() is None:
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(child.pid, 9)
+            assert [r.slug for r in reaped] == ["live"], (
+                "a live PID whose cmdline still names this slug's marimo must be reaped; "
+                f"the child's {_process_state(child)}"
+            )
+            # Confirm the child has exited under SIGTERM.
+            rc = child.wait(timeout=30)
+            assert rc is not None, "reaped child should have a returncode"
+            assert load_pids(path) == {}, (
+                "pids file must be cleared so the next host start sees clean state"
+            )
+        finally:
+            if child.poll() is None:
+                child.kill()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="identity check reads /proc, Linux only")

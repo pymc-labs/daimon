@@ -809,7 +809,7 @@ async def test_reserved_return(personal_reader, monkeypatch, fault):
 
 @pytest.mark.parametrize("operation", ["begin", "statement", "commit", "rollback"])
 @pytest.mark.parametrize("cancel", [False, True])
-async def test_interrupted_driver_call(personal_reader, monkeypatch, operation, cancel):
+async def test_interrupted_driver_call(personal_reader, operation, cancel):
     reader = personal_reader
     reached = False
     raw = None
@@ -853,7 +853,10 @@ async def test_interrupted_driver_call(personal_reader, monkeypatch, operation, 
             else:
                 await conn.execute(text("SELECT 1"))
 
-    with pytest.raises(asyncio.CancelledError if cancel else OperationalError):
+    with (
+        pytest.MonkeyPatch.context() as monkeypatch,
+        pytest.raises(asyncio.CancelledError if cancel else OperationalError),
+    ):
         await asyncio.create_task(read())
     assert reached
     assert raw.is_closed() or (not raw.is_in_transaction() and raw._top_xact is None)

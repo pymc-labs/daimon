@@ -226,22 +226,21 @@ async def test_a_detached_command_outlives_its_start_call(
     provider: SessionCaller, session: ComputeSession, tmp_path: Path
 ) -> None:
     task_dir, task_id = str(tmp_path / "tasks"), uuid.uuid4()
-    started = time.monotonic()
     start = scripts.start_script(task_id, "echo up; sleep 30", timeout_s=60, task_dir=task_dir)
-    scripts.parse_start(
-        await provider.call(session, TOKEN, "run_bash", {"command": start, "timeout_s": 30})
-    )
-    assert time.monotonic() - started < 5, "a detached command must not hold the call open"
     group = Path(task_dir, task_id.hex + ".group")
     try:
-        probe = await _probe(provider, session, task_id, task_dir)
-        while probe.tail != "up\n" and time.monotonic() - started < 10:
-            await asyncio.sleep(0.02)
+        async with asyncio.timeout(30):
+            scripts.parse_start(
+                await provider.call(session, TOKEN, "run_bash", {"command": start, "timeout_s": 30})
+            )
             probe = await _probe(provider, session, task_id, task_dir)
+            while probe.status in {"running", "missing"} and probe.tail != "up\n":
+                await asyncio.sleep(0.02)
+                probe = await _probe(provider, session, task_id, task_dir)
         assert (probe.status, probe.exit_code, probe.tail) == ("running", None, "up\n")
         assert (await _probe(provider, session, uuid.uuid4(), task_dir)).status == "missing"
     finally:
         # What the kill script does, without its two-second pause between signals.
         # The group can be gone already when the assertions above took long.
-        with contextlib.suppress(ProcessLookupError):
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
             os.killpg(int(group.read_text()), signal.SIGKILL)

@@ -438,8 +438,8 @@ async def test_a_cancelled_wait_retires_the_card_and_ignores_late_clicks() -> No
 
 
 async def _run_turn_with_stalled_card_retire(
-    hook: object, monkeypatch: pytest.MonkeyPatch
-) -> tuple[float, object]:
+    hook: object, monkeypatch: pytest.MonkeyPatch, shown: asyncio.Event, retiring: asyncio.Event
+) -> object:
     """Drive a real turn whose write card is up when a 100ms deadline hits,
     with the platform stalled on the card edit that retires it."""
     import daimon.core.turn.driver as driver_mod
@@ -452,6 +452,7 @@ async def _run_turn_with_stalled_card_retire(
     from daimon.core.tool_safety import ToolSafetyPolicy
     from daimon.core.turn.approvals import interactive_decider
     from daimon.core.turn.posture import BillingExempt, PolicyApproval
+    from daimon.testing.stopped_clock import stopped_clock
     from daimon.testing.turn_fakes import (
         FakeAnthropic,
         RecordingLifecycle,
@@ -494,28 +495,33 @@ async def _run_turn_with_stalled_card_retire(
             ),
         ]
     ]
-    started = asyncio.get_running_loop().time()
-    final = await asyncio.wait_for(
-        run_turn_on_leg(
-            anthropic=fa,  # type: ignore[arg-type]
-            session_id="sess_1",
-            user_message="file a bug",
-            lifecycle=RecordingLifecycle(),
-            cancel=asyncio.Event(),
-            render_interval_s=0.001,
-            billing=BillingExempt(reason="cli-operator-run"),
-            tool_confirmation=PolicyApproval(
-                decide=interactive_decider(
-                    ToolSafetyPolicy(enabled=True),
-                    requester_platform_user_id="U1",
-                    confirm=hook,  # type: ignore[arg-type]
-                )
-            ),
-            deadline=datetime.now(UTC) + timedelta(milliseconds=100),
-        ),
-        timeout=5,
-    )
-    elapsed = asyncio.get_running_loop().time() - started
+    with stopped_clock() as clock:
+        async with asyncio.TaskGroup() as tasks:
+            turning = tasks.create_task(
+                run_turn_on_leg(
+                    anthropic=fa,  # type: ignore[arg-type]
+                    session_id="sess_1",
+                    user_message="file a bug",
+                    lifecycle=RecordingLifecycle(),
+                    cancel=asyncio.Event(),
+                    render_interval_s=0.001,
+                    billing=BillingExempt(reason="cli-operator-run"),
+                    tool_confirmation=PolicyApproval(
+                        decide=interactive_decider(
+                            ToolSafetyPolicy(enabled=True),
+                            requester_platform_user_id="U1",
+                            confirm=hook,  # type: ignore[arg-type]
+                        )
+                    ),
+                    deadline=at + timedelta(milliseconds=100),
+                    now=lambda: at,
+                ),
+            )
+            await clock.finish(shown.wait())
+            await clock.advance(0.101)
+            await clock.finish(retiring.wait())
+            await clock.advance(0.201)
+            final = await clock.finish(turning)
     sent = [
         e
         for _sid, batch in fa.beta.sessions.events.sent_events
@@ -523,7 +529,7 @@ async def _run_turn_with_stalled_card_retire(
         if e["type"] == "user.tool_confirmation"
     ]
     assert all(e["result"] != "allow" for e in sent), "a stalled cleanup never lets the write run"
-    return elapsed, final
+    return final
 
 
 async def test_a_stalled_slack_retire_cannot_hold_the_turn_past_its_budget(
@@ -533,22 +539,32 @@ async def test_a_stalled_slack_retire_cannot_hold_the_turn_past_its_budget(
 
     monkeypatch.setattr(hook_mod, "EDIT_TIMEOUT_S", 60.0)  # the driver's budget must bound it
 
+    shown, retiring = asyncio.Event(), asyncio.Event()
+
     async def stalled_update(**_kwargs: object) -> None:
+        retiring.set()
         await asyncio.Event().wait()  # Slack never answers
 
     client = _client()
+
+    async def post(**_kwargs: object) -> dict[str, str]:
+        shown.set()
+        return {"ts": "1700.1"}
+
+    client.chat_postMessage = AsyncMock(side_effect=post)
     client.chat_update = stalled_update
     cards = SlackConfirmationCards()
 
-    elapsed, final = await _run_turn_with_stalled_card_retire(
+    final = await _run_turn_with_stalled_card_retire(
         cards.hook(
             cast(AsyncWebClient, client), team_id="T_HOST", channel="C1", thread_ts="1699.9"
         ),
         monkeypatch,
+        shown,
+        retiring,
     )
 
     assert final.error is not None and final.error.kind == "ceiling"  # type: ignore[attr-defined]
-    assert elapsed < 1.5, f"took {elapsed:.2f}s"
     await asyncio.sleep(0)
     assert not [t for t in asyncio.all_tasks() if t.get_name() == "turn.decide_blocked"]
 

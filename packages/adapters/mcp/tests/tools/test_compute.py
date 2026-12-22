@@ -1299,15 +1299,36 @@ async def owned_machine(committing_sessionmaker, monkeypatch):
     )
 
 
-async def test_a_status_check_never_waits_on_a_held_session_lock_past_its_wait(owned_machine):
+async def test_a_status_check_never_waits_on_a_held_session_lock_past_its_wait(
+    owned_machine, monkeypatch
+):
     """The reads before the wait take the session lock too, so they count against it."""
     import asyncio
 
-    started = asyncio.get_running_loop().time()
-    async with owned_machine.lock_held():
+    from daimon.core.compute_sessions import ComputeSessions
+    from daimon.testing.stopped_clock import stopped_clock
+
+    reading = asyncio.Event()
+    task_result = ComputeSessions.task_result
+
+    async def observe_read(self, *args, **kwargs):
+        reading.set()
+        return await task_result(self, *args, **kwargs)
+
+    monkeypatch.setattr(ComputeSessions, "task_result", observe_read)
+
+    async def status_is_refused():
         with pytest.raises(ToolError, match="^Could not check the command right now"):
-            await asyncio.wait_for(owned_machine.call("compute_task_status", wait_seconds=1), 5)
-    assert asyncio.get_running_loop().time() - started < 2, "within the wait, not after it"
+            await owned_machine.call("compute_task_status", wait_seconds=1)
+
+    async with owned_machine.lock_held():
+        with stopped_clock() as clock:
+            async with asyncio.TaskGroup() as tasks:
+                status = tasks.create_task(status_is_refused())
+                await clock.finish(reading.wait())
+                assert not status.done(), "the read is still waiting for the lock"
+                await clock.advance(1.001)
+                await clock.finish(status)
 
 
 @pytest.mark.parametrize(

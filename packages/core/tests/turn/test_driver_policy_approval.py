@@ -971,40 +971,51 @@ async def test_a_stalled_denial_send_cannot_hold_the_turn_past_its_budget(
     """Review regression (round 2): cleanup after a ceiling breach awaited the
     best-effort deny with no bound, so an MA outage defeated the ceiling."""
     import daimon.core.turn.driver as driver_mod
+    from daimon.testing.stopped_clock import stopped_clock
 
     monkeypatch.setattr(driver_mod, "CLEANUP_BUDGET_S", 0.2)
     fa = FakeAnthropic()
     _script(fa, ("tu_write", "linear", "create_issue"))
     real_send = fa.beta.sessions.events.send
+    shown, denying = asyncio.Event(), asyncio.Event()
 
     async def stalled_send(session_id: str, *, events: list[dict[str, object]]) -> object:
         if any(e["type"] == "user.tool_confirmation" for e in events):
+            denying.set()
             await asyncio.Event().wait()  # MA never answers
         return await real_send(session_id, events=events)
 
     fa.beta.sessions.events.send = stalled_send  # type: ignore[method-assign]
 
     async def card(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
+        shown.set()
         await asyncio.Event().wait()  # nobody clicks
         return "approved"
 
-    started = asyncio.get_running_loop().time()
-    final = await asyncio.wait_for(
-        run_turn_on_leg(
-            fa,
-            user_message="file a bug",
-            tool_confirmation=PolicyApproval(
-                decide=interactive_decider(_ON, requester_platform_user_id="U1", confirm=card)
-            ),
-            deadline=datetime.now(UTC) + timedelta(milliseconds=100),
-        ),
-        timeout=5,
-    )
-    elapsed = asyncio.get_running_loop().time() - started
+    now = datetime.now(UTC)
+    with stopped_clock() as clock:
+        async with asyncio.TaskGroup() as tasks:
+            turning = tasks.create_task(
+                run_turn_on_leg(
+                    fa,
+                    user_message="file a bug",
+                    tool_confirmation=PolicyApproval(
+                        decide=interactive_decider(
+                            _ON, requester_platform_user_id="U1", confirm=card
+                        )
+                    ),
+                    deadline=now + timedelta(milliseconds=100),
+                    now=lambda: now,
+                )
+            )
+            await clock.finish(shown.wait())
+            await clock.advance(0.101)
+            await clock.finish(denying.wait())
+            await clock.advance(0.201)
+            final = await clock.finish(turning)
     await asyncio.sleep(0)
 
     assert final.error is not None and final.error.kind == "ceiling"
-    assert elapsed < 1.5, f"cleanup must stay within its budget, took {elapsed:.2f}s"
     assert not [t for t in asyncio.all_tasks() if t.get_name() == "turn.decide_blocked"]
     assert all(e["result"] != "allow" for e in _confirmations(fa))
 

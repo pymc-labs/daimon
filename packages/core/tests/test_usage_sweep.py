@@ -9,7 +9,6 @@ settle all go through it.
 from __future__ import annotations
 
 import asyncio
-import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -148,11 +147,13 @@ class _MA:
     (`order=desc` reverses it), `types[]` and `created_at[gte|lt]` filters on
     `processed_at`, cursor pages. Records every events listing."""
 
-    def __init__(self, *sessions: BetaManagedAgentsSession, stall_s: float = 0.0) -> None:
+    def __init__(
+        self, *sessions: BetaManagedAgentsSession, stall: asyncio.Event | None = None
+    ) -> None:
         self.sessions = {s.id: s for s in sessions}
         self.events: dict[str, list[dict[str, Any]]] = {s.id: [] for s in sessions}
         self.listings: list[httpx.QueryParams] = []
-        self.stall_s = stall_s
+        self.stall = stall
         router = MARouter()
         router.add("GET", r"/v1/sessions/(?P<sid>[^/]+)/events", cast(Any, self._list))
         router.add("GET", r"/v1/sessions/(?P<sid>[^/]+)", cast(Any, self._retrieve))
@@ -165,8 +166,9 @@ class _MA:
         return httpx.Response(200, json=session.model_dump(mode="json"))
 
     async def _list(self, request: httpx.Request, match: Any) -> httpx.Response:
-        if self.stall_s:
-            await asyncio.sleep(self.stall_s)
+        if self.stall is not None:
+            self.stall.set()
+            await asyncio.Future()
         params = request.url.params
         self.listings.append(params)
         types = set(params.get_list("types[]"))
@@ -325,19 +327,24 @@ async def test_the_deadline_bounds_a_slow_upstream(
 ) -> None:
     tenant = await make_tenant(db_session)
     await db_session.commit()
-    ma = _MA(_session(tenant.id), stall_s=30.0)
+    stalled = asyncio.Event()
+    ma = _MA(_session(tenant.id), stall=stalled)
     record = _chat_recorder(db_session_factory, tenant.id, ma)
 
-    started = time.monotonic()
-    result = await settle_session(
-        ma.client,
-        db_session_factory,
-        SESSION,
-        record=record,
-        deadline=time.monotonic() + 0.2,
-    )
-
-    assert time.monotonic() - started < 2.0
+    with stopped_clock("time.monotonic") as clock:
+        async with asyncio.TaskGroup() as tasks:
+            settling = tasks.create_task(
+                settle_session(
+                    ma.client,
+                    db_session_factory,
+                    SESSION,
+                    record=record,
+                    deadline=clock.now() + 0.2,
+                )
+            )
+            await clock.finish(stalled.wait())
+            await clock.advance(0.201)
+            result = await clock.finish(settling)
     assert result.complete is False
 
 

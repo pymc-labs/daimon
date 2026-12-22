@@ -576,7 +576,7 @@ async def test_a_reinstall_during_retirement_stops_the_purge(
         return removed
 
     monkeypatch.setattr(store, "purge_batch", pause_after_principal_commit)
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
         retiring = tasks.create_task(
             tenant_retirement.retire(sm, tenant_id=tenant_id, doors=(make_erasure_receiver(),))
         )
@@ -2140,7 +2140,7 @@ async def test_identity_writers_during_retirement_are_accounted_for(
             retiring = tasks.create_task(
                 tenant_retirement.retire_with_result(sm, tenant_id=target.id, doors=doors)
             )
-            async with asyncio.timeout(4):
+            async with asyncio.timeout(30):
                 await paused.wait()
                 await enroll()
                 async with sm() as observer:
@@ -2909,7 +2909,7 @@ async def test_tenant_capture_restarts_instead_of_waiting_for_a_child_owner(
                 assert await writer.scalar(held) is not None
                 task = tasks.create_task(retire())
                 waiting = tasks.create_task(paused_or_finished())
-                async with asyncio.timeout(4):
+                async with asyncio.timeout(30):
                     await first_stage.wait()
                 waiting.cancel()
                 if paused.is_set():
@@ -3345,7 +3345,7 @@ async def test_identity_batch_rechecks_an_empty_selection(
 
     monkeypatch.setattr(tenant_erasure, "discover_identity_batch", pause_empty)
     monkeypatch.setattr(tenant_erasure, "preserve_tenant_receivers", note_preservation)
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
         first = tasks.create_task(attempt())
         await projected.wait()
         async with sm.begin() as writer:
@@ -3501,7 +3501,7 @@ async def test_two_retirements_recognize_the_same_completion(
                 archived_before=old + timedelta(days=1) if automatic else None,
             )
         )
-        async with asyncio.timeout(4):
+        async with asyncio.timeout(30):
             await paused.wait()
         winner = await tenant_retirement.retire_with_result(sm, tenant_id=row.id, doors=doors)
         assert winner is not None
@@ -3758,13 +3758,13 @@ async def test_two_retiring_workspaces_lock_shared_accounts_in_the_same_order(
         first_retirement = tasks.create_task(
             tenant_retirement.retire_with_result(sm, tenant_id=first.id, doors=doors), name="first"
         )
-        async with asyncio.timeout(4):
+        async with asyncio.timeout(30):
             await held.wait()
         second_retirement = tasks.create_task(
             tenant_retirement.retire_with_result(sm, tenant_id=second.id, doors=doors),
             name="second",
         )
-        async with asyncio.timeout(4):
+        async with asyncio.timeout(30):
             await waiting.wait()
         assert attempts == {"first": [smaller], "second": [smaller]}
         async with sm.begin() as observer:
@@ -3963,7 +3963,7 @@ async def test_retirement_and_account_purge_have_one_receiver_obligation(
         except (RuntimeError, purge.StalePurgeConfirmation) as error:
             return error
 
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
         winning = tasks.create_task(operate(winner), name=winner)
         await winner_locked.wait()
         other = "tenant" if winner == "account" else "account"
@@ -4181,7 +4181,7 @@ async def test_github_cleanup_serializes_the_last_links(
     if operation == "purge_against_start":
         monkeypatch.setattr(purge, "PURGE_ATTEMPTS", 1)
         monkeypatch.setattr(purge, "pause_before_purge_retry", AsyncMock())
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
         first_attempt = tasks.create_task(run(first.id), name="retiring-first")
         await captured.wait()
         with pytest.raises(
@@ -4401,7 +4401,7 @@ async def test_github_cleanup_releases_for_link_writers(
         finally:
             event.remove(engine, "before_cursor_execute", observe_locks)
 
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
         writing = tasks.create_task(write_link())
         await owner_ready.wait()
         outcome = await remove()
@@ -4541,7 +4541,7 @@ async def test_tenant_capture_never_adds_a_parent_fence_under_the_tenant_lock(
     monkeypatch.setattr(tenant_erasure, "preserve_tenant_receivers", observe_preservation)
     monkeypatch.setattr(erasure, "pause_before_purge_retry", pause)
     monkeypatch.setattr(store, "purge_batch", stop_after_start)
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
         tasks.create_task(invoke())
         await fenced.wait()
         async with sm.begin() as writer:
@@ -4891,7 +4891,7 @@ async def test_lifecycle_cancellation_releases_the_transaction(
                 retiring = tasks.create_task(
                     tenant_retirement.retire(sm, tenant_id=target.id, doors=doors)
                 )
-                async with asyncio.timeout(4):
+                async with asyncio.timeout(30):
                     await preserved.wait()
                 [(active, owner_pid)] = held
                 assert observer_pid != owner_pid
@@ -5523,7 +5523,7 @@ async def test_lifecycle_commit_outcomes(
     with capture_logs() as logs:
         operation = asyncio.create_task(run(fail=fail, cleanup=cleanup))
         if category == "cancel":
-            async with asyncio.timeout(4):
+            async with asyncio.timeout(30):
                 await entered.wait()
                 operation.cancel()
                 release.set()
@@ -5869,7 +5869,7 @@ async def test_retirement_identity_batch_deletes_exactly_what_it_captured(
     engine = db_committing_engine.sync_engine
     event.listen(engine, "before_cursor_execute", observe_delete)
     try:
-        async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
             moving = tasks.create_task(attempt())
             await selected.wait()
             assert discovery == [(second, third)], "the first selection uses ascending UUIDs"

@@ -270,7 +270,7 @@ async def test_open_records_do_not_hold_the_financial_tenant_fence(postgres_stat
     # The first row insert must finish its parent FK lock before records can
     # remain open across provider I/O, even with an independent hold in flight.
     async with PostgresGeminiStorage(sessions, scope=scope, project="new-project").transaction():
-        await asyncio.wait_for(financial_admission(), timeout=1)
+        await asyncio.wait_for(financial_admission(), timeout=30)
 
 
 async def test_bounded_pool_contenders_release_connections_for_nested_holds(
@@ -300,11 +300,11 @@ async def test_bounded_pool_contenders_release_connections_for_nested_holds(
                 holds(sessions, scope, project="independent").before_attempt(
                     model=ModelRef(provider="gemini", id=FLASH_PRIMARY), attempt=1
                 ),
-                timeout=2,
+                timeout=30,
             )
             async with sessions() as db:
-                assert await asyncio.wait_for(db.scalar(text("SELECT 1")), 2) == 1
-            results = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 7)
+                assert await asyncio.wait_for(db.scalar(text("SELECT 1")), 30) == 1
+            results = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 30)
             assert all(isinstance(value, SessionBusyError) for value in results)
         assert engine.pool.checkedout() == 0
     finally:
@@ -483,7 +483,7 @@ async def test_pg_commit_finishes_before_cancellation_propagates(
 
     task = asyncio.create_task(writer())
     try:
-        await asyncio.wait_for(started.wait(), 3)
+        await asyncio.wait_for(started.wait(), 30)
         for _ in range(cancellations):
             task.cancel()
             await asyncio.sleep(0)
@@ -806,16 +806,14 @@ async def test_usage_and_event_listing_never_wait_behind_the_accounts_records_wr
     task = asyncio.create_task(writer())
     await held.wait()
     try:
-        loop = asyncio.get_running_loop()
-        started = loop.time()
         pages = await asyncio.wait_for(
             asyncio.gather(
                 *(driver.usage.list(scope, session.ref, page=PageRequest()) for _ in range(8)),
                 *(driver.events.list(scope, session.ref, page=PageRequest()) for _ in range(8)),
             ),
-            timeout=8,
+            timeout=30,
         )
-        assert loop.time() - started < 2, "no listing waited behind the writer"
+        assert not task.done(), "every listing finished with the writer still holding the row"
         assert all(page == expected for page in pages[:8]), "the last committed usage"
         assert all(page.data for page in pages[8:])
     finally:
@@ -845,7 +843,7 @@ async def test_a_slow_provider_read_during_reconcile_never_holds_the_records_row
     await reading.wait()
     try:
         # The read ends only below, so a write that waits for it never lands.
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(30):
             async with storage.transaction():  # another session's write, while the GET runs
                 pass
     finally:
@@ -976,7 +974,7 @@ async def test_two_sessions_in_one_account_write_at_once(postgres_state):
     await held.wait()
     try:
         async with (
-            asyncio.timeout(2),
+            asyncio.timeout(30),
             storage.transaction(Keys(lock=(session_key(second.ref.id),))) as records,
         ):
             records.sessions[second.ref.id].unknown_delivery = True

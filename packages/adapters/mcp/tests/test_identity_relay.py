@@ -8,9 +8,8 @@ import asyncio
 import datetime as dt
 import json
 import ssl
-import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from pathlib import Path
@@ -69,6 +68,7 @@ from daimon.core.turn_hold import TurnHold
 from daimon.testing.eval_world import eval_case, make_eval_principal, make_running_item
 from daimon.testing.factories import make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.stopped_clock import stopped_clock
 from daimon.testing.wire import compare_wire, recorded_transport
 from fastmcp.server.auth.providers import jwt as fastmcp_jwt
 from mux.contracts.ids import Scope
@@ -879,7 +879,7 @@ class _Stalled:
 
 @pytest.mark.parametrize("case", ["row not written", "lookup stalls", *_LET_GO])
 async def test_the_wait_for_a_turn_is_bounded_and_ends_in_a_retry(
-    db_session_factory: async_sessionmaker[AsyncSession], case: str
+    db_session_factory: async_sessionmaker[AsyncSession], case: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A turn session's tool listing whose turn is not written, holds the grant no more, or
     cannot be read in time is refused once the wait ends: never answered as nobody's, and
@@ -895,19 +895,35 @@ async def test_the_wait_for_a_turn_is_bounded_and_ends_in_a_retry(
             async with db_session_factory() as db, db.begin():
                 await db.execute(text(_LET_GO[case]))
     upstream = _Upstream()
+    looked = asyncio.Event()
+    wait_for_turn = identity_relay._await_turn
+
+    async def observe[T](lookup: Callable[[], Awaitable[T]]) -> T:
+        if case == "lookup stalls":
+            looked.set()
+        found = await lookup()
+        looked.set()
+        return found
+
+    async def wait_with_observer(lookup, wait):
+        return await wait_for_turn(lambda: observe(lookup), wait)
+
+    monkeypatch.setattr(identity_relay, "_await_turn", wait_with_observer)
     async with _relay(
         db_session_factory,
         upstream,
         generate_signing_key(),
         sessions=_Stalled if case == "lookup stalls" else None,  # type: ignore[arg-type]
     ) as client:
-        started = time.monotonic()
-        response = await _post(client, token, _LIST)
-        elapsed = time.monotonic() - started
+        with stopped_clock() as clock:
+            async with asyncio.TaskGroup() as tasks:
+                listing = tasks.create_task(_post(client, token, _LIST))
+                await clock.finish(looked.wait())
+                await clock.advance(QUICK.timeout_s + 0.001)
+                response = await clock.finish(listing)
     assert response.status_code == 503, "refused, so the provider connects again later"
     assert response.headers["retry-after"] == "5", "with a retry hint"
     assert upstream.requests == [], "never answered as nobody's"
-    assert elapsed < 1.0, f"the wait ends at its bound, took {elapsed:.2f}s"
 
 
 async def test_sessions_with_no_turn_to_wait_for_are_relayed_at_once(
