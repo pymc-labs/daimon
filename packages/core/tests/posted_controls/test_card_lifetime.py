@@ -20,6 +20,7 @@ from daimon.core.posted_controls.lifecycle import (
 from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
 from daimon.core.turn.approvals import CARD_TURN_MARGIN, card_timeout, interactive_decider
 from daimon.core.turn.ceiling import TURN_CEILING_S, current_turn_deadline
+from daimon.testing.stopped_clock import stopped_clock
 from pydantic import ValidationError
 
 NOW = datetime(2026, 10, 23, 13, tzinfo=UTC)
@@ -188,19 +189,28 @@ async def test_a_hung_reminder_never_holds_the_card_past_its_expiry(monkeypatch)
     monkeypatch.setattr(lifecycle, "REMIND_AFTER_S", 0.02)
     monkeypatch.setattr(lifecycle, "REMIND_MIN_LEFT_S", 0.05)
 
+    reminding = asyncio.Event()
+
     async def remind() -> None:
-        await asyncio.sleep(30)  # a platform post that never returns
+        reminding.set()
+        await asyncio.Event().wait()  # a platform post that never returns
 
     async def retire(_state: str) -> None:
         return None
 
     future: asyncio.Future[ConfirmationAnswer] = asyncio.get_running_loop().create_future()
-    started = asyncio.get_running_loop().time()
-    answer = await wait_local_confirmation(
-        _prompt(0.3), future, stop=lambda: None, retire=retire, remind=remind
-    )
-    assert answer == "expired"
-    assert asyncio.get_running_loop().time() - started < 1.0
+    with stopped_clock() as clock:
+        waiting = asyncio.create_task(
+            wait_local_confirmation(
+                _prompt(60), future, stop=lambda: None, retire=retire, remind=remind
+            )
+        )
+        await clock.advance(0.03)
+        assert reminding.is_set()
+        await clock.advance(60)  # cuts the hung reminder off
+        await clock.advance(60)  # and then the card's own wait
+        assert waiting.done(), "the hung reminder held the card past its expiry"
+        assert waiting.result() == "expired"
 
 
 async def test_with_no_time_left_in_the_turn_the_write_is_refused_without_a_card():

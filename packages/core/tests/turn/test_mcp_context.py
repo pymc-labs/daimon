@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 import uuid
 from collections.abc import Collection
 from dataclasses import dataclass, field
@@ -58,6 +57,7 @@ from daimon.core.turn.mcp_context import (
 )
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.stopped_clock import stopped_clock
 from daimon.testing.wire import compare_wire, recorded_transport
 from mux.contracts.resources import AgentSpec
 from pydantic import JsonValue, PostgresDsn, SecretStr
@@ -419,10 +419,13 @@ async def test_a_failing_lookup_rests_longer_each_time() -> None:
 
 async def test_a_slow_new_server_never_slows_a_turn() -> None:
     rig = _rig(FakeServer(delay_s=0.5))
-    started = time.monotonic()
-    assert await rig.ask() == ""
-    assert time.monotonic() - started < 0.2, "the turn did not wait for the lookup"
-    await rig.settle()
+    with stopped_clock() as clock:
+        assert await clock.finish(rig.ask()) == "", "the turn did not wait for the lookup"
+        await clock.settle()
+        rig.server.delay_s = 0.0
+        await clock.advance(0.5)  # the request already waiting on the server
+        await clock.finish(rig.settle())
+    assert rig.server.methods(), "the lookup went on in the background"
 
 
 async def test_fetch_reuses_the_session_with_sse_replies() -> None:

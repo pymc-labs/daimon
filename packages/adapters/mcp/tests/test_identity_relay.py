@@ -819,9 +819,7 @@ async def test_daimons_own_list_of_a_signed_servers_tools_mid_turn_is_signed_as_
         async with read_token() as twin:
             assert twin is not None and twin != mounted["auth"]["token"]
             with structlog.testing.capture_logs() as logs:
-                started = time.monotonic()
                 tools = await read_mcp_catalogue(relay_url, twin)
-                elapsed = time.monotonic() - started
         assert [tool["annotations"] for tool in tools] == [{"readOnlyHint": True}]
         methods = [json.loads(request.content)["method"] for request in upstream.requests]
         assert methods == ["initialize", "notifications/initialized", "tools/list"]
@@ -838,7 +836,6 @@ async def test_daimons_own_list_of_a_signed_servers_tools_mid_turn_is_signed_as_
             "which stays at the relay"
         )
         assert not [line for line in logs if line["event"] == "mcp_identity.turn_awaited"]
-        assert elapsed < 1.0, f"a bound turn is not waited for, took {elapsed:.2f}s"
 
         # The read over, its credential is revoked: the relay's verifier refuses it.
         assert (await _post(relay, twin, _LIST)).status_code == 401
@@ -930,7 +927,6 @@ async def test_sessions_with_no_turn_to_wait_for_are_relayed_at_once(
         db_session_factory, person, RelayBinding("Agent A", uuid.uuid4(), grant="g-p")
     )
     upstream, key = _Upstream(), generate_signing_key()
-    started = time.monotonic()
     batch = json.dumps([json.loads(_LIST), json.loads(_tool_call()), json.loads(_LIST)])
     with structlog.testing.capture_logs() as logs:
         async with _relay(db_session_factory, upstream, key, turn_wait=SLOW) as client:
@@ -970,11 +966,14 @@ async def test_sessions_with_no_turn_to_wait_for_are_relayed_at_once(
     assert stream.status_code == 200, "a standing stream lists nothing and is not held"
     assert all("sub" not in _identity(r, key) for r in upstream.requests), "and names nobody"
     bearer = _Upstream()
-    async with _relay(
-        db_session_factory, bearer, None, BEARER_SERVER, bearers=_BEARERS, turn_wait=SLOW
-    ) as client:
-        assert (await _post(client, pending, _LIST)).status_code == 200, "a bearer server too"
-    assert time.monotonic() - started < 2.0, "none of them waited for a turn"
+    with structlog.testing.capture_logs() as bearer_logs:
+        async with _relay(
+            db_session_factory, bearer, None, BEARER_SERVER, bearers=_BEARERS, turn_wait=SLOW
+        ) as client:
+            assert (await _post(client, pending, _LIST)).status_code == 200, "a bearer server too"
+    assert not [
+        line for line in logs + bearer_logs if line["event"] == "mcp_identity.turn_awaited"
+    ], "none of them waited for a turn"
 
 
 _NOT_ONLY_LISTING = {
@@ -1002,12 +1001,13 @@ async def test_a_body_that_is_not_only_a_listing_is_relayed_at_once(
     )
     upstream, key = _Upstream(), generate_signing_key()
     async with _relay(db_session_factory, upstream, key, turn_wait=SLOW) as client:
-        started = time.monotonic()
-        response = await _post(client, pending, json.dumps(message))
-        elapsed = time.monotonic() - started
+        with structlog.testing.capture_logs() as logs:
+            response = await _post(client, pending, json.dumps(message))
     assert response.status_code == 200, "relayed as before"
     assert "sub" not in _identity(upstream.requests[0], key), "as nobody's, as before"
-    assert elapsed < 1.0, f"without waiting for a turn: {elapsed:.2f}s"
+    assert not [line for line in logs if line["event"] == "mcp_identity.turn_awaited"], (
+        "without waiting for a turn"
+    )
 
 
 async def test_a_late_call_never_takes_the_next_turns_claims(
