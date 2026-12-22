@@ -166,7 +166,7 @@ from daimon.core.defaults.report import compose_failure_reason
 from daimon.core.direct_messages import sealed_among
 from daimon.core.discord_card import card_message_body
 from daimon.core.discord_rest import classify_discord_member_404, reader_from_settings
-from daimon.core.door_selection import receiver_declared_for
+from daimon.core.door_selection import eligible_agent_doors
 from daimon.core.errors import DaimonError, TurnError, UserFacingError
 from daimon.core.evals.eval_tenant import is_eval_tenant
 from daimon.core.features.snapshot import FeaturePlace, may_turn_on, place_feature
@@ -6664,12 +6664,11 @@ class DaimonBot(commands.Bot):
                 and typed_mention(bot_user)
             )
 
+        receiver_settings = self.runtime.turn_deps.settings
         if (
             is_opening_mention(thread, self.user)
-            and any(
-                receiver_declared_for(door, agent_name=agent.name, workspace=f"discord:{guild_id}")
-                for door in self.runtime.settings.mcp_identity.doors
-            )
+            and receiver_settings is not None
+            and eligible_agent_doors(receiver_settings, agent, workspace=f"discord:{guild_id}")
             and still_original()
         ):
             completed = complete_opened_thread_admission(admission, thread_id=str(thread.id))

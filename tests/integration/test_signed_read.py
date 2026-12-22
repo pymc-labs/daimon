@@ -1126,8 +1126,6 @@ async def test_an_existing_thread_waits_until_the_agents_connector_is_removed(wo
     assert len(world.creates) == 2
 
 
-
-
 @pytest.mark.parametrize(
     "case",
     [
@@ -1136,6 +1134,7 @@ async def test_an_existing_thread_waits_until_the_agents_connector_is_removed(wo
         "undeclared",
         "other-agent",
         "other-server",
+        "endpoint-collision",
         "implicit",
         "missing",
         "refresh-failed",
@@ -1309,6 +1308,11 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
         legacy=False,
         before_request=provider,
         workspace="42" if case == "other-server" else GUILD,
+        other_servers=(
+            ({"name": "other", "url": world.wire.url, "issuer": "example", "audience": "other"},)
+            if case == "endpoint-collision"
+            else ()
+        ),
     )
     world.discord.server.hooks["threads"] = on_discord_thread_list
     if case == "timeout":
@@ -1511,6 +1515,9 @@ async def test_channel_mention_opens_a_public_thread(world, case, monkeypatch):
     assert origin.public_thread and origin.attended
     assert any(answer in post.message.payload_json for post in http.posts)
     snapshot = row.effective_config
+
+    if case == "endpoint-collision":
+        assert world.discord.server.reads["threads"] == 0
 
     if case not in successful | {"edit-after", "wrong-parent", "external"}:
         assert not snapshot.has_declared_receiver
