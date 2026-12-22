@@ -29,6 +29,7 @@ from daimon.core.provider_routine import routine_of_scope
 from daimon.core.routines import mounts_personal_memory
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores.routines import get_routine
+from daimon.core.turn_origin import origin_place
 from daimon.core.workflows.place import bound_step
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -97,7 +98,7 @@ async def open_host_memory(
         feature_place,
         keys=("memory_shared", "memory_personal", "memory_channel", "dm_memory_read_only"),
     )
-    is_dm = origin.thread_id.startswith("dm:")
+    is_dm = origin_place(origin) == "dm"
     read_only = (
         origin.memory_read_only is not False
         or (is_dm and features.on("dm_memory_read_only"))
@@ -116,6 +117,7 @@ async def open_host_memory(
                 )
                 or read_only
             )
+    read_only = read_only or (is_dm and not personal)
     if personal and chat is not None and not chat.personal_memory:
         # Mounted only for a conversation opened with it (the hub's), as on Claude.
         raise ToolError("This conversation was started without personal memory.")

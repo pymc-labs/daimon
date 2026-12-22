@@ -726,7 +726,14 @@ def test_multi_repo_helper_mounts_and_map_enter_snapshot() -> None:
     assert snapshot.github_repo_script_resource_id == "res_script"
 
 
-def test_the_personal_store_is_told_apart_by_id_whatever_the_mount_order() -> None:
+@pytest.mark.parametrize(
+    ("private_dm_id", "shared_read_only"),
+    [(None, False), ("routine:r1", False), ("dm:owner", True)],
+    ids=["room", "routine-transcript", "private-chat"],
+)
+def test_the_personal_store_is_told_apart_by_id_whatever_the_mount_order(
+    private_dm_id: str | None, shared_read_only: bool
+) -> None:
     personal = BetaManagedAgentsMemoryStoreResource(
         memory_store_id="memstore_alice", type="memory_store", access="read_write"
     )
@@ -735,8 +742,11 @@ def test_the_personal_store_is_told_apart_by_id_whatever_the_mount_order() -> No
     )
 
     for order in ((shared, personal), (personal, shared)):
+        session = _session_with_memory(*order)
+        if private_dm_id is not None:
+            session.metadata["daimon_private_dm"] = private_dm_id
         snapshot = _snapshot_from_created_session(
-            _session_with_memory(*order),
+            session,
             repo_token_issued_at=None,
             vault_id=None,
             sent_skills=[],
@@ -745,6 +755,12 @@ def test_the_personal_store_is_told_apart_by_id_whatever_the_mount_order() -> No
         assert snapshot.memory_store_id == "memstore_shared"
         assert snapshot.personal_memory_store_id == "memstore_alice"
         assert not snapshot.memory_read_only, "one writable mount is writable memory"
+        assert snapshot.shared_memory_read_only is shared_read_only
+        retrieved = snapshot_from_retrieved_session(
+            session, personal_memory_store_ids=("memstore_alice",)
+        )
+        assert fingerprint_identity(snapshot) == fingerprint_identity(retrieved)
+        assert retrieved.shared_memory_read_only is shared_read_only
 
 
 @pytest.mark.parametrize(
@@ -1128,6 +1144,54 @@ def _desired(system_override: str | None) -> SessionSnapshot:
         vault_id="vault_1",
         system_override=system_override,
     )
+
+
+@pytest.mark.parametrize(
+    ("sealed", "identity"),
+    [
+        (False, "1695627b8dea1cd8a7c2b5cdaf4a81c8885d974ac9ae098f576e1cff8ef1d088"),
+        (True, "6150a06a324ed12163fe3605ec31c9b4fbd52be62da8adefea619450acfe7552"),
+    ],
+    ids=["unsealed", "sealed"],
+)
+def test_room_memory_keeps_its_predeployment_snapshot_and_fingerprints(
+    sealed: bool, identity: str
+) -> None:
+    # Captured with the desired snapshot builder before private memory access was added.
+    snapshot = _desired_snapshot(
+        _agent(),
+        hidden_mcp_server_names=frozenset(),
+        env_sha256="abc",
+        memory_store_id="memstore_1",
+        personal_memory_store_id="memstore_personal",
+        memory_read_only=sealed,
+        vault_id="vault_1",
+    )
+    fields = snapshot.model_dump(mode="json", exclude_defaults=True)
+    assert fields == {
+        "ma_agent_id": "agent_research",
+        "model_id": "claude-sonnet-5",
+        "system_sha256": "00cfaff22b91d98da477bb5205abd4f50dc6ca0c227019522f004561496ed259",
+        "skills_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "environment_id": "env_science",
+        "github_mode": "app",
+        "repo_url": None,
+        "repo_branch": None,
+        "memory_store_id": "memstore_1",
+        "personal_memory_store_id": "memstore_personal",
+        "vault_id": "vault_1",
+        "tools_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "mcp_servers_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "env_sha256": "abc",
+        "agent_version": 3,
+        "agent_name": "research-bot",
+        **({"memory_read_only": True} if sealed else {}),
+    }
+    assert fingerprint_identity(snapshot) == identity
+    assert fingerprint_mutable(snapshot) == (
+        "3f92c9f6425be1ff76e2221345298a22700be07fc5a3aae122d0d10515d26ae3"
+    )
+    assert identity_change_reasons(SessionSnapshot.model_validate(fields), snapshot) == ()
 
 
 def test_a_system_override_is_what_the_desired_session_hashes() -> None:

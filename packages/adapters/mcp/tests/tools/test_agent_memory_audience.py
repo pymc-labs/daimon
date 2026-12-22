@@ -1,8 +1,4 @@
-"""Shared memory is read-only for a DM turn when the server's audience mode is `on`.
-
-The existing `dm_memory_read_only` switch and a narrow room's seal (via admission) already
-made it read-only; the mode adds to them. `shadow` logs and changes nothing; `off` is today.
-"""
+"""Private hosted turns can write personal memory unless the whole turn is read-only."""
 
 import uuid
 from collections.abc import Callable
@@ -39,6 +35,8 @@ def _origin(
     read_only: bool,
     attended: bool = True,
     record: str = "ma_agent",
+    platform: str = "discord",
+    parent: str = "channel",
 ) -> TurnOriginRow:
     return TurnOriginRow(
         id=uuid.uuid4(),
@@ -48,8 +46,8 @@ def _origin(
         memory_read_only=read_only,
         human_invocation=True,
         attended=attended,
-        platform="discord",
-        parent_channel_id="channel",
+        platform=platform,
+        parent_channel_id=parent,
         thread_id=thread,
         responder_ma_agent_id=record,
         responder_name="Agent",
@@ -82,16 +80,21 @@ async def _open(
     record: str = "ma_agent",
     keyed: bool = True,
     step: bool = False,
+    platform: str = "discord",
+    parent: str = "channel",
+    routine: bool = False,
+    write: bool = False,
 ) -> HostMemoryPlace:
     tenant, account = uuid.uuid4(), uuid.uuid4()
     auth: AuthIdentity = auth_identity(
         account,
         tenant,
         role=Role.USER,
-        platform="discord",
+        platform=platform,
         chat_agent_id=derive_agent_uuid(tenant_id=tenant, ma_agent_id=record),
         no_confirmation_surface=not selfhosted,
         anthropic_disabled=selfhosted,
+        host_builtins=routine,
         **({"workflow_run_id": uuid.uuid4(), "execution_id": uuid.uuid4()} if step else {}),
     )
     runtime = cast(
@@ -118,8 +121,10 @@ async def _open(
                 account,
                 thread,
                 read_only=read_only,
-                attended=chat_personal is None,
+                attended=chat_personal is None and not routine,
                 record=record,
+                platform=platform,
+                parent=parent,
             )
         ),
     )
@@ -134,6 +139,8 @@ async def _open(
     memory = await tools.open_host_memory(
         runtime, auth, origin_context_id="origin", personal=personal
     )
+    if write:
+        assert await tools._answer(memory.create("/test.md", "note")) == "Saved /test.md."  # pyright: ignore[reportPrivateUsage]
     return cast("Any", memory)._place  # pyright: ignore[reportPrivateUsage]
 
 
@@ -142,8 +149,8 @@ async def _open(
     [
         ("on", DM, False, False, True),
         ("on", ROOM, False, False, False),
-        ("shadow", DM, False, False, False),
-        ("off", DM, False, False, False),
+        ("shadow", DM, False, False, True),
+        ("off", DM, False, False, True),
         ("off", DM, False, True, True),
         ("off", ROOM, True, False, True),
         ("on", ROOM, True, False, True),
@@ -160,6 +167,81 @@ async def test_a_dm_turns_shared_memory_follows_the_mode(
 ) -> None:
     place = await _open(monkeypatch, mode=mode, thread=thread, read_only=read_only, switch=switch)
     assert place.read_only is expected
+    personal = await _open(
+        monkeypatch, mode=mode, thread=thread, read_only=read_only, switch=switch, personal=True
+    )
+    assert personal.read_only is (read_only or (thread == DM and (switch or mode == "on")))
+
+
+@pytest.mark.parametrize(
+    ("platform", "parent", "thread", "private"),
+    [
+        ("discord", "channel", DM, True),
+        ("slack", "D123", "1234.5678", True),
+        ("teams", "chat", "19:abc@unq.gbl.spaces", True),
+        ("discord", "channel", ROOM, False),
+    ],
+    ids=["discord-dm", "slack-dm", "teams-one-to-one", "room"],
+)
+async def test_hosted_memory_writes_in_chats(
+    monkeypatch: pytest.MonkeyPatch, platform: str, parent: str, thread: str, private: bool
+) -> None:
+    store = SimpleNamespace(records=AsyncMock(return_value=[]), create=AsyncMock(return_value=True))
+    monkeypatch.setattr(host_memory.HostMemory, "_store", AsyncMock(return_value=store))
+
+    async def write(*, personal: bool) -> None:
+        await _open(
+            monkeypatch,
+            mode="off",
+            platform=platform,
+            parent=parent,
+            thread=thread,
+            write=True,
+            personal=personal,
+        )
+
+    if private:
+        with pytest.raises(ToolError, match="Memory is read-only here"):
+            await write(personal=False)
+        store.create.assert_not_awaited()
+    else:
+        await write(personal=False)
+    await write(personal=True)
+    assert store.create.await_count == (1 if private else 2)
+
+
+@pytest.mark.parametrize("destination", ["owner-dm", "room", "own-transcript"])
+async def test_hosted_routine_memory_keeps_its_place_and_existing_restrictions(
+    monkeypatch: pytest.MonkeyPatch, destination: str
+) -> None:
+    routine_id = uuid.uuid4()
+    in_dm = destination == "owner-dm"
+    in_room = destination == "room"
+    row = SimpleNamespace(
+        destination_kind="channel" if in_room else None,
+        destination_id="room" if in_room else None,
+        channel_id="room" if in_room else None,
+    )
+    monkeypatch.setattr(tools, "get_routine", AsyncMock(return_value=row))
+
+    # The provider fire runs with built-ins enabled but has no routine claim.
+    # A non-DM provider fire already stamps the whole turn read-only.
+    async def open_memory(*, personal: bool) -> HostMemoryPlace:
+        return await _open(
+            monkeypatch,
+            mode="off",
+            thread=DM if in_dm else routine_scope_thread(routine_id),
+            routine=True,
+            read_only=not in_dm,
+            personal=personal,
+        )
+
+    assert (await open_memory(personal=False)).read_only
+    if in_room:
+        with pytest.raises(ToolError, match="no personal memory"):
+            await open_memory(personal=True)
+    else:
+        assert (await open_memory(personal=True)).read_only is not in_dm
 
 
 async def test_a_daimon_records_self_hosted_turn_opens_daimons_own_memory_with_no_key(

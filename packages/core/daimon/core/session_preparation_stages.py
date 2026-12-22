@@ -348,6 +348,7 @@ async def desired_snapshot_for(
     public_url: str | None,
     requires_chat_session: bool = False,
     memory_read_only: bool = False,
+    shared_memory_read_only: bool = False,
     asks_before_publishing: bool = False,
     confirmed_tools: frozenset[str] = frozenset(),
     daimon_rule_tools: frozenset[str] = frozenset(),
@@ -416,6 +417,20 @@ async def desired_snapshot_for(
             identity=identity,
         )
 
+    shared_memory_read_only = shared_memory_read_only and memory_hold is None
+    if (
+        shared_memory_read_only
+        and recorded is not None
+        and recorded.ma_agent_id == agent.id
+        and recorded.memory_scope is None
+    ):
+        # A live private session with a missing mount is already safe. Retry mounting
+        # on its next fresh session, even if a store binding now exists in the DB.
+        if recorded.memory_store_id is None:
+            memory_store_id = None
+        if recorded.personal_memory_store_id is None:
+            personal_memory_store_id = None
+
     excluded = (
         valid_unavailable_repo_urls(recorded, now=dt.datetime.now(dt.UTC))
         if recorded is not None
@@ -474,6 +489,7 @@ async def desired_snapshot_for(
         repo_branch=None,
         memory_store_id=memory_store_id,
         memory_read_only=memory_read_only,
+        shared_memory_read_only=shared_memory_read_only,
         personal_memory_store_id=personal_memory_store_id,
         asks_before_publishing=asks_before_publishing,
         confirmed_tools=confirmed_tools,

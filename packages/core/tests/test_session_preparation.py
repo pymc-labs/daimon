@@ -66,6 +66,7 @@ from daimon.core.stores.agent_files import list_agent_files
 from daimon.core.stores.agent_memory_stores import (
     get_memory_store_id,
     get_personal_memory_store_id,
+    insert_memory_store,
 )
 from daimon.core.stores.channel_skills import add_channel_skill
 from daimon.core.stores.domain import AccountRow, Role, TenantRow, ThreadSessionRow
@@ -2741,6 +2742,74 @@ async def test_tightening_memory_access_never_runs_the_writable_session(
         assert third.ma_session_id == second.ma_session_id
 
 
+@pytest.mark.parametrize("memory", ["both", "shared-only", "shared-off", "shared-unavailable"])
+async def test_existing_private_chat_tightens_shared_memory_at_most_once(
+    memory: str,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    transport.fail_shared_memory_create = memory == "shared-unavailable"
+    deps = _deps(db_session_factory, transport)
+    admission = _admission(account=account)
+    if memory == "shared-only":
+        admission = _with_features(admission, memory_personal="off")
+    if memory == "shared-off":
+        admission = _with_features(admission, memory_shared="off")
+    scope = "dm:private-chat"
+    # Create the pre-deployment resources in the same slot without the new mount policy.
+    old = await _prepare(deps, admission, tenant=tenant, account=account, thread_id=scope)
+    assert isinstance(old, PreparedTurn)
+    assert all(mount.access == "read_write" for mount in _mounted_stores(transport, old))
+    if memory == "shared-unavailable":
+        assert old.snapshot is not None and old.snapshot.memory_store_id is None
+        # A store becomes available after this session failed to mount it.
+        async with db_session_factory.begin() as session:
+            await insert_memory_store(
+                session,
+                tenant_id=tenant.id,
+                agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=admission.agent.id),
+                memory_store_id="memstore_recovered",
+            )
+
+    async def forbidden_checkpoint(**kwargs: Any) -> Any:
+        pytest.fail("the predecessor must not execute a checkpoint with writable shared memory")
+
+    private = replace(admission, private_dm_id=scope)
+    next_turn = await _prepare(
+        deps,
+        private,
+        tenant=tenant,
+        account=account,
+        thread_id=scope,
+        transfer=forbidden_checkpoint,
+    )
+    assert isinstance(next_turn, PreparedTurn)
+    if memory in ("both", "shared-only"):
+        assert next_turn.ma_session_id != old.ma_session_id
+        assert next_turn.continuity.applied == ("memory_access",)
+        assert next_turn.continuity.transfer_kind is None
+        assert next_turn.snapshot is not None and next_turn.snapshot.shared_memory_read_only
+        shared_id = next_turn.snapshot.memory_store_id
+        personal_id = next_turn.snapshot.personal_memory_store_id
+        mounts = {
+            mount.memory_store_id: mount.access for mount in _mounted_stores(transport, next_turn)
+        }
+        assert shared_id is not None and mounts[shared_id] == "read_only"
+        if memory == "both":
+            assert personal_id is not None and mounts[personal_id] == "read_write"
+    else:
+        assert next_turn.ma_session_id == old.ma_session_id
+
+    third = await _prepare(deps, private, tenant=tenant, account=account, thread_id=scope)
+    assert isinstance(third, PreparedTurn)
+    assert third.ma_session_id == next_turn.ma_session_id
+    assert transport.creates == (2 if memory in ("both", "shared-only") else 1)
+
+
 async def _repoint_shared_store(
     sessionmaker: async_sessionmaker[AsyncSession], *, tenant: TenantRow, store_id: str
 ) -> None:
@@ -2873,8 +2942,18 @@ def test_only_a_mounted_store_that_changes_is_a_memory_boundary(
         (False, True, False, False, "discord"),
         (False, True, True, True, "discord"),
         (False, True, True, True, "teams"),
+        (False, True, False, False, "teams"),
+        (False, True, False, False, "slack"),
     ],
-    ids=["open-channel", "sealed-thread", "open-dm", "restricted-dm", "restricted-teams-chat"],
+    ids=[
+        "open-channel",
+        "sealed-thread",
+        "open-dm",
+        "restricted-dm",
+        "restricted-teams-chat",
+        "open-teams-chat",
+        "open-slack-dm",
+    ],
 )
 async def test_admission_origin_controls_the_actual_memory_mount(
     sealed: bool,
@@ -2939,8 +3018,14 @@ async def test_admission_origin_controls_the_actual_memory_mount(
     assert fresh.snapshot.memory_store_id is not None
     assert fresh.snapshot.memory_read_only is expected
     observed = await deps.anthropic.beta.sessions.retrieve(fresh.ma_session_id)
-    memory = next(r for r in observed.resources if r.type == "memory_store")
-    assert memory.access == ("read_only" if expected else "read_write")
+    mounts = {r.memory_store_id: r.access for r in observed.resources if r.type == "memory_store"}
+    assert fresh.snapshot.personal_memory_store_id is not None
+    assert mounts[fresh.snapshot.memory_store_id] == (
+        "read_only" if expected or is_dm else "read_write"
+    )
+    assert mounts[fresh.snapshot.personal_memory_store_id] == (
+        "read_only" if expected else "read_write"
+    )
 
 
 async def test_restricted_turn_replaces_a_missing_legacy_session_safely(

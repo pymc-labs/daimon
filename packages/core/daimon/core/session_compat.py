@@ -166,6 +166,12 @@ def _without(urls: tuple[str, ...], excluded: tuple[str, ...]) -> tuple[str, ...
     return tuple(url for url in urls if url not in excluded) if excluded else urls
 
 
+def tightens_shared_memory(recorded: SessionSnapshot | None, desired: SessionSnapshot) -> bool:
+    return desired.shared_memory_read_only and (
+        recorded is None or not (recorded.shared_memory_read_only or recorded.memory_read_only)
+    )
+
+
 def identity_change_reasons(
     recorded: SessionSnapshot, desired: SessionSnapshot, *, now: datetime | None = None
 ) -> tuple[ChangeReason, ...]:
@@ -203,7 +209,11 @@ def identity_change_reasons(
         (recorded.repo_url != desired.repo_url, "repo_url"),
         (recorded.repo_branch != desired.repo_branch, "repo_branch"),
         (recorded.memory_store_id != desired.memory_store_id, "memory_store"),
-        (recorded.memory_read_only != desired.memory_read_only, "memory_access"),
+        (
+            recorded.memory_read_only != desired.memory_read_only
+            or tightens_shared_memory(recorded, desired),
+            "memory_access",
+        ),
         (
             # A session running without the caller's personal store keeps
             # running: adding it is no reason to end a live conversation, and

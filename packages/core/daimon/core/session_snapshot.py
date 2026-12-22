@@ -274,8 +274,9 @@ class SessionSnapshot(BaseModel):
     repo_branch: str | None
     memory_store_id: str | None
     memory_read_only: bool = False
-    # The caller's own store (`memory_resource`), mounted beside the shared one
-    # with the same access. None for a session created without it, including
+    shared_memory_read_only: bool = Field(default=False, exclude_if=lambda value: not value)
+    # The caller's own store (`memory_resource`), mounted beside the shared one.
+    # None for a session created without it, including
     # every session from before it existed: `session_compat` never replaces a
     # session only to add it.
     personal_memory_store_id: str | None = None
@@ -471,6 +472,14 @@ def hash_env_bytes(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
+def private_chat_shared_memory_read_only(private_dm_id: str | None) -> bool:
+    """A routine's private transcript stamp alone does not make it a private chat."""
+    # The defaults package imports the stores that depend on SessionSnapshot.
+    from daimon.core.defaults.metadata import is_private_routine_stamp
+
+    return private_dm_id is not None and not is_private_routine_stamp(private_dm_id)
+
+
 def fingerprint_identity(snapshot: SessionSnapshot) -> str:
     fields = _IDENTITY_FIELDS
     if snapshot.github_mode == "app":
@@ -483,6 +492,8 @@ def fingerprint_identity(snapshot: SessionSnapshot) -> str:
         # Only when set, so every snapshot without one keeps the fingerprint
         # it was recorded with.
         fields = (*fields, "personal_memory_store_id")
+    if snapshot.shared_memory_read_only:
+        fields = (*fields, "shared_memory_read_only")
     if snapshot.mcp_hold is not None:
         fields = (*fields, "mcp_hold")
     if snapshot.memory_scope is not None:
@@ -629,6 +640,8 @@ def _snapshot_from_session(
     github_mode: Literal["legacy", "app"] = "app",
     personal_memory_store_ids: Collection[str] = (),
 ) -> SessionSnapshot:
+    from daimon.core.defaults.metadata import MA_METADATA_KEY_PRIVATE_DM
+
     env_resource_id: str | None = None
     resolved_env_file_id = env_file_id
     repo_resource_id: str | None = None
@@ -644,6 +657,7 @@ def _snapshot_from_session(
     memory_store_id: str | None = None
     personal_memory_store_id: str | None = None
     memory_accesses: list[str | None] = []
+    shared_memory_access: str | None = None
 
     for resource in session.resources:
         if isinstance(resource, BetaManagedAgentsFileResource):
@@ -677,6 +691,7 @@ def _snapshot_from_session(
                 personal_memory_store_id = resource.memory_store_id
             else:
                 memory_store_id = resource.memory_store_id
+                shared_memory_access = resource.access
             memory_accesses.append(resource.access)
 
     # Read-only only when every memory mount is: one writable mount, shared or
@@ -699,6 +714,8 @@ def _snapshot_from_session(
         repo_branch=None if github_mode == "app" else repo_branch,
         memory_store_id=memory_store_id,
         memory_read_only=memory_read_only,
+        shared_memory_read_only=shared_memory_access == "read_only"
+        and private_chat_shared_memory_read_only(metadata.get(MA_METADATA_KEY_PRIVATE_DM)),
         personal_memory_store_id=personal_memory_store_id,
         vault_id=vault_id if vault_id is not None else next(iter(session.vault_ids), None),
         chat_session_id=session.metadata.get(MA_METADATA_KEY_CHAT_SESSION),
@@ -959,6 +976,7 @@ def desired_snapshot(
     chat_session_id: str | None = None,
     env_file_id: str | None = None,
     memory_read_only: bool = False,
+    shared_memory_read_only: bool = False,
     personal_memory_store_id: str | None = None,
     asks_before_publishing: bool = False,
     confirmed_tools: frozenset[str] = frozenset(),
@@ -1000,6 +1018,7 @@ def desired_snapshot(
     session's `SessionIdentity`, `identity_features` what it stores.
     """
     skills = session_skills(agent, channel_skills, identity=identity)
+    shared_memory_read_only = shared_memory_read_only and memory_store_id is not None
     return SessionSnapshot(
         ma_agent_id=agent.id,
         model_id=agent.model.id,
@@ -1020,8 +1039,12 @@ def desired_snapshot(
         # provisioning outage does not cause a replacement on every turn. Either
         # store counts: a session holding only a personal mount (the shared
         # provisioning failed) still has memory a read-only turn must not write.
-        memory_read_only=memory_read_only
-        and (memory_store_id is not None or personal_memory_store_id is not None),
+        memory_read_only=(
+            memory_read_only
+            and (memory_store_id is not None or personal_memory_store_id is not None)
+        )
+        or (shared_memory_read_only and personal_memory_store_id is None),
+        shared_memory_read_only=shared_memory_read_only,
         personal_memory_store_id=personal_memory_store_id,
         vault_id=vault_id,
         chat_session_id=chat_session_id,
