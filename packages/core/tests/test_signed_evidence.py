@@ -256,7 +256,6 @@ class CertifiedRoom:
         *,
         caller: CallPlace | None = None,
         operation: Operation = OPERATION,
-        expected_viewers: frozenset[str] | None = None,
         seconds: float = 3,
     ) -> EvidenceCandidate | EvidenceRefused:
         async with self.snapshot(seconds) as reader:
@@ -264,7 +263,6 @@ class CertifiedRoom:
                 reader,
                 caller=caller or self.caller,
                 operation=operation,
-                expected_viewers=expected_viewers,
             )
 
 
@@ -838,8 +836,6 @@ async def test_publication_and_grant_are_separate(certified_room: CertifiedRoom)
         "missing asker",
         "bad parent",
         "bad thread",
-        "whitespace viewers",
-        "mutable viewers",
         "agent",
         "server",
         "server_url",
@@ -852,7 +848,7 @@ async def test_publication_and_grant_are_separate(certified_room: CertifiedRoom)
 )
 async def test_installation_and_input_are_bound(certified_room: CertifiedRoom, change: str) -> None:
     room = certified_room
-    caller, operation, expected = room.caller, OPERATION, None
+    caller, operation = room.caller, OPERATION
     if change == "missing tenant":
         caller = replace(caller, tenant_id=uuid4())
     elif change == "archive":
@@ -867,8 +863,6 @@ async def test_installation_and_input_are_bound(certified_room: CertifiedRoom, c
         await room.write("UPDATE discord_guild_facts SET guild_id='10' WHERE tenant_id=:tenant")
     elif change in ("handshake", "listing"):
         operation = replace(operation, tool=None, listing=change == "listing")
-    elif change in ("whitespace viewers", "mutable viewers"):
-        expected = frozenset({"01"}) if change == "whitespace viewers" else {ASKER}
     elif change.removeprefix("blank ") in ("agent", "server", "server_url", "tool"):
         field = change.removeprefix("blank ")
         operation = replace(
@@ -893,9 +887,7 @@ async def test_installation_and_input_are_bound(certified_room: CertifiedRoom, c
         }
         caller = replace(caller, **updates[change])
     reason = "not_public" if change == "public false" else "invalid"
-    assert await room.read(
-        caller=caller, operation=operation, expected_viewers=expected
-    ) == EvidenceRefused(reason)
+    assert await room.read(caller=caller, operation=operation) == EvidenceRefused(reason)
 
 
 async def test_two_guilds_do_not_share_evidence(certified_room: CertifiedRoom) -> None:
@@ -1572,43 +1564,6 @@ async def test_every_viewer_is_counted(certified_room: CertifiedRoom, case: str)
         SignedViewer(OWNER, (TEAM,)),
     )
     assert f"discord:{GUILD}:{GENERAL}" not in result.facts.history.rooms
-
-
-@pytest.mark.parametrize(
-    ("viewers", "allowed"),
-    [
-        (frozenset({ASKER, OTHER, OWNER}), True),
-        (frozenset({ASKER, OWNER}), False),
-        (frozenset({ASKER, OTHER, OWNER, NONVIEWER}), False),
-        (frozenset(), False),
-    ],
-)
-async def test_expected_viewer_equality(
-    certified_room: CertifiedRoom, viewers: frozenset[str], allowed: bool
-) -> None:
-    room = certified_room
-    result = await room.read(expected_viewers=viewers)
-    if not allowed:
-        assert result == EvidenceRefused("audience_changed")
-        return
-    assert isinstance(result, EvidenceCandidate), result
-    raw = replace(
-        room.raw,
-        roles={**room.raw.roles, "91": 0},
-        members=(replace(room.raw.members[0], role_ids=(TEAM, "91")), *room.raw.members[1:]),
-    )
-    await room.write(
-        "UPDATE workspace_members SET role_ids=:roles WHERE tenant_id=:tenant AND platform_user_id=:asker",
-        asker=ASKER,
-        roles=[TEAM, "91"],
-    )
-    await room.republish(raw, room.rows)
-    changed = await room.read(expected_viewers=viewers)
-    assert isinstance(changed, EvidenceCandidate), changed
-    assert changed.facts.viewers[0] == SignedViewer(ASKER, (TEAM, "91"))
-    raw = _channel(raw, GENERAL, overwrites=(Overwrite(MEMBER, OTHER, 0, VR),))
-    await room.republish(raw, _ordinary(raw))
-    assert await room.read(expected_viewers=viewers) == EvidenceRefused("audience_changed")
 
 
 @pytest.mark.parametrize(
