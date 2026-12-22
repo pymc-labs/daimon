@@ -291,12 +291,6 @@ async def _compare_execution(
             raise ExecutionRefused("invocation" if pin is None else "changed")
         if isinstance(origin, str):
             raise ExecutionRefused(origin)
-        if (
-            isinstance(identity, SessionCredential)
-            and identity.one_turn
-            and grant != str(origin.id)
-        ):
-            raise ExecutionRefused("changed")
         if pin is not None and (
             origin.id,
             origin.platform_message_id,

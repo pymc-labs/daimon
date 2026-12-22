@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Final, cast
 import httpx
 import structlog
 from daimon.adapters.mcp.auth.verifier import CHAT_EXECUTION_CLAIM, TOKEN_JTI_CLAIM
-from daimon.adapters.mcp.door_relay import served_receiver
+from daimon.adapters.mcp.door_relay import SessionRequest, served_receiver
 from daimon.adapters.mcp.eval_mcp import answer_relayed
 from daimon.adapters.mcp.identity_relay import read_capped_body
 from daimon.adapters.mcp.middleware.host_call_gate import schema_problem
@@ -118,7 +118,7 @@ class RelayTurn:
 LoadConnectors = Callable[["RelayTurn", "TurnOriginRow"], Awaitable[Mapping[str, Connector]]]
 TokenFor = Callable[[RelayTurn, Connector], Awaitable[str | None]]
 OpenSession = Callable[[str, str], AbstractAsyncContextManager[McpToolSession]]
-SignedDoor = Callable[[Request, SessionCredential], Awaitable[Response]]
+SignedDoor = Callable[[SessionRequest], Awaitable[Response]]
 PostCard = Callable[[RelayTurn, "TurnOriginRow", "HostCallCardRow"], Awaitable[bool]]
 Tools = tuple[dict[str, JsonValue], ...]
 
@@ -134,8 +134,8 @@ def _uuid(raw: object) -> uuid.UUID | None:
         return None
 
 
-def relay_turn(claims: Mapping[str, object]) -> RelayTurn | None:
-    """The turn a provider-turn or self-hosted chat credential names; None for any other."""
+def _chat_turn(claims: Mapping[str, object]) -> RelayTurn | None:
+    """The turn that any chat credential names; `relay_turn` and `session_credential` pick."""
     account, tenant = _uuid(claims.get("sub")), _uuid(claims.get("tenant_id"))
     agent, session = _uuid(claims.get("chat_agent_id")), claims.get("chat_session_id")
     platform, exp = claims.get("platform"), claims.get("exp")
@@ -147,12 +147,6 @@ def relay_turn(claims: Mapping[str, object]) -> RelayTurn | None:
         or not session
         or not isinstance(platform, str)
         or claims.get(CHAT_EXECUTION_CLAIM) is not True
-        # A provider turn's credential (cards) or a self-hosted harness's (asks itself);
-        # Managed Agents call connectors natively. Only a pressed card names a call.
-        or (
-            claims.get("no_confirmation_surface") is not True
-            and (claims.get("anthropic_disabled") is not True or "confirmed_call" in claims)
-        )
         # A malformed binding must not read as "no requester": refuse it, as identity does.
         or any(
             claims.get(name) is not None and _uuid(claims.get(name)) is None
@@ -183,46 +177,44 @@ def relay_turn(claims: Mapping[str, object]) -> RelayTurn | None:
     )
 
 
-def session_credential(claims: Mapping[str, object]) -> SessionCredential | None:
-    """The one session and person a chat credential names; None for a shared or card one.
+def relay_turn(claims: Mapping[str, object]) -> RelayTurn | None:
+    """The turn a provider-turn or self-hosted chat credential names; None for any other."""
+    # A provider turn's credential (cards) or a self-hosted harness's (asks itself);
+    # Managed Agents call connectors natively. Only a pressed card names a call.
+    if claims.get("no_confirmation_surface") is True or (
+        claims.get("anthropic_disabled") is True and "confirmed_call" not in claims
+    ):
+        return _chat_turn(claims)
+    return None
 
-    `relay_turn` has no Managed Agents credential, and keeps less of the hold and the expiry
-    than a signed read checks.
-    """
-    account, tenant = _uuid(claims.get("sub")), _uuid(claims.get("tenant_id"))
-    agent, jti = _uuid(claims.get("chat_agent_id")), _uuid(claims.get(TOKEN_JTI_CLAIM))
-    grant, exp = claims.get("chat_session_id"), claims.get("exp")
-    asker, hold = claims.get("platform_user_id"), claims.get(HOLD_CLAIM)
+
+def session_credential(claims: Mapping[str, object]) -> SessionCredential | None:
+    """The Managed Agents session a chat credential names; None for one `relay_turn` serves."""
+    turn, hold = _chat_turn(claims), claims.get(HOLD_CLAIM)
     if (
-        account is None
-        or tenant is None
-        or agent is None
-        or jti is None
-        or not isinstance(grant, str)
-        or not grant
-        or not isinstance(exp, int)
-        or claims.get(CHAT_EXECUTION_CLAIM) is not True
-        or claims.get("requester_account_id") is not None
-        or claims.get("confirmed_call") is not None
+        turn is None
+        or claims.get("no_confirmation_surface") is True
+        or claims.get("anthropic_disabled") is True
+        or turn.shared
+        or turn.confirmed_call_id is not None
+        or turn.token_jti is None
+        or turn.expires_at is None
     ):
         return None
+    asker = claims.get("platform_user_id")
     try:
-        held = None if hold is None else parse_hold_claim(hold)
+        return SessionCredential(
+            tenant_id=turn.tenant_id,
+            account_id=turn.account_id,
+            agent_id=turn.agent_id,
+            grant=turn.chat_session_id,
+            hold=None if hold is None else parse_hold_claim(hold),
+            jti=turn.token_jti,
+            expires_at=turn.expires_at,
+            asker_user_id=asker if isinstance(asker, str) else None,
+        )
     except ValueError:
         return None
-    return SessionCredential(
-        tenant_id=tenant,
-        account_id=account,
-        agent_id=agent,
-        grant=grant,
-        hold=held,
-        jti=jti,
-        expires_at=datetime.fromtimestamp(exp, UTC),
-        asker_user_id=asker if isinstance(asker, str) else None,
-        one_turn=any(
-            claims.get(name) is True for name in ("no_confirmation_surface", "anthropic_disabled")
-        ),
-    )
 
 
 def _reply(request_id: JsonValue, result: Mapping[str, JsonValue]) -> Response:
@@ -233,6 +225,24 @@ def _error(request_id: JsonValue, code: int, message: str) -> Response:
     return JSONResponse(
         {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
     )
+
+
+def _handshake(request_id: JsonValue, method: str, key: str) -> Response | None:
+    """The answer to anything but a list or a call, alike for connectors and receivers."""
+    if method == "initialize":
+        return _reply(
+            request_id,
+            {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": key, "version": "0"},
+            },
+        )
+    if method == "ping":
+        return _reply(request_id, {})
+    if method not in ("tools/list", "tools/call"):
+        return _error(request_id, -32601, "Method not found")
+    return None
 
 
 def _tool_text(text: str) -> dict[str, JsonValue]:
@@ -279,17 +289,9 @@ class ConnectorRelay:
             return Response(status_code=401)
         turn = relay_turn(access.claims)
         credential = session_credential(access.claims)
-        if (
-            self._signed_door is not None
-            and credential is not None
-            and await self._is_receiver(request, access.claims, credential, turn)
-        ):
-            if request.method != "POST":
-                return Response(status_code=405)
-            return await self._signed_door(request, credential)
-        if turn is None:
+        if turn is None and credential is None:
             return Response(status_code=403)
-        if not deployment_on(self._settings, FEATURE, turn.platform):
+        if turn is not None and not deployment_on(self._settings, FEATURE, turn.platform):
             return Response(status_code=404)
         if request.method != "POST":
             return Response(status_code=405)
@@ -307,29 +309,20 @@ class ConnectorRelay:
         params = params if isinstance(params, dict) else {}
         if "id" not in message:
             return Response(status_code=202)  # A notification: nothing upstream needs it.
+        key = str(request.path_params["server_key"])
+        if credential is not None:
+            return await self._session_request(key, credential, access.claims, message)
+        assert turn is not None
         if is_eval_tenant(turn.tenant_id):
-            key = str(request.path_params["server_key"])
             return await answer_relayed(self._world, access.claims, key, message)
         origin = await self._origin(turn)
         if origin is None:
             return Response(status_code=403)
-        key = str(request.path_params["server_key"])
         connector = (await self._turn_connectors(turn, origin)).get(key)
         if connector is None:
             return Response(status_code=404)
-        if method == "initialize":
-            return _reply(
-                request_id,
-                {
-                    "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": key, "version": "0"},
-                },
-            )
-        if method == "ping":
-            return _reply(request_id, {})
-        if method not in ("tools/list", "tools/call"):
-            return _error(request_id, -32601, "Method not found")
+        if (answer := _handshake(request_id, method, key)) is not None:
+            return answer
         if turn.held and key not in held_connectors((key,)):
             return _error(request_id, -32001, REFUSED_TEXT)
         token = await self._token_for(turn, connector)
@@ -361,35 +354,35 @@ class ConnectorRelay:
                 return _error(request_id, -32002, FAILED_TEXT)
             return _reply(request_id, _tool_text(FAILED_TEXT))
 
-    async def _is_receiver(
+    async def _session_request(
         self,
-        request: Request,
-        claims: Mapping[str, object],
+        key: str,
         credential: SessionCredential,
-        turn: RelayTurn | None,
-    ) -> bool:
-        """Whether this name is a declared signed receiver here, and no connector's.
+        claims: Mapping[str, object],
+        message: dict[str, JsonValue],
+    ) -> Response:
+        """A Managed Agents session's request. It calls its connectors itself, so the only
+        thing here for it is a declared signed receiver of its own workspace. The signed
+        handler reads the agent's connectors afresh for each call, and refuses a shared name.
 
-        The agent's own connector keeps its name, as when receivers are installed
-        (`door_conflicts`). Managed Agents call connectors themselves, so theirs are never at
-        this address, and the signed handler refuses on a conflict. It decides every request
-        afresh: this picks a handler and permits nothing.
+        Connecting is answered whatever the place, turn or declaration, because a refused
+        session goes without the tools for that turn.
         """
-        served = served_receiver(self._settings, str(request.path_params["server_key"]))
-        if served is None or is_eval_tenant(credential.tenant_id):
-            return False
-        _, declaration = served
+        request_id, method = message["id"], str(message["method"])
+        if (answer := _handshake(request_id, method, key)) is not None:
+            return answer
+        served = served_receiver(self._settings, key)
         workspace = f"{claims.get('platform')}:{claims.get('external_id')}"
-        if declaration.workspaces != frozenset({workspace}):
-            return False
-        if turn is None:
-            return not credential.one_turn
-        origin = await self._origin(turn)
-        return (
-            origin is not None
-            and origin.responder_name in declaration.agents
-            and declaration.name not in await self._turn_connectors(turn, origin)
-        )
+        if (
+            self._signed_door is not None
+            and served is not None
+            and served[1].workspaces == frozenset({workspace})
+            and not is_eval_tenant(credential.tenant_id)
+        ):
+            return await self._signed_door(SessionRequest(credential, *served, message))
+        if method == "tools/list":
+            return _reply(request_id, {"tools": []})
+        return _error(request_id, -32001, REFUSED_TEXT)
 
     def _report(self, turn: RelayTurn, code: OpsCode, key: str, reason: str) -> None:
         report_ops_event(

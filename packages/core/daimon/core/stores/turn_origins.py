@@ -195,18 +195,21 @@ async def get_session_origin(
     *,
     tenant_id: uuid.UUID,
     account_id: uuid.UUID,
-    platform: str,
+    platform: str | None,
     chat_session_id: str,
     now: datetime,
 ) -> TurnOriginRow | None:
-    """Resolve exactly one live origin bound to the signed execution grant."""
+    """Resolve exactly one live origin bound to the signed execution grant.
+
+    `platform` None finds it wherever the turn runs: one person's grant can be on the web.
+    """
     rows = list(
         await session.scalars(
             select(TurnOrigin)
             .where(
                 TurnOrigin.tenant_id == tenant_id,
                 TurnOrigin.account_id == account_id,
-                TurnOrigin.platform == platform,
+                *(() if platform is None else (TurnOrigin.platform == platform,)),
                 TurnOrigin.chat_session_id == chat_session_id,
                 TurnOrigin.expires_at > now,
             )

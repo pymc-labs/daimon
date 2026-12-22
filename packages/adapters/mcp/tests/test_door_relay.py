@@ -48,7 +48,7 @@ from mux.testing.drivers.anthropic.ma import MARouter, list_response
 from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
 from mux.testing.isolated_sdk import build_async_anthropic
 from pydantic import BaseModel, SecretStr, ValidationError
-from sqlalchemy import exc
+from sqlalchemy import event, exc
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -57,9 +57,14 @@ from starlette.routing import Mount, Route
 from structlog.testing import capture_logs
 
 from packages.core.tests.conftest import origin_clock as origin_clock
-from packages.core.tests.test_door_decision import AGENT_PATH, SECRET, SESSION_PATH
+from packages.core.tests.test_door_decision import (
+    AGENT_PATH,
+    SECRET,
+    SESSION_PATH,
+    _expected_storage,
+)
 from packages.core.tests.test_door_decision import read_setup as read_setup
-from packages.core.tests.test_signed_evidence import AGENT, GENERAL, _at
+from packages.core.tests.test_signed_evidence import AGENT, ASKER, GENERAL, _at
 from packages.core.tests.test_signed_evidence import certified_room as certified_room
 from packages.core.tests.test_signed_evidence import sessions as sessions
 
@@ -253,10 +258,11 @@ class Entry:
         if credential is not None:
 
             async def relayed(request):
-                return await handler(request, credential)
+                served = door_relay.served_receiver(self.settings, "tools")
+                message = await request.json()
+                return await handler(door_relay.SessionRequest(credential, *served, message))
 
-            route = Route("/mcp/connectors/{server_key}", relayed, methods=["GET", "POST"])
-            inner = Starlette(routes=[route])
+            inner = Starlette(routes=[Route(path, relayed, methods=["POST"])])
         mounted = Starlette(routes=[Mount(prefix, app=inner)]) if prefix else inner
 
         async def app(scope, receive, send):
@@ -914,7 +920,6 @@ def _session_credential(discovery, **changes):
             "jti": uuid4(),
             "expires_at": datetime.now(UTC) + timedelta(minutes=5),
             "asker_user_id": "1",
-            "one_turn": False,
         }
         | changes
     )
@@ -929,6 +934,8 @@ def _session_credential(discovery, **changes):
         "held",
         "provider",
         "slow-provider",
+        "disconnected",
+        "paginated",
         "archived",
         "receiver",
         "receiver-error",
@@ -938,7 +945,7 @@ def _session_credential(discovery, **changes):
     ],
 )
 async def test_a_session_tool_list_answers_whatever_fails(discovery, wire, case):
-    """A provider that gets an error for a tool list may fail the whole turn."""
+    """An error here would cost the session its connection, so the list is empty instead."""
     endpoint, changes, options = discovery.entry, {}, {}
     if case in {"provider", "archived", "another-agent"}:
         status = {"status": 503} if case == "provider" else {}
@@ -949,7 +956,17 @@ async def test_a_session_tool_list_answers_whatever_fails(discovery, wire, case)
         discovery.queue(cold=True)
     if case == "slow-provider":
         discovery.on_lookup = asyncio.Event().wait
-        options["list_seconds"] = 0.05
+        # The request's own 70 seconds, nearly spent.
+        options["monotonic"] = lambda: asyncio.get_running_loop().time() - 69.95
+    elif case == "disconnected":
+        # The server goes away as the turn is looked up, after the agent was found.
+        engine = endpoint.sessions.kw["bind"].sync_engine
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def drop(connection, cursor, statement, *_):
+            if "FROM turn_origins" in statement:
+                connection.connection.driver_connection.terminate()
+
     elif case == "held":
         changes["hold"] = TurnHold("discord", GENERAL, client=False)
     elif case == "expired":
@@ -976,8 +993,13 @@ async def test_a_session_tool_list_answers_whatever_fails(discovery, wire, case)
 
     with capture_logs() as logs:
         response = await endpoint.request(
-            LIST, path=RELAY, credential=_session_credential(discovery, **changes), **options
+            LIST | ({"params": {"cursor": "2"}} if case == "paginated" else {}),
+            path=RELAY,
+            credential=_session_credential(discovery, **changes),
+            **options,
         )
+    if case == "disconnected":
+        event.remove(engine, "before_cursor_execute", drop)
     tools = {
         "answered": b'{"name":"summary","inputSchema":{}},{"name":"read","inputSchema":{}}',
         "operator-denied": b'{"name":"summary","inputSchema":{}}',
@@ -992,22 +1014,61 @@ async def test_a_session_tool_list_answers_whatever_fails(discovery, wire, case)
     assert "private-error" not in repr(logs)
 
 
-async def test_a_session_request_is_checked_before_the_receiver(discovery, wire):
-    credential = _session_credential(discovery)
-    for body, path, method, status in (
-        (PING, RELAY + "?x=1", "POST", 503),
-        (PING, "/mcp/connectors/%74ools", "POST", 503),
-        (PING, "/mcp/connectors/other", "POST", 503),
-        (PING, RELAY, "GET", 503),
-        ([LIST], RELAY, "POST", 400),
-        (LIST | {"params": {"cursor": "2"}}, RELAY, "POST", 400),
-        (CALL | {"method": "resources/list"}, RELAY, "POST", 400),
-    ):
+async def test_a_malformed_session_call_reaches_nobody(discovery, wire):
+    for params in ({"name": "read", "arguments": {}, "extra": 1}, {"arguments": {}}, []):
         response = await discovery.entry.request(
-            body, path=path, method=method, credential=credential
+            CALL | {"params": params}, path=RELAY, credential=_session_credential(discovery)
         )
-        assert (response.status_code, response.content) == (status, b"")
+        assert (response.status_code, response.content) == (400, b"")
     assert not wire.posts and not discovery.script.requests
+
+
+@pytest.mark.parametrize("proof", ["receiver-token", "session"])
+async def test_an_answer_recorded_during_the_read_stops_it(signed_call, read_setup, wire, proof):
+    """A second read of one message: the turn's row records the first while this one is decided."""
+    setup, options = read_setup, {}
+    authority = setup.issued.facts.authority
+    if proof == "session":
+        async with setup.sessions.begin() as db:
+            _, jti, expires_at = await mint_chat_mcp_token(
+                db,
+                account_id=authority.account_id,
+                agent_id=authority.agent_id,
+                secret=SECRET.encode(),
+                now=_at(1),
+                chat_session_id=authority.relay.grant,
+            )
+        credential = SessionCredential(
+            tenant_id=authority.tenant_id,
+            account_id=authority.account_id,
+            agent_id=authority.agent_id,
+            grant=authority.relay.grant,
+            hold=None,
+            jti=jti,
+            expires_at=expires_at,
+            asker_user_id=ASKER,
+        )
+        options = {"path": RELAY, "credential": credential}
+    revision, evidence = await _expected_storage(setup)
+
+    async def record(request):
+        if request.url.path == SESSION_PATH:
+            await setup.change_origin(
+                door_release_revision=revision, door_release_evidence=evidence
+            )
+
+    setup.interleave = record
+    setup.queue()
+    response = await signed_call.request(CALL, **options)
+    assert (response.status_code, response.content) == (200, MENTION)
+    assert not wire.posts and not wire.signatures
+
+    setup.interleave = None
+    await setup.change_origin(door_release_revision=None, door_release_evidence=None)
+    setup.queue()
+    wire.replies.append(_json_reply(RESULT))
+    response = await signed_call.request(CALL, **options)
+    assert (response.status_code, response.content) == (200, RESULT)
 
 
 def _validation_error():

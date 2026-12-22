@@ -42,7 +42,7 @@ from daimon.core.place_decision import (
 from daimon.core.session_snapshot import MaTool
 from daimon.core.stores import agent_mcp_credentials, connector_tokens, mcp_oauth_flows
 from daimon.core.stores.accounts import get_account_with_tenant
-from daimon.core.stores.turn_origins import read_execution_origin
+from daimon.core.stores.turn_origins import get_session_origin
 from daimon.core.tool_safety import ToolSafetyPolicy, operator_denied_key
 from mux.contracts.ids import Scope
 from pydantic import BaseModel, TypeAdapter
@@ -411,20 +411,21 @@ async def listed_reads(
 ) -> tuple[str, ...]:
     """The receiver's reads that a tool list shows for this credential; none is an answer.
 
-    With a turn running they are the ones `placed_doors` would install there. That function
-    needs a place, and Claude lists a session's tools while the session is being created,
-    before its first turn. The list then follows the declaration alone: it holds no data, and
-    every call is decided on its own.
+    With a turn running, on any platform, they are the ones `placed_doors` would install
+    there. That function needs a place, and a list made while the session is being created
+    has none. The list then follows the declaration alone: it holds no data, and every call
+    is decided on its own.
     """
     if credential.hold is not None:
         return ()
     async with read_only_snapshot(sessions) as db:
-        origin = await read_execution_origin(
+        origin = await get_session_origin(
             db,
             tenant_id=credential.tenant_id,
             account_id=credential.account_id,
-            grant=credential.grant,
-            lock="none",
+            platform=None,
+            chat_session_id=credential.grant,
+            now=clock(),
         )
         connections = await door_connections(
             db,
@@ -435,9 +436,7 @@ async def listed_reads(
     if door_conflicts(registration, saved=agent, servers=(), tools=(), connections=connections):
         return ()
     policy = settings.tool_safety
-    if isinstance(origin, str):
-        if origin != "missing" or credential.one_turn:
-            return ()
+    if origin is None:
         return tuple(
             tool
             for _, declaration in _agent_doors(settings, (registration,), agent)
@@ -446,12 +445,7 @@ async def listed_reads(
                 policy, server=registration.name, tool=tool, arguments=None
             )
         )
-    if (
-        origin.sender_foreign
-        or origin.shared_channel
-        or origin.responder_ma_agent_id != agent.id
-        or (credential.one_turn and credential.grant != str(origin.id))
-    ):
+    if origin.sender_foreign or origin.shared_channel or origin.responder_ma_agent_id != agent.id:
         return ()
     caller = of_turn(
         origin,

@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from traceback import walk_tb
-from typing import Literal, Protocol, assert_never, cast
+from typing import Literal, assert_never, cast
 from uuid import UUID
 
 import structlog
@@ -23,9 +24,8 @@ from daimon.adapters.mcp.door_transport import (
     DoorRequest,
     buffer_door_reply,
     canonical_door_post,
-    canonical_post,
     door_bearer,
-    parse_door_body,
+    normalize_door_body,
     parse_door_request,
     public_door_answer,
 )
@@ -52,6 +52,7 @@ from daimon.core.mcp_auth import (
     verify_door_mcp_token,
 )
 from daimon.core.mcp_identity import IdentitySigner
+from daimon.core.mcp_rpc import PROTOCOL_VERSION
 from daimon.core.stores import UnflushedReadState, mux_state
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon_door import Document, JsonValue
@@ -70,7 +71,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-__all__ = ["build_door_handler", "served_receiver"]
+__all__ = ["SessionRequest", "build_door_handler", "served_receiver"]
 
 log = structlog.get_logger(__name__)
 
@@ -328,30 +329,20 @@ def served_receiver(settings: Settings, name: str) -> tuple[DoorRegistration, Do
     return registration, declaration
 
 
-def _handshake(admitted: DoorRequest, server: str) -> Response:
-    """Answer a session's connection steps here, so that no receiver fault can fail a turn.
+@dataclass(frozen=True, slots=True)
+class SessionRequest:
+    """A list or a call that the connector relay read for a session's verified credential.
 
-    The mount forwards them, and the connector relay's own answers name one fixed protocol.
+    The mount's handler takes an HTTP request, whose bearer is the receiver's own token.
     """
-    body = admitted.body
-    if "id" not in body:
-        return Response(status_code=202)
-    result: dict[str, JsonValue] = {}
-    if body["method"] == "initialize":
-        result = {
-            "protocolVersion": cast("dict[str, JsonValue]", body["params"])["protocolVersion"],
-            "capabilities": {"tools": {}},
-            "serverInfo": {"name": server, "version": "0"},
-        }
-    return JSONResponse({"jsonrpc": "2.0", "id": body["id"], "result": result})
 
+    credential: SessionCredential
+    registration: DoorRegistration
+    declaration: DoorServer
+    body: dict[str, JsonValue]
 
-class DoorHandler(Protocol):
-    """One handler for both addresses: the connector relay passes the verified credential."""
-
-    def __call__(
-        self, request: Request, credential: SessionCredential | None = None
-    ) -> Awaitable[Response]: ...
+    def admitted(self) -> DoorRequest:
+        return DoorRequest(normalize_door_body(self.body), PROTOCOL_VERSION)
 
 
 def build_door_handler(
@@ -367,22 +358,17 @@ def build_door_handler(
     ] = parse_door_request,
     monotonic: Callable[[], float] = lambda: asyncio.get_running_loop().time(),
     utc_now: Callable[[], datetime] = lambda: datetime.now(UTC),
-    list_seconds: float = 20.0,
-) -> DoorHandler:
-    async def list_for_session(
-        admitted: DoorRequest,
-        credential: SessionCredential,
-        registration: DoorRegistration,
-        declaration: DoorServer,
-    ) -> Response:
+) -> Callable[[Request | SessionRequest], Awaitable[Response]]:
+    async def list_for_session(request: SessionRequest, deadline: float) -> Response:
         """Answer a session's tool list by its place, and with no tools on any failure.
 
-        A provider that gets an error here may fail the whole turn. The mount's discovery
-        answers errors, and it is only ever installed where it may be used.
+        The mount's discovery answers errors, and it is only ever installed where it may be
+        used. This address must not lose a session its connection over a place or a fault.
         """
+        credential, declaration = request.credential, request.declaration
         tools: list[JsonValue] = []
         try:
-            async with asyncio.timeout(list_seconds):
+            async with asyncio.timeout_at(deadline):
                 saved = await _saved_agent(
                     sessions,
                     client=client,
@@ -395,7 +381,7 @@ def build_door_handler(
                 reads = await listed_reads(
                     sessions,
                     settings=settings,
-                    registration=registration,
+                    registration=request.registration,
                     credential=credential,
                     agent=saved,
                     clock=utc_now,
@@ -405,6 +391,7 @@ def build_door_handler(
                     (workspace,) = declaration.workspaces
                     now = utc_now()
                     lifetime = (credential.expires_at - now).total_seconds()
+                    admitted = request.admitted()
                     reply = await buffer_door_reply(
                         admitted,
                         declaration,
@@ -412,7 +399,7 @@ def build_door_handler(
                         workspace,
                         now,
                         None,
-                        sign_by=monotonic() + lifetime,
+                        sign_by=min(deadline, monotonic() + lifetime),
                     )
                     answer = public_door_answer(admitted, reply)
                     if answer is None or "result" not in answer:
@@ -424,46 +411,31 @@ def build_door_handler(
                 "door.list_unavailable", server=declaration.name, error_type=type(error).__name__
             )
         return JSONResponse(
-            {"jsonrpc": "2.0", "id": admitted.body["id"], "result": {"tools": tools}}
+            {"jsonrpc": "2.0", "id": request.body["id"], "result": {"tools": tools}}
         )
 
-    async def handle_door_request(
-        request: Request, credential: SessionCredential | None = None
-    ) -> Response:
+    async def handle_door_request(request: Request | SessionRequest) -> Response:
         request_deadline = monotonic() + 70.0
+        by_session = isinstance(request, SessionRequest)
+        if by_session and request.body["method"] == "tools/list":
+            return await list_for_session(request, request_deadline)
         timeout = asyncio.timeout_at(request_deadline)
         server = None
         try:
             async with timeout:
-                name: object = request.path_params.get(
-                    "name" if credential is None else "server_key"
-                )
-                if (
-                    not isinstance(name, str)
-                    or not name
-                    or not (
-                        canonical_door_post(request, name)
-                        if credential is None
-                        else canonical_post(request, request.scope["path"])
-                    )
-                    or (served := served_receiver(settings, name)) is None
-                ):
-                    return _refuse(503, "receiver_not_ready", server)
-                registration, declaration = served
+                if by_session:
+                    registration, declaration = request.registration, request.declaration
+                else:
+                    name: object = request.path_params.get("name")
+                    if (
+                        not isinstance(name, str)
+                        or not name
+                        or not canonical_door_post(request, name)
+                        or (served := served_receiver(settings, name)) is None
+                    ):
+                        return _refuse(503, "receiver_not_ready", server)
+                    registration, declaration = served
                 server = declaration.name
-
-                admitted = None
-                token: str | SessionCredential | None = credential
-                if credential is not None:
-                    admitted = await parse_door_body(request)
-                    if isinstance(admitted, DoorRequest):
-                        method = admitted.body["method"]
-                        if method == "tools/list":
-                            return await list_for_session(
-                                admitted, credential, registration, declaration
-                            )
-                        if method != "tools/call":
-                            return _handshake(admitted, server)
 
                 configured_secret = settings.mcp.jwt_secret
                 if configured_secret is None or server not in signer.door_names:
@@ -474,10 +446,15 @@ def build_door_handler(
                     return _refuse(503, "receiver_not_ready", server)
                 if len(secret) < 32:
                     return _refuse(503, "receiver_not_ready", server)
-                if admitted is None:
-                    token = door_bearer(request)
-                    if token is None:
-                        return _refuse(401, "no_bearer", server)
+                token = request.credential if by_session else door_bearer(request)
+                if token is None:
+                    return _refuse(401, "no_bearer", server)
+                if by_session:
+                    try:
+                        admitted = request.admitted()
+                    except (ValueError, RecursionError):
+                        admitted = BufferedDoorReply(400)
+                else:
                     admitted = await parse_request(request, declaration)
                 if isinstance(admitted, BufferedDoorReply):
                     reason = {400: "malformed_request", 413: "request_too_large"}.get(
@@ -489,7 +466,6 @@ def build_door_handler(
                 (workspace,) = declaration.workspaces
                 document: Document | None = None
                 dispatch = None
-                assert token is not None
                 if admitted.body["method"] == "tools/call":
                     call = _call_inputs(admitted)
                     if call is None or not call[0] or call[0] != call[0].strip():
@@ -515,7 +491,7 @@ def build_door_handler(
                         return _read_refusal("access", admitted, server)
                     authority_deadline = dispatch.deadline
                 else:
-                    assert isinstance(token, str)  # A session's discovery is answered above.
+                    assert isinstance(token, str)  # A session's list is answered above.
                     try:
                         discovery_facts = await _verify_discovery(
                             sessions,

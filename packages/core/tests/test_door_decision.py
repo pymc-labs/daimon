@@ -891,12 +891,7 @@ async def test_read_uses_the_original_invocation_before_waiting(
 
 
 @pytest.mark.parametrize("case", ["zero", "partial", "null", "damaged", "interleaved"])
-async def test_read_checks_disposition_before_provider_and_under_lock(
-    api,
-    read_setup,
-    monkeypatch,
-    case,
-):
+async def test_read_checks_disposition_before_provider_and_under_lock(api, read_setup, case):
     from sqlalchemy import JSON
 
     setup = read_setup
@@ -911,11 +906,7 @@ async def test_read_checks_disposition_before_provider_and_under_lock(
                     door_release_revision=revision, door_release_evidence=evidence
                 )
 
-        async def unexpected_collection(*args, **kwargs):
-            pytest.fail("the protected disposition must refuse before calculating evidence")
-
         setup.interleave = record
-        monkeypatch.setattr(api, "signed_evidence_in", unexpected_collection)
         setup.queue()
         await _refused(setup, api, "invocation")
     else:

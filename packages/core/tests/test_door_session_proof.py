@@ -101,7 +101,6 @@ async def read_setup(receiver_setup):
         jti=jti,
         expires_at=expires_at,
         asker_user_id=ASKER,
-        one_turn=False,
     )
     setup.issued = IssuedDoorToken(
         DoorTokenFacts(authority, jti, expires_at, by_session=True), credential
@@ -238,7 +237,9 @@ async def test_both_proofs_refuse_before_the_provider(api, read_setup, case, rea
     elif case == "held-session":
         await _hold_session(setup)
     else:
-        changes["tool_name"] = {"write": "toggl_log", "unknown-tool": "unlisted"}[case]
+        (declaration,) = setup.request["settings"].mcp_identity.doors
+        (write,) = [name for name, kind in declaration.door.tools if kind == "write"]
+        changes["tool_name"] = {"write": write, "unknown-tool": "unlisted"}[case]
     for token in (setup.request["token"], setup.mounted.token):
         await _refused(setup, api, reason, token=token, **changes)
     assert not setup.script.requests
@@ -251,10 +252,9 @@ async def test_both_proofs_refuse_before_the_provider(api, read_setup, case, rea
         ({"grant": str(uuid4())}, "invocation"),
         ({"account_id": uuid4()}, "invocation"),
         ({"agent_id": uuid4()}, "changed"),
-        ({"one_turn": True}, "changed"),
         ({"hold": TurnHold("discord", GENERAL, client=False)}, "access"),
     ],
-    ids=["another-session", "another-person", "another-agent", "slot-wide-grant", "held"],
+    ids=["another-session", "another-person", "another-agent", "held"],
 )
 async def test_a_credential_that_is_not_this_turns_own_is_refused(api, read_setup, changes, reason):
     _use(read_setup, **changes)
@@ -310,12 +310,8 @@ async def test_a_read_ends_with_the_credential(api, read_setup, monkeypatch):
         await _refused(setup, api, "access")
 
 
-@pytest.mark.parametrize("one_turn", [False, True], ids=["session", "one-turn"])
-async def test_a_tool_list_follows_the_running_turns_place(read_setup, one_turn):
+async def test_a_tool_list_follows_the_running_turns_place(read_setup):
     setup = read_setup
-    if one_turn:
-        await setup.change_origin(chat_session_id=str(setup.origin.id))
-        _use(setup, one_turn=True, grant=str(setup.origin.id))
     assert await _list(setup) == ("read", "summary")
     # A reply that is not a mention is in the same place, so the list does not change.
     await setup.change_origin(direct_mention_message_id=None, lease_holder=None, lease_fence=None)
@@ -338,7 +334,8 @@ async def test_a_tool_list_follows_the_running_turns_place(read_setup, one_turn)
         "own-server",
         "own-sign-in",
         "scoped-relay",
-        "slot-wide-grant",
+        "web",
+        "slack",
         "unknown-person",
     ],
 )
@@ -371,8 +368,8 @@ async def test_a_tool_list_is_empty_where_the_receiver_would_not_be_installed(re
                     encrypted_token=b"example",
                 )
             )
-    elif case == "slot-wide-grant":
-        changes["one_turn"] = True
+    elif case in {"web", "slack"}:
+        await setup.change_origin(platform=case)
     elif case == "unknown-person":
         changes["asker_user_id"] = None
     else:
@@ -391,15 +388,14 @@ async def test_a_tool_list_is_empty_where_the_receiver_would_not_be_installed(re
     [
         ("session", ("read", "summary")),
         ("operator-denied", ("summary",)),
-        ("one-turn", ()),
         ("held", ()),
         ("undeclared-agent", ()),
         ("own-server", ()),
-        ("expired-turn", ()),
+        ("expired-turn", ("read", "summary")),
     ],
 )
 async def test_a_tool_list_with_no_turn_running_follows_the_declaration(read_setup, case, expected):
-    """Claude lists a session's tools while the session is being created, before its turn."""
+    """A list made while the session is being created comes before its turn."""
     setup = read_setup
     changes, agent = {}, None
     if case == "expired-turn":
@@ -409,8 +405,6 @@ async def test_a_tool_list_with_no_turn_running_follows_the_declaration(read_set
     if case == "operator-denied":
         policy = setup.request["settings"].tool_safety.model_validate({"denied": ["tools/read"]})
         setup.request["settings"].tool_safety = policy
-    elif case == "one-turn":
-        changes["one_turn"] = True
     elif case == "held":
         changes["hold"] = TurnHold("discord", GENERAL, client=False)
     elif case == "undeclared-agent":

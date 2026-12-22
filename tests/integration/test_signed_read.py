@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from contextvars import Context
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -26,6 +27,7 @@ from daimon.core.stores.domain import Role
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_sessions import get_thread_session_by_id
+from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.admission import AdmissionGrant
 from daimon.core.turn.prepare import bind_session
@@ -336,6 +338,27 @@ class World:
                 | changes,
             )
         return token, jti
+
+    @asynccontextmanager
+    async def web_turn(self, grant):
+        """A web chat's running turn, recorded as the web app and the turn runner record it."""
+        agent = self.admission.agent
+        async with turn_origin(
+            self.sessions,
+            tenant_id=self.room.tenant_id,
+            account_id=self.admission.account_id,
+            platform="web",
+            parent_channel_id="web-place",
+            thread_id="web-thread",
+            responder_ma_agent_id=agent.id,
+            responder_name=agent.name,
+            role=Role.USER,
+            sender_foreign=False,
+            shared_channel=False,
+        ) as origin:
+            async with self.sessions.begin() as db:
+                await bind_origin_session(db, origin_id=origin.id, chat_session_id=grant)
+            yield
 
     async def ask(self, prepared):
         """Run the mention's turn. The agent calls the read, and the provider pauses on it."""
@@ -671,7 +694,7 @@ async def test_the_relay_address_answers_as_the_mount_does(world):
         "creating": (200, LISTED),
         "initialize": (
             200,
-            b'{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-11-25",'
+            b'{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-06-18",'
             b'"capabilities":{"tools":{}},"serverInfo":{"name":"tools","version":"0"}}}',
         ),
         "started": (202, b""),
@@ -691,7 +714,8 @@ async def test_the_relay_address_refuses_what_the_mount_refuses(world):
     prepared = await world.bind()
     grant = prepared.snapshot.chat_session_id
     now = datetime.now(UTC)
-    other, _ = await world.mint(chat_session_id=str(uuid4()))
+    web_grant = str(uuid4())
+    other, _ = await world.mint(chat_session_id=web_grant)
     unbound, _ = await world.mint()
     held, _ = await world.mint(
         chat_session_id=grant, hold=TurnHold("discord", GENERAL, client=False)
@@ -706,12 +730,18 @@ async def test_the_relay_address_refuses_what_the_mount_refuses(world):
 
     async def refused_while_running():
         sent = len(world.wire.posts)
+        # The same person is also in a web chat with this agent, in a session of its own.
+        async with world.web_turn(web_grant):
+            seen["web handshake"] = (await world.at_relay(INITIALIZE, token=other))[0]
+            seen["web list"] = await world.at_relay(relay.LIST, token=other)
+            seen["web call"] = await world.at_relay(relay.CALL, token=other)
         for name, body, token in (
-            ("another session", relay.CALL, other),
-            ("another session's list", relay.LIST, held),
+            ("held handshake", relay.PING, held),
+            ("held list", relay.LIST, held),
             ("no session", relay.CALL, unbound),
             ("held", relay.CALL, held),
             ("expired", relay.CALL, expired),
+            ("expired handshake", INITIALIZE, expired),
             ("revoked", relay.CALL, revoked),
             ("receiver token", relay.CALL, mount["token"]),
             ("undeclared tool", unlisted, None),
@@ -724,15 +754,23 @@ async def test_the_relay_address_refuses_what_the_mount_refuses(world):
     world.while_running = refused_while_running
     await world.ask(prepared)
     assert seen == {
-        "another session": (200, relay.MENTION),
-        "another session's list": (200, EMPTY),
+        "web handshake": 200,
+        "web list": (200, EMPTY),
+        "web call": (200, relay.MENTION),
+        "held handshake": (200, b'{"jsonrpc":"2.0","id":9,"result":{}}'),
+        "held list": (200, EMPTY),
         "no session": (403, b""),
         "held": (200, relay.GENERIC),
         "expired": (401, b""),
+        "expired handshake": (401, b""),
         "revoked": (401, b""),
         "receiver token": (401, b""),
         "undeclared tool": (200, relay.GENERIC),
-        "undeclared name": (403, b""),
+        "undeclared name": (
+            200,
+            b'{"jsonrpc":"2.0","id":9,'
+            b'"error":{"code":-32001,"message":"This connector tool can\'t run here."}}',
+        ),
         "stream": (405, b""),
     }
 

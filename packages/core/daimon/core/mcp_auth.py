@@ -396,7 +396,7 @@ class DoorTokenFacts:
 
 @dataclass(frozen=True, slots=True)
 class SessionCredential:
-    """An ordinary chat credential that the token verifier has already admitted.
+    """A Managed Agents session's ordinary credential, once the token verifier has admitted it.
 
     It names a person, an agent and a session's grant. The rest of a `DoorAuthority` (the
     session row, the agent's name and the seals) comes from the running turn, so this
@@ -411,8 +411,6 @@ class SessionCredential:
     jti: uuid.UUID
     expires_at: dt.datetime
     asker_user_id: str | None
-    #: Minted for one turn (Gemini, OpenAI, self-hosted), so its grant is that turn's own ID.
-    one_turn: bool
 
 
 @dataclass(frozen=True, slots=True)
