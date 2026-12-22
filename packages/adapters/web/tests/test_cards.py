@@ -459,5 +459,5 @@ async def test_runtime_drains_rule_saves_before_disposal(monkeypatch, mode):
     monkeypatch.setattr(runtime, "load_agent_templates", lambda _root: {})
     monkeypatch.setattr(runtime, "_stripe_client", lambda _billing: None)
     await check_rule_shutdown(
-        monkeypatch, runtime, lambda: runtime.build_runtime(settings), mode=mode, engines=2
+        monkeypatch, runtime, lambda: runtime.build_runtime(settings), mode=mode, engines=3
     )
