@@ -7,6 +7,7 @@ import asyncio
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
 from daimon.core.turn import openai_late_usage
 from daimon.core.turn.openai_late_usage import DELAYS_S, LateUsage
 from structlog.testing import capture_logs
@@ -160,3 +161,19 @@ def test_both_triggers_start_the_one_shared_recheck() -> None:
     assert reads == {"openai_late_usage.py", *NOT_LATE_READS}, (
         f"a late read outside reread_turn copies the shared check: {reads}"
     )
+
+
+@pytest.mark.timeout(5)
+async def test_wait_yields_to_a_finished_reads_removal() -> None:
+    """A read can be done while the callback that forgets it is still queued."""
+    late = LateUsage(delays_s=(0.0,), sleep=Sleeps(), clock=lambda: NOW)
+
+    async def reread(now: datetime) -> bool:
+        return True
+
+    before = asyncio.all_tasks()
+    late.defer("turn", reread)
+    (task,) = asyncio.all_tasks() - before
+    while not task.done():
+        await asyncio.sleep(0)
+    await late.wait()

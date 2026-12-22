@@ -4,6 +4,7 @@ import asyncio
 from datetime import UTC, datetime
 from decimal import Decimal
 
+import pytest
 from daimon.core.pricing import provider_prices
 from daimon.core.provider_turn_cost import LateTurnCosts
 from daimon.core.usage_totals import ProviderUsageTotals
@@ -152,3 +153,22 @@ async def test_an_estimate_shows_as_one_until_the_exact_report_replaces_it() -> 
     reading = ProviderUsageTotals().add_observation(_reading(1))
     assert later.turn_debit(reading, markup=Decimal(1), show=show) == 0.02
     assert later.estimated(reading)
+
+
+@pytest.mark.timeout(5)
+async def test_wait_yields_to_a_finished_edits_removal() -> None:
+    """An edit can be done while the callback that forgets it is still queued."""
+
+    async def show(debit: float, *, estimated: bool = False) -> bool:
+        return True
+
+    costs = LateTurnCosts()
+    costs.turn_debit(
+        ProviderUsageTotals().add_observation(_reading(1)), markup=Decimal(1), show=show
+    )
+    before = asyncio.all_tasks()
+    _settle(costs, _reading(2, final=True))
+    (task,) = asyncio.all_tasks() - before
+    while not task.done():
+        await asyncio.sleep(0)
+    await costs.wait()

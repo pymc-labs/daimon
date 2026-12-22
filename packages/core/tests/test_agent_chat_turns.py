@@ -1278,3 +1278,35 @@ def test_a_failure_shows_a_fixed_line_and_a_turns_own_message() -> None:
     assert chats._described(refused) == refused.message  # pyright: ignore[reportPrivateUsage]
     retired = SessionRetired("This conversation ended. Start a new one to go on.")
     assert chats._described(retired) == str(retired)  # pyright: ignore[reportPrivateUsage]
+
+
+def _runners() -> list[asyncio.Task[Any]]:
+    return [t for t in asyncio.all_tasks() if t.get_coro().__qualname__ == "AgentChats._run"]
+
+
+@pytest.mark.timeout(5)
+async def test_wait_returns_after_a_turn_cancelled_before_it_ran(world) -> None:
+    """Such a task never removes itself; waiting on it must not spin."""
+    process = AgentChats(world.deps, drive=Harness(), clock=lambda: NOW)
+    await process.start(world.caller, agent_name="helper", message="a")
+    (task,) = _runners()
+    task.cancel()
+    while not task.done():
+        await asyncio.sleep(0)
+    await process.wait()
+
+
+async def test_a_cancelled_wait_stops_the_turns_it_waited_for(world, turns) -> None:
+    """The scheduler bounds `wait` at shutdown; the turns must not outlive its clients."""
+    harness = Harness()
+    process = turns.process(harness)
+    row = await process.start(world.caller, agent_name="helper", message="a")
+    await turns.ready(process, harness, row)
+    (task,) = turns.runners
+    waiter = asyncio.create_task(process.wait())
+    await asyncio.sleep(0)
+    turns.checked.add(task)  # the cancellation below is the expected one
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert task.cancelled()
