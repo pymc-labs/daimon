@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -156,6 +157,7 @@ async def test_create_blank_agent_is_not_marked_managed(
         references: object = None,
         sessions: object = None,
         create_only: bool = False,
+        on_provider_create: Callable[[str], None] | None = None,
     ) -> Any:
         captured["managed"] = managed
         captured["account_id"] = account_id

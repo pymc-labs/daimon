@@ -31,7 +31,7 @@ from daimon.adapters.mcp.tools.agents import (
     _update_agent_impl,
     register_agent_tools,
 )
-from daimon.core import agent_editing, agent_fork, channel_backend
+from daimon.core import agent_editing, agent_fork, agent_lifecycle, channel_backend
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_guidance import CREDENTIAL_GUIDANCE_BLOCK, SAFETY_BLOCK
 from daimon.core.config import McpIdentitySettings
@@ -1380,20 +1380,47 @@ async def test_a_copy_of_a_members_hidden_copy_stays_hidden_and_counts(
         )
 
 
-async def test_a_copy_is_archived_when_recording_its_owner_fails(
-    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("failure_at", ["owner", "startup"])
+async def test_a_failed_numbered_copy_is_archived_under_the_picked_name(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    failure_at: str,
 ) -> None:
     _, auth, created, runtime = await _member_copy(db_session_factory, monkeypatch)
-    error = RuntimeError("owner store down")
-    monkeypatch.setattr(agent_fork, "_record_copy_owner", AsyncMock(side_effect=error))
+    error = RuntimeError(f"{failure_at} failed")
+    if failure_at == "owner":
+        monkeypatch.setattr(agent_fork, "_record_copy_owner", AsyncMock(side_effect=error))
+    else:
+        monkeypatch.setattr(
+            agents_mod,
+            "source_backend_for_copy",
+            AsyncMock(return_value=("openai", "gpt-6-astra")),
+        )
+        monkeypatch.setattr(agents_mod, "_start_on_backend", AsyncMock(side_effect=error))
 
-    with pytest.raises(RuntimeError, match="owner store down") as failed:
+    cleanup_names: list[str] = []
+    real_lock = agent_lifecycle.agent_name_lock
+
+    def track_cleanup_lock(*args: Any, name: str, **kwargs: Any):
+        cleanup_names.append(name)
+        return real_lock(*args, name=name, **kwargs)
+
+    monkeypatch.setattr(agent_lifecycle, "agent_name_lock", track_cleanup_lock)
+
+    with pytest.raises(RuntimeError, match=f"{failure_at} failed") as failed:
         await _fork_agent_impl(
-            runtime, auth, source_name="src", new_name="mycopy", expected_ma_agent_id="ag_src"
+            runtime,
+            auth,
+            source_name="src",
+            new_name="src",
+            expected_ma_agent_id="ag_src",
+            new_copy_if_taken=True,
         )
 
     assert failed.value is error
+    assert created[0]["name"] == "src-2"
     assert created[1:] == [{"archived": "ag_new1"}]
+    assert cleanup_names == ["src-2"]
 
 
 async def test_a_cancelled_copy_is_archived_after_the_provider_creates_it(

@@ -8,6 +8,7 @@ lands the reader on the created agent's Details carrying the honest next step.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -407,6 +408,7 @@ async def test_submit_stamps_the_guild_account_not_the_personal_one(
         references: object = None,
         sessions: object = None,
         create_only: bool = False,
+        on_provider_create: Callable[[str], None] | None = None,
     ) -> ResourceOutcome:
         captured["spec"] = spec
         captured["account_id"] = account_id
@@ -414,6 +416,8 @@ async def test_submit_stamps_the_guild_account_not_the_personal_one(
         assert dry_run is False, "creation is not a dry run"
         assert public_url is None, "this deployment has no public MCP url configured"
         assert tenant_id is not None
+        if on_provider_create is not None:
+            on_provider_create(_CREATED_ID)
         return ResourceOutcome(
             kind="agent", name=spec.name, action=Action.CREATED, anthropic_id=_CREATED_ID
         )

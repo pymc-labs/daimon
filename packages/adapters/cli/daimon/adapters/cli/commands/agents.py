@@ -56,6 +56,7 @@ from daimon.core.defaults.ma_index import (
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_NAME,
 )
+from daimon.core.defaults.owned import AgentNameTaken
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.defaults.reconcile_agents import reconcile_agent
 from daimon.core.defaults.spec_merge import merge_mcp_servers_with_ma
@@ -682,19 +683,25 @@ async def agents_create(
         await get_or_create_cli_principal(
             session, tenant_id=tenant_id, os_user=rt.settings.cli.local_user
         )
-    async with agent_name_lock(rt.sessionmaker, tenant_id=tenant_id, name=spec.name):
-        # Session closed. MA calls below.
-        # Tenant-scoped collision pre-check MUST precede reconcile_agent — reconcile
-        # silently UPDATEs an existing name instead of raising (name-as-identity).
-        # ANY match in this tenant blocks the create regardless of owner.
+    taken_message = (
+        f"agent {spec.name!r} already exists in this server — pick a different name, "
+        "or use 'daimon agents update' to modify it."
+    )
+    async with (
+        clean_up_failed_creation(
+            rt.anthropic,
+            rt.sessionmaker,
+            tenant_id=tenant_id,
+            name=spec.name,
+            scope=resource_scope(tenant_id=str(tenant_id)),
+        ) as creation,
+        agent_name_lock(rt.sessionmaker, tenant_id=tenant_id, name=spec.name),
+    ):
         matches = await find_agents_by_daimon_tag(
             rt.anthropic, tenant_id=tenant_id, name=spec.name, records=rt.sessionmaker
         )
         if matches:
-            raise StoreError(
-                f"agent {spec.name!r} already exists in this server — pick a different name, "
-                "or use 'daimon agents update' to modify it."
-            )
+            raise StoreError(taken_message)
         await refuse_reader_name_in_tenant(
             rt.anthropic, tenant_id=tenant_id, name=spec.name, records=rt.sessionmaker
         )
@@ -712,18 +719,23 @@ async def agents_create(
         # merged into the payload, credential guidance is applied, and spec_hash is
         # stamped. managed=False keeps user-owned agents out of the defaults-apply sweep.
         # account_id: use the guild account so the panel can edit CLI-created agents.
-        await reconcile_agent(
-            rt.anthropic,
-            spec,
-            tenant_id=tenant_id,
-            dry_run=False,
-            account_id=derive_guild_account_uuid(tenant_id),
-            public_url=public_url,
-            door_names=door_names,
-            managed=False,
-            references=rt.sessionmaker,
-            sessions=rt.sessionmaker,
-        )
+        try:
+            await reconcile_agent(
+                rt.anthropic,
+                spec,
+                tenant_id=tenant_id,
+                dry_run=False,
+                account_id=derive_guild_account_uuid(tenant_id),
+                public_url=public_url,
+                door_names=door_names,
+                managed=False,
+                references=rt.sessionmaker,
+                sessions=rt.sessionmaker,
+                create_only=True,
+                on_provider_create=creation.remember,
+            )
+        except AgentNameTaken as exc:
+            raise StoreError(taken_message) from exc
     await ensure_agent_face(
         rt.sessionmaker,
         tenant_id=tenant_id,

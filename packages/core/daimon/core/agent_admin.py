@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
+from dataclasses import replace
 
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core import agent_ownership
@@ -16,13 +17,14 @@ from daimon.core.agent_editing import (
     system_agent_rejection,
 )
 from daimon.core.agent_fork import AgentCopy, copy_agent
+from daimon.core.agent_identity import queue_agent_face
 from daimon.core.agent_lifecycle import (
     AgentArchiveChanged,
     archive_agent_and_cleanup,
     archive_sealed_refusal,
     clean_up_failed_creation,
 )
-from daimon.core.agent_ownership import agent_name_lock
+from daimon.core.agent_ownership import agent_name_lock, agent_records_in_transaction
 from daimon.core.agent_target import AgentTarget, ChangeRecorder, load_target
 from daimon.core.authz import Action, authorize
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
@@ -200,11 +202,13 @@ async def copy(
         ) as creation,
         agent_name_lock(deps.session_factory, tenant_id=actor.tenant_id, name=spec.name) as session,
     ):
-        await reject_name_taken(deps, tenant_id=actor.tenant_id, name=spec.name)
+        records = await agent_records_in_transaction(session)
+        locked = replace(deps, session_factory=records)
+        await reject_name_taken(locked, tenant_id=actor.tenant_id, name=spec.name)
         try:
             made = await copy_agent(
                 deps.client,
-                deps.session_factory,
+                records,
                 tenant_id=actor.tenant_id,
                 source=target.agent,
                 new_name=spec.name,
@@ -212,6 +216,7 @@ async def copy(
                 subject=actor.subject,
                 default_agent_name=deps.deployment_default.agent_name,
                 owner=actor.account_id,
+                queue_face=False,
                 on_provider_create=creation.remember,
             )
         except AgentEditError:
@@ -220,6 +225,13 @@ async def copy(
             raise AgentEditError(str(exc), kind="invalid") from exc
         if audited is not None:
             await audited(session, spec.name)
+    queue_agent_face(
+        deps.session_factory,
+        tenant_id=actor.tenant_id,
+        agent_name=spec.name,
+        metadata=made.agent.metadata,
+        default_agent_name=deps.deployment_default.agent_name,
+    )
     return made
 
 

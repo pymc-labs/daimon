@@ -1008,6 +1008,7 @@ async def start_copy_on_source_backend(
             copy_ma_agent_id,
             tenant_id=auth.tenant_id,
             scope=_edit_actor(auth).scope(),
+            name=copy_name,
         )
         if not removed and isinstance(exc, Exception):
             raise ToolError(
@@ -1488,6 +1489,7 @@ async def _fork_agent_impl(
                 # A creator naming `picked` outright locks that name, not ours.
                 await lock_agent_names(session, tenant_id=auth.tenant_id, names=(picked,))
                 new_name = picked
+                creation.name = picked
         await _reject_guild_name_collision(locked, auth, new_name)
         source = await resolve_setup_agent(
             locked, auth, name=source_name, expected_ma_agent_id=expected_ma_agent_id

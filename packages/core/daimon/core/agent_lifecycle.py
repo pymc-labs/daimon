@@ -106,6 +106,7 @@ async def discard_created(
 
 @dataclass
 class AgentCreation:
+    name: str | None
     agent_id: str | None = None
 
     def remember(self, agent_id: str) -> None:
@@ -123,13 +124,18 @@ async def clean_up_failed_creation(
     discard_error: Callable[[], Exception] | None = None,
 ) -> AsyncIterator[AgentCreation]:
     """Track a create through commit and archive its record on failure or cancellation."""
-    creation = AgentCreation()
+    creation = AgentCreation(name=name)
     try:
         yield creation
     except BaseException as exc:
         if creation.agent_id is not None:
             removed = await discard_created(
-                client, sessionmaker, creation.agent_id, tenant_id=tenant_id, scope=scope, name=name
+                client,
+                sessionmaker,
+                creation.agent_id,
+                tenant_id=tenant_id,
+                scope=scope,
+                name=creation.name,
             )
             if not removed and discard_error is not None and isinstance(exc, Exception):
                 raise discard_error() from exc
