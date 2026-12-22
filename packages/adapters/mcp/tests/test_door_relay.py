@@ -154,6 +154,47 @@ def _settings(url="https://receiver.example/mcp", *, ca=None, **changes):
     )
 
 
+async def test_live_discord_room_factory(read_setup):
+    from daimon.adapters.mcp.server import create_mcp_app
+    from daimon.core.mcp_identity import encode_seed
+
+    setup = read_setup
+    settings = setup.request["settings"]
+    settings.mcp_identity.signing_key = SecretStr(encode_seed(generate_signing_key()))
+    shared = []
+
+    async def also_personal(request):
+        """The personal entry point reads through the same reader: it joins this scan."""
+        reader = app.state.decide_personal.keywords["discord_reader"]
+        setup.discord.server.hooks.clear()
+        shared.append(asyncio.create_task(setup.discord.observe(reader=reader)))
+        await asyncio.sleep(0)
+        return httpx.Response(403, json={"code": 50013})
+
+    setup.discord.server.hooks["members"] = also_personal
+    app = create_mcp_app(
+        settings=settings, sessionmaker=setup.sessions, anthropic=setup.request["client"]
+    )
+    headers = {"authorization": f"Bearer {setup.issued.token}"}
+
+    async def post(target):
+        transport = httpx.ASGITransport(app=target)
+        async with httpx.AsyncClient(transport=transport, base_url="https://app.example") as http:
+            return await http.post(PATH, headers=headers, json=CALL)
+
+    assert (await post(app)).status_code == 503, "the public route stays closed"
+    assert setup.discord.bot_reads == 0 and not setup.script.requests
+
+    setup.queue()
+    routes = [Route("/mcp-identity/{name:path}", app.state.signed_room, methods=["POST"])]
+    response = await post(Starlette(routes=routes))
+    assert (response.status_code, response.content) == (200, GENERIC)
+    assert await asyncio.gather(*shared) == ["denied"]
+    assert setup.discord.bot_reads == 1
+    assert setup.discord.server.reads == {"guild": 1, "channels": 1, "threads": 1, "members": 1}
+    assert await setup.stored() == (None, None)
+
+
 class Entry:
     def __init__(self, settings, signer, *, provider=None, sessions=None, token="rejected-bearer"):
         self.settings = settings

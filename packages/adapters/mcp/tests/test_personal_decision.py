@@ -751,8 +751,8 @@ async def test_personal_release_binding(build, monkeypatch, change):
         ("coded", "membership"),
         ("uncoded", "unavailable"),
         ("history", "unavailable"),
-        ("empty-internal", "unavailable"),
-        ("marked-without-internal", "unavailable"),
+        ("empty-internal", "membership"),
+        ("marked-without-internal", "membership"),
         ("excluded-parent", None),
         ("excluded-thread", None),
         ("stored-admin", "membership"),
@@ -883,19 +883,13 @@ async def test_live_discord_private_admission(
 
 
 async def test_live_discord_relink_after_snapshot(certified_room, pinned_identity, monkeypatch):
-    from daimon.core.discord_admission import LiveGuild, read_discord
+    from daimon.core.discord_admission import LiveGuild
 
     room = certified_room
     identity = pinned_identity
     request = private._request(identity)
     discord = DiscordAPI(monkeypatch, request.settings, room.raw)
-    with discord.bind():
-        live = await read_discord(
-            request.settings,
-            tenant_id=room.tenant_id,
-            guild_id=GUILD,
-            ready_by=asyncio.get_running_loop().time() + 3,
-        )
+    live = await discord.observe()
     assert isinstance(live, LiveGuild), live
     candidate = private._candidate(await private._observe(room, replace(request, live=live)))
     assert candidate.proof is live
@@ -911,6 +905,48 @@ async def test_live_discord_relink_after_snapshot(certified_room, pinned_identit
     assert result == "link"
     assert discord.bot_reads == 1
     assert discord.server.reads["members"] == 1
+
+
+async def test_live_discord_personal_requires_the_member_load_before_reading(build):
+    """Without a loaded member list nobody is a member, so nothing is left to wait for."""
+    case = await build("hub")
+    await case.room.write("DELETE FROM workspace_member_syncs WHERE tenant_id=:tenant")
+    await _refused(case, "membership")
+    assert case.seen == []
+    assert case.discord.bot_reads == 0
+
+
+async def test_live_discord_personal_factory(certified_room, pinned_identity, monkeypatch):
+    from cryptography.fernet import Fernet
+    from daimon.adapters.mcp.server import create_mcp_app
+    from daimon.core.mcp_identity import encode_seed, generate_signing_key
+    from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
+    from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
+
+    room = certified_room
+    request = private._request(pinned_identity)
+    settings = request.settings
+    settings.mcp_identity.signing_key = SecretStr(encode_seed(generate_signing_key()))
+    settings.hub.jwt_signing_key = SecretStr("a key used only in offline tests")
+    settings.crypto.keys = [SecretStr(Fernet.generate_key().decode())]
+    discord = DiscordAPI(monkeypatch, settings, room.raw)
+    router = MARouter()
+    router.add_agent_list(*request.agents)
+    async with build_fake_anthropic(router.dispatch) as client:
+        app = create_mcp_app(
+            settings=settings,
+            sessionmaker=room.sessions,
+            auth=StaticTokenVerifier(tokens={}),
+            anthropic=client,
+        )
+        decision = await app.state.decide_personal(
+            entrance=Hub(room, pinned_identity),
+            token="synthetic-hub-access",
+            target=request.registration,
+            admitted=_call(),
+        )
+    assert decision.reads == ("summary",)
+    assert discord.server.reads == {"guild": 2, "channels": 2, "threads": 2, "members": 1}
 
 
 @pytest.mark.parametrize("result", ["release", "relink", "budget"])

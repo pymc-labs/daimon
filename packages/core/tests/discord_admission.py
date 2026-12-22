@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import contextmanager
 from uuid import uuid4
@@ -9,6 +10,7 @@ from uuid import uuid4
 import httpx
 from daimon.adapters.discord.signed_events import GatewayState, SignedObservationHandle
 from daimon.core.config import DiscordSettings
+from daimon.core.ma_identity import derive_tenant_uuid
 from pydantic import SecretStr
 from sqlalchemy import event, text
 
@@ -21,6 +23,7 @@ from .test_signed_evidence import BOT, GUILD
 class DiscordAPI:
     def __init__(self, monkeypatch, settings, raw):
         self.token = SecretStr(f"example-{uuid4().hex}")
+        self.settings = settings
         settings.discord = DiscordSettings(bot_token=self.token)
         self.observer = SignedObservationHandle()
         self.observer.socket_epoch = 1
@@ -58,6 +61,17 @@ class DiscordAPI:
         from daimon.core.discord_admission import using_discord_reader
 
         return using_discord_reader(admission_reader(self.token, self.observer, self.state))
+
+    async def observe(self, guild_id=GUILD, *, ready_by=None):
+        from daimon.core.discord_admission import read_discord
+
+        with self.bind():
+            return await read_discord(
+                self.settings,
+                tenant_id=derive_tenant_uuid(platform="discord", workspace_id=guild_id),
+                guild_id=guild_id,
+                ready_by=asyncio.get_running_loop().time() + 5 if ready_by is None else ready_by,
+            )
 
     def state(self):
         return GatewayState(
@@ -124,6 +138,30 @@ class DiscordAPI:
 
     def member(self, user_id):
         return next(row for row in self.server.members if row["user"]["id"] == user_id)
+
+
+def act_during_member_load_wait(monkeypatch, act):
+    """Run `act` when a request first sleeps on the member load, then wake it at once."""
+    loop = asyncio.get_running_loop()
+    original = loop.call_later
+    polls = []
+
+    async def settle(wake, args):
+        try:
+            await act()
+        finally:
+            wake(*args)
+
+    def timer(delay, callback, *args, **kwargs):
+        # asyncio.sleep schedules its wake-up with this callback.
+        if delay == 0.5 and getattr(callback, "__name__", "") == "_set_result_unless_cancelled":
+            assert not polls, "the request must wake once"
+            polls.append(asyncio.ensure_future(settle(callback, args)))
+            return original(0, lambda: None)
+        return original(delay, callback, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "call_later", timer)
+    return polls
 
 
 def assert_live_queries(statements):
