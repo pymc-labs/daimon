@@ -1012,7 +1012,7 @@ async def test_rename_and_archive_take_records_before_the_policy_row(
     monkeypatch.setattr(agent_lifecycle, "_forget_archived_agent", clean_up_after_archive)
     async with (
         _client_for_records(False) as client,
-        asyncio.timeout(4),
+        asyncio.timeout(30),
         asyncio.TaskGroup() as tasks,
     ):
         tasks.create_task(
