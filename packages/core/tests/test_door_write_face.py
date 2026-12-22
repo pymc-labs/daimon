@@ -409,7 +409,7 @@ def test_status_is_distinct_from_success() -> None:
         "failed": Notice("Couldn't save the change.", "Ask again to retry."),
         "unconfirmed": Notice("I couldn't confirm whether the change was saved."),
         "denied": Notice("Cancelled"),
-        "expired": Notice("Expired"),
+        "expired": Notice("Expired", "Nothing changed. Ask again if you still want this."),
         "retired": Notice("", "This approval is no longer available."),
     }
     for status, notice in states.items():

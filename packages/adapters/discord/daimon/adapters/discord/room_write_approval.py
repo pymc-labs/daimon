@@ -1,0 +1,591 @@
+"""Show and answer a committed write approval in the Discord thread that asked."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import datetime
+from uuid import UUID
+
+import structlog
+from daimon.adapters.discord.card import CardView, card_rows, notice_card
+from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
+from daimon.core.config import DoorServer
+from daimon.core.db_transient import is_database_io_failure
+from daimon.core.door_execution import ExecutionRefused, Sessions
+from daimon.core.door_issue import IssuedApproval
+from daimon.core.door_write_face import Card, Facts, Notice, Quote, Requester, render_write_face
+from daimon.core.posted_controls.lifecycle import edit_card_within, queue_card_edit
+from daimon.core.session_fence_retry import FenceUnavailable, retry_fences
+from daimon.core.stores import write_proofs as proofs
+from daimon.core.stores.access_policy import PolicyBusyError
+from daimon.core.stores.domain import WriteProofRow
+from daimon.core.stores.mux_state import Clock, database_clock
+from daimon.core.turn.approvals import not_approved_message
+from daimon.core.turn.errors import SessionBusyError
+from daimon.core.turn.posture import ToolConfirmationResult
+from sqlalchemy.exc import NoResultFound
+from sqlalchemy.ext.asyncio import AsyncSession
+
+import discord
+
+__all__ = ["RoomWriteApprovals"]
+
+log = structlog.get_logger(__name__)
+
+_NOT_YOURS = "Only the person who asked can answer this."
+_ENDED = "This request has ended. Ask again."
+_CONTROL = re.compile(r"room-write:([0-9a-f]{32}):(approve|deny)")
+_DENIED = ToolConfirmationResult(allow=False, deny_message=REFUSE_WRITE_NEEDS_PERSON)
+_EDIT_BUDGET_S = 2.0
+# Leave space in Discord's 4,000-unit message budget for the notice and its timestamp.
+_PAGE_UNITS = 3400
+_MAX_PAGES = 6
+
+type LiveEvent = proofs.Post | proofs.EnableAck | proofs.Press
+type ApplyLive = Callable[
+    [Callable[[proofs.CompareAuthority], LiveEvent]], Awaitable[proofs.Result]
+]
+
+
+class _Unshowable(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class _Press:
+    user: str
+    guild: str
+    thread: str
+    message: str
+    answer: proofs.Answer
+
+    def event(self, proof: UUID, compare: proofs.CompareAuthority) -> proofs.Press:
+        return proofs.Press(
+            proof,
+            self.user,
+            self.guild,
+            self.thread,
+            self.message,
+            True,
+            self.answer,
+            compare=compare,
+        )
+
+
+@dataclass(frozen=True)
+class _Waiter:
+    row: WriteProofRow
+    message: str
+    stopped: asyncio.Event
+    receive: asyncio.Future[_Press]
+
+
+def _literal(quote: Quote) -> str:
+    # Discord parses Markdown and autolinks in text displays. A fenced block shows
+    # recorded values literally, including whitespace. Reject an embedded fence.
+    if any("```" in row for row in quote.rows):
+        raise _Unshowable
+    return "```\n" + "\n".join(f"\u2068{row}\u2069" for row in quote.rows) + "\n```"
+
+
+def _words(text: str | Quote) -> str:
+    # The registration constrains titles, labels and button words to plain text.
+    if isinstance(text, Quote):
+        return "\n".join(row.removeprefix("│ ") for row in text.rows)
+    return text
+
+
+def _units(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _field_parts(label: str, value: Quote, first_budget: int) -> list[str]:
+    # Account for the repeated label, fence and direction marks in each piece.
+    overhead = _units(f"{label}\n{_literal(Quote(('',)))}")
+    capacity = _PAGE_UNITS - overhead
+    if capacity < 2:
+        raise _Unshowable
+    # Leave room for the gutter, an opening quote and a visible character.
+    remaining = first_budget - overhead
+    if remaining < 5:
+        remaining = capacity
+    parts: list[str] = []
+    rows: list[str] = []
+
+    def flush() -> None:
+        nonlocal remaining
+        parts.append(f"{label}\n{_literal(Quote(tuple(rows)))}")
+        rows.clear()
+        remaining = capacity
+
+    for row in value.rows:
+        if rows:
+            if remaining < 5:
+                flush()
+            else:
+                remaining -= 3  # LF and the two direction marks for another row.
+        start = 0
+        for index, character in enumerate(row):
+            width = 2 if ord(character) > 0xFFFF else 1
+            if width > remaining:
+                rows.append(row[start:index])
+                flush()
+                start = index
+            remaining -= width
+        rows.append(row[start:])
+    if rows:
+        flush()
+    return parts
+
+
+def _pages(card: Card) -> list[str]:
+    title = f"**{discord.utils.escape_markdown(_words(card.title))}**"
+    pages = [title]
+
+    def append(part: str) -> None:
+        if _units(part) > _PAGE_UNITS:
+            raise _Unshowable
+        joined = f"{pages[-1]}\n{part}"
+        if _units(joined) <= _PAGE_UNITS:
+            pages[-1] = joined
+        else:
+            pages.append(part)
+
+    for line in card.lines:
+        label = discord.utils.escape_markdown(_words(line.label))
+        field = f"{label}\n{_literal(line.value)}"
+        remaining = _PAGE_UNITS - _units(pages[-1]) - 1
+        if _units(field) > _PAGE_UNITS or (pages == [title] and _units(field) > remaining):
+            for part in _field_parts(label, line.value, remaining):
+                append(part)
+        else:
+            append(field)
+    if card.warning:
+        append(card.warning)
+    if len(pages) > _MAX_PAGES:
+        raise _Unshowable
+    return pages
+
+
+def _view(
+    page: str,
+    *,
+    notice: Notice | None = None,
+    card: Card | None = None,
+    proof: UUID,
+    enabled: bool = False,
+) -> discord.ui.LayoutView:
+    controls: list[discord.ui.Button[discord.ui.LayoutView]] = []
+    if card is not None:
+        styles = {
+            "primary": discord.ButtonStyle.success,
+            "danger": discord.ButtonStyle.danger,
+            "secondary": discord.ButtonStyle.secondary,
+        }
+        for button, answer in zip(card.buttons, proofs.Answer, strict=True):
+            label = _words(button.label)
+            if _units(label) > 80:
+                raise _Unshowable
+            control = f"room-write:{proof.hex}:{answer}" if enabled else f"waiting:{answer}"
+            controls.append(
+                discord.ui.Button(
+                    label=label, style=styles[button.style], custom_id=control, disabled=not enabled
+                )
+            )
+    if notice is not None:
+        lead = _literal(notice.lead) if isinstance(notice.lead, Quote) else notice.lead
+        detail = notice.detail
+        if notice.when is not None:
+            time_format = "F" if notice.detail == "at" else "R"
+            detail += f" <t:{notice.when}:{time_format}>"
+        page = "\n\n".join(filter(None, (page, lead, detail)))
+    # Use the same unaccented container, separator and action row as the turn card.
+    view = CardView(timeout=None)
+    container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container(
+        discord.ui.TextDisplay(page)
+    )
+    if controls:
+        container.add_item(discord.ui.Separator())
+        for control_row in card_rows(controls):
+            container.add_item(control_row)
+    view.add_item(container)
+    # discord.py still dispatches on_interaction for unregistered component IDs.
+    view.stop()
+    return view
+
+
+def _stored_notice(row: WriteProofRow, server: DoorServer, pending: Card) -> Notice:
+    # Use the name that was actually shown, even if the requester's display name changed.
+    requester = next(line.value for line in pending.lines if line.label == "Requester")
+    name = requester.rows[0].removeprefix("┃ ")
+    if row.status == "retired" and row.claimed_at is None and row.unconfirmed_at is None:
+        return Notice("Nothing changed.", "Ask again if you still want this.")
+    status = "unconfirmed" if row.status == "retired" else row.status
+    face = render_write_face(
+        server=server,
+        tool=row.tool,
+        arguments=row.arguments,
+        facts=Facts(
+            Requester(row.platform_user_id, name),
+            status,
+            int(row.expires_at.timestamp()),
+            int(row.finished_at.timestamp()) if row.finished_at is not None else None,
+        ),
+    )
+    return face.decision if isinstance(face, Card) else Notice(_ENDED)
+
+
+async def _close_unanswered(
+    sessions: Sessions,
+    row: WriteProofRow,
+    *,
+    stop: bool = False,
+    expired: bool = False,
+    confirmation_failed: bool = False,
+    clock: Clock,
+) -> WriteProofRow | None:
+    async def attempt() -> tuple[WriteProofRow | None, float]:
+        async with sessions.begin() as db:
+            if stop:
+                await proofs.apply(
+                    db,
+                    tenant=row.tenant_id,
+                    run=row.run_id,
+                    event=proofs.Stop(row.evidence.execution),
+                    clock=clock,
+                )
+            elif expired:
+                # The monotonic timer only wakes us. PostgreSQL decides expiry.
+                observed: datetime | None = None
+
+                async def sample(session: AsyncSession) -> datetime:
+                    nonlocal observed
+                    observed = await clock(session)
+                    return observed
+
+                result = await proofs.apply(
+                    db,
+                    tenant=row.tenant_id,
+                    run=row.run_id,
+                    event=proofs.Expire(row.id),
+                    clock=sample,
+                )
+                if result.row is not None:
+                    return result.row, 0
+                if observed is not None and observed < row.expires_at:
+                    return None, (row.expires_at - observed).total_seconds()
+            elif confirmation_failed:
+                result = await proofs.apply(
+                    db,
+                    tenant=row.tenant_id,
+                    run=row.run_id,
+                    event=proofs.ConfirmFailed(row.id),
+                    clock=clock,
+                )
+                if result.row is not None:
+                    return result.row, 0
+            # Disable the controls and get the stored outcome if another event
+            # (Stop, the expiry sweep, or an earlier retirement) already ended it.
+            result = await proofs.apply(
+                db,
+                tenant=row.tenant_id,
+                run=row.run_id,
+                event=proofs.EnableFailed(row.id),
+                clock=clock,
+            )
+            return result.row, 0
+
+    try:
+        async with asyncio.timeout(_EDIT_BUDGET_S):
+            while True:
+                try:
+                    closed, remaining = await retry_fences(attempt, label="room_write_card_close")
+                except proofs.Rediscover:
+                    continue
+                if remaining <= 0:
+                    return closed
+                await asyncio.sleep(remaining)
+    except Exception as error:
+        if not isinstance(
+            error,
+            (TimeoutError, FenceUnavailable, PolicyBusyError, SessionBusyError, NoResultFound),
+        ) and not is_database_io_failure(error):
+            raise
+        log.info("door.approval_card_interrupted", error_type=type(error).__name__)
+        return None
+
+
+async def _show_notice(
+    message: discord.Message,
+    page: str,
+    proof: UUID,
+    row: WriteProofRow | None,
+    server: DoorServer,
+    card: Card,
+) -> None:
+    notice = (
+        _stored_notice(row, server, card)
+        if row is not None and row.status != "pending"
+        else Notice(_ENDED)
+    )
+    await edit_card_within(
+        message.edit(
+            view=_view(page, notice=notice, proof=proof),
+            allowed_mentions=discord.AllowedMentions.none(),
+        ),
+        card_key=("discord", message.id),
+        budget_s=_EDIT_BUDGET_S,
+        failure_errors=(discord.HTTPException,),
+        failed_event="door.approval_notice_edit_failed",
+    )
+
+
+class RoomWriteApprovals:
+    """One registry per Discord process, shared by its turn and interaction routes."""
+
+    def __init__(
+        self, *, timeout_at: Callable[[float], asyncio.Timeout] = asyncio.timeout_at
+    ) -> None:
+        self._timeout_at = timeout_at
+        self._running: set[UUID] = set()
+        self._waiters: dict[UUID, _Waiter] = {}
+
+    async def handle_press(self, interaction: discord.Interaction) -> bool:
+        """Handle this card's controls, even if this process has no matching turn."""
+        data = interaction.data
+        if interaction.type is not discord.InteractionType.component or data is None:
+            return False
+        custom_id = data.get("custom_id")
+        match = _CONTROL.fullmatch(custom_id) if isinstance(custom_id, str) else None
+        if match is None:
+            return False
+
+        waiter = self._waiters.get(UUID(hex=match[1]))
+        user = str(interaction.user.id)
+        guild, thread = str(interaction.guild_id), str(interaction.channel_id)
+        message = str(interaction.message.id) if interaction.message else ""
+        if (
+            waiter is None
+            or waiter.stopped.is_set()
+            or (guild, thread, message)
+            != (
+                waiter.row.evidence.source.guild_id,
+                waiter.row.evidence.source.thread_id,
+                waiter.message,
+            )
+        ):
+            await interaction.response.send_message(view=notice_card(_ENDED), ephemeral=True)
+        elif user != waiter.row.platform_user_id:
+            await interaction.response.send_message(view=notice_card(_NOT_YOURS), ephemeral=True)
+        else:
+            if not waiter.receive.done():
+                waiter.receive.set_result(
+                    _Press(user, guild, thread, message, proofs.Answer(match[2]))
+                )
+            await interaction.response.defer()
+        return True
+
+    async def wait_for_answer(
+        self,
+        issued: IssuedApproval,
+        *,
+        server: DoorServer,
+        thread: discord.Thread,
+        sessions: Sessions,
+        apply_live: ApplyLive,
+        stopped: asyncio.Event,
+        db_clock: Clock = database_clock,
+    ) -> ToolConfirmationResult:
+        """Post once, then apply an answer from the owning turn.
+
+        Bind apply_live to the issuing acquisition and its live authority checks
+        using run_proof_transaction. The interaction callback never writes a proof.
+        """
+        row, approval = issued.row, issued.approval
+        source = row.evidence.source
+        if (
+            approval is None
+            or row.id in self._running
+            or row.status != "pending"
+            or row.card.message_ids
+            or (str(thread.guild.id), str(thread.parent_id), str(thread.id))
+            != (source.guild_id, source.parent_channel_id, source.thread_id)
+            or approval.thread_id != source.thread_id
+        ):
+            return _DENIED
+
+        card = approval.card
+        self._running.add(row.id)
+        receive = asyncio.get_running_loop().create_future()
+        stop_task = asyncio.create_task(stopped.wait())
+        message: discord.Message | None = None
+        posted_page = ""
+        current = row
+        allowed = False
+        press_started = False
+        timer: asyncio.Timeout | None = None
+        deadline: float | None = None
+
+        async def close_unsent() -> WriteProofRow | None:
+            closed = None
+            try:
+                closed = await _close_unanswered(
+                    sessions, row, stop=stopped.is_set(), confirmation_failed=True, clock=db_clock
+                )
+            finally:
+                if message is not None:
+                    await _show_notice(message, posted_page, row.id, closed, server, card)
+            return closed
+
+        async def retire_unsent() -> None:
+            await close_unsent()
+
+        try:
+            try:
+                # An unshowable card, or an uncertain first send, retires the committed
+                # row below, so it does not block this person's next request.
+                pages = _pages(card)
+                disabled = _view(pages[-1], notice=card.decision, card=card, proof=row.id)
+                enabled = _view(
+                    pages[-1],
+                    notice=card.decision,
+                    card=card,
+                    proof=row.id,
+                    enabled=True,
+                )
+                async with asyncio.timeout(_EDIT_BUDGET_S), sessions() as db:
+                    now = await db_clock(db)
+                deadline = (
+                    asyncio.get_running_loop().time() + (row.expires_at - now).total_seconds()
+                )
+                timer = self._timeout_at(deadline)
+                async with timer:
+                    for position, page in enumerate(pages):
+                        if stopped.is_set() or asyncio.get_running_loop().time() >= deadline:
+                            break
+                        last = position == len(pages) - 1
+                        message = await thread.send(
+                            view=disabled if last else _view(page, proof=row.id),
+                            allowed_mentions=discord.AllowedMentions.none(),
+                        )
+                        posted_page = page
+                        posted = await apply_live(
+                            lambda compare, pos=position, mid=str(message.id), complete=last: (
+                                proofs.Post(row.id, pos, mid, complete, compare=compare)
+                            )
+                        )
+                        current = posted.row or current
+                        if posted.outcome is not (
+                            proofs.Outcome.POSTED if last else proofs.Outcome.FRAGMENT_RECORDED
+                        ):
+                            break
+                    else:
+                        assert message is not None
+                        if not stopped.is_set() and asyncio.get_running_loop().time() < deadline:
+                            self._waiters[row.id] = _Waiter(row, str(message.id), stopped, receive)
+                            await asyncio.shield(
+                                queue_card_edit(
+                                    message.edit(
+                                        view=enabled,
+                                        allowed_mentions=discord.AllowedMentions.none(),
+                                    ),
+                                    card_key=("discord", message.id),
+                                    failure_errors=(discord.HTTPException,),
+                                    failed_event="door.approval_enable_edit_failed",
+                                )
+                            )
+                            ack = await apply_live(
+                                lambda compare: proofs.EnableAck(row.id, compare=compare)
+                            )
+                            current = ack.row or current
+                            if ack.outcome is proofs.Outcome.ENABLED:
+                                await asyncio.wait(
+                                    (receive, stop_task), return_when=asyncio.FIRST_COMPLETED
+                                )
+                                if (
+                                    receive.done()
+                                    and not stopped.is_set()
+                                    and asyncio.get_running_loop().time() < deadline
+                                ):
+                                    press = receive.result()
+                                    press_started = True
+                                    answer = await apply_live(
+                                        lambda compare, pressed=press: pressed.event(
+                                            row.id, compare
+                                        )
+                                    )
+                                    current = answer.row or current
+                                    allowed = (
+                                        answer.outcome is proofs.Outcome.ANSWERED
+                                        and current.status == "approved"
+                                    )
+            except _Unshowable:
+                log.info("door.approval_refused", reason="card_unshowable")
+            except (discord.HTTPException, ExecutionRefused, TimeoutError) as error:
+                log.info("door.approval_card_interrupted", error_type=type(error).__name__)
+            except Exception as error:
+                if not is_database_io_failure(error):
+                    raise
+                log.info("door.approval_card_interrupted", error_type=type(error).__name__)
+
+            self._waiters.pop(row.id, None)
+            receive.cancel()
+            notice_row: WriteProofRow | None = current
+            if stopped.is_set() or current.status == "pending":
+                allowed = False
+                notice_row = await _close_unanswered(
+                    sessions,
+                    row,
+                    stop=stopped.is_set(),
+                    expired=(
+                        (timer is not None and timer.expired())
+                        or (deadline is not None and asyncio.get_running_loop().time() >= deadline)
+                    ),
+                    confirmation_failed=press_started,
+                    clock=db_clock,
+                )
+            if message is not None:
+                await _show_notice(message, posted_page, row.id, notice_row, server, card)
+            if allowed and stopped.is_set():
+                allowed = False
+                notice_row = await close_unsent()
+        except asyncio.CancelledError:
+            # The driver cannot retire an allow it has not received yet. This
+            # also covers a Press commit whose acknowledgement was interrupted.
+            self._waiters.pop(row.id, None)
+            if current.status in ("pending", "approved"):
+                cleanup = asyncio.create_task(retire_unsent())
+                # A second cancellation cannot interrupt proof retirement or
+                # leave a late Approved edit as the last edit on the card.
+                while not cleanup.done():
+                    try:
+                        await asyncio.wait({cleanup})
+                    except asyncio.CancelledError:
+                        continue
+                cleanup.result()
+            raise
+        finally:
+            self._waiters.pop(row.id, None)
+            receive.cancel()
+            stop_task.cancel()
+            self._running.remove(row.id)
+
+        if allowed:
+            return ToolConfirmationResult(allow=True, on_card=True, retire_unsent=retire_unsent)
+        if notice_row is None:
+            if press_started and stopped.is_set():
+                return ToolConfirmationResult(
+                    allow=False, deny_message=REFUSE_WRITE_NEEDS_PERSON, retire_unsent=retire_unsent
+                )
+            return _DENIED
+        if notice_row.status not in ("denied", "expired"):
+            return _DENIED
+        return ToolConfirmationResult(
+            allow=False,
+            deny_message=not_approved_message(
+                f"{row.server}/{row.tool}", expired=notice_row.status == "expired"
+            ),
+        )

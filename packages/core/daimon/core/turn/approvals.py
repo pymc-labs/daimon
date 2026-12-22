@@ -866,14 +866,18 @@ def _answer_message(call: ToolCall, answer: str) -> str:
 
         log.info("reach.declined", answer=answer)
         return DECLINED
-    if answer == "expired":
+    return not_approved_message(call.key, expired=answer == "expired")
+
+
+def not_approved_message(key: str, *, expired: bool) -> str:
+    """What the agent is told when a person left or cancelled an approval card."""
+    if expired:
         return (
-            f"Nobody approved {call.key} in time, so it did not run. Do not retry it. "
+            f"Nobody approved {key} in time, so it did not run. Do not retry it. "
             "Tell the person in one line: ask again and approve the card when it appears."
         )
     return (
-        f"The user denied {call.key}; it did not run. Do not retry it. Ask them what "
-        "they want instead."
+        f"The user denied {key}; it did not run. Do not retry it. Ask them what they want instead."
     )
 
 
