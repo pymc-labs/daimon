@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING, Concatenate, Literal, Never, Protocol, cast
 from uuid import UUID
 
 import structlog
-from daimon.core._models import ThreadLease
 from daimon.core.call_place import CallPlace, of_turn
 from daimon.core.caller_proof import REFUSE_UNVERIFIED_PRIVATE_CHAT
 from daimon.core.db_transient import database_failure_fields, is_database_io_failure
@@ -72,7 +71,7 @@ from mux.errors import ScopeViolation
 from mux.profiles.anthropic import MANAGED_AGENTS
 from mux.state.lease import Lease, Slot, acquisition_key, lease_instant
 from pydantic import ValidationError
-from sqlalchemy import Connection, event, select, text
+from sqlalchemy import Connection, event, text
 from sqlalchemy.exc import DBAPIError, MultipleResultsFound, NoResultFound
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
@@ -389,18 +388,7 @@ async def identify_hosted_read(
     with _execution_errors():
         origin = await _hosted_origin(session, credential)
         _hosted_invocation(origin)
-        channel = (
-            await session.scalars(
-                select(ThreadLease.channel_id).where(
-                    ThreadLease.tenant_id == origin.tenant_id,
-                    ThreadLease.platform == "discord",
-                    ThreadLease.thread_id == origin.thread_id,
-                    ThreadLease.account_id == str(origin.account_id),
-                    ThreadLease.active["holder"].as_string() == origin.lease_holder,
-                    ThreadLease.last_fence == origin.lease_fence,
-                )
-            )
-        ).one_or_none()
+        channel = await mux_state.held_lease_channel(session, origin=origin)
         if channel is None:
             raise ExecutionRefused("changed")
         slot = Slot(
