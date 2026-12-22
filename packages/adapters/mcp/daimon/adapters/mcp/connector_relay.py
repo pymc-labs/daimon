@@ -32,6 +32,7 @@ from daimon.adapters.mcp.eval_mcp import answer_relayed
 from daimon.adapters.mcp.identity_relay import read_capped_body
 from daimon.adapters.mcp.middleware.host_call_gate import schema_problem
 from daimon.core import host_calls
+from daimon.core.caller_proof import REFUSE_NO_ELIGIBLE_SPACE
 from daimon.core.connector_relay import (
     CACHE_TTL_S,
     RELAY_PATH,
@@ -360,16 +361,27 @@ class ConnectorRelay:
         claims = access.claims if access is not None else {}
         turn = relay_turn(claims)
         credential = session_credential(claims)
+        # The verifier sets this from the registered provider-turn surface,
+        # including before the credential is bound to an origin.
+        hosted_receiver = declared and claims.get("no_confirmation_surface") is True
         unverified = turn is None and credential is None
-        if unverified and (
-            claims.get("anthropic_disabled") is True
-            or claims.get("no_confirmation_surface") is True
+        if (
+            unverified
+            and not hosted_receiver
+            and (
+                claims.get("anthropic_disabled") is True
+                or claims.get("no_confirmation_surface") is True
+            )
         ):
             return Response(status_code=403)
         if unverified and (request.method != "POST" or not declared):
             return Response(status_code=401 if access is None else 403)
-        if turn is not None and not deployment_on(self._settings, FEATURE, turn.platform):
-            return Response(status_code=404)
+        if turn is not None or hosted_receiver:
+            platform = turn.platform if turn is not None else claims.get("platform")
+            if not isinstance(platform, str) or not deployment_on(
+                self._settings, FEATURE, platform
+            ):
+                return Response(status_code=404)
         if request.method != "POST":
             return Response(status_code=405)
         message = await _read_message(request)
@@ -377,7 +389,7 @@ class ConnectorRelay:
             return message
         method = str(message["method"])
         request_id = message.get("id")
-        if unverified:
+        if unverified and not hosted_receiver:
             if method == "notifications/initialized":
                 return Response(status_code=202)
             if method in ("initialize", "ping") and "id" in message:
@@ -389,21 +401,36 @@ class ConnectorRelay:
             return Response(status_code=401)
         params = message.get("params")
         params = params if isinstance(params, dict) else {}
-        if credential is not None and declared and method == "notifications/initialized":
+        if (hosted_receiver or (credential is not None and declared)) and (
+            method == "notifications/initialized"
+        ):
             return Response(status_code=202)
         if "id" not in message:
             return Response(status_code=202)  # A notification: nothing upstream needs it.
         if credential is not None:
             return await self._session_request(key, credential, claims, message)
-        assert turn is not None
-        if is_eval_tenant(turn.tenant_id):
+        if hosted_receiver and (answer := _handshake(request_id, method, key)) is not None:
+            return answer
+        evaluation = turn is not None and is_eval_tenant(turn.tenant_id)
+        if evaluation and not hosted_receiver:
             return await answer_relayed(self._world, claims, key, message)
-        origin = await self._origin(turn)
+        origin = await self._origin(turn) if turn is not None else None
+        connector = (
+            (await self._turn_connectors(turn, origin)).get(key)
+            if origin is not None and turn is not None
+            else None
+        )
+        if hosted_receiver and connector is None:
+            if method == "tools/list":
+                return _reply(request_id, {"tools": []})
+            return receiver_tool_error(request_id, REFUSE_NO_ELIGIBLE_SPACE)
         if origin is None:
             return Response(status_code=403)
-        connector = (await self._turn_connectors(turn, origin)).get(key)
         if connector is None:
             return Response(status_code=404)
+        assert turn is not None
+        if evaluation:
+            return await answer_relayed(self._world, claims, key, message)
         if (answer := _handshake(request_id, method, key)) is not None:
             return answer
         if turn.held and key not in held_connectors((key,)):
