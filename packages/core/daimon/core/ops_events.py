@@ -162,6 +162,7 @@ async def _write(
         async with asyncio.timeout(_WRITE_TIMEOUT_S):
             for attempt in (1, 2):
                 async with sm() as session:
+                    await session.begin()
                     try:
                         await record_ops_events(session, tenant_id=tenant_id, events=[row])
                     except DBAPIError:

@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 from daimon.core import ops_events
@@ -326,7 +327,7 @@ async def test_ops_event_retries_only_after_a_proven_rollback(
             if failure == "commit-runtime":
                 raise RuntimeError("PRIVATE ERROR DETAIL")
 
-    sessions = async_sessionmaker(db_engine, class_=FaultySession)
+    sessions = async_sessionmaker(db_engine, class_=FaultySession, autobegin=False)
     with capture_logs() as logs:
         report_ops_event(sessions, _event(tenant.id), logged=False)
         await drain_ops_events()
@@ -341,6 +342,50 @@ async def test_ops_event_retries_only_after_a_proven_rollback(
         db_session, tenant_id=tenant.id, fingerprint=fingerprint, before=None, limit=10
     )
     assert len(rows) == expected_rows
+
+
+@pytest.mark.parametrize(
+    ("external_cancel", "error_class"),
+    [(True, "CancelledError"), (False, "TimeoutError")],
+    ids=["cancel", "write-timeout"],
+)
+async def test_commit_interruption_is_logged_once(
+    monkeypatch: pytest.MonkeyPatch, external_cancel: bool, error_class: str
+) -> None:
+    writer: asyncio.Task[object] | None = None
+    commits = 0
+
+    class InterruptedSession(AsyncSession):
+        async def commit(self) -> None:
+            nonlocal commits, writer
+            commits += 1
+            writer = asyncio.current_task()
+            assert writer is not None
+            loop = asyncio.get_running_loop()
+            checkpoint = asyncio.Event()
+            if external_cancel:
+                loop.call_soon(writer.cancel)
+            loop.call_soon(checkpoint.set)
+            await checkpoint.wait()
+
+    append = AsyncMock()
+    monkeypatch.setattr(ops_events, "record_ops_events", append)
+    if not external_cancel:
+        # With no database I/O the first loop yield is inside commit.
+        monkeypatch.setattr(ops_events, "_WRITE_TIMEOUT_S", 0.0)
+    sessions = async_sessionmaker(class_=InterruptedSession, autobegin=False)
+    with capture_logs() as logs:
+        report_ops_event(sessions, _event(uuid.uuid4()), logged=False)
+        await drain_ops_events()
+
+    append.assert_awaited_once()
+    assert commits == 1
+    assert writer is not None and writer.cancelled() is external_cancel
+    assert [
+        (entry["event"], entry["error_class"])
+        for entry in logs
+        if entry["event"].startswith("ops.")
+    ] == [("ops.event_commit_uncertain", error_class)]
 
 
 async def test_full_queue_coalesces_repeats_and_shutdown_drains(
