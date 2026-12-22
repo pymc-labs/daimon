@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from functools import partial
-from typing import Literal
+from typing import Literal, Protocol
 
 import anthropic as anthropic_errors
 import httpx
@@ -160,6 +160,24 @@ async def _run_step[T](
     raise AssertionError("unreachable")
 
 
+class TraversalStore(Protocol):
+    """The two operations performed during each retirement traversal."""
+
+    async def purge_batch(
+        self,
+        session: AsyncSession,
+        *,
+        start: store.RetirementStart,
+        table: Table,
+        limit: int,
+        doors: tuple[DoorServer, ...],
+    ) -> int | None: ...
+
+    async def finish_retirement(
+        self, session: AsyncSession, *, start: store.RetirementStart
+    ) -> bool: ...
+
+
 async def retire(
     sm: async_sessionmaker[AsyncSession],
     *,
@@ -167,6 +185,7 @@ async def retire(
     doors: tuple[DoorServer, ...],
     archived_before: datetime | None = None,
     force: bool = False,
+    traversal: TraversalStore = store,
 ) -> bool:
     return (
         await retire_with_result(
@@ -175,6 +194,7 @@ async def retire(
             doors=doors,
             archived_before=archived_before,
             force=force,
+            traversal=traversal,
         )
         is not None
     )
@@ -188,6 +208,7 @@ async def retire_with_result(
     archived_before: datetime | None = None,
     force: bool = False,
     expected: TenantTarget | OperatorReview | None = None,
+    traversal: TraversalStore = store,
 ) -> Retirement | None:
     try:
         start = await _run_step(
@@ -210,7 +231,7 @@ async def retire_with_result(
     if isinstance(start, Retirement) or start is None:
         return start
     try:
-        retirement = await _finish_traversal(sm, start=start, doors=doors)
+        retirement = await _finish_traversal(sm, start=start, doors=doors, traversal=traversal)
     except TenantMissingError:
         if isinstance(expected, OperatorReview):
             raise
@@ -225,9 +246,10 @@ async def _finish_traversal(
     *,
     start: store.RetirementStart,
     doors: tuple[DoorServer, ...],
+    traversal: TraversalStore = store,
 ) -> Retirement | None:
     async def batch(session: AsyncSession, *, table: Table) -> int | Retirement | None:
-        removed = await store.purge_batch(
+        removed = await traversal.purge_batch(
             session, start=start, table=table, limit=PURGE_BATCH, doors=doors
         )
         if removed is not None:
@@ -235,7 +257,7 @@ async def _finish_traversal(
         return await store.completed_retirement(session, start=start)
 
     async def finish(session: AsyncSession) -> Retirement | None:
-        finished = await store.finish_retirement(session, start=start)
+        finished = await traversal.finish_retirement(session, start=start)
         retirement = await store.completed_retirement(session, start=start)
         if finished and retirement is None:
             raise StoreError("Could not finish cleanup. The current step was rolled back.")
