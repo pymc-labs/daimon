@@ -326,8 +326,10 @@ class ConnectorRelay:
             return answer
         if turn.held and key not in held_connectors((key,)):
             return _error(request_id, -32001, REFUSED_TEXT)
+        failure_kind = "refresh"
         try:
             token = await self._token_for(turn, connector)
+            failure_kind = "transport"
             if token is None:
                 log.info(
                     "connector_relay.reconnect_needed",
@@ -343,7 +345,7 @@ class ConnectorRelay:
                 return _reply(request_id, {"tools": cast(JsonValue, list(listed))})
             return _reply(request_id, await self._call(turn, origin, connector, token, params))
         except (McpCallError, McpOAuthFlowError, httpx.HTTPError) as error:
-            kind = error.kind if isinstance(error, McpCallError) else "refresh"
+            kind = error.kind if isinstance(error, McpCallError) else failure_kind
             log.warning(
                 "connector_relay.call_failed",
                 server_key=key,

@@ -14,6 +14,7 @@ from urllib.parse import parse_qs
 
 import httpx
 import pytest
+import structlog.testing
 from cryptography.fernet import MultiFernet
 from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.github_credentials import decrypt_token, encrypt_token
@@ -39,6 +40,7 @@ from daimon.core.mcp_tool_call import (
     pinned_http_client,
     resolve_public_address,
 )
+from daimon.core.session_exit import check_release, creation_sessions
 from daimon.core.stores import connector_tokens as store
 from daimon.core.stores.domain import ConnectorTokenRow, McpOAuthGrantRow
 from daimon.testing.crypto import make_fernet
@@ -221,7 +223,7 @@ async def test_waiter_uses_the_same_refresh_result_as_the_holder(
             assert await wait_for_result() == await holder
 
 
-@pytest.mark.parametrize("point", ["http_close", "persist", "cancel_deadline"])
+@pytest.mark.parametrize("point", ["http_close", "persist", "cancel_deadline", "guarded_deadline"])
 async def test_cancelled_refresh_commits_the_rotated_token_before_exiting(
     db_session: AsyncSession,
     db_committing_engine: AsyncEngine,
@@ -234,6 +236,9 @@ async def test_cancelled_refresh_commits_the_rotated_token_before_exiting(
     row = await _seed(db_session, fernet, account_id=None, tenant_id=tenant.id)
     updated = asyncio.Event()
     allow_commit = asyncio.Event()
+    deadline = point in {"cancel_deadline", "guarded_deadline"}
+    exchange: asyncio.Task[Any] | None = None
+    protected_sessions = sessions
 
     async def handler(_req: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -243,6 +248,8 @@ async def test_cancelled_refresh_commits_the_rotated_token_before_exiting(
     update = store.update_refreshed_token
 
     async def update_then_pause(session: AsyncSession, **kwargs: Any) -> ConnectorTokenRow | None:
+        nonlocal exchange
+        exchange = asyncio.current_task()
         result = await update(session, **kwargs)
         updated.set()
         await allow_commit.wait()
@@ -261,7 +268,7 @@ async def test_cancelled_refresh_commits_the_rotated_token_before_exiting(
 
     if point != "http_close":
         monkeypatch.setattr(store, "update_refreshed_token", update_then_pause)
-    if point == "cancel_deadline":
+    if deadline:
         monkeypatch.setattr(refresh_service, "_CANCEL_REFRESH_WAIT_S", 0.0, raising=False)
 
     async def read() -> ConnectorTokenRow:
@@ -272,16 +279,25 @@ async def test_cancelled_refresh_commits_the_rotated_token_before_exiting(
             assert token is not None
             return token
 
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
-        holder = tasks.create_task(
-            refresh_connector_token(
-                sessions,
-                tenant_id=tenant.id,
-                token_id=row.id,
-                fernet=fernet,
-                http_factory=http if point == "http_close" else _pinned(handler),
-            )
+    async def refresh() -> ConnectorTokenRow:
+        nonlocal protected_sessions
+        if point != "guarded_deadline":
+            return await do_refresh(sessions)
+        with creation_sessions(sessions) as guarded:
+            protected_sessions = guarded
+            return await do_refresh(guarded)
+
+    async def do_refresh(factory: async_sessionmaker[AsyncSession]) -> ConnectorTokenRow:
+        return await refresh_connector_token(
+            factory,
+            tenant_id=tenant.id,
+            token_id=row.id,
+            fernet=fernet,
+            http_factory=http if point == "http_close" else _pinned(handler),
         )
+
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        holder = tasks.create_task(refresh())
         await updated.wait()
         holder.cancel()
         await asyncio.sleep(0)
@@ -290,8 +306,10 @@ async def test_cancelled_refresh_commits_the_rotated_token_before_exiting(
         try:
             before_commit = await read()
             assert before_commit.access_token_encrypted == row.access_token_encrypted
-            if point == "cancel_deadline":
+            if deadline:
                 assert holder.done(), "the caller must stop waiting at its cancellation deadline"
+                check_release(protected_sessions)
+                assert exchange in refresh_service._PENDING_EXCHANGES  # pyright: ignore[reportPrivateUsage]
             else:
                 assert not holder.done(), "cancellation must wait for the commit"
         finally:
@@ -299,10 +317,11 @@ async def test_cancelled_refresh_commits_the_rotated_token_before_exiting(
         with pytest.raises(asyncio.CancelledError):
             await holder
 
+        if deadline:
+            assert exchange is not None
+            await asyncio.wait({exchange})
+
     written = await read()
-    if point == "cancel_deadline":
-        assert written.access_token_encrypted == row.access_token_encrypted
-        return
     assert decrypt_token(fernet, written.access_token_encrypted) == "new-at"
     assert written.refresh_token_encrypted is not None
     assert decrypt_token(fernet, written.refresh_token_encrypted) == "rt-2"
@@ -360,6 +379,98 @@ async def test_three_callers_reuse_the_refresh_after_reading_the_old_grant(
         results = [tasks.create_task(read()) for _ in range(3)]
     assert [task.result() for task in results] == ["new-at"] * 3
     assert calls == 1
+
+
+@pytest.mark.parametrize("release_fails", [False, True])
+async def test_failed_token_save_releases_the_claim_without_masking_the_failure(
+    db_session: AsyncSession,
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    release_fails: bool,
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    tenant = await make_tenant(db_session)
+    fernet = make_fernet()
+    row = await _seed(db_session, fernet, account_id=None, tenant_id=tenant.id)
+    save_error = RuntimeError("save failed")
+    release = store.release_refresh
+    attempted = False
+
+    async def fail_save(*_args: object, **_kwargs: object) -> None:
+        raise save_error
+
+    async def release_claim(session: AsyncSession, **kwargs: Any) -> bool:
+        nonlocal attempted
+        attempted = True
+        if release_fails:
+            raise OSError("release failed")
+        return await release(session, **kwargs)
+
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"access_token": "new-at", "refresh_token": "rt-2"})
+
+    monkeypatch.setattr(store, "update_refreshed_token", fail_save)
+    monkeypatch.setattr(store, "release_refresh", release_claim)
+
+    with (
+        structlog.testing.capture_logs() as logs,
+        pytest.raises(RuntimeError, match="save failed") as raised,
+    ):
+        await refresh_connector_token(
+            sessions,
+            tenant_id=tenant.id,
+            token_id=row.id,
+            fernet=fernet,
+            http_factory=_pinned(handler),
+        )
+
+    assert raised.value is save_error
+    assert attempted
+    assert any(log["event"] == "connector_token.release_failed" for log in logs) == release_fails
+    async with sessions() as session:
+        persisted = await store.get_connector_token_by_id(
+            session, tenant_id=tenant.id, token_id=row.id
+        )
+    assert persisted is not None
+    if not release_fails:
+        assert persisted.refresh_started_at is None
+
+
+async def test_a_fresh_grant_is_usable_while_a_longer_turn_refreshes_it(
+    db_session: AsyncSession,
+    db_committing_engine: AsyncEngine,
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    tenant = await make_tenant(db_session)
+    fernet = make_fernet()
+    row = await _seed(
+        db_session, fernet, account_id=None, tenant_id=tenant.id, expires_in=timedelta(minutes=10)
+    )
+    now = row.updated_at + timedelta(seconds=1)
+    async with sessions.begin() as session:
+        claimed = await store.claim_refresh(
+            session,
+            tenant_id=tenant.id,
+            token_id=row.id,
+            read_at=row.updated_at,
+            stale_before=now - timedelta(minutes=1),
+            now=now,
+        )
+    assert claimed is not None and claimed.refresh_started_at is not None
+
+    async def unexpected_wait(_seconds: float) -> None:
+        pytest.fail("the fresh token should be available without waiting")
+
+    actual = await refresh_connector_token(
+        sessions,
+        tenant_id=tenant.id,
+        token_id=row.id,
+        fernet=fernet,
+        clock=lambda: now,
+        refresh_early=timedelta(minutes=1),
+        sleep=unexpected_wait,
+    )
+    assert actual == claimed
 
 
 async def test_a_widened_scope_is_refused_and_nothing_is_stored(
