@@ -720,7 +720,7 @@ def pending_confirmation_ids(
     """
     if stop_reason is None or stop_reason.type != "requires_action":
         return []
-    return [tool_use_id for tool_use_id in stop_reason.event_ids if tool_use_id not in confirmed]
+    return [call_id for call_id in dict.fromkeys(stop_reason.event_ids) if call_id not in confirmed]
 
 
 def build_confirmation_events(
