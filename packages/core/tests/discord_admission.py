@@ -112,33 +112,9 @@ class DiscordAPI:
         return next(row for row in self.server.members if row["user"]["id"] == user_id)
 
 
-def act_during_member_load_wait(monkeypatch, act):
-    """Run `act` when a request first sleeps on the member load, then wake it at once."""
-    loop = asyncio.get_running_loop()
-    original = loop.call_later
-    polls = []
-
-    async def settle(wake, args):
-        try:
-            await act()
-        finally:
-            wake(*args)
-
-    def timer(delay, callback, *args, **kwargs):
-        # asyncio.sleep schedules its wake-up with this callback.
-        if delay == 0.5 and getattr(callback, "__name__", "") == "_set_result_unless_cancelled":
-            assert not polls, "the request must wake once"
-            polls.append(asyncio.ensure_future(settle(callback, args)))
-            return original(0, lambda: None)
-        return original(delay, callback, *args, **kwargs)
-
-    monkeypatch.setattr(loop, "call_later", timer)
-    return polls
-
-
-def assert_live_queries(statements):
+def assert_live_queries(statements, *, members):
     sql = "\n".join(statements).lower()
-    assert "workspace_members" in sql
+    assert ("workspace_member" in sql) is members
     for table in (
         "discord_signed_evidence",
         "discord_gateway_lease",

@@ -746,7 +746,11 @@ async def test_personal_release_binding(build, monkeypatch, change):
     ("case", "reason"),
     [
         ("clear", None),
-        ("mirror", "membership"),
+        ("join", None),
+        ("leave", None),
+        ("role", None),
+        ("asker-left", "membership"),
+        ("asker-role", "membership"),
         ("relink", "membership"),
         ("coded", "membership"),
         ("uncoded", "unavailable"),
@@ -771,6 +775,7 @@ async def test_live_discord_private_admission(
     from daimon.testing.db import statements
     from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 
+    from packages.adapters.discord.tests.audience_fakes import rest_member
     from packages.core.tests.test_signed_evidence import BOT, NONVIEWER, TEAM
 
     api = _api()
@@ -823,8 +828,17 @@ async def test_live_discord_private_admission(
         return None
 
     discord.server.hooks["members"] = member_page
-    if case == "mirror":
+    discord.server.roles[710000000000000009] = 0
+    if case == "join":
+        discord.server.members.append(rest_member(750000000000000003, 710000000000000009))
+    if case == "leave":
         discord.server.members.remove(discord.member(NONVIEWER))
+    if case == "role":
+        discord.member(NONVIEWER)["roles"] = ["710000000000000009"]
+    if case == "asker-left":
+        discord.server.members.remove(discord.member(identity.platform_user_id))
+    if case == "asker-role":
+        discord.member(identity.platform_user_id)["roles"].remove(TEAM)
     if case == "history":
         discord.channel(GENERAL)["permission_overwrites"].append(
             {"id": BOT, "type": 1, "allow": "0", "deny": str(DISCORD_VIEW_CHANNEL)}
@@ -871,7 +885,7 @@ async def test_live_discord_private_admission(
                 else:
                     assert history.rooms == (private._history_key(GENERAL),)
                     assert history.open_threads == (private._history_key(THREAD),)
-                assert_live_queries(sql)
+                assert_live_queries(sql, members=True)
             else:
                 with pytest.raises(api.PersonalRefused) as refused:
                     await decide()
@@ -883,8 +897,15 @@ async def test_live_discord_private_admission(
     assert pool.checkedout() == baseline
 
 
-async def test_live_discord_relink_after_snapshot(certified_room, pinned_identity, monkeypatch):
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [("relink", "link"), ("other-joined", None), ("own-row-gone", "membership")],
+)
+async def test_live_discord_local_change_after_snapshot(
+    certified_room, pinned_identity, monkeypatch, change, reason
+):
     from daimon.core.discord_admission import LiveGuild
+    from daimon.core.personal_access import ConfirmedPersonalScope
 
     room = certified_room
     identity = pinned_identity
@@ -896,20 +917,34 @@ async def test_live_discord_relink_after_snapshot(certified_room, pinned_identit
     assert candidate.proof is live
     assert candidate.scope.identity == identity
 
-    await room.write(
-        "UPDATE platform_principals SET id=:new WHERE id=:old",
-        new=uuid4(),
-        old=identity.principal_id,
-    )
+    if change == "relink":
+        await room.write(
+            "UPDATE platform_principals SET id=:new WHERE id=:old",
+            new=uuid4(),
+            old=identity.principal_id,
+        )
+    elif change == "other-joined":
+        await room.write(
+            "INSERT INTO workspace_members (tenant_id, platform_user_id, role_ids) "
+            "VALUES (:tenant, '750000000000000003', '{}')"
+        )
+    else:
+        await room.write(
+            "DELETE FROM workspace_members WHERE tenant_id=:tenant AND platform_user_id=:asker",
+            asker=identity.platform_user_id,
+        )
     async with room.outer(5) as outer:
         result = await personal_access.confirm_personal_evidence(outer, candidate=candidate)
-    assert result == "link"
+    if reason is None:
+        assert isinstance(result, ConfirmedPersonalScope), result
+    else:
+        assert result == reason
     assert discord.bot_reads == 1
     assert discord.server.reads["members"] == 1
 
 
 async def test_live_discord_personal_requires_the_member_load_before_reading(build):
-    """Without a loaded member list nobody is a member, so nothing is left to wait for."""
+    """A person must be in the stored member list; without a loaded one, nobody is."""
     case = await build("hub")
     await case.room.write("DELETE FROM workspace_member_syncs WHERE tenant_id=:tenant")
     await _refused(case, "membership")
