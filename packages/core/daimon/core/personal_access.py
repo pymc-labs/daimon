@@ -1045,12 +1045,13 @@ def _history_keys(history: PlacementHistory, prefix: str, *, intersected: bool) 
         raise ValueError("contradictory history")
 
 
-def _private_history(
+def private_history(
     calculation: PlaceCalculation,
     publication: EvidencePublication,
     bot: Member,
     checked_at: datetime,
 ) -> tuple[History, tuple[tuple[str, str], ...]] | PersonalEvidenceRefusal:
+    """Intersect private history with the published rooms and the bot's own access."""
     raw = publication.raw.facts
     prefix = f"discord:{raw.guild_id}:"
     proposed = calculation.history()
@@ -1279,7 +1280,7 @@ async def calculate_personal_evidence(
         ):
             return "invalid"
         member_spaces = _freeze_spaces(attachments, selected.registration.name, calculation, domain)
-        history_result = _private_history(calculation, publication, bot, base.snapshot.checked_at)
+        history_result = private_history(calculation, publication, bot, base.snapshot.checked_at)
         if isinstance(history_result, str):
             return history_result
         history, parents = history_result
