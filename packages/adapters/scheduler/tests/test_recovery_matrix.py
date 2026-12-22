@@ -421,7 +421,8 @@ async def grant_count(fleet):
 
 
 @asynccontextmanager
-async def failure_write(fleet: Fleet, timer_factory=real_deadline, *, fault="none"):
+async def failure_write(fleet: Fleet, timer_factory=held_deadline, *, fault="none"):
+    """Observe the write with a deadline the test can expire at a known boundary."""
     write = FailureWrite()
     original_fail = RoutineFireStore.fail
     original_tell = RoutineFireStore.tell_owner
@@ -1075,14 +1076,13 @@ async def shutdown_case(
         }
     )
     fleet.samples.clear()
-    timer = real_deadline if first == "confirmed" else held_deadline
     write_fault = first if first in ("rollback", "answer_lost") else "none"
     settle_fault = "stall" if second in ("cancel", "join") else second
     transaction = None
     shutdown = None
 
     async with (
-        failure_write(fleet, timer, fault=write_fault) as write,
+        failure_write(fleet, fault=write_fault) as write,
         settlement(fleet, write, fault=settle_fault) as observed,
         AsyncExitStack() as stack,
     ):
@@ -1673,7 +1673,7 @@ async def test_unconfirmed_admission_failure(fleet, monkeypatch, path, change, f
 
     settlement_fault = "rollback" if path == "outage" else "none"
     async with (
-        failure_write(fleet, held_deadline, fault=fault) as write,
+        failure_write(fleet, fault=fault) as write,
         settlement(fleet, write, fault=settlement_fault) as observed,
         AsyncExitStack() as stack,
     ):
@@ -1826,7 +1826,7 @@ async def test_unconfirmed_configuration_failure(fleet, monkeypatch, fault):
             raise RuntimeError("controlled configuration recovery rollback")
 
     monkeypatch.setattr(scheduler, "complete_claim", complete)
-    async with failure_write(fleet, held_deadline, fault=write_fault) as write:
+    async with failure_write(fleet, fault=write_fault) as write:
         with capture_logs() as logs:
             await fleet.tick(NOW)
             await fleet.drain()
@@ -1958,7 +1958,7 @@ async def test_unreadable_retries_an_uncertain_slot_return(fleet, monkeypatch, f
         patch.setattr(fire_run, "place_feature_or_none", feature)
         patch.setattr(scheduler, name, release)
         patch.setattr(scheduler, "asyncio", module)
-        async with failure_write(fleet, held_deadline, fault=write_fault) as write:
+        async with failure_write(fleet, fault=write_fault) as write:
             with capture_logs() as logs:
                 dispatcher = await fleet.tick(NOW)
                 try:
@@ -2782,13 +2782,16 @@ async def test_shutdown_during_the_result_delete_rolls_back_both_writes(fleet, m
 )
 async def test_first_interruption_write_preserves_a_winner(fleet, monkeypatch, change):
     original = RoutineFireStore.fail
-    winners = []
+    interruptions = []
     notices = []
+    entered_fail = asyncio.Event()
+    release_fail = asyncio.Event()
 
     async def fail(store, session, *, error, reason):
-        if reason is INTERRUPTED and not winners:
-            winner, delivery = await compete(fleet, change, await fleet.row())
-            winners.append((winner, delivery))
+        if reason is INTERRUPTED:
+            interruptions.append((reason, error))
+            entered_fail.set()
+            await release_fail.wait()
         return await original(store, session, error=error, reason=reason)
 
     async def notify(row, reason, channel_told):
@@ -2799,10 +2802,19 @@ async def test_first_interruption_write_preserves_a_winner(fleet, monkeypatch, c
     await fleet.tick(NOW, notify_owner=notify)
     await fleet.parked(fleet.world.reached_send.event, "bound turn")
     execution = await live_execution(fleet)
-    with capture_logs() as logs:
-        await fleet.interrupt("cancel")
-    assert len(winners) == 1
-    winner, delivery = winners[0]
+    async with AsyncExitStack() as stack:
+        write = await stack.enter_async_context(failure_write(fleet))
+        logs = stack.enter_context(capture_logs())
+        shutdown = asyncio.create_task(fleet.interrupt("cancel"))
+        try:
+            await wait_parked(entered_fail, shutdown, "first interruption write")
+            assert write.timer is not None and write.timer.when() is None
+            winner, delivery = await compete(fleet, change, await fleet.row())
+        finally:
+            release_fail.set()
+            await shutdown
+    assert interruptions == [(INTERRUPTED, "scheduler_shutdown")]
+    assert write.returned and write.committed
     row = await fleet.row()
     if change in ("edit", "pause"):
         assert row.last_finished_at is not None
