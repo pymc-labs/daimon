@@ -15,8 +15,11 @@ from __future__ import annotations
 
 import contextlib
 import uuid
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
 
 import anthropic as anthropic_errors
+import anyio
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
@@ -38,6 +41,7 @@ from daimon.core.errors import AgentNameCollision, DaimonError, UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_server_url import canonical_mcp_url
 from daimon.core.memory_resource import archive_memory_store_for_agent
+from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_agent
 from daimon.core.permissions import without_agent_rules
 from daimon.core.reader_agent import refuse_reader_name_in_tenant
@@ -56,10 +60,80 @@ from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.stores.scoped_config_read import list_channels_picking_agent
 from daimon.core.stores.scoped_config_write import clear_agent_references
 from mux.contracts.ids import Scope
+from mux.errors import ProviderError
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger()
+
+
+async def discard_created(
+    client: AsyncAnthropic,
+    sessionmaker: async_sessionmaker[AsyncSession] | None,
+    ma_agent_id: str,
+    *,
+    tenant_id: uuid.UUID,
+    scope: Scope,
+    name: str | None = None,
+) -> bool:
+    """Archive an agent this create made and couldn't finish; False when that failed too."""
+    try:
+        with anyio.CancelScope(shield=True):
+            async with contextlib.AsyncExitStack() as stack:
+                records = sessionmaker
+                if records is not None and name is not None:
+                    session = await stack.enter_async_context(
+                        agent_name_lock(records, tenant_id=tenant_id, name=name)
+                    )
+                    records = await agent_records_in_transaction(session)
+                try:
+                    await archive_agent(client, ma_agent_id, scope=scope, records=records)
+                except anthropic_errors.NotFoundError:
+                    pass  # The provider record is already gone.
+                except ProviderError as exc:
+                    if exc.category != "not_found":
+                        raise  # A local record may already be gone after a rollback.
+    except Exception as exc:  # boundary: the caller reports the original failure either way
+        _log.error(
+            "create_agent.discard_failed",
+            agent_id=ma_agent_id,
+            error_type=type(exc).__name__,
+            exc_info=True,
+        )
+        return False
+    return True
+
+
+@dataclass
+class AgentCreation:
+    agent_id: str | None = None
+
+    def remember(self, agent_id: str) -> None:
+        self.agent_id = agent_id
+
+
+@contextlib.asynccontextmanager
+async def clean_up_failed_creation(
+    client: AsyncAnthropic,
+    sessionmaker: async_sessionmaker[AsyncSession] | None,
+    *,
+    tenant_id: uuid.UUID,
+    name: str,
+    scope: Scope,
+    discard_error: Callable[[], Exception] | None = None,
+) -> AsyncIterator[AgentCreation]:
+    """Track a create through commit and archive its record on failure or cancellation."""
+    creation = AgentCreation()
+    try:
+        yield creation
+    except BaseException as exc:
+        if creation.agent_id is not None:
+            removed = await discard_created(
+                client, sessionmaker, creation.agent_id, tenant_id=tenant_id, scope=scope, name=name
+            )
+            if not removed and discard_error is not None and isinstance(exc, Exception):
+                raise discard_error() from exc
+        raise
 
 
 async def create_user_agent(
@@ -85,7 +159,16 @@ async def create_user_agent(
     `managed=False`: a seeded-looking agent would be swept by the next defaults
     apply because it is not in the seeded spec list.
     """
-    async with contextlib.AsyncExitStack() as stack:
+    async with (
+        clean_up_failed_creation(
+            anthropic,
+            sessionmaker,
+            tenant_id=tenant_id,
+            name=spec.name,
+            scope=resource_scope(tenant_id=str(tenant_id)),
+        ) as creation,
+        contextlib.AsyncExitStack() as stack,
+    ):
         records = None
         if sessionmaker is not None:
             session = await stack.enter_async_context(
@@ -111,21 +194,21 @@ async def create_user_agent(
                 managed=False,
                 create_only=True,
                 sessions=records,
+                on_provider_create=creation.remember,
             )
         except AgentNameTaken as exc:
             raise AgentNameCollision(taken_message) from exc
-        if (
-            records is not None
-            and creator_account_id is not None
-            and outcome.action == Action.CREATED
-            and outcome.anthropic_id is not None
-        ):
-            await record_agent_creator(
-                records,
-                tenant_id=tenant_id,
-                agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=outcome.anthropic_id),
-                account_id=creator_account_id,
-            )
+        if outcome.action == Action.CREATED and outcome.anthropic_id is not None:
+            creation.remember(outcome.anthropic_id)
+            if records is not None and creator_account_id is not None:
+                await record_agent_creator(
+                    records,
+                    tenant_id=tenant_id,
+                    agent_id=derive_agent_uuid(
+                        tenant_id=tenant_id, ma_agent_id=outcome.anthropic_id
+                    ),
+                    account_id=creator_account_id,
+                )
     return outcome
 
 

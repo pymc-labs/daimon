@@ -272,6 +272,7 @@ async def copy_agent(
     answering: bool = False,
     hold: TurnHold | None = None,
     hide_setup: bool = False,
+    queue_face: bool = True,
 ) -> AgentCopy:
     """Create `new_name` as a copy of `source`; raise `DaimonError` if `subject` may not.
 
@@ -284,6 +285,7 @@ async def copy_agent(
     `hold` is the calling turn's hold, if any. `hide_setup` marks a copy whose
     inherited setup its non-admin owner may not read (`MA_METADATA_KEY_SETUP_HIDDEN`).
     The copy gets every tool rule its source has, so it runs no looser.
+    Callers using a transaction-bound session factory queue the face after commit.
     """
     async with sessionmaker() as session:
         try:
@@ -321,6 +323,7 @@ async def copy_agent(
             extra_metadata=extra_metadata,
             owner=owner,
             hide_setup=hide_setup,
+            queue_face=queue_face,
         )
     source_ma = await retrieve_agent(
         anthropic, source.id, scope=resource_scope(tenant_id=str(tenant_id))
@@ -387,13 +390,14 @@ async def copy_agent(
     await _record_copy_owner(
         sessionmaker, tenant_id=tenant_id, source_id=str(source.id), copy_id=created.id, owner=owner
     )
-    queue_agent_face(
-        sessionmaker,
-        tenant_id=tenant_id,
-        agent_name=new_name,
-        metadata=created.metadata,
-        default_agent_name=default_agent_name,
-    )
+    if queue_face:
+        queue_agent_face(
+            sessionmaker,
+            tenant_id=tenant_id,
+            agent_name=new_name,
+            metadata=created.metadata,
+            default_agent_name=default_agent_name,
+        )
     if not split.own:
         return AgentCopy(created, tuple(split.dropped))
     copied, failed = await _copy_own_skills(
@@ -481,6 +485,7 @@ async def _copy_owned_agent(
     extra_metadata: Mapping[str, str] | None,
     owner: uuid.UUID | Literal["source"] | None,
     hide_setup: bool,
+    queue_face: bool,
 ) -> AgentCopy:
     """Copy a Daimon-owned agent as another Daimon record on the same model.
 
@@ -545,13 +550,14 @@ async def _copy_owned_agent(
     await _record_copy_owner(
         sessionmaker, tenant_id=tenant_id, source_id=source.id, copy_id=created.id, owner=owner
     )
-    queue_agent_face(
-        sessionmaker,
-        tenant_id=tenant_id,
-        agent_name=new_name,
-        metadata=created.metadata,
-        default_agent_name=default_agent_name,
-    )
+    if queue_face:
+        queue_agent_face(
+            sessionmaker,
+            tenant_id=tenant_id,
+            agent_name=new_name,
+            metadata=created.metadata,
+            default_agent_name=default_agent_name,
+        )
     return AgentCopy(created, ())
 
 

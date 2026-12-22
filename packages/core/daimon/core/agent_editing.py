@@ -17,7 +17,6 @@ from dataclasses import dataclass, replace
 from typing import Any, Final, Literal, cast, get_args
 
 import anthropic
-import anyio
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSkillParams
@@ -28,6 +27,7 @@ from anthropic.types.beta.beta_managed_agents_url_mcp_server_params import (
 )
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_guidance import apply_credential_guidance, has_new_own_tools_in
+from daimon.core.agent_lifecycle import clean_up_failed_creation
 from daimon.core.agent_mcp_credentials import agent_mcp_write_lock
 from daimon.core.agent_ownership import (
     agent_name_lock,
@@ -71,7 +71,7 @@ from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL, adds_or_re
 from daimon.core.model_presets import ModelSelection, model_choice_id
 from daimon.core.models_catalog import is_priced_claude_model, priced_claude_ids
 from daimon.core.mux_backend import resource_scope
-from daimon.core.mux_compat import archive_agent, retrieve_agent
+from daimon.core.mux_compat import retrieve_agent
 from daimon.core.mux_compat import update_agent as ma_update_agent
 from daimon.core.permissions import (
     SEALED_REFUSAL,
@@ -92,7 +92,6 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import get_mcp_server_name_rejection
 from mux.contracts.errors import ScopeViolation
 from mux.contracts.ids import Scope
-from mux.errors import ProviderError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger()
@@ -946,39 +945,6 @@ async def reject_name_taken(deps: AgentEditDeps, *, tenant_id: uuid.UUID, name: 
         raise AgentNameTakenError(name)
 
 
-async def discard_created(
-    deps: AgentEditDeps, actor: AgentActor, ma_agent_id: str, *, name: str | None = None
-) -> bool:
-    """Archive an agent this create made and couldn't finish; False when that failed too."""
-    try:
-        with anyio.CancelScope(shield=True):
-            async with contextlib.AsyncExitStack() as stack:
-                records = deps.session_factory
-                if name is not None:
-                    session = await stack.enter_async_context(
-                        agent_name_lock(records, tenant_id=actor.tenant_id, name=name)
-                    )
-                    records = await agent_records_in_transaction(session)
-                try:
-                    await archive_agent(
-                        deps.client, ma_agent_id, scope=actor.scope(), records=records
-                    )
-                except anthropic.NotFoundError:
-                    pass  # The provider record is already gone.
-                except ProviderError as exc:
-                    if exc.category != "not_found":
-                        raise  # A local record may already be gone after a rollback.
-    except Exception as exc:  # boundary: the caller reports the original failure either way
-        log.error(
-            "create_agent.discard_failed",
-            agent_id=ma_agent_id,
-            error_type=type(exc).__name__,
-            exc_info=True,
-        )
-        return False
-    return True
-
-
 async def create_agent(
     deps: AgentEditDeps,
     *,
@@ -993,13 +959,14 @@ async def create_agent(
     after commit so its work can use separate database connections. The
     new agent is archived if recording its owner or starting it fails.
     """
-    created_id: str | None = None
-
-    def remember_provider_create(agent_id: str) -> None:
-        nonlocal created_id
-        created_id = agent_id
-
-    try:
+    async with clean_up_failed_creation(
+        deps.client,
+        deps.session_factory,
+        tenant_id=actor.tenant_id,
+        name=spec.name,
+        scope=actor.scope(),
+        discard_error=lambda: AgentDiscardFailedError(spec.name),
+    ) as creation:
         async with agent_name_lock(
             deps.session_factory, tenant_id=actor.tenant_id, name=spec.name
         ) as session:
@@ -1033,7 +1000,7 @@ async def create_agent(
                     door_names=deps.door_names,
                     # Never update an agent that took the name since the check above.
                     create_only=True,
-                    on_provider_create=remember_provider_create,
+                    on_provider_create=creation.remember,
                 )
             except AgentNameTaken as exc:
                 raise AgentNameTakenError(spec.name) from exc
@@ -1043,22 +1010,16 @@ async def create_agent(
                     kind="conflict",
                 )
             if outcome.action == ReconcileAction.CREATED:
-                created_id = outcome.anthropic_id
+                creation.remember(outcome.anthropic_id)
                 if owner:
                     await record_agent_creator(
                         records,
                         tenant_id=actor.tenant_id,
                         agent_id=derive_agent_uuid(
-                            tenant_id=actor.tenant_id, ma_agent_id=created_id
+                            tenant_id=actor.tenant_id, ma_agent_id=outcome.anthropic_id
                         ),
                         account_id=actor.account_id,
                     )
-        if start is not None and created_id is not None:
-            await start(created_id)
-    except BaseException as exc:
-        if created_id is not None:
-            removed = await discard_created(deps, actor, created_id, name=spec.name)
-            if not removed and isinstance(exc, Exception):
-                raise AgentDiscardFailedError(spec.name) from exc
-        raise
+        if start is not None and creation.agent_id is not None:
+            await start(creation.agent_id)
     return outcome.anthropic_id

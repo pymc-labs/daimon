@@ -48,6 +48,7 @@ from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.user_skills import upsert_user_skill
 from daimon.testing.asgi import call_mcp_tool
+from daimon.testing.db import build_test_engine, isolated_test_schema
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent, ma_agent_payload
@@ -65,7 +66,8 @@ from mux.testing.drivers.anthropic.ma import (
     list_response,
     make_fake_ma_handler,
 )
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.pool import AsyncAdaptedQueuePool
 from starlette.types import ASGIApp
 
 from ..harness import auth_identity, production_identity_middleware
@@ -1166,6 +1168,57 @@ async def _member_copy(db_session_factory, monkeypatch, **auth_changes):
     client = build_fake_anthropic(_fork_router(tenant_id, created).dispatch)
     runtime = _runtime(client, session_factory=db_session_factory)
     return tenant_id, auth, created, runtime
+
+
+class _OneConnection(AsyncAdaptedQueuePool):
+    def _do_get(self):
+        assert self.checkedout() == 0, "the one-connection pool is exhausted"
+        return super()._do_get()
+
+
+async def test_a_member_can_copy_with_one_connection(
+    db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    schema = isolated_test_schema(db_committing_engine)
+    assert schema is not None
+    engine = build_test_engine(
+        db_committing_engine.url.render_as_string(hide_password=False),
+        schema,
+        poolclass=_OneConnection,
+        pool_size=1,
+        max_overflow=0,
+    )
+    from daimon.core.stores import agent_owners
+
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        tenant_id, auth, created, runtime = await _member_copy(sessions, monkeypatch)
+        runtime.settings.mcp.member_copy_limit = 1
+
+        async def start_copy(
+            runtime: McpRuntime, _auth: AuthIdentity, *, copy_ma_agent_id: str, **_kwargs: object
+        ) -> None:
+            async with runtime.session_factory() as session:
+                agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=copy_ma_agent_id)
+                assert await agent_owners.owner_of(session, tenant_id, agent_id) == auth.account_id
+
+        monkeypatch.setattr(agents_mod, "start_copy_on_source_backend", start_copy)
+        copy = await _fork_agent_impl(
+            runtime,
+            auth,
+            source_name="src",
+            new_name="src",
+            expected_ma_agent_id="ag_src",
+            new_copy_if_taken=True,
+        )
+        assert copy.name == "src-2"
+        with pytest.raises(ToolError, match="most is 1"):
+            await _fork_agent_impl(
+                runtime, auth, source_name="src", new_name="another", expected_ma_agent_id="ag_src"
+            )
+        assert len(created) == 1
+    finally:
+        await engine.dispose()
 
 
 async def test_a_member_copy_keeps_every_tool_rule_its_source_has(
