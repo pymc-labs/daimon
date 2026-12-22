@@ -1384,6 +1384,37 @@ async def test_live_discord_admin_requires_current_guild_permissions(api, read_s
     await _refused(setup, api, "access")
 
 
+async def test_live_discord_reparented_thread_requires_actual_parent(read_setup):
+    from daimon.core.discord_admission import LiveGuild, read_discord
+    from daimon.core.signed_evidence import EvidenceCandidate, EvidenceRefused, signed_evidence_in
+
+    setup = read_setup
+    room = setup.room
+    discord = setup.discord
+    discord.channel(SMALL)["permission_overwrites"] = []
+    (thread,) = discord.server.threads
+    assert thread["id"] == THREAD
+    thread["parent_id"] = SMALL
+    live = await read_discord(
+        setup.request["settings"],
+        tenant_id=room.tenant_id,
+        guild_id=GUILD,
+        ready_by=asyncio.get_running_loop().time() + 3,
+    )
+    assert isinstance(live, LiveGuild), live
+
+    async def evidence(caller):
+        async with room.snapshot() as reader:
+            return await signed_evidence_in(reader, caller=caller, operation=OPERATION, live=live)
+
+    actual = await evidence(replace(room.caller, room_id=SMALL))
+    assert isinstance(actual, EvidenceCandidate), actual
+    assert actual.facts.parent_id == SMALL
+    assert await evidence(room.caller) == EvidenceRefused("not_public")
+    assert discord.bot_reads == 1
+    assert discord.server.reads["members"] == 1
+
+
 @pytest.mark.parametrize(
     ("fault", "reason"),
     [

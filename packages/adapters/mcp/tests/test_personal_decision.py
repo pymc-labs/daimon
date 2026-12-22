@@ -759,15 +759,18 @@ async def test_live_discord_private_admission(
     case,
     reason,
 ):
+    from daimon.core.channel_visibility import DISCORD_VIEW_CHANNEL
     from daimon.testing.db import statements
     from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 
-    from packages.core.tests.test_signed_evidence import BOT, NONVIEWER, VR
+    from packages.core.tests.test_signed_evidence import BOT, NONVIEWER
 
     api = _api()
     room = certified_room
     identity = pinned_identity
     request = private._request(identity)
+    if case in ("clear", "history"):
+        await private._set_spaces(room, {"north": private._member(rooms=(SMALL,))})
     discord = DiscordAPI(monkeypatch, request.settings, room.raw)
     router = MARouter()
     router.add_agent_list(*request.agents)
@@ -796,7 +799,7 @@ async def test_live_discord_private_admission(
         discord.server.members.remove(discord.member(NONVIEWER))
     if case == "history":
         discord.channel(GENERAL)["permission_overwrites"].append(
-            {"id": BOT, "type": 1, "allow": "0", "deny": str(VR)}
+            {"id": BOT, "type": 1, "allow": "0", "deny": str(DISCORD_VIEW_CHANNEL)}
         )
     if case == "clear":
         await room.write("DELETE FROM discord_signed_evidence WHERE tenant_id=:tenant")
@@ -825,6 +828,8 @@ async def test_live_discord_private_admission(
                 assert decision.reads == ("summary",)
                 assert decision.document is not None
                 assert decision.scope.history.unlisted_threads == "closed"
+                assert decision.scope.history.rooms == (private._history_key(GENERAL),)
+                assert decision.scope.history.open_threads == (private._history_key(THREAD),)
                 assert_live_queries(sql)
             else:
                 with pytest.raises(api.PersonalRefused) as refused:
@@ -835,6 +840,36 @@ async def test_live_discord_private_admission(
     assert changed == ([True] if case == "relink" else [])
     assert "discord_signed_evidence" not in "\n".join(sql)
     assert pool.checkedout() == baseline
+
+
+async def test_live_discord_relink_after_snapshot(certified_room, pinned_identity, monkeypatch):
+    from daimon.core.discord_admission import LiveGuild, read_discord
+
+    room = certified_room
+    identity = pinned_identity
+    request = private._request(identity)
+    discord = DiscordAPI(monkeypatch, request.settings, room.raw)
+    live = await read_discord(
+        request.settings,
+        tenant_id=room.tenant_id,
+        guild_id=GUILD,
+        ready_by=asyncio.get_running_loop().time() + 3,
+    )
+    assert isinstance(live, LiveGuild), live
+    candidate = private._candidate(await private._observe(room, replace(request, live=live)))
+    assert candidate.proof is live
+    assert candidate.scope.identity == identity
+
+    await room.write(
+        "UPDATE platform_principals SET id=:new WHERE id=:old",
+        new=uuid4(),
+        old=identity.principal_id,
+    )
+    async with room.outer(5) as outer:
+        result = await personal_access.confirm_personal_evidence(outer, candidate=candidate)
+    assert result == "link"
+    assert discord.bot_reads == 1
+    assert discord.server.reads["members"] == 1
 
 
 @pytest.mark.parametrize("result", ["release", "relink", "budget"])
