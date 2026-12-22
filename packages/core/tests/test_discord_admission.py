@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
-from collections import OrderedDict, defaultdict
+from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
@@ -182,9 +182,19 @@ def _refusal(status):
     return httpx.Response(status, json={"code": 50013}, headers={"Retry-After": "30"})
 
 
-@pytest.mark.parametrize("failure", ["429", "transport", "403", "schema"])
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        ("429", None),
+        ("transport", None),
+        ("coded_403", "bot_refused"),
+        ("coded_404", "bot_refused"),
+        ("uncoded_403", "unavailable"),
+        ("schema", "unavailable"),
+    ],
+)
 async def test_shared_discord_fallback_and_hard_failures(
-    shared_discord, committing_sessionmaker, failure
+    shared_discord, committing_sessionmaker, failure, expected
 ):
     discord, readers, advance, _ = shared_discord
     first, second = readers(), readers()
@@ -196,17 +206,22 @@ async def test_shared_discord_fallback_and_hard_failures(
             raise httpx.ReadError("offline", request=request)
         if failure == "schema":
             return httpx.Response(200, json={"invalid": "channels"})
-        return _refusal(int(failure))
+        if failure == "coded_404":
+            return httpx.Response(404, json={"code": 10004})
+        if failure == "uncoded_403":
+            return httpx.Response(403, json={})
+        return _refusal(429 if failure == "429" else 403)
 
     advance(25)
     discord.server.hooks["channels"] = fail
-    newer = await discord.observe(reader=second)
-    soft = failure in {"429", "transport"}
+    results = await asyncio.gather(*(discord.observe(reader=second) for _ in range(2)))
+    soft = expected is None
     if soft:
-        assert isinstance(newer, LiveGuild)
-        assert newer.snapshot == old.snapshot
+        assert all(
+            isinstance(result, LiveGuild) and result.snapshot == old.snapshot for result in results
+        )
     else:
-        assert newer == "unavailable"
+        assert results == [expected, expected]
     query = select(HubOAuthKv.value).where(HubOAuthKv.collection == COLLECTION)
     async with committing_sessionmaker() as session:
         row = ROW_CODEC.validate_python((await session.execute(query)).scalar_one())
@@ -216,7 +231,7 @@ async def test_shared_discord_fallback_and_hard_failures(
         if soft:
             assert row.snapshot_at == datetime(2026, 1, 1, tzinfo=UTC)
     advance(36)
-    assert await discord.observe(reader=first) == "unavailable"
+    assert await discord.observe(reader=first) == (expected or "unavailable")
 
 
 async def test_shared_discord_counts_each_retry_and_429(shared_discord):
@@ -302,6 +317,7 @@ _TIMED_OUT_UNTIL = "2099-01-01T00:00:00+00:00"
 
 async def _gateway(schema, change):
     """Run the gateway side against the same schema with its own process and pool."""
+    from daimon.adapters.discord.admission_events import AdmissionEvents
     from daimon.adapters.discord.audience_sync import watch_gateway
     from daimon.adapters.discord.bot import DaimonBot
     from daimon.testing.db import build_test_engine
@@ -319,11 +335,13 @@ async def _gateway(schema, change):
 
     host = SimpleNamespace(
         _allows_guild=lambda guild_id: True,
+        _admission_events=AdmissionEvents(),
         runtime=SimpleNamespace(sessionmaker=async_sessionmaker(engine)),
         _spawn=spawn,
         get_guild=lambda guild_id: None,  # The member is absent from the SDK cache.
         _audience_sync=SimpleNamespace(gateway_event=lambda *args: None),
     )
+    host._invalidate_admission = partial(DaimonBot._invalidate_admission, host)
     added = "GUILD_MEMBER_ADD"
     updated = "GUILD_MEMBER_UPDATE"
     parsers = {added: lambda payload: None, updated: lambda payload: None}
@@ -332,7 +350,7 @@ async def _gateway(schema, change):
     payload = {"guild_id": GUILD, "user": {"id": user_id}, "roles": [], "nick": "Changed"}
     try:
         if change == "timed_out":
-            host._admission_members = OrderedDict({(int(GUILD), ASKER): (frozenset(), None)})
+            assert host._admission_events.is_material(added, int(GUILD), payload)
             parsers[updated](payload)
             assert not tasks, "a known cosmetic update must preserve the snapshot"
             payload["communication_disabled_until"] = _TIMED_OUT_UNTIL

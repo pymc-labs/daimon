@@ -315,7 +315,7 @@ def _restore(observation: SerializedGuildObservation, ready_by: float) -> LiveGu
 
 @dataclass(slots=True)
 class _Coordinator:
-    task: asyncio.Task[LiveGuild | None]
+    task: asyncio.Task[LiveGuild | DiscordFailure | None]
     waiters: dict[object, float]
 
 
@@ -340,9 +340,13 @@ class _SharedAdmission:
         if shared is None:
             waiters = {waiter: ready_by}
 
-            async def observe() -> LiveGuild | None:
+            async def observe() -> LiveGuild | DiscordFailure | None:
                 cached = await self._run(tenant_id, guild_id, waiters)
-                return None if cached is None else _restore(cached, ready_by)
+                return (
+                    _restore(cached, ready_by)
+                    if isinstance(cached, SerializedGuildObservation)
+                    else cached
+                )
 
             task = asyncio.create_task(observe())
             shared = self._coordinators[tenant_id] = _Coordinator(task, waiters)
@@ -360,11 +364,13 @@ class _SharedAdmission:
                 return _failed(guild_id, "unavailable", type(error).__name__)
         finally:
             del shared.waiters[waiter]
-        return "unavailable" if result is None else replace(result, ready_by=ready_by)
+        if isinstance(result, LiveGuild):
+            return replace(result, ready_by=ready_by)
+        return "unavailable" if result is None else result
 
     async def _run(
         self, tenant_id: UUID, guild_id: str, waiters: dict[object, float]
-    ) -> SerializedGuildObservation | None:
+    ) -> SerializedGuildObservation | DiscordFailure | None:
         loop = asyncio.get_running_loop()
         try:
             while waiters:
@@ -417,12 +423,13 @@ class _SharedAdmission:
 
     async def _scan(
         self, tenant_id: UUID, guild_id: str, claim: _Claim
-    ) -> SerializedGuildObservation | None:
+    ) -> SerializedGuildObservation | DiscordFailure | None:
         async def reserve() -> None:
             await self._reserve_send(tenant_id, claim.id, claim.deadline)
 
         observation = None
         failure = None
+        outcome: DiscordFailure = "unavailable"
         retry_after = 0.0
         try:
             async with asyncio.timeout_at(claim.deadline):
@@ -435,6 +442,8 @@ class _SharedAdmission:
             )
         except ReadFailed as error:
             failure = error.reason
+            if isinstance(error, _ScopeDenied):
+                outcome = "bot_refused"
             if isinstance(error, RateLimited):
                 retry_after = error.retry_after
         except httpx.HTTPError:
@@ -447,7 +456,7 @@ class _SharedAdmission:
             failure = type(error).__name__
 
         if failure is not None:
-            _failed(guild_id, "unavailable", failure)
+            _failed(guild_id, outcome, failure)
         async with self._store.lock(tenant_id) as (row, now):
             if row.claim_id != claim.id:
                 return _snapshot(row, now, _FRESH)
@@ -469,4 +478,4 @@ class _SharedAdmission:
                     )
                 return _snapshot(row, now, _WINDOW)
             row.clear_snapshot()
-            return None
+            return outcome

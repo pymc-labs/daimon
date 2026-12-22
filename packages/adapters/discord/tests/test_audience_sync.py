@@ -2163,6 +2163,8 @@ def _bot(
     *, allowed: bool = True, ready: bool = True, members_intent: bool = True
 ) -> types.SimpleNamespace:
     """The few attributes the audience handlers of DaimonBot read."""
+    from daimon.adapters.discord.admission_events import AdmissionEvents
+
     DaimonBot = _bot_class()
     guild = types.SimpleNamespace(id=1, members=[], channels=[], owner_id=7)
     bot = types.SimpleNamespace(
@@ -2170,6 +2172,8 @@ def _bot(
         guilds=[guild],
         user=None,
         _allows_guild=MagicMock(return_value=allowed),
+        _admission_events=AdmissionEvents(),
+        _invalidate_admission=AsyncMock(),
         _audience_sync=_Recorder(),
         _member_sync=_Recorder(),
         _audience_renewal=None,
@@ -2200,8 +2204,13 @@ async def test_a_disconnect_keeps_the_renewal_loop_and_marks_every_server_unknow
     bot._audience_renewal = asyncio.create_task(asyncio.Event().wait())
     renewal = bot._audience_renewal
 
+    event = "GUILD_MEMBER_UPDATE"
+    payload = {"user": {"id": "42"}, "roles": []}
+    assert bot._admission_events.is_material(event, 1, payload)
+    assert not bot._admission_events.is_material(event, 1, payload)
     try:
         await asyncio.wait_for(DaimonBot.on_disconnect(bot), 5)
+        assert bot._admission_events.is_material(event, 1, payload)
         assert not renewal.done() and not renewal.cancelling(), "the loop lives for the process"
         assert bot._audience_sync.calls == [("disconnected", ([bot.guild],))]
     finally:

@@ -34,6 +34,7 @@ from daimon.core.session_seal import origin_stamp
 from daimon.core.session_snapshot import DoorMount, DoorSlot, SessionSnapshot
 from daimon.core.stores import mux_state, turn_origins
 from daimon.core.stores.accounts import get_account
+from daimon.core.stores.discord_admission_kv import mark_material_change
 from daimon.core.stores.domain import (
     PlatformPrincipalRow,
     ReadStamp,
@@ -1440,8 +1441,6 @@ async def _live_evidence(setup, caller=None):
 
 
 async def test_live_discord_next_request_sees_changed_permissions(api, read_setup):
-    from daimon.core.stores.discord_admission_kv import mark_material_change
-
     setup = read_setup
     setup.request["discord"] = DiscordAdmission(setup.request["settings"], setup.sessions)
     first = await _dispatch(setup, api)
@@ -2699,7 +2698,7 @@ async def test_live_discord_finished_scan_serves_late_arrivals_under_shared_rule
             discord.server.hooks["channels"] = refuse
         release.set()
         result = await first
-        assert (result == "unavailable") if failed else isinstance(result, LiveGuild)
+        assert (result == "bot_refused") if failed else isinstance(result, LiveGuild)
         following = await late[0]
         assert (following == "unavailable") if failed else isinstance(following, LiveGuild)
     assert discord.server.reads["members"] == 1
