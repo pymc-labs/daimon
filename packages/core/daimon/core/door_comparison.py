@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import TypeGuard, cast
 from uuid import UUID
 
+import structlog
 from anthropic.types.beta import (
     BetaManagedAgentsAgent,
     BetaManagedAgentsMCPServerURLDefinition,
@@ -86,6 +87,8 @@ from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.profiles.anthropic import MANAGED_AGENTS
 from mux.state.lease import Acquisition, Lease, Slot, acquisition_key, lease_instant
 from pydantic import HttpUrl, JsonValue, TypeAdapter
+
+log = structlog.get_logger(__name__)
 
 
 def _nonblank(value: object) -> TypeGuard[str]:
@@ -989,6 +992,8 @@ def installed_door_pairs(
             connections=DoorConnections(frozenset(), frozenset()),
         ):
             kept.append(door_pair(choice))
+    if dropped := sorted(slots.keys() - {server.name for server, _ in kept}):
+        log.info("session.door_dropped", receivers=dropped)
     return tuple(kept)
 
 

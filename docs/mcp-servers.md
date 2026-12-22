@@ -130,8 +130,10 @@ membership and access through a Space that attaches the receiver.
 
 Doors are hidden from ordinary listings and the public settings dump. Keep the original
 configuration for backups. With a signing key, a door's relay address accepts one request:
-a POST from a session Daimon gave that door. It answers GET and DELETE with 405 and every
-other request with an empty 503. Without a signing key, every request gets an empty 503.
+a POST from a session Daimon gave that door. There, a missing or refused credential gets 401
+and a malformed message 400. It answers GET and DELETE with 405 and every request to another
+address under it with an empty 503. Without a signing key, every request gets an empty 503.
+A session's access to a door lasts one hour and is not renewed yet.
 
 For duplicate JSON members, only the last value is validated.
 

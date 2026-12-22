@@ -5992,7 +5992,7 @@ async def test_receiver_overrides_preserve_all_ordinary_inputs(
 
 
 @pytest.mark.parametrize(
-    "case", ["unchanged", "changed-registration", "unregistered", "own-server"]
+    "case", ["unchanged", "changed-registration", "agent-removed", "unregistered", "own-server"]
 )
 async def test_receiver_snapshot_survives_real_preparation_refresh(
     committing_sessionmaker, monkeypatch, case
@@ -6010,10 +6010,12 @@ async def test_receiver_snapshot_survives_real_preparation_refresh(
         installed = transport.state.sessions[fresh.ma_session_id].agent
         kept = {"unchanged": ["reports", "totals"], "unregistered": []}.get(case, ["totals"])
         servers = []
-        if case == "changed-registration":
+        if case in ("changed-registration", "agent-removed"):
             doors = [door.model_dump() for door in deps.settings.mcp_identity.doors]
             assert doors[0]["name"] == "reports"
-            doors[0]["issuer"] = "other"
+            doors[0].update(
+                {"agents": ["another"]} if case == "agent-removed" else {"issuer": "other"}
+            )
             identity = McpIdentitySettings.model_validate({"servers": doors})
             deps = replace(
                 deps, settings=deps.settings.model_copy(update={"mcp_identity": identity})
