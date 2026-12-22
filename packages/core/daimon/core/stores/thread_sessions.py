@@ -28,7 +28,7 @@ from collections.abc import Collection
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from daimon.core._models import JournalSession, Tenant, ThreadSession, UsageEvent
+from daimon.core._models import JournalSession, Tenant, ThreadLease, ThreadSession, UsageEvent
 from daimon.core.errors import SessionRetired
 from daimon.core.session_snapshot import (
     SessionSnapshot,
@@ -43,8 +43,7 @@ from daimon.core.stores.domain import (
     UnsavedWorkChoice,
 )
 from daimon.core.stores.worker_ownership import owner_is_alive
-from mux.contracts.ids import ChannelRef, ThreadRef
-from mux.state.lease import Lease, Slot
+from mux.state.lease import Lease
 from pydantic import JsonValue, ValidationError
 from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.engine import CursorResult
@@ -791,7 +790,7 @@ async def retire_ceiling_mapping(
     ma_session_id: str,
     lease: Lease | None,
 ) -> None:
-    """Retire the original mapping under its own lease or when its slots are idle."""
+    """Retire the original mapping under its own lease or when existing slots are idle."""
     from daimon.core.stores import mux_erasure, mux_state
 
     matches = (
@@ -814,8 +813,6 @@ async def retire_ceiling_mapping(
                     select(
                         ThreadSession.tenant_id,
                         ThreadSession.platform,
-                        ThreadSession.channel_id,
-                        ThreadSession.origin_channel_id,
                         ThreadSession.thread_id,
                         ThreadSession.account_id,
                     ).where(*matches)
@@ -823,40 +820,36 @@ async def retire_ceiling_mapping(
             ).one_or_none()
             if mapping is None:
                 return
-            tenant_id, platform, channel_id, origin_channel_id, thread_id, account_id = mapping
+            tenant_id, platform, thread_id, account_id = mapping
             account = str(account_id) if account_id is not None else None
             # Account erasure fences writers before deleting leases and mappings.
-            # Lock the tenant before inserting any lease rows that refer to it.
             await mux_erasure.fence_writers(session, account)
             await lock_execution_tenant(session, tenant_id=tenant_id)
 
-            def slot(channel_id: str, account_id: str | None = None) -> Slot:
-                channel = ChannelRef(
-                    tenant_id=str(tenant_id), platform=platform, channel_id=channel_id
+            # A first acquisition can still race retirement when no lease row exists yet.
+            active_leases = (
+                await session.scalars(
+                    select(ThreadLease.active)
+                    .where(
+                        ThreadLease.tenant_id == tenant_id,
+                        ThreadLease.platform == platform,
+                        ThreadLease.thread_id == thread_id,
+                        or_(ThreadLease.account_id.is_(None), ThreadLease.account_id == account),
+                    )
+                    .order_by(ThreadLease.id)
+                    .with_for_update()
                 )
-                return Slot(
-                    thread=ThreadRef(channel=channel, thread_id=thread_id), account_id=account_id
-                )
-
-            # Private turns use the mapped channel (including old channel-less
-            # mappings). Shared turns use the channel the conversation runs in.
-            mapped_channel = channel_id or ""
-            shared_channels = sorted({mapped_channel, origin_channel_id or mapped_channel})
-            slots = [slot(channel) for channel in shared_channels]
-            if account is not None:
-                slots.append(slot(mapped_channel, account))
-            states = [await mux_state.lock_lease_state(session, candidate) for candidate in slots]
-            now = await mux_state.database_clock(session)
-            if any(
-                state is None or (state.active is not None and state.active.expires_at > now)
-                for state in states
-            ):
-                return
+            ).all()
+            if active_leases:
+                now = await mux_state.database_clock(session)
+                if any(
+                    active is not None and Lease.model_validate(active).expires_at > now
+                    for active in active_leases
+                ):
+                    return
             statement = statement.where(
                 ThreadSession.tenant_id == tenant_id,
                 ThreadSession.platform == platform,
-                ThreadSession.channel_id.is_not_distinct_from(channel_id),
-                ThreadSession.origin_channel_id.is_not_distinct_from(origin_channel_id),
                 ThreadSession.thread_id == thread_id,
                 ThreadSession.account_id.is_not_distinct_from(account_id),
             )

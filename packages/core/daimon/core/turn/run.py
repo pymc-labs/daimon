@@ -3087,6 +3087,7 @@ async def run_prepared_turn_impl(
 
             active_session_id_cell[0] = new_session_id
             active_mapping_id_cell[0] = new_mapping_id
+            active_persistence_cell[0] = None
             recovered_cell[0] = True
 
             # The session this turn was bound to is gone, so whatever the bind
@@ -3386,7 +3387,7 @@ async def run_prepared_turn_impl(
     active_admission = active_admission_cell[0]
     revision = active_admission.backend_revision
     persistence = active_persistence_cell[0]
-    # Leave usage to the holder or the sweep if we stopped before taking the lease.
+    # Leave usage to the holder's stream and end-of-turn settlement if we never took the lease.
     ended_before_lease = (
         outcome.termination is TerminationReason.CEILING
         if persistence is None

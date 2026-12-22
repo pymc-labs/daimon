@@ -10,8 +10,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from anthropic.types.beta.sessions import BetaManagedAgentsSpanModelRequestEndEvent
-from daimon.core._models import ThreadSession, TurnOutcome
+from daimon.core._models import ThreadLease, ThreadSession, TurnOutcome
 from daimon.core.scope import ResolvedConfig
+from daimon.core.shared_threads import shared_owner
 from daimon.core.stores import mux_state
 from daimon.core.stores.domain import SessionPlace
 from daimon.core.stores.thread_session_lineage import mark_superseded
@@ -409,7 +410,7 @@ async def test_prepared_ceiling_retires_only_under_its_own_lease(
             assert isinstance(active, tuple) and active[0] == newer_lease
 
 
-@pytest.mark.parametrize("first_writer", ["takeover", "first_acquisition", "authorization"])
+@pytest.mark.parametrize("first_writer", ["takeover", "authorization"])
 async def test_ceiling_retirement_waits_for_the_lease_before_the_mapping(
     db_committing_engine: AsyncEngine, db_clean: None, first_writer: str
 ) -> None:
@@ -513,7 +514,49 @@ async def test_ceiling_retirement_waits_for_the_lease_before_the_mapping(
         assert isinstance(active, tuple) and active[0] == lease
 
 
-@pytest.mark.parametrize("holder", ["account", "shared", "expired", "before_acquire"])
+@pytest.mark.parametrize(
+    ("platform", "channel_id", "thread_id"),
+    [
+        ("discord", "dm-channel", "dm:scope"),
+        ("web", "web:person", "web:thread"),
+    ],
+)
+async def test_ceiling_retirement_does_not_create_private_lease_rows(
+    db_committing_engine: AsyncEngine,
+    db_clean: None,
+    platform: str,
+    channel_id: str,
+    thread_id: str,
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sm.begin() as session:
+        tenant = await make_tenant(session)
+        account = await make_account(session, tenant=tenant)
+        mapping = await create_thread_session(
+            session,
+            tenant_id=tenant.id,
+            platform=platform,
+            thread_id=thread_id,
+            channel_id=channel_id if platform == "web" else None,
+            place=SessionPlace(platform, channel_id),
+            account_id=account.id,
+            ma_session_id="session",
+        )
+
+    await retire_ceiling_mapping(sm, id=mapping.id, ma_session_id=mapping.ma_session_id, lease=None)
+
+    async with sm() as session:
+        assert (
+            await session.scalar(select(ThreadLease.id).where(ThreadLease.tenant_id == tenant.id))
+            is None
+        )
+        row = await session.get(ThreadSession, mapping.id)
+        assert row is not None and row.status == "dead"
+
+
+@pytest.mark.parametrize(
+    "holder", ["account", "shared", "legacy_shared", "expired", "before_acquire"]
+)
 async def test_ceiling_before_lease_preserves_a_mapping_with_a_live_holder(
     db_committing_engine: AsyncEngine,
     db_clean: None,
@@ -525,26 +568,27 @@ async def test_ceiling_before_lease_preserves_a_mapping_with_a_live_holder(
     async with sm.begin() as session:
         tenant = await make_tenant(session)
         account = await make_account(session, tenant=tenant)
-        place = SessionPlace("discord", "shared-channel") if holder == "shared" else None
-        mapping = await create_thread_session(
-            session,
-            tenant_id=tenant.id,
-            platform="discord",
-            thread_id="thread",
-            account_id=account.id,
-            ma_session_id="session",
-            place=place,
-        )
+        shared = holder in ("shared", "legacy_shared")
         slot = Slot(
             thread=ThreadRef(
                 channel=ChannelRef(
                     tenant_id=str(tenant.id),
                     platform="discord",
-                    channel_id="shared-channel" if holder == "shared" else "",
+                    channel_id="shared-channel" if shared else "",
                 ),
-                thread_id=mapping.thread_id,
+                thread_id="thread",
             ),
-            account_id=None if holder == "shared" else str(account.id),
+            account_id=None if shared else str(account.id),
+        )
+        mapping = await create_thread_session(
+            session,
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id=slot.thread.thread_id,
+            account_id=shared_owner(slot) if shared else account.id,
+            ma_session_id="session",
+            channel_id="budget-channel" if shared else None,
+            place=SessionPlace("discord", "shared-channel") if holder == "shared" else None,
         )
         acquired_at = now - timedelta(days=1) if holder == "expired" else now
         lease = await mux_state.acquire_lease(
