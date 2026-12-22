@@ -27,8 +27,9 @@ outage.
 | `NAMES` | Reviewed names file in JSON |
 | `LINKS` | Final account-link export |
 
-Before the day, verify that the signed route serves owner-DM routines, human
-Discord DMs, Discord rooms and room routines, and OpenAI and Gemini agents.
+During the rehearsal, verify signed reads in Discord DMs, rooms, owner-DM
+routines and room routines. Check interactive reads on OpenAI and Gemini
+agents separately from scheduled runs.
 
 Existing Teams and Slack bots that use their own packs continue using those
 packs after the switch. Teams and Slack agents that attach the company data
@@ -43,6 +44,14 @@ Finish this preparation before shutting down the deployment.
 
 - Review every saved routine and watch that uses the old server. Settle the
   ones that depend on a personal account or have no owner.
+- Make sure every staff member belongs to a Space that lists the receiver.
+  Private Discord chats refuse company data reads for people without that
+  membership.
+- Routines on OpenAI or Gemini agents cannot read from the receiver. Review
+  those routines before moving their agents.
+- Drive sharing through the receiver is unavailable. Toggl and HubSpot
+  changes through the receiver are unavailable in private chats. Account for
+  these limits when reviewing saved instructions and announcing the outage.
 - Settle references to an old tool that became several new ones. Every saved
   instruction must still name the action it means.
 - During the staging rehearsal, run the preview in step 10 and settle every
@@ -66,8 +75,10 @@ server, run that guide's commands.
 <!-- step registration -->
 ### 1. Install and check the new registration
 
-Install the reviewed deployment configuration with both registrations. Keep
-the old registration through the move so the command can identify its address.
+Load the reviewed configuration with both registrations for this CLI check.
+Apply the receiver declaration to the deployment during the same outage as
+the agent move in step 11. Keep the old registration through the move so the
+command can identify its address.
 
 ```bash
 daimon mcp identity-check-tools "$RECEIVER" "$TOOLS"
@@ -227,6 +238,36 @@ Start the new server, then the services needed for acceptance. Point incoming
 events at the new server where needed. Keep ordinary routines paused and the
 outage in effect. Start only the workers needed for the acceptance checks.
 
+When company data becomes available in an open Discord thread or private chat,
+the next eligible message replaces that person's session once. Continue in
+the same conversation. The first reply can take longer while the agent
+carries over a summary and saved files when possible. It can fall back to
+recent messages.
+
+Budget one extra billed turn per person and open conversation when Daimon
+summarizes a session that already answered. The next message in an open
+private chat also replaces its session if it still has writable shared
+memory. That change carries forward recent text.
+
+Mention the agent when asking for company data in a room. If the agent asks
+for another mention, send a fresh message that mentions it. Editing the
+earlier message does not count.
+
+<!-- knowledge: web -->
+Web chats cannot read company data from the receiver. An open web chat
+that still has writable shared memory gets a replacement session on the
+next message. Daimon carries forward recent conversation text.
+<!-- /knowledge -->
+
+If Daimon restarts during an answer in a Discord thread that ever had the
+receiver, it discards any reply it has yet to post. Retry the request in
+the same thread.
+
+Check the [Rooms with outside people](outside-people.md) setting before the
+outage. With the setting Off or Report only, an answer may still be posted
+if the room opens to outsiders during a read. Set it to On to apply the
+room's audience check when Daimon posts.
+
 <!-- step check -->
 ### 16. Check the working system
 
@@ -254,6 +295,12 @@ step 13 recorded no skipped work.
 Retire it later, after acceptance and with a separate authorization.
 
 ## Undo the move
+
+Once the receiver is registered, roll back only to a release that includes
+the [signed receiver on the session connector route](https://github.com/pymc-labs/daimon/pull/2242).
+An older release can recover an answer without the receiver's audience check.
+Removing the declaration leaves existing sessions that list the receiver in
+place.
 
 Stop everything again and make sure both registrations are available. The
 command below restores agents. Run it once for each file that step 11 saved.
