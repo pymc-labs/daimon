@@ -2010,23 +2010,19 @@ async def test_private_dm_lists_and_reads_in_its_next_message(world, management,
     checked = set()
 
     async def read_during_message():
-        from daimon.core._models import TurnOrigin
-        from sqlalchemy import select
+        from sqlalchemy import text
 
         if world.shared_auth is not None:
             async with world.sessions() as db:
                 stamp = (
                     await db.execute(
-                        select(
-                            TurnOrigin.platform_message_id,
-                            TurnOrigin.lease_holder,
-                            TurnOrigin.lease_fence,
-                            TurnOrigin.direct_mention_message_id,
-                            TurnOrigin.direct_mention_user_id,
-                        ).where(
-                            TurnOrigin.thread_id == chat.scope_id,
-                            TurnOrigin.chat_session_id.is_not(None),
-                        )
+                        text(
+                            "SELECT platform_message_id, lease_holder, lease_fence, "
+                            "direct_mention_message_id, direct_mention_user_id "
+                            "FROM turn_origins "
+                            "WHERE thread_id = :thread AND chat_session_id IS NOT NULL"
+                        ),
+                        {"thread": chat.scope_id},
                     )
                 ).one()
                 stamps.append(stamp)
