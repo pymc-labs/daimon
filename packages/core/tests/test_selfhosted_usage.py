@@ -1898,3 +1898,22 @@ async def test_an_estimate_is_read_past_the_harnesss_last_lookup_then_no_more(
     assert tried == [estimate.id]
     assert await pending(sessions) == [], "the older request is billed"
     assert await balance(sessions) == Decimal("-0.005550")
+
+
+@pytest.mark.timeout(5)
+async def test_waiting_for_rereads_yields_to_a_finished_reads_removal(sessions):
+    """A read can be done while the callback that forgets it is still queued."""
+    from daimon.core.turn.selfhosted_late_usage import SelfhostedRereads
+
+    assert await _replay(sessions, HARNESS_EVENTS[:1], after=0, person="person-a") == 1
+    rereads = SelfhostedRereads()
+    now = NOW + timedelta(minutes=2)
+    assert await rereads.run(sessions, markup=Decimal(1), now=now, environ={}) == 1
+    (task,) = [
+        task
+        for task in asyncio.all_tasks()
+        if task.get_coro().__qualname__ == "SelfhostedRereads._read"
+    ]
+    while not task.done():
+        await asyncio.sleep(0)
+    await rereads.wait()

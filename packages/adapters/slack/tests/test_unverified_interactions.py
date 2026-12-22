@@ -8,9 +8,7 @@ A lookup that fails or cannot place the person counts as external.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
-from collections.abc import Awaitable, Callable, Iterator
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -20,6 +18,7 @@ from daimon.adapters.slack.admin import SlackRequester
 from daimon.adapters.slack.external_access import TRY_AGAIN_NOTICE
 from daimon.adapters.slack.requester_org import decide_requester_org
 from daimon.core.turn_hold import RequesterOrg
+from daimon.testing.stopped_clock import stopped_clock
 from slack_sdk.errors import SlackApiError
 from slack_sdk.socket_mode.request import SocketModeRequest
 
@@ -374,26 +373,6 @@ class _HeldUsersInfo:
         return {"user": {"id": user, "team_id": self._team_id, "deleted": False, "is_bot": False}}
 
 
-@contextlib.contextmanager
-def _stopped_loop_clock() -> Iterator[Callable[[], Awaitable[None]]]:
-    """Stop the event loop's clock, so the lookup budget runs out only when the test says.
-
-    Yields what spends the whole budget at once.
-    """
-    loop = asyncio.get_running_loop()
-    now = loop.time()
-
-    async def spend_budget() -> None:
-        nonlocal now
-        now += app_module._HOST_CHECK_TIMEOUT_S  # pyright: ignore[reportPrivateUsage]
-        for _ in range(10):  # let the loop fire what is now due
-            await asyncio.sleep(0)
-
-    with pytest.MonkeyPatch.context() as clock:
-        clock.setattr(loop, "time", lambda: now)
-        yield spend_budget
-
-
 def _web_client(client: Any) -> Any:
     return patch("daimon.adapters.slack.app.resolve_web_client", new=AsyncMock(return_value=client))
 
@@ -414,7 +393,7 @@ async def test_a_slow_lookup_still_acks_within_budget_and_runs_nothing(team_id: 
     socket = _FakeSocketClient()
     lookup = _HeldUsersInfo(team_id)
     with (
-        _stopped_loop_clock() as spend_budget,
+        stopped_clock() as clock,
         _web_client(lookup.client),
         patch(
             "daimon.adapters.slack.app.run_routines_delete_submission", new_callable=AsyncMock
@@ -422,7 +401,7 @@ async def test_a_slow_lookup_still_acks_within_budget_and_runs_nothing(team_id: 
     ):
         request = _submit(app, socket)
         await lookup.asked.wait()
-        await spend_budget()
+        await clock.advance(app_module._HOST_CHECK_TIMEOUT_S)  # pyright: ignore[reportPrivateUsage]
         assert len(socket.sent_responses) == 1, "the ack must not wait for Slack"
         view = (socket.sent_responses[0].payload or {})["view"]
         assert view["blocks"][0]["text"]["text"] == TRY_AGAIN_NOTICE
@@ -437,7 +416,7 @@ async def test_after_a_timeout_a_member_retry_succeeds_from_the_finished_lookup(
     app = _make_app()
     lookup = _HeldUsersInfo(_HOST)
     with (
-        _stopped_loop_clock() as spend_budget,
+        stopped_clock() as clock,
         _web_client(lookup.client),
         patch(
             "daimon.adapters.slack.app.run_routines_delete_submission", new_callable=AsyncMock
@@ -445,7 +424,7 @@ async def test_after_a_timeout_a_member_retry_succeeds_from_the_finished_lookup(
     ):
         first = _submit(app, _FakeSocketClient())
         await lookup.asked.wait()
-        await spend_budget()
+        await clock.advance(app_module._HOST_CHECK_TIMEOUT_S)  # pyright: ignore[reportPrivateUsage]
         assert first.done(), "the first try times out while the lookup is still pending"
         lookup.answer.set()
         await _drain(app)
@@ -464,7 +443,7 @@ async def test_a_non_member_is_refused_by_a_slow_lookup_and_is_never_cached() ->
     socket = _FakeSocketClient()
     lookup = _HeldUsersInfo(_OTHER)
     with (
-        _stopped_loop_clock(),
+        stopped_clock(),
         _web_client(lookup.client),
         patch(
             "daimon.adapters.slack.app.run_routines_delete_submission", new_callable=AsyncMock
@@ -544,14 +523,14 @@ async def test_a_slow_lookup_is_acked_first_then_gets_a_try_again_and_opens_noth
     socket = _FakeSocketClient()
     lookup = _HeldUsersInfo(_HOST)
     with (
-        _stopped_loop_clock() as spend_budget,
+        stopped_clock() as clock,
         _web_client(lookup.client),
         patch(f"daimon.adapters.slack.app.{handler}", new_callable=AsyncMock) as ran,
     ):
         request = asyncio.create_task(app.on_request(socket, request_))  # type: ignore[arg-type]
         await lookup.asked.wait()
         assert len(socket.sent_responses) == 1, "the ack must not wait for Slack"
-        await spend_budget()
+        await clock.advance(app_module._HOST_CHECK_TIMEOUT_S)  # pyright: ignore[reportPrivateUsage]
         lookup.client.chat_postEphemeral.assert_awaited_once()
         assert shown_text(lookup.client.chat_postEphemeral.await_args.kwargs) == TRY_AGAIN_NOTICE
         lookup.answer.set()

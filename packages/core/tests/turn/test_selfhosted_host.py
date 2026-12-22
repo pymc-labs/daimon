@@ -75,6 +75,7 @@ class Wire:
         self.events = []
         self.turns = {}
         self.posts = 0
+        self.served: list[int] = []  # the seq of every event a replay handed back
         self.unmatched_start = False
         self.pending_checkpoint_warning = False
         self.capabilities: list[str] = []
@@ -90,9 +91,9 @@ class Wire:
             after = int(
                 request.url.params.get("replay_after_seq", request.url.params.get("after_seq", "0"))
             )
-            return httpx.Response(
-                200, json={"events": [e for e in self.events if e["seq"] > after], "complete": True}
-            )
+            events = [e for e in self.events if e["seq"] > after]
+            self.served.extend(e["seq"] for e in events)
+            return httpx.Response(200, json={"events": events, "complete": True})
         body = json.loads(request.content)
         if body["idempotency_key"] not in self.turns:
             self.turns[body["idempotency_key"]] = body
@@ -1547,8 +1548,6 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         assert wire.posts == 1
 
     if scenario in ("long_history", "long_history_notice"):
-        import time
-
         from daimon.core.turn.selfhosted_state import message_event
         from mux.contracts.actions import UserMessage
         from mux.contracts.events import Event, NativeProvenance, TextPart
@@ -1557,13 +1556,25 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         # preceding invocations, including 1,000 separate model requests.
         template = wire.events[0]
         for index in range(1000):
-            for kind in (
-                "status_running",
-                "model_request_started",
-                "usage",
-                "agent_message_delta",
-                "agent_message",
-                "turn_ended",
+            usage = {
+                "request_id": f"old-{index}",
+                "model": "gpt-6-luna",
+                "input_tokens": 10,
+                "cached_input_tokens": 0,
+                "output_tokens": 5,
+                "reasoning_tokens": 0,
+            }
+            # Well-formed, so a turn that does read them back replays them in full.
+            for kind, data in (
+                ("status_running", {}),
+                ("model_request_started", {"request_id": f"old-{index}", "model": "gpt-6-luna"}),
+                ("usage", usage),
+                ("agent_message_delta", {"message_id": f"said-{index}", "text": "old"}),
+                (
+                    "agent_message",
+                    {"message_id": f"said-{index}", "parts": [{"type": "text", "text": "old"}]},
+                ),
+                ("turn_ended", {"outcome": "completed"}),
             ):
                 wire.events.append(
                     {
@@ -1571,7 +1582,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                         "seq": len(wire.events) + 1,
                         "turn_id": f"prior-{index}",
                         "type": kind,
-                        "data": {"request_id": f"old-{index}", "model": "gpt-6-luna"},
+                        "data": data,
                     }
                 )
         floor = len(wire.events)
@@ -1602,7 +1613,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             )
         previous_runtime = prepared.runtime
         requests.clear()
-        started = time.perf_counter()
+        wire.served.clear()
         prepared = await bind_session_impl(
             request.deps,
             admitted,
@@ -1629,11 +1640,12 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             render_interval_s=0.01,
             operation_key="after-long-history",
         )
-        elapsed = time.perf_counter() - started
         await drain_outcomes()
         assert outcome.state.error is None
-        assert elapsed < 1, f"turn with 1,000 prior requests took {elapsed:.3f}s"
         assert wire.posts == 2
+        # The work done, not the time it took: of the 6,000 and more events on record
+        # the harness hands back only the new turn's, never one from before it.
+        assert wire.served and min(wire.served) > floor, "the turn replayed its history"
         gets = [
             call for call in requests if call.method == "GET" and call.url.path != "/v0/healthz"
         ]
@@ -1670,6 +1682,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         await drain_outcomes()
         assert recovered.state.error is None and "answer 2" in str(recovered.state.content)
         assert wire.posts == 2
+        assert min(wire.served) > floor, "the recovery replayed the history"
 
 
 async def decide_after_restart(

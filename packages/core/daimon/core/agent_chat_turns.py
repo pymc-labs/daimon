@@ -949,6 +949,17 @@ class AgentChats:
         return row
 
     async def wait(self) -> None:
-        """Until every turn this process runs has ended (tests, shutdown)."""
-        while self._tasks:
-            await asyncio.gather(*self._tasks.values(), return_exceptions=True)
+        """Until every turn this process runs has ended (tests, shutdown). Cancelling the
+        wait cancels those turns."""
+        # A turn cancelled before it first ran never leaves `_tasks`: skip finished ones.
+        while running := [task for task in self._tasks.values() if not task.done()]:
+            try:
+                await asyncio.wait(running)
+            except asyncio.CancelledError:
+                for task in running:
+                    task.cancel()
+                await asyncio.wait(running)
+                raise
+            for task in running:
+                if not task.cancelled():
+                    task.exception()  # retrieved: a failed turn is not the waiter's error

@@ -50,6 +50,7 @@ from daimon.core.turn.admission import AdmissionGrant
 from daimon.core.turn.ceiling import TURN_CEILING_S
 from daimon.core.turn.prepare import ContinuityOutcome
 from daimon.core.untrusted import UNTRUSTED_NOTE
+from daimon.testing.stopped_clock import stopped_clock
 from slack_sdk.web.async_client import AsyncWebClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -237,8 +238,11 @@ async def test_dropping_the_rate_limit_wait_keeps_the_callers_session() -> None:
 
 
 async def test_a_fetch_past_the_timeout_leaves_the_context_unavailable() -> None:
+    asked = asyncio.Event()
+
     async def slow(_url: Any, **_kwargs: Any) -> CallbackResult:
-        await asyncio.sleep(1)
+        asked.set()
+        await asyncio.Event().wait()
         return CallbackResult(payload={"ok": True, "messages": _channel_page()})
 
     with (
@@ -246,15 +250,20 @@ async def test_a_fetch_past_the_timeout_leaves_the_context_unavailable() -> None
         AioResponsesMock() as mock,
     ):
         mock.get(_HISTORY, callback=slow, repeat=True)
-        started = time.monotonic()
-        xml = await build_channel_context_xml(
-            AsyncWebClient(token="xoxb-test"),
-            channel=_CHANNEL,
-            trigger_ts=_TRIGGER,
-            user_query="q",
-            read_policy=_read_policy(),
-        )
-    assert time.monotonic() - started < 0.5, "the fetch is abandoned at the timeout"
+        with stopped_clock() as clock:
+            building = asyncio.create_task(
+                build_channel_context_xml(
+                    AsyncWebClient(token="xoxb-test"),
+                    channel=_CHANNEL,
+                    trigger_ts=_TRIGGER,
+                    user_query="q",
+                    read_policy=_read_policy(),
+                )
+            )
+            await clock.finish(asked.wait())
+            await clock.advance(0.011)
+            assert building.done(), "the fetch is abandoned at the timeout"
+            xml = building.result()
     assert _envelope(xml).attrib["status"] == "unavailable"
 
 
