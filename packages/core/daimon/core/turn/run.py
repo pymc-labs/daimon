@@ -3299,10 +3299,43 @@ async def run_prepared_turn_impl(
         )
 
     async def _run_within_ceiling() -> RunOutcome:
+        from daimon.core.stores.thread_sessions import retire_ceiling_mapping
+        from daimon.core.turn.persistence import before_lease_release
+
+        ceiling = asyncio.timeout(remaining_s(effective_deadline, now=now()))
+
+        async def retire_mapping(lease: Lease | None) -> None:
+            mapping_id = active_mapping_id_cell[0]
+            if mapping_id is None:
+                return
+            try:
+                await retire_ceiling_mapping(
+                    deps.sessionmaker,
+                    id=mapping_id,
+                    ma_session_id=active_session_id_cell[0],
+                    lease=lease,
+                )
+            except Exception as exc:
+                log.warning(
+                    "turn.ceiling_retirement_failed",
+                    mapping_id=str(mapping_id),
+                    error_class=type(exc).__name__,
+                )
+
+        async def retire_before_release(
+            persistence: TurnPersistence, lease: Lease, timed_out: bool
+        ) -> None:
+            if (
+                (ceiling.expired() or timed_out)
+                and persistence is active_persistence_cell[0]
+                and persistence.lease_acquired
+            ):
+                await retire_mapping(lease)
+
+        token = before_lease_release.set(retire_before_release)
         try:
-            return await asyncio.wait_for(
-                _run(), timeout=remaining_s(effective_deadline, now=now())
-            )
+            async with ceiling:
+                return await _run()
         except TimeoutError:
             active_session_id = active_session_id_cell[0]
             active_mapping_id = active_mapping_id_cell[0]
@@ -3319,14 +3352,8 @@ async def run_prepared_turn_impl(
                 deadline=effective_deadline.isoformat(),
             )
 
-            persistence = active_persistence_cell[0]
-            queued = persistence is not None and not persistence.lease_acquired
-            if active_mapping_id is not None and not queued:
-                # A turn still queued behind another never ran on this mapping,
-                # and its holder is using it: only a turn that ran retires it.
-                async with deps.sessionmaker() as session:
-                    await mark_dead(session, id=active_mapping_id)
-                    await session.commit()
+            if active_persistence_cell[0] is None:
+                await retire_mapping(None)
 
             ceiling_state = TurnState(error=err, termination=TerminationReason.CEILING)
             try:
@@ -3343,6 +3370,8 @@ async def run_prepared_turn_impl(
                 recovered=recovered,
                 continuity=continuity_cell[0],
             )
+        finally:
+            before_lease_release.reset(token)
 
     # Set for the whole turn, so anything inside it (a card posted mid-turn, in this
     # task or one it starts) reads the deadline and never promises a time past it.
