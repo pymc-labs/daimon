@@ -241,7 +241,7 @@ def test_different_arguments_never_share_a_card() -> None:
     values = (absent, None, "a", "[]", [], ["a"], ["a", "a"], ["a\na"], [None])
     items = [record(value=value, active=active) for value in values for active in (absent, 1)]
     lists = (absent, [], *([one] for one in items), *(list(pair) for pair in product(items, items)))
-    texts = (["a", "b"], ['a"\nTag 2\n"b'], ["1"], [1], [1.0], ["null", None])
+    texts = (["a", "b"], ['a"\nTag 2\n"b'], ["1"], [1], [1.0], ["0"], [0], ["null"], [None])
     tags = (absent, [], *texts)
     names = (absent, "", " ", "{}", '"', '"\n"', 0, -0.0, False)
     requests = [
@@ -273,7 +273,16 @@ def test_values_are_literal_and_only_a_supplied_account_appears() -> None:
         _REQUESTER,
     )
     assert card.warning == "" and card.buttons[0] == Button(_q("Revise"), "primary")
-    for value in ("", " ", "null", "שלום", "2026-01-15T10:00:00Z", "x" * 8000):
+    for value in (
+        "",
+        " ",
+        "a\u00a0b\tc",
+        "Thanks ❤️ 1️⃣ 👩🏽\u200d💻",
+        "null",
+        "שלום",
+        "2026-01-15T10:00:00Z",
+        "x" * 8000,
+    ):
         face = _render({"name": value})
         assert isinstance(face, Card)
         assert face.lines == (Line(_q("Name"), _v(f'"{value}"')), _REQUESTER)
@@ -298,7 +307,15 @@ def test_values_are_literal_and_only_a_supplied_account_appears() -> None:
         {"tags": ["v"] * 1000},
         *(
             {"tags": [text]}
-            for text in ("aא", "\u0301a", "a\u2800b", "e\u0301", "x" + "\u0301" * 4, "a\tb")
+            for text in (
+                "aא",
+                "\u0301a",
+                "a\u2800b",
+                "e\u0301",
+                "x" + "\u0301" * 4,
+                "a\u2028b",
+                "a\u2003b",
+            )
         ),
     ],
 )

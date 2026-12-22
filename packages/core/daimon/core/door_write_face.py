@@ -126,6 +126,10 @@ _DIRECTION = frozenset({"LRE", "RLE", "LRO", "RLO", "PDF", "LRI", "RLI", "FSI", 
 _BLANK = frozenset("\u115f\u1160\u2800\u3164\uffa0")
 
 
+#: Unassigned and private characters, unusual spaces and line separators.
+_UNSEEN = frozenset({"Cn", "Co", "Zs", "Zl", "Zp"})
+
+
 def _string(value: str) -> str:
     """A recorded string in quotation marks, which keep "", "null" and null apart."""
     directions: set[str] = set()
@@ -134,13 +138,14 @@ def _string(value: str) -> str:
         base = False
         for char in line:
             category = unicodedata.category(char)
-            _require(char not in _BLANK and (char == " " or category[0] not in "CZ"))
+            # Hidden and control characters never get this far: `prepare_arguments` refuses them.
+            _require(char not in _BLANK and (char in " \u00a0" or category not in _UNSEEN))
             if category.startswith("M"):
                 marks += 1
                 _require(base and marks <= 3)
             else:
                 marks = 0
-                base = char != " "
+                base = not char.isspace()
             direction = unicodedata.bidirectional(char)
             if direction in ("R", "AL", "L"):
                 directions.add("L" if direction == "L" else "R")
