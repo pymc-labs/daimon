@@ -18,7 +18,7 @@ from daimon.core.caller_proof import (
     TurnEvidence,
 )
 from daimon.core.db import read_only_snapshot
-from daimon.core.discord_admission import DiscordAdmission
+from daimon.core.discord_admission import DiscordAdmission, LiveGuild
 from daimon.core.door_document import document_person, member_space
 from daimon.core.mcp_auth import SessionCredential
 from daimon.core.mcp_identity import RelayBinding
@@ -53,6 +53,7 @@ class PrivateReadScope:
     policy_rev: int
     spaces: tuple[Space, ...]
     history: History
+    live: LiveGuild
 
 
 async def gather_live_private_evidence(
@@ -194,7 +195,7 @@ async def private_read_scope(
 
     if not evidence_window_live(live.ready_by):
         return _UNAVAILABLE
-    return PrivateReadScope(proof, server, person, base.base.rev, attached, history[0])
+    return PrivateReadScope(proof, server, person, base.base.rev, attached, history[0], live)
 
 
 def private_read_document(scope: PrivateReadScope) -> Document:

@@ -2,16 +2,35 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import replace
 from typing import Literal
 from uuid import UUID
 
 from daimon.core.admin_actions import DelegatedAction, admin_for_action
+from daimon.core.audience_facts import AudienceMember
 from daimon.core.authz import Subject, build_subject
 from daimon.core.membership import MembershipResolver
 from daimon.core.native_admins import is_daimon_admin
 from daimon.core.stores.tenants import get_tenant
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+
+def live_member_subject(members: Iterable[AudienceMember], user_id: str | None) -> Subject | None:
+    """A person listed in a live guild observation the caller confirms in its transaction.
+
+    None when they are not a member, or are a bot. Never an admin: no admin fact is read.
+    """
+    for member in members:
+        if member.user_id == user_id and not member.is_bot:
+            return build_subject(
+                is_admin=False,
+                platform_user_id=user_id,
+                role_ids=tuple(member.role_ids),
+                verified_membership=True,
+                membership_fresh=True,
+            )
+    return None
 
 
 def membership_refusal(

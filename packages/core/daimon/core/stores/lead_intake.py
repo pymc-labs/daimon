@@ -7,7 +7,7 @@ import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import UUID, uuid4
 
 import structlog
@@ -1231,6 +1231,27 @@ async def workflow_execution(
         yield identity
     finally:
         current_intake_execution.reset(token)
+
+
+class RoutineExecutionRead(NamedTuple):
+    expires_at: datetime
+    revision: str | None
+
+
+async def read_routine_execution(
+    session: AsyncSession, tenant_id: UUID, routine_id: UUID, execution_id: UUID
+) -> RoutineExecutionRead | None:
+    """Read the exact fire's expiry and revision in one statement."""
+    row = (
+        await session.execute(
+            select(LeadIntakeExecution.expires_at, LeadIntakeExecution.routine_revision).where(
+                LeadIntakeExecution.tenant_id == tenant_id,
+                LeadIntakeExecution.routine_id == routine_id,
+                LeadIntakeExecution.id == execution_id,
+            )
+        )
+    ).one_or_none()
+    return RoutineExecutionRead(*row) if row is not None else None
 
 
 async def execution_is_active(

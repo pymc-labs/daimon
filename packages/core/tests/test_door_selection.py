@@ -292,6 +292,40 @@ async def test_selection_rejects_unchecked_agent_evidence(field, value) -> None:
     ), "malformed SDK evidence must be refused before place reads"
 
 
+@pytest.mark.parametrize("routine_id", [None, AGENT], ids=["live", "routine"])
+@pytest.mark.parametrize("guild", ["400", "401"])
+async def test_private_catalogue_only_lists_receivers_for_its_workspace(
+    committing_sessionmaker, guild, routine_id
+) -> None:
+    from daimon.core.door_selection import DoorRequest, placed_doors
+
+    async with committing_sessionmaker.begin() as db:
+        tenant = await make_tenant(db, platform="discord", workspace_id=guild)
+        account = await make_account(db, tenant=tenant)
+    caller = replace(
+        CALLER,
+        tenant_id=tenant.id,
+        person=account.id,
+        kind="dm",
+        room_id=None,
+        thread_id="dm:private",
+        public_thread=False,
+        attended=routine_id is None,
+        routine_id=routine_id,
+    )
+    settings = _settings()
+    choices = await placed_doors(
+        committing_sessionmaker,
+        DoorRequest(settings, eligible_door_registrations(settings), caller),
+        agent=ma_agent(name="reader"),
+        policy=ToolSafetyPolicy(),
+        clock=_unexpected_io,
+    )
+    assert tuple(choice.registration.name for choice in choices) == (
+        ("reports",) if guild == "400" else ()
+    )
+
+
 @pytest.mark.parametrize(
     ("where", "address"),
     [

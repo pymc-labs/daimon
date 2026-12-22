@@ -184,6 +184,7 @@ from daimon.core.turn.prepare import (
     bind_recorder,
     create_ma_session,
     insert_mapping,
+    private_routine_receiver,
     stamp_session_seal,
 )
 from daimon.core.turn.progress_plans import progress_plans_prefix
@@ -2403,6 +2404,26 @@ async def run_prepared_turn_impl(
                                 external_user_id if expected_message_id is not None else None
                             ),
                             mention_check=mention_check,
+                            private_owner_id=(
+                                external_user_id
+                                if unattended
+                                and session_id == prepared.ma_session_id
+                                and mapping is not None
+                                and mapping.status == "live"
+                                and mapping.platform == "discord"
+                                and mapping.thread_id == thread_id
+                                and mapping.effective_config is not None
+                                and mapping.effective_config.declared_receivers
+                                and lease is not None
+                                and lease.slot.thread.channel.channel_id
+                                == (mapping.channel_id or "")
+                                and not attempt_cancel.is_set()
+                                and not cancel.is_set()
+                                and private_routine_receiver(admission, thread_id)
+                                and admission.dm_routine_relay is not None
+                                and admission.dm_routine_relay.owner == external_user_id
+                                else None
+                            ),
                         )
                         if stamped_binding is not None and (
                             attempt_cancel.is_set() or cancel.is_set()

@@ -211,6 +211,14 @@ def session_credential(claims: Mapping[str, object]) -> SessionCredential | None
     ):
         return None
     asker = claims.get("platform_user_id")
+    raw_routine = claims.get("routine_id")
+    routine = _uuid(raw_routine)
+    if raw_routine is not None and (
+        routine is None or turn.execution_id is None or turn.workflow_run_id is not None
+    ):
+        return None
+    if raw_routine is None and turn.execution_id is not None and turn.workflow_run_id is None:
+        return None
     try:
         return SessionCredential(
             tenant_id=turn.tenant_id,
@@ -222,6 +230,11 @@ def session_credential(claims: Mapping[str, object]) -> SessionCredential | None
             expires_at=turn.expires_at,
             asker_user_id=asker if isinstance(asker, str) else None,
             session_kind=parse_session_kind(claims.get(SESSION_KIND_CLAIM)),
+            routine_execution=(
+                (routine, turn.execution_id)
+                if routine is not None and turn.execution_id is not None
+                else None
+            ),
         )
     except ValueError:
         return None

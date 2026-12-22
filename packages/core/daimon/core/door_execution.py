@@ -129,6 +129,44 @@ class ReadPin:
 
 
 @dataclass(frozen=True)
+class PrivateReadPin:
+    origin_id: UUID
+    grant: str
+    lease: Lease
+
+
+async def read_private_stamp(
+    session: AsyncSession, *, pin: PrivateReadPin, locked_lease: Lease | None = None
+) -> TurnOriginRow:
+    slot = pin.lease.slot
+    if (
+        slot.account_id is None
+        or slot.thread.channel.platform != "discord"
+        or not slot.thread.thread_id.startswith("dm:")
+    ):
+        raise ExecutionRefused("changed")
+    await _require_not_cancelled(session, pin=pin.lease)
+    tenant_id = UUID(slot.tenant_id)
+    origin = await read_execution_origin(
+        session, tenant_id=tenant_id, account_id=UUID(slot.account_id), grant=pin.grant, lock="none"
+    )
+    if locked_lease is None:
+        active = await mux_state.current_lease(session, slot, lock=False, expected=pin.lease)
+        if isinstance(active, str):
+            raise ExecutionRefused("changed")
+        locked_lease = active[0]
+    if (
+        isinstance(origin, str)
+        or origin.id != pin.origin_id
+        or origin.thread_id != slot.thread.thread_id
+        or not origin.own_dm_reach
+        or (origin.lease_holder, origin.lease_fence) != (locked_lease.holder, locked_lease.fence)
+    ):
+        raise ExecutionRefused("changed")
+    return origin
+
+
+@dataclass(frozen=True)
 class ExecutionFacts:
     pin: ExecutionPin
     origin: TurnOriginRow
@@ -240,6 +278,73 @@ async def _read_acquisition(
     if owner is not None and _acquisition(owner) != _acquisition(active):
         raise ExecutionRefused("changed")
     return binding, active
+
+
+async def identify_private_read(
+    session: AsyncSession, *, credential: SessionCredential
+) -> tuple[PrivateReadPin, TurnOriginRow, ThreadSessionRow]:
+    with _execution_errors():
+        origin = await read_execution_origin(
+            session,
+            tenant_id=credential.tenant_id,
+            account_id=credential.account_id,
+            grant=credential.grant,
+            lock="none",
+        )
+        if isinstance(origin, str) or not origin.thread_id.startswith("dm:"):
+            raise ExecutionRefused("changed")
+        mapping = await read_execution_mapping(
+            session,
+            tenant_id=credential.tenant_id,
+            account_id=credential.account_id,
+            thread_id=origin.thread_id,
+            lock=False,
+        )
+        if isinstance(mapping, str):
+            raise ExecutionRefused("changed")
+        slot = Slot(
+            thread=ThreadRef(
+                channel=ChannelRef(
+                    tenant_id=str(credential.tenant_id),
+                    platform="discord",
+                    channel_id=mapping.channel_id or "",
+                ),
+                thread_id=origin.thread_id,
+            ),
+            account_id=str(credential.account_id),
+        )
+        _, lease = await _read_acquisition(
+            session, slot, session_id=mapping.ma_session_id, pin=None, lock=False
+        )
+        pin = PrivateReadPin(origin.id, credential.grant, lease)
+        return pin, await read_private_stamp(session, pin=pin), mapping
+
+
+async def lock_private_read(
+    session: AsyncSession, *, pin: PrivateReadPin, mapping: ThreadSessionRow
+) -> Lease:
+    if mapping.account_id is None:
+        raise ExecutionRefused("changed")
+    with _execution_errors():
+        _, lease = await _read_acquisition(
+            session,
+            pin.lease.slot,
+            session_id=mapping.ma_session_id,
+            pin=None,
+            lock=True,
+            owner=pin.lease,
+        )
+        await lock_origin_grant(session, grant=pin.grant)
+        current = await read_execution_mapping(
+            session,
+            tenant_id=mapping.tenant_id,
+            account_id=mapping.account_id,
+            thread_id=mapping.thread_id,
+            lock=True,
+        )
+        if current != mapping:
+            raise ExecutionRefused("changed")
+        return lease
 
 
 async def _compare_execution(
@@ -482,11 +587,13 @@ async def _confirm_stamp(
         raise ExecutionRefused("changed")
 
 
-async def _require_not_cancelled(session: AsyncSession, *, pin: ExecutionPin) -> None:
+async def _require_not_cancelled(session: AsyncSession, *, pin: ExecutionPin | Lease) -> None:
     with _execution_errors():
         scope = resource_scope(
-            tenant_id=str(pin.tenant_id),
-            account_id=str(pin.account_id),
+            tenant_id=str(pin.tenant_id) if isinstance(pin, ExecutionPin) else pin.slot.tenant_id,
+            account_id=str(
+                pin.account_id if isinstance(pin, ExecutionPin) else pin.slot.account_id
+            ),
             authorization_id="admitted-turn",
         )
         key = f"{pin.turn_id}:cancel:0"

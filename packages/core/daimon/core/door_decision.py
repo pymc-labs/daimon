@@ -12,7 +12,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 from weakref import WeakKeyDictionary
 
 import structlog
@@ -94,6 +94,9 @@ from pydantic import ValidationError
 from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncSession
 
+if TYPE_CHECKING:
+    from daimon.core.door_routine import RoutineReadDecision
+
 log = structlog.get_logger(__name__)
 
 type ReadRefusalReason = Literal[
@@ -113,8 +116,9 @@ type ReadRefusalReason = Literal[
 class ReadRefused(Exception):
     reason: ReadRefusalReason
 
-    def __init__(self, reason: ReadRefusalReason) -> None:
+    def __init__(self, reason: ReadRefusalReason, message: str | None = None) -> None:
         self.reason = reason
+        self.message = message
         super().__init__(reason)
 
 
@@ -157,6 +161,10 @@ class ReadDecision:
     @property
     def phase(self) -> Phase:
         return _issued[self].phase
+
+    @property
+    def tool(self) -> str | None:
+        return _issued[self].operation.tool
 
     @property
     def pin(self) -> ReadPin:
@@ -459,7 +467,7 @@ async def decide_read(
     tool_name: str,
     arguments: dict[str, JsonValue],
     previous: ReadDecision | None = None,
-) -> ReadDecision:
+) -> ReadDecision | RoutineReadDecision:
     """Check current permission for a signed read, retaining its original obligation.
 
     `token` is the receiver's own token, or the session's ordinary credential once verified.
@@ -469,6 +477,24 @@ async def decide_read(
     if type(tool_name) is not str or not tool_name or tool_name != tool_name.strip():
         raise ReadRefused("invalid")
     arguments_json, admitted_arguments = _freeze_arguments(arguments)
+    if isinstance(token, SessionCredential) and token.routine_execution is not None:
+        from daimon.core.door_routine import decide_routine_read
+
+        if previous is not None:
+            raise ReadRefused("invalid")
+        async with _readiness(ready_by), _database_io():
+            return await decide_routine_read(
+                sessions,
+                settings=settings,
+                discord=discord,
+                client=client,
+                credential=token,
+                registration=registration,
+                tool_name=tool_name,
+                arguments=admitted_arguments,
+                arguments_json=arguments_json,
+                ready_by=ready_by,
+            )
     phase: Phase = "dispatch" if previous is None else "release"
     prior = None
     if previous is not None:

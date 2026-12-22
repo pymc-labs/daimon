@@ -1139,6 +1139,7 @@ async def create_session(
         )
 
     def receiver_eligible(request: DoorRequest) -> bool:
+        from daimon.core.lead_intake_execution import current_intake_execution
         from daimon.core.mcp_auth import current_eval_item
 
         caller = request.caller
@@ -1150,6 +1151,18 @@ async def create_session(
             and not caller.public_thread
             and caller.thread_id == private_dm_id
             and hold is None
+        )
+        private_routine = (
+            private_listing
+            and relay_dm_routine is not None
+            and bool(relay_dm_routine.channel)
+            and relay_dm_routine.routine_id is not None
+            and relay_dm_routine.routine_id == caller.routine_id
+            and relay_dm_routine.execution is not None
+            and (relay_dm_routine.routine_id, relay_dm_routine.execution)
+            == current_intake_execution.get()
+            and relay_dm_routine.owner == caller.asker_user_id
+            and caller.attended is False
         )
         return (
             bool(request.candidates)
@@ -1179,9 +1192,15 @@ async def create_session(
                     and private_dm_id is None
                 )
             )
-            and caller.attended is True
+            and (
+                private_routine
+                or (
+                    caller.attended is True
+                    and caller.routine_id is None
+                    and relay_dm_routine is None
+                )
+            )
             and caller.reach is False
-            and caller.routine_id is None
             and caller.thread_id is not None
             and caller.thread_id == origin_thread_id
             and caller.held == (hold.channel_id if hold else None)
@@ -1218,7 +1237,6 @@ async def create_session(
             and relay_owner is None
             and relay_destination is None
             and relay_execution is None
-            and relay_dm_routine is None
             and relay_dm_channel is None
             and workflow_run_id is None
             and workflow_step_id is None

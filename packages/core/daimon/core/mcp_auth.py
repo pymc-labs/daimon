@@ -441,6 +441,7 @@ class SessionCredential:
     expires_at: dt.datetime
     asker_user_id: str | None
     session_kind: SessionKind | None = None
+    routine_execution: tuple[uuid.UUID, uuid.UUID] | None = None
 
 
 @dataclass(frozen=True, slots=True)

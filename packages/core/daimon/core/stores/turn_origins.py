@@ -363,6 +363,7 @@ def _eligible_principal(
     now: ColumnElement[datetime],
     attended: ColumnElement[bool],
     human: ColumnElement[bool],
+    private_owner_id: str | None = None,
 ) -> ScalarSelect[uuid.UUID]:
     origin = TurnOrigin
     principal = PlatformPrincipal
@@ -375,15 +376,29 @@ def _eligible_principal(
             origin.account_id == uuid.UUID(slot.account_id),
             origin.platform == "discord",
             origin.thread_id == slot.thread.thread_id,
-            origin.direct_mention_message_id.is_not(None),
-            origin.platform_message_id.is_not(None),
-            origin.direct_mention_message_id == origin.platform_message_id,
-            func.btrim(origin.direct_mention_message_id) != "",
-            origin.direct_mention_user_id.is_not(None),
-            func.btrim(origin.direct_mention_user_id) != "",
+            *(
+                (
+                    origin.direct_mention_message_id.is_not(None),
+                    origin.platform_message_id.is_not(None),
+                    origin.direct_mention_message_id == origin.platform_message_id,
+                    func.btrim(origin.direct_mention_message_id) != "",
+                    origin.direct_mention_user_id.is_not(None),
+                    func.btrim(origin.direct_mention_user_id) != "",
+                    origin.public_thread.is_(True),
+                )
+                if private_owner_id is None
+                else (
+                    origin.parent_channel_id == origin.thread_id,
+                    origin.thread_id.startswith("dm:"),
+                    origin.own_dm_reach.is_(True),
+                    origin.public_thread.is_(False),
+                    origin.platform_message_id.is_(None),
+                    origin.direct_mention_message_id.is_(None),
+                    origin.direct_mention_user_id.is_(None),
+                )
+            ),
             attended,
             human,
-            origin.public_thread.is_(True),
             origin.shared_channel.is_(False),
             origin.sender_foreign.is_(False),
             origin.is_setup.is_(False),
@@ -393,7 +408,8 @@ def _eligible_principal(
             literal(active.expires_at, type_=DateTime(timezone=True)) > now,
             principal.tenant_id == origin.tenant_id,
             principal.platform == "discord",
-            principal.external_id == origin.direct_mention_user_id,
+            principal.external_id
+            == (origin.direct_mention_user_id if private_owner_id is None else private_owner_id),
             principal.account_id == origin.account_id,
             principal.foreign_home_id.is_(None),
         )
@@ -535,18 +551,23 @@ async def bind_origin_session(
     direct_mention_message_id: str | None = None,
     direct_mention_user_id: str | None = None,
     mention_check: Callable[[], bool] | None = None,
+    private_owner_id: str | None = None,
     expected_binding: tuple[str, str, int] | None = None,
 ) -> tuple[str, str, int] | None:
     """Return a provisional cleanup key. Only committed_read_stamp proves publication."""
     active = None
+    private = private_owner_id is not None and attended is False and human_invocation is False
+    mention = (
+        direct_mention_message_id is not None
+        and direct_mention_user_id is not None
+        and attended is True
+        and human_invocation is True
+    )
     if lease is not None:
         if (
             chat_session_id
             and chat_session_id.strip()
-            and direct_mention_message_id is not None
-            and direct_mention_user_id is not None
-            and attended is True
-            and human_invocation is True
+            and (private or mention)
             and lease.slot.account_id is not None
             and lease.slot.thread.channel.platform == "discord"
         ):
@@ -589,7 +610,15 @@ async def bind_origin_session(
             )
             if locked is None:
                 return None
-        if active is not None and _confirmed(mention_check):
+        if active is not None and private:
+            stamp = _eligible_principal(
+                active=active,
+                now=_stamp_clock(),
+                private_owner_id=private_owner_id,
+                attended=TurnOrigin.attended.is_(False),
+                human=TurnOrigin.human_invocation.is_not(True),
+            ).is_not(None)
+        elif active is not None and mention and _confirmed(mention_check):
             assert direct_mention_message_id is not None and direct_mention_user_id is not None
             principal = _eligible_principal(
                 active=active,
@@ -602,11 +631,11 @@ async def bind_origin_session(
                 TurnOrigin.direct_mention_user_id == direct_mention_user_id,
                 principal.is_not(None),
             )
-            values["lease_holder"] = case((stamp, active.holder))
-            values["lease_fence"] = case((stamp, active.fence))
         else:
             await session.execute(target.values(**values))
             return None
+        values["lease_holder"] = case((stamp, active.holder))
+        values["lease_fence"] = case((stamp, active.fence))
     elif chat_session_id is not None:
         # A native rebind cannot move a stamped origin onto another grant.
         target = target.where(

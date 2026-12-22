@@ -13,6 +13,7 @@ from daimon.adapters.mcp.server import create_mcp_app  # pyright: ignore[reportU
 from daimon.adapters.scheduler.main import _build_fire  # pyright: ignore[reportPrivateUsage]
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX
 from daimon.core.authz import Subject, build_subject
+from daimon.core.config import McpIdentitySettings
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.continuity.wakes import enqueue_wake
 from daimon.core.direct_messages import run_channel_timer
@@ -231,13 +232,36 @@ def _mcp_results(w: World) -> list[str]:
     ]
 
 
+def _hosted_read_receiver() -> McpIdentitySettings:
+    return McpIdentitySettings.model_validate(
+        {
+            "servers": [
+                {
+                    "name": "records",
+                    "audience": "records",
+                    "issuer": "example",
+                    "url": "https://records.example/mcp",
+                    "agents": ["default"],
+                    "workspaces": [f"discord:{GUILD}"],
+                    "channel_scoped": False,
+                    "door": {"tools": [["summary", "read"]]},
+                }
+            ]
+        }
+    )
+
+
 async def test_a_dm_routine_runs_on_gemini_under_its_agents_tool_rules(
     db_preflight: None, db_nullpool_engine: AsyncEngine
 ) -> None:
     """A routine that DMs its owner runs as their private turn on Gemini, and its
     agent's rules decide its calls unattended, as on Claude."""
     safety = ToolSafetyPolicy(enabled=True, agent_rules=True)
-    async with _gemini_install(db_nullpool_engine, tool_safety=safety) as (w, discord):
+    async with _gemini_install(
+        db_nullpool_engine,
+        tool_safety=safety,
+        mcp_identity=_hosted_read_receiver(),
+    ) as (w, discord):
         async with w.sessions.begin() as db:
             await set_dm_enabled(db, tenant_id=discord.tenant_id, enabled=True)
         routine = await _scheduled(w, discord, destination_kind="dm", destination_id=str(PERSON))
@@ -263,6 +287,8 @@ async def test_a_dm_routine_runs_on_gemini_under_its_agents_tool_rules(
         f"Refused: this agent's tool rule requires approval for {DAIMON_SERVER_NAME}/list_agents, "
         "and nobody is here to approve. Do not retry it."
     ], "the agent's ask is decided unattended, as on Claude"
+
+    assert all("mcp/connectors/records" not in repr(request.body) for request in w.gemini.seen)
 
 
 async def test_a_routine_into_a_thread_runs_on_the_provider_the_thread_kept(
@@ -321,3 +347,46 @@ async def test_a_channel_timer_runs_on_gemini_unattended_and_metered(
         metered, billed = await metering(w, discord.tenant_id, "gemini")
         assert metered == billed and w.gemini.reported, f"metered on Gemini: {metered} != {billed}"
         assert not w.api.seen, f"no Anthropic request on a keyless install: {w.api.seen}"
+
+
+async def test_an_openai_owner_dm_routine_keeps_its_provider_without_a_receiver(
+    db_preflight: None, db_nullpool_engine: AsyncEngine
+) -> None:
+    from daimon.core.features.service import FeatureActor
+    from daimon.core.features.snapshot import FeaturePlace
+    from daimon.core.routine_sandbox import change_sandbox, current_agent_pin
+
+    async with _gemini_install(
+        db_nullpool_engine,
+        keyed=("openai",),
+        mcp_identity=_hosted_read_receiver(),
+    ) as (w, discord):
+        await switch_to(w, discord.tenant_id, "openai", platform="discord", user_id=str(PERSON))
+        async with w.sessions.begin() as db:
+            await set_dm_enabled(db, tenant_id=discord.tenant_id, enabled=True)
+        routine = await _scheduled(w, discord, destination_kind="dm", destination_id=str(PERSON))
+
+        async def operator(_action: object) -> bool:
+            return True
+
+        pin = await current_agent_pin(
+            w.anthropic,
+            w.sessions,
+            tenant_id=discord.tenant_id,
+            agent_name=routine.agent_name,
+            environment_name=None,
+            default=w.deps.deployment_default,
+        )
+        await change_sandbox(
+            w.sessions,
+            w.settings,
+            FeatureActor(discord.tenant_id, None, "cli", None, operator, operator=True),
+            FeaturePlace(discord.tenant_id, "discord", agent_id=routine.agent_id),
+            value="on",
+            pin=pin,
+        )
+        w.script.add(Turn("Here is the update."))
+        fired = await _fire(w, routine)
+        assert fired.last_error is None and fired.last_result_tail == "Here is the update."
+        assert w.openai.reported
+        assert all("mcp/connectors/records" not in repr(request.body) for request in w.openai.seen)
