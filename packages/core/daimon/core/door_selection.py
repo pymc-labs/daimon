@@ -336,7 +336,7 @@ async def placed_doors(
         for registration in eligible
         if registration in request.candidates
         and (declaration := declarations[registration.name]).channel_scoped is False
-        and declared_door_choice(registration, declaration).names
+        and any(kind == "read" for _, kind in declaration.door.tools)
     ]
     public_url = request.settings.mcp.public_url
     if not requested or public_url is None or not _personal_caller(request.caller):
@@ -384,7 +384,8 @@ async def placed_doors(
                 restrictions=decision.restrictions,
             )
         )
-        if reads or writes:
+        # The relay serves no write yet, so a write alone would install a dead connection.
+        if reads:
             choices.append(DoorChoice(registration, reads, writes))
     return tuple(choices)
 
@@ -683,7 +684,7 @@ async def select_door_mount(
         for choice in choices:
             if (
                 choice.registration != registration
-                or not choice.names
+                or not choice.reads
                 or choice != declared.subset(choice.names)
                 or (choice.writes and caller.held is not None)
             ):

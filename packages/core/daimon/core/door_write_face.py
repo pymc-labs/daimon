@@ -8,7 +8,7 @@ import unicodedata
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from enum import StrEnum
-from typing import Final, Literal, cast
+from typing import Literal, cast
 
 from daimon.core.door_arguments import ExactArguments, prepare_arguments
 from daimon.core.stores.domain import ProofDeclaration, WriteProofRow, WriteProofStatus
@@ -116,20 +116,6 @@ class Card:
 class ThreadApproval:
     thread_id: str
     card: Card
-
-
-@dataclass(frozen=True)
-class DirectApproval:
-    """The card goes to the requester alone. The thread gets `THREAD_LINE` and nothing else."""
-
-    requester_id: str
-    private_card: Card
-    thread_id: str
-    requester: Quote
-
-
-#: The words around the requester's quoted name, which is never parsed as part of them.
-THREAD_LINE: Final = "waiting for {requester}'s approval"
 
 
 @dataclass(frozen=True)
@@ -342,18 +328,27 @@ def _text(value: object, *, prose: bool = False) -> Quote:
 _DIRECTION = frozenset({"LRE", "RLE", "LRO", "RLO", "PDF", "LRI", "RLI", "FSI", "PDI"})
 
 
-def _requester_name(facts: Facts) -> str:
-    """The requester's name as their chat app shows it, in any script, for a `Quote`.
+#: Letters and symbols that show nothing: the Hangul fillers and the empty braille cell.
+_BLANK = frozenset("\u115f\u1160\u2800\u3164\uffa0")
+
+
+def _visible(char: str) -> bool:
+    category = unicodedata.category(char)
+    return category[0] not in "MZ" and category != "Cf" and char not in _BLANK
+
+
+def _requester_name(facts: Facts) -> Quote:
+    """The requester's name as their chat app shows it, in any script.
 
     It is a person's own name and not a proposed value, so only what could leave the quote
-    is refused, and their address, which must not stand in for a name.
+    is refused, with a name that shows nothing and their address, which is no name.
     """
     name = facts.requester.name
-    _require(bool(name.strip()) and facts.account.casefold() not in name.casefold())
+    _require(any(map(_visible, name)) and facts.account.casefold() not in name.casefold())
     for char in name:
         _require(unicodedata.category(char) not in ("Cc", "Cs", "Zl", "Zp"))
         _require(unicodedata.bidirectional(char) not in _DIRECTION)
-    return name
+    return _quote(name)
 
 
 def _address(value: object) -> str:
@@ -608,7 +603,7 @@ def _card(review: Review, facts: Facts, ordered: str) -> Card:
         duration = _minutes(fields["minutes"])
         heading = plan.heading.format(duration=duration)
         question = plan.question.format(duration=duration)
-        groups = _log(fields, Line("Requester", _quote(_requester_name(facts))))
+        groups = _log(fields, Line("Requester", _requester_name(facts)))
     elif review.action == "shelves":
         groups = _batch(fields, account)
     else:
@@ -651,9 +646,10 @@ def render_write_face(
 
 def render_stored_approval(
     row: WriteProofRow, *, reviews: tuple[Review, ...], facts: Facts
-) -> ThreadApproval | DirectApproval | Refusal:
-    """The first message of a pending approval, built from its own record and for one place."""
+) -> ThreadApproval | Refusal:
+    """The first message of a pending time entry, built from its own record. No other has one."""
     try:
+        _require(facts.action == "log")
         _require(row.status == "pending" and not row.card.message_ids)
         _require(row.platform_user_id == facts.requester.discord_id)
         arguments = prepare_arguments(row.server, row.tool, row.arguments.encode())
@@ -668,11 +664,6 @@ def render_stored_approval(
         )
         if isinstance(face, Refusal):
             return face
-        thread = row.evidence.source.thread_id
-        if facts.effect != "local":
-            name = Quote((_requester_name(facts),))
-            return DirectApproval(row.platform_user_id, face, thread, name)
-        _require(facts.action == "log")
-        return ThreadApproval(thread, face)
+        return ThreadApproval(row.evidence.source.thread_id, face)
     except (ArithmeticError, AttributeError, LookupError, RecursionError, TypeError, ValueError):
         return Refusal()

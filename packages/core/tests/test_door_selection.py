@@ -856,15 +856,15 @@ async def test_toggl_installation_requires_the_exact_generated_pair(db_session, 
     await _selection_account(db_session)
     inputs = _selection_inputs(settings=settings)
     transport = ScriptedTransport()
-    for valid in (choice, only):
-        transport.queue(_saved_reply(), _credential_page())
-        assert await _select(db_session, transport, {**inputs, "choices": (valid,)}) == (valid,)
+    transport.queue(_saved_reply(), _credential_page())
+    assert await _select(db_session, transport, {**inputs, "choices": (choice,)}) == (choice,)
     for invalid in (
         replace(choice, writes=("submit",)),
         replace(choice, writes=("summary",)),
         replace(choice, writes=("toggl_log", "toggl_log")),
         replace(choice, reads=("toggl_log",)),
         replace(choice, reads=(), writes=()),
+        only,
         replace(choice, registration=replace(registration, digest="stale")),
     ):
         assert await _select(db_session, transport, {**inputs, "choices": (invalid,)}) == ()

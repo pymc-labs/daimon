@@ -81,7 +81,7 @@ from daimon.core.stores.discord_signed_evidence import (
 )
 from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
 from daimon.core.stores.workspace_members import replace_members
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS, ToolSafetyPolicy
 from daimon.testing.db import statements
 from daimon.testing.factories import make_account, make_tenant
 from daimon_door import digest
@@ -1899,6 +1899,7 @@ async def _write_evidence(room: CertifiedRoom, installed, **changes):
         settings=settings,
         registration=registration,
         agent_name="reader",
+        policy=ToolSafetyPolicy(),
     )
     async with room.snapshot() as reader:
         return await signed_evidence.signed_write_evidence_in(reader, **(request | changes))
@@ -1964,6 +1965,7 @@ async def test_write_evidence_needs_the_declared_attended_operation(
         {"registration": replace(registration, digest="stale")},
         {"agent_name": "other"},
         {"caller": replace(room.caller, held=GENERAL)},
+        {"policy": ToolSafetyPolicy(denied=("tools/toggl_log",))},
     ):
         assert await _write_evidence(room, installed, **change) == denied, change
     for changed in ({"workspaces": ["discord:400"]}, {"channel_scoped": True}):

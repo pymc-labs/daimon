@@ -76,6 +76,7 @@ from daimon.core.stores.discord_signed_evidence import (
 )
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workspace_members import list_synced
+from daimon.core.tool_safety import ToolSafetyPolicy
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -562,6 +563,7 @@ async def signed_write_evidence_in(
     settings: Settings,
     registration: DoorRegistration,
     agent_name: str,
+    policy: ToolSafetyPolicy,
 ) -> EvidenceCandidate | EvidenceRefused:
     """Calculate the evidence for asking a person about a write. It never permits the write."""
     refused = EvidenceRefused("policy_denied")
@@ -583,7 +585,7 @@ async def signed_write_evidence_in(
             declaration,
             caller=caller,
             tool=operation.tool,
-            policy=settings.tool_safety,
+            policy=policy,
             restrictions=result.facts.restrictions,
         )
     ):

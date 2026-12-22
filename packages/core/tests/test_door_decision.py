@@ -251,7 +251,7 @@ async def read_setup(request, certified_room, origin_clock):
         {
             "database": {"url": "postgresql+asyncpg://example.invalid/example"},
             "mcp": {"public_url": "https://app.example/mcp", "jwt_secret": SECRET},
-            "tool_safety": {"enabled": bool(safety)},
+            **({} if safety is None else {"tool_safety": {"enabled": safety}}),
             "mcp_identity": {
                 "servers": [
                     {

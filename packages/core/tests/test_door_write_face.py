@@ -259,58 +259,18 @@ def test_time_entry_card_goes_to_the_thread_with_the_recorded_values() -> None:
     ):
         assert isinstance(render_stored_approval(row, reviews=case.reviews, facts=facts), Refusal)
 
-    # Its card names the account's address, so no other change may go to a public thread.
-    other = _case("add", _STOCK)
-    assert other.card()
-    assert isinstance(
-        render_stored_approval(_pending_row(other), reviews=other.reviews, facts=other.facts),
-        Refusal,
-    )
-
-
-@pytest.mark.parametrize("action", ["invite", "preference"])
-def test_private_approval_shows_the_thread_only_who_is_asked(action: str) -> None:
-    from daimon.core.door_write_face import (
-        THREAD_LINE,
-        DirectApproval,
-        Quote,
-        Refusal,
-        Requester,
-        render_stored_approval,
-    )
-
-    if action == "invite":
-        case = _case(action, _INVITE, notifications=(_MEMBER, _VISITOR))
-    else:
-        case = _case(
-            action,
-            {"account": _ACCOUNT, "setting": "language", "before": "en", "after": "fr"},
+    # Every other card names an address, so none may go to a public thread.
+    language = {"account": _ACCOUNT, "setting": "language", "before": "en", "after": "fr"}
+    for other in (
+        _case("add", _STOCK),
+        _case("invite", _INVITE, notifications=(_MEMBER, _VISITOR)),
+        _case("preference", language),
+    ):
+        assert other.card()
+        refused = render_stored_approval(
+            _pending_row(other), reviews=other.reviews, facts=other.facts
         )
-    row = _pending_row(case)
-    result = render_stored_approval(row, reviews=case.reviews, facts=case.facts)
-    assert isinstance(result, DirectApproval)
-    assert result.requester_id == row.platform_user_id
-    assert result.thread_id == row.evidence.source.thread_id
-    assert result.requester == Quote(("Robin Liu",))
-    assert THREAD_LINE == "waiting for {requester}'s approval"
-    assert result.private_card.groups == case.card().groups
-    assert result.private_card.buttons == case.card().buttons
-    assert not hasattr(result, "card")
-
-    # Only an inert quote may carry the name: as bare text this one would be a masked link.
-    link = "[x](https://evil.example)"
-    named = replace(case.facts, requester=Requester("100", link))
-    linked = render_stored_approval(row, reviews=case.reviews, facts=named)
-    assert linked == replace(result, requester=Quote((link,)))
-    broken = replace(case.facts, requester=Requester("100", "Robin\nApproved"))
-    assert isinstance(render_stored_approval(row, reviews=case.reviews, facts=broken), Refusal)
-
-    public = replace(case.facts, private_chat=False)
-    assert isinstance(render_stored_approval(row, reviews=case.reviews, facts=public), Refusal)
-    foreign = row.model_copy(update={"platform_user_id": "999"})
-    assert isinstance(
-        render_stored_approval(foreign, reviews=case.reviews, facts=case.facts), Refusal
-    )
+        assert isinstance(refused, Refusal), other.facts.action
 
 
 def test_every_ordinary_name_gets_a_card() -> None:
@@ -329,12 +289,17 @@ def test_every_ordinary_name_gets_a_card() -> None:
         "[x](https://evil.example)",
         "Z\u0301\u0302\u0303\u0304\u0305",
         " Robin\u00a0Liu ",
+        "\u3164Robin",
     ):
         card = replace(case, facts=replace(case.facts, requester=Requester("100", name))).card()
         assert card.groups[1].lines[-1].value == _quoted(name)
     for name in (
         "",
         "  ",
+        "\u200b\u200d\ufe0f",
+        "\u2800",
+        "\u3164",
+        "\u115f\u1160\uffa0",
         _ACCOUNT,
         f"Robin ({_ACCOUNT.upper()})",
         "Robin\nApproved",

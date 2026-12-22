@@ -1313,19 +1313,24 @@ async def test_receiver_selection_keeps_only_permitted_declared_reads(
     ), "declared reads still obey explicit operator effects and Space restrictions"
 
 
+_BOTH = (("summary",), ("toggl_log",))
+_READ_ONLY = (("summary",), ())
+
+
 @pytest.mark.parametrize(
     ("exact", "wildcard", "denied", "expected"),
     [
-        (None, None, (), True),
-        ("allow", "allow", (), True),
-        ("ask", "allow", (), True),
-        ("allow", "ask", (), True),
-        ("ask", "deny", (), False),
-        ("deny", "ask", (), False),
-        ("allow", "deny", (), False),
-        ("deny", "allow", (), False),
-        ("allow", "allow", ("reports",), False),
-        ("allow", "allow", ("reports/toggl_log",), False),
+        (None, None, (), _BOTH),
+        ("allow", "allow", (), _BOTH),
+        ("ask", "allow", (), _BOTH),
+        ("deny", "allow", (), _READ_ONLY),
+        ("allow", "allow", ("reports/toggl_log",), _READ_ONLY),
+        # With no permitted read the session stays ordinary, whatever the write's own rule.
+        ("allow", "ask", (), None),
+        ("ask", "deny", (), None),
+        ("deny", "ask", (), None),
+        ("allow", "allow", ("reports",), None),
+        ("ask", "allow", ("reports/summary",), None),
     ],
 )
 async def test_toggl_selection_requires_human_authority(
@@ -1334,72 +1339,62 @@ async def test_toggl_selection_requires_human_authority(
     exact: str | None,
     wildcard: str | None,
     denied: tuple[str, ...],
-    expected: bool,
+    expected: tuple[tuple[str, ...], tuple[str, ...]] | None,
 ) -> None:
-    from daimon.core.door_selection import DoorRequest, door_pair, placed_doors
+    from daimon.core.door_selection import DoorChoice, DoorRequest, door_pair, placed_doors
 
     from .test_door_selection import _settings
 
+    writes = [["toggl_log", "write"], ["send_mail", "needs_a_person"], ["submit", "write"]]
     held = await _receiver_place(world, committing_sessionmaker, "member", attached=("reports",))
-    settings = _settings(
-        reports={
-            "workspaces": [f"discord:{FACTS.guild_id}"],
-            "door": {
-                "tools": [
-                    ["toggl_log", "write"],
-                    ["send_mail", "needs_a_person"],
-                    ["submit", "write"],
-                ]
-            },
-        }
-    )
-    (registration,) = eligible_door_registrations(settings)
-    space = named_space_id(world.tenant_id, "north")
-    async with committing_sessionmaker.begin() as writer:
-        for tool, rule in (("toggl_log", exact), ("*", wildcard)):
-            if rule is not None:
-                writer.add(
-                    _rule(
-                        world.tenant_id,
-                        space,
-                        f"reports/{tool}",
-                        rule,
-                        url=registration.local_url,
-                    )
-                )
-
+    assert held.held == GENERAL
+    caller = dataclasses.replace(held, held=None)
     policy = ToolSafetyPolicy(
         enabled=False,
         denied=denied,
         effects={"reports/toggl_log": "read"},
         unattended_writes=("*",),
     )
-    place = partial(
-        placed_doors,
-        committing_sessionmaker,
-        agent=ma_agent(id=AGENT, name="reader"),
-        policy=policy,
-        clock=_clock(),
-    )
-    assert held.held == GENERAL
-    assert await place(DoorRequest(settings, (registration,), held)) == (), (
-        "a session held to a room gets no write"
-    )
-    caller = dataclasses.replace(held, held=None)
-    found = await place(DoorRequest(settings, (registration,), caller))
-    assert bool(found) is expected
-    if not expected:
+
+    async def place(caller: CallPlace, tools: list[list[str]]) -> tuple[DoorChoice, ...]:
+        settings = _settings(
+            reports={"workspaces": [f"discord:{FACTS.guild_id}"], "door": {"tools": tools}}
+        )
+        return await placed_doors(
+            committing_sessionmaker,
+            DoorRequest(settings, eligible_door_registrations(settings), caller),
+            agent=ma_agent(id=AGENT, name="reader"),
+            policy=policy,
+            clock=_clock(),
+        )
+
+    space = named_space_id(world.tenant_id, "north")
+    url = "https://host.example/mcp-identity/reports"
+    async with committing_sessionmaker.begin() as writer:
+        for tool, rule in (("toggl_log", exact), ("*", wildcard)):
+            if rule is not None:
+                writer.add(_rule(world.tenant_id, space, f"reports/{tool}", rule, url=url))
+
+    assert await place(caller, writes) == (), "a receiver that declares no read is not installed"
+    mixed = [["summary", "read"], *writes]
+    found = await place(caller, mixed)
+    in_room = await place(held, mixed)
+    if expected is None:
+        assert found == in_room == ()
         return
     (choice,) = found
-    assert choice.reads == ()
-    assert choice.writes == ("toggl_log",)
-    _, toolset = door_pair(choice)
+    assert (choice.reads, choice.writes) == expected
+    (kept,) = in_room
+    assert (kept.reads, kept.writes) == _READ_ONLY, "a session held to a room gets no write"
+    server, toolset = door_pair(choice)
+    assert server.url == url
     assert toolset.model_dump(exclude_unset=True) == {
         "type": "mcp_toolset",
         "mcp_server_name": "reports",
         "default_config": {"enabled": False, "permission_policy": {"type": "always_ask"}},
         "configs": [
-            {"name": "toggl_log", "enabled": True, "permission_policy": {"type": "always_ask"}}
+            {"name": name, "enabled": True, "permission_policy": {"type": "always_ask"}}
+            for name in (*expected[0], *expected[1])
         ],
     }
 
