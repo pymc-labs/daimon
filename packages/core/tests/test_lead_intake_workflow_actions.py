@@ -171,6 +171,8 @@ async def _intake(
 def _work(world: World, run_id: UUID) -> Any:
     return SimpleNamespace(
         run=SimpleNamespace(id=run_id, tenant_id=world.tenant_id, workflow_id=world.workflow_id),
+        # No claimed step: these ports are replaced, so no Gmail request is made to hold.
+        step=None,
         node=SimpleNamespace(),
         spec=parse_spec({"schema": "daimon.workflow/v1", "name": "T", "start": "a", "nodes": FLOW}),
     )
@@ -206,7 +208,13 @@ async def test_apply_delivers_what_was_decided(
     handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet, _no_agent)
     await handlers["lead_intake_scan"](_work(world, run_id))
     async with flow.workflow_intake(
-        world.sm, world.settings, fernet, run_id, world.tenant_id, _no_agent
+        world.sm,
+        world.settings,
+        fernet,
+        run_id,
+        world.tenant_id,
+        _no_agent,
+        attempt=(await world.steps(run_id))["a"],
     ) as (
         service,
         _,
@@ -265,7 +273,13 @@ async def test_the_workflows_own_posting_rule_holds_a_delivery_back(
     handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet, _no_agent)
     await handlers["lead_intake_scan"](_work(world, run_id))
     async with flow.workflow_intake(
-        world.sm, world.settings, fernet, run_id, world.tenant_id, _no_agent
+        world.sm,
+        world.settings,
+        fernet,
+        run_id,
+        world.tenant_id,
+        _no_agent,
+        attempt=(await world.steps(run_id))["a"],
     ) as (
         service,
         _,
@@ -309,7 +323,13 @@ async def test_apply_fails_its_step_when_a_provider_did_not_answer(
     handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet, _no_agent)
     await handlers["lead_intake_scan"](_work(world, run_id))
     async with flow.workflow_intake(
-        world.sm, world.settings, fernet, run_id, world.tenant_id, _no_agent
+        world.sm,
+        world.settings,
+        fernet,
+        run_id,
+        world.tenant_id,
+        _no_agent,
+        attempt=(await world.steps(run_id))["a"],
     ) as (service, _):
         await service.decide(_lead_draft(), OWNER)
     real = IntakeService._resume  # pyright: ignore[reportPrivateUsage]
@@ -368,7 +388,13 @@ async def test_a_run_that_leaves_work_undone_ends_failed_and_tells_its_owners_on
         told to fail. m-1 and m-3 are leads; m-2 is not."""
         item = cast(dict[str, Any], work.step.inputs)["item"]
         async with flow.workflow_intake(
-            world.sm, world.settings, fernet, work.run.id, world.tenant_id, _no_agent
+            world.sm,
+            world.settings,
+            fernet,
+            work.run.id,
+            world.tenant_id,
+            _no_agent,
+            attempt=work.step,
         ) as (service, _):
             if "lead" in item:
                 if "research" in fails:
@@ -491,7 +517,13 @@ async def test_apply_pages_past_records_that_wait(
     handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet, _no_agent)
     await handlers["lead_intake_scan"](_work(world, run_id))
     async with flow.workflow_intake(
-        world.sm, world.settings, fernet, run_id, world.tenant_id, _no_agent
+        world.sm,
+        world.settings,
+        fernet,
+        run_id,
+        world.tenant_id,
+        _no_agent,
+        attempt=(await world.steps(run_id))["a"],
     ) as (service, _):
         first = await service.decide(_lead_draft(), OWNER)
         second = await service.decide(_lead_draft().model_copy(update={"message_id": "m-2"}), OWNER)
@@ -560,7 +592,13 @@ async def test_apply_goes_on_from_where_the_last_run_stopped(
     handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet, _no_agent)
     await handlers["lead_intake_scan"](_work(world, run_id))
     async with flow.workflow_intake(
-        world.sm, world.settings, fernet, run_id, world.tenant_id, _no_agent
+        world.sm,
+        world.settings,
+        fernet,
+        run_id,
+        world.tenant_id,
+        _no_agent,
+        attempt=(await world.steps(run_id))["a"],
     ) as (service, _):
         first = await service.decide(_lead_draft(), OWNER)
         await service.decide(_lead_draft().model_copy(update={"message_id": "m-2"}), OWNER)
