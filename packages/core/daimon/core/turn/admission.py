@@ -732,7 +732,7 @@ def is_direct_mention_admission(admission: Admission, *, thread_id: str) -> bool
         and admission.shared_owner is None
         and not admission.shared_channel
         and not (admission.hold and admission.hold.client)
-        and admission.config.thread_binding_kind is None
+        and admission.config.thread_binding_kind in (None, "handoff")
         and (
             admission.backend_revision is None
             or admission.backend_revision.profile == MANAGED_AGENTS.profile_id

@@ -39,6 +39,8 @@ async def _record_sign_in(
     account_id: uuid.UUID,
     agent_id: uuid.UUID,
     requester: str,
+    server_name: str = "docs",
+    server_url: str = _SERVER_URL,
 ) -> None:
     """Drive one OAuth handshake through to a stored grant."""
     request = await requests_store.create_credential_request(
@@ -48,8 +50,8 @@ async def _record_sign_in(
         tenant_id=tenant_id,
         agent_id=agent_id,
         account_id=account_id,
-        target="docs",
-        mcp_server_url=_SERVER_URL,
+        target=server_name,
+        mcp_server_url=server_url,
         requester_platform_user_id=requester,
         channel_id="chan-1",
         expires_at=_NOW + timedelta(minutes=30),
@@ -65,8 +67,8 @@ async def _record_sign_in(
         tenant_id=tenant_id,
         account_id=account_id,
         agent_id=agent_id,
-        server_name="docs",
-        mcp_server_url=_SERVER_URL,
+        server_name=server_name,
+        mcp_server_url=server_url,
         redirect_uri="https://d.example/oauth/mcp/callback",
         code_verifier="verifier",
         expires_at=_NOW + timedelta(minutes=10),

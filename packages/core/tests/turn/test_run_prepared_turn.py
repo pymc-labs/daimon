@@ -4549,6 +4549,9 @@ async def test_prepared_runtime_without_session_reads_refuses_before_the_message
         "shared-owner",
         "setup",
         "handoff",
+        "owner",
+        "web",
+        "helper-binding",
         "no-grant",
     ],
 )
@@ -4619,14 +4622,17 @@ def test_direct_mention_admission_requires_a_personal_human_managed_agents_turn(
             admission = dataclasses.replace(admission, shared_channel=True)
         case "shared-owner":
             admission = dataclasses.replace(admission, shared_owner=uuid.uuid4())
-        case "setup" | "handoff":
+        case "setup" | "handoff" | "owner" | "web" | "helper-binding":
             admission = dataclasses.replace(
-                admission, config=admission.config.model_copy(update={"thread_binding_kind": case})
+                admission,
+                config=admission.config.model_copy(
+                    update={"thread_binding_kind": case.removesuffix("-binding")}
+                ),
             )
         case "no-grant":
             admission = dataclasses.replace(admission, grant=None)
     assert is_direct_mention_admission(admission, thread_id="thread-1") is (
-        case in ("personal", "managed-profile", "non-client-hold")
+        case in ("personal", "managed-profile", "non-client-hold", "handoff")
     )
 
 
