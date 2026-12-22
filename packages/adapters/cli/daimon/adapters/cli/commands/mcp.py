@@ -230,7 +230,7 @@ def mcp_janitor_command(
     console = Console(highlight=False)
 
     async def _with_runtime() -> None:
-        async with build_runtime(settings) as rt:
+        async with build_runtime(settings, role="migrate") as rt:
             await mcp_janitor(rt=rt, console=console, apply=apply)
 
     run_cli(_with_runtime(), console=console)
@@ -287,7 +287,7 @@ def mcp_sweep_credentials_command(
     console = Console(highlight=False)
 
     async def _with_runtime() -> None:
-        async with build_runtime(settings) as rt:
+        async with build_runtime(settings, role="migrate") as rt:
             await mcp_sweep_credentials(rt=rt, console=console, apply=apply)
 
     run_cli(_with_runtime(), console=console)

@@ -1319,7 +1319,7 @@ def test_tenant_commands_explain_the_consequences_before_confirmation(
     settings = _FakeSettings(enrolled=declarations == "enrolled")
 
     @asynccontextmanager
-    async def runtime(_settings):
+    async def runtime(_settings, *, role="app"):
         yield build_cli_runtime(sm, anthropic=stub_anthropic, settings=settings)
 
     async def seed():
@@ -1424,7 +1424,7 @@ def test_reinstall_between_retirement_and_delete_preserves_new_tenant(
     request_id = uuid.UUID("3732b570-4f02-562a-86b0-cf1b31cef65b")
 
     @asynccontextmanager
-    async def runtime(_settings):
+    async def runtime(_settings, *, role="app"):
         yield build_cli_runtime(sm, anthropic=stub_anthropic, settings=settings)
 
     async def seed():
@@ -1656,7 +1656,7 @@ def reviewed_cli(db_clean, db_nullpool_engine, stub_anthropic, monkeypatch):
     settings = _FakeSettings(enrolled=True)
 
     @asynccontextmanager
-    async def runtime(_settings):
+    async def runtime(_settings, *, role="app"):
         yield build_cli_runtime(sm, anthropic=stub_anthropic, settings=settings)
 
     monkeypatch.setattr(tenants_mod, "load_settings", lambda: settings)
@@ -2261,7 +2261,7 @@ def test_final_delete_retry_does_not_repeat_provider_cleanup(
     )
 
     @asynccontextmanager
-    async def runtime(_settings):
+    async def runtime(_settings, *, role="app"):
         yield build_cli_runtime(command_sessions, anthropic=stub_anthropic, settings=settings)
 
     async def seed():
@@ -2366,7 +2366,7 @@ def test_tenant_command_never_retries_an_unknown_commit(
     )
 
     @asynccontextmanager
-    async def runtime(_settings):
+    async def runtime(_settings, *, role="app"):
         yield build_cli_runtime(command_sessions, anthropic=stub_anthropic, settings=settings)
 
     original_begin = store.begin_retirement

@@ -22,6 +22,7 @@ import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
+from daimon.core.db import allow_provider_lock_wait
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import (
     BUILTIN_AGENT_NAME,
@@ -297,6 +298,7 @@ async def rename_seeded_agent(
     if rename is None or dry_run:
         return None if rename is None else rename.outcome
     async with session_factory() as session, session.begin():
+        await allow_provider_lock_wait(session)
         await session.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": lock_key}
         )

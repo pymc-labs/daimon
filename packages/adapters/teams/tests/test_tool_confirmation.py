@@ -1078,5 +1078,5 @@ async def test_runtime_drains_rule_saves_before_disposal(monkeypatch, mode):
     settings.crypto.keys = ()
     monkeypatch.setattr(runtime, "hold_owner_key", lambda *_args: nullcontext())
     await check_rule_shutdown(
-        monkeypatch, runtime, lambda: runtime.build_runtime(settings), mode=mode, engines=1
+        monkeypatch, runtime, lambda: runtime.build_runtime(settings), mode=mode, engines=2
     )

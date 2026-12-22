@@ -17,6 +17,7 @@ from contextlib import asynccontextmanager
 import anyio
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.db import allow_provider_lock_wait
 from daimon.core.defaults.metadata import (
     LEGACY_BUILTIN_AGENT_NAME,
     MA_METADATA_KEY_NAME,
@@ -38,6 +39,7 @@ async def lock_agent_names(
     session: AsyncSession, *, tenant_id: uuid.UUID, names: Sequence[str]
 ) -> None:
     """Hold the tenant's name locks in sorted order until the transaction ends."""
+    await allow_provider_lock_wait(session)
     for name in sorted({normalize_agent_name(name) for name in names}):
         await session.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
@@ -100,6 +102,7 @@ async def member_copies_lock(
     held across both, two copies at once can never both fit under the cap.
     """
     async with sessionmaker() as session, session.begin():
+        await allow_provider_lock_wait(session)
         await session.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
             {"key": f"member_copies:{tenant_id}:{account_id}"},

@@ -33,7 +33,13 @@ def create_poll_app(
 
 def create_watch_executor_app() -> Starlette:
     settings = load_settings()
-    engine = build_engine(str(settings.database.url), pool_size=2, max_overflow=2)
+    engine = build_engine(
+        str(settings.database.url),
+        pool_size=2,
+        max_overflow=2,
+        role="app",
+        apply_role_timeouts=settings.database.apply_role_timeouts,
+    )
     sessions = build_session_factory(
         engine,
         crypto_keys=tuple(key.get_secret_value() for key in settings.crypto.keys),

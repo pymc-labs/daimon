@@ -134,6 +134,8 @@ async def build_runtime(settings: Settings) -> AsyncIterator[WebRuntime]:
         pool_size=settings.database.pool_size,
         max_overflow=settings.database.max_overflow,
         pool_timeout=settings.database.pool_timeout,
+        role="app",
+        apply_role_timeouts=settings.database.apply_role_timeouts,
     )
     sessionmaker = build_session_factory(
         engine, crypto_keys=keys, allow_plaintext=settings.crypto.allow_plaintext
@@ -143,13 +145,23 @@ async def build_runtime(settings: Settings) -> AsyncIterator[WebRuntime]:
         pool_size=web.artifact_db_pool_size,
         max_overflow=0,
         pool_timeout=settings.database.pool_timeout,
+        role="app",
+        apply_role_timeouts=settings.database.apply_role_timeouts,
     )
     page_sessionmaker = build_session_factory(
         page_engine, crypto_keys=keys, allow_plaintext=settings.crypto.allow_plaintext
     )
+    lock_engine = build_engine(
+        str(settings.database.url),
+        pool_size=1,
+        max_overflow=3,
+        pool_timeout=settings.database.pool_timeout,
+        role="advisory_lock",
+        apply_role_timeouts=settings.database.apply_role_timeouts,
+    )
     try:
         async with (
-            hold_web_process_lock(engine),
+            hold_web_process_lock(lock_engine),
             httpx.AsyncClient(timeout=15.0) as http_client,
             AsyncAnthropic(
                 api_key=settings.anthropic.resolved_api_key(),
@@ -206,4 +218,5 @@ async def build_runtime(settings: Settings) -> AsyncIterator[WebRuntime]:
             lambda: shutdown_rule_saves(CLEANUP_BUDGET_S),
             engine.dispose,
             page_engine.dispose,
+            lock_engine.dispose,
         )

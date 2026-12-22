@@ -1894,6 +1894,8 @@ async def run(
             pool_size=settings.database.pool_size,
             max_overflow=settings.database.max_overflow,
             pool_timeout=settings.database.pool_timeout,
+            role="app",
+            apply_role_timeouts=settings.database.apply_role_timeouts,
         )
         if _engine_override is None:
             stack.push_async_callback(engine.dispose)
@@ -1916,7 +1918,17 @@ async def run(
                     outstanding = await erasure_work.pending_ids(session)
                 if not outstanding:
                     raise routine_error
-            lock_conn = await _acquire_advisory_lock(engine, key)
+            lock_engine = _engine_override or build_engine(
+                str(settings.database.url),
+                pool_size=1,
+                max_overflow=3,
+                pool_timeout=settings.database.pool_timeout,
+                role="advisory_lock",
+                apply_role_timeouts=settings.database.apply_role_timeouts,
+            )
+            if lock_engine is not engine:
+                stack.push_async_callback(lock_engine.dispose)
+            lock_conn = await _acquire_advisory_lock(lock_engine, key)
         except Exception as error:
             if error is routine_error or not is_database_io_failure(error):
                 raise
@@ -2239,7 +2251,7 @@ async def run(
                     await _close_github_app_sessions(client, sm, fernet=push_resync_fernet)
                     await _settle_promo_credit(sm)
                     await _drain_github_push_resync(
-                        engine=engine,
+                        engine=lock_engine,
                         sm=sm,
                         client=client,
                         settings=settings,
@@ -2301,7 +2313,7 @@ async def run(
             await _archive_idle_relay_vaults(client, sm)
             await _settle_promo_credit(sm)
             await _drain_github_push_resync(
-                engine=engine,
+                engine=lock_engine,
                 sm=sm,
                 client=client,
                 settings=settings,

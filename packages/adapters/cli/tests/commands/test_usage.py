@@ -77,7 +77,13 @@ def test_usage_command_is_read_only_and_scoped(
         usage,
         "load_settings",
         lambda: SimpleNamespace(
-            database=SimpleNamespace(url="unused", pool_size=5, max_overflow=10, pool_timeout=30.0)
+            database=SimpleNamespace(
+                url="unused",
+                pool_size=5,
+                max_overflow=10,
+                pool_timeout=30.0,
+                apply_role_timeouts=False,
+            )
         ),
     )
     monkeypatch.setattr(usage, "build_engine", lambda url, **kwargs: engine)
@@ -159,7 +165,13 @@ def test_settle_backlog_is_a_dry_run_unless_applied(
         usage,
         "load_settings",
         lambda: SimpleNamespace(
-            database=SimpleNamespace(url="unused", pool_size=5, max_overflow=10, pool_timeout=30.0),
+            database=SimpleNamespace(
+                url="unused",
+                pool_size=5,
+                max_overflow=10,
+                pool_timeout=30.0,
+                apply_role_timeouts=False,
+            ),
             anthropic=SimpleNamespace(
                 api_key=SimpleNamespace(get_secret_value=lambda: "key"),
                 legacy_api_key=None,
@@ -241,7 +253,13 @@ def test_pending_billing_command_exposes_unknown_usage_without_anthropic(monkeyp
         usage,
         "load_settings",
         lambda: SimpleNamespace(
-            database=SimpleNamespace(url="unused", pool_size=5, max_overflow=10, pool_timeout=30.0)
+            database=SimpleNamespace(
+                url="unused",
+                pool_size=5,
+                max_overflow=10,
+                pool_timeout=30.0,
+                apply_role_timeouts=False,
+            )
         ),
     )
     monkeypatch.setattr(usage, "build_engine", lambda url, **kwargs: engine)

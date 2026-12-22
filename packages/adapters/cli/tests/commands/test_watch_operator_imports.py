@@ -39,7 +39,7 @@ async def operator(db_nullpool_engine, db_clean, monkeypatch):
         tenant = await make_tenant(db, platform="discord", workspace_id=GUILD)
 
     @asynccontextmanager
-    async def runtime(_settings):
+    async def runtime(_settings, *, role="app"):
         yield SimpleNamespace(sessionmaker=factory, anthropic=object(), settings=None)
 
     async def agent(*_args, **_kwargs):

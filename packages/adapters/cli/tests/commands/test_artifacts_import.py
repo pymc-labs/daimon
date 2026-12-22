@@ -67,7 +67,7 @@ async def operator(db_nullpool_engine, db_clean, monkeypatch):
     )
 
     @asynccontextmanager
-    async def runtime(_settings):
+    async def runtime(_settings, *, role="app"):
         yield SimpleNamespace(sessionmaker=factory, anthropic=object(), settings=settings)
 
     async def agent(*_args, **_kwargs):

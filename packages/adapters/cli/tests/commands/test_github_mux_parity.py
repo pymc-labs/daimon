@@ -145,7 +145,7 @@ def install_host(
     def console_factory(**kwargs: object) -> Console:
         return Console(file=output, color_system=None)
 
-    def engine_factory(url: object) -> Engine:
+    def engine_factory(url: object, **kwargs: object) -> Engine:
         return engine
 
     def session_factory(db_engine: object) -> Sessionmaker:
@@ -161,7 +161,7 @@ def install_host(
         command,
         "load_settings",
         lambda: SimpleNamespace(
-            database=SimpleNamespace(url="postgresql://offline-test"),
+            database=SimpleNamespace(url="postgresql://offline-test", apply_role_timeouts=False),
             crypto=SimpleNamespace(keys=[SecretStr("offline-test")]),
             anthropic=SimpleNamespace(
                 api_key=SecretStr("offline-test"),

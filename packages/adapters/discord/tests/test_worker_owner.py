@@ -3,7 +3,6 @@
 import asyncio
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
-from functools import partial
 from pathlib import Path
 from secrets import randbits
 from types import SimpleNamespace
@@ -15,6 +14,7 @@ import pytest
 from asyncpg import CannotConnectNowError  # pyright: ignore[reportMissingTypeStubs]
 from daimon.adapters.discord import runtime as runtime_module
 from daimon.adapters.discord.runtime import hold_worker_owner
+from daimon.core import db
 from daimon.core.config import McpSettings, Settings
 from daimon.core.stores.discord_message_admissions import claim_message
 from daimon.core.stores.thread_sessions import (
@@ -41,6 +41,43 @@ async def owner_key(db_clean: None, db_engine: AsyncEngine, db_schema: str) -> A
     """Advisory locks are database-wide, even with separate xdist schemas."""
     yield randbits(30)
     await wipe_schema(db_engine, db_schema)
+
+
+async def test_owner_role_survives_short_idle_timeout(
+    db_nullpool_engine: AsyncEngine, owner_key: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        db._ROLE_TIMEOUTS["advisory_lock"], "idle_in_transaction_session_timeout", "20"
+    )
+    owner_engine = db.build_engine(
+        db_nullpool_engine.url.render_as_string(hide_password=False),
+        role="advisory_lock",
+        apply_role_timeouts=True,
+    )
+    # The worker heartbeat table belongs to this test's schema.
+    from sqlalchemy import event
+
+    async with db_nullpool_engine.connect() as control:
+        schema = await control.scalar(text("SELECT current_schema()"))
+        assert schema is not None
+
+    @event.listens_for(owner_engine.sync_engine, "connect")
+    def set_schema(connection, _record):
+        connection.run_async(
+            lambda driver: driver.execute(
+                "SELECT set_config('search_path', $1, false)", f"{schema},public"
+            )
+        )
+
+    lost = asyncio.Event()
+    try:
+        async with hold_worker_owner(owner_engine, owner_key=owner_key, ownership_lost=lost):
+            async with db_nullpool_engine.connect() as control:
+                await control.execute(text("SELECT pg_sleep(0.06)"))
+            await _assert_owner_lock(db_nullpool_engine, owner_key)
+            assert not lost.is_set()
+    finally:
+        await owner_engine.dispose()
 
 
 async def test_transient_owner_connection_loss_does_not_cancel_worker(
@@ -316,9 +353,12 @@ def worker_settings(
     db_schema: str,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    monkeypatch.setattr(
-        runtime_module, "build_engine", partial(build_test_engine, schema=db_schema)
-    )
+    def engine_factory(url, *, role, apply_role_timeouts, **pool_options):
+        assert role in ("app", "advisory_lock")
+        assert not apply_role_timeouts
+        return build_test_engine(url, schema=db_schema, **pool_options)
+
+    monkeypatch.setattr(runtime_module, "build_engine", engine_factory)
     return Settings.model_validate(
         {
             "database": {

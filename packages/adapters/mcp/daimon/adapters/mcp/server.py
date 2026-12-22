@@ -373,6 +373,8 @@ def create_mcp_app(
             pool_size=effective_settings.database.pool_size,
             max_overflow=effective_settings.database.max_overflow,
             pool_timeout=effective_settings.database.pool_timeout,
+            role="app",
+            apply_role_timeouts=effective_settings.database.apply_role_timeouts,
         )
         effective_sessionmaker = build_session_factory(
             engine,

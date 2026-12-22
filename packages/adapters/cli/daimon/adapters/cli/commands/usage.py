@@ -48,6 +48,8 @@ def usage_turns_command(
             pool_size=settings.database.pool_size,
             max_overflow=settings.database.max_overflow,
             pool_timeout=settings.database.pool_timeout,
+            role="app",
+            apply_role_timeouts=settings.database.apply_role_timeouts,
         )
         try:
             sm = build_session_factory(engine)
@@ -147,6 +149,8 @@ def usage_settle_backlog_command(
             pool_size=settings.database.pool_size,
             max_overflow=settings.database.max_overflow,
             pool_timeout=settings.database.pool_timeout,
+            role="migrate",
+            apply_role_timeouts=settings.database.apply_role_timeouts,
         )
         try:
             async with (
@@ -210,6 +214,8 @@ def usage_pending_command(
             pool_size=settings.database.pool_size,
             max_overflow=settings.database.max_overflow,
             pool_timeout=settings.database.pool_timeout,
+            role="app",
+            apply_role_timeouts=settings.database.apply_role_timeouts,
         )
         try:
             async with build_session_factory(engine)() as session:

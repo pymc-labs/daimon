@@ -30,6 +30,7 @@ from daimon.adapters.scheduler.main import (
     _SchedulerLock,
     _SchedulerLockLost,
 )
+from daimon.core import db
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
@@ -69,6 +70,26 @@ async def test_acquire_returns_connection_when_uncontended() -> None:
         finally:
             await conn.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": key})
             await conn.close()
+    finally:
+        await engine.dispose()
+
+
+async def test_advisory_role_survives_short_idle_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(
+        db._ROLE_TIMEOUTS["advisory_lock"], "idle_in_transaction_session_timeout", "20"
+    )
+    engine = db.build_engine(_test_dsn(), role="advisory_lock", apply_role_timeouts=True)
+    try:
+        key = _unique_key()
+        holder = await _acquire_advisory_lock(engine, key)
+        assert holder is not None
+        async with aclosing(holder), engine.connect() as control:
+            # Leave SQLAlchemy's implicit transaction open. The PostgreSQL
+            # connection itself should remain outside of a transaction.
+            assert await holder.scalar(text("SHOW idle_in_transaction_session_timeout")) == "20ms"
+            await control.execute(text("SELECT pg_sleep(0.06)"))
+            assert await _holds_scheduler_lock(holder, key)
+            assert await holder.scalar(text("SELECT pg_advisory_unlock(:key)"), {"key": key})
     finally:
         await engine.dispose()
 

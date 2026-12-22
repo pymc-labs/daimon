@@ -89,7 +89,7 @@ def _cli(work: Work) -> None:
     settings = load_settings()
 
     async def run() -> None:
-        async with build_runtime(settings) as rt:
+        async with build_runtime(settings, role="migrate") as rt:
             console = Console(highlight=False)
 
             def say(line: str) -> None:

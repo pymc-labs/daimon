@@ -31,7 +31,13 @@ def parse(argv: list[str]) -> argparse.Namespace:
 
 def owner_link_engine(settings: Settings) -> AsyncEngine:
     """A small pool for the one-off command, still the four connections session fences need."""
-    return build_engine(str(settings.database.url), pool_size=1, max_overflow=3)
+    return build_engine(
+        str(settings.database.url),
+        pool_size=1,
+        max_overflow=3,
+        role="app",
+        apply_role_timeouts=settings.database.apply_role_timeouts,
+    )
 
 
 async def make_owner_link(

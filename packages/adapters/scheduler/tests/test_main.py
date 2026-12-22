@@ -5799,6 +5799,24 @@ def receiver_startup(db_clean, db_nullpool_engine, monkeypatch):
     return configure
 
 
+async def test_once_uses_the_advisory_engine_for_push_resync(receiver_startup, monkeypatch):
+    startup = receiver_startup()
+    app_engine = startup.engine
+    lock_engine = app_engine.execution_options()
+
+    def engine_for_role(_url, *, role, **_kwargs):
+        return {"app": app_engine, "advisory_lock": lock_engine}[role]
+
+    async def resync(*, engine, **_kwargs):
+        assert engine is lock_engine
+
+    drain = unittest.mock.AsyncMock(side_effect=resync)
+    monkeypatch.setattr(scheduler_main, "build_engine", engine_for_role)
+    monkeypatch.setattr(scheduler_main, "_drain_github_push_resync", drain)
+    assert await startup.run("--once", engine=None) == 0
+    drain.assert_awaited_once()
+
+
 async def _receiver_test_provider(settings: Settings) -> AsyncAnthropic:
     return AsyncAnthropic(
         api_key=settings.anthropic.resolved_api_key(),

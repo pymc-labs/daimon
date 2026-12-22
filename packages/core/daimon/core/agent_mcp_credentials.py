@@ -45,6 +45,7 @@ import structlog
 from anthropic import AsyncAnthropic
 from cryptography.fernet import MultiFernet
 from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.db import allow_provider_lock_wait
 from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.mcp_attach import McpServerReplaceRefusedError
 from daimon.core.mcp_personal_servers import hidden_mcp_server_names
@@ -105,6 +106,7 @@ async def _lock_agent_credentials(
     session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID
 ) -> None:
     """Serialize every agent-scoped token write for one agent, until commit."""
+    await allow_provider_lock_wait(session)
     await session.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
         {"key": f"agent_mcp_credentials:{tenant_id}:{agent_id}"},

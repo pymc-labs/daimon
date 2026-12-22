@@ -73,6 +73,14 @@ class DatabaseSettings(BaseModel):
             "development data. Unset in production."
         ),
     )
+    apply_role_timeouts: bool = Field(
+        default=False,
+        description=(
+            "Enable PostgreSQL keepalives to drop dead connections, a 15-minute idle "
+            "transaction limit to release abandoned locks, and a 60-second app statement "
+            "limit to stop stalled SQL and lock waits."
+        ),
+    )
     pool_size: int = Field(
         default=5,
         ge=1,
@@ -4435,6 +4443,27 @@ class ArtifactPagesEnvSettings(BaseSettings):
         extra="ignore",
         hide_input_in_errors=True,
     )
+
+
+class _DatabaseRoleSettings(BaseModel):
+    apply_role_timeouts: bool = False
+
+
+class _DatabaseRoleSettingsSource(BaseSettings):
+    """Database timeout toggle for entry points without full app settings."""
+
+    database: _DatabaseRoleSettings = Field(default_factory=_DatabaseRoleSettings)
+    model_config = SettingsConfigDict(
+        env_prefix="DAIMON_",
+        env_nested_delimiter="__",
+        env_file=".env",
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
+
+
+def load_database_role_timeouts() -> bool:
+    return _DatabaseRoleSettingsSource().database.apply_role_timeouts
 
 
 class _CryptoSettingsSource(BaseSettings):

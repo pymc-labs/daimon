@@ -720,6 +720,8 @@ _LEGACY = "legacy variable the deployment tier reads in place of DAIMON_FEATURES
 _ROLLOUT = "staged rollout of one behaviour, removed once it is the only behaviour"
 _SHAPE = "describes a configured object, not something a place turns on or off"
 _CONFIG_SWITCHES: dict[str, str] = {
+    "DatabaseSettings.apply_role_timeouts": _OPS,
+    "_DatabaseRoleSettings.apply_role_timeouts": _OPS,  # same switch for standalone entry points
     "McpSettings.allow_legacy_tokens": _OPS,
     "McpSettings.require_routine_destination": _LEGACY,
     "McpOAuthClientSettings.send_resource": _OPS,
