@@ -398,11 +398,12 @@ async def get_by_public_id(session: AsyncSession, public_id: str) -> ArtifactRow
 
 
 async def get_by_slug(
-    session: AsyncSession, *, tenant_id: uuid.UUID, slug: str
+    session: AsyncSession, *, tenant_id: uuid.UUID, slug: str, for_update: bool = False
 ) -> ArtifactRow | None:
-    orm = await session.scalar(
-        select(Artifact).where(Artifact.tenant_id == tenant_id, Artifact.slug == slug)
-    )
+    query = select(Artifact).where(Artifact.tenant_id == tenant_id, Artifact.slug == slug)
+    if for_update:
+        query = query.with_for_update().execution_options(populate_existing=True)
+    orm = await session.scalar(query)
     return None if orm is None else _row(session, orm)
 
 
@@ -548,8 +549,12 @@ async def set_lock(
 
 
 async def _delete_rows(session: AsyncSession, ids: list[uuid.UUID], *, now: datetime) -> int:
-    """Delete pages with their page-event watches; a watch's queued turns go first."""
-    rows = list(await session.scalars(select(Artifact).where(Artifact.id.in_(ids))))
+    """Lock pages in ID order, then delete their watches and queued turns."""
+    rows = list(
+        await session.scalars(
+            select(Artifact).where(Artifact.id.in_(ids)).order_by(Artifact.id).with_for_update()
+        )
+    )
     for orm in rows:
         for watch in await watches.page_watches(session, tenant_id=orm.tenant_id, page_id=orm.id):
             await watches.delete_watch(session, watch.id, now=now)

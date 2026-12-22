@@ -55,6 +55,7 @@ from daimon.core.stores.file_uploads import store_upload_content
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.stores.workspace_members import upsert_member
+from daimon.testing.db import build_test_engine, isolated_test_schema
 from daimon.testing.factories import (
     make_account,
     make_platform_principal,
@@ -67,7 +68,8 @@ from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
 from pydantic import SecretStr
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
+from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 from .harness import auth_identity, discord_turn_origin
 
@@ -654,6 +656,141 @@ async def test_sources_are_checked_before_the_write_and_fail_when_the_readers_ch
     async with world.factory() as db:
         page = await store.get_by_slug(db, tenant_id=world.tenant.id, slug="votes")
     assert page is not None and page.data_revision == 0, "nothing was written"
+
+
+@pytest.mark.parametrize("operation", ["write_doc", "write_docs", "delete_doc"])
+async def test_source_reader_validation_waits_for_the_page_row(
+    world: World, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    await put_page(world, access="people")
+    await _lock(world)
+    added = await _member(world)
+    bind = world.factory.kw["bind"]
+    assert isinstance(bind, AsyncConnection)
+    sessions = async_sessionmaker(bind.engine, expire_on_commit=False)
+    monkeypatch.setattr(world.runtime, "session_factory", sessions)
+
+    async def unauthorized_mutation(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("the document store was called before reader validation finished")
+
+    monkeypatch.setattr(store, operation, unauthorized_mutation)
+
+    async def member_can_read(_account: uuid.UUID, _channel: str) -> bool:
+        return True
+
+    monkeypatch.setattr(artifact_tools, "member_reads", lambda *_: member_can_read)
+
+    async def write() -> None:
+        args = (
+            {"writes": [BatchWrite(collection="v", doc_id="a", data={})]}
+            if operation == "write_docs"
+            else {
+                "collection": "v",
+                "doc_id": "a",
+                "data": None if operation == "delete_doc" else {},
+            }
+        )
+        with pytest.raises(ToolError, match="readers changed"):
+            await write_impl(world.runtime, _chat(world), slug="votes", sources=["4241"], **args)
+
+    async with (
+        turn(world, dm=True),
+        asyncio.timeout(4),
+        asyncio.TaskGroup() as tasks,
+        sessions.begin() as editor,
+    ):
+        page = await store.get_by_slug(editor, tenant_id=world.tenant.id, slug="votes")
+        assert page is not None and page.lock is not None
+        new_reader = LockReader(
+            email="added@example.com", google_sub="added", discord_id="456", account_id=added
+        )
+        updated_lock = page.lock.model_copy(update={"readers": (*page.lock.readers, new_reader)})
+        await store.set_lock(editor, page, updated_lock, now=datetime.now(UTC))
+        editor_pid = await editor.scalar(text("SELECT pg_backend_pid()"))
+
+        request = tasks.create_task(write())
+        async with sessions() as observer:
+            while not request.done() and not await observer.scalar(
+                text(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted "
+                    "AND :editor = ANY(pg_blocking_pids(pid)))"
+                ),
+                {"editor": editor_pid},
+            ):
+                await asyncio.sleep(0)
+        assert not request.done()
+
+    async with sessions() as db:
+        page = await store.get_by_slug(db, tenant_id=world.tenant.id, slug="votes")
+        assert page is not None and page.data_revision == 0
+
+
+async def test_two_locked_page_edits_finish_with_two_connections(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await put_page(world, access="people")
+    await _lock(world)
+    bind = world.factory.kw["bind"]
+    assert isinstance(bind, AsyncConnection)
+    schema = isolated_test_schema(bind.engine)
+    assert schema is not None
+
+    class TwoConnections(AsyncAdaptedQueuePool):
+        def _do_get(self):
+            assert self.checkedout() < self.size(), (
+                "a page edit tried to check out a third connection"
+            )
+            return super()._do_get()
+
+    engine = build_test_engine(
+        bind.engine.url.render_as_string(hide_password=False),
+        schema,
+        poolclass=TwoConnections,
+        pool_size=2,
+        max_overflow=0,
+    )
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(world.runtime, "session_factory", sessions)
+    locked = asyncio.Event()
+    release = asyncio.Event()
+    holder_pid: int | None = None
+    check_role = artifact_tools._lock_role
+
+    async def pause_first(runtime, db, auth, artifact, lock):
+        nonlocal holder_pid
+        if not locked.is_set():
+            holder_pid = await db.scalar(text("SELECT pg_backend_pid()"))
+            locked.set()
+            await release.wait()
+        return await check_role(runtime, db, auth, artifact, lock)
+
+    monkeypatch.setattr(artifact_tools, "_lock_role", pause_first)
+
+    async def write(doc_id: str) -> Written:
+        return await write_impl(
+            world.runtime, _chat(world), slug="votes", collection="v", doc_id=doc_id, data={}
+        )
+
+    try:
+        async with turn(world, dm=True), asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(write("a"))
+            await locked.wait()
+            assert holder_pid is not None
+            second = tasks.create_task(write("b"))
+            async with world.factory() as observer:
+                while not second.done() and not await observer.scalar(
+                    text(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted "
+                        "AND :holder = ANY(pg_blocking_pids(pid)))"
+                    ),
+                    {"holder": holder_pid},
+                ):
+                    await asyncio.sleep(0)
+            assert not second.done()
+            release.set()
+        assert (first.result().revision, second.result().revision) == (1, 2)
+    finally:
+        await engine.dispose()
 
 
 async def test_a_note_is_written_for_the_callers_own_account_only(world: World) -> None:
