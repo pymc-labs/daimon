@@ -129,13 +129,8 @@ Personal access is pending endpoint activation and requires current workspace
 membership and access through a Space that attaches the receiver.
 
 Doors are hidden from ordinary listings and the public settings dump. Keep the original
-configuration for backups. With a signing key, a door's relay address accepts one request:
-a POST from a session Daimon gave that door. There, a missing or refused credential gets 401
-and a malformed message 400. It answers GET and DELETE with 405 and every request to another
-address under it with an empty 503. Without a signing key, every request gets an empty 503.
-A session's access to a door lasts one hour and is not renewed yet.
-
-For duplicate JSON members, only the last value is validated.
+configuration for backups. With a signing key, a door's address accepts only POST requests
+from sessions Daimon gave that door, for one hour each. Without one, it returns an empty 503.
 
 <p>Registering a door does not yet prevent another connection, including one under a different name, from sending its address an operator bearer, a signed identity, a personal, session, agent or watch token, a pasted token, OAuth codes, verifiers, refresh tokens or client secrets, requester and conversation details, wake links, message text, prompts, tool arguments or workflow and poll data.</p>
 <p>Do not register a door on a real deployment until outbound information protection and the private registration comparison have both passed.</p>
