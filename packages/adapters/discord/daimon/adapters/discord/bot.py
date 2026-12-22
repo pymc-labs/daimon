@@ -165,7 +165,7 @@ from daimon.core.defaults.provisioning import provision_tenant, reconcile_tenant
 from daimon.core.defaults.report import compose_failure_reason
 from daimon.core.direct_messages import sealed_among
 from daimon.core.discord_card import card_message_body
-from daimon.core.discord_rest import reader_from_settings
+from daimon.core.discord_rest import classify_discord_member_404, reader_from_settings
 from daimon.core.errors import DaimonError, TurnError, UserFacingError
 from daimon.core.evals.eval_tenant import is_eval_tenant
 from daimon.core.features.snapshot import FeaturePlace, may_turn_on, place_feature
@@ -788,9 +788,12 @@ async def requester_membership(guild: discord.Guild, external_user_id: str) -> M
     """Preserve the distinction between an ordinary member and no live evidence."""
     try:
         member = await guild.fetch_member(int(external_user_id))
-    except discord.NotFound:
-        return Membership(is_member=False)
     except (discord.HTTPException, ValueError) as exc:
+        if (
+            isinstance(exc, discord.NotFound)
+            and classify_discord_member_404(exc.status, {"code": exc.code}) == "not_member"
+        ):
+            return Membership(is_member=False)
         log.warning("continuation.requester_role_lookup_failed", exc_info=exc)
         return Membership()
     if str(member.id) != external_user_id:
@@ -4506,6 +4509,11 @@ class DaimonBot(commands.Bot):
         allowed = channel.permissions_for(member)
         return allowed.view_channel and allowed.read_message_history
 
+    async def _human_member_present(self, guild_id: int, user_id: int) -> bool:
+        guild = self.get_guild(guild_id) or await self.fetch_guild(guild_id)
+        member = await guild.fetch_member(user_id)
+        return not member.bot
+
     async def open_member_dm(self, guild_id: int, user_id: int) -> discord.abc.Messageable:
         """A DM with a human member of `guild_id` (routine delivery fallback).
 
@@ -4704,20 +4712,12 @@ class DaimonBot(commands.Bot):
                 raise DeliveryRetry from None
             return reply.text
 
-        async def member_present(guild_id: int, user_id: int) -> bool:
-            try:
-                guild = self.get_guild(guild_id) or await self.fetch_guild(guild_id)
-                member = await guild.fetch_member(user_id)
-            except (discord.NotFound, discord.Forbidden):
-                return False
-            return not member.bot
-
         await deliver_dm_timer(
             self.runtime.sessionmaker,
             row,
             run_turn=run_turn,
             open_dm=self.open_member_dm,
-            member_present=member_present,
+            member_present=self._human_member_present,
             dm_policy=lambda tenant_id: env_dm_policy(
                 self.runtime.settings.direct_message_policies, tenant_id
             ),
@@ -4817,20 +4817,12 @@ class DaimonBot(commands.Bot):
                     raise AdmissionDenied(reason="invoker_not_allowed") from None
                 return reply.text
 
-            async def member_present(guild_id: int, user_id: int) -> bool:
-                try:
-                    guild = self.get_guild(guild_id) or await self.fetch_guild(guild_id)
-                    member = await guild.fetch_member(user_id)
-                except (discord.NotFound, discord.Forbidden):
-                    return False
-                return not member.bot
-
             await deliver_dm_report(
                 self.runtime.sessionmaker,
                 row,
                 run_turn=run_turn,
                 open_dm=self.open_member_dm,
-                member_present=member_present,
+                member_present=self._human_member_present,
                 dm_policy=lambda tenant_id: env_dm_policy(
                     self.runtime.settings.direct_message_policies, tenant_id
                 ),

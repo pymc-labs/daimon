@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import pytest
 from daimon.adapters.mcp.tools import secret_shares as tool
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools.setup_target import HELPER_REFUSAL
 from daimon.core import secret_share_flow as flow
 from daimon.core.stores import secret_shares as store
@@ -65,6 +66,7 @@ def wired(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(store, "set_share_card", AsyncMock())
     return {
         "create": create,
+        "guild": guild,
         "members": members,
         "origin": origin,
         "admin": admin,
@@ -151,6 +153,14 @@ async def test_a_held_card_checks_the_askers_dm_policy_too(
     monkeypatch.setattr(flow, "sharing_refusal", refuse)
     with pytest.raises(ToolError, match="no dms"):
         await _call("2")
+    wired["create"].assert_not_awaited()
+
+
+@pytest.mark.parametrize("payload", [{"code": 10004}, {"code": 10013}, "<html>gone</html>"])
+async def test_a_key_is_not_shared_when_membership_cannot_be_checked(wired, payload):
+    wired["guild"].fetch_member.side_effect = discord.NotFound(MagicMock(status=404), payload)
+    with pytest.raises(ToolFailedForNow, match="Try again"):
+        await _call(None)
     wired["create"].assert_not_awaited()
 
 

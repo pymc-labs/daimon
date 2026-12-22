@@ -345,6 +345,35 @@ async def test_apply_fails_its_step_when_a_provider_did_not_answer(
     assert failed.value.transient, "the step is retried; the mail waits"
 
 
+async def test_workflow_intake_retries_when_membership_is_unverified(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ports = Ports()
+    world, store, run_id, fernet = await _setup(db_session, monkeypatch, ports)
+    handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet, _no_agent)
+    await handlers["lead_intake_scan"](_work(world, run_id))
+    async with flow.workflow_intake(
+        world.sm,
+        world.settings,
+        fernet,
+        run_id,
+        world.tenant_id,
+        _no_agent,
+        attempt=(await world.steps(run_id))["a"],
+    ) as (service, _):
+        pending = await service.decide(_lead_draft(), OWNER)
+
+    async def unavailable(*_args, **_kwargs):
+        return Membership()
+
+    monkeypatch.setattr(Members, "resolve", unavailable)
+    with pytest.raises(ToolFailed, match="Could not check") as failed:
+        await handlers["lead_intake_apply"](_work(world, run_id))
+    assert failed.value.transient
+    assert (await store.get(pending.id)).status == "pending"
+    assert ports.writes == []
+
+
 class _InProcess:
     """Daimon's own actions, run in this process as the scheduler's client runs them."""
 

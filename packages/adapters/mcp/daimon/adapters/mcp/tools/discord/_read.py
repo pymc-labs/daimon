@@ -18,6 +18,7 @@ import discord
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import OPEN_READ_POLICY, ChannelReadPolicy
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools.discord._client import (
     _fetch_known_channels,  # pyright: ignore[reportPrivateUsage]
     _require_bot_token,  # pyright: ignore[reportPrivateUsage]
@@ -446,7 +447,7 @@ async def _list_threads_impl(  # pyright: ignore[reportUnusedFunction]
 
     Merges active threads (filtered by parent_id) with archived public threads.
     Private threads (type 12) are included only if the caller passes the
-    membership rule; silently omitted otherwise.
+    membership rule. If Discord cannot verify membership, ask the caller to retry.
     """
     _require_discord_identity(auth)
     guild_id = _require_guild_id(auth)
@@ -479,6 +480,8 @@ async def _list_threads_impl(  # pyright: ignore[reportUnusedFunction]
             if t.type is discord.ChannelType.private_thread:
                 try:
                     await _check_thread_view(c, t, member, _require_discord_identity(auth))
+                except ToolFailedForNow:
+                    raise
                 except ToolError:
                     continue  # silently omit (no existence leak)
             # A thread sealed on its own keeps even its name from outside turns.
@@ -529,6 +532,8 @@ async def _list_visible_threads_impl(  # pyright: ignore[reportUnusedFunction]
             if t.type is discord.ChannelType.private_thread:
                 try:
                     await _check_thread_view(c, t, member, _require_discord_identity(auth))
+                except ToolFailedForNow:
+                    raise
                 except ToolError:
                     continue  # silently omit (no existence leak)
             history = _history_allowed(parent, member)

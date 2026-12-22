@@ -425,6 +425,26 @@ async def test_owner_losing_thread_rights_pauses_the_watch(parent_rest, lost):
     assert len(parent_rest.paused) == 1
 
 
+@pytest.mark.parametrize(
+    ("payload", "outcome"),
+    [
+        ({"code": 10007}, AdmissionDenied),
+        ({"code": 10004}, discord.NotFound),
+        ({"code": 10013}, discord.NotFound),
+        ("<html>not found</html>", discord.NotFound),
+    ],
+)
+async def test_watch_pauses_only_for_confirmed_missing_member(parent_rest, payload, outcome):
+    parent_rest.rest.member_error = discord.NotFound(
+        MagicMock(status=404, reason="Not Found"), payload
+    )
+    with pytest.raises(outcome):
+        await require_watch_parent_access(
+            _Sessions(), _row(_watch("new_thread")), parent_rest.client
+        )
+    assert bool(parent_rest.paused) is (outcome is AdmissionDenied)
+
+
 async def test_channel_rules_blocking_output_pause_the_watch(parent_rest, monkeypatch):
     monkeypatch.setattr(
         watch_access, "protection_state", AsyncMock(return_value=SimpleNamespace(may_post=False))

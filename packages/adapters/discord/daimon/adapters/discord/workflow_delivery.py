@@ -39,6 +39,7 @@ from daimon.adapters.discord.routine_delivery import (
 from daimon.adapters.discord.workflow_asks import ask_view
 from daimon.core.config import Settings
 from daimon.core.delivery import (
+    CREATOR_ACCESS_UNAVAILABLE,
     DeliveryOutcome,
     NothingPosted,
     WorkflowPoster,
@@ -227,7 +228,10 @@ def make_discord_workflow_poster(
         if str(placed[2]) != tenant.external_id:
             return _unplaceable("other_server", channel)
         parent, category, _guild, permissions = placed
-        if not await creator_may_post(channel, permissions, int(post.speaker)):
+        may_post = await creator_may_post(channel, permissions, int(post.speaker))
+        if may_post is None:
+            return CREATOR_ACCESS_UNAVAILABLE
+        if not may_post:
             return "creator_cannot_post"
         lacking = bot_lacks(
             permissions,

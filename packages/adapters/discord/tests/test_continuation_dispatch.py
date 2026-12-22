@@ -747,3 +747,75 @@ async def test_skip_copy_is_posted_only_where_the_agent_may_post(
         thread.send.assert_awaited_once()
     else:
         thread.send.assert_not_called()
+
+
+@pytest.mark.parametrize("lookup", ["before_notice", "at_send"])
+async def test_unavailable_watch_notice_settles_and_reaches_the_next_row(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch, lookup
+) -> None:
+    from daimon.adapters.discord import continuation_dispatch
+    from daimon.core.continuity import dispatch as core_dispatch
+    from daimon.core.turn.output import authorize_output
+
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+    now = datetime.now(UTC)
+    tenant_id, account_id, thread_id, watch_key = await _seed_pending_row(
+        db_session_factory,
+        requested_work="Report",
+        reason="watch_fired",
+        available_at=now - timedelta(minutes=2),
+    )
+    next_key = uuid.uuid4()
+    async with db_session_factory.begin() as session:
+        await record_continuation(
+            session,
+            tenant_id=tenant_id,
+            platform="discord",
+            parent_channel_id="parent-1",
+            thread_id=thread_id,
+            requester_account_id=account_id,
+            requester_external_user_id="555",
+            target_ma_agent_id="ag_target",
+            target_name="target-agent",
+            reason="timer",
+            idempotency_key=next_key,
+            requested_work="Next",
+            available_at=now - timedelta(minutes=1),
+        )
+
+    async def decide(*args, request, **kwargs):
+        if request.idempotency_key == watch_key:
+            return ContinuationDecision(action="skip_target_changed", message="Agent changed.")
+        return ContinuationDecision(action="dispatch", seed_user_message="Next")
+
+    error = discord.NotFound(MagicMock(status=404, reason="Not Found"), {"code": 10004})
+    lookup_access = AsyncMock(side_effect=error if lookup == "before_notice" else [None, error])
+    posted = AsyncMock()
+
+    async def send(**kwargs):
+        await authorize_output()
+        await posted(**kwargs)
+
+    monkeypatch.setattr(core_dispatch, "decide_continuation", decide)
+    monkeypatch.setattr(continuation_dispatch, "require_watch_thread_access", lookup_access)
+    monkeypatch.setattr(
+        continuation_dispatch, "DiscordPostTransport", lambda *_a, **_kw: SimpleNamespace(send=send)
+    )
+    run_follow_up = AsyncMock()
+    await dispatch_pending_continuations(
+        db_session_factory,
+        build_stub_anthropic(_reachable_agent_handler(tenant_id, ma_agent_id="ag_target")),
+        tenant_id=tenant_id,
+        thread=_make_thread(),
+        run_follow_up=run_follow_up,
+        may_post=_may_post_open,
+        client=MagicMock(spec=discord.Client),
+    )
+    posted.assert_not_awaited()
+    run_follow_up.assert_awaited_once()
+    assert run_follow_up.await_args.args[0].idempotency_key == next_key
+    async with db_session_factory() as session:
+        skipped = await get_continuation(session, idempotency_key=watch_key)
+        delivered = await get_continuation(session, idempotency_key=next_key)
+    assert skipped is not None and skipped.status == "skipped"
+    assert delivered is not None and delivered.status == "delivered"

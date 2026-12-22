@@ -28,6 +28,7 @@ from datetime import UTC, datetime
 import structlog
 from daimon.adapters.discord.watch_access import require_watch_parent_access
 from daimon.core.config import DirectMessagePolicy
+from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.dm_access import roles_by_membership, sender_admission
 from daimon.core.membership import MembershipResolver
 from daimon.core.message_split import split_fenced
@@ -131,7 +132,15 @@ async def deliver_dm_report(
 
     async def still_open() -> int:
         guild = await guild_id()
-        if not await member_present(guild, int(owner)):
+        try:
+            present = await member_present(guild, int(owner))
+        except discord.NotFound as exc:
+            if classify_discord_member_404(exc.status, {"code": exc.code}) != "not_member":
+                raise
+            present = False
+        except discord.Forbidden:
+            present = False
+        if not present:
             raise AdmissionDenied(reason="invoker_not_allowed")
         async with sessionmaker() as db:
             if await watch_seed(db, row, now=datetime.now(UTC)) is None:

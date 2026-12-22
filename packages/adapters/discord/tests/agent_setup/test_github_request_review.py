@@ -144,7 +144,7 @@ async def test_review_defers_before_fetch_member(monkeypatch: pytest.MonkeyPatch
 
     async def fetch_member(_id: int) -> object:
         assert deferred
-        raise module.discord.NotFound(MagicMock(), "missing")
+        raise module.discord.NotFound(MagicMock(status=404, reason="Not Found"), {"code": 10007})
 
     interaction.response.defer = AsyncMock(side_effect=defer)
     interaction.edit_original_response = AsyncMock()

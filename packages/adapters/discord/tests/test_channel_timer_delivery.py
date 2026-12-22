@@ -46,8 +46,8 @@ def _http_error(status: int = 503) -> discord.HTTPException:
     return discord.HTTPException(MagicMock(status=status, reason="x"), "boom")
 
 
-def _denied(kind: type[discord.HTTPException] = discord.NotFound) -> discord.HTTPException:
-    return kind(MagicMock(status=404, reason="gone"), "gone")
+def _not_found(code: int) -> discord.NotFound:
+    return discord.NotFound(MagicMock(status=404, reason="gone"), {"code": code})
 
 
 async def _seed(
@@ -181,11 +181,11 @@ async def test_a_lost_channel_stops_the_timer_without_a_message(
     if case == "bot_cannot_send":
         rest.bot_perms = discord.Permissions(view_channel=True)
     if case == "owner_left":
-        rest.member_error = _denied()
+        rest.member_error = _not_found(10007)
     if case == "owner_is_a_bot":
         rest.owner_is_bot = True
     if case == "channel_gone":
-        rest.channel_error = _denied(discord.Forbidden)
+        rest.channel_error = _not_found(10003)
     if case == "channel_is_a_voice_room":
         rest.channel_type = 2
     if case == "channel_closed_by_rules":
@@ -214,6 +214,18 @@ async def test_a_transient_discord_error_is_not_a_lost_channel(
         await require_channel_timer_access(db_session_factory, row, client)
 
     assert not isinstance(caught.value, discord.Forbidden | discord.NotFound)
+
+
+async def test_an_uncoded_member_404_retries_the_channel_timer(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    row = await _access_row(db_session_factory)
+    client = discord.Client(intents=discord.Intents.none())
+    rest = Rest(client)
+    rest.member_error = discord.NotFound(MagicMock(status=404, reason="gone"), "<html>gone</html>")
+
+    with pytest.raises(DeliveryRetry):
+        await require_channel_timer_access(db_session_factory, row, client)
 
 
 # deliver_channel_timer -----------------------------------------------------------
@@ -318,7 +330,7 @@ async def test_a_send_that_keeps_failing_settles_as_a_delivery_failure() -> None
 
 async def test_a_channel_that_refuses_the_post_settles_as_not_allowed() -> None:
     delivery = Delivery()
-    delivery.channel.send.side_effect = _denied(discord.Forbidden)
+    delivery.channel.send.side_effect = _missing_access()
 
     with pytest.raises(AdmissionDenied) as caught:
         await delivery.run()
@@ -477,7 +489,7 @@ async def test_a_channel_the_bot_cannot_reach_waits_only_when_the_workspace_asks
     if case == "locked_out":
         rest.channel_error = _missing_access()
     elif case == "channel_gone":
-        rest.channel_error = _denied(discord.NotFound)
+        rest.channel_error = _not_found(10003)
     else:
         rest.bot_perms = discord.Permissions(send_messages=True)
     monkeypatch.setattr(timer_delivery, "bot_access_wait_on", AsyncMock(return_value=wait))

@@ -95,7 +95,7 @@ def _make_guild(
     else:
         guild.fetch_member = AsyncMock(
             side_effect=fetch_error
-            or discord.NotFound(MagicMock(status=404, reason="Not Found"), "Unknown Member")
+            or discord.NotFound(MagicMock(status=404, reason="Not Found"), {"code": 10007})
         )
     return guild
 
@@ -1076,7 +1076,9 @@ async def test_job_wake_refuses_revoked_private_thread_before_preparation(
         bot = original(runtime)
         rest = WatchDiscordRest(bot)
         rest.private = True
-        rest.membership_error = discord.NotFound(MagicMock(status=404, reason="gone"), "gone")
+        rest.membership_error = discord.NotFound(
+            MagicMock(status=404, reason="gone"), {"code": 10007}
+        )
         rests.append(rest)
         return bot
 

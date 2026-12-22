@@ -129,7 +129,7 @@ class _Room:
             return self.channel(channel_id)
         if route.path == "/channels/{channel_id}/thread-members/{user_id}":
             if not self.private_member:
-                raise discord.NotFound(_NotFound(), {"message": "Unknown Member"})
+                raise discord.NotFound(_NotFound(), {"code": 10007, "message": "Unknown Member"})
             return {
                 "id": "902",
                 "user_id": _CALLER,

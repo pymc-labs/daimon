@@ -81,7 +81,7 @@ def _guild(
             await asyncio.sleep(10)
         answer = (fetched or {}).get(snowflake)
         if answer is None:
-            raise _http_error(discord.NotFound, 404)
+            raise discord.NotFound(MagicMock(status=404, reason="no"), {"code": 10007})
         if isinstance(answer, discord.HTTPException):
             raise answer
         return _member(answer)
@@ -329,7 +329,7 @@ def _make_guild_with_members(members: dict[int, str], owner_id: int = 999) -> di
         return None
 
     async def _fetch_member(snowflake: int) -> Any:
-        raise discord.NotFound(MagicMock(status=404, reason="no"), "Unknown Member")
+        raise discord.NotFound(MagicMock(status=404, reason="no"), {"code": 10007})
 
     guild.get_member.side_effect = _get_member
     guild.fetch_member.side_effect = _fetch_member

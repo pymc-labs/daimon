@@ -858,7 +858,8 @@ async def test_clear_creator_returns_the_policy_or_why_not(
     await db_session.commit()
 
     assert (
-        await clear_creator(db_session_factory, row, platform="discord") == "invoker_not_allowed"
+        await clear_creator(db_session_factory, row, platform="discord")
+        == "creator_membership_unverified"
     ), "missing membership credentials must not grant delivery under an open invoker policy"
 
     cleared = await clear_creator(

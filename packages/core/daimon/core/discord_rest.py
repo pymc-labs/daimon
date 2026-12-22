@@ -26,7 +26,7 @@ import math
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import httpx
 import structlog
@@ -47,6 +47,7 @@ from daimon.core.signed_contents import (
 )
 from daimon.core.stores.audience_facts import StoredRoom, stored_rooms
 from daimon.core.stores.discord_raw_facts import Channel, Member, Overwrite, RawFacts
+from daimon_door import strict_json
 from pydantic import SecretStr
 
 log = structlog.get_logger(__name__)
@@ -64,6 +65,25 @@ ATTEMPTS = 4
 RETRY_BACKOFF_S = 0.5
 #: Thread channel types: none is in the channel list, all come from the active list.
 _THREAD_TYPES = frozenset({10, 11, 12})
+
+
+def classify_discord_member_404(
+    status_code: int, body: bytes | Mapping[str, Any] | None
+) -> Literal["not_member", "unavailable"]:
+    """Only Discord's Unknown Member response establishes absence from a member lookup."""
+    if status_code != 404:
+        return "unavailable"
+    payload: object = body
+    if isinstance(body, bytes):
+        try:
+            payload = strict_json(body.decode("utf-8"))
+        except ValueError:
+            return "unavailable"
+    if isinstance(payload, Mapping):
+        code: object = cast("Mapping[str, object]", payload).get("code")
+        if type(code) is int and code == 10007:
+            return "not_member"
+    return "unavailable"
 
 
 class ReadFailed(Exception):

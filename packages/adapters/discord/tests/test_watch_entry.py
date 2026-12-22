@@ -138,7 +138,7 @@ async def test_watch_entry_rechecks_access_and_capabilities(
             if scenario == "delivery":
                 if mode == "private_removed_during_turn":
                     rest.membership_error = discord.NotFound(
-                        MagicMock(status=404, reason="gone"), "Unknown Member"
+                        MagicMock(status=404, reason="gone"), {"code": 10007}
                     )
                 elif mode == "history_revoked_during_turn":
                     rest.permissions.read_message_history = False

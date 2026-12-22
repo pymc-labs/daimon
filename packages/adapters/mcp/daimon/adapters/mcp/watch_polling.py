@@ -24,6 +24,7 @@ from anthropic import NotFoundError, PermissionDeniedError
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import ChannelReadPolicy
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools.discord._client import (
     _require_bot_token,  # pyright: ignore[reportPrivateUsage]
     _require_guild_channel,  # pyright: ignore[reportPrivateUsage]
@@ -384,7 +385,9 @@ async def authorize_source(
         user_id=watch.owner_external_id,
         require_fresh=True,
     )
-    if subject.verified_membership is not True:
+    if subject.verified_membership is None:
+        raise ToolFailedForNow("Daimon couldn't check the watch owner's membership. Try again.")
+    if not subject.verified_membership:
         raise PollAccessRevoked("Watch membership revoked")
     agent = await retrieve_agent(
         runtime.client,
@@ -899,7 +902,8 @@ async def run_poll(runtime: McpRuntime, watch_id: uuid.UUID, lease: str) -> bool
                 lease,
                 capped=capped,
                 daily_cap=daily_cap(exc) if capped and isinstance(exc, DBAPIError) else None,
-                revoked=isinstance(
+                revoked=not isinstance(exc, ToolFailedForNow)
+                and isinstance(
                     exc,
                     (
                         PollAccessRevoked,
