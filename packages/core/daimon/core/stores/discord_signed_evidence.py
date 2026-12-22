@@ -1,41 +1,27 @@
-"""Ordered certification writes and independent Discord member comparison."""
+"""Read one stored Discord certificate, and compare its members with the mirror.
+
+Nothing writes a certificate any more: signed reads ask Discord themselves
+(`daimon.core.discord_admission`). The readers stay until their callers go."""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from typing import Final, Literal
+from typing import Final
 from uuid import UUID
 
-from daimon.core._models import DiscordSignedEvidence, WorkspaceMember, WorkspaceMemberSync
-from daimon.core.signed_contents import ScanFacts, encode_scan_facts
+from daimon.core._models import WorkspaceMember, WorkspaceMemberSync
 from daimon.core.stores.discord_gateway_lease import DISCORD_GATEWAY_LOCK_KEY
 from daimon.core.stores.discord_raw_facts import Member
-from sqlalchemy import BigInteger, DateTime, Nullable, Text, bindparam, func, select, text
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import Nullable, Text, bindparam, select, text
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncSession
 
 SIGNED_PROOF_S: Final = 20
 SIGNED_SCAN_S: Final = 360
-
-type Checkpoint = Callable[
-    [Literal["sample_clock", "owner", "write"], datetime | None], Awaitable[None]
-]
-
-
-@dataclass(frozen=True)
-class CertificationSample:
-    certification: int
-    scan_started_at: datetime
-
-
-class EvidenceRefusal(Enum):
-    OWNER = "owner"
-    NOT_CURRENT = "not_current"
 
 
 # pg_locks is live, while the lease row comes from the statement's MVCC snapshot.
@@ -99,171 +85,6 @@ def owner_lock_parameters(owner_key: int) -> dict[str, int]:
 
 async def _observe_owner(session: AsyncSession, owner_key: int) -> bool:
     return bool(await session.scalar(_OWNER_LOCKS, owner_lock_parameters(owner_key)))
-
-
-async def sample(
-    session: AsyncSession,
-    *,
-    owner_key: int,
-    checkpoint: Checkpoint | None = None,
-) -> CertificationSample | EvidenceRefusal:
-    """Allocate before the scan and verify that the same gateway acquisition precedes it."""
-    certification, scan_started_at = (
-        (
-            await session.execute(
-                select(
-                    func.nextval(
-                        func.pg_get_serial_sequence("discord_signed_evidence", "certification"),
-                        type_=BigInteger(),
-                    ),
-                    func.clock_timestamp(type_=DateTime(timezone=True)),
-                )
-            )
-        )
-        .tuples()
-        .one()
-    )
-    if checkpoint is not None:
-        await checkpoint("sample_clock", scan_started_at)
-    if not await _observe_owner(session, owner_key):
-        return EvidenceRefusal.OWNER
-    if checkpoint is not None:
-        await checkpoint("owner", None)
-    if not await session.scalar(
-        text(f"SELECT {_LEASE_CURRENT}"), {"owner": owner_key, "scan_started_at": scan_started_at}
-    ):
-        return EvidenceRefusal.OWNER
-    return CertificationSample(certification, scan_started_at)
-
-
-async def grant(
-    session: AsyncSession,
-    *,
-    tenant_id: UUID,
-    sample: CertificationSample,
-    generation: int,
-    owner_key: int,
-    bot_user_id: str,
-    contents_sha256: bytes,
-    scan_facts: ScanFacts,
-    confirmed_at: datetime,
-    checkpoint: Checkpoint | None = None,
-) -> EvidenceRefusal | None:
-    """Store a newer certification in the caller's transaction, returning a refusal on a miss."""
-    if not await _observe_owner(session, owner_key):
-        return EvidenceRefusal.OWNER
-    if checkpoint is not None:
-        await checkpoint("write", None)
-    written = await session.scalar(
-        text(f"""
-            {_CLOCK}
-            INSERT INTO discord_signed_evidence AS proof
-                (tenant_id, certification, generation, holder_owner_key, bot_user_id,
-                 contents_sha256, scan_facts, scan_started_at, confirmed_at)
-            SELECT :tenant, :certification, :generation, :owner, :bot, :digest,
-                   :scan_facts, :scan_started_at, :confirmed_at
-            FROM db_time
-            WHERE {_LEASE_CURRENT} AND {_GENERATION_CURRENT} AND ({_POSITIVE_DEADLINES})
-            ON CONFLICT (tenant_id) DO UPDATE SET
-                certification = excluded.certification, generation = excluded.generation,
-                holder_owner_key = excluded.holder_owner_key, bot_user_id = excluded.bot_user_id,
-                contents_sha256 = excluded.contents_sha256, scan_facts = excluded.scan_facts,
-                scan_started_at = excluded.scan_started_at, confirmed_at = excluded.confirmed_at
-            WHERE proof.certification < excluded.certification
-            RETURNING certification
-        """).bindparams(bindparam("scan_facts", type_=JSONB())),
-        {
-            "tenant": tenant_id,
-            "certification": sample.certification,
-            "generation": generation,
-            "owner": owner_key,
-            "bot": bot_user_id,
-            "digest": contents_sha256,
-            "scan_facts": encode_scan_facts(scan_facts),
-            "scan_started_at": sample.scan_started_at,
-            "confirmed_at": confirmed_at,
-            "scan_s": SIGNED_SCAN_S,
-            "proof_s": SIGNED_PROOF_S,
-        },
-    )
-    return EvidenceRefusal.NOT_CURRENT if written is None else None
-
-
-async def renew(
-    session: AsyncSession,
-    *,
-    tenant_id: UUID,
-    certification: int,
-    generation: int,
-    owner_key: int,
-    confirmed_at: datetime,
-    checkpoint: Checkpoint | None = None,
-) -> EvidenceRefusal | None:
-    """Advance the confirmation of the exact positive row before its old deadline."""
-    if not await _observe_owner(session, owner_key):
-        return EvidenceRefusal.OWNER
-    if checkpoint is not None:
-        await checkpoint("owner", None)
-    # A row lock can wait behind a withdrawal. Check both the lease's snapshot
-    # and the clock after the wait, so a stale confirmation cannot be revived.
-    scan_started_at = await session.scalar(
-        select(DiscordSignedEvidence.scan_started_at)
-        .where(
-            DiscordSignedEvidence.tenant_id == tenant_id,
-            DiscordSignedEvidence.certification == certification,
-            DiscordSignedEvidence.generation == generation,
-            DiscordSignedEvidence.holder_owner_key == owner_key,
-            DiscordSignedEvidence.confirmed_at.is_not(None),
-        )
-        .with_for_update()
-    )
-    if scan_started_at is None:
-        return EvidenceRefusal.NOT_CURRENT
-    if checkpoint is not None:
-        await checkpoint("write", None)
-    written = await session.scalar(
-        text(f"""
-            {_CLOCK}
-            UPDATE discord_signed_evidence AS proof SET confirmed_at = :confirmed_at
-            FROM db_time
-            WHERE proof.tenant_id = :tenant AND proof.certification = :certification
-              AND {_LEASE_CURRENT} AND {_GENERATION_CURRENT} AND ({_POSITIVE_DEADLINES})
-              AND proof.confirmed_at < :confirmed_at
-              AND db_time.checked_at < proof.confirmed_at + :proof_s * interval '1 second'
-            RETURNING certification
-        """),
-        {
-            "tenant": tenant_id,
-            "certification": certification,
-            "generation": generation,
-            "owner": owner_key,
-            "scan_started_at": scan_started_at,
-            "confirmed_at": confirmed_at,
-            "scan_s": SIGNED_SCAN_S,
-            "proof_s": SIGNED_PROOF_S,
-        },
-    )
-    return EvidenceRefusal.NOT_CURRENT if written is None else None
-
-
-async def withdraw(
-    session: AsyncSession, *, tenant_id: UUID, certification: int
-) -> EvidenceRefusal | None:
-    """Record a withdrawal through a previously allocated certification, even before its grant."""
-    written = await session.scalar(
-        text("""
-        INSERT INTO discord_signed_evidence AS proof (tenant_id, certification)
-        SELECT id, :certification FROM tenants WHERE id = :tenant
-        ON CONFLICT (tenant_id) DO UPDATE SET
-            certification = excluded.certification,
-            generation = NULL, holder_owner_key = NULL, bot_user_id = NULL,
-            contents_sha256 = NULL, scan_facts = NULL, scan_started_at = NULL, confirmed_at = NULL
-        WHERE proof.certification <= excluded.certification
-        RETURNING certification
-    """),
-        {"tenant": tenant_id, "certification": certification},
-    )
-    return EvidenceRefusal.NOT_CURRENT if written is None else None
 
 
 async def mirror_matches(session: AsyncSession, tenant_id: UUID, members: Sequence[Member]) -> bool:

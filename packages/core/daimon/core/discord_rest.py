@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, cast
@@ -103,17 +102,6 @@ class ValidationError:
     reason: str
 
 
-@dataclass(frozen=True)
-class ParsedScan:
-    guild_id: str
-    guild: object
-    channels: object
-    threads: object
-    member_pages: Sequence[object]
-    snapshot: GuildSnapshot
-    now: datetime
-
-
 @dataclass
 class RateLimits:
     """Cooldowns from Discord's 429s, on the loop's monotonic clock.
@@ -169,9 +157,7 @@ class DiscordRestReader:
             timeout=self._request_timeout_s,
         )
 
-    async def read(
-        self, guild_id: int, *, now: datetime, on_parsed: Callable[[ParsedScan], None] | None = None
-    ) -> GuildSnapshot:
+    async def read(self, guild_id: int, *, now: datetime) -> GuildSnapshot:
         """The server in full, or `ReadFailed`. `now` decides who is timed out."""
         deadline = self._now() + self._scan_deadline_s
         gid = str(guild_id)
@@ -195,7 +181,7 @@ class DiscordRestReader:
             if isinstance(first, httpx.HTTPError):
                 raise ReadFailed(type(first).__name__) from None
             raise
-        snapshot = snapshot_from_payloads(
+        return snapshot_from_payloads(
             gid,
             guild=guild.result(),
             channels=channels.result(),
@@ -203,21 +189,6 @@ class DiscordRestReader:
             member_pages=pages.result(),
             now=now,
         )
-        if on_parsed is not None:
-            # An optional observer's failure or cancellation must not affect the read.
-            with suppress(Exception, asyncio.CancelledError):
-                on_parsed(
-                    ParsedScan(
-                        gid,
-                        guild.result(),
-                        channels.result(),
-                        threads.result(),
-                        pages.result(),
-                        snapshot,
-                        now,
-                    )
-                )
-        return snapshot
 
     def _structure(
         self, gid: str, get: Callable[..., Coroutine[Any, Any, object]], group: asyncio.TaskGroup
