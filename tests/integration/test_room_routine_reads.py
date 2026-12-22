@@ -12,9 +12,14 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from anthropic.types.beta.sessions.beta_managed_agents_span_model_request_end_event import (
+    BetaManagedAgentsSpanModelRequestEndEvent,
+)
 from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.connector_relay import session_credential
 from daimon.adapters.scheduler.main import _build_fire
+from daimon.core import sessions as session_builder
+from daimon.core._models import TenantLedger, UsageEvent
 from daimon.core.authz import Subject
 from daimon.core.call_place import of_routine
 from daimon.core.caller_proof import (
@@ -48,7 +53,9 @@ from daimon.testing.factories import make_ledger_entry, make_tenant_config
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.ma_sessions import session_turn_sse
 from daimon_door import UnattendedCaller, read_document
+from mux.testing.drivers.anthropic.ma_models import ma_model_usage
 from pydantic import SecretStr
+from sqlalchemy import select
 
 from packages.core.tests.test_door_room import MEMBER, NONVIEWER, VR, Overwrite, _channel
 
@@ -76,6 +83,13 @@ from .test_signed_read import wire as wire
 from .test_signed_read import world as world
 
 _PERSONAL = "google_mail_find"
+_ROOM_SPACE = {
+    "member": {
+        "member_roles": [TEAM],
+        "rooms": [GENERAL],
+        "mcp_servers": {"tools": {"integrations": ["toggl"]}},
+    },
+}
 
 
 async def _start(world: World, *, declared: bool = True) -> None:
@@ -96,20 +110,16 @@ async def _start(world: World, *, declared: bool = True) -> None:
             },
         }
     ).encode()
-    await _set_spaces(
-        world.room,
-        {
-            "member": {
-                "member_roles": [TEAM],
-                "rooms": [GENERAL],
-                "mcp_servers": {"tools": {"integrations": ["toggl"]}},
-            }
-        },
-    )
+    await _set_spaces(world.room, _ROOM_SPACE)
 
 
 async def _routine(
-    world: World, *, kind: str | None = "channel", run_by_admin: bool = False, held: bool = False
+    world: World,
+    *,
+    kind: str | None = "channel",
+    run_by_admin: bool = False,
+    held: bool = False,
+    saved_name: str = "reader",
 ) -> RoutineRow:
     tenant_id = world.room.tenant_id
     async with world.sessions.begin() as db:
@@ -132,7 +142,7 @@ async def _routine(
             tenant_id=tenant_id,
             created_by_user_id=ASKER,
             agent_id=AGENT,
-            agent_name="reader",
+            agent_name=saved_name,
             cron_expr="0 9 * * *",
             timezone_="UTC",
             trigger_message="How many are there?",
@@ -242,12 +252,17 @@ async def _assert_refused(
     assert len(world.wire.calls) == before
 
 
-@pytest.mark.parametrize("scenario", ["channel", "archived thread", "admin run now"])
+@pytest.mark.parametrize(
+    "scenario", ["channel", "archived thread", "admin run now", "renamed agent"]
+)
 async def test_room_routine_reads_and_queues_its_answer(world: World, scenario: str) -> None:
     await _start(world)
     archived = scenario == "archived thread"
     routine = await _routine(
-        world, kind="thread" if archived else "channel", run_by_admin=scenario == "admin run now"
+        world,
+        kind="thread" if archived else "channel",
+        run_by_admin=scenario == "admin run now",
+        saved_name="old-reader" if scenario == "renamed agent" else "reader",
     )
     if archived:
         (thread,) = [t for t in world.discord.server.threads if t["id"] == THREAD]
@@ -315,9 +330,7 @@ async def test_room_routine_reads_and_queues_its_answer(world: World, scenario: 
         )
 
 
-@pytest.mark.parametrize(
-    "scenario", ["held", "undeclared", "old address", "install refused", "no destination"]
-)
+@pytest.mark.parametrize("scenario", ["held", "undeclared", "old address", "no destination"])
 async def test_room_routine_finishes_without_receiver(world: World, scenario: str) -> None:
     await _start(world, declared=scenario != "undeclared")
     if scenario == "old address":
@@ -333,7 +346,6 @@ async def test_room_routine_finishes_without_receiver(world: World, scenario: st
     routine = await _routine(
         world, kind=None if scenario == "no destination" else "channel", held=scenario == "held"
     )
-    world.refuse_receivers = scenario == "install refused"
     create = AsyncMock(wraps=create_session)
     world.monkeypatch.setattr("daimon.core.headless_runner.create_session", create)
     await _tick(world)
@@ -341,22 +353,104 @@ async def test_room_routine_finishes_without_receiver(world: World, scenario: st
     assert finished.last_fired_at is not None
     if scenario == "held":
         assert finished.delivery_hold["held"] is True
-    if scenario == "install refused":
-        attempted, fallback = world.creates
-        assert create.await_args_list[0].kwargs["session_kind"] == "room"
-        assert "tools" in {s["name"] for s in attempted["agent"]["mcp_servers"]}
-        assert attempted["metadata"]["daimon_chat_session_id"] != fallback["metadata"].get(
-            "daimon_chat_session_id"
-        )
-    else:
-        (fallback,) = world.creates
-        assert world.shared_auth is None
+    (fallback,) = world.creates
+    assert world.shared_auth is None
     assert "door_request" not in create.await_args.kwargs
     assert "session_kind" not in create.await_args.kwargs
     effective = fallback["agent"]
     if isinstance(effective, dict):
         assert "tools" not in {s["name"] for s in effective.get("mcp_servers", ())}
     assert not world.wire.calls
+
+
+async def test_second_room_read_obeys_current_agent_pin(world: World) -> None:
+    await _start(world)
+    routine = await _routine(world)
+    _script_read(world)
+
+    async def read_then_pin() -> None:
+        await world._read()
+        assert world.reads[-1] == (200, relay.PROJECTED)
+        await _set_spaces(world.room, _ROOM_SPACE, agent_channel_pins={"reader": [SMALL]})
+        await world._read(expect_dispatch=False)
+
+    world.own_connector_call = True
+    world.while_running = read_then_pin
+    await _tick(world)
+    assert (await _finished(world, routine)).delivery_payload == "There are 28."
+    first, (status, second) = world.reads
+    assert first == (200, relay.PROJECTED)
+    assert status == 200 and json.loads(second)["result"]["isError"]
+    assert sum(envelope["method"] == "tools/call" for envelope, _, _ in world.wire.calls) == 1
+
+
+@pytest.mark.parametrize("failure", ["rejected", "mount mismatch", "missing toolset"])
+async def test_room_receiver_fallback_runs_and_bills_once(world: World, failure: str) -> None:
+    await _start(world)
+    routine = await _routine(world)
+    world.refuse_receivers = failure == "rejected"
+
+    if failure == "mount mismatch":
+        verify = session_builder.verify_session_mount
+
+        def verify_wrong_mount(session, **kwargs):
+            return verify(session.model_copy(update={"vault_ids": []}), **kwargs)
+
+        world.monkeypatch.setattr(session_builder, "verify_session_mount", verify_wrong_mount)
+    elif failure == "missing toolset":
+        world.monkeypatch.setattr(session_builder, "has_daimon_toolset", lambda *_: False)
+
+    async def create_billable_session(*args, **kwargs):
+        created = await create_session(*args, **kwargs)
+        world.transport.state.stream_scripts[created.id] = [
+            session_turn_sse(
+                BetaManagedAgentsSpanModelRequestEndEvent(
+                    id="model_end",
+                    type="span.model_request_end",
+                    processed_at=datetime.now(UTC),
+                    model_request_start_id="model_start",
+                    model_usage=ma_model_usage(input_tokens=100, output_tokens=50),
+                ),
+                make_agent_message(event_id="answer", text="Fallback answer."),
+                make_status_idle(event_id="end", stop_reason=make_end_turn()),
+            )
+        ]
+        return created
+
+    create = AsyncMock(side_effect=create_billable_session)
+    world.monkeypatch.setattr("daimon.core.headless_runner.create_session", create)
+    await _tick(world)
+    assert (await _finished(world, routine)).delivery_payload == "Fallback answer."
+    assert create.await_count == 2
+    assert create.await_args_list[0].kwargs["session_kind"] == "room"
+    assert "door_request" not in create.await_args_list[1].kwargs
+    fallback = world.creates[-1]
+    assert "tools" not in {s["name"] for s in fallback["agent"].get("mcp_servers", ())}
+
+    provider_sessions = list(world.transport.state.sessions.values())
+    archived = [session for session in provider_sessions if session.archived_at is not None]
+    (accepted,) = [session for session in provider_sessions if session.archived_at is None]
+    assert len(archived) == (1 if failure == "mount mismatch" else 0)
+    ((session_id, prompt),) = [
+        (session_id, event)
+        for session_id, batch in world.transport.state.sent_batches
+        for event in batch
+        if event["type"] == "user.message"
+    ]
+    assert session_id == accepted.id and routine.trigger_message in str(prompt["content"])
+    async with world.sessions() as db:
+        usage = await db.scalars(
+            select(UsageEvent.managed_session_id).where(UsageEvent.tenant_id == routine.tenant_id)
+        )
+        assert list(usage) == [accepted.id]
+        debits = await db.scalars(
+            select(TenantLedger.delta_usd).where(
+                TenantLedger.tenant_id == routine.tenant_id, TenantLedger.reason == "turn_debit"
+            )
+        )
+        (debit,) = list(debits)
+        assert debit < 0
+    assert all(envelope["method"] != "tools/call" for envelope, _, _ in world.wire.calls)
 
 
 @pytest.mark.parametrize("scenario", ["guest", "paused", "edited", "moved"])

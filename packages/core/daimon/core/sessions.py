@@ -1724,6 +1724,8 @@ async def create_session(
                 # The provider must only receive a general session grant if its actual
                 # session config includes both Daimon's server and its toolset.
                 if not has_daimon_toolset(servers, tools):
+                    if requester_is_headless and session_kind == "room":
+                        raise DoorFallback("missing Daimon toolset", stage="session_credential")
                     raise ValueError("the session credential requires Daimon's toolset")
                 execution_vault_id = await make_execution_vault(chat_session_id)
             gated = list(tools) != list(visible_tools(agent, hidden))
@@ -1986,6 +1988,10 @@ async def create_session(
                             )
                             if identifier is None:
                                 _log.warning("session.door_creation_uncertain")
+                                if requester_is_headless and session_kind == "room":
+                                    raise DoorFallback(
+                                        "receiver session ownership uncertain", stage="verify"
+                                    )
                                 raise ValueError("receiver session ownership uncertain") from None
                             attempt.owned_session_id = identifier
 
@@ -2101,6 +2107,10 @@ async def create_session(
                         proved_id = door_attempt.owned_session_id
                         if proved_id is None:
                             _log.warning("session.door_creation_uncertain")
+                            if requester_is_headless and session_kind == "room":
+                                raise DoorFallback(
+                                    "receiver session ownership uncertain", stage="verify"
+                                )
                             raise ValueError("receiver session ownership uncertain") from None
                         if (
                             not isinstance(cast(object, created), BetaManagedAgentsSession)
