@@ -1,6 +1,10 @@
 {
   "description": [
-    "Save a new memory file at `path` (for example `/notes/project.md`)."
+    "Save a new memory file at `path` (for example `/notes/project.md`).",
+    "",
+    "Shared memory is read-only in private chats. Use `personal=True` for durable",
+    "details about this person when their personal memory is writable. Save shared",
+    "team knowledge from a room where shared memory is writable."
   ],
   "parameters": {
     "additionalProperties": false,
