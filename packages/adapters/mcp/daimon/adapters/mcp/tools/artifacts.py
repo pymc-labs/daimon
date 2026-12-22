@@ -302,7 +302,7 @@ async def _lock_role(
             if pinned and live and sealed and run.run_as_account_id == auth.account_id
             else "none"
         )
-    place = await call_place(runtime, auth)
+    place = await call_place(runtime, auth, session=db)
     own_dm = place.entry == "turn" and place.kind == "dm" and place.person == auth.account_id
     return role if own_dm and place.attended else "none"
 

@@ -55,6 +55,7 @@ from daimon.core.stores.file_uploads import store_upload_content
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.stores.workspace_members import upsert_member
+from daimon.testing.db import build_test_engine, isolated_test_schema
 from daimon.testing.factories import (
     make_account,
     make_platform_principal,
@@ -68,6 +69,7 @@ from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
 from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
+from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 from .harness import auth_identity, discord_turn_origin
 
@@ -721,6 +723,74 @@ async def test_source_reader_validation_waits_for_the_page_row(
     async with sessions() as db:
         page = await store.get_by_slug(db, tenant_id=world.tenant.id, slug="votes")
         assert page is not None and page.data_revision == 0
+
+
+async def test_two_locked_page_edits_finish_with_two_connections(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await put_page(world, access="people")
+    await _lock(world)
+    bind = world.factory.kw["bind"]
+    assert isinstance(bind, AsyncConnection)
+    schema = isolated_test_schema(bind.engine)
+    assert schema is not None
+
+    class TwoConnections(AsyncAdaptedQueuePool):
+        def _do_get(self):
+            assert self.checkedout() < self.size(), (
+                "a page edit tried to check out a third connection"
+            )
+            return super()._do_get()
+
+    engine = build_test_engine(
+        bind.engine.url.render_as_string(hide_password=False),
+        schema,
+        poolclass=TwoConnections,
+        pool_size=2,
+        max_overflow=0,
+    )
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(world.runtime, "session_factory", sessions)
+    locked = asyncio.Event()
+    release = asyncio.Event()
+    holder_pid: int | None = None
+    check_role = artifact_tools._lock_role
+
+    async def pause_first(runtime, db, auth, artifact, lock):
+        nonlocal holder_pid
+        if not locked.is_set():
+            holder_pid = await db.scalar(text("SELECT pg_backend_pid()"))
+            locked.set()
+            await release.wait()
+        return await check_role(runtime, db, auth, artifact, lock)
+
+    monkeypatch.setattr(artifact_tools, "_lock_role", pause_first)
+
+    async def write(doc_id: str) -> Written:
+        return await write_impl(
+            world.runtime, _chat(world), slug="votes", collection="v", doc_id=doc_id, data={}
+        )
+
+    try:
+        async with turn(world, dm=True), asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(write("a"))
+            await locked.wait()
+            assert holder_pid is not None
+            second = tasks.create_task(write("b"))
+            async with world.factory() as observer:
+                while not second.done() and not await observer.scalar(
+                    text(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted "
+                        "AND :holder = ANY(pg_blocking_pids(pid)))"
+                    ),
+                    {"holder": holder_pid},
+                ):
+                    await asyncio.sleep(0)
+            assert not second.done()
+            release.set()
+        assert (first.result().revision, second.result().revision) == (1, 2)
+    finally:
+        await engine.dispose()
 
 
 async def test_a_note_is_written_for_the_callers_own_account_only(world: World) -> None:

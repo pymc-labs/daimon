@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -1065,14 +1066,16 @@ async def get_verified_origin(
     return origin
 
 
-async def get_session_turn_origin(runtime: McpRuntime, auth: AuthIdentity) -> TurnOriginRow | None:
+async def get_session_turn_origin(
+    runtime: McpRuntime, auth: AuthIdentity, *, session: AsyncSession | None = None
+) -> TurnOriginRow | None:
     """The chat turn the calling provider session runs, without the model naming it; None
     outside a chat turn or when the origin belongs to another responder, as the call gate."""
     if auth.platform is None or auth.chat_agent_id is None or auth.chat_session_id is None:
         return None
-    async with runtime.session_factory() as session:
+    async with nullcontext(session) if session is not None else runtime.session_factory() as db:
         origin = await get_session_origin(
-            session,
+            db,
             tenant_id=auth.tenant_id,
             account_id=auth.requester_account_id or auth.account_id,
             platform=auth.platform,
