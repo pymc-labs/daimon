@@ -561,6 +561,7 @@ async def test_archiving_an_agent_clears_its_shared_copies_through_the_delete_pa
         tenant_id=tenant,
         name="doomed",
         agent=ma_agent(id="ag_doomed", name="doomed", tenant_id=tenant),
+        client=None,
     )
 
     assert await _rows(sessions, held) == (0, 0), "the archive flow removes the thread's copies"

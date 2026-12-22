@@ -6,6 +6,7 @@ import asyncio
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -15,6 +16,7 @@ from daimon.core import agent_lifecycle
 from daimon.core._models import ThreadModelConsent
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_lifecycle import (
+    archive_agent_and_cleanup,
     archive_memory_store_best_effort,
     forget_archived_agent,
     strip_credentialed_mcp_servers,
@@ -29,6 +31,7 @@ from daimon.core.defaults.metadata import (
 )
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mux_backend import resource_scope
 from daimon.core.scope import ChannelScopeRef, TenantScopeRef
 from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
@@ -211,7 +214,9 @@ async def test_forget_archived_agent_drops_its_rules_and_scope_rows(
         },
     )
 
-    dropped = await forget_archived_agent(sessions, tenant_id=tenant.id, name="doomed", agent=agent)
+    dropped = await forget_archived_agent(
+        sessions, tenant_id=tenant.id, name="doomed", agent=agent, client=None
+    )
 
     assert dropped == ("doomed", "doomed-ma")
     async with sessions() as s:
@@ -252,7 +257,9 @@ async def test_forget_archived_agent_still_clears_scope_rows_when_the_policy_is_
         monkeypatch.setattr(agent_lifecycle, "policy_write_transaction", _busy)
     agent = ma_agent(id="ag_doomed", name="doomed", tenant_id=tenant.id)
 
-    dropped = await forget_archived_agent(sessions, tenant_id=tenant.id, name="doomed", agent=agent)
+    dropped = await forget_archived_agent(
+        sessions, tenant_id=tenant.id, name="doomed", agent=agent, client=None
+    )
 
     assert dropped == ()
     async with sessions() as s:
@@ -279,7 +286,9 @@ async def test_forget_archived_agent_drops_rows_keyed_by_its_id(
     await db_session.commit()
     agent = ma_agent(id="ag_doomed", name="doomed", tenant_id=tenant.id)
 
-    await forget_archived_agent(db_session_factory, tenant_id=tenant.id, name="doomed", agent=agent)
+    await forget_archived_agent(
+        db_session_factory, tenant_id=tenant.id, name="doomed", agent=agent, client=None
+    )
 
     async with db_session_factory() as s:
         left = await s.scalar(select(func.count()).select_from(ThreadModelConsent))
@@ -331,6 +340,26 @@ async def test_archiving_a_shared_agent_a_private_channel_picks_is_refused_outsi
     assert await refusal(Subject(is_admin=True)) is None, "open channels archive as before"
 
 
+async def _wait_for_name_lock(
+    sessions: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    name: str,
+    waiter: asyncio.Task[object],
+) -> None:
+    query = text(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks "
+        "WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1 "
+        "AND ((classid::bigint << 32) | objid::bigint) = hashtextextended(:key, 0) "
+        "AND cardinality(pg_blocking_pids(pid)) > 0)"
+    )
+    async with sessions() as observer:
+        while not waiter.done() and not await observer.scalar(
+            query, {"key": f"agent_name:{tenant_id}:{name}"}
+        ):
+            await asyncio.sleep(0)
+    assert not waiter.done(), "the concurrent operation must wait for the name lock"
+
+
 @pytest.mark.parametrize(
     ("requested_name", "reused_name"),
     [
@@ -378,7 +407,9 @@ async def test_archive_cleanup_waits_for_name_reuse(
         for name in (requested_name, "provider-name", "config-name")
     }
     workspace = TenantScopeRef(tenant_id=tenant.id)
-    channel = ChannelScopeRef(tenant_id=tenant.id, channel_id="c1")
+    channels = {
+        name: ChannelScopeRef(tenant_id=tenant.id, channel_id=f"channel-{name}") for name in rules
+    }
     db_session.add(
         ThreadModelConsent(
             tenant_id=tenant.id,
@@ -398,41 +429,153 @@ async def test_archive_cleanup_waits_for_name_reuse(
     ):
         cleanup = tasks.create_task(
             forget_archived_agent(
-                sessions, tenant_id=tenant.id, name=requested_name, agent=archived
+                sessions, tenant_id=tenant.id, name=requested_name, agent=archived, client=None
             )
         )
-        async with sessions() as observer:
-            while not cleanup.done() and not await observer.scalar(
-                text(
-                    "SELECT EXISTS (SELECT 1 FROM pg_locks "
-                    "WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1 "
-                    "AND ((classid::bigint << 32) | objid::bigint) = hashtextextended(:key, 0) "
-                    "AND cardinality(pg_blocking_pids(pid)) > 0)"
-                ),
-                {"key": f"agent_name:{tenant.id}:{reused_name}"},
-            ):
-                await asyncio.sleep(0)
-        assert not cleanup.done(), "cleanup must wait for the creator's name lock"
+        await _wait_for_name_lock(sessions, tenant.id, reused_name, cleanup)
         active.append(replacement)
         async with sessions.begin() as writer:
             await set_fields(
                 writer, scope=workspace, tenant_id=tenant.id, agent_name=requested_name
             )
-            await set_fields(writer, scope=channel, tenant_id=tenant.id, agent_name=reused_name)
+            for name, channel in channels.items():
+                await set_fields(writer, scope=channel, tenant_id=tenant.id, agent_name=name)
             await set_access_policy(
                 writer, tenant_id=tenant.id, policy=TenantAccessPolicy(agent_rules=rules)
             )
 
-    assert cleanup.result() == ()
+    assert set(cleanup.result()) == set(rules) - {reused_name}
     async with sessions() as session:
-        assert (await load_access_policy(session, tenant_id=tenant.id)).agent_rules == rules
+        assert (await load_access_policy(session, tenant_id=tenant.id)).agent_rules == {
+            reused_name: rules[reused_name]
+        }
         workspace_row = await get_scope(session, scope=workspace)
-        assert workspace_row is not None and workspace_row.agent_name == requested_name
-        channel_row = await get_scope(session, scope=channel)
-        assert channel_row is not None and channel_row.agent_name == reused_name
+        if requested_name == reused_name:
+            assert workspace_row is not None and workspace_row.agent_name == requested_name
+        else:
+            assert workspace_row is None
+        for name, channel in channels.items():
+            channel_row = await get_scope(session, scope=channel)
+            if name == reused_name:
+                assert channel_row is not None and channel_row.agent_name == reused_name
+            else:
+                assert channel_row is None
         left = await session.scalar(
             select(func.count())
             .select_from(ThreadModelConsent)
             .where(ThreadModelConsent.agent_id == old_id)
         )
         assert left == 0
+
+
+async def test_archive_list_failure_leaves_the_agent_and_bindings_retryable(
+    db_session: AsyncSession, db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    tenant = await make_tenant(db_session)
+    scope = await _seed_archived(db_session, tenant.id, {"doomed": AgentRule(runs_in=("c1",))})
+    agent = ma_agent(id="ag_doomed", name="doomed", tenant_id=tenant.id)
+    client = build_fake_anthropic(lambda request: pytest.fail(f"unexpected HTTP {request.method}"))
+    listing = AsyncMock(side_effect=[RuntimeError("agent list unavailable"), [agent]])
+    archive = AsyncMock()
+    memory = AsyncMock()
+    monkeypatch.setattr(agent_lifecycle, "list_agents_by_tenant", listing)
+    monkeypatch.setattr(agent_lifecycle, "archive_agent", archive)
+    monkeypatch.setattr(agent_lifecycle, "archive_memory_store_best_effort", memory)
+
+    async def try_archive() -> None:
+        await archive_agent_and_cleanup(
+            client,
+            sessions,
+            tenant_id=tenant.id,
+            name="doomed",
+            agent=agent,
+            scope=resource_scope(tenant_id=str(tenant.id)),
+        )
+
+    with pytest.raises(RuntimeError, match="agent list unavailable"):
+        await try_archive()
+
+    archive.assert_not_awaited()
+    memory.assert_not_awaited()
+    async with sessions() as session:
+        assert await get_scope(session, scope=scope) is not None
+        assert "doomed" in (await load_access_policy(session, tenant_id=tenant.id)).agent_rules
+
+    await try_archive()
+    archive.assert_awaited_once()
+    memory.assert_awaited_once()
+    async with sessions() as session:
+        assert await get_scope(session, scope=scope) is None
+        assert "doomed" not in (await load_access_policy(session, tenant_id=tenant.id)).agent_rules
+
+
+async def test_creator_waits_for_archive_and_reference_cleanup(
+    db_session: AsyncSession, db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    tenant = await make_tenant(db_session)
+    channel = await _seed_archived(db_session, tenant.id, {"doomed": AgentRule(runs_in=("c1",))})
+    agent = ma_agent(id="ag_doomed", name="doomed", tenant_id=tenant.id)
+    archive_started = asyncio.Event()
+    release_archive = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    creator_done = asyncio.Event()
+
+    async def archive(*_args: object, **_kwargs: object) -> None:
+        archive_started.set()
+        await release_archive.wait()
+
+    clear_references = agent_lifecycle._clear_references  # pyright: ignore[reportPrivateUsage]
+
+    async def cleanup(
+        session: AsyncSession,
+        *,
+        tenant_id: uuid.UUID,
+        names: tuple[str, ...],
+        agent: BetaManagedAgentsAgent,
+    ) -> None:
+        cleanup_started.set()
+        await release_cleanup.wait()
+        await clear_references(session, tenant_id=tenant_id, names=names, agent=agent)
+
+    async def memory(*_args: object, **_kwargs: object) -> None:
+        await creator_done.wait()
+
+    async def create() -> None:
+        async with (
+            agent_name_lock(sessions, tenant_id=tenant.id, name="doomed"),
+            sessions.begin() as writer,
+        ):
+            assert await get_scope(writer, scope=channel) is None
+            await set_fields(writer, scope=channel, tenant_id=tenant.id, agent_name="doomed")
+        creator_done.set()
+
+    monkeypatch.setattr(agent_lifecycle, "list_agents_by_tenant", AsyncMock(return_value=[agent]))
+    monkeypatch.setattr(agent_lifecycle, "archive_agent", archive)
+    monkeypatch.setattr(agent_lifecycle, "_clear_references", cleanup)
+    monkeypatch.setattr(agent_lifecycle, "archive_memory_store_best_effort", memory)
+    client = build_fake_anthropic(lambda request: pytest.fail(f"unexpected HTTP {request.method}"))
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        tasks.create_task(
+            archive_agent_and_cleanup(
+                client,
+                sessions,
+                tenant_id=tenant.id,
+                name="doomed",
+                agent=agent,
+                scope=resource_scope(tenant_id=str(tenant.id)),
+            )
+        )
+        await archive_started.wait()
+        creator = tasks.create_task(create())
+        await _wait_for_name_lock(sessions, tenant.id, "doomed", creator)
+        release_archive.set()
+        await cleanup_started.wait()
+        assert not creator.done()
+        release_cleanup.set()
+
+    async with sessions() as session:
+        replacement_pick = await get_scope(session, scope=channel)
+        assert replacement_pick is not None and replacement_pick.agent_name == "doomed"

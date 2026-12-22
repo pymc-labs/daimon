@@ -14,8 +14,9 @@ are archived there. Nothing in the database names that retired agent, so the
 scope rows that named the seeded agent now name the renamed one. This never
 calls `forget_archived_agent`, which would clear those rows.
 
-Order, all under the tenant's defaults reconcile lock, so no `defaults apply`
-runs between the steps (it would create a second `default`). The lock is the
+The rename holds the source and destination name locks and the tenant's defaults
+reconcile lock. Create and archive wait for those names, and `defaults apply`
+waits for the rename. The lock is the
 same transaction-level advisory lock `defaults apply` takes, held by the
 rename's own transaction. The undo runs inside that transaction, before it
 rolls back, so the lock covers it (a separate session lock would need a second
@@ -43,6 +44,7 @@ from dataclasses import dataclass, field, replace
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.agent_ownership import lock_agent_names
 from daimon.core.defaults._reconcile import reconcile_lock_key
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_READER_OF
@@ -259,6 +261,7 @@ async def rename_user_agent(
         )
 
     async with session_factory() as session, session.begin():
+        await lock_agent_names(session, tenant_id=tenant_id, names=(old, new))
         await session.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
             {"key": reconcile_lock_key(tenant_id)},

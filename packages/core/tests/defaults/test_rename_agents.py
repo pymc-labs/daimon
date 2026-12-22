@@ -807,7 +807,7 @@ async def test_rename_user_agent_when_update_lands_but_errors_then_undo_still_re
     assert names == [_OWN], "the database rolled back"
 
 
-async def test_rename_user_agent_when_undoing_then_still_holds_the_tenant_lock(
+async def test_rename_user_agent_when_undoing_then_still_holds_its_locks(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     db_engine: AsyncEngine,
@@ -818,17 +818,20 @@ async def test_rename_user_agent_when_undoing_then_still_holds_the_tenant_lock(
     _seed(state, _own_agent())
     free: list[bool] = []
     real = agent_rename._move_back  # pyright: ignore[reportPrivateUsage]
-    key = {"k": _reconcile.reconcile_lock_key(_TENANT)}
+    keys = [
+        _reconcile.reconcile_lock_key(_TENANT),
+        f"agent_name:{_TENANT}:{_OWN}",
+        f"agent_name:{_TENANT}:default",
+    ]
 
     async def probe(*args: object, **kwargs: object) -> None:
         # The test factory shares one connection, so ask from another one.
         async with db_engine.connect() as other:
-            got = await other.scalar(
-                text("SELECT pg_try_advisory_lock(hashtextextended(:k, 0))"), key
-            )
-            if got:
-                await other.execute(text("SELECT pg_advisory_unlock(hashtextextended(:k, 0))"), key)
-        free.append(bool(got))
+            for key in keys:
+                got = await other.scalar(
+                    text("SELECT pg_try_advisory_xact_lock(hashtextextended(:k, 0))"), {"k": key}
+                )
+                free.append(bool(got))
         await real(*args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(agent_rename, "_move_back", probe)
@@ -836,7 +839,7 @@ async def test_rename_user_agent_when_undoing_then_still_holds_the_tenant_lock(
     with pytest.raises(APIStatusError):
         await _rename_own(db_session_factory, state, refuse_update="ag_internal")
 
-    assert free == [False], "an apply cannot take the lock while the undo runs"
+    assert free == [False, False, False], "apply, archive and create must wait for the undo"
 
 
 @pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "real"])

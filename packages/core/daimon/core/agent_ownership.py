@@ -26,21 +26,28 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 _log = structlog.get_logger(__name__)
 
 
-@asynccontextmanager
-async def agent_name_lock(
-    sessionmaker: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID, name: str
-) -> AsyncIterator[None]:
-    """Serialize creating agents of one name in a tenant, until the block ends.
-
-    The name check and the create are separate provider calls; holding this
-    across both means a second creator of the same name sees the first agent
-    and is refused, rather than both creating or one rewriting the other.
-    """
-    async with sessionmaker() as session, session.begin():
+async def lock_agent_names(
+    session: AsyncSession, *, tenant_id: uuid.UUID, names: Sequence[str]
+) -> None:
+    """Hold the tenant's name locks in sorted order until the transaction ends."""
+    for name in sorted(set(names)):
         await session.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
             {"key": f"agent_name:{tenant_id}:{name}"},
         )
+
+
+@asynccontextmanager
+async def agent_name_lock(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    name: str,
+    aliases: Sequence[str] = (),
+) -> AsyncIterator[None]:
+    """Serialize changes to an agent name and its aliases, until the block ends."""
+    async with sessionmaker() as session, session.begin():
+        await lock_agent_names(session, tenant_id=tenant_id, names=(name, *aliases))
         yield
 
 

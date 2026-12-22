@@ -10,10 +10,9 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from daimon.core.agent_lifecycle import forget_archived_agent
+from daimon.core.agent_lifecycle import archive_agent_and_cleanup
 from daimon.core.defaults.owned import owned_scope
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mux_compat import archive_agent
 from daimon.core.stores import write_proofs as proofs
 from daimon.core.stores.domain import ProofReceipt, WriteProofRow
 from daimon.core.stores.mux_state import fixed_clock
@@ -22,7 +21,11 @@ from daimon.testing.ma_models import ma_agent
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec
 from mux.profiles.selfhosted import LOOP
-from mux.testing.drivers.anthropic.ma import build_fake_anthropic, make_archive_agent_handler
+from mux.testing.drivers.anthropic.ma import (
+    build_fake_anthropic,
+    list_response,
+    make_archive_agent_handler,
+)
 
 from .write_proof_support import LIVE, Case, at, only, settlement
 from .write_proof_support import case as case
@@ -53,6 +56,8 @@ async def removed_agent(
         handler = make_archive_agent_handler(name=agent.name)
 
         def archive_request(request: httpx.Request) -> httpx.Response:
+            if (request.method, request.url.path) == ("GET", "/v1/agents"):
+                return list_response([])
             assert (request.method, request.url.path) == (
                 "POST",
                 "/v1/agents/agent_example/archive",
@@ -60,10 +65,14 @@ async def removed_agent(
             return handler(request)
 
         async with build_fake_anthropic(archive_request) as client:
-            await archive_agent(client, native_id, scope=scope, records=case.factory)
-        await forget_archived_agent(
-            case.factory, tenant_id=case.tenant, name=agent.name, agent=agent
-        )
+            await archive_agent_and_cleanup(
+                client,
+                case.factory,
+                tenant_id=case.tenant,
+                name=agent.name,
+                agent=agent,
+                scope=scope,
+            )
     else:
         remove = store.delete if removal == "owned-delete" else store.archive
         await remove(scope, owned_agent.ref, key="remove")
