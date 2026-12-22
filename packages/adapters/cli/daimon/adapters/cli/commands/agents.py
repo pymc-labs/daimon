@@ -43,7 +43,7 @@ from daimon.core.agent_convert import (
 )
 from daimon.core.agent_fork import copy_agent
 from daimon.core.agent_identity import ensure_agent_face
-from daimon.core.agent_lifecycle import archive_memory_store_best_effort, forget_archived_agent
+from daimon.core.agent_lifecycle import archive_agent_and_cleanup
 from daimon.core.agent_rename import AgentRenamePlan, rename_user_agent
 from daimon.core.authz import Subject
 from daimon.core.config import load_settings, load_turn_settings
@@ -64,7 +64,6 @@ from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL, adds_or_re
 from daimon.core.model_presets import resolve_model
 from daimon.core.models_catalog import is_priced_claude_model, priced_claude_ids
 from daimon.core.mux_backend import resource_scope
-from daimon.core.mux_compat import archive_agent
 from daimon.core.reader_agent import refuse_reader_name_in_tenant
 from daimon.core.specs import load_agent_spec
 from daimon.core.stores import agent_tool_rules as tool_rules_store
@@ -1350,7 +1349,7 @@ async def agents_archive(
 
     Same three-step shape as the MCP archive tool and the Slack panel delete:
     archive the MA agent, archive its memory store best-effort, then drop its
-    rule and clear the scope rows (`forget_archived_agent`).
+    rule and clear the scope rows if its name is still free.
     Without the clear, a channel or tenant default naming this agent survives
     the archive and turn resolution misses instead of falling through the
     cascade.
@@ -1372,24 +1371,14 @@ async def agents_archive(
     )
     if agent is None:
         raise StoreError(f"no agent named {name!r} in your account or system defaults.")
-    await archive_agent(
+    await archive_agent_and_cleanup(
         rt.anthropic,
-        agent.id,
-        scope=resource_scope(tenant_id=str(tenant_id)),
-        records=rt.sessionmaker,
-    )
-    await archive_memory_store_best_effort(
-        anthropic=rt.anthropic,
-        sessionmaker=rt.sessionmaker,
+        rt.sessionmaker,
         tenant_id=tenant_id,
-        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id)),
-        log_context={"tenant_id": str(tenant_id), "agent_name": name, "ma_agent_id": agent.id},
+        name=name,
+        agent=agent,
+        scope=resource_scope(tenant_id=str(tenant_id)),
     )
-    # After the MA archive, never before: a failure here leaves an archived
-    # agent with a stale rule and scope rows rather than a live agent with cleared ones.
-    # Deliberately unguarded — a failure must reach run_cli's error boundary
-    # rather than degrade silently.
-    await forget_archived_agent(rt.sessionmaker, tenant_id=tenant_id, name=name, agent=agent)
 
     console.print(f"[green]✓ archived agent {name!r}[/green]")
 

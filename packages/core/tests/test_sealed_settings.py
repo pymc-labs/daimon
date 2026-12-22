@@ -407,9 +407,9 @@ _ARCHIVE_UNGUARDED = {
 
 
 def test_every_archive_path_checks_the_channels_that_pick_it() -> None:
-    """Archive clears every channel's pick (`forget_archived_agent`,
+    """Archive clears every channel's pick (`archive_agent_and_cleanup`,
     `clear_environment_references`), so each path asks `archive_sealed_refusal` first."""
-    clears = {"forget_archived_agent", "clear_environment_references"}
+    clears = {"archive_agent_and_cleanup", "forget_archived_agent", "clear_environment_references"}
     missed: set[tuple[str, str]] = set()
     for path in PACKAGES.rglob("*.py"):
         if "/tests/" in str(path) or path.name in {"agent_lifecycle.py", "scoped_config_write.py"}:

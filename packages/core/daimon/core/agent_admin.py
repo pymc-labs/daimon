@@ -18,17 +18,14 @@ from daimon.core.agent_editing import (
 )
 from daimon.core.agent_fork import AgentCopy, copy_agent
 from daimon.core.agent_lifecycle import (
-    archive_memory_store_best_effort,
+    archive_agent_and_cleanup,
     archive_sealed_refusal,
-    forget_archived_agent,
 )
 from daimon.core.agent_ownership import agent_name_lock
 from daimon.core.agent_target import AgentTarget, ChangeRecorder, load_target
 from daimon.core.authz import Action, authorize
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.errors import DaimonError
-from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mux_compat import archive_agent
 from daimon.core.permissions import SEALED_REFUSAL
 from daimon.core.specs import AgentSpec
 from daimon.core.stores import agent_backends, web_people
@@ -153,16 +150,13 @@ async def archive(
         )
     if refusal is not None:
         raise AgentEditError(refusal, kind="forbidden")
-    await archive_agent(deps.client, agent.id, scope=actor.scope(), records=deps.session_factory)
-    await archive_memory_store_best_effort(
-        anthropic=deps.client,
-        sessionmaker=deps.session_factory,
+    await archive_agent_and_cleanup(
+        deps.client,
+        deps.session_factory,
         tenant_id=actor.tenant_id,
-        agent_id=derive_agent_uuid(tenant_id=actor.tenant_id, ma_agent_id=agent.id),
-        log_context={"tenant_id": str(actor.tenant_id), "agent_name": name},
-    )
-    await forget_archived_agent(
-        deps.session_factory, tenant_id=actor.tenant_id, name=name, agent=agent
+        name=name,
+        agent=agent,
+        scope=actor.scope(),
     )
     if audited is not None:
         async with deps.session_factory() as session, session.begin():
