@@ -28,7 +28,8 @@ cancellation while joining settlement. Feature-read slot returns remain a separa
 
 An ordinary result survives a later cancellation. The dispatcher joins bounded settlement,
 including when another shutdown arrives during the grant deletion or schedule update.
-A committing settlement advances eligible elapsed occurrences. Recovery and rejected
+A matching success advances occurrences elapsed through its finish in the result transaction.
+A committing settlement advances later eligible occurrences. Recovery and rejected
 interruption writes also check the captured claim before advancing. An unavailable database
 or process death can prevent settlement.
 
@@ -52,6 +53,17 @@ first-attempt success, rollback, lost acknowledgement, one retry and a later eli
 It also requires genuine elapsed slots to advance. The inactive tick in this exploration
 represents an occurrence eligible under the catch-up policy. Expiry is covered by database
 tests.
+
+The successful-completion check fixes the original occurrence at slot 1 and its finish at
+slot 2, the first slot that elapsed during the run. The same-time tick represents either
+catch-up policy within the freshness window. The PostgreSQL test holds the row lock after
+the result commits, then drives cleanup and the next tick.
+
+| Action | Source |
+| --- | --- |
+| `AttemptAt` | [`record_result` and `complete_claim`](../../packages/core/daimon/core/stores/routines.py) commit the content, finish marker and any elapsed-slot advance under one row lock. A lost acknowledgement leaves the same durable row. |
+| `NormalExit` and `Settle` | [`run_one_tick`](../../packages/core/daimon/core/scheduler.py) joins cleanup through shutdown and bounds its attempt. A timeout rolls back cleanup. |
+| `TickElapsed` | [`claim_due_fireable`](../../packages/core/daimon/core/stores/routines.py) can dispatch the elapsed slot if it is still due once the old fire leaves the active set. |
 
 Progress assumes fair scheduling and recurring opportunities to repair a NULL schedule.
 It establishes no real-time bound.
@@ -97,6 +109,8 @@ FORMAL_CHECK_FILTER=scheduler/ TLC_JOBS=1 bash formal/check.sh
 | ReturnedRecovery | clean | 98 |
 | ReturnedBefore | ReturnPreserved | 5 |
 | ConfirmedReturnBefore | WinningSchedulePreserved | 6 |
+| SuccessfulCompletion | clean | 16 |
+| SuccessfulCompletionBefore | NoExtraElapsedDispatch | 17 |
 
 The named invariants are the expected first violations in deliberately unsafe configurations.
 
@@ -118,3 +132,5 @@ The named invariants are the expected first violations in deliberately unsafe co
 - Cancelling ordinary settlement without joining its writer leaves an elapsed occurrence due
   despite a committed result and an available database.
 - Treating a refused return as a successful return leaves an edited claim unfinished.
+- With the advance deferred to cleanup, a result can commit at slot 2, then cleanup
+  times out and the next tick dispatches slot 2.

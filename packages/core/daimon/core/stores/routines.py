@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import uuid as _uuid
 from collections.abc import Collection, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal, cast
 
@@ -877,6 +878,30 @@ async def mark_due(
 INTERRUPTED_ERROR: Final = "scheduler_shutdown"
 
 
+@dataclass(frozen=True)
+class _InFlightSkip:
+    skipped_from: datetime
+    finished_at: datetime
+    next_fire_at: datetime
+
+    def values(self) -> dict[str, datetime | str]:
+        return {
+            "next_fire_at": self.next_fire_at,
+            "last_skipped_from": self.skipped_from,
+            "last_skipped_until": self.finished_at,
+            "last_skip_reason": "in_flight",
+        }
+
+    def log(self, routine_id: _uuid.UUID) -> None:
+        log.info(
+            "scheduler.slots_skipped",
+            routine_id=str(routine_id),
+            skipped_from=self.skipped_from,
+            skipped_until=self.finished_at,
+            reason="in_flight",
+        )
+
+
 async def record_result(
     session: AsyncSession,
     routine_id: _uuid.UUID,
@@ -892,6 +917,7 @@ async def record_result(
     expected_row: RoutineRow | None = None,
     producing_agent_id: str | None = None,
     problem: str | None = None,
+    finished_at: datetime | None = None,
 ) -> bool:
     """Set `last_result_tail` and `last_error` in a single UPDATE.
 
@@ -923,6 +949,9 @@ async def record_result(
     columns are untouched — a routine without a destination, a failed fire,
     and an older scheduler all write exactly what they wrote before, and a
     result still pending from an earlier successful fire stays pending.
+
+    A dispatched success with a finish time advances elapsed slots in its guarded
+    completion write using the schedule returned from the locked content row.
     """
     preview = tail
     if tail is not None and len(tail) > LAST_RESULT_TAIL_MAX:
@@ -986,9 +1015,36 @@ async def record_result(
     fired_row = expected_row or expected_private
     if fired_row is not None:
         statement = statement.where(Routine.id == fired_row.id, _writable_claim(fired_row))
-    content = await session.execute(statement.values(**values))
+    statement = statement.values(**values)
+    slot = expected_row.last_fired_slot if expected_row is not None else None
+    skip = None
+    completion_time = None
+    if error is None and slot is not None and finished_at is not None:
+        stored = (
+            await session.execute(
+                statement.returning(Routine.next_fire_at, Routine.cron_expr, Routine.timezone)
+            )
+        ).one_or_none()
+        accepted = stored is not None
+        if stored is not None:
+            completion_time = finished_at
+            due, cron_expr, timezone = stored
+            if due is not None and slot < due <= finished_at:
+                try:
+                    next_fire_at = next_slot_at_or_after(cron_expr, timezone, finished_at)
+                except Exception as exc:
+                    log.warning(
+                        "scheduler.completion_schedule_failed",
+                        routine_id=str(routine_id),
+                        error_class=type(exc).__name__,
+                    )
+                else:
+                    skip = _InFlightSkip(due, finished_at, next_fire_at)
+    else:
+        content = await session.execute(statement)
+        accepted = cast(CursorResult[Any], content).rowcount == 1
     first_problem = False
-    if error is None and problem is not None and cast(CursorResult[Any], content).rowcount == 1:
+    if error is None and problem is not None and accepted:
         streak = await session.execute(
             update(Routine)
             .where(Routine.id == routine_id, Routine.last_problem.is_(None))
@@ -1010,7 +1066,7 @@ async def record_result(
             )
         )
     elif fired_row.id == routine_id:
-        await complete_claim(session, fired_row)
+        await complete_claim(session, fired_row, finished_at=completion_time, skip=skip)
     await session.flush()
     return first_problem
 
@@ -1445,10 +1501,14 @@ async def lock_unfinished_claim(session: AsyncSession, row: RoutineRow) -> bool 
 
 
 async def complete_claim(
-    session: AsyncSession, row: RoutineRow, *, finished_at: datetime | None = None
+    session: AsyncSession,
+    row: RoutineRow,
+    *,
+    finished_at: datetime | None = None,
+    skip: _InFlightSkip | None = None,
 ) -> None:
-    """Finish only this open claim, preserving content and schedule."""
-    await session.execute(
+    """Finish only this open claim, optionally advancing its locked schedule."""
+    statement = (
         update(Routine)
         .where(_open_claim(row))
         .values(
@@ -1456,6 +1516,11 @@ async def complete_claim(
             last_finished_claim_at=Routine.last_fired_at,
         )
     )
+    if skip is not None:
+        statement = statement.values(**skip.values())
+    completed = await session.execute(statement)
+    if skip is not None and cast(CursorResult[Any], completed).rowcount == 1:
+        skip.log(row.id)
 
 
 async def _return_slot(
@@ -1638,24 +1703,12 @@ async def skip_slots_during_fire(
     if orm is None:
         return
     skipped_from = orm.next_fire_at
-    nxt = next_slot_at_or_after(orm.cron_expr, orm.timezone, finished_at)
-    await session.execute(
-        update(Routine)
-        .where(Routine.id == routine_id)
-        .values(
-            next_fire_at=nxt,
-            last_skipped_from=skipped_from,
-            last_skipped_until=finished_at,
-            last_skip_reason="in_flight",
-        )
+    assert skipped_from is not None  # The due predicate excludes NULL.
+    skip = _InFlightSkip(
+        skipped_from, finished_at, next_slot_at_or_after(orm.cron_expr, orm.timezone, finished_at)
     )
-    log.info(
-        "scheduler.slots_skipped",
-        routine_id=str(routine_id),
-        skipped_from=skipped_from,
-        skipped_until=finished_at,
-        reason="in_flight",
-    )
+    await session.execute(update(Routine).where(Routine.id == routine_id).values(**skip.values()))
+    skip.log(routine_id)
 
 
 SANDBOX_SETTER_ERASED: Final = "erased"
