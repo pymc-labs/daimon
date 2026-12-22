@@ -100,6 +100,10 @@ class RateLimited(ReadFailed):
         self.retry_after = retry_after
 
 
+class ThreadMismatch(ReadFailed):
+    """Discord returned a channel other than the requested thread in this server."""
+
+
 @dataclass(frozen=True)
 class GuildSnapshot:
     """One full read of a server, as the room rule needs it."""
@@ -109,7 +113,7 @@ class GuildSnapshot:
     role_permissions: Mapping[str, int]
     """Every role's permission bits, @everyone's (the server id) included."""
     channels: tuple[AudienceChannel, ...]
-    """The server's channels, then its active threads."""
+    """The server's channels and the threads read from Discord."""
     members: tuple[AudienceMember, ...]
     member_pages: int
     timeouts: Mapping[str, datetime] = field(default_factory=dict[str, datetime])
@@ -217,6 +221,38 @@ class DiscordRestReader:
             now=now,
         )
 
+    async def fetch_thread(
+        self, guild_id: str, thread_id: str, *, deadline: float
+    ) -> AudienceChannel:
+        """Read one thread by ID, including an archived thread."""
+        if not is_canonical_id(thread_id):
+            raise ThreadMismatch("invalid_thread_id")
+        if asyncio.get_running_loop().time() >= deadline:
+            raise ReadFailed("deadline")
+        try:
+            async with asyncio.timeout_at(deadline), self.client() as http:
+                body = await self._get(
+                    http,
+                    f"channel:{thread_id}",
+                    f"/channels/{thread_id}",
+                    None,
+                    deadline=deadline,
+                    abort_on_429=True,
+                    retry_transient=False,
+                )
+        except TimeoutError:
+            raise ReadFailed("deadline") from None
+        except httpx.HTTPError as error:
+            raise ReadFailed(type(error).__name__) from None
+        payload = _dict(body, "thread")
+        if (
+            payload.get("guild_id") != guild_id
+            or payload.get("id") != thread_id
+            or _int(payload.get("type"), "thread_type") not in _THREAD_TYPES
+        ):
+            raise ThreadMismatch("thread_mismatch")
+        return _thread(payload)
+
     def _structure(
         self, gid: str, get: Callable[..., Coroutine[Any, Any, object]], group: asyncio.TaskGroup
     ) -> tuple[asyncio.Task[object], asyncio.Task[object], asyncio.Task[object]]:
@@ -254,6 +290,7 @@ class DiscordRestReader:
         deadline: float,
         before_send: Callable[[], Awaitable[None]] | None = None,
         abort_on_429: bool = False,
+        retry_transient: bool = True,
     ) -> object:
         for _attempt in range(self._attempts):
             # Checked again after every wake: another read may have met a 429 meanwhile.
@@ -267,7 +304,9 @@ class DiscordRestReader:
                 await before_send()
             try:
                 response = await http.get(path, params=params)
-            except httpx.TransportError:
+            except httpx.TransportError as error:
+                if not retry_transient:
+                    raise ReadFailed(type(error).__name__) from None
                 await self._backoff(deadline)
                 continue
             self._note_bucket(route, response)
@@ -277,6 +316,8 @@ class DiscordRestReader:
                     raise RateLimited(retry_after)
                 continue
             if response.status_code >= 500:
+                if not retry_transient:
+                    raise ReadFailed(f"http_{response.status_code}")
                 await self._backoff(deadline)
                 continue
             return self._payload(response)
@@ -435,9 +476,9 @@ def rooms_from_snapshot(
     team_role_ids: tuple[str, ...],
     team_room_ids: tuple[str, ...] = (),
 ) -> dict[str, StoredRoom]:
-    """Each room's and active thread's facts, with a thread's parent. Pure.
+    """Each room's and observed thread's facts, with a thread's parent. Pure.
 
-    An archived thread is not in the read: the store gives it its parent's "contained"
+    For a thread absent from the snapshot the store gives it its parent's "contained"
     and makes it narrow."""
     facts = compute_room_facts(
         guild_id=snapshot.guild_id,

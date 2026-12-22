@@ -28,6 +28,7 @@ class DiscordAPI:
         self.api = RestDiscord(self.server)
         self.bot = {"id": BOT, "bot": True}
         self.bot_reads = 0
+        self.thread_reads = []
         self.bot_response = None
         self.before = None
         self.load(raw)
@@ -38,6 +39,11 @@ class DiscordAPI:
                 return await original(transport, request)
             assert request.method == "GET"
             assert request.headers["Authorization"] == f"Bot {self.token.get_secret_value()}"
+            path = request.url.path
+            channel_id = path.removeprefix("/api/v10/channels/")
+            channel_lookup = channel_id != path
+            if channel_lookup:
+                self.thread_reads.append(channel_id)
             if self.before is not None:
                 reply = await self.before(request)
                 if reply is not None:
@@ -47,7 +53,15 @@ class DiscordAPI:
                 if self.bot_response is not None:
                     return self.bot_response
                 return httpx.Response(200, json=self.bot)
-            assert request.url.path.startswith("/api/v10/guilds/")
+            if channel_lookup:
+                for server in self.api.servers.values():
+                    for thread in server.threads:
+                        if thread["id"] == channel_id:
+                            return httpx.Response(
+                                200, json={"guild_id": str(server.guild_id), **thread}
+                            )
+                return httpx.Response(404, json={"code": 10003})
+            assert path.startswith("/api/v10/guilds/")
             return await self.api.handler(request)
 
         monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", answer)

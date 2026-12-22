@@ -16,6 +16,7 @@ from daimon.core import discord_admission
 from daimon.core._models import HubOAuthKv
 from daimon.core.discord_admission import DiscordAdmission, LiveGuild
 from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.signed_evidence import EvidenceCandidate, EvidenceRefused, signed_evidence_in
 from daimon.core.stores import discord_admission_kv
 from daimon.core.stores.discord_admission_kv import COLLECTION, ROW_CODEC, mark_material_change
 from sqlalchemy import select
@@ -26,7 +27,17 @@ from packages.adapters.discord.tests.audience_fakes import rest_member
 from .discord_admission import DiscordAPI, scan_failures
 from .stores.test_discord_raw_facts import FACTS, GUILD
 from .test_config import _personal_registration_settings
-from .test_signed_evidence import ASKER, GENERAL, TEAM, THREAD, _publication
+from .test_signed_evidence import (
+    ASKER,
+    GENERAL,
+    OPERATION,
+    SMALL,
+    TEAM,
+    THREAD,
+    _install,
+    _publication,
+)
+from .test_signed_evidence import _channel as amend_channel
 
 
 async def test_live_discord_reads_only_the_tenants_server_with_a_token(
@@ -127,27 +138,22 @@ async def test_shared_discord_coalesces_a_hundred_reads(shared_discord):
     assert len(sends[f"/api/v10/guilds/{GUILD}/channels"]) == 2
 
 
-@pytest.mark.parametrize("new_thread", [False, True])
+@pytest.mark.parametrize("new_parent", [False, True])
 async def test_shared_discord_waits_for_another_readers_claim(
-    shared_discord, monkeypatch, new_thread
+    shared_discord, monkeypatch, new_parent
 ):
     discord, readers, _, sends = shared_discord
     first, second = readers(), readers()
-    if new_thread:
-        thread = discord.server.threads.pop()
+    if new_parent:
+        parent = discord.channel(SMALL)
+        discord.server.channels.remove(parent)
         assert isinstance(await discord.observe(reader=first), LiveGuild)
-        discord.server.threads.append(thread)
+        discord.server.channels.append(parent)
 
     async def read(reader):
-        if not new_thread:
+        if not new_parent:
             return await discord.observe(reader=reader)
-        return await reader.read_for_room(
-            tenant_id=derive_tenant_uuid(platform="discord", workspace_id=GUILD),
-            guild_id=GUILD,
-            parent_id=GENERAL,
-            thread_id=THREAD,
-            ready_by=asyncio.get_running_loop().time() + 5,
-        )
+        return await _read_room(reader, None, parent_id=SMALL)
 
     entered, finish, polling, check = (asyncio.Event() for _ in range(4))
 
@@ -171,52 +177,195 @@ async def test_shared_discord_waits_for_another_readers_claim(
         assert isinstance(await claimed, LiveGuild)
         check.set()
         assert isinstance(await waiting, LiveGuild)
-    assert len(sends[f"/api/v10/guilds/{GUILD}/channels"]) == (4 if new_thread else 2)
+    assert len(sends[f"/api/v10/guilds/{GUILD}/channels"]) == (4 if new_parent else 2)
+    assert not discord.thread_reads
 
 
-async def _read_room(reader, thread_id=THREAD):
+async def _read_room(reader, thread_id=THREAD, *, parent_id=GENERAL):
     return await reader.read_for_room(
         tenant_id=derive_tenant_uuid(platform="discord", workspace_id=GUILD),
         guild_id=GUILD,
-        parent_id=GENERAL,
+        parent_id=parent_id,
         thread_id=thread_id,
         ready_by=asyncio.get_running_loop().time() + 5,
     )
 
 
-@pytest.mark.parametrize("prime", [True, False])
-async def test_missing_thread_is_remembered_until_the_next_scan(shared_discord, prime):
+async def _live_evidence(room, live):
+    async with room.snapshot() as session:
+        return await signed_evidence_in(session, caller=room.caller, operation=OPERATION, live=live)
+
+
+async def _stored_admission(sessions):
+    async with sessions() as session:
+        query = select(HubOAuthKv.value).where(HubOAuthKv.collection == COLLECTION)
+        return (await session.execute(query)).scalar_one()
+
+
+@pytest.mark.parametrize(("archived", "thread_type"), [(False, 11), (True, 11), (True, 10)])
+async def test_direct_thread_lookup_is_request_local(
+    shared_discord, committing_sessionmaker, archived, thread_type
+):
+    discord, readers, advance, sends = shared_discord
+    raw = _publication()
+    if thread_type == 10:
+        raw = amend_channel(amend_channel(raw, GENERAL, type=5), THREAD, type=10)
+        discord.load(raw)
+    room = await _install(committing_sessionmaker, 0, raw)
+    reader = readers()
+    thread = discord.server.threads.pop()
+    initial = await discord.observe(reader=reader)
+    assert isinstance(initial, LiveGuild)
+    assert await _live_evidence(room, initial) == EvidenceRefused("not_public")
+    stored = await _stored_admission(committing_sessionmaker)
+    advance(2)
+
+    if archived:
+
+        async def answer(request):
+            assert request.url.path == f"/api/v10/channels/{THREAD}"
+            return httpx.Response(
+                200,
+                json=thread
+                | {
+                    "guild_id": GUILD,
+                    "thread_metadata": {"archived": True},
+                },
+            )
+
+        discord.before = answer
+    else:
+        discord.server.threads.append(thread)
+
+    for count in (1, 2):
+        result = await _read_room(reader)
+        assert isinstance(result, LiveGuild)
+        assert result.snapshot.channels[:-1] == initial.snapshot.channels
+        assert result.snapshot.channels[-1].id == THREAD
+        assert result.raw.channels[-1].id == THREAD
+        assert result.scan == initial.scan
+        evidence = await _live_evidence(room, result)
+        assert isinstance(evidence, EvidenceCandidate), evidence
+        assert evidence.facts.thread_id == THREAD
+        assert evidence.facts.thread_type == thread_type
+        assert discord.thread_reads == [THREAD] * count
+    assert len(sends[f"/api/v10/guilds/{GUILD}/channels"]) == 2
+    assert await _stored_admission(committing_sessionmaker) == stored
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "private",
+        "non-thread",
+        "wrong-parent",
+        "wrong-guild",
+        "wrong-id",
+        "parent-type",
+        "unknown-channel",
+        "missing-access",
+        "429",
+        "503",
+        "transport",
+        "timeout",
+    ],
+)
+async def test_direct_thread_lookup_refusals(
+    shared_discord, committing_sessionmaker, monkeypatch, fault
+):
+    discord, readers, _, sends = shared_discord
+    raw = _publication()
+    if fault == "parent-type":
+        raw = amend_channel(raw, GENERAL, type=5)
+        discord.load(raw)
+    room = await _install(committing_sessionmaker, 0, raw)
+    reader = readers()
+    payload = discord.server.threads.pop() | {"guild_id": GUILD}
+    cached = await discord.observe(reader=reader)
+    assert isinstance(cached, LiveGuild)
+    stored = await _stored_admission(committing_sessionmaker)
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    if fault == "timeout":
+        monkeypatch.setattr(loop, "time", lambda: now)
+
+    async def answer(request):
+        nonlocal now
+        assert request.url.path == f"/api/v10/channels/{THREAD}"
+        match fault:
+            case "429":
+                return httpx.Response(429, json={"retry_after": 30})
+            case "503":
+                return httpx.Response(503)
+            case "transport":
+                raise httpx.ReadError("offline", request=request)
+            case "timeout":
+                now += 6
+                await asyncio.Event().wait()
+            case "unknown-channel":
+                return httpx.Response(404, json={"code": 10003})
+            case "missing-access":
+                return httpx.Response(403, json={"code": 50001})
+            case "private":
+                payload["type"] = 12
+            case "non-thread":
+                payload["type"] = 0
+            case "wrong-parent":
+                payload["parent_id"] = SMALL
+            case "wrong-guild":
+                payload["guild_id"] = "4001"
+            case "wrong-id":
+                payload["id"] = SMALL
+        return httpx.Response(200, json=payload)
+
+    discord.before = answer
+    result = await _read_room(reader)
+    if fault in {"429", "503", "transport", "timeout"}:
+        assert result == "unavailable"
+    else:
+        assert isinstance(result, LiveGuild)
+        assert result.snapshot == cached.snapshot
+        assert result.raw == cached.raw
+        assert await _live_evidence(room, result) == EvidenceRefused("not_public")
+    assert discord.thread_reads == [THREAD]
+    assert len(sends[f"/api/v10/guilds/{GUILD}/channels"]) == 2
+    assert await _stored_admission(committing_sessionmaker) == stored
+
+
+async def test_direct_thread_lookup_uses_the_shared_fallback(
+    shared_discord, committing_sessionmaker
+):
+    discord, readers, advance, sends = shared_discord
+    first, second = readers(), readers()
+    thread = discord.server.threads.pop()
+    cached = await discord.observe(reader=first)
+    assert isinstance(cached, LiveGuild)
+    discord.server.threads.append(thread)
+
+    async def limited(request):
+        return httpx.Response(429, json={"retry_after": 30})
+
+    advance(59)
+    discord.server.hooks["channels"] = limited
+    result = await _read_room(second)
+    assert isinstance(result, LiveGuild)
+    assert result.snapshot.channels[:-1] == cached.snapshot.channels
+    assert result.snapshot.channels[-1].id == THREAD
+    assert discord.thread_reads == [THREAD]
+    assert len(sends[f"/api/v10/guilds/{GUILD}/channels"]) == 3
+
+    tenant = derive_tenant_uuid(platform="discord", workspace_id=GUILD)
+    await mark_material_change(committing_sessionmaker, tenant)
+    assert await _read_room(second) == "unavailable"
+    assert discord.thread_reads == [THREAD]
+
+
+async def test_missing_parent_can_use_two_reserved_sends_on_a_busy_server(shared_discord):
     discord, readers, advance, sends = shared_discord
     first, second = readers(), readers()
     channel_sends = sends[f"/api/v10/guilds/{GUILD}/channels"]
-    thread = discord.server.threads.pop()
-    if prime:
-        assert isinstance(await discord.observe(reader=first), LiveGuild)
-        advance(1)
-    first_lookup = await _read_room(first)
-    assert isinstance(first_lookup, LiveGuild)
-    assert all(channel.id != THREAD for channel in first_lookup.snapshot.channels)
-    expected_sends = 4 if prime else 2
-    assert len(channel_sends) == expected_sends
-
-    repeated = await _read_room(second)
-    assert isinstance(repeated, LiveGuild)
-    assert all(channel.id != THREAD for channel in repeated.snapshot.channels)
-    assert len(channel_sends) == expected_sends
-
-    new_id = "720000000000000098"
-    discord.server.threads.append(thread | {"id": new_id})
-    created = await _read_room(second, new_id)
-    assert isinstance(created, LiveGuild)
-    assert any(channel.id == new_id for channel in created.snapshot.channels)
-    assert len(channel_sends) == expected_sends + 2
-
-
-async def test_new_thread_can_use_two_reserved_sends_on_a_busy_server(shared_discord):
-    discord, readers, advance, sends = shared_discord
-    first, second = readers(), readers()
-    channel_sends = sends[f"/api/v10/guilds/{GUILD}/channels"]
-    thread = discord.server.threads.pop()
+    parent = discord.channel(SMALL)
+    discord.server.channels.remove(parent)
 
     assert isinstance(await discord.observe(reader=first), LiveGuild)
     for _ in range(2):
@@ -225,11 +374,12 @@ async def test_new_thread_can_use_two_reserved_sends_on_a_busy_server(shared_dis
     assert len(channel_sends) == 6
 
     advance(4.8)
-    discord.server.threads.append(thread)
-    result = await _read_room(second)
+    discord.server.channels.append(parent)
+    result = await _read_room(second, None, parent_id=SMALL)
     assert isinstance(result, LiveGuild)
-    assert any(channel.id == THREAD for channel in result.snapshot.channels)
+    assert any(channel.id == SMALL for channel in result.snapshot.channels)
     assert len(channel_sends) == 8
+    assert not discord.thread_reads
 
     advance(16)
     await mark_material_change(
@@ -250,11 +400,12 @@ async def test_budget_exhaustion_only_blocks_the_missing_room(shared_discord):
         row.send_timestamps = [now] * 8
 
     known, unknown = await asyncio.gather(
-        _read_room(reader), _read_room(reader, "720000000000000099")
+        _read_room(reader), _read_room(reader, None, parent_id="720000000000000099")
     )
     assert isinstance(known, LiveGuild)
     assert unknown == "unavailable"
     assert len(channel_sends) == 2
+    assert not discord.thread_reads
 
 
 async def test_bot_refusal_reaches_another_readers_waiter(shared_discord, monkeypatch):

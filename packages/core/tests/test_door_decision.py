@@ -1554,12 +1554,10 @@ async def test_live_discord_admin_requires_current_guild_permissions(api, read_s
 
 
 @pytest.mark.parametrize(
-    ("primed", "created", "sends"),
-    [(True, True, 4), (True, False, 4), (False, False, 2)],
+    ("primed", "created"),
+    [(True, True), (True, False), (False, False)],
 )
-async def test_live_discord_rescans_once_for_a_thread_missing_from_cache(
-    api, read_setup, primed, created, sends
-):
+async def test_live_discord_looks_up_a_thread_missing_from_cache(api, read_setup, primed, created):
     setup = read_setup
     discord = setup.discord
     (thread,) = discord.server.threads
@@ -1574,7 +1572,8 @@ async def test_live_discord_rescans_once_for_a_thread_missing_from_cache(
         assert THREAD_KEY in decision.history.open_threads
     else:
         await _refused(setup, api, "access")
-    assert discord.server.reads["channels"] == sends
+    assert discord.thread_reads == [THREAD]
+    assert discord.server.reads["channels"] == 2
 
 
 async def test_live_discord_reparented_thread_requires_actual_parent(read_setup):

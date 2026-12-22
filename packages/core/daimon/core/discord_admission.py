@@ -20,6 +20,7 @@ from daimon.core.discord_rest import (
     GuildSnapshot,
     RateLimited,
     ReadFailed,
+    ThreadMismatch,
     ValidatedScan,
     ValidationError,
     raw_facts_of,
@@ -27,7 +28,7 @@ from daimon.core.discord_rest import (
     validate_rest_payloads,
 )
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.signed_contents import ROOM_TYPES, ScanFacts, is_canonical_id
+from daimon.core.signed_contents import ROOM_TYPES, THREAD_PARENT_TYPES, ScanFacts, is_canonical_id
 from daimon.core.stores.audience_facts import StoredRoom
 from daimon.core.stores.discord_admission_kv import (
     DbNow,
@@ -74,6 +75,10 @@ class LiveGuild:
 class _ScopeDenied(ReadFailed):
     """Discord explicitly refused access to the requested scope."""
 
+    def __init__(self, status: int, code: int) -> None:
+        super().__init__(f"http_{status}")
+        self.code = code
+
 
 class _Reader(DiscordRestReader):
     def _payload(self, response: httpx.Response) -> object:
@@ -88,7 +93,7 @@ class _Reader(DiscordRestReader):
                 (status == 403 and code in (50001, 50013))
                 or (status == 404 and code in (10003, 10004, 10007))
             ):
-                raise _ScopeDenied(f"http_{status}")
+                raise _ScopeDenied(status, code)
             raise ReadFailed(f"http_{status}")
         return body
 
@@ -213,10 +218,42 @@ class DiscordAdmission:
         return await self._read(tenant_id, guild_id, ready_by, ())
 
     async def read_for_room(
-        self, *, tenant_id: UUID, guild_id: str, parent_id: str, thread_id: str, ready_by: float
+        self,
+        *,
+        tenant_id: UUID,
+        guild_id: str,
+        parent_id: str,
+        thread_id: str | None,
+        ready_by: float,
     ) -> LiveGuild | DiscordFailure:
-        """Refresh a cached scan that predates the requested room or thread."""
-        return await self._read(tenant_id, guild_id, ready_by, (parent_id, thread_id))
+        """Read shared room permissions and look up a missing thread for this read."""
+        live = await self._read(tenant_id, guild_id, ready_by, (parent_id,))
+        if not isinstance(live, LiveGuild) or thread_id is None or self._reader is None:
+            return live
+        channels = {channel.id: channel for channel in live.snapshot.channels}
+        parent = channels.get(parent_id)
+        if parent is None or thread_id in channels:
+            return live
+
+        try:
+            thread = await self._reader.fetch_thread(guild_id, thread_id, deadline=ready_by)
+        except ThreadMismatch:
+            return live
+        except _ScopeDenied as error:
+            if error.code in (10003, 50001):
+                return live
+            return _failed(guild_id, "unavailable", error.reason)
+        except ReadFailed as error:
+            return _failed(guild_id, "unavailable", error.reason)
+        if (
+            thread.type not in (10, 11)
+            or thread.parent_id != parent_id
+            or parent.type not in THREAD_PARENT_TYPES[thread.type]
+        ):
+            return live
+
+        snapshot = replace(live.snapshot, channels=(*live.snapshot.channels, thread))
+        return replace(live, snapshot=snapshot, raw=raw_facts_of(snapshot))
 
     async def _read(
         self, tenant_id: UUID, guild_id: str, ready_by: float, room_ids: tuple[str, ...]
