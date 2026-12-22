@@ -10,6 +10,8 @@ from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.authz import Surface
 from daimon.core.errors import UserFacingError
 from daimon.core.membership import CachedMembershipResolver, Membership
+from daimon.core.membership_subject import membership_refusal, resolve_subject
+from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role, TenantRow
 from daimon.core.stores.identity import find_platform_principal, get_or_create_platform_principal
 from daimon.core.stores.thread_agent_bindings import create_binding
@@ -156,7 +158,12 @@ def _member_deps(
 
 
 async def _admit_linked(
-    deps: TurnDeps, tenant: TenantRow, role_ids: tuple[str, ...] = (), role: Role | None = None
+    deps: TurnDeps,
+    tenant: TenantRow,
+    role_ids: tuple[str, ...] = (),
+    role: Role | None = None,
+    *,
+    principal_platform: str = "discord",
 ) -> Admission:
     """A web turn of a member whose linked Discord account the member mirror lists."""
     return await admit_chat(
@@ -168,7 +175,7 @@ async def _admit_linked(
         thread_id=THREAD,
         now=_NOW,
         surface=Surface.WEB,
-        principal_platform="discord",
+        principal_platform=principal_platform,
         role=role,
         role_ids=role_ids,
         verified_membership=True,
@@ -192,20 +199,66 @@ async def test_a_role_gated_agent_runs_in_the_web_chat_while_discord_says_the_ro
 
 
 @pytest.mark.parametrize(
-    "live",
-    [Membership(is_member=False), Membership(is_member=True), Membership(), None],
+    ("live", "reason"),
+    [
+        (Membership(is_member=False), "invoker_not_allowed"),
+        (Membership(is_member=True), "invoker_not_allowed"),
+        (Membership(), "membership_unavailable"),
+        (None, "invoker_not_allowed"),
+    ],
     ids=["left", "role-removed", "discord-unreachable", "no-resolver"],
 )
+@pytest.mark.parametrize("checkpoint", ["admission", "reauthorization"])
 async def test_a_role_gated_agent_refuses_a_mirror_holder_discord_does_not_confirm(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
     live: Membership | None,
+    reason: str,
+    checkpoint: str,
 ) -> None:
     tenant = await _seed_admittable_tenant(db_session, policy=_GATED)
+    if checkpoint == "reauthorization":
+        ready = _member_deps(
+            db_session_factory, tmp_path, tenant, [Membership(is_member=True, role_ids=("9001",))]
+        )
+        admitted = await _admit_linked(ready, tenant, role_ids=("9001",))
     deps = _member_deps(db_session_factory, tmp_path, tenant, None if live is None else [live])
+    with pytest.raises(AdmissionDenied, match=reason):
+        if checkpoint == "admission":
+            await _admit_linked(deps, tenant, role_ids=("9001",))
+        else:
+            await reauthorize(deps, admitted)
+
+
+async def test_a_web_role_gate_with_a_non_discord_principal_keeps_the_denial(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    tenant = await _seed_admittable_tenant(db_session, policy=None)
+    deps = _member_deps(db_session_factory, tmp_path, tenant, [Membership()])
+    admitted = await _admit_linked(deps, tenant, principal_platform="slack")
+    await set_access_policy(db_session, tenant_id=tenant.id, policy=_GATED)
+    await db_session.commit()
     with pytest.raises(AdmissionDenied, match="invoker_not_allowed"):
-        await reauthorize(deps, await _admit_linked(deps, tenant, role_ids=("9001",)))
+        await reauthorize(deps, admitted)
+    with pytest.raises(AdmissionDenied, match="invoker_not_allowed"):
+        await _admit_linked(deps, tenant, principal_platform="slack")
+
+
+async def test_a_non_discord_tenant_cannot_use_discord_to_check_membership(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    tenant = await _seed_admittable_tenant(db_session, policy=None, platform="slack")
+    deps = _member_deps(db_session_factory, tmp_path, tenant, [Membership()])
+    subject = await resolve_subject(
+        db_session_factory, deps.membership_resolver, tenant_id=tenant.id, user_id="U1"
+    )
+    assert subject.verified_membership is None
+    assert membership_refusal(subject) == "invoker_not_allowed"
 
 
 async def test_a_web_admin_passes_a_workspace_role_list_only_as_a_live_discord_admin(

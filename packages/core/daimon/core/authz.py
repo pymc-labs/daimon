@@ -225,6 +225,9 @@ class Subject:
     origin_channel_ids: frozenset[str] = frozenset()
     # The deployment operator's own CLI: no person's request, the recovery path.
     operator: bool = False
+    # A configured Discord resolver was asked and could not confirm membership.
+    # Used for refusal copy after a check, never as evidence of access.
+    membership_lookup_failed: bool = False
 
     @property
     def inside(self) -> frozenset[str]:

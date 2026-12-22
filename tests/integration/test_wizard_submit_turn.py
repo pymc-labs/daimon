@@ -55,6 +55,7 @@ from daimon.core.stores.turn_card_intents import list_recoverable_turn_card_inte
 from daimon.core.stores.wizard_session import get_wizard_session
 from daimon.core.turn import run as run_module
 from daimon.core.turn.deps import build_turn_deps
+from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn_queue import TurnTicket
@@ -1723,6 +1724,52 @@ async def test_a_bind_phase_ceiling_does_not_escape_the_background_task(
         if "view" in call.kwargs
     ]
     assert posted_texts, "the bind-phase ceiling must render through the existing turn-failure path"
+
+
+@pytest.mark.parametrize("phase", ["bind_session", "run_prepared_turn"])
+async def test_a_wizard_membership_refusal_ends_the_original_card_once(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], phase: str
+) -> None:
+    tenant = await _seed_funded_tenant(db_session, workspace_id="800009002")
+    row = await _seed_review_row(db_session_factory, tenant=tenant)
+    channel = _make_channel(thread_id=5009, parent_id=4009)
+    stream_hits: list[str] = []
+    router = _build_router(str(tenant.id), sent_events=[], stream_hits=stream_hits)
+    bot = _make_bot(_make_runtime(db_session_factory, router))
+    interaction = _interaction(user_id=_REQUESTER_ID, client=bot, channel=channel, guild_id=123)
+
+    with (
+        patch("daimon.core.turn.prepare.create_session", new_callable=AsyncMock) as create_session,
+        patch(
+            f"daimon.adapters.discord.wizard_submit.{phase}",
+            new_callable=AsyncMock,
+            side_effect=AdmissionDenied(reason="membership_unavailable"),
+        ) as refuse,
+        patch("daimon.adapters.discord.wizard_submit.sentry_sdk.capture_exception") as capture,
+    ):
+        create_session.return_value = ma_session(
+            id="sess_membership_wizard", agent_id=_AGENT_ID, model=_MODEL_ID, environment_id=_ENV_ID
+        )
+        item = await WizardSubmitButton.from_custom_id(
+            interaction, MagicMock(), _submit_match(row.id)
+        )
+        assert await item.interaction_check(interaction) is True
+        await item.callback(interaction)
+        await asyncio.gather(*bot._bg_tasks)  # pyright: ignore[reportPrivateUsage]
+
+    refuse.assert_awaited_once()
+    capture.assert_not_called()
+    assert not stream_hits
+    channel.send.assert_awaited_once()
+    edits = channel.send.return_value.edit.await_args_list
+    notices = [
+        "\n".join(component_text(call.kwargs["view"].to_components()))
+        for call in edits
+        if "view" in call.kwargs
+    ]
+    assert sum("Try again in a minute." in text for text in notices) == 1, notices
+    async with db_session_factory() as session:
+        assert not await list_recoverable_turn_card_intents(session, platform="discord")
 
 
 @pytest.mark.parametrize(

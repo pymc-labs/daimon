@@ -82,6 +82,8 @@ def test_a_refused_routine_shows_only_a_person_facing_detail() -> None:
     internal = AdmissionDenied(reason="backend_unsupported", detail=COORDINATOR_DETAIL)
     assert refusal_text(internal) is None
     assert refusal_text(AdmissionDenied(reason="invoker_not_allowed")) is None
+    membership = refusal_text(AdmissionDenied(reason="membership_unavailable"))
+    assert membership is not None and "Try again in a minute." in membership
 
 
 async def test_a_step_saves_its_snapshot_before_the_session_id(

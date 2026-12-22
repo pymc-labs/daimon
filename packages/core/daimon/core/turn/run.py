@@ -131,6 +131,7 @@ from daimon.core.turn.approvals import (
     unattended_decider,
 )
 from daimon.core.turn.binding import prepared_persistence
+from daimon.core.turn.bookkeeping import release_turn_markers
 from daimon.core.turn.ceiling import (
     ceiling_error,
     current_turn_deadline,
@@ -550,6 +551,9 @@ class _DeferredFailureLifecycle:
 
     async def on_terminal_failure(self, state: TurnState, err: Exception) -> None:
         self._held = (state, err)
+
+    def discard_held_failure(self) -> None:
+        self._held = None
 
     async def on_sse_event(self, event: RawMessageStreamEvent) -> None:
         await self.inner.on_sse_event(event)
@@ -1691,6 +1695,8 @@ async def run_prepared_turn(
                     mention_check=mention_check,
                 )
     except BaseException as exc:
+        if sent and isinstance(exc, AdmissionDenied):
+            exc.send_attempted = True
         observation.finish(error=exc)
         # A cancelled turn has no answer to keep; its question stays unanswered.
         if kept_question is not None and isinstance(exc, Exception):
@@ -3284,6 +3290,18 @@ async def run_prepared_turn_impl(
                     SEND_CLAIM.reset(notice_claiming)
                 await cancel_and_drain(mirror_task)
         except Exception as exc:
+            if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
+                first_attempt.discard_held_failure()
+                if (observation := current_outcome.get()) is not None:
+                    observation.finish(error=exc)
+                replacement_id = active_mapping_id_cell[0]
+                if recovered_cell[0] and replacement_id is not None and active_turn_message_id:
+                    await release_turn_markers(
+                        deps.sessionmaker,
+                        deps.running_turns,
+                        {replacement_id: active_turn_message_id},
+                    )
+                raise
             if (observation := current_outcome.get()) is not None:
                 observation.finish(error=exc, reason=TerminationReason.RECOVERY_FAILED)
             await first_attempt.flush_held_failure(TerminationReason.RECOVERY_FAILED)

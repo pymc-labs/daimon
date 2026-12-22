@@ -29,7 +29,7 @@ from typing import Any, Final, Self, cast
 
 import structlog
 from cachetools import TTLCache
-from daimon.adapters.discord.bot import DaimonBot
+from daimon.adapters.discord.bot import DaimonBot, admission_refusal_message
 from daimon.adapters.discord.card import card_rows, card_view, notice_card
 from daimon.adapters.discord.checks import member_role_ids
 from daimon.core.authz import AgentRef
@@ -280,6 +280,8 @@ async def press_private_answer(interaction: discord.Interaction[commands.Bot], t
         await _tell(interaction, BUSY)
     elif outcome == "refused":
         await _tell(interaction, _ACCESS_REFUSED)
+    elif outcome == "membership_unavailable":
+        await _tell(interaction, admission_refusal_message(outcome, bot.runtime.settings))
     elif outcome == "failed":
         await _tell(interaction, FAILED)
 

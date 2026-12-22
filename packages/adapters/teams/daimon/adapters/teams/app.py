@@ -304,6 +304,7 @@ _DENIALS: dict[AdmissionDenialReason, str] = {
     "cap_exceeded": "turn.skipped.over_cap",
     "allowance_exhausted": "turn.skipped.allowance_exhausted",
     "invoker_not_allowed": "turn.skipped.invoker_not_allowed",
+    "membership_unavailable": "turn.skipped.membership_unavailable",
     "runs_elsewhere": "turn.skipped.runs_elsewhere",
     "channel_budget_exceeded": "turn.skipped.channel_budget_exceeded",
     "writers_none": "turn.skipped.writers_none",

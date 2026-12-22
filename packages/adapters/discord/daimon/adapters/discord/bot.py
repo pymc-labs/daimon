@@ -680,6 +680,7 @@ class _TurnFailureSurface:
 
     thread: discord.Thread | None = None
     end_card: Callable[[str], Awaitable[None]] | None = None
+    discard_card_for_retry: Callable[[], Awaitable[None]] | None = None
     #: The Private answer this turn may offer (`audience_hold` `on` or `shadow` only).
     private_offer: PrivateOffer | None = None
     #: Whether gate A refused an output of this turn (its audience latch failed).
@@ -4147,6 +4148,11 @@ class DaimonBot(commands.Bot):
             discord.HTTPException,
             SQLAlchemyError,
         ) as exc:
+            if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
+                await self._render_turn_error(
+                    message, tenant_id, guild_id, rid, exc, surface=surface
+                )
+                return
             log_anthropic_overload(
                 exc,
                 tenant_id=tenant_id,
@@ -4281,8 +4287,11 @@ class DaimonBot(commands.Bot):
                 log.info("turn.error_not_posted", reason="thread_stopped", thread_id=thread.id)
                 return
         try:
-            _capture_turn_error(exc, rid=rid, tenant_id=tenant_id, guild_id=guild_id)
-            error_text = render_error(exc, request_id=rid)
+            if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
+                error_text = admission_refusal_message(exc.reason, self.runtime.settings)
+            else:
+                _capture_turn_error(exc, rid=rid, tenant_id=tenant_id, guild_id=guild_id)
+                error_text = render_error(exc, request_id=rid)
             if surface is not None and surface.end_card is not None:
                 try:
                     await surface.end_card(error_text)
@@ -4923,12 +4932,29 @@ class DaimonBot(commands.Bot):
     ) -> None:
         """Turn a failed continuation's still-pending card into plain copy; never raises."""
 
+        membership_refusal = (
+            exc
+            if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable"
+            else None
+        )
+        if membership_refusal is not None and not membership_refusal.send_attempted:
+            if surface.discard_card_for_retry is not None:
+                try:
+                    await surface.discard_card_for_retry()
+                except Exception as card_exc:
+                    log.warning(
+                        "continuation.retry_card_cleanup_failed", error_type=type(card_exc).__name__
+                    )
+            return
         if surface.end_card is None or (
             surface.thread is not None and self._thread_stops.get(surface.thread.id) is not None
         ):
             return
-        rid = bound_request_id()
-        text = render_error(exc, request_id=rid)
+        text = (
+            admission_refusal_message(membership_refusal.reason, self.runtime.settings)
+            if membership_refusal is not None
+            else render_error(exc, request_id=bound_request_id())
+        )
         try:
             await surface.end_card(text)
         except Exception as card_exc:  # best effort: the row is settled either way
@@ -5195,6 +5221,24 @@ class DaimonBot(commands.Bot):
 
         surface.end_card = _end_card_with_error
 
+        async def _discard_card_for_retry() -> None:
+            current = lifecycle_holder[0]
+            if current.ended:
+                return
+            deleted_id = await current.discard_for_retry()
+            if deleted_id != current.card_message_id or (
+                deleted_id is None and current.first_post_attempted
+            ):
+                return
+            await retire_terminal_turn_card(
+                self.runtime.sessionmaker,
+                intent_id=turn_card_intent.id,
+                expected_message_id=deleted_id,
+                no_post_confirmed=not current.first_post_attempted,
+            )
+
+        surface.discard_card_for_retry = _discard_card_for_retry
+
         origin_context = turn_origin(
             self.runtime.sessionmaker,
             tenant_id=tenant_id,
@@ -5423,6 +5467,7 @@ class DaimonBot(commands.Bot):
                 await end_card_refused_by_the_room(lifecycle_holder[0], surface.end_card)
                 # The run ended the card itself (answer, or red error card).
                 surface.end_card = None
+                surface.discard_card_for_retry = None
                 archive_after = await self._archive_requested(origin.id)
         finally:
             await self._interrupt_stopped_turn(
@@ -6045,9 +6090,9 @@ class DaimonBot(commands.Bot):
                     user_id=str(message.author.id),
                 )
                 await self._signal_protected_channel(message)
-            elif err.reason == "invoker_not_allowed":
+            elif err.reason in ("invoker_not_allowed", "membership_unavailable"):
                 log.info(
-                    "turn.skipped.invoker_not_allowed",
+                    f"turn.skipped.{err.reason}",
                     guild_id=guild_id,
                     user_id=str(message.author.id),
                 )

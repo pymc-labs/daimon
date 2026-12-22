@@ -681,9 +681,11 @@ async def test_racing_button_clickers_switch_once_and_queue_no_continuation(
         )
 
 
+@pytest.mark.parametrize("unavailable", [False, True])
 async def test_handoff_role_gate_fetches_target_invoker_membership_before_binding(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    unavailable: bool,
 ) -> None:
     from daimon.core.access_policy import AgentRule
     from daimon.core.membership import CachedMembershipResolver, Membership
@@ -697,10 +699,9 @@ async def test_handoff_role_gate_fetches_target_invoker_membership_before_bindin
         ),
     )
     await db_session.commit()
-    facts = [Membership(is_member=True, is_admin=True)]
 
     async def fetch(*_args: object) -> Membership:
-        return facts[0]
+        return Membership() if unavailable else Membership(is_member=True, is_admin=True)
 
     resolver = CachedMembershipResolver(fetch)
     async with db_session_factory() as session:
@@ -718,7 +719,15 @@ async def test_handoff_role_gate_fetches_target_invoker_membership_before_bindin
                 now=_NOW,
                 membership_resolver=resolver,
             )
-        assert exc.value.refusal.reason == "invoker_not_allowed"
+        assert exc.value.refusal.reason == (
+            "membership_unavailable" if unavailable else "invoker_not_allowed"
+        )
+        if unavailable:
+            from daimon.core.thread_handoff import render_handoff_refused
+
+            assert "Try again in a minute." in render_handoff_refused(
+                exc.value.refusal, channel="here"
+            )
         assert (
             await get_binding(
                 session,

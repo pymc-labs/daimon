@@ -108,6 +108,7 @@ from daimon.core.stores.security_audit import list_events
 from daimon.core.tenant_balance import debit_amount
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn.admission import Admission
+from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.state import TurnState
 from daimon.testing.asgi import call_mcp_tool, mcp_session
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
@@ -266,6 +267,14 @@ def _runtime(
         settings=settings,  # type: ignore[arg-type]
         deployment_default=DeploymentDefault(environment_name=environment_name),
     )
+
+
+def test_unavailable_membership_asks_the_mcp_caller_to_retry() -> None:
+    text = agent_chat._denied_text(
+        AdmissionDenied(reason="membership_unavailable"), "Nothing was started."
+    )
+    assert "Try again in a minute." in text
+    assert "Ask an admin" not in text
 
 
 def _auth(agent_id: uuid.UUID | None = _AGENT_UUID) -> AuthIdentity:

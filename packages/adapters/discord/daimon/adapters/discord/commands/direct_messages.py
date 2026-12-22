@@ -93,7 +93,7 @@ from daimon.core.handoff_context import TranscriptTurn
 from daimon.core.logging_setup import is_shutting_down
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import MAResolverMissError
-from daimon.core.membership_subject import resolve_subject
+from daimon.core.membership_subject import membership_refusal, resolve_subject
 from daimon.core.platform_words import DESCRIPTIONS
 from daimon.core.setup_conversations import BoundAgentUnavailable
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
@@ -150,7 +150,9 @@ _DROPPED_NOTICE = "Your message wasn't sent. Please send it again."
 _EMPTY_NOTICE = "Send a text message to continue this conversation."
 _SEEN_REACTION = "👀"
 
-PrivateAnswerStart = Literal["started", "busy", "dm_failed", "refused", "failed"]
+PrivateAnswerStart = Literal[
+    "started", "busy", "dm_failed", "refused", "membership_unavailable", "failed"
+]
 """How a Private answer press went: the turn ran, the DM was busy, the DM could not be
 opened, access refused it, or it failed."""
 
@@ -325,10 +327,11 @@ class DirectMessageCog(commands.Cog):
             self._suppress(message, "dm_policy")
             return _Eligibility()
         subject = await self._subject(tenant.id, message.author.id)
-        if subject.verified_membership is None:
-            return _Eligibility(unknown=True)
         if subject.verified_membership is not True:
-            self._suppress(message, "invoker_not_allowed")
+            refusal = membership_refusal(subject)
+            if refusal == "membership_unavailable":
+                return _Eligibility(unknown=True)
+            self._suppress(message, refusal)
             return _Eligibility()
         if not authorize(policy, subject=subject, action=Action.START_TURN):
             self._suppress(message, "invoker_not_allowed")
@@ -398,6 +401,8 @@ class DirectMessageCog(commands.Cog):
                 agent_name=name,
             )
         except (DaimonError, MAResolverMissError, anthropic.APIError) as exc:
+            if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
+                return _Eligibility(unknown=True)
             if (isinstance(exc, AdmissionDenied) and exc.reason in _ACCESS_DENIALS) or isinstance(
                 exc,
                 (
@@ -463,7 +468,7 @@ class DirectMessageCog(commands.Cog):
             return None
         if unknown:
             await message.channel.send(
-                "Server membership is temporarily unavailable. Please retry.",
+                admission_refusal_message("membership_unavailable", self.bot.runtime.settings),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return None
@@ -544,7 +549,9 @@ class DirectMessageCog(commands.Cog):
                     return
                 if found.unknown:
                     await message.channel.send(
-                        "Server membership is temporarily unavailable. Please retry."
+                        admission_refusal_message(
+                            "membership_unavailable", self.bot.runtime.settings
+                        )
                     )
                     return
                 if found.admission is None:
@@ -748,7 +755,9 @@ class DirectMessageCog(commands.Cog):
                     found = await self._eligible(tenant, request)
                 admission = found.admission
                 if found.unknown:
-                    text = "Server membership is temporarily unavailable. Please retry."
+                    text = admission_refusal_message(
+                        "membership_unavailable", self.bot.runtime.settings
+                    )
                 elif tenant is not None and found.agents:
                     choices = [_Choice(tenant, None, name) for name in found.agents]
                     await self._offer(request, choices, expected_scope_id=current.scope_id)
@@ -828,9 +837,11 @@ class DirectMessageCog(commands.Cog):
                         policy = await load_dm_access_policy(session, tenant_id=tenant.id)
                     # The same access a DM turn checks, so a start is never a silent turn.
                     subject = await self._subject(tenant.id, user.id)
-                    if subject.verified_membership is not True or not authorize(
-                        policy, subject=subject, action=Action.START_TURN
-                    ):
+                    if subject.verified_membership is not True:
+                        if membership_refusal(subject) == "membership_unavailable":
+                            return "membership_unavailable"
+                        return "refused"
+                    if not authorize(policy, subject=subject, action=Action.START_TURN):
                         return "refused"
                     async with runtime.sessionmaker() as session:
                         standing = await requester_standing(
@@ -855,6 +866,8 @@ class DirectMessageCog(commands.Cog):
                     )
                 except AdmissionDenied as exc:
                     self._suppress(request, exc.reason)
+                    if exc.reason == "membership_unavailable":
+                        return exc.reason
                     return "refused"
                 except _DM_FAILURES as exc:
                     log.warning(
@@ -1607,8 +1620,14 @@ class DirectMessageCog(commands.Cog):
                 or not tenant_ready(tenant)
                 or not self.bot.allows_tenant(tenant)
                 or not recipient_policy.allows(str(message.author.id))
-                or subject.verified_membership is not True
-                or not authorize(policy, subject=subject, action=Action.START_TURN)
+            ):
+                self._suppress(message, "active_access_revoked")
+                return
+            refusal = membership_refusal(subject)
+            if refusal == "membership_unavailable":
+                raise AdmissionDenied(reason=refusal)
+            if subject.verified_membership is not True or not authorize(
+                policy, subject=subject, action=Action.START_TURN
             ):
                 self._suppress(message, "active_access_revoked")
                 return
@@ -1774,6 +1793,20 @@ class DirectMessageCog(commands.Cog):
             if reply is not None:
                 self._deliver_files(message, reply, cards[-1] if cards else None)
         except _DM_FAILURES as exc:
+            if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
+                current = cards[-1] if cards else None
+                if current is not None and current.ended:
+                    return
+                text = admission_refusal_message(exc.reason, runtime.settings, in_dm=True)
+                with contextlib.suppress(discord.HTTPException):
+                    if current is not None and current.message_ref is not None:
+                        await current.end_card(text)
+                    else:
+                        await message.channel.send(
+                            view=notice_card(text),
+                            allowed_mentions=discord.AllowedMentions.none(),
+                        )
+                return
             log_anthropic_overload(
                 exc,
                 tenant_id=conversation.tenant_id,

@@ -130,9 +130,18 @@ async def test_owner_check_denies_and_forgets_a_denial(monkeypatch: pytest.Monke
 async def test_owner_check_raises_when_the_platform_cannot_say(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    check, _ = _check(monkeypatch, [RuntimeError("down")], _Clock())
-    with pytest.raises(RuntimeError):
+    from daimon.core.turn.errors import AdmissionDenied
+    from daimon.core.workflows.step_errors import classify_step_error
+
+    unknown = replace(
+        OWNER, verified_membership=None, membership_fresh=False, membership_lookup_failed=True
+    )
+    check, calls = _check(monkeypatch, [unknown, OWNER], _Clock())
+    with pytest.raises(AdmissionDenied, match="membership_unavailable") as refused:
         await check(POLICY, AGENT)
+    assert classify_step_error(refused.value, site="test").error_class == "retryable"
+    assert await check(POLICY, AGENT)
+    assert len(calls) == 2, "a temporary refusal is never cached as an authorization"
 
 
 async def test_owner_check_without_an_owner_denies() -> None:
