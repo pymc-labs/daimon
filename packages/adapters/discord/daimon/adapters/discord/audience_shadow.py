@@ -56,8 +56,8 @@ from daimon.adapters.discord.audience_fold import (
     rows_of,
     tighten,
 )
-from daimon.adapters.discord.audience_rest import GuildSnapshot
 from daimon.core.audience_facts import AudienceChannel
+from daimon.core.discord_rest import GuildSnapshot
 from daimon.core.stores.audience_facts import StoredRoom
 
 log = structlog.get_logger(__name__)

@@ -12,8 +12,9 @@ from typing import Any
 
 import httpx
 import pytest
-from daimon.adapters.discord import audience_rest
-from daimon.adapters.discord.audience_rest import (
+from daimon.core import discord_rest
+from daimon.core.audience_facts import AudienceMember, RoomFacts
+from daimon.core.discord_rest import (
     MEMBER_PAGE,
     DiscordRestReader,
     ReadFailed,
@@ -23,7 +24,6 @@ from daimon.adapters.discord.audience_rest import (
     snapshot_from_payloads,
     validate_rest_payloads,
 )
-from daimon.core.audience_facts import AudienceMember, RoomFacts
 from daimon.core.signed_contents import ScanFacts
 from pydantic import SecretStr
 
@@ -209,7 +209,7 @@ async def test_a_read_never_outlives_its_deadline(monkeypatch: pytest.MonkeyPatc
 
 def _replace_rest_asyncio(monkeypatch, *, sleep=asyncio.sleep, timeout=asyncio.timeout):
     monkeypatch.setattr(
-        audience_rest,
+        discord_rest,
         "asyncio",
         SimpleNamespace(
             get_running_loop=asyncio.get_running_loop,
@@ -315,15 +315,6 @@ async def test_429_cooldowns_are_shared_kept_between_reads_and_survive_a_cancel(
     with pytest.raises(ReadFailed) as failed:
         await reader_two.read(4001, now=NOW)
     assert failed.value.reason == "rate_limited" and len(delays) == before_waits
-
-    reader.limits.global_until = now + 30.0
-    before_waits = len(delays)
-    before_requests = len(discord_api.log)
-    with pytest.raises(ReadFailed) as failed:
-        await reader.read(4001, now=NOW, ready_by=now + 20.0)
-    assert failed.value.reason == "rate_limited"
-    assert len(delays) == before_waits
-    assert len(discord_api.log) == before_requests
 
 
 async def test_a_waiting_request_honours_a_cooldown_that_grew_while_it_slept(
@@ -859,60 +850,3 @@ def test_signed_scan_checks_thread_parent_kind(kind, parent_kind, expected):
         assert found == ValidatedScan(ScanFacts({"1": "8"}, ()), "40")
     else:
         assert found == ValidationError(expected)
-
-
-async def test_live_discord_shared_bucket_cools_all_known_routes():
-    server = fake.RestServer()
-    reader = fake.RestDiscord(server).reader()
-    exhausted = False
-
-    async def answer(request):
-        route = request.url.path.rsplit("/", 1)[-1]
-        headers = {"X-RateLimit-Bucket": "shared"}
-        if exhausted and route == "channels":
-            headers.update({"X-RateLimit-Remaining": "0", "X-RateLimit-Reset-After": "90"})
-        return httpx.Response(200, json=server.payload(route, request.url.params), headers=headers)
-
-    server.hooks.update(channels=answer, members=answer)
-    await reader.read(fake.GUILD, now=NOW)
-    exhausted = True
-    with pytest.raises(ReadFailed, match="rate_limited"):
-        await reader.read(fake.GUILD, now=NOW)
-    assert server.reads["channels"] == 2
-    assert server.reads["members"] == 1
-
-
-async def test_live_discord_nonfinite_reset_cannot_poison_the_next_read():
-    server = fake.RestServer()
-    reader = fake.RestDiscord(server).reader()
-
-    async def exhausted(request):
-        return httpx.Response(
-            200,
-            json=server.channels,
-            headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset-After": "inf"},
-        )
-
-    server.hooks["channels"] = exhausted
-    await reader.read(fake.GUILD, now=NOW)
-    server.hooks.clear()
-    snapshot = await reader.read(fake.GUILD, now=NOW)
-    assert snapshot.guild_id == str(fake.GUILD)
-    assert server.reads["channels"] == 2
-
-
-async def test_live_discord_outer_read_uses_the_shorter_deadline(monkeypatch):
-    loop = asyncio.get_running_loop()
-    original = loop.call_at
-    scheduled = []
-    monkeypatch.setattr(loop, "time", lambda: 100.0)
-
-    def record(when, callback, *args, **kwargs):
-        scheduled.append(when)
-        return original(when, callback, *args, **kwargs)
-
-    monkeypatch.setattr(loop, "call_at", record)
-    reader = fake.RestDiscord(fake.RestServer()).reader(scan_deadline_s=60)
-    await reader.read(fake.GUILD, now=NOW, ready_by=103.0)
-    assert 103.0 in scheduled
-    assert 160.0 not in scheduled

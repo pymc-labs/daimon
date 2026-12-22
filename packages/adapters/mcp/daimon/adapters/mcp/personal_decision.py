@@ -37,7 +37,7 @@ from daimon.core.anthropic_guard import AnthropicDisabled
 from daimon.core.config import DoorServer, Settings
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.defaults.ma_index import list_agents_by_tenants
-from daimon.core.discord_admission import LiveGuild, read_discord
+from daimon.core.discord_admission import DiscordAdmission, LiveGuild
 from daimon.core.door_approval import Decision
 from daimon.core.door_execution import (
     ExecutionRefused,
@@ -258,6 +258,7 @@ def _admit(
 async def _observe(
     sessions: Sessions,
     settings: Settings,
+    discord: DiscordAdmission,
     client: AsyncAnthropic | None,
     deployment: DeploymentDefault,
     entrance: Entrance,
@@ -288,8 +289,6 @@ async def _observe(
         credential_end = previous.credential_deadline
         _require_live(credential_end)
 
-    live: LiveGuild | None = None
-
     while True:
         limit = ready_by if credential_end is None else min(ready_by, credential_end)
         _require_live(limit)
@@ -317,12 +316,10 @@ async def _observe(
         if declaration is None:
             raise PersonalRefused("connection")
         server = declaration.model_copy(deep=True)
-        if previous is None and live is None:
-            observed = await read_discord(
-                settings,
-                tenant_id=identity.tenant_id,
-                guild_id=identity.workspace_id,
-                ready_by=limit,
+        live: LiveGuild | None = None
+        if previous is None:
+            observed = await discord.read(
+                tenant_id=identity.tenant_id, guild_id=identity.workspace_id, ready_by=limit
             )
             if isinstance(observed, str):
                 raise PersonalRefused("membership" if observed == "denied" else "unavailable")
@@ -412,6 +409,7 @@ async def decide_personal(
     sessions: Sessions,
     *,
     settings: Settings,
+    discord: DiscordAdmission,
     client: AsyncAnthropic | None,
     deployment: DeploymentDefault,
     entrance: Entrance,
@@ -429,6 +427,7 @@ async def decide_personal(
             return await _observe(
                 sessions,
                 settings,
+                discord,
                 client,
                 deployment,
                 entrance,

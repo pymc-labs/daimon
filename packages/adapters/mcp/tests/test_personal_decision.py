@@ -194,6 +194,7 @@ def build(certified_room, pinned_identity, monkeypatch):
         monkeypatch.setattr(api, "sleep", unexpected_sleep)
         options = {
             "settings": settings,
+            "discord": discord.reader,
             "client": None,
             "deployment": request.deployment_default,
             "entrance": entrance,
@@ -203,8 +204,7 @@ def build(certified_room, pinned_identity, monkeypatch):
         }
 
         async def decide(**changes):
-            with discord.bind():
-                return await api.decide_personal(room.sessions, **(options | changes))
+            return await api.decide_personal(room.sessions, **(options | changes))
 
         return SimpleNamespace(
             api=api,
@@ -841,6 +841,7 @@ async def test_live_discord_private_admission(
             return await api.decide_personal(
                 room.sessions,
                 settings=request.settings,
+                discord=discord.reader,
                 client=client,
                 deployment=request.deployment_default,
                 entrance=Hub(room, identity),
@@ -849,7 +850,7 @@ async def test_live_discord_private_admission(
                 admitted=_call(),
             )
 
-        with statements(engine) as sql, discord.bind():
+        with statements(engine) as sql:
             if reason is None:
                 decision = await decide()
                 assert decision.scope.identity == identity
@@ -916,7 +917,9 @@ async def test_live_discord_personal_requires_the_member_load_before_reading(bui
     assert case.discord.bot_reads == 0
 
 
-async def test_live_discord_personal_factory(certified_room, pinned_identity, monkeypatch):
+async def test_live_discord_personal_factory(
+    certified_room, pinned_identity, monkeypatch, tmp_path
+):
     from cryptography.fernet import Fernet
     from daimon.adapters.mcp.server import create_mcp_app
     from daimon.core.mcp_identity import encode_seed, generate_signing_key
@@ -927,6 +930,8 @@ async def test_live_discord_personal_factory(certified_room, pinned_identity, mo
     request = private._request(pinned_identity)
     settings = request.settings
     settings.mcp_identity.signing_key = SecretStr(encode_seed(generate_signing_key()))
+    settings.defaults_root = tmp_path
+    (tmp_path / "config.yaml").write_text("agent_name: example-agent\n")
     settings.hub.jwt_signing_key = SecretStr("a key used only in offline tests")
     settings.crypto.keys = [SecretStr(Fernet.generate_key().decode())]
     discord = DiscordAPI(monkeypatch, settings, room.raw)

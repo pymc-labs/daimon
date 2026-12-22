@@ -19,7 +19,6 @@ import httpx
 import pytest
 from daimon.adapters.discord import audience_sync
 from daimon.adapters.discord.audience_fold import RoomRow, more_open_facts, rows_of
-from daimon.adapters.discord.audience_rest import rooms_from_snapshot, snapshot_from_payloads
 from daimon.adapters.discord.audience_shadow import ShadowReport
 from daimon.adapters.discord.audience_sync import AudienceSync
 from daimon.adapters.discord.member_sync import tenant_of
@@ -28,6 +27,7 @@ from daimon.adapters.discord.signed_worker import Offered
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import UNKNOWN_FACTS, RoomFacts
 from daimon.core.channel_audience import settled_audience
+from daimon.core.discord_rest import rooms_from_snapshot, snapshot_from_payloads
 from daimon.core.stores import audience_facts as store
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, set_access_policy
 from daimon.core.stores.domain import FeatureTarget

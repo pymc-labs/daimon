@@ -165,7 +165,7 @@ async def test_live_discord_room_factory(read_setup):
 
     async def also_personal(request):
         """The personal entry point reads through the same reader: it joins this scan."""
-        reader = app.state.decide_personal.keywords["discord_reader"]
+        reader = app.state.decide_personal.keywords["discord"]
         setup.discord.server.hooks.clear()
         shared.append(asyncio.create_task(setup.discord.observe(reader=reader)))
         await asyncio.sleep(0)
@@ -196,8 +196,18 @@ async def test_live_discord_room_factory(read_setup):
 
 
 class Entry:
-    def __init__(self, settings, signer, *, provider=None, sessions=None, token="rejected-bearer"):
+    def __init__(
+        self,
+        settings,
+        signer,
+        *,
+        discord=None,
+        provider=None,
+        sessions=None,
+        token="rejected-bearer",
+    ):
         self.settings = settings
+        self.discord = discord
         self.signer = signer
         self.provider = provider
         self.sessions = sessions
@@ -219,6 +229,7 @@ class Entry:
     ):
         handler = door_relay.build_door_handler(
             settings=self.settings,
+            discord=self.discord,
             signer=self.signer,
             client=self.provider,
             resolver=self.resolver,
@@ -517,6 +528,7 @@ async def signed_call(read_setup, wire):
     return Entry(
         settings,
         wire.signer_for(declaration),
+        discord=setup.discord.reader,
         provider=setup.request["client"],
         sessions=setup.sessions,
         token=setup.issued.token,

@@ -499,7 +499,7 @@ async def evidence_publication_in(
     live = base.live
     if live is not None:
         if not base.policy.internal_role_ids:
-            return EvidenceRefused("unavailable")
+            return EvidenceRefused("not_internal")
         checked_at = base.snapshot.checked_at
         if live.raw.guild_id != base.guild_id:
             return EvidenceRefused("invalid")
@@ -512,11 +512,9 @@ async def evidence_publication_in(
         ):
             return EvidenceRefused("invalid")
         members = _normalized_members(live.raw)
-        pending = False
         if not await mirror_matches(session, base.tenant_id, members):
-            if base.tenant_id in await list_synced(session, tenant_ids=(base.tenant_id,)):
-                return EvidenceRefused("audience_changed")
-            pending = True
+            loaded = base.tenant_id in await list_synced(session, tenant_ids=(base.tenant_id,))
+            return EvidenceRefused("audience_changed" if loaded else "unavailable")
         try:
             rooms = await asyncio.to_thread(live.rooms, base.policy, checked_at)
             rows = tuple(
@@ -545,7 +543,7 @@ async def evidence_publication_in(
             return EvidenceRefused("unavailable")
         # A request-local snapshot has no persisted publication generation.
         current = StoredRawFacts(live.raw, 0, True, valid_until, 0)
-        return EvidencePublication(current, rows, members, live, live.scan, valid_until, pending)
+        return EvidencePublication(current, rows, members, live, live.scan, valid_until, False)
     raw = await raw_facts_in(session, base.tenant_id)
     checked_at = base.snapshot.checked_at
     if raw is not None and raw.facts.guild_id != base.guild_id:

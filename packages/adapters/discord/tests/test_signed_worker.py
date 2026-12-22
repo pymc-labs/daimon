@@ -17,7 +17,6 @@ from types import SimpleNamespace
 import pytest
 import structlog
 from daimon.adapters.discord import signed_worker as worker
-from daimon.adapters.discord.audience_rest import GuildSnapshot, ParsedScan
 from daimon.adapters.discord.member_sync import tenant_of
 from daimon.adapters.discord.signed_events import (
     GatewayState,
@@ -25,6 +24,7 @@ from daimon.adapters.discord.signed_events import (
     ScanTicket,
     SignedObservationHandle,
 )
+from daimon.core.discord_rest import GuildSnapshot, ParsedScan
 from daimon.testing import db as testing_db
 from daimon.testing.db import build_test_engine, require_owned_sessionmaker
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine

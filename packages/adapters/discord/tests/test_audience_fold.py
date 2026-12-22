@@ -57,7 +57,6 @@ from daimon.adapters.discord.audience_fold import (
     rows_of,
     tighten,
 )
-from daimon.adapters.discord.audience_rest import GuildSnapshot, snapshot_from_payloads
 from daimon.adapters.discord.audience_shadow import (
     ShadowEvent,
     ShadowFold,
@@ -71,6 +70,7 @@ from daimon.core.channel_visibility import (
     discord_base_permissions,
     discord_can_view,
 )
+from daimon.core.discord_rest import GuildSnapshot, snapshot_from_payloads
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from structlog.testing import capture_logs

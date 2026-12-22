@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from contextlib import contextmanager
 from uuid import uuid4
 
 import httpx
-from daimon.adapters.discord.signed_events import GatewayState, SignedObservationHandle
 from daimon.core.config import DiscordSettings
+from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.ma_identity import derive_tenant_uuid
 from pydantic import SecretStr
 from sqlalchemy import event, text
@@ -23,11 +22,8 @@ from .test_signed_evidence import BOT, GUILD
 class DiscordAPI:
     def __init__(self, monkeypatch, settings, raw):
         self.token = SecretStr(f"example-{uuid4().hex}")
-        self.settings = settings
         settings.discord = DiscordSettings(bot_token=self.token)
-        self.observer = SignedObservationHandle()
-        self.observer.socket_epoch = 1
-        self.connected = True
+        self.reader = DiscordAdmission(settings)
         self.server = RestServer(int(GUILD))
         self.api = RestDiscord(self.server)
         self.bot = {"id": BOT, "bot": True}
@@ -56,36 +52,12 @@ class DiscordAPI:
 
         monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", answer)
 
-    def bind(self):
-        from daimon.adapters.discord.admission import admission_reader
-        from daimon.core.discord_admission import using_discord_reader
-
-        return using_discord_reader(admission_reader(self.token, self.observer, self.state))
-
-    async def observe(self, guild_id=GUILD, *, ready_by=None):
-        from daimon.core.discord_admission import read_discord
-
-        with self.bind():
-            return await read_discord(
-                self.settings,
-                tenant_id=derive_tenant_uuid(platform="discord", workspace_id=guild_id),
-                guild_id=guild_id,
-                ready_by=asyncio.get_running_loop().time() + 5 if ready_by is None else ready_by,
-            )
-
-    def state(self):
-        return GatewayState(
-            allowed_available=frozenset(int(gid) for gid in self.api.servers),
-            members_intent=True,
-            bot_user_id=self.bot["id"],
-            connected=self.connected,
-            leased=True,
-            hook_current=True,
-            socket_epoch=self.observer.socket_epoch,
+    async def observe(self, guild_id=GUILD, *, ready_by=None, reader=None):
+        return await (reader or self.reader).read(
+            tenant_id=derive_tenant_uuid(platform="discord", workspace_id=guild_id),
+            guild_id=guild_id,
+            ready_by=asyncio.get_running_loop().time() + 5 if ready_by is None else ready_by,
         )
-
-    def frame(self, name, data):
-        self.observer.frame(json.dumps({"op": 0, "s": 1, "t": name, "d": data}))
 
     def another_server(self):
         server = RestServer(4001)

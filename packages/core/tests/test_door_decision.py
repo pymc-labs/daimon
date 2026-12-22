@@ -19,6 +19,7 @@ import httpx
 import pytest
 from daimon.core._models import McpToken, ThreadLease, ThreadSession, TurnOrigin
 from daimon.core.config import Settings
+from daimon.core.discord_admission import DiscordAdmission, LiveGuild
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_metadata_keys import (
@@ -493,6 +494,7 @@ async def read_setup(api, certified_room, origin_clock, monkeypatch):
                 lease,
                 dict(
                     settings=settings,
+                    discord=discord.reader,
                     client=client,
                     token=issued.token,
                     registration=registration,
@@ -516,7 +518,7 @@ async def read_setup(api, certified_room, origin_clock, monkeypatch):
             event.listen(pool, "checkout", checked_out)
             event.listen(pool, "checkin", checked_in)
             try:
-                with evidence_clock(setup.engine.sync_engine), discord.bind():
+                with evidence_clock(setup.engine.sync_engine):
                     yield setup
                 assert not checkouts, "all decision connections must return to the pool"
                 script.assert_consumed()
@@ -743,6 +745,7 @@ async def test_read_rejects_non_json_arguments(api, arguments):
         await api.decide_read(
             None,
             settings=None,
+            discord=None,
             client=None,
             token="",
             registration=None,
@@ -871,7 +874,6 @@ async def test_read_uses_the_original_invocation_before_waiting(
         )
 
     monkeypatch.setattr(api, "sleep", publish_and_replace)
-    setup.queue()
     setup.queue()
     await _refused(setup, api, "invalid")
     assert intervals == [0.5]
@@ -1195,7 +1197,8 @@ async def test_read_rechecks_ordinary_connections_and_operator_permission(api, r
                 ),
             }
         )
-    setup.queue(saved=saved)
+    if case not in ("deny", "write"):  # the operator's own refusal needs no provider record
+        setup.queue(saved=saved)
     await _refused(setup, api, "access", previous=dispatch, **changes)
     assert await setup.stored() == (None, None)
 
@@ -1274,6 +1277,7 @@ async def test_read_translates_strict_evidence_refusals(api, read_setup, monkeyp
         )
     elif case == "missing-token":
         setup.request["settings"].discord = None
+        setup.request["discord"] = DiscordAdmission(setup.request["settings"])
     elif case == "missing-bot":
         setup.discord.bot = {"id": "999", "bot": True}
     elif case == "restricted":
@@ -1393,7 +1397,6 @@ async def test_live_discord_admin_requires_current_guild_permissions(api, read_s
 
 
 async def test_live_discord_reparented_thread_requires_actual_parent(read_setup):
-    from daimon.core.discord_admission import LiveGuild
     from daimon.core.signed_evidence import EvidenceCandidate, EvidenceRefused, signed_evidence_in
 
     setup = read_setup
@@ -2488,7 +2491,6 @@ async def test_live_discord_excluded_destination(api, read_setup, excluded):
 
 async def test_live_discord_bot_must_read_a_parent_outside_history(read_setup):
     from daimon.core.channel_visibility import DISCORD_VIEW_CHANNEL
-    from daimon.core.discord_admission import LiveGuild
     from daimon.core.signed_evidence import EvidenceCandidate, EvidenceRefused, signed_evidence_in
 
     from .test_signed_evidence import BOT, VR
@@ -2536,8 +2538,6 @@ def _held_member_read(discord):
 
 
 async def test_live_discord_concurrent_requests_share_one_scan(read_setup):
-    from daimon.core.discord_admission import LiveGuild
-
     discord = read_setup.discord
     now = asyncio.get_running_loop().time()
     entered, release, _ = _held_member_read(discord)
@@ -2567,8 +2567,6 @@ async def test_live_discord_concurrent_requests_share_one_scan(read_setup):
 
 
 async def test_live_discord_last_request_leaving_stops_the_scan(read_setup):
-    from daimon.core.discord_admission import LiveGuild
-
     discord = read_setup.discord
     entered, release, stopped = _held_member_read(discord)
     waiting = [asyncio.create_task(discord.observe()) for _ in range(2)]
@@ -2585,8 +2583,6 @@ async def test_live_discord_last_request_leaving_stops_the_scan(read_setup):
 
 
 async def test_live_discord_rate_limit_is_kept_for_its_server_only(read_setup, monkeypatch):
-    from daimon.core.discord_admission import LiveGuild
-
     discord = read_setup.discord
     other = discord.another_server()
     now = 100.0

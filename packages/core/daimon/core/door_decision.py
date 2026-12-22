@@ -25,7 +25,7 @@ from daimon.core.call_place import CallPlace
 from daimon.core.config import DoorServer, Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import database_failure_fields, is_database_io_failure
-from daimon.core.discord_admission import LiveGuild, read_discord
+from daimon.core.discord_admission import DiscordAdmission, LiveGuild
 from daimon.core.door_comparison import (
     effective_session_matches,
     installed_read_present,
@@ -79,6 +79,7 @@ from daimon.core.stores import UnflushedReadState, mux_state
 from daimon.core.stores.audience_facts import FACTS_WAIT_POLL_S, FACTS_WAIT_S
 from daimon.core.stores.domain import ThreadSessionRow, TurnOriginRow
 from daimon.core.stores.turn_origins import read_origin_release_in, record_door_release_in
+from daimon.core.stores.workspace_members import list_synced
 from daimon.core.turn.errors import AdmissionDenied
 from daimon_door import Document, JsonValue, document_text, read_document, strict_json
 from mux.errors import ProviderError, ScopeViolation
@@ -439,10 +440,17 @@ async def _readiness(ready_by: float) -> AsyncIterator[None]:
         raise
 
 
+async def _next_poll(ready_by: float) -> None:
+    if asyncio.get_running_loop().time() + FACTS_WAIT_POLL_S >= ready_by:
+        raise ReadRefused("unavailable")
+    await sleep(FACTS_WAIT_POLL_S)
+
+
 async def decide_read(
     sessions: Sessions,
     *,
     settings: Settings,
+    discord: DiscordAdmission,
     client: AsyncAnthropic,
     token: str,
     registration: DoorRegistration,
@@ -479,8 +487,6 @@ async def decide_read(
     identified = (prior.pin, prior.execution()) if prior is not None else None
     expected_viewers = frozenset(prior.released[1].viewer_ids) if prior is not None else None
     operation = None
-    live: LiveGuild | None = None
-    provider_records: tuple[BetaManagedAgentsAgent, BetaManagedAgentsSession] | None = None
     async with _readiness(ready_by):
         while True:
             _check_deadline(loop.time(), ready_by, ready_by)
@@ -506,8 +512,11 @@ async def decide_read(
                     identified = await identify_read(db, facts=original_facts)
                 pin, original = identified
                 await _require_empty_release(db, pin)
+                execution = pin.execution
+                members_loaded = prior is not None or execution.tenant_id in await list_synced(
+                    db, tenant_ids=(execution.tenant_id,)
+                )
 
-            execution = pin.execution
             if operation is None:
                 operation = Operation(
                     agent=execution.ma_agent_id,
@@ -534,14 +543,25 @@ async def decide_read(
             if tool_name not in choice.reads:
                 raise ReadRefused("access")
             _require_installation(settings, original_facts, original)
+            if not operator_permits_door_read(
+                settings.tool_safety,
+                server=registration.name,
+                tool=tool_name,
+                arguments=admitted_arguments,
+            ):
+                raise ReadRefused("access")
 
-            if provider_records is None or prior is not None:
-                provider_records = await _fetch_provider_records(
-                    client, pin, declaration, registration, tool_name, original
-                )
-            saved, session = provider_records
+            # Everything below is read after the wait, so it is current for the decision.
+            if not members_loaded:
+                await _next_poll(ready_by)
+                continue
 
-            if prior is None and live is None:
+            saved, session = await _fetch_provider_records(
+                client, pin, declaration, registration, tool_name, original
+            )
+
+            live: LiveGuild | None = None
+            if prior is None:
                 workspaces = declaration.workspaces
                 if workspaces is None or len(workspaces) != 1:
                     raise ReadRefused("access")
@@ -549,11 +569,8 @@ async def decide_read(
                 platform, separator, guild_id = workspace.partition(":")
                 if platform != "discord" or not separator:
                     raise ReadRefused("access")
-                observed = await read_discord(
-                    settings,
-                    tenant_id=execution.tenant_id,
-                    guild_id=guild_id,
-                    ready_by=ready_by,
+                observed = await discord.read(
+                    tenant_id=execution.tenant_id, guild_id=guild_id, ready_by=ready_by
                 )
                 if isinstance(observed, str):
                     raise ReadRefused("access" if observed == "denied" else "unavailable")
@@ -606,12 +623,7 @@ async def decide_read(
                     raise ReadRefused("access")
                 if isinstance(evidence, SignedEvidence):
                     require_current_permission(current.origin, evidence, saved)
-                if not operator_permits_door_read(
-                    settings.tool_safety,
-                    server=registration.name,
-                    tool=tool_name,
-                    arguments=admitted_arguments,
-                ) or not relay_scope_clear(settings, snapshot, saved, session):
+                if not relay_scope_clear(settings, snapshot, saved, session):
                     raise ReadRefused("access")
 
                 if isinstance(evidence, SignedEvidence):
@@ -686,9 +698,7 @@ async def decide_read(
                 _issued[issued] = decision
                 return issued
 
-            if loop.time() + FACTS_WAIT_POLL_S >= ready_by:
-                raise ReadRefused("unavailable")
-            await sleep(FACTS_WAIT_POLL_S)
+            await _next_poll(ready_by)
 
 
 def _dispatch_record(

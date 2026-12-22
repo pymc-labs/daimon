@@ -22,18 +22,14 @@ here or cancelled).
 from __future__ import annotations
 
 import asyncio
-import math
-from asyncio import AbstractEventLoop, Lock
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager, nullcontext
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, cast
-from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import httpx
 import structlog
-from daimon.adapters.discord.signed_events import guard_observation
 from daimon.core.audience_facts import (
     AudienceChannel,
     AudienceMember,
@@ -50,6 +46,7 @@ from daimon.core.signed_contents import (
     preview_features,
 )
 from daimon.core.stores.audience_facts import StoredRoom, stored_rooms
+from daimon.core.stores.discord_raw_facts import Channel, Member, Overwrite, RawFacts
 from pydantic import SecretStr
 
 log = structlog.get_logger(__name__)
@@ -75,10 +72,6 @@ class ReadFailed(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
-
-
-class ScopeDenied(ReadFailed):
-    """Discord explicitly refused access to the requested scope."""
 
 
 @dataclass(frozen=True)
@@ -122,68 +115,17 @@ class ParsedScan:
 
 @dataclass
 class RateLimits:
-    """Discord allowance on one monotonic clock, shared by concurrent reads."""
+    """Cooldowns from Discord's 429s, on the loop's monotonic clock.
+
+    Shared by every read of one reader and kept between reads: a global 429 holds back
+    every route, a route 429 only its own. Plain numbers, so a cancelled wait leaves
+    them as they were."""
 
     global_until: float = 0.0
     routes: dict[str, float] = field(default_factory=dict[str, float])
-    buckets: dict[str, str] = field(default_factory=dict[str, str])
-    allowance: dict[str, tuple[int, float]] = field(default_factory=dict[str, tuple[int, float]])
-    locks: WeakValueDictionary[str, Lock] = field(default_factory=WeakValueDictionary[str, Lock])
-
-    def key(self, route: str) -> str:
-        return self.buckets.get(route, route)
 
     def until(self, route: str) -> float:
-        key = self.key(route)
-        return max(self.global_until, self.routes.get(key, 0.0))
-
-    def learn(self, route: str, bucket: str) -> None:
-        # Discord's bucket hash excludes the major guild identifier.
-        major = route.partition(":")[2]
-        key = f"bucket:{bucket}:{major}"
-        previous = self.key(route)
-        if key == previous:
-            return
-        self.buckets[route] = key
-        lock = self.locks.get(previous)
-        if lock is not None:
-            self.locks.setdefault(key, lock)
-        if previous in self.routes:
-            self.routes[key] = max(self.routes.get(key, 0.0), self.routes[previous])
-        if previous in self.allowance and key not in self.allowance:
-            self.allowance[key] = self.allowance[previous]
-
-    @asynccontextmanager
-    async def turn(self, route: str) -> AsyncIterator[None]:
-        while True:
-            key = self.key(route)
-            lock = self.locks.setdefault(key, Lock())
-            async with lock:
-                # A response ahead of this waiter may have identified a shared bucket.
-                current = self.key(route)
-                if self.locks.setdefault(current, lock) is not lock:
-                    continue
-                yield
-                return
-
-    def reserve(self, route: str, now: float) -> None:
-        key = self.key(route)
-        known = self.allowance.get(key)
-        if known is None:
-            return
-        remaining, until = known
-        if until <= now:
-            del self.allowance[key]
-            return
-        remaining = max(0, remaining - 1)
-        self.allowance[key] = (remaining, until)
-        if remaining == 0:
-            self.routes[key] = max(self.routes.get(key, 0.0), until)
-
-
-_token_limits: WeakKeyDictionary[AbstractEventLoop, dict[tuple[str, SecretStr], RateLimits]] = (
-    WeakKeyDictionary()
-)
+        return max(self.global_until, self.routes.get(route, 0.0))
 
 
 class DiscordRestReader:
@@ -209,29 +151,12 @@ class DiscordRestReader:
         self._attempts = attempts
         self._retry_backoff_s = retry_backoff_s
         self._monotonic = monotonic
-        self._local_limits = (
-            RateLimits() if transport is not None or monotonic is not None else None
-        )
-
-    @property
-    def limits(self) -> RateLimits:
-        """Share real API allowance by token and loop, isolating injected transports."""
-        if self._local_limits is not None:
-            return self._local_limits
-        loop = asyncio.get_running_loop()
-        readers = _token_limits.setdefault(loop, {})
-        key = (self._api, self._token)
-        limits = readers.get(key)
-        if limits is None:
-            limits = RateLimits()
-            readers[key] = limits
-        return limits
+        self.limits = RateLimits()
 
     def _now(self) -> float:
         return self._monotonic() if self._monotonic else asyncio.get_running_loop().time()
 
     def client(self) -> httpx.AsyncClient:
-        """One authenticated client for all requests belonging to a scan."""
         headers = {
             "Authorization": f"Bot {self._token.get_secret_value()}",
             "User-Agent": "DiscordBot (https://github.com/pymc-labs/daimon, 1)",
@@ -244,26 +169,13 @@ class DiscordRestReader:
         )
 
     async def read(
-        self,
-        guild_id: int,
-        *,
-        now: datetime,
-        on_parsed: Callable[[ParsedScan], None] | None = None,
-        ready_by: float | None = None,
-        client: httpx.AsyncClient | None = None,
+        self, guild_id: int, *, now: datetime, on_parsed: Callable[[ParsedScan], None] | None = None
     ) -> GuildSnapshot:
-        """Read the whole server within the caller's remaining budget."""
-        started = self._now()
-        deadline = started + self._scan_deadline_s
-        if ready_by is not None:
-            deadline = min(deadline, ready_by)
-        budget = deadline - started
-        if not math.isfinite(budget) or budget <= 0:
-            raise ReadFailed("deadline")
+        """The server in full, or `ReadFailed`. `now` decides who is timed out."""
+        deadline = self._now() + self._scan_deadline_s
         gid = str(guild_id)
-        resource = self.client() if client is None else nullcontext(client)
         try:
-            async with asyncio.timeout(budget), resource as http:
+            async with asyncio.timeout(self._scan_deadline_s), self.client() as http:
 
                 async def get(
                     route: str, path: str, params: dict[str, str] | None = None
@@ -271,18 +183,11 @@ class DiscordRestReader:
                     return await self._get(http, route, path, params, deadline=deadline)
 
                 async with asyncio.TaskGroup() as group:
-                    guild = group.create_task(get(f"guild:{gid}", f"/guilds/{gid}"))
-                    channels = group.create_task(get(f"channels:{gid}", f"/guilds/{gid}/channels"))
-                    threads = group.create_task(
-                        get(f"threads:{gid}", f"/guilds/{gid}/threads/active")
-                    )
+                    guild, channels, threads = self._structure(gid, get, group)
                     pages = group.create_task(self._member_pages(gid, get))
         except TimeoutError:
             raise ReadFailed("deadline") from None
         except ExceptionGroup as group_error:
-            for failure in group_error.exceptions:
-                if isinstance(failure, ScopeDenied):
-                    raise failure from None
             first = _first(group_error)
             if isinstance(first, ReadFailed):
                 raise first from None
@@ -298,9 +203,9 @@ class DiscordRestReader:
             now=now,
         )
         if on_parsed is not None:
-            guard_observation(
-                None,
-                lambda: on_parsed(
+            # The optional observer must not affect the read, even by cancelling itself.
+            with suppress(Exception, asyncio.CancelledError):
+                on_parsed(
                     ParsedScan(
                         gid,
                         guild.result(),
@@ -310,9 +215,18 @@ class DiscordRestReader:
                         snapshot,
                         now,
                     )
-                ),
-            )
+                )
         return snapshot
+
+    def _structure(
+        self, gid: str, get: Callable[..., Coroutine[Any, Any, object]], group: asyncio.TaskGroup
+    ) -> tuple[asyncio.Task[object], asyncio.Task[object], asyncio.Task[object]]:
+        """The server with its roles, its channels and its active threads."""
+        return (
+            group.create_task(get(f"guild:{gid}", f"/guilds/{gid}")),
+            group.create_task(get(f"channels:{gid}", f"/guilds/{gid}/channels")),
+            group.create_task(get(f"threads:{gid}", f"/guilds/{gid}/threads/active")),
+        )
 
     async def _member_pages(self, gid: str, get: Callable[..., Awaitable[object]]) -> list[object]:
         """Every member page, to the first short one. A full last page needs one more
@@ -341,27 +255,19 @@ class DiscordRestReader:
         deadline: float,
     ) -> object:
         for _attempt in range(self._attempts):
-            limits = self.limits
+            # Checked again after every wake: another read may have met a 429 meanwhile.
+            while (wait := self.limits.until(route) - self._now()) > 0:
+                if self._now() + wait > deadline:
+                    raise ReadFailed("rate_limited")
+                await asyncio.sleep(wait)
             try:
-                async with limits.turn(route):
-                    while True:
-                        now = self._now()
-                        if now >= deadline:
-                            raise ReadFailed("deadline")
-                        until = limits.until(route)
-                        if until <= now:
-                            break
-                        if until >= deadline:
-                            raise ReadFailed("rate_limited")
-                        await asyncio.sleep(until - now)
-                    limits.reserve(route, now)
-                    response = await http.get(path, params=params)
-                    self._note_bucket(route, response)
-                    if response.status_code == 429:
-                        self._note_429(route, response)
-                        continue
+                response = await http.get(path, params=params)
             except httpx.TransportError:
                 await self._backoff(deadline)
+                continue
+            self._note_bucket(route, response)
+            if response.status_code == 429:
+                self._note_429(route, response)
                 continue
             if response.status_code >= 500:
                 await self._backoff(deadline)
@@ -383,26 +289,11 @@ class DiscordRestReader:
         await asyncio.sleep(self._retry_backoff_s)
 
     def _note_bucket(self, route: str, response: httpx.Response) -> None:
-        """Learn Discord's bucket and the allowance available to the next caller."""
-        limits = self.limits
-        bucket = response.headers.get("X-RateLimit-Bucket")
-        if bucket:
-            limits.learn(route, bucket)
-        raw = response.headers.get("X-RateLimit-Remaining")
-        reset = _seconds(response.headers.get("X-RateLimit-Reset-After"))
-        if raw is None or reset is None or not raw.isascii() or not raw.isdecimal():
-            return
-        try:
-            remaining = int(raw)
-        except ValueError:
-            return
-        until = self._now() + reset
-        if not math.isfinite(until):
-            return
-        key = limits.key(route)
-        limits.allowance[key] = (remaining, until)
-        if remaining == 0:
-            self._cool(route, reset, is_global=False)
+        """A bucket with no requests left cools the route until it resets."""
+        if response.headers.get("X-RateLimit-Remaining") == "0":
+            reset = _seconds(response.headers.get("X-RateLimit-Reset-After"))
+            if reset is not None:
+                self._cool(route, reset, is_global=False)
 
     def _note_429(self, route: str, response: httpx.Response) -> None:
         body: dict[str, Any] = {}
@@ -431,14 +322,10 @@ class DiscordRestReader:
 
     def _cool(self, route: str, seconds: float, is_global: bool) -> None:
         until = self._now() + seconds
-        if not math.isfinite(until):
-            return
-        limits = self.limits
         if is_global:
-            limits.global_until = max(limits.global_until, until)
+            self.limits.global_until = max(self.limits.global_until, until)
         else:
-            key = limits.key(route)
-            limits.routes[key] = max(limits.routes.get(key, 0.0), until)
+            self.limits.routes[route] = max(self.limits.routes.get(route, 0.0), until)
 
 
 def reader_from_settings(settings: Settings) -> DiscordRestReader | None:
@@ -458,9 +345,9 @@ def _seconds(value: object) -> float | None:
         return None
     try:
         seconds = float(cast("str | float", value))
-    except (TypeError, ValueError, OverflowError):
+    except (TypeError, ValueError):
         return None
-    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+    return seconds if seconds >= 0 else None
 
 
 # --- payloads to the room rule's inputs -------------------------------------------------
@@ -553,6 +440,32 @@ def rooms_from_snapshot(
         team_room_ids=team_room_ids,
     )
     return stored_rooms(facts, snapshot.channels)
+
+
+def raw_facts_of(snapshot: GuildSnapshot) -> RawFacts:
+    """The whole set one read states."""
+    return RawFacts(
+        guild_id=snapshot.guild_id,
+        owner_id=snapshot.owner_id,
+        roles=dict(snapshot.role_permissions),
+        channels=tuple(raw_channel(c) for c in snapshot.channels),
+        members=tuple(
+            Member(m.user_id, tuple(sorted(m.role_ids)), m.is_bot, snapshot.timeouts.get(m.user_id))
+            for m in snapshot.members
+        ),
+    )
+
+
+def raw_channel(channel: AudienceChannel) -> Channel:
+    return Channel(
+        channel.id,
+        channel.type,
+        channel.parent_id,
+        channel.name,
+        tuple(
+            Overwrite(1 if o.type == 1 else 0, o.id, o.allow, o.deny) for o in channel.overwrites
+        ),
+    )
 
 
 def channel_from_payload(raw: object) -> AudienceChannel:

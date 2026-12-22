@@ -18,7 +18,7 @@ HOST = "discord.com"
 class DiscordAPI(StrictFake):
     """One guild that `owner` owns: everyone asked about is a member with no roles.
 
-    The listing routes the room-fact reader uses (`audience_rest`) answer from
+    The listing routes the room-fact reader uses (`discord_rest`) answer from
     `channels`, `threads` and `members` (user id to whether it is a bot); the owner is
     always a member."""
 
