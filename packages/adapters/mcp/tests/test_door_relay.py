@@ -1846,10 +1846,12 @@ async def test_hosted_company_reads_through_the_connector_relay(
             if case in ("stopped", "source-unavailable") or case.startswith("withdrawn")
             else REFUSE_NO_ELIGIBLE_SPACE
         )
-        for tool in ("google_mail_draft", "revise"):
+        # The receiver declares `revise` as a write and no draft.
+        undeclared = REFUSE_NO_ELIGIBLE_SPACE if case == "stopped" else refusal
+        declared = refusal if case == "source-unavailable" else REFUSE_WRITE_NEEDS_PERSON
+        for tool, expected in (("google_mail_draft", undeclared), ("revise", declared)):
             refused = await send(CALL | {"params": {"name": tool, "arguments": {}}})
             assert refused["isError"]
-            expected = refusal if case == "source-unavailable" else REFUSE_WRITE_NEEDS_PERSON
             assert refused["content"][0]["text"] == expected
         result = await send(CALL)
         if case in ("room", "private", "parallel"):

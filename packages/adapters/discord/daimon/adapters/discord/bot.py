@@ -309,7 +309,7 @@ from daimon.core.workflows import chat_cards
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Scope
 from mux.errors import ProviderError, ScopeViolation, UnsupportedCapability
-from mux.profiles import get_profile
+from mux.profiles import DAIMON_RECORD_PROVIDERS, get_profile
 from pydantic import SecretStr
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -6691,7 +6691,9 @@ class DaimonBot(commands.Bot):
 
         receiver_settings = self.runtime.turn_deps.settings
         revision = admission.backend_revision
-        hosted_receiver_backend = revision is not None and revision.backend in ("openai", "gemini")
+        hosted_receiver_backend = (
+            revision is not None and revision.backend in DAIMON_RECORD_PROVIDERS
+        )
         if (
             not hosted_receiver_backend
             and is_opening_mention(thread, self.user)

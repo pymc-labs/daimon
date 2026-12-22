@@ -68,6 +68,7 @@ from daimon.core.turn_hold import TurnHold
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.errors import ScopeViolation
+from mux.profiles import DAIMON_RECORD_PROVIDERS
 from mux.profiles.anthropic import MANAGED_AGENTS
 from mux.state.lease import Lease, Slot, acquisition_key, lease_instant
 from pydantic import ValidationError
@@ -402,7 +403,7 @@ async def identify_hosted_read(
         )
         binding = await mux_state.read_execution_binding(session, slot, lock=False)
         active = await mux_state.current_lease(session, slot, lock=False)
-        if isinstance(binding, str) or binding.provider not in ("openai", "gemini"):
+        if isinstance(binding, str) or binding.provider not in DAIMON_RECORD_PROVIDERS:
             raise ExecutionRefused("changed")
         if isinstance(active, str):
             raise ExecutionRefused("changed")

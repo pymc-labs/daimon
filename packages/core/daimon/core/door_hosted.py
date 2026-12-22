@@ -68,6 +68,7 @@ from daimon.core.stores import mux_state
 from daimon.core.stores.audience_facts import FACTS_WAIT_S
 from daimon_door import document_text
 from mux.drivers.gemini import native_server_name
+from mux.profiles.gemini import INLINE_REUSE
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -132,7 +133,7 @@ async def _offered_reads(
         tools=(),
         connections=connections,
         other_receiver_urls=(registration.for_session(str(settings.mcp.public_url)).local_url,),
-        normalize_name=native_server_name if pin.binding.provider == "gemini" else str,
+        normalize_name=native_server_name if pin.binding.provider == INLINE_REUSE.provider else str,
     ):
         return ()
     return declared_door_choice(registration, declaration).reads

@@ -249,7 +249,7 @@ from mux.contracts.ports import ManagedAgents
 from mux.contracts.profile import SUPPORTED
 from mux.drivers.anthropic import SESSION_READS_NAMESPACE, SessionReads
 from mux.errors import ScopeViolation, UnsupportedCapability
-from mux.profiles import MANAGED_AGENTS, get_profile
+from mux.profiles import DAIMON_RECORD_PROVIDERS, MANAGED_AGENTS, get_profile
 from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
 from mux.state.lease import Lease, lease_instant
 from sqlalchemy.exc import SQLAlchemyError
@@ -2551,7 +2551,7 @@ async def run_prepared_turn_impl(
                             and session_id == prepared.ma_session_id
                             and not unattended
                             and revision is not None
-                            and revision.backend in ("openai", "gemini")
+                            and revision.backend in DAIMON_RECORD_PROVIDERS
                             and platform == "discord"
                             and admission.shared_owner is None
                             and admission.hold is None
