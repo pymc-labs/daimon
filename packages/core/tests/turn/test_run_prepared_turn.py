@@ -6870,7 +6870,7 @@ async def test_turn_uses_executing_door(
     parent, thread = caller.room_id, caller.thread_id
     author = places.ASKER
     signed_write = case.startswith("signed-write")
-    settings = places._receiver_settings(writes=("toggl_log",) if signed_write else ())
+    settings = places._receiver_settings(writes=("revise",) if signed_write else ())
     (registration,) = eligible_door_registrations(settings)
     assert registration.local_url == SERVER["url"]
     slot = _slot(registration)
@@ -7017,7 +7017,7 @@ async def test_turn_uses_executing_door(
             ids.append("tu_signed")
             events.append(
                 make_mcp_tool_use(
-                    event_id="tu_signed", name="toggl_log", mcp_server_name="reports"
+                    event_id="tu_signed", name="revise", mcp_server_name="reports"
                 ).model_dump(mode="json")
             )
         if mixed:
@@ -7073,7 +7073,7 @@ async def test_turn_uses_executing_door(
         if case == "batch":
             toolset["configs"].append({**toolset["configs"][0], "name": "totals"})
         if signed_write:
-            toolset["configs"].append({**toolset["configs"][0], "name": "toggl_log"})
+            toolset["configs"].append({**toolset["configs"][0], "name": "revise"})
         if case in ("removed", "disabled-replay") or (case == "second-pair" and decisions):
             toolset["configs"][0]["name"] = "totals"
         if case == "default-on":

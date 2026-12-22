@@ -1245,7 +1245,7 @@ async def test_discovery_classifies_database_only_failures_through_transaction_e
     "read_setup", [False, True], indirect=True, ids=["safety-off", "safety-on"]
 )
 async def test_installed_write_is_never_signed(signed_call, read_setup, wire):
-    write = CALL | {"params": {"name": "toggl_log", "arguments": {}}}
+    write = CALL | {"params": {"name": "revise", "arguments": {}}}
     with capture_logs() as logs:
         response = await signed_call.request(write)
     assert (response.status_code, response.content) == (200, GENERIC)

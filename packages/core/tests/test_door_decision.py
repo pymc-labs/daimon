@@ -62,6 +62,7 @@ from structlog.testing import capture_logs
 from .conftest import OriginClock
 from .stores.test_discord_signed_evidence import EVIDENCE_CLOCK
 from .test_db_transient import ServerError, database_failures, propagation_cases, unreadable_failure
+from .test_door_selection import REVISE
 from .test_place_decision import _connecting
 from .test_signed_evidence import (
     AGENT,
@@ -244,7 +245,7 @@ class ReadSetup:
 async def read_setup(request, certified_room, origin_clock):
     """An installed receiver. A parameter adds a paused write, with tool safety on or off."""
     safety = getattr(request, "param", None)
-    writes = () if safety is None else ("toggl_log",)
+    writes = () if safety is None else ("revise",)
     room = certified_room
     account_id = room.caller.person
     settings = Settings.model_validate(
@@ -267,7 +268,8 @@ async def read_setup(request, certified_room, origin_clock):
                                 ["read", "read"],
                                 ["summary", "read"],
                                 *([name, "write"] for name in writes),
-                            ]
+                            ],
+                            "cards": {tool: REVISE for tool in writes},
                         },
                     }
                 ]
@@ -654,7 +656,7 @@ async def test_read_dispatch_and_release_keep_the_original_request(api, read_set
 )
 async def test_an_installed_write_is_never_dispatched(api, read_setup):
     setup = read_setup
-    await _refused(setup, api, "access", tool_name="toggl_log")
+    await _refused(setup, api, "access", tool_name="revise")
     assert not setup.script.requests, "refused before the installation is read"
     dispatch = await _dispatch(setup, api)
     assert dispatch.operation == OPERATION, "the read beside it still works"
