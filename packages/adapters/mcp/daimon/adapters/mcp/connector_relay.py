@@ -374,7 +374,7 @@ class ConnectorRelay:
             )
         ):
             return Response(status_code=403)
-        if unverified and (request.method != "POST" or not declared):
+        if unverified and not hosted_receiver and (request.method != "POST" or not declared):
             return Response(status_code=401 if access is None else 403)
         if turn is not None or hosted_receiver:
             platform = turn.platform if turn is not None else claims.get("platform")
@@ -409,11 +409,10 @@ class ConnectorRelay:
             return Response(status_code=202)  # A notification: nothing upstream needs it.
         if credential is not None:
             return await self._session_request(key, credential, claims, message)
+        if turn is not None and is_eval_tenant(turn.tenant_id):
+            return await answer_relayed(self._world, claims, key, message)
         if hosted_receiver and (answer := _handshake(request_id, method, key)) is not None:
             return answer
-        evaluation = turn is not None and is_eval_tenant(turn.tenant_id)
-        if evaluation and not hosted_receiver:
-            return await answer_relayed(self._world, claims, key, message)
         origin = await self._origin(turn) if turn is not None else None
         connector = (
             (await self._turn_connectors(turn, origin)).get(key)
@@ -429,8 +428,6 @@ class ConnectorRelay:
         if connector is None:
             return Response(status_code=404)
         assert turn is not None
-        if evaluation:
-            return await answer_relayed(self._world, claims, key, message)
         if (answer := _handshake(request_id, method, key)) is not None:
             return answer
         if turn.held and key not in held_connectors((key,)):

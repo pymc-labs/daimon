@@ -289,6 +289,7 @@ class Rig:
         claims: dict[str, Any] | None = None,
         key: str = _KEY,
         relay: ConnectorRelay | None = None,
+        verb: str = "POST",
     ) -> httpx.Response:
         bearer = f"t-{uuid.uuid4()}"
         self.verifier.claims[bearer] = claims if claims is not None else self.claims()
@@ -298,8 +299,11 @@ class Rig:
             transport=httpx.ASGITransport(app=app), base_url="https://daimon.example.com"
         ) as client:
             body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
-            return await client.post(
-                f"/connectors/{key}", json=body, headers={"authorization": f"Bearer {bearer}"}
+            return await client.request(
+                verb,
+                f"/connectors/{key}",
+                json=body,
+                headers={"authorization": f"Bearer {bearer}"},
             )
 
 
@@ -1332,6 +1336,25 @@ async def test_hosted_receiver_discovery_and_refusal(rig: Rig, changes: dict[str
     assert result["isError"] is True
     assert _text(result) == REFUSE_NO_ELIGIBLE_SPACE
     assert not rig.signed and not rig.upstream.raw_requests
+
+    assert (await rig.send("tools/list", claims=claims, key="data", verb="GET")).status_code == 405
+    rig.features = {"mcp_connector_relay": "off"}
+    assert (await rig.send("tools/list", claims=claims, key="data")).status_code == 404
+
+
+@pytest.mark.parametrize("key", [_KEY, "data"], ids=["own-connector", "receiver-only"])
+async def test_a_practice_run_never_uses_a_receiver_or_a_real_connector(rig: Rig, key: str) -> None:
+    # Its recorded world answers every method; without one, all are refused.
+    rig.receivers = (_receiver(), _receiver("data"))
+    claims = _signed_claims(rig, tenant_id=str(EVAL_TENANT_ID), no_confirmation_surface=True)
+    for method, params in (
+        ("initialize", {}),
+        ("tools/list", {}),
+        ("tools/call", {"name": "read"}),
+    ):
+        answer = await rig.send(method, params, claims=claims, key=key)
+        assert answer.status_code == 403, method
+    assert not rig.loads and not rig.signed and not rig.upstream.raw_requests
 
 
 async def test_hosted_receiver_keeps_the_agents_own_connector(rig: Rig) -> None:
