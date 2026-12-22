@@ -886,6 +886,31 @@ def session_mcp_servers(
     under the same name, so its toolset and permission policy are unchanged.
     With Daimon tools off, `daimon-mcp` is left out like a hidden server.
     """
+    servers, _ = session_mcp_servers_with_healing(
+        agent,
+        hidden_mcp_server_names,
+        tool_safety=tool_safety,
+        public_url=public_url,
+        confirmed_tools=confirmed_tools,
+        chat_session_id=chat_session_id,
+        github_transport=github_transport,
+        toolset=toolset,
+    )
+    return servers
+
+
+def session_mcp_servers_with_healing(
+    agent: BetaManagedAgentsAgent,
+    hidden_mcp_server_names: frozenset[str],
+    *,
+    tool_safety: ToolSafetyPolicy,
+    public_url: str | None,
+    confirmed_tools: frozenset[str] = frozenset(),
+    chat_session_id: str | None = None,
+    github_transport: GithubTransport = "direct",
+    toolset: SessionToolset | None = None,
+) -> tuple[Sequence[BetaManagedAgentsMCPServerURLDefinition], bool]:
+    """Return the effective servers and whether a reserved server URL was repaired."""
     if toolset is not None and not toolset.daimon_tools:
         hidden_mcp_server_names = hidden_mcp_server_names | {DAIMON_SERVER_NAME}
     visible = visible_mcp_servers(agent, hidden_mcp_server_names)
@@ -897,7 +922,7 @@ def session_mcp_servers(
     )
     servers = visible if healed is None else _MCP_SERVERS.validate_python(healed)
     if public_url is None:
-        return servers
+        return servers, healed is not None
     if chat_session_id is not None:
         servers = [
             server.model_copy(update={"url": session_mcp_url(public_url, chat_session_id)})
@@ -912,7 +937,7 @@ def session_mcp_servers(
             else server
             for server in servers
         ]
-    return servers
+    return servers, healed is not None
 
 
 def desired_snapshot(
