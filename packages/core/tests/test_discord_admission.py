@@ -26,7 +26,7 @@ from packages.adapters.discord.tests.audience_fakes import rest_member
 from .discord_admission import DiscordAPI, scan_failures
 from .stores.test_discord_raw_facts import FACTS, GUILD
 from .test_config import _personal_registration_settings
-from .test_signed_evidence import ASKER, TEAM, _publication
+from .test_signed_evidence import ASKER, GENERAL, TEAM, THREAD, _publication
 
 
 async def test_live_discord_reads_only_the_tenants_server_with_a_token(
@@ -127,9 +127,28 @@ async def test_shared_discord_coalesces_a_hundred_reads(shared_discord):
     assert len(sends[f"/api/v10/guilds/{GUILD}/channels"]) == 2
 
 
-async def test_shared_discord_waits_for_another_readers_claim(shared_discord, monkeypatch):
+@pytest.mark.parametrize("new_thread", [False, True])
+async def test_shared_discord_waits_for_another_readers_claim(
+    shared_discord, monkeypatch, new_thread
+):
     discord, readers, _, sends = shared_discord
     first, second = readers(), readers()
+    if new_thread:
+        thread = discord.server.threads.pop()
+        assert isinstance(await discord.observe(reader=first), LiveGuild)
+        discord.server.threads.append(thread)
+
+    async def read(reader):
+        if not new_thread:
+            return await discord.observe(reader=reader)
+        return await reader.read_for_room(
+            tenant_id=derive_tenant_uuid(platform="discord", workspace_id=GUILD),
+            guild_id=GUILD,
+            parent_id=GENERAL,
+            thread_id=THREAD,
+            ready_by=asyncio.get_running_loop().time() + 5,
+        )
+
     entered, finish, polling, check = (asyncio.Event() for _ in range(4))
 
     async def hold(request):
@@ -144,15 +163,15 @@ async def test_shared_discord_waits_for_another_readers_claim(shared_discord, mo
     monkeypatch.setattr(discord_admission, "sleep", poll)
     discord.server.hooks["members"] = hold
     async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
-        claimed = tasks.create_task(discord.observe(reader=first))
+        claimed = tasks.create_task(read(first))
         await entered.wait()
-        waiting = tasks.create_task(discord.observe(reader=second))
+        waiting = tasks.create_task(read(second))
         await polling.wait()
         finish.set()
         assert isinstance(await claimed, LiveGuild)
         check.set()
         assert isinstance(await waiting, LiveGuild)
-    assert len(sends[f"/api/v10/guilds/{GUILD}/channels"]) == 2
+    assert len(sends[f"/api/v10/guilds/{GUILD}/channels"]) == (4 if new_thread else 2)
 
 
 async def test_bot_refusal_reaches_another_readers_waiter(shared_discord, monkeypatch):
@@ -362,6 +381,7 @@ async def test_gateway_outage_invalidates_and_forgets_member_state(
         assert archive.await_count == int(event == "removed")
     async with store.lock(tenant_id) as (row, _):
         assert row.observation is None
+    assert host._admission_events.is_material("GUILD_MEMBER_UPDATE", guild.id, payload)
     discord.member(ASKER)["roles"] = [TEAM]
     advance(5)
     assert isinstance(await discord.observe(reader=first), LiveGuild)
