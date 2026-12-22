@@ -106,7 +106,7 @@ def company(certified_room, pinned_identity, monkeypatch):
             ]
         )
         settings.mcp.jwt_secret = SecretStr(_SECRET.decode())
-        discord = DiscordAPI(monkeypatch, settings, room.raw)
+        discord = DiscordAPI(monkeypatch, settings, room.raw, room.sessions)
         await private._set_spaces(room, {"north": private._member(attachments=("tools", "notes"))})
 
         raw = _publication()

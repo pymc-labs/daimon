@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 COLLECTION = "discord_admission__v1"
 _TTL_S = 300.0
+_DB_STEP_S = 1.0
 
 type DbNow = Callable[[AsyncSession], Awaitable[datetime]]
 
@@ -41,6 +43,7 @@ class StoredAdmissionRow(BaseModel):
     snapshot_claim_id: str | None = None
     invalidated_at: AwareDatetime | None = None
     observation: SerializedGuildObservation | None = None
+    bot_refused_claims: dict[str, AwareDatetime] = Field(default_factory=dict[str, datetime])
 
     def clear_snapshot(self) -> None:
         self.observation = None
@@ -52,7 +55,7 @@ ROW_CODEC = TypeAdapter(StoredAdmissionRow)
 
 
 async def database_now(session: AsyncSession) -> datetime:
-    now = cast(object, await session.scalar(select(func.now())))
+    now = cast(object, await session.scalar(select(func.clock_timestamp())))
     if not isinstance(now, datetime) or now.utcoffset() is None:
         raise ValueError("the database clock must return a timestamp with time zone")
     return now.astimezone(UTC)
@@ -66,11 +69,17 @@ class DiscordAdmissionStore:
         self._now = db_now if db_now is not None else database_now
 
     @asynccontextmanager
-    async def lock(self, tenant_id: UUID) -> AsyncIterator[tuple[StoredAdmissionRow, datetime]]:
+    async def lock(
+        self, tenant_id: UUID, *, deadline: float | None = None
+    ) -> AsyncIterator[tuple[StoredAdmissionRow, datetime]]:
+        loop = asyncio.get_running_loop()
+        step_deadline = loop.time() + _DB_STEP_S
+        if deadline is not None:
+            step_deadline = min(deadline, step_deadline)
+        if loop.time() >= step_deadline:
+            raise TimeoutError
         key = str(tenant_id)
-        async with self._sessions.begin() as session:
-            now = await self._now(session)
-            expires = now + timedelta(seconds=_TTL_S)
+        async with asyncio.timeout_at(step_deadline), self._sessions.begin() as session:
             ensure_row = (
                 insert(HubOAuthKv)
                 .values(
@@ -78,10 +87,9 @@ class DiscordAdmissionStore:
                     key=key,
                     value=ROW_CODEC.dump_python(StoredAdmissionRow(), mode="json"),
                     ttl=_TTL_S,
-                    created_at=now,
-                    expires_at=expires,
                 )
                 .on_conflict_do_nothing(index_elements=[HubOAuthKv.collection, HubOAuthKv.key])
+                .returning(HubOAuthKv.key)
             )
             select_row = (
                 select(HubOAuthKv)
@@ -90,25 +98,26 @@ class DiscordAdmissionStore:
             )
             # The expiry sweep can delete an old row between INSERT and SELECT.
             record = None
+            inserted = False
             while record is None:
-                await session.execute(ensure_row)
+                inserted = (await session.execute(ensure_row)).scalar_one_or_none() is not None
                 record = (await session.execute(select_row)).scalar_one_or_none()
+            now = await self._now(session)
+            if inserted:
+                record.created_at = now
+                record.expires_at = now + timedelta(seconds=_TTL_S)
             row = ROW_CODEC.validate_python(record.value)
             before = row.model_copy()
             yield row, now
             if row != before:
                 record.value = ROW_CODEC.dump_python(row, mode="json")
                 record.ttl = _TTL_S
-                record.expires_at = expires
+                record.expires_at = now + timedelta(seconds=_TTL_S)
 
 
 async def mark_material_change(
     sessionmaker: async_sessionmaker[AsyncSession], tenant_id: UUID
 ) -> None:
     async with DiscordAdmissionStore(sessionmaker).lock(tenant_id) as (row, now):
-        # PostgreSQL now() is the start of this transaction. A claim could have committed
-        # while this transaction waited for the row, so fence that claim as well.
-        row.invalidated_at = max(
-            t for t in (now, row.last_started_at, row.invalidated_at) if t is not None
-        )
+        row.invalidated_at = now
         row.clear_snapshot()

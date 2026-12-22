@@ -26,13 +26,15 @@ from packages.adapters.discord.tests.audience_fakes import rest_member
 from .discord_admission import DiscordAPI, scan_failures
 from .stores.test_discord_raw_facts import FACTS, GUILD
 from .test_config import _personal_registration_settings
-from .test_signed_evidence import ASKER, _publication
+from .test_signed_evidence import ASKER, TEAM, _publication
 
 
-async def test_live_discord_reads_only_the_tenants_server_with_a_token(monkeypatch):
+async def test_live_discord_reads_only_the_tenants_server_with_a_token(
+    monkeypatch, committing_sessionmaker
+):
     settings = _personal_registration_settings([])
-    unconfigured = DiscordAdmission(settings)
-    discord = DiscordAPI(monkeypatch, settings, FACTS)
+    unconfigured = DiscordAdmission(settings, committing_sessionmaker)
+    discord = DiscordAPI(monkeypatch, settings, FACTS, committing_sessionmaker)
     other = derive_tenant_uuid(platform="discord", workspace_id="4001")
     ready_by = asyncio.get_running_loop().time() + 5
     assert await discord.reader.read(tenant_id=other, guild_id=GUILD, ready_by=ready_by) == "denied"
@@ -42,9 +44,11 @@ async def test_live_discord_reads_only_the_tenants_server_with_a_token(monkeypat
     assert discord.bot_reads == 0
 
 
-async def test_live_discord_nonproduction_reads_only_its_configured_servers(monkeypatch):
+async def test_live_discord_nonproduction_reads_only_its_configured_servers(
+    monkeypatch, committing_sessionmaker
+):
     settings = _personal_registration_settings([])
-    discord = DiscordAPI(monkeypatch, settings, FACTS)
+    discord = DiscordAPI(monkeypatch, settings, FACTS, committing_sessionmaker)
     settings.environment.name = "staging"
     settings.discord.command_guild_ids = [4001]
     with capture_logs() as logs:
@@ -59,7 +63,7 @@ async def test_live_discord_nonproduction_reads_only_its_configured_servers(monk
 @pytest.fixture
 def shared_discord(monkeypatch, committing_sessionmaker):
     settings = _personal_registration_settings([])
-    discord = DiscordAPI(monkeypatch, settings, _publication())
+    discord = DiscordAPI(monkeypatch, settings, _publication(), committing_sessionmaker)
     now = datetime(2026, 1, 1, tzinfo=UTC)
     sends = defaultdict(list)
 
@@ -149,6 +153,184 @@ async def test_shared_discord_waits_for_another_readers_claim(shared_discord, mo
         check.set()
         assert isinstance(await waiting, LiveGuild)
     assert len(sends[f"/api/v10/guilds/{GUILD}/channels"]) == 2
+
+
+async def test_bot_refusal_reaches_another_readers_waiter(shared_discord, monkeypatch):
+    discord, readers, advance, _ = shared_discord
+    first, second = readers(), readers()
+    entered, finish, polling, check = (asyncio.Event() for _ in range(4))
+
+    async def refuse(request):
+        entered.set()
+        await finish.wait()
+        return _refusal(403)
+
+    async def poll(delay):
+        polling.set()
+        await check.wait()
+
+    monkeypatch.setattr(discord_admission, "sleep", poll)
+    discord.server.hooks["members"] = refuse
+    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+        claimed = tasks.create_task(discord.observe(reader=first))
+        await entered.wait()
+        waiting = tasks.create_task(discord.observe(reader=second))
+        await polling.wait()
+        finish.set()
+        assert await claimed == "bot_refused"
+        check.set()
+        assert await waiting == "bot_refused"
+
+    discord.server.hooks.clear()
+    assert await discord.observe(reader=second) == "unavailable"
+    advance(21)
+    assert isinstance(await discord.observe(reader=second), LiveGuild)
+
+
+async def test_store_samples_time_after_waiting_for_a_row_lock(committing_sessionmaker):
+    from sqlalchemy import event
+
+    old = datetime(2026, 1, 1, tzinfo=UTC)
+    now = old
+    locking = asyncio.Event()
+    tenant_id = derive_tenant_uuid(platform="discord", workspace_id=GUILD)
+
+    async def clock(session):
+        return now
+
+    store = discord_admission_kv.DiscordAdmissionStore(committing_sessionmaker, clock)
+    engine = committing_sessionmaker.kw["bind"].sync_engine
+
+    def before_execute(conn, cursor, statement, params, context, many):
+        if "FOR UPDATE" in statement:
+            locking.set()
+
+    async def read_time():
+        async with store.lock(tenant_id) as (_, sampled):
+            return sampled
+
+    async with store.lock(tenant_id):
+        pass
+    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks, store.lock(tenant_id):
+        event.listen(engine, "before_cursor_execute", before_execute)
+        try:
+            read = tasks.create_task(read_time())
+            await locking.wait()
+            now += timedelta(seconds=3)
+        finally:
+            event.remove(engine, "before_cursor_execute", before_execute)
+    assert read.result() == old + timedelta(seconds=3)
+
+
+async def test_expired_caller_does_not_acquire_the_store(shared_discord, monkeypatch):
+    discord, readers, _, _ = shared_discord
+    reader = readers()
+    locked = False
+    original = reader._shared._store.lock
+
+    def lock(*args, **kwargs):
+        nonlocal locked
+        locked = True
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(reader._shared._store, "lock", lock)
+    assert await discord.observe(reader=reader, ready_by=0) == "unavailable"
+    assert not locked
+
+
+async def test_stalled_settlement_releases_the_coordinator(shared_discord, monkeypatch):
+    discord, readers, advance, sends = shared_discord
+    reader = readers()
+    store = reader._shared._store
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    monkeypatch.setattr(loop, "time", lambda: now)
+    entered = asyncio.Event()
+    real_clock = store._now
+    stall = True
+
+    async def clock(session):
+        if stall and len(sends[f"/api/v10/guilds/{GUILD}/channels"]) == 2:
+            entered.set()
+            await asyncio.Event().wait()
+        return await real_clock(session)
+
+    monkeypatch.setattr(store, "_now", clock)
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(discord.observe(reader=reader))
+        await entered.wait()
+        now += 1.5
+        assert await first == "unavailable"
+    stall = False
+    advance(11)
+    assert isinstance(await discord.observe(reader=reader), LiveGuild)
+
+
+async def test_gateway_outage_invalidates_and_forgets_member_state(shared_discord):
+    from unittest.mock import AsyncMock
+
+    from daimon.adapters.discord.admission_events import AdmissionEvents
+    from daimon.adapters.discord.bot import DaimonBot
+
+    discord, readers, advance, _ = shared_discord
+    first, second = readers(), readers()
+    guild = SimpleNamespace(id=int(GUILD))
+    tenant_id = derive_tenant_uuid(platform="discord", workspace_id=GUILD)
+    store = first._shared._store
+    spawned = []
+
+    async def invalidate(guild_id):
+        await mark_material_change(store._sessions, tenant_id)
+
+    host = SimpleNamespace(
+        guilds=[guild],
+        _allows_guild=lambda guild_id: True,
+        runtime=SimpleNamespace(sessionmaker=store._sessions),
+        _admission_events=AdmissionEvents(),
+        _invalidate_admission=invalidate,
+        _audience_sync=SimpleNamespace(
+            disconnected=AsyncMock(), mark_unknown=AsyncMock(), gateway_event=lambda *args: None
+        ),
+        _spawn=lambda coroutine: spawned.append(asyncio.create_task(coroutine)),
+        get_guild=lambda guild_id: guild,
+        membership_resolver=SimpleNamespace(invalidate_guild=lambda guild_id: None),
+        is_ready=lambda: False,
+    )
+    payload = {"user": {"id": ASKER}, "roles": []}
+    discord.member(ASKER)["roles"] = []
+    assert host._admission_events.is_material("GUILD_MEMBER_UPDATE", guild.id, payload)
+    assert isinstance(await discord.observe(reader=first), LiveGuild)
+    advance(5)
+    await DaimonBot.on_disconnect(host)
+    async with store.lock(tenant_id) as (row, _):
+        assert row.observation is None
+
+    advance(60)
+    assert host._admission_events.is_material("GUILD_MEMBER_UPDATE", guild.id, payload)
+    assert not host._admission_events.is_material("GUILD_MEMBER_UPDATE", guild.id, payload)
+    assert isinstance(await discord.observe(reader=first), LiveGuild)
+    advance(5)
+    await DaimonBot.on_guild_unavailable(host, guild)
+    async with store.lock(tenant_id) as (row, _):
+        assert row.observation is None
+    discord.member(ASKER)["roles"] = [TEAM]
+    advance(5)
+    assert isinstance(await discord.observe(reader=first), LiveGuild)
+    advance(5)
+    await DaimonBot.on_guild_available(host, guild)
+    async with store.lock(tenant_id) as (row, _):
+        assert row.observation is None
+    advance(1)
+    granted = await discord.observe(reader=second)
+    assert isinstance(granted, LiveGuild)
+    assert TEAM in next(
+        member.role_ids for member in granted.snapshot.members if member.user_id == ASKER
+    )
+    discord.member(ASKER)["roles"] = []
+    DaimonBot._audience_event(host, "GUILD_MEMBER_UPDATE", guild.id, payload)
+    assert len(spawned) == 1
+    await asyncio.gather(*spawned)
+    assert await discord.observe(reader=second) == "unavailable"
 
 
 async def test_shared_discord_cannot_publish_across_invalidation(
@@ -274,6 +456,31 @@ async def test_shared_discord_counts_each_retry_and_429(shared_discord):
         assert sum(timedelta(0) <= sent - at < timedelta(seconds=60) for at in channel_sends) <= 6
 
 
+async def test_channel_budget_covers_time_between_reservation_and_dispatch(shared_discord):
+    discord, readers, advance, sends = shared_discord
+    first, second = readers(), readers()
+    channel_sends = sends[f"/api/v10/guilds/{GUILD}/channels"]
+    assert isinstance(await discord.observe(reader=first), LiveGuild)
+    # Simulate both initial request dispatches landing just after their committed reservations.
+    for index in range(2):
+        channel_sends[index] += timedelta(seconds=0.2)
+    for _ in range(2):
+        advance(21)
+        assert isinstance(await discord.observe(reader=second), LiveGuild)
+    assert len(channel_sends) == 6
+
+    advance(18.1)
+    tenant_id = derive_tenant_uuid(platform="discord", workspace_id=GUILD)
+    await mark_material_change(first._shared._store._sessions, tenant_id)
+    assert await discord.observe(reader=first) == "unavailable"
+    assert len(channel_sends) == 6
+    advance(0.2)
+    assert isinstance(await discord.observe(reader=first), LiveGuild)
+    assert len(channel_sends) == 8
+    for sent in channel_sends:
+        assert sum(timedelta(0) <= sent - at < timedelta(seconds=60) for at in channel_sends) <= 6
+
+
 @pytest.mark.parametrize("event", ["revoked", "joined", "timed_out"])
 async def test_raw_gateway_invalidates_admission_in_another_process(
     shared_discord, db_schema, event
@@ -372,6 +579,7 @@ def test_stored_admission_row_golden_json():
         "snapshot_at": "2026-01-01T00:00:00Z",
         "snapshot_claim_id": "74f767fb-3292-4c54-9d02-91696dac09c8",
         "invalidated_at": None,
+        "bot_refused_claims": {},
         "observation": {
             "snapshot": {
                 "guild_id": "1",

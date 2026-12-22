@@ -479,7 +479,7 @@ async def read_setup(request, certified_room, origin_clock, monkeypatch):
             },
         )
         script = ScriptedTransport()
-        discord = DiscordAPI(monkeypatch, settings, room.raw)
+        discord = DiscordAPI(monkeypatch, settings, room.raw, room.sessions)
         checkouts = set()
 
         async def provider(request):
@@ -813,6 +813,7 @@ async def test_read_decision_cannot_be_changed_through_its_inputs(api, read_setu
     raw = replace(room.raw, channels=(*room.raw.channels, Channel("92", 12, SMALL)))
     await room.republish(raw, _ordinary(raw))
     setup.discord.load(raw)
+    await mark_material_change(setup.sessions, room.tenant_id)
     other = await _dispatch(setup, api)
     assert other.document_bytes != dispatch.document_bytes
     lookalike = SimpleNamespace(
@@ -1383,13 +1384,16 @@ async def test_read_translates_strict_evidence_refusals(api, read_setup, monkeyp
             await _policy(writer, room.tenant_id, attached=())
     elif case == "missing-token":
         setup.request["settings"].discord = None
-        setup.request["discord"] = DiscordAdmission(setup.request["settings"])
+        setup.request["discord"] = DiscordAdmission(setup.request["settings"], setup.sessions)
     elif case == "missing-bot":
         setup.discord.bot = {"id": "999", "bot": True}
     elif case == "restricted":
         await _set_tool(room, "tools/read", "deny")
     else:
         await _stored_change(room, agent_rules="unreadable")
+
+    if case in {"uncategorized", "private", "missing-bot"}:
+        await mark_material_change(setup.sessions, room.tenant_id)
 
     async def unexpected_poll(interval):
         pytest.fail(f"terminal refusal must not poll for {interval}")
@@ -1442,7 +1446,6 @@ async def _live_evidence(setup, caller=None):
 
 async def test_live_discord_next_request_sees_changed_permissions(api, read_setup):
     setup = read_setup
-    setup.request["discord"] = DiscordAdmission(setup.request["settings"], setup.sessions)
     first = await _dispatch(setup, api)
     assert first.document_bytes == _document_bytes(setup)
     setup.discord.server.roles[int(TEAM)] = 0
@@ -1509,19 +1512,28 @@ async def test_live_discord_cancellation_releases_the_request(api, read_setup):
     setup = read_setup
     owner = asyncio.current_task()
     assert owner is not None
+    scan = None
+    finish = asyncio.Event()
 
     async def cancel(request):
+        nonlocal scan
         assert not setup.checkouts
+        scan = asyncio.current_task()
         owner.cancel()
-        await asyncio.sleep(0)
+        await finish.wait()
 
     setup.discord.server.hooks["members"] = cancel
     setup.queue()
-    with pytest.raises(asyncio.CancelledError):
-        await setup.read(api)
-    assert not setup.checkouts
-    assert setup.discord.server.reads == {"guild": 1, "channels": 1, "threads": 1, "members": 1}
-    assert await setup.stored() == (None, None)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await setup.read(api)
+        assert not setup.checkouts
+        assert setup.discord.server.reads == {"guild": 1, "channels": 1, "threads": 1, "members": 1}
+        assert await setup.stored() == (None, None)
+    finally:
+        finish.set()
+        if scan is not None:
+            await scan
 
 
 async def test_live_discord_admin_requires_current_guild_permissions(api, read_setup):
@@ -1536,6 +1548,7 @@ async def test_live_discord_admin_requires_current_guild_permissions(api, read_s
     dispatch = await _dispatch(setup, api)
     assert dispatch.document_bytes == _document_bytes(setup)
     setup.discord.server.roles[int(TEAM)] &= ~DISCORD_MANAGE_GUILD
+    await mark_material_change(setup.sessions, setup.room.tenant_id)
     setup.queue()
     await _refused(setup, api, "access")
 
@@ -1567,6 +1580,7 @@ async def test_live_discord_asker_must_see_the_room(read_setup):
         {"id": ASKER, "type": 1, "allow": "0", "deny": str(VR)}
     )
     assert TEAM in setup.discord.member(ASKER)["roles"], "still a member of the Space"
+    await mark_material_change(setup.sessions, setup.room.tenant_id)
     assert await _live_evidence(setup) == EvidenceRefused("not_internal")
 
 
@@ -2626,6 +2640,7 @@ async def test_live_discord_bot_must_read_a_parent_outside_history(read_setup):
     assert isinstance(allowed, EvidenceCandidate), allowed
     assert ROOM_KEY not in allowed.facts.history.rooms
     overwrites.append({"id": BOT, "type": 1, "allow": "0", "deny": str(VR)})
+    await mark_material_change(setup.sessions, setup.room.tenant_id)
     assert await _live_evidence(setup) == EvidenceRefused("policy_denied")
 
 
@@ -2643,7 +2658,6 @@ def _held_member_read(discord):
 
 async def test_live_discord_concurrent_requests_share_one_scan(read_setup):
     discord = read_setup.discord
-    discord.reader = DiscordAdmission(read_setup.request["settings"], read_setup.sessions)
     now = asyncio.get_running_loop().time()
     entered, release, _ = _held_member_read(discord)
     first = asyncio.create_task(discord.observe())
@@ -2677,7 +2691,6 @@ async def test_live_discord_finished_scan_serves_late_arrivals_under_shared_rule
 ):
     """A late request uses the committed snapshot or the failed scan's cooldown."""
     discord = read_setup.discord
-    discord.reader = DiscordAdmission(read_setup.request["settings"], read_setup.sessions)
     entered, release, scans = _held_member_read(discord)
     first = asyncio.create_task(discord.observe())
     late = []
@@ -2706,7 +2719,6 @@ async def test_live_discord_finished_scan_serves_late_arrivals_under_shared_rule
 
 async def test_live_discord_late_scan_is_logged_once(api, read_setup, monkeypatch):
     setup = read_setup
-    setup.request["discord"] = DiscordAdmission(setup.request["settings"], setup.sessions)
     now = 100.0
     monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
 
@@ -2733,7 +2745,6 @@ async def test_live_discord_late_scan_is_logged_once(api, read_setup, monkeypatc
 
 async def test_live_discord_last_request_leaving_keeps_the_claimed_scan(read_setup):
     discord = read_setup.discord
-    discord.reader = DiscordAdmission(read_setup.request["settings"], read_setup.sessions)
     entered, release, scans = _held_member_read(discord)
     waiting = [asyncio.create_task(discord.observe()) for _ in range(2)]
     async with asyncio.timeout(3):
@@ -2753,7 +2764,6 @@ async def test_live_discord_last_request_leaving_keeps_the_claimed_scan(read_set
 
 async def test_live_discord_request_after_waiters_leave_joins_the_claimed_scan(read_setup):
     discord = read_setup.discord
-    discord.reader = DiscordAdmission(read_setup.request["settings"], read_setup.sessions)
     entered, release, scans = _held_member_read(discord)
     first = asyncio.create_task(discord.observe())
     second = None
