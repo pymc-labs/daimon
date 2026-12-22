@@ -628,14 +628,6 @@ def _nested_guild(row: Mapping[str, object], guild_id: str) -> None:
         raise ReadFailed("guild_id_mismatch")
 
 
-def _unknown_flags(channel: Mapping[str, object]) -> bool:
-    """Whether a channel has a flag Daimon doesn't know. A masked one is refused later."""
-    flags = channel.get("flags")
-    if type(flags) is not int or flags & (1 << 17):
-        return False
-    return flags & ~COSMETIC_CHANNEL_FLAGS != 0
-
-
 def validate_rest_payloads(
     guild_id: str,
     *,
@@ -663,12 +655,10 @@ def validate_rest_payloads(
         listed = [str(row.get("id")) for row in (*channel_rows, *thread_rows)]
         if len(set(listed)) != len(listed):
             raise ReadFailed("channel_duplicate")
-        # Leave out a channel whose kind or flags Daimon doesn't know, and a thread Discord lists
-        # from a channel the bot can't see. A place that isn't in the scan can't be read from.
+        # Leave out a kind of channel Daimon doesn't know, and a thread Discord lists from a
+        # channel the bot can't see. A place that isn't in the scan can't be read from.
         channel_rows = [
-            row
-            for row in channel_rows
-            if _int(row.get("type"), "channel_type") in ROOM_TYPES | {4} and not _unknown_flags(row)
+            row for row in channel_rows if _int(row.get("type"), "channel_type") in ROOM_TYPES | {4}
         ]
         visible = {_snowflake(row.get("id"), "channel_id") for row in channel_rows}
         thread_rows = [
