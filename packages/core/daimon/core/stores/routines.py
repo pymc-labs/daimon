@@ -1020,9 +1020,12 @@ async def record_result(
     skip = None
     completion_time = None
     if error is None and slot is not None and finished_at is not None:
+        # Refreshing loaded rows makes SQLAlchemy fetch the id too. In some processes, by hash
+        # seed, it then returns the id in the place of `next_fire_at`.
         stored = (
             await session.execute(
-                statement.returning(Routine.next_fire_at, Routine.cron_expr, Routine.timezone)
+                statement.returning(Routine.next_fire_at, Routine.cron_expr, Routine.timezone),
+                execution_options={"synchronize_session": False},
             )
         ).one_or_none()
         accepted = stored is not None
