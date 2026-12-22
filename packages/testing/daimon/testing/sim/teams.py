@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
+from time import monotonic
 from typing import Any, cast
 
 import httpx
-from daimon.testing.sim.network import StrictFake
+from daimon.testing.sim._rate_limit import RollingWindow
+from daimon.testing.sim.network import Handler, StrictFake
 
 HOST = "smba.trafficmanager.net"
 _CARD = "application/vnd.microsoft.card.adaptive"
@@ -30,11 +33,18 @@ def _card_words(card: Any) -> list[str]:  # noqa: ANN401  # Adaptive Card JSON
 
 
 class BotFrameworkAPI(StrictFake):
-    """Teams for one Entra `tenant`: every person asked about is a member of it."""
+    """Teams for one Entra tenant, optionally limited to 60 calls per rolling minute."""
 
-    def __init__(self, *, tenant: str) -> None:
+    def __init__(
+        self,
+        *,
+        tenant: str,
+        rate_limit: bool = False,
+        clock: Callable[[], float] = monotonic,
+    ) -> None:
         super().__init__(host=HOST)
         self.tenant = tenant
+        self._budget = RollingWindow(60, clock) if rate_limit else None
         #: Each post and edit as (activity id, activity), in order.
         self.activities: list[tuple[str, dict[str, Any]]] = []
         self.route("POST", f"{_CONVERSATION}/activities", self._post)
@@ -46,6 +56,11 @@ class BotFrameworkAPI(StrictFake):
         self.route("GET", f"{_CONVERSATION}/members/([^/]+)", self._member)
         # A team without its Entra group: Graph reads (history, files) are skipped.
         self.route("GET", r"/[^/]+/v3/teams/([^/]+)", self._team)
+
+    def route(self, method: str, path: str, handler: Handler) -> None:
+        if self._budget is not None:
+            handler = self._budget.wrap(handler)
+        super().route(method, path, handler)
 
     def _team(self, _: httpx.Request, match: re.Match[str]) -> httpx.Response:
         return httpx.Response(200, json={"id": match[1], "name": "Sim"})
