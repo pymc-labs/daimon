@@ -174,6 +174,89 @@ async def test_shared_discord_waits_for_another_readers_claim(
     assert len(sends[f"/api/v10/guilds/{GUILD}/channels"]) == (4 if new_thread else 2)
 
 
+async def _read_room(reader, thread_id=THREAD):
+    return await reader.read_for_room(
+        tenant_id=derive_tenant_uuid(platform="discord", workspace_id=GUILD),
+        guild_id=GUILD,
+        parent_id=GENERAL,
+        thread_id=thread_id,
+        ready_by=asyncio.get_running_loop().time() + 5,
+    )
+
+
+@pytest.mark.parametrize("prime", [True, False])
+async def test_missing_thread_is_remembered_until_the_next_scan(shared_discord, prime):
+    discord, readers, advance, sends = shared_discord
+    first, second = readers(), readers()
+    channel_sends = sends[f"/api/v10/guilds/{GUILD}/channels"]
+    thread = discord.server.threads.pop()
+    if prime:
+        assert isinstance(await discord.observe(reader=first), LiveGuild)
+        advance(1)
+    first_lookup = await _read_room(first)
+    assert isinstance(first_lookup, LiveGuild)
+    assert all(channel.id != THREAD for channel in first_lookup.snapshot.channels)
+    expected_sends = 4 if prime else 2
+    assert len(channel_sends) == expected_sends
+
+    repeated = await _read_room(second)
+    assert isinstance(repeated, LiveGuild)
+    assert all(channel.id != THREAD for channel in repeated.snapshot.channels)
+    assert len(channel_sends) == expected_sends
+
+    new_id = "720000000000000098"
+    discord.server.threads.append(thread | {"id": new_id})
+    created = await _read_room(second, new_id)
+    assert isinstance(created, LiveGuild)
+    assert any(channel.id == new_id for channel in created.snapshot.channels)
+    assert len(channel_sends) == expected_sends + 2
+
+
+async def test_new_thread_can_use_two_reserved_sends_on_a_busy_server(shared_discord):
+    discord, readers, advance, sends = shared_discord
+    first, second = readers(), readers()
+    channel_sends = sends[f"/api/v10/guilds/{GUILD}/channels"]
+    thread = discord.server.threads.pop()
+
+    assert isinstance(await discord.observe(reader=first), LiveGuild)
+    for _ in range(2):
+        advance(20.1)
+        assert isinstance(await discord.observe(reader=first), LiveGuild)
+    assert len(channel_sends) == 6
+
+    advance(4.8)
+    discord.server.threads.append(thread)
+    result = await _read_room(second)
+    assert isinstance(result, LiveGuild)
+    assert any(channel.id == THREAD for channel in result.snapshot.channels)
+    assert len(channel_sends) == 8
+
+    advance(16)
+    await mark_material_change(
+        first._shared._store._sessions, derive_tenant_uuid(platform="discord", workspace_id=GUILD)
+    )
+    assert await discord.observe(reader=first) == "unavailable"
+    assert len(channel_sends) == 8, "ordinary scans still need two slots within six"
+
+
+async def test_budget_exhaustion_only_blocks_the_missing_room(shared_discord):
+    discord, readers, _, sends = shared_discord
+    reader = readers()
+    channel_sends = sends[f"/api/v10/guilds/{GUILD}/channels"]
+    assert isinstance(await discord.observe(reader=reader), LiveGuild)
+    store = reader._shared._store
+    tenant_id = derive_tenant_uuid(platform="discord", workspace_id=GUILD)
+    async with store.lock(tenant_id) as (row, now):
+        row.send_timestamps = [now] * 8
+
+    known, unknown = await asyncio.gather(
+        _read_room(reader), _read_room(reader, "720000000000000099")
+    )
+    assert isinstance(known, LiveGuild)
+    assert unknown == "unavailable"
+    assert len(channel_sends) == 2
+
+
 async def test_bot_refusal_reaches_another_readers_waiter(shared_discord, monkeypatch):
     discord, readers, advance, _ = shared_discord
     first, second = readers(), readers()
@@ -653,6 +736,7 @@ def test_stored_admission_row_golden_json():
         "snapshot_claim_id": "74f767fb-3292-4c54-9d02-91696dac09c8",
         "invalidated_at": None,
         "bot_refused_claims": {},
+        "missing_room_ids": ["6"],
         "observation": {
             "snapshot": {
                 "guild_id": "1",

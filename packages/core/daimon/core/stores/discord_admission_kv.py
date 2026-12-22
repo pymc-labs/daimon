@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 COLLECTION = "discord_admission__v1"
 _TTL_S = 300.0
 _DB_STEP_S = 1.0
+_MAX_MISSING_ROOMS = 100
 
 type DbNow = Callable[[AsyncSession], Awaitable[datetime]]
 
@@ -43,10 +44,18 @@ class StoredAdmissionRow(BaseModel):
     snapshot_claim_id: str | None = None
     invalidated_at: AwareDatetime | None = None
     observation: SerializedGuildObservation | None = None
+    missing_room_ids: list[str] = Field(default_factory=list[str], max_length=_MAX_MISSING_ROOMS)
     bot_refused_claims: dict[str, AwareDatetime] = Field(default_factory=dict[str, datetime])
+
+    def remember_missing_rooms(self, requested: set[str]) -> None:
+        if requested and self.observation is not None:
+            present = {channel.id for channel in self.observation.snapshot.channels}
+            missing = set(self.missing_room_ids) | (requested - present)
+            self.missing_room_ids = sorted(missing)[:_MAX_MISSING_ROOMS]
 
     def clear_snapshot(self) -> None:
         self.observation = None
+        self.missing_room_ids = []
         self.snapshot_at = None
         self.snapshot_claim_id = None
 

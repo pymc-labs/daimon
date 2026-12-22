@@ -242,6 +242,7 @@ _CLAIM_TTL = timedelta(seconds=10)
 _FRESH = timedelta(seconds=20)
 _WINDOW = timedelta(seconds=60)
 _MAX_SENDS = 6
+_ROOM_SEND_LIMIT = 8
 _FALLBACK = frozenset({"rate_limited", "attempts_exhausted", "deadline", "httpx"})
 
 
@@ -275,10 +276,28 @@ def _restore(observation: SerializedGuildObservation, ready_by: float) -> LiveGu
     )
 
 
-@dataclass(frozen=True)
+@dataclass(slots=True)
 class _Waiter:
     ready_by: float
     room_ids: tuple[str, ...]
+    budget_blocked: bool = False
+
+
+def _requested_rooms(waiters: dict[object, _Waiter]) -> set[str]:
+    return {room for waiter in waiters.values() for room in waiter.room_ids}
+
+
+def _budget_fallback(
+    row: StoredAdmissionRow, now: datetime, waiters: dict[object, _Waiter]
+) -> SerializedGuildObservation | None:
+    observation = _snapshot(row, now, _WINDOW)
+    if observation is not None and _requested_rooms(waiters):
+        known = {channel.id for channel in observation.snapshot.channels}
+        if _snapshot(row, now, _FRESH) is not None:
+            known.update(row.missing_room_ids)
+        for waiter in waiters.values():
+            waiter.budget_blocked = not known.issuperset(waiter.room_ids)
+    return observation
 
 
 @dataclass(slots=True)
@@ -292,6 +311,11 @@ class _Claim:
     id: str
     started_at: datetime
     deadline: float
+    send_limit: int
+
+
+class _SendBudgetReached(RateLimited):
+    """The shared channel request limit was reached during a scan."""
 
 
 class _SharedAdmission:
@@ -306,9 +330,10 @@ class _SharedAdmission:
         if asyncio.get_running_loop().time() >= ready_by:
             return "unavailable"
         waiter = object()
+        request = _Waiter(ready_by, room_ids)
         shared = self._coordinators.get(tenant_id)
         if shared is None:
-            waiters = {waiter: _Waiter(ready_by, room_ids)}
+            waiters = {waiter: request}
 
             async def observe() -> LiveGuild | DiscordFailure | None:
                 cached = await self._run(tenant_id, guild_id, waiters)
@@ -321,7 +346,7 @@ class _SharedAdmission:
             task = asyncio.create_task(observe())
             shared = self._coordinators[tenant_id] = _Coordinator(task, waiters)
         else:
-            shared.waiters[waiter] = _Waiter(ready_by, room_ids)
+            shared.waiters[waiter] = request
         try:
             async with asyncio.timeout_at(ready_by):
                 result = await asyncio.shield(shared.task)
@@ -329,6 +354,8 @@ class _SharedAdmission:
             return "unavailable"
         finally:
             del shared.waiters[waiter]
+        if request.budget_blocked:
+            return "unavailable"
         if isinstance(result, LiveGuild):
             return replace(result, ready_by=ready_by)
         return "unavailable" if result is None else result
@@ -354,23 +381,28 @@ class _SharedAdmission:
                         if refused_until is not None and now < refused_until:
                             return "bot_refused"
                     fresh = _snapshot(row, now, _FRESH)
+                    send_limit = _MAX_SENDS
                     if fresh is not None:
                         # If a replacement published while we waited, it already checked
                         # Discord on behalf of this request, even if the room is still missing.
                         replaced = (
                             observed_claim is not None and row.snapshot_claim_id != missed_snapshot
                         )
-                        rooms = {room for waiter in waiters.values() for room in waiter.room_ids}
+                        rooms = _requested_rooms(waiters)
+                        if replaced:
+                            row.remember_missing_rooms(rooms)
                         if (
                             replaced
                             or not rooms
-                            or rooms <= {channel.id for channel in fresh.snapshot.channels}
+                            or rooms.difference(row.missing_room_ids)
+                            <= {channel.id for channel in fresh.snapshot.channels}
                         ):
                             # A new caller can have different room requirements while this
                             # cache hit commits its transaction.
                             self._forget(tenant_id)
                             return fresh
                         missed_snapshot = row.snapshot_claim_id
+                        send_limit = _ROOM_SEND_LIMIT
                     latest = max((waiter.ready_by for waiter in waiters.values()), default=0.0)
                     remaining = latest - loop.time()
                     if remaining <= 0:
@@ -391,17 +423,18 @@ class _SharedAdmission:
                         if (
                             row.next_allowed_start_at is not None
                             and now < row.next_allowed_start_at
-                        ) or len(row.send_timestamps) + 2 > _MAX_SENDS:
-                            return _snapshot(row, now, _WINDOW)
+                        ) or len(row.send_timestamps) + 2 > send_limit:
+                            self._forget(tenant_id)
+                            return _budget_fallback(row, now, waiters)
                         scan_by = loop.time() + _SCAN_S
-                        if missed_snapshot is not None:
+                        if send_limit == _ROOM_SEND_LIMIT:
                             scan_by = min(scan_by, latest)
-                        claim = _Claim(str(uuid4()), now, scan_by)
+                        claim = _Claim(str(uuid4()), now, scan_by, send_limit)
                         row.claim_id = claim.id
                         row.claim_expires_at = now + _CLAIM_TTL
                         row.last_started_at = now
                 if claim is not None:
-                    return await self._scan(tenant_id, guild_id, claim)
+                    return await self._scan(tenant_id, guild_id, claim, waiters)
                 await sleep(min(_POLL_S, remaining))
             return None
         except Exception as error:
@@ -410,38 +443,39 @@ class _SharedAdmission:
         finally:
             self._forget(tenant_id)
 
-    async def _reserve_send(self, tenant_id: UUID, claim: str, deadline: float) -> None:
+    async def _reserve_send(self, tenant_id: UUID, claim: _Claim) -> None:
         loop = asyncio.get_running_loop()
-        send_by = min(deadline, loop.time() + _SEND_MARGIN_S)
+        send_by = min(claim.deadline, loop.time() + _SEND_MARGIN_S)
         try:
             async with self._store.lock(tenant_id, deadline=send_by) as (row, now):
                 if (
-                    row.claim_id != claim
+                    row.claim_id != claim.id
                     or row.claim_expires_at is None
                     or row.claim_expires_at <= now
                 ):
                     raise ReadFailed("claim_lost")
                 _trim_sends(row, now)
-                allowed = len(row.send_timestamps) < _MAX_SENDS
+                allowed = len(row.send_timestamps) < claim.send_limit
                 if allowed:
                     row.send_timestamps = [*row.send_timestamps, now]
         except TimeoutError:
             raise ReadFailed("reservation_database_timeout") from None
         if not allowed:
-            raise RateLimited()
+            raise _SendBudgetReached()
         if loop.time() >= send_by:
             raise ReadFailed("deadline")
 
     async def _scan(
-        self, tenant_id: UUID, guild_id: str, claim: _Claim
+        self, tenant_id: UUID, guild_id: str, claim: _Claim, waiters: dict[object, _Waiter]
     ) -> SerializedGuildObservation | DiscordFailure | None:
         async def reserve() -> None:
-            await self._reserve_send(tenant_id, claim.id, claim.deadline)
+            await self._reserve_send(tenant_id, claim)
 
         observation = None
         failure = None
         outcome: DiscordFailure = "unavailable"
         retry_after = 0.0
+        budget_reached = False
         try:
             async with asyncio.timeout_at(claim.deadline):
                 live = await self._reader.scan(guild_id, claim.deadline, before_channels=reserve)
@@ -453,6 +487,7 @@ class _SharedAdmission:
             )
         except ReadFailed as error:
             failure = error.reason
+            budget_reached = isinstance(error, _SendBudgetReached)
             if isinstance(error, _ScopeDenied):
                 outcome = "bot_refused"
             if isinstance(error, RateLimited):
@@ -480,6 +515,8 @@ class _SharedAdmission:
                 if row.invalidated_at is not None and row.invalidated_at >= claim.started_at:
                     return None
                 row.observation = observation
+                row.missing_room_ids = []
+                row.remember_missing_rooms(_requested_rooms(waiters))
                 row.snapshot_at = claim.started_at
                 row.snapshot_claim_id = claim.id
                 row.next_allowed_start_at = None
@@ -490,6 +527,9 @@ class _SharedAdmission:
                     row.next_allowed_start_at = max(
                         row.next_allowed_start_at, now + timedelta(seconds=retry_after)
                     )
+                if budget_reached:
+                    self._forget(tenant_id)
+                    return _budget_fallback(row, now, waiters)
                 return _snapshot(row, now, _WINDOW)
             row.clear_snapshot()
             if outcome == "bot_refused":
