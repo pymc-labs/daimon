@@ -3322,10 +3322,11 @@ class DaimonBot(commands.Bot):
         )
 
     async def on_interaction(self, interaction: discord.Interaction) -> None:
-        """Remember the clicker's name for /billing; the command tree handles the rest."""
+        """Remember the clicker's name for /billing and take a press on a write approval card.
+
+        The command tree handles the rest.
+        """
         if not self._allows_guild(interaction.guild_id):
-            return
-        if await self._room_write_cards.handle_press(interaction):
             return
         remember_guild_user(
             self.runtime.sessionmaker, guild_id=interaction.guild_id, user=interaction.user
@@ -3333,6 +3334,7 @@ class DaimonBot(commands.Bot):
         remember_guild_channels(
             self.runtime.sessionmaker, guild_id=interaction.guild_id, channels=[interaction.channel]
         )
+        await self._room_write_cards.handle_press(interaction)
 
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
         """An edit that adds a mention of the bot answers like a fresh mention.

@@ -428,7 +428,7 @@ class ConnectorRelay:
                 return _reply(request_id, {"tools": []})
             message_text = (
                 REFUSE_WRITE_NEEDS_PERSON
-                if self._calls_declared_write(key, message)
+                if self._calls_declared_write(key, message, claims)
                 else REFUSE_NO_ELIGIBLE_SPACE
             )
             return receiver_tool_error(request_id, message_text)
@@ -474,8 +474,14 @@ class ConnectorRelay:
             return _reply(request_id, _tool_text(FAILED_TEXT))
 
     def _calls_declared_write(
-        self, key: str, message: Mapping[str, JsonValue], *, room_only: bool = False
+        self,
+        key: str,
+        message: Mapping[str, JsonValue],
+        claims: Mapping[str, object],
+        *,
+        room_only: bool = False,
     ) -> bool:
+        """Whether this calls a write of a receiver that serves the caller's own workspace."""
         if message["method"] != "tools/call" or not isinstance(
             params := message.get("params"), dict
         ):
@@ -483,8 +489,11 @@ class ConnectorRelay:
         tool = params.get("name")
         if not isinstance(tool, str) or (room_only and tool == PRIVATE_DRAFT):
             return False
+        workspace = frozenset({f"{claims.get('platform')}:{claims.get('external_id')}"})
         return any(
-            door.name == key and dict(door.door.tools).get(tool) in ("write", "needs_a_person")
+            door.name == key
+            and door.workspaces == workspace
+            and dict(door.door.tools).get(tool) in ("write", "needs_a_person")
             for door in self._settings.mcp_identity.doors
         )
 
@@ -510,7 +519,7 @@ class ConnectorRelay:
         workspace = f"{claims.get('platform')}:{claims.get('external_id')}"
         if served is not None and not is_eval_tenant(credential.tenant_id):
             if served[1].workspaces == frozenset({workspace}):
-                if self._calls_declared_write(key, message, room_only=True) and (
+                if self._calls_declared_write(key, message, claims, room_only=True) and (
                     self._signed_door is None
                     or credential.session_kind != "room"
                     or credential.hold is not None

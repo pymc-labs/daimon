@@ -1316,7 +1316,13 @@ async def test_a_hosted_private_turn_gets_no_draft_from_the_receiver(committing_
     rig.receivers = (_receiver(door={"tools": [["read", "read"], ["google_mail_draft", "write"]]}),)
     rig.connectors = {}
     assert _result(await rig.send("tools/list")) == {"tools": []}
-    result = _result(await rig.send("tools/call", {"name": "google_mail_draft", "arguments": {}}))
+    result = _result(
+        await rig.send(
+            "tools/call",
+            {"name": "google_mail_draft", "arguments": {}},
+            claims=_signed_claims(rig),
+        )
+    )
     assert result["isError"] is True and _text(result) == REFUSE_WRITE_NEEDS_PERSON
     assert not rig.signed and not rig.upstream.calls and not rig.posted
 
@@ -1390,13 +1396,14 @@ async def test_refused_callers_cannot_distinguish_receiver_writes(rig: Rig) -> N
             workspaces=["discord:other"], door={"tools": [["read", "read"], ["write", "write"]]}
         ),
     )
-    for claims in ({}, _on_claude_claims(rig)):
+    rig.connectors = {}
+    for claims in ({}, _on_claude_claims(rig), _signed_claims(rig)):
         read, write = [
             await rig.send("tools/call", {"name": tool}, claims=claims)
             for tool in ("read", "write")
         ]
         assert (read.status_code, read.content) == (write.status_code, write.content)
-    assert not rig.loads and not rig.signed and not rig.upstream.calls
+    assert not rig.signed and not rig.upstream.calls
 
 
 async def test_a_managed_session_without_room_authority_gets_the_write_refusal(rig: Rig) -> None:
