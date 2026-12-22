@@ -396,7 +396,7 @@ async def placed_doors(
     if not request.candidates or not (_personal_caller(request.caller) or private_listing):
         return ()
     requested = _agent_doors(request.settings, request.candidates, agent)
-    if private_listing and request.caller.routine_id is not None and requested:
+    if private_listing and requested:
         from daimon.core.stores.tenants import get_tenant
 
         async with read_only_snapshot(sessions) as db:

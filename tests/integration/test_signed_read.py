@@ -18,7 +18,6 @@ from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.connector_relay import session_credential
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.adapters.scheduler.main import _build_fire
-from daimon.core._models import LeadIntakeExecution, Routine, ThreadSession, TurnOrigin
 from daimon.core.authz import AgentRef, Place, Subject, Surface
 from daimon.core.caller_proof import (
     REFUSE_DISCORD_ACCESS_UNAVAILABLE,
@@ -29,7 +28,7 @@ from daimon.core.caller_proof import (
 from daimon.core.config import McpIdentitySettings
 from daimon.core.direct_messages import admit_cold_dm, reply_to_dm_result, start_cold_dm
 from daimon.core.door_decision import ReadRefused, decide_read
-from daimon.core.door_execution import identify_private_read
+from daimon.core.door_execution import LEASE_MARGIN, identify_private_read
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token
@@ -41,17 +40,28 @@ from daimon.core.routine_service import RoutineCaller, RoutineEnv, run_now
 from daimon.core.scheduler import RoutineDispatcher, run_one_tick
 from daimon.core.scope import DeploymentDefault, ResolvedConfig
 from daimon.core.session_seal import SEAL_CLAIM
-from daimon.core.session_snapshot import hash_mcp_servers, hash_tools
+from daimon.core.session_snapshot import (
+    fingerprint_identity,
+    fingerprint_mutable,
+    hash_mcp_servers,
+    hash_tools,
+)
 from daimon.core.stores import audience_facts, discord_raw_facts, mux_state
+from daimon.core.stores.access_policy import lock_policy_writes_exclusive
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.discord_admission_kv import DiscordAdmissionStore, mark_material_change
 from daimon.core.stores.domain import Role
+from daimon.core.stores.lead_intake import read_routine_execution
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.ops_events import list_issue_events
 from daimon.core.stores.routines import create_routine, get_routine
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.stores.thread_sessions import get_live_thread_session, get_thread_session_by_id
+from daimon.core.stores.thread_sessions import (
+    get_live_thread_session,
+    get_thread_session_by_id,
+    record_snapshot,
+)
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.admission import AdmissionGrant
@@ -60,6 +70,12 @@ from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn_hold import TurnHold
 from daimon.core.turn_origin import turn_origin
 from daimon.core.workspace_transfer import PreparedReplacement
+from daimon.testing.builders import (
+    new_routine_execution,
+    set_routine_enabled,
+    set_turn_attendance,
+    update_routine_execution,
+)
 from daimon.testing.db import db_committing_engine as db_committing_engine
 from daimon.testing.db import db_committing_pool as db_committing_pool
 from daimon.testing.db import statements
@@ -71,7 +87,6 @@ from daimon.testing.turn_fakes import RecordingLifecycle
 from daimon_door import Door, MemorySpentIds, UnattendedCaller, read_document
 from mux.testing.drivers.anthropic.ma import NotHandled, list_response, not_found_response
 from pydantic import SecretStr
-from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -1566,39 +1581,38 @@ async def _routine_read_refusals(world):
     routine_id, execution_id = credential.routine_execution
     (registration,) = eligible_door_registrations(world.settings)
 
+    async def decide(*, token=credential, tool="read"):
+        return await decide_read(
+            world.sessions,
+            settings=world.settings,
+            discord=world.discord.reader,
+            client=world.deps.anthropic,
+            token=token,
+            registration=registration,
+            tool_name=tool,
+            arguments={},
+        )
+
     async def refused(reason, message=None, *, token=credential, tool="read"):
         with pytest.raises(ReadRefused) as failure:
-            await decide_read(
-                world.sessions,
-                settings=world.settings,
-                discord=world.discord.reader,
-                client=world.deps.anthropic,
-                token=token,
-                registration=registration,
-                tool_name=tool,
-                arguments={},
-            )
+            await decide(token=token, tool=tool)
         assert failure.value.reason == reason
         assert failure.value.message == message
 
     async with world.sessions() as db:
         pin, origin, mapping = await identify_private_read(db, credential=credential)
-        execution = await db.get(LeadIntakeExecution, (credential.tenant_id, execution_id))
-        assert execution is not None and execution.routine_revision is not None
-        revision = execution.routine_revision
+        execution = await read_routine_execution(db, credential.tenant_id, routine_id, execution_id)
+        assert execution is not None and execution.revision is not None
+    execution_key = {"tenant_id": credential.tenant_id, "execution_id": execution_id}
     async with world.sessions.begin() as db:
-        await db.execute(update(Routine).where(Routine.id == routine_id).values(enabled=False))
+        await update_routine_execution(
+            db, **execution_key, expires_at=execution.expires_at, revision=None
+        )
     await refused("access", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
     async with world.sessions.begin() as db:
-        await db.execute(update(Routine).where(Routine.id == routine_id).values(enabled=True))
-        row = await db.get(LeadIntakeExecution, (credential.tenant_id, execution_id))
-        assert row is not None
-        row.routine_revision = None
-    await refused("access", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
-    async with world.sessions.begin() as db:
-        row = await db.get(LeadIntakeExecution, (credential.tenant_id, execution_id))
-        assert row is not None
-        row.routine_revision = revision
+        await update_routine_execution(
+            db, **execution_key, expires_at=execution.expires_at, revision=execution.revision
+        )
         other = await create_routine(
             db,
             tenant_id=credential.tenant_id,
@@ -1610,34 +1624,17 @@ async def _routine_read_refusals(world):
             trigger_message="Other",
             destination_kind="dm",
         )
-        other_execution = uuid4()
-        db.add(
-            LeadIntakeExecution(
-                tenant_id=credential.tenant_id,
-                id=other_execution,
-                routine_id=other.id,
-                expires_at=row.expires_at,
-                routine_revision=revision,
-            )
+        other_execution = await new_routine_execution(
+            db,
+            tenant_id=credential.tenant_id,
+            routine_id=other.id,
+            expires_at=execution.expires_at,
+            revision=execution.revision,
         )
-        await db.execute(
-            update(TurnOrigin)
-            .where(TurnOrigin.id == origin.id)
-            .values(
-                attended=True,
-                human_invocation=True,
-            )
-        )
+        await set_turn_attendance(db, origin.id, attended=True)
     await refused("access", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
     async with world.sessions.begin() as db:
-        await db.execute(
-            update(TurnOrigin)
-            .where(TurnOrigin.id == origin.id)
-            .values(
-                attended=False,
-                human_invocation=False,
-            )
-        )
+        await set_turn_attendance(db, origin.id, attended=False)
     await refused("invocation", token=replace(credential, routine_execution=None))
     await refused(
         "access",
@@ -1653,12 +1650,12 @@ async def _routine_read_refusals(world):
     saved_resources = provider.resources
     changed_snapshot = snapshot.model_copy(update={"memory_store_id": shared})
     async with world.sessions.begin() as db:
-        await db.execute(
-            update(ThreadSession)
-            .where(ThreadSession.id == mapping.id)
-            .values(
-                effective_config=changed_snapshot.model_dump(mode="json"),
-            )
+        await record_snapshot(
+            db,
+            id=mapping.id,
+            snapshot=changed_snapshot,
+            identity_fingerprint=fingerprint_identity(changed_snapshot),
+            mutable_fingerprint=fingerprint_mutable(changed_snapshot),
         )
     from anthropic.types.beta.sessions.beta_managed_agents_memory_store_resource import (
         BetaManagedAgentsMemoryStoreResource,
@@ -1676,15 +1673,83 @@ async def _routine_read_refusals(world):
     await refused("access", REFUSE_NO_ELIGIBLE_SPACE)
     provider.resources = saved_resources
     async with world.sessions.begin() as db:
-        await db.execute(
-            update(ThreadSession)
-            .where(ThreadSession.id == mapping.id)
-            .values(
-                effective_config=snapshot.model_dump(mode="json"),
-            )
+        await record_snapshot(
+            db,
+            id=mapping.id,
+            snapshot=snapshot,
+            identity_fingerprint=fingerprint_identity(snapshot),
+            mutable_fingerprint=fingerprint_mutable(snapshot),
         )
 
     confirm = DiscordAdmissionStore.observation_is_current_in
+
+    async def while_confirming(change, call):
+        reached, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_observation(store, db, tenant_id, **kwargs):
+            reached.set()
+            await release.wait()
+            return await confirm(store, db, tenant_id, **kwargs)
+
+        with world.monkeypatch.context() as patch:
+            patch.setattr(DiscordAdmissionStore, "observation_is_current_in", hold_observation)
+            async with asyncio.TaskGroup() as group, asyncio.timeout(3):
+                result = group.create_task(call())
+                await reached.wait()
+                try:
+                    await change()
+                finally:
+                    release.set()
+            return result.result()
+
+    async def pause():
+        async with world.sessions.begin() as db:
+            await set_routine_enabled(db, routine_id, enabled=False)
+
+    await while_confirming(pause, lambda: refused("access", REFUSE_UNVERIFIED_ROUTINE_DESTINATION))
+    async with world.sessions.begin() as db:
+        await set_routine_enabled(db, routine_id, enabled=True)
+    async with world.sessions.begin() as db:
+        await lock_policy_writes_exclusive(db, tenant_id=credential.tenant_id)
+        await refused("unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE)
+
+    from daimon.core import door_routine
+
+    real_clock = door_routine.database_clock
+    async with world.sessions.begin() as db:
+        shortly = await real_clock(db) + timedelta(seconds=5)
+        await update_routine_execution(
+            db, **execution_key, expires_at=shortly, revision=execution.revision
+        )
+
+    started = asyncio.get_running_loop().time()
+    assert (await decide()).deadline <= started + 5
+
+    async def expire():
+        async def after_expiry(_db):
+            return shortly
+
+        expiry_patch.setattr(door_routine, "database_clock", after_expiry)
+
+    with world.monkeypatch.context() as expiry_patch:
+        await while_confirming(
+            expire, lambda: refused("access", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
+        )
+    async with world.sessions.begin() as db:
+        await update_routine_execution(
+            db, **execution_key, expires_at=execution.expires_at, revision=execution.revision
+        )
+
+    async def reach_lease_margin():
+        async def at_margin(_db):
+            return pin.lease.expires_at - LEASE_MARGIN
+
+        margin_patch.setattr(door_routine, "database_clock", at_margin)
+
+    with world.monkeypatch.context() as margin_patch:
+        await while_confirming(
+            reach_lease_margin, lambda: refused("expired", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
+        )
 
     async def invalidate_before_confirm(store, db, tenant_id, **kwargs):
         await mark_material_change(world.sessions, tenant_id)
@@ -1693,6 +1758,13 @@ async def _routine_read_refusals(world):
     with world.monkeypatch.context() as patch:
         patch.setattr(DiscordAdmissionStore, "observation_is_current_in", invalidate_before_confirm)
         await refused("unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE)
+    member_spaces = {
+        "member": {"member_roles": [TEAM], "mcp_servers": {"tools": {"integrations": ["google"]}}},
+    }
+    await _set_spaces(
+        world.room, member_spaces, agent_rules={"reader": {"invoker_role_ids": ["721"]}}
+    )
+    await refused("access")
     await _set_spaces(
         world.room,
         {
@@ -1701,21 +1773,27 @@ async def _routine_read_refusals(world):
     )
     await refused("access", REFUSE_NO_ELIGIBLE_SPACE)
 
-    async with world.sessions.begin() as db:
-        await mux_state.begin_operation(
-            db,
-            resource_scope(
-                tenant_id=str(credential.tenant_id),
-                account_id=str(credential.account_id),
-                authorization_id="admitted-turn",
-            ),
-            key=f"{pin.lease.turn_id}:cancel:0",
-            request_digest="cancel",
-            operation_id="stop",
-            now=datetime.now(UTC),
-            slot=pin.lease.slot,
-        )
-    status, content = await world.at_relay(relay.CALL, token=world.shared_auth["token"])
+    await _set_spaces(world.room, member_spaces)
+
+    async def stop():
+        async with world.sessions.begin() as db:
+            await mux_state.begin_operation(
+                db,
+                resource_scope(
+                    tenant_id=str(credential.tenant_id),
+                    account_id=str(credential.account_id),
+                    authorization_id="admitted-turn",
+                ),
+                key=f"{pin.lease.turn_id}:cancel:0",
+                request_digest="cancel",
+                operation_id="stop",
+                now=datetime.now(UTC),
+                slot=pin.lease.slot,
+            )
+
+    status, content = await while_confirming(
+        stop, lambda: world.at_relay(relay.CALL, token=world.shared_auth["token"])
+    )
     assert status == 200 and json.loads(content)["result"] == {
         "isError": True,
         "content": [{"type": "text", "text": "This run was stopped before reading company data."}],

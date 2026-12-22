@@ -32,6 +32,7 @@ from daimon.core.mcp_auth import SessionCredential
 from daimon.core.routine_approval import revision_now
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.domain import Role
+from daimon.core.stores.lead_intake import read_routine_execution
 from daimon.core.stores.routines import create_routine, get_routine, update_routine
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_sessions import create_thread_session
@@ -413,6 +414,10 @@ async def _evidence(room: CertifiedRoom, state: str) -> CallerProof | CallerRefu
             platform="discord",
             origin=bound,
             thread_parent=None,
+            execution=await read_routine_execution(
+                reader, room.tenant_id, routine_id, execution_id
+            ),
+            now=now,
         )
     assert evidence is not None
     assert (

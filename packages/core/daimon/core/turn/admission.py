@@ -1948,7 +1948,7 @@ async def _admit_gates(
         if hold is not None:
             subject = replace(subject, is_admin=False, client=hold.client)
         grant = replace(grant, subject=subject)
-    _require_run_agent(policy, grant)
+    require_run_agent(policy, grant)
     mark("agent_policy")
 
     # Every id that seals the turn: its channel, and the thread sealed on its
@@ -2743,7 +2743,7 @@ async def _helper_reach(
     return here, owned
 
 
-def _require_run_agent(policy: TenantAccessPolicy, grant: AdmissionGrant) -> None:
+def require_run_agent(policy: TenantAccessPolicy, grant: AdmissionGrant) -> None:
     """The agent pin, then channel isolation; any denial refuses the turn."""
     if (
         (grant.act_for_creator or not grant.human_invocation)
@@ -3101,7 +3101,7 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
     ):
         raise AdmissionDenied(reason="invoker_not_allowed")
     _require_turn_start(policy, grant.subject, grant.turn_place, grant.hold)
-    _require_run_agent(policy, grant)
+    require_run_agent(policy, grant)
     if deps.backend_selection_enabled and admission.backend_revision is not None:
         try:
             check_backend(admission.backend_revision, enabled_backends=policy.enabled_backends)

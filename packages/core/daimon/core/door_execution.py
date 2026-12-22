@@ -135,7 +135,9 @@ class PrivateReadPin:
     lease: Lease
 
 
-async def read_private_stamp(session: AsyncSession, *, pin: PrivateReadPin) -> TurnOriginRow:
+async def read_private_stamp(
+    session: AsyncSession, *, pin: PrivateReadPin, locked_lease: Lease | None = None
+) -> TurnOriginRow:
     slot = pin.lease.slot
     if (
         slot.account_id is None
@@ -148,14 +150,17 @@ async def read_private_stamp(session: AsyncSession, *, pin: PrivateReadPin) -> T
     origin = await read_execution_origin(
         session, tenant_id=tenant_id, account_id=UUID(slot.account_id), grant=pin.grant, lock="none"
     )
-    active = await mux_state.current_lease(session, slot, lock=False, expected=pin.lease)
+    if locked_lease is None:
+        active = await mux_state.current_lease(session, slot, lock=False, expected=pin.lease)
+        if isinstance(active, str):
+            raise ExecutionRefused("changed")
+        locked_lease = active[0]
     if (
         isinstance(origin, str)
-        or isinstance(active, str)
         or origin.id != pin.origin_id
         or origin.thread_id != slot.thread.thread_id
         or not origin.own_dm_reach
-        or (origin.lease_holder, origin.lease_fence) != (active[0].holder, active[0].fence)
+        or (origin.lease_holder, origin.lease_fence) != (locked_lease.holder, locked_lease.fence)
     ):
         raise ExecutionRefused("changed")
     return origin
@@ -315,11 +320,13 @@ async def identify_private_read(
         return pin, await read_private_stamp(session, pin=pin), mapping
 
 
-async def recheck_private_read(
+async def lock_private_read(
     session: AsyncSession, *, pin: PrivateReadPin, mapping: ThreadSessionRow
-) -> TurnOriginRow:
+) -> Lease:
+    if mapping.account_id is None:
+        raise ExecutionRefused("changed")
     with _execution_errors():
-        await _read_acquisition(
+        _, lease = await _read_acquisition(
             session,
             pin.lease.slot,
             session_id=mapping.ma_session_id,
@@ -328,17 +335,16 @@ async def recheck_private_read(
             owner=pin.lease,
         )
         await lock_origin_grant(session, grant=pin.grant)
-        origin = await read_private_stamp(session, pin=pin)
         current = await read_execution_mapping(
             session,
-            tenant_id=origin.tenant_id,
-            account_id=origin.account_id,
-            thread_id=origin.thread_id,
+            tenant_id=mapping.tenant_id,
+            account_id=mapping.account_id,
+            thread_id=mapping.thread_id,
             lock=True,
         )
         if current != mapping:
             raise ExecutionRefused("changed")
-        return origin
+        return lease
 
 
 async def _compare_execution(
