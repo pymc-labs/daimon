@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from traceback import walk_tb
 from typing import Literal, assert_never, cast
+from uuid import UUID
 
 import structlog
 from anthropic import AnthropicError, AsyncAnthropic
+from anthropic.types.beta import BetaManagedAgentsAgent
 from asyncpg import (  # pyright: ignore[reportMissingTypeStubs]
     InterfaceError,
     InternalClientError,
@@ -22,6 +25,7 @@ from daimon.adapters.mcp.door_transport import (
     buffer_door_reply,
     canonical_door_post,
     door_bearer,
+    normalize_door_body,
     parse_door_request,
     public_door_answer,
 )
@@ -33,11 +37,22 @@ from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.door_decision import ReadDecision, ReadRefusalReason, ReadRefused, decide_read
 from daimon.core.door_execution import Sessions
 from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
-from daimon.core.door_selection import agent_arrays, door_declaration, saved_agent_matches
+from daimon.core.door_selection import (
+    agent_arrays,
+    door_declaration,
+    listed_reads,
+    saved_agent_matches,
+)
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import ResolverCache, find_agent_by_derived_uuid_cached
-from daimon.core.mcp_auth import DoorTokenFacts, confirm_door_token_in, verify_door_mcp_token
+from daimon.core.mcp_auth import (
+    DoorTokenFacts,
+    SessionCredential,
+    confirm_door_token_in,
+    verify_door_mcp_token,
+)
 from daimon.core.mcp_identity import IdentitySigner
+from daimon.core.mcp_rpc import PROTOCOL_VERSION
 from daimon.core.stores import UnflushedReadState, mux_state
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon_door import Document, JsonValue
@@ -56,7 +71,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-__all__ = ["build_door_handler"]
+__all__ = ["SessionRequest", "build_door_handler", "served_receiver"]
 
 log = structlog.get_logger(__name__)
 
@@ -177,23 +192,27 @@ def _resolver_database_failure(error: Exception) -> bool:
     return True
 
 
-async def _confirm_discovery(
+async def _saved_agent(
     sessions: Sessions,
     *,
-    settings: Settings,
     client: AsyncAnthropic,
     resolver: ResolverCache,
-    facts: DoorTokenFacts,
-) -> float | Literal["access", "unavailable"]:
-    authority = facts.authority
+    tenant_id: UUID,
+    agent_id: UUID,
+    agent_name: str | None = None,
+) -> BetaManagedAgentsAgent | Literal["access", "unavailable"]:
+    """The credential's saved agent, checked.
+
+    Split from `_confirm_discovery`, which needs the agent's name from a receiver token.
+    """
     try:
         require_anthropic(client)
         provider = client.with_options(max_retries=0)
         saved = await find_agent_by_derived_uuid_cached(
             provider,
             resolver,
-            tenant_id=authority.tenant_id,
-            agent_id=authority.agent_id,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
             records=sessions,
         )
     except (ScopeViolation, *_CONTRADICTORY_DATA):
@@ -210,18 +229,39 @@ async def _confirm_discovery(
     if saved is None:
         return "access"
     try:
-        agent_id = derive_agent_uuid(tenant_id=authority.tenant_id, ma_agent_id=saved.id)
-        if agent_id != authority.agent_id or not saved_agent_matches(
+        derived = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=saved.id)
+        if derived != agent_id or not saved_agent_matches(
             saved,
-            tenant_id=authority.tenant_id,
+            tenant_id=tenant_id,
             ma_agent_id=saved.id,
-            agent_name=authority.relay.agent_name,
+            agent_name=saved.name if agent_name is None else agent_name,
         ):
             return "access"
         agent_arrays(saved)
     except (AttributeError, TypeError, ValueError, RecursionError):
         return "access"
+    return saved
 
+
+async def _confirm_discovery(
+    sessions: Sessions,
+    *,
+    settings: Settings,
+    client: AsyncAnthropic,
+    resolver: ResolverCache,
+    facts: DoorTokenFacts,
+) -> float | Literal["access", "unavailable"]:
+    authority = facts.authority
+    saved = await _saved_agent(
+        sessions,
+        client=client,
+        resolver=resolver,
+        tenant_id=authority.tenant_id,
+        agent_id=authority.agent_id,
+        agent_name=authority.relay.agent_name,
+    )
+    if isinstance(saved, str):
+        return saved
     try:
         async with sessions.begin() as db:
             await db.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE"))
@@ -270,6 +310,41 @@ def _correlates(buffered: BufferedDoorReply, dispatch: ReadDecision) -> bool:
         return False
 
 
+def served_receiver(settings: Settings, name: str) -> tuple[DoorRegistration, DoorServer] | None:
+    """The one eligible receiver of this name, with a read to serve.
+
+    The mount and the connector relay share it; `door_declaration` needs a registration.
+    """
+    registrations = [entry for entry in eligible_door_registrations(settings) if entry.name == name]
+    if len(registrations) != 1:
+        return None
+    (registration,) = registrations
+    declaration = door_declaration(settings, registration)
+    if (
+        declaration is None
+        or declaration.channel_scoped is not False
+        or not any(kind == "read" for _, kind in declaration.door.tools)
+    ):
+        return None
+    return registration, declaration
+
+
+@dataclass(frozen=True, slots=True)
+class SessionRequest:
+    """A list or a call that the connector relay read for a session's verified credential.
+
+    The mount's handler takes an HTTP request, whose bearer is the receiver's own token.
+    """
+
+    credential: SessionCredential
+    registration: DoorRegistration
+    declaration: DoorServer
+    body: dict[str, JsonValue]
+
+    def admitted(self) -> DoorRequest:
+        return DoorRequest(normalize_door_body(self.body), PROTOCOL_VERSION)
+
+
 def build_door_handler(
     *,
     settings: Settings,
@@ -283,29 +358,83 @@ def build_door_handler(
     ] = parse_door_request,
     monotonic: Callable[[], float] = lambda: asyncio.get_running_loop().time(),
     utc_now: Callable[[], datetime] = lambda: datetime.now(UTC),
-) -> Callable[[Request], Awaitable[Response]]:
-    async def handle_door_request(request: Request) -> Response:
+) -> Callable[[Request | SessionRequest], Awaitable[Response]]:
+    async def list_for_session(request: SessionRequest, deadline: float) -> Response:
+        """Answer a session's tool list by its place, and with no tools on any failure.
+
+        The mount's discovery answers errors, and it is only ever installed where it may be
+        used. This address must not lose a session its connection over a place or a fault.
+        """
+        credential, declaration = request.credential, request.declaration
+        tools: list[JsonValue] = []
+        try:
+            async with asyncio.timeout_at(deadline):
+                saved = await _saved_agent(
+                    sessions,
+                    client=client,
+                    resolver=resolver,
+                    tenant_id=credential.tenant_id,
+                    agent_id=credential.agent_id,
+                )
+                if isinstance(saved, str):
+                    raise ValueError(saved)
+                reads = await listed_reads(
+                    sessions,
+                    settings=settings,
+                    registration=request.registration,
+                    credential=credential,
+                    agent=saved,
+                    clock=utc_now,
+                )
+                if reads:
+                    assert declaration.workspaces is not None
+                    (workspace,) = declaration.workspaces
+                    now = utc_now()
+                    lifetime = (credential.expires_at - now).total_seconds()
+                    admitted = request.admitted()
+                    reply = await buffer_door_reply(
+                        admitted,
+                        declaration,
+                        signer,
+                        workspace,
+                        now,
+                        None,
+                        sign_by=min(deadline, monotonic() + lifetime),
+                    )
+                    answer = public_door_answer(admitted, reply)
+                    if answer is None or "result" not in answer:
+                        raise ValueError("no catalogue")
+                    listed = cast("dict[str, list[dict[str, JsonValue]]]", answer["result"])
+                    tools = [tool for tool in listed["tools"] if tool["name"] in reads]
+        except Exception as error:
+            log.warning(
+                "door.list_unavailable", server=declaration.name, error_type=type(error).__name__
+            )
+        return JSONResponse(
+            {"jsonrpc": "2.0", "id": request.body["id"], "result": {"tools": tools}}
+        )
+
+    async def handle_door_request(request: Request | SessionRequest) -> Response:
         request_deadline = monotonic() + 70.0
+        by_session = isinstance(request, SessionRequest)
+        if by_session and request.body["method"] == "tools/list":
+            return await list_for_session(request, request_deadline)
         timeout = asyncio.timeout_at(request_deadline)
         server = None
         try:
             async with timeout:
-                name: object = request.path_params.get("name")
-                if not isinstance(name, str) or not name or not canonical_door_post(request, name):
-                    return _refuse(503, "receiver_not_ready", server)
-                registrations = [
-                    entry for entry in eligible_door_registrations(settings) if entry.name == name
-                ]
-                if len(registrations) != 1:
-                    return _refuse(503, "receiver_not_ready", server)
-                (registration,) = registrations
-                declaration = door_declaration(settings, registration)
-                if (
-                    declaration is None
-                    or declaration.channel_scoped is not False
-                    or not any(kind == "read" for _, kind in declaration.door.tools)
-                ):
-                    return _refuse(503, "receiver_not_ready", server)
+                if by_session:
+                    registration, declaration = request.registration, request.declaration
+                else:
+                    name: object = request.path_params.get("name")
+                    if (
+                        not isinstance(name, str)
+                        or not name
+                        or not canonical_door_post(request, name)
+                        or (served := served_receiver(settings, name)) is None
+                    ):
+                        return _refuse(503, "receiver_not_ready", server)
+                    registration, declaration = served
                 server = declaration.name
 
                 configured_secret = settings.mcp.jwt_secret
@@ -317,10 +446,16 @@ def build_door_handler(
                     return _refuse(503, "receiver_not_ready", server)
                 if len(secret) < 32:
                     return _refuse(503, "receiver_not_ready", server)
-                token = door_bearer(request)
+                token = request.credential if by_session else door_bearer(request)
                 if token is None:
                     return _refuse(401, "no_bearer", server)
-                admitted = await parse_request(request, declaration)
+                if by_session:
+                    try:
+                        admitted = request.admitted()
+                    except (ValueError, RecursionError):
+                        admitted = BufferedDoorReply(400)
+                else:
+                    admitted = await parse_request(request, declaration)
                 if isinstance(admitted, BufferedDoorReply):
                     reason = {400: "malformed_request", 413: "request_too_large"}.get(
                         admitted.status, "receiver_not_ready"
@@ -356,6 +491,7 @@ def build_door_handler(
                         return _read_refusal("access", admitted, server)
                     authority_deadline = dispatch.deadline
                 else:
+                    assert isinstance(token, str)  # A session's list is answered above.
                     try:
                         discovery_facts = await _verify_discovery(
                             sessions,

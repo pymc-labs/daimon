@@ -25,6 +25,7 @@ from daimon.core.mcp_auth import (
     DoorAuthority,
     DoorTokenFacts,
     PersonalKeyFacts,
+    SessionCredential,
     confirm_personal_key_status,
 )
 from daimon.core.mcp_identity import parse_door_binding
@@ -243,7 +244,7 @@ async def _read_acquisition(
 
 async def _compare_execution(
     session: AsyncSession,
-    identity: DoorAuthority | ExecutionPin,
+    identity: DoorAuthority | SessionCredential | ExecutionPin,
     *,
     lock: Phase | None = None,
     owner: Lease | None = None,
@@ -264,6 +265,9 @@ async def _compare_execution(
             )
         if lock is not None:
             await lock_origin_grant(session, grant=grant)
+    elif isinstance(identity, SessionCredential):
+        # The turn names the agent and its thread's session row, which must record this grant.
+        grant, mapping_id, agent_name = identity.grant, None, None
     else:
         relay = identity.relay
         try:
@@ -345,7 +349,11 @@ async def _compare_execution(
         )
         if mapping == "invalid":
             raise ExecutionRefused("invalid")
-        if isinstance(mapping, str) or (
+        if isinstance(mapping, str):
+            raise ExecutionRefused("changed")
+        if mapping_id is None or agent_name is None:
+            mapping_id, agent_name = mapping.id, origin.responder_name
+        if (
             mapping.id,
             mapping.tenant_id,
             mapping.account_id,
@@ -422,8 +430,12 @@ async def _compare_execution(
         return ExecutionFacts(current_pin, origin, mapping, active, checked_at, sampled_at)
 
 
-async def identify_execution(session: AsyncSession, *, facts: DoorTokenFacts) -> ExecutionFacts:
-    return await _compare_execution(session, facts.authority)
+async def identify_execution(
+    session: AsyncSession, *, facts: DoorTokenFacts | SessionCredential
+) -> ExecutionFacts:
+    return await _compare_execution(
+        session, facts if isinstance(facts, SessionCredential) else facts.authority
+    )
 
 
 async def _required_stamp(session: AsyncSession, *, facts: ExecutionFacts) -> ReadStamp:
@@ -441,7 +453,7 @@ async def _required_stamp(session: AsyncSession, *, facts: ExecutionFacts) -> Re
 
 
 async def identify_read(
-    session: AsyncSession, *, facts: DoorTokenFacts
+    session: AsyncSession, *, facts: DoorTokenFacts | SessionCredential
 ) -> tuple[ReadPin, ExecutionFacts]:
     execution = await identify_execution(session, facts=facts)
     pin = execution.pin

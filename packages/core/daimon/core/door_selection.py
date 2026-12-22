@@ -18,12 +18,14 @@ from anthropic.types.beta import (
 from anthropic.types.beta.vaults.beta_managed_agents_credential import BetaManagedAgentsCredential
 from daimon.core import spaces
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
-from daimon.core.call_place import CallPlace
+from daimon.core.call_place import CallPlace, of_turn
 from daimon.core.config import DoorServer, Settings
+from daimon.core.db import read_only_snapshot
 from daimon.core.door_approval import Decision, decide
 from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
+from daimon.core.mcp_auth import SessionCredential
 from daimon.core.mcp_identity import identity_relay_urls
 from daimon.core.mcp_server_url import same_receiver_endpoint
 from daimon.core.mcp_vault import lock_agent_vault
@@ -40,6 +42,7 @@ from daimon.core.place_decision import (
 from daimon.core.session_snapshot import MaTool
 from daimon.core.stores import agent_mcp_credentials, connector_tokens, mcp_oauth_flows
 from daimon.core.stores.accounts import get_account_with_tenant
+from daimon.core.stores.turn_origins import get_session_origin
 from daimon.core.tool_safety import ToolSafetyPolicy, operator_denied_key
 from mux.contracts.ids import Scope
 from pydantic import BaseModel, TypeAdapter
@@ -316,6 +319,41 @@ def door_conflicts(
     )
 
 
+def _agent_doors(
+    settings: Settings, candidates: Collection[DoorRegistration], agent: BetaManagedAgentsAgent
+) -> list[tuple[DoorRegistration, DoorServer]]:
+    """The candidates this agent may ever read, before any question of place.
+
+    Split from `placed_doors` for `listed_reads`, which has no place when no turn is running.
+    """
+    eligible = eligible_door_registrations(settings)
+    declarations = {door.name: door for door in settings.mcp_identity.doors}
+    public_url = settings.mcp.public_url
+    if (
+        public_url is None
+        or not {"id", "name", "version"} <= agent.model_fields_set
+        or not _nonblank(agent.id)
+        or agent.id.startswith(DAIMON_ID_PREFIXES)
+        or not _nonblank(agent.name)
+        or type(agent.version) is not int
+    ):
+        return []
+    try:
+        servers, _ = agent_arrays(agent)
+    except ValueError:
+        return []
+    if identity_relay_urls((server.url for server in servers), public_url=str(public_url)):
+        return []
+    return [
+        (registration, declaration)
+        for registration in eligible
+        if registration in candidates
+        and (declaration := declarations[registration.name]).channel_scoped is False
+        and any(kind == "read" for _, kind in declaration.door.tools)
+        and agent.name in declaration.agents
+    ]
+
+
 async def placed_doors(
     sessions: async_sessionmaker[AsyncSession],
     request: DoorRequest,
@@ -324,39 +362,11 @@ async def placed_doors(
     policy: ToolSafetyPolicy,
     clock: Callable[[], dt.datetime],
 ) -> tuple[DoorChoice, ...]:
-    if not request.candidates:
+    if not request.candidates or not _personal_caller(request.caller):
         return ()
-    eligible = eligible_door_registrations(request.settings)
-    declarations = {door.name: door for door in request.settings.mcp_identity.doors}
-    requested = [
-        (registration, declaration)
-        for registration in eligible
-        if registration in request.candidates
-        and (declaration := declarations[registration.name]).channel_scoped is False
-        and any(kind == "read" for _, kind in declaration.door.tools)
-    ]
-    public_url = request.settings.mcp.public_url
-    if not requested or public_url is None or not _personal_caller(request.caller):
-        return ()
-    if (
-        not {"id", "name", "version"} <= agent.model_fields_set
-        or not _nonblank(agent.id)
-        or agent.id.startswith(DAIMON_ID_PREFIXES)
-        or not _nonblank(agent.name)
-        or type(agent.version) is not int
-    ):
-        return ()
-    try:
-        servers, _ = agent_arrays(agent)
-    except ValueError:
-        return ()
-    if identity_relay_urls((server.url for server in servers), public_url=str(public_url)):
-        return ()
-
+    requested = _agent_doors(request.settings, request.candidates, agent)
     choices: list[DoorChoice] = []
     for registration, declaration in requested:
-        if agent.name not in declaration.agents:
-            continue
         name = registration.name
         decision = await decide_operation(
             sessions,
@@ -385,6 +395,69 @@ async def placed_doors(
         if reads:
             choices.append(DoorChoice(registration, reads, writes))
     return tuple(choices)
+
+
+async def listed_reads(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    settings: Settings,
+    registration: DoorRegistration,
+    credential: SessionCredential,
+    agent: BetaManagedAgentsAgent,
+    clock: Callable[[], dt.datetime],
+) -> tuple[str, ...]:
+    """The receiver's reads that a tool list shows for this credential; none is an answer.
+
+    With a turn running, on any platform, they are the ones `placed_doors` would install
+    there. That function needs a place, and a list made while the session is being created
+    has none. The list then follows the declaration alone: it holds no data, and every call
+    is decided on its own.
+    """
+    if credential.hold is not None:
+        return ()
+    async with read_only_snapshot(sessions) as db:
+        origin = await get_session_origin(
+            db,
+            tenant_id=credential.tenant_id,
+            account_id=credential.account_id,
+            platform=None,
+            chat_session_id=credential.grant,
+            now=clock(),
+        )
+        connections = await door_connections(
+            db,
+            tenant_id=credential.tenant_id,
+            agent_id=credential.agent_id,
+            account_id=credential.account_id,
+        )
+    if door_conflicts(registration, saved=agent, servers=(), tools=(), connections=connections):
+        return ()
+    policy = settings.tool_safety
+    if origin is None:
+        return tuple(
+            tool
+            for _, declaration in _agent_doors(settings, (registration,), agent)
+            for tool in declared_door_choice(registration, declaration).reads
+            if operator_permits_door_read(
+                policy, server=registration.name, tool=tool, arguments=None
+            )
+        )
+    if origin.sender_foreign or origin.shared_channel or origin.responder_ma_agent_id != agent.id:
+        return ()
+    caller = of_turn(
+        origin,
+        person=credential.account_id,
+        asker_user_id=credential.asker_user_id,
+        held=None,
+    )
+    choices = await placed_doors(
+        sessions,
+        DoorRequest(settings, (registration,), caller),
+        agent=agent,
+        policy=policy,
+        clock=clock,
+    )
+    return tuple(tool for choice in choices for tool in choice.reads)
 
 
 def door_space_allows(decision: PlaceDecision, server: str) -> TypeGuard[Placed]:
