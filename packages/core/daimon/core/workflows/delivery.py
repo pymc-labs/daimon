@@ -845,7 +845,8 @@ async def destination_problems(
             cleared = await clear_post(sm, row, platform=tenant.platform, dm_policies={})
             # Discord reads the publisher's live membership, which only the surface can ask.
             if isinstance(cleared, str) and not (
-                cleared == "invoker_not_allowed" and tenant.platform == "discord"
+                cleared in ("invoker_not_allowed", CREATOR_ACCESS_UNAVAILABLE)
+                and tenant.platform == "discord"
             ):
                 if speaks_as_publisher or cleared not in _SPEAKER_NOTES:
                     found.errors.append(f"{place}: {note_words(cleared)}")

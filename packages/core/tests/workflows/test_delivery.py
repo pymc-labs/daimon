@@ -539,8 +539,8 @@ async def test_a_post_speaking_as_whoever_starts_the_run_only_warns_about_the_sp
 
 
 async def test_discord_publisher_membership_is_left_to_the_run(db_session: AsyncSession) -> None:
-    """Deliberate gap (L13): on Discord, whether the publisher may post (`invoker_not_allowed`)
-    needs their live membership, which only the surface reads; the run checks it per post."""
+    """Deliberate gap (L13): on Discord, whether the publisher may post needs their live
+    membership, which only the surface reads; the run checks it per post."""
     world = await make_world(db_session, _digest("home"), "t", platform="discord", home="111")
     await _linked(db_session, world, "discord")
     await platform_names.upsert_channel_names(
@@ -554,7 +554,7 @@ async def test_discord_publisher_membership_is_left_to_the_run(db_session: Async
         lease_expires_at=None, note=None, created_at=NOW, sent_at=None,
     )  # fmt: skip
     assert await clear_post(world.sm, row, platform="discord", dm_policies={}) == (
-        "invoker_not_allowed"
+        "creator_access_unavailable"
     ), "a post checks membership it has not read"
     assert await _problems(world, db_session) == DestinationProblems([], []), "publish leaves it"
 
