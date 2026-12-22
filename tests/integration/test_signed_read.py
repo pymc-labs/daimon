@@ -16,21 +16,23 @@ import pytest
 from aiohttp import web
 from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.server import create_mcp_app
-from daimon.core._models import OpsEvent
 from daimon.core.authz import AgentRef, Place, Subject, Surface
 from daimon.core.config import McpIdentitySettings
 from daimon.core.direct_messages import admit_cold_dm, reply_to_dm_result, start_cold_dm
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.mcp_identity import RECEIVER_SESSION_CLAIM, encode_seed, generate_signing_key
+from daimon.core.ops_catalog import fingerprint_of
 from daimon.core.ops_events import drain_ops_events
 from daimon.core.scope import ResolvedConfig
+from daimon.core.session_seal import SEAL_CLAIM
 from daimon.core.session_snapshot import hash_mcp_servers, hash_tools
 from daimon.core.stores import audience_facts, discord_raw_facts
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import Role
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
+from daimon.core.stores.ops_events import list_issue_events
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_sessions import get_live_thread_session, get_thread_session_by_id
 from daimon.core.stores.turn_origins import bind_origin_session
@@ -52,7 +54,6 @@ from daimon.testing.turn_fakes import RecordingLifecycle
 from daimon_door import Door, MemorySpentIds
 from mux.testing.drivers.anthropic.ma import NotHandled, list_response
 from pydantic import SecretStr
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -66,6 +67,7 @@ from packages.core.tests.test_session_preparation import (
     _ReceiverVaults,
     _register,
     _Transport,
+    _with_features,
 )
 from packages.core.tests.test_signed_evidence import (
     AGENT,
@@ -832,9 +834,62 @@ async def test_a_receiver_only_session_keeps_its_scoped_credential(world):
     await world.ask(refreshed)
 
 
-async def test_an_existing_receiver_session_can_add_daimons_toolset(world):
+@pytest.mark.parametrize(
+    ("management", "toolset_on", "mounts_receiver"),
+    [(True, False, False), (False, True, True), (False, True, False)],
+    ids=["tools-off", "receiver-only", "server-without-toolset"],
+)
+async def test_unchanged_chat_keeps_its_session(world, management, toolset_on, mounts_receiver):
+    await world.start(
+        legacy=False, management=management, agents=("reader",) if mounts_receiver else ("other",)
+    )
+    agent = ma_agent(
+        id=AGENT,
+        name="reader",
+        tenant_id=world.room.tenant_id,
+        metadata={"daimon_isolated": "true"} if not toolset_on else {},
+        tools=world.admission.agent.tools,
+        mcp_servers=(
+            []
+            if mounts_receiver
+            else [{"type": "url", "name": "daimon-mcp", "url": "https://app.example/mcp"}]
+        ),
+    )
+    _register(world.transport.state, agent)
+    admission = _with_features(replace(world.admission, agent=agent))
+    assert admission.toolset.daimon_tools is toolset_on
+    first = await world.bind(admission)
+    assert first.snapshot.receiver_only is mounts_receiver
+    assert not world.ordinary and not world.transport.updates
+    second = await world.bind(admission)
+    assert second.reused and second.ma_session_id == first.ma_session_id
+    assert len(world.creates) == 1 and not world.transport.updates and not world.ordinary
+    if mounts_receiver:
+        server = {"type": "url", "name": "daimon-mcp", "url": "https://app.example/mcp"}
+        exposed = ma_agent(
+            id=agent.id,
+            name=agent.name,
+            tenant_id=world.room.tenant_id,
+            mcp_servers=[server],
+            tools=agent.tools,
+        )
+        _register(world.transport.state, exposed)
+        updated = await world.bind(replace(admission, agent=exposed))
+        assert updated.reused and updated.snapshot.receiver_only
+        assert server in world.transport.updates[-1]["agent"]["mcp_servers"]
+        world.transport.updates.clear()
+        reused = await world.bind(replace(admission, agent=exposed))
+        assert reused.reused and reused.ma_session_id == first.ma_session_id
+        assert not world.transport.updates and not world.ordinary
+
+
+@pytest.mark.parametrize("sealed", [False, True], ids=["unsealed", "sealed"])
+async def test_an_existing_receiver_session_can_add_daimons_toolset(world, sealed):
     await world.start(legacy=False)
-    prepared = await world.bind()
+    admission = world.admission
+    if sealed:
+        admission = replace(admission, source_sealed=True, origin_seal_ids=frozenset({GENERAL}))
+    prepared = await world.bind(admission)
     before = prepared.snapshot
     scoped_token = world.shared_auth["token"]
     agent = ma_agent(
@@ -845,7 +900,8 @@ async def test_an_existing_receiver_session_can_add_daimons_toolset(world):
         tools=[*world.admission.agent.tools, _OWN_TOOLS],
     )
     _register(world.transport.state, agent)
-    promoted = await world.bind(replace(world.admission, agent=agent))
+    with_tools = replace(admission, agent=agent)
+    promoted = await world.bind(with_tools)
     after = promoted.snapshot
     assert promoted.reused and promoted.ma_session_id == prepared.ma_session_id
     assert after.chat_session_id == before.chat_session_id
@@ -860,7 +916,34 @@ async def test_an_existing_receiver_session_can_add_daimons_toolset(world):
     ordinary = await verifier.verify_token(world.ordinary[-1])
     assert ordinary is not None and RECEIVER_SESSION_CLAIM not in ordinary.claims
     assert ordinary.claims["chat_session_id"] == after.chat_session_id
-    await world.ask(promoted)
+    if sealed:
+        assert GENERAL in (await world.stored(promoted)).seal_ids
+        fresh = await world.bind(with_tools, reuse_existing=False)
+        assert GENERAL in (await world.stored(fresh)).seal_ids
+        fresh_ordinary = await verifier.verify_token(world.ordinary[-1])
+        assert fresh_ordinary is not None
+        volatile = {
+            "iat",
+            "exp",
+            "jti",
+            "chat_session_id",
+            "daimon_token_jti",
+            "daimon_token_label",
+        }
+        assert SEAL_CLAIM not in ordinary.claims
+        assert {k: v for k, v in ordinary.claims.items() if k not in volatile} == {
+            k: v for k, v in fresh_ordinary.claims.items() if k not in volatile
+        }
+    else:
+        await world.ask(promoted)
+        token = world.shared_auth["token"]
+        world.transport.calls.clear()
+        reused = await world.bind(with_tools)
+        assert reused.reused and reused.ma_session_id == promoted.ma_session_id
+        assert await verifier.verify_token(token) is not None
+        assert not any(
+            verb == "POST" and "/credentials/" in path for verb, path in world.transport.calls
+        )
 
 
 @pytest.mark.parametrize("management", [True, False], ids=["ordinary", "receiver-only"])
@@ -1031,11 +1114,14 @@ async def test_an_agents_connector_shadows_the_receiver(world, existing, legacy)
     assert warning["log_level"] == "warning"
     await drain_ops_events()
     async with world.sessions() as db:
-        event = await db.scalar(
-            select(OpsEvent).where(
-                OpsEvent.tenant_id == world.room.tenant_id,
-                OpsEvent.code == "connector.receiver_name_conflict",
-            )
+        (event,) = await list_issue_events(
+            db,
+            tenant_id=world.room.tenant_id,
+            fingerprint=fingerprint_of(
+                "connector.receiver_name_conflict", "bridge", "tools", None, None
+            ),
+            before=None,
+            limit=2,
         )
     assert event is not None and event.subject_key == "tools" and event.severity == "warning"
     body = world.transport.updates[-1] if existing else world.creates[-1]

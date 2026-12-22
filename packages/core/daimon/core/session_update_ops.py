@@ -86,6 +86,7 @@ from daimon.core.session_snapshot import (
     hash_env_bytes,
     hash_mcp_servers,
     hash_tools,
+    needs_chat_session,
     refreshed_unavailable_state,
     session_mcp_servers,
     session_tools,
@@ -294,6 +295,10 @@ async def apply_update_ops(
         tenant_id=tenant_id, account_id=account_id, call_site="session_update_ops:apply_update_ops"
     )
     snapshot = recorded
+    receiver_only = recorded.receiver_only
+    door_mount = recorded.door_mount
+    receiver_vault_id = recorded.receiver_vault_id
+    chat_session_id = recorded.chat_session_id
     applied: list[ChangeReason] = []
     scoped_vault: str | None = None
 
@@ -320,9 +325,9 @@ async def apply_update_ops(
             live = await retrieve_session_record(anthropic, session_id, scope=scope)
             mounted_vaults = tuple(dict.fromkeys(live.vault_ids))
         receiver: _ReceiverRefreshArgs = {}
-        if recorded.receiver_only:
-            scoped_vault = recorded.receiver_vault_id
-            grant = recorded.chat_session_id
+        if receiver_only:
+            scoped_vault = receiver_vault_id
+            grant = chat_session_id
             if scoped_vault is None or scoped_vault not in mounted_vaults or grant is None:
                 raise ValueError("receiver execution vault unavailable")
             root = str(mcp.public_url)
@@ -347,14 +352,14 @@ async def apply_update_ops(
             mounted_vaults = tuple(
                 vault_id for vault_id in mounted_vaults if vault_id != scoped_vault
             )
-        elif recorded.door_mount is not None:
+        elif door_mount is not None:
             receiver = {
-                "receiver_vault_id": recorded.door_mount.relay_vault_id,
-                "receiver_urls": recorded.door_mount.receiver_urls,
+                "receiver_vault_id": door_mount.relay_vault_id,
+                "receiver_urls": door_mount.receiver_urls,
             }
-        elif recorded.receiver_vault_id is not None:
+        elif receiver_vault_id is not None:
             receiver = {
-                "receiver_session_vault_id": recorded.receiver_vault_id,
+                "receiver_session_vault_id": receiver_vault_id,
                 "receiver_session_urls": tuple(
                     item.local_url for item in recorded.declared_receivers
                 ),
@@ -417,17 +422,24 @@ async def apply_update_ops(
                     tools=[tool.model_dump(mode="json") for tool in tools],
                     agent_version=agent.version,
                 )
+                promotes_receiver = scoped_vault is not None and needs_chat_session(
+                    agent, uses_receiver_session_credentials=True, toolset=toolset, hidden=hidden
+                )
                 servers = session_mcp_servers(
                     agent,
                     hidden,
                     tool_safety=tool_safety,
                     public_url=public_url,
                     confirmed_tools=confirmed_tools,
-                    chat_session_id=recorded.chat_session_id,
+                    chat_session_id=(
+                        None if receiver_only and not promotes_receiver else chat_session_id
+                    ),
                     # The session's own mode: an in-place update never flips it.
                     github_transport=recorded.github_transport,
                     toolset=toolset,
                 )
+                if promotes_receiver and not has_daimon_toolset(servers, tools):
+                    raise ValueError("the session credential requires Daimon's toolset")
                 # The update replaces both arrays, so an installed receiver is sent again.
                 # The hashes below stay those of the ordinary arrays.
                 pairs = ()
@@ -476,7 +488,7 @@ async def apply_update_ops(
                     }
                 )
                 kept = {server.name for server, _ in pairs}
-                if recorded.door_mount is not None:
+                if door_mount is not None:
                     old_slots = recorded.active_legacy_receiver_slots
                     active = tuple(slot.name for slot in old_slots if slot.name in kept)
                     if len(active) != len(old_slots):
@@ -487,9 +499,9 @@ async def apply_update_ops(
                             }
                         )
                 declared = tuple(item for item in recorded.declared_receivers if item.name in kept)
-                if scoped_vault is not None and has_daimon_toolset(servers, tools):
+                if scoped_vault is not None and promotes_receiver:
                     assert mcp.public_url is not None and mcp.jwt_secret is not None
-                    assert recorded.chat_session_id is not None
+                    assert chat_session_id is not None
                     await promote_receiver_session_credentials(
                         anthropic,
                         vault_id=scoped_vault,
@@ -497,7 +509,7 @@ async def apply_update_ops(
                         agent_id=agent_uuid,
                         jwt_secret=mcp.jwt_secret.get_secret_value().encode(),
                         public_url=str(mcp.public_url),
-                        grant=recorded.chat_session_id,
+                        grant=chat_session_id,
                         receivers={item.name: item.local_url for item in declared},
                         now=now,
                         session_factory=sessionmaker,
@@ -505,7 +517,7 @@ async def apply_update_ops(
                         hold=hold,
                     )
                     snapshot = snapshot.model_copy(update={"receiver_only": False})
-                if recorded.declared_receivers or recorded.receiver_only:
+                if recorded.declared_receivers or receiver_only:
                     snapshot = snapshot.model_copy(
                         update={
                             "declared_receivers": declared,

@@ -154,6 +154,7 @@ class _DoorCreateKwargs(TypedDict, total=False):
     door_request: DoorRequest
     before_door_create: Callable[[], Awaitable[None]]
     on_mount: Callable[[SessionMount], None]
+    on_session_credential_mode: Callable[[bool], None]
 
 
 def _delivered_app_snapshot_state(
@@ -923,11 +924,16 @@ async def create_ma_session(
         mapping_id = uuid.uuid4()
 
         evidence: SessionMount | None = None
+        uses_receiver_session_credentials = False
 
         def capture_mount(value: SessionMount) -> None:
             nonlocal evidence
             check_forward(guarded)
             evidence = value
+
+        def capture_credential_mode(enabled: bool) -> None:
+            nonlocal uses_receiver_session_credentials
+            uses_receiver_session_credentials = enabled
 
         # A new session takes this place's current identity features and keeps them.
         identity = session_identity(admission, deps.mcp)
@@ -946,6 +952,7 @@ async def create_ma_session(
                     "door_request": request,
                     "before_door_create": mounted_fence,
                     "on_mount": capture_mount,
+                    "on_session_credential_mode": capture_credential_mode,
                 }
             return await create_session(
                 deps.anthropic,
@@ -1143,6 +1150,7 @@ async def create_ma_session(
                         (url, dt.datetime.now(dt.UTC)) for url in excluded_repo_urls
                     ),
                     "unavailable_notice_pending": excluded_repo_urls,
+                    "uses_receiver_session_credentials": uses_receiver_session_credentials,
                 }
             )
             if evidence is not None:

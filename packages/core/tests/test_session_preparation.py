@@ -5471,8 +5471,15 @@ class _FakeVaults:
         if len(parts) == 5 and parts[3] == "credentials" and method == "POST":
             body = json.loads(request.content)
             old = next(c for c in self.credentials[vault_id] if c["id"] == parts[4])
+            metadata = {
+                key: value
+                for key, value in {**old["metadata"], **body.get("metadata", {})}.items()
+                if value is not None
+            }
             slot = self._slot(
-                vault_id, old["id"], {**old, **body, "auth": {**old["auth"], **body["auth"]}}
+                vault_id,
+                old["id"],
+                {**old, **body, "metadata": metadata, "auth": {**old["auth"], **body["auth"]}},
             )
             self.credentials[vault_id][self.credentials[vault_id].index(old)] = slot
             return httpx.Response(200, json=slot)

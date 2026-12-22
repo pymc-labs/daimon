@@ -297,7 +297,7 @@ async def test_unheld_vault_holding_a_hold_is_reminted_unheld(
     )
 
     assert len(posts) == 1
-    assert HOLD_METADATA_KEY not in posts[0]["metadata"]
+    assert posts[0]["metadata"][HOLD_METADATA_KEY] is None
 
 
 async def test_refreshing_a_mounted_held_vault_keeps_its_hold(

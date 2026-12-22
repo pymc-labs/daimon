@@ -145,6 +145,7 @@ from daimon.core.session_snapshot import (
     GithubTransport,
     MaSkill,
     has_daimon_toolset,
+    needs_chat_session,
     session_mcp_servers,
     session_skills,
     session_tools,
@@ -163,7 +164,7 @@ from daimon.core.stores.domain import BackendAgent
 from daimon.core.stores.github_access import MAX_SESSION_VAULT_CREDENTIALS
 from daimon.core.stores.github_issued_tokens import register_app_session_vault
 from daimon.core.thread_models import sent_effort
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy
+from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn_hold import TurnHold
 from mux.contracts.ids import Scope
 from mux.contracts.resources import ResourceBinding, WorkspaceSource
@@ -925,6 +926,7 @@ async def create_session(
     door_request: DoorRequest | None = None,
     before_door_create: Callable[[], Awaitable[None]] | None = None,
     on_mount: Callable[[SessionMount], None] | None = None,
+    on_session_credential_mode: Callable[[bool], None] | None = None,
     channel_skills: Sequence[MaSkill] = (),
     model_override: str | None = None,
     model_effort: str | None = None,
@@ -1260,12 +1262,13 @@ async def create_session(
         vault_id: str | None = None
         caller_vault_id: str | None = None
         use_session_credential = eligible and session_kind is not None
-        has_management = (
-            has_daimon_toolset(agent.mcp_servers, agent.tools) and toolset.daimon_tools
-            if use_session_credential
-            else any(server.name == DAIMON_SERVER_NAME for server in agent.mcp_servers)
+        chat_session_id = (
+            str(uuid.uuid4())
+            if caller_vault
+            and not use_session_credential
+            and needs_chat_session(agent, uses_receiver_session_credentials=False, toolset=toolset)
+            else None
         )
-        chat_session_id = str(uuid.uuid4()) if caller_vault and has_management else None
         execution_vault_id: str | None = None
         relay_vault_id: str | None = None
         router_session_id: uuid.UUID | None = None
@@ -1665,6 +1668,10 @@ async def create_session(
                     tools=[tool.model_dump(mode="json") for tool in tools],
                     agent_version=agent.version,
                 )
+            if use_session_credential and needs_chat_session(
+                agent, uses_receiver_session_credentials=True, toolset=toolset, hidden=hidden
+            ):
+                chat_session_id = str(uuid.uuid4())
             servers = session_mcp_servers(
                 agent,
                 hidden,
@@ -1678,10 +1685,9 @@ async def create_session(
             if use_session_credential and chat_session_id is not None:
                 # The provider must only receive a general session grant if its actual
                 # session config includes both Daimon's server and its toolset.
-                if has_daimon_toolset(servers, tools):
-                    execution_vault_id = await make_execution_vault(chat_session_id)
-                else:
-                    chat_session_id = None
+                if not has_daimon_toolset(servers, tools):
+                    raise ValueError("the session credential requires Daimon's toolset")
+                execution_vault_id = await make_execution_vault(chat_session_id)
             gated = list(tools) != list(visible_tools(agent, hidden))
             healed = list(servers) != list(visible_mcp_servers(agent, hidden))
             if (
@@ -1893,6 +1899,7 @@ async def create_session(
                             policy=tool_safety,
                             hold=hold,
                             seal_ids=frozenset(origin_seal_ids),
+                            credential_seal_ids=credential_seal_ids,
                             secret=mcp_settings.jwt_secret.get_secret_value().encode(),
                             attempt=door_attempt,
                             clock=_door_now,
@@ -2137,6 +2144,8 @@ async def create_session(
                         assert on_mount is not None
                         check_forward(session_factory)
                         on_mount(evidence)
+                    if on_session_credential_mode is not None:
+                        on_session_credential_mode(use_session_credential)
                     return created
                 except BaseException:
                     if door_attempt is not None and door_attempt.cleanup_required:

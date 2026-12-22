@@ -112,6 +112,17 @@ HOLD_METADATA_KEY = "daimon_chat_hold"
 SEAL_METADATA_KEY = "daimon_chat_seals"
 DOOR_METADATA_KEY: Final = "daimon_door"
 _SESSION_RECEIVER = "daimon_receiver_name"
+_MANAGED_CHAT_METADATA: Final = frozenset(
+    {
+        "daimon_chat_context",
+        HOLD_METADATA_KEY,
+        SEAL_METADATA_KEY,
+        "daimon_chat_session",
+        "daimon_session_kind",
+        _SESSION_RECEIVER,
+        *EXECUTION_METADATA_KEYS,
+    }
+)
 _DOOR_NAME_KEY: Final = "daimon_door_name"
 _DOOR_DIGEST_KEY: Final = "daimon_door_digest"
 _DOOR_URL_KEY: Final = "daimon_door_local_url"
@@ -546,27 +557,23 @@ async def _refresh_chat_credential_locked(
         await store_credential(client, vault_id, registered_payload, scope=scope)
     else:
         registered_payload["metadata"] = {
-            **{
-                key: value
-                for key, value in metadata.items()
-                if key
-                not in {
-                    "daimon_chat_context",
-                    HOLD_METADATA_KEY,
-                    SEAL_METADATA_KEY,
-                    "daimon_chat_session",
-                    "daimon_session_kind",
-                    _SESSION_RECEIVER,
-                    *EXECUTION_METADATA_KEYS,
-                }
-            },
+            **{key: value for key, value in metadata.items() if key not in _MANAGED_CHAT_METADATA},
             **registered_payload["metadata"],
         }
     # Update in place: no empty slot and no cross-thread delete/recreate race.
     auth = {
         key: value for key, value in registered_payload["auth"].items() if key != "mcp_server_url"
     }
-    update = {**registered_payload, "auth": auth}
+    payload_metadata = registered_payload["metadata"]
+    # Anthropic merges metadata patches. Explicit nulls clear old managed keys.
+    update = {
+        **registered_payload,
+        "auth": auth,
+        "metadata": {
+            **dict.fromkeys(_MANAGED_CHAT_METADATA - payload_metadata.keys()),
+            **payload_metadata,
+        },
+    }
     if target is not None:
         await update_credential(client, vault_id, target.id, update, scope=scope)
     for url in receiver_urls:
@@ -596,6 +603,7 @@ async def refresh_agent_mcp_vault(
     session_factory: async_sessionmaker[AsyncSession],
     scope: Scope,
     hold: TurnHold | None = None,
+    seal_ids: Collection[str] = (),
     receiver_session_urls: Sequence[str] = (),
 ) -> None:
     """Refresh the vault already mounted by a reused ordinary chat session."""
@@ -612,6 +620,7 @@ async def refresh_agent_mcp_vault(
             now=now,
             scope=scope,
             hold=hold,
+            seal_ids=seal_ids,
             preserve_context=True,
             create_missing=False,
             receiver_urls=receiver_session_urls,

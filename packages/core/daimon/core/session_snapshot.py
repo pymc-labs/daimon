@@ -211,6 +211,7 @@ class SessionSnapshot(BaseModel):
             "declared_receivers",
             "receiver_vault_id",
             "receiver_only",
+            "uses_receiver_session_credentials",
             "unavailable_repos",
             "unavailable_notice_pending",
             "unavailable_notice_sent",
@@ -289,6 +290,7 @@ class SessionSnapshot(BaseModel):
     declared_receivers: tuple[DeclaredReceiver, ...] = ()
     receiver_vault_id: _DoorText | None = None
     receiver_only: StrictBool = False
+    uses_receiver_session_credentials: StrictBool = False
     # The hold (`daimon.core.mcp_hold.hold_key`) of the Daimon credential the
     # session mounts. None for the ordinary credential, a shared thread's
     # credential-free session and every session from before holds existed. Held
@@ -846,6 +848,23 @@ def has_daimon_toolset(
     return any(server.name == DAIMON_SERVER_NAME for server in servers) and any(
         isinstance(tool, BetaManagedAgentsMCPToolset) and tool.mcp_server_name == DAIMON_SERVER_NAME
         for tool in tools
+    )
+
+
+def needs_chat_session(
+    agent: BetaManagedAgentsAgent,
+    *,
+    uses_receiver_session_credentials: bool,
+    toolset: SessionToolset,
+    hidden: frozenset[str] = frozenset(),
+) -> bool:
+    """Whether this configuration needs an ordinary per-session Daimon credential."""
+    if not uses_receiver_session_credentials:
+        return any(server.name == DAIMON_SERVER_NAME for server in agent.mcp_servers)
+    return (
+        toolset.daimon_tools
+        and DAIMON_SERVER_NAME not in hidden
+        and has_daimon_toolset(agent.mcp_servers, agent.tools)
     )
 
 

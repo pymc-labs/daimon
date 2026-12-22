@@ -189,6 +189,7 @@ async def install_session_doors(
     policy: ToolSafetyPolicy,
     hold: TurnHold | None,
     seal_ids: frozenset[str],
+    credential_seal_ids: Collection[str] = (),
     secret: bytes,
     attempt: DoorAttempt,
     clock: Callable[[], dt.datetime],
@@ -292,7 +293,7 @@ async def install_session_doors(
                     scope=scope,
                     session_kind=session_kind,
                     hold=hold,
-                    seal_ids=seal_ids,
+                    seal_ids=credential_seal_ids,
                 )
             else:
                 await refresh_agent_mcp_vault(
@@ -306,6 +307,7 @@ async def install_session_doors(
                     session_factory=sessions,
                     scope=scope,
                     hold=hold,
+                    seal_ids=credential_seal_ids,
                     receiver_session_urls=tuple(choice.registration.local_url for choice in chosen),
                 )
             assert management_grant is not None
