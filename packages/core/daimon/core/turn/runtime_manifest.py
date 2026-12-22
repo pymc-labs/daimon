@@ -9,7 +9,7 @@ import os
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import cache
+from functools import cache, partial
 from pathlib import Path
 from types import CodeType
 from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, Self, cast, get_type_hints
@@ -510,8 +510,13 @@ def relayed_connectors(
     provider: str,
     relay_on: bool,
     public_url: str,
+    receivers: tuple[str, ...] = (),
+    on_name_conflict: Callable[[str], None] | None = None,
 ) -> tuple[MCPConnection, ...]:
-    """The source's connectors this target mounts through Daimon's relay.
+    """The target's declared receivers and source connectors, in mount order.
+
+    The caller selects eligible receivers. They use the budget before the source's
+    connectors and yield their name to any connector the agent already has.
 
     Each shares Daimon's turn credential (`connector_relay.daimon_destination`) and
     sits under its URL, as mux's shared-credential contract needs. A connector Gemini
@@ -524,7 +529,25 @@ def relayed_connectors(
     if not relay_on:
         return ()
     names = sorted(n for n in connectors_of(source) if _CONNECTOR_NAME.fullmatch(n))
-    if provider == INLINE_REUSE.provider:
+    gemini = provider == INLINE_REUSE.provider
+    if receivers:
+        receivers = tuple(dict.fromkeys(receivers))
+        # A server the agent declares keeps its name even while no toolset lists it.
+        declared = (server.name for server in source.mcp_servers or ())
+        taken = {DAIMON_SERVER_NAME, daimon.name, *names, *declared}
+        if gemini:
+            natives = [native_server_name(name) for name in receivers]
+            taken = {native_server_name(name) for name in taken}
+            taken |= {native for native in natives if natives.count(native) > 1}
+        receiver_names: list[str] = []
+        for name in receivers:
+            if (native_server_name(name) if gemini else name) in taken:
+                if on_name_conflict is not None:
+                    on_name_conflict(name)
+            else:
+                receiver_names.append(name)
+        names = receiver_names + names
+    if gemini:
         natives = [native_server_name(n) for n in (DAIMON_SERVER_NAME, *names)]
         names = [n for n in names if natives.count(native_server_name(n)) == 1]
     relayed: list[MCPConnection] = []
@@ -1080,6 +1103,8 @@ async def _capture_source_capabilities(
                     },
                 }
             )
+            from daimon.core.door_selection import report_receiver_name_conflict
+
             relayed = relayed_connectors(
                 spec,
                 connection,
@@ -1090,6 +1115,15 @@ async def _capture_source_capabilities(
                     settings, "mcp_connector_relay", request.answers_on or (request.platform,)
                 ),
                 public_url=str(request.deps.mcp.public_url),
+                # A preview reads only: it must not record anything.
+                on_name_conflict=None
+                if capability_preview
+                else partial(
+                    report_receiver_name_conflict,
+                    request.deps.sessionmaker,
+                    source.tenant_id,
+                    request.admission.agent.id,
+                ),
             )
             mounted = {f"mcp_server:{server.name}" for server in relayed}
             connector_losses = tuple(c for c in connector_losses if c not in mounted)
