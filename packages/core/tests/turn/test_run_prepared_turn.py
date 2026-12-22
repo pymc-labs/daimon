@@ -5460,14 +5460,21 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
         return stamped
 
     async def revoke(
-        db: AsyncSession, *, origin_id: uuid.UUID, expected_binding: tuple[str, str, int]
+        db: AsyncSession,
+        *,
+        origin_id: uuid.UUID,
+        expected_binding: tuple[str, str, int],
+        hosted: bool,
     ) -> None:
+        assert not hosted
         read_revocations.append(expected_binding)
         if kind == "stop-clear-failed":
             raise TimeoutError("database deadline")
         if overlap and asyncio.current_task() is early_database_task:
             await hold_clear(delay_unwind=True)
-        await original_revoke(db, origin_id=origin_id, expected_binding=expected_binding)
+        await original_revoke(
+            db, origin_id=origin_id, expected_binding=expected_binding, hosted=hosted
+        )
 
     monkeypatch.setattr(run_module, "bind_origin_session", bind)
     monkeypatch.setattr(run_module, "revoke_origin_read_stamp", revoke)
