@@ -26,6 +26,7 @@ from daimon.core.mcp_oauth.connector_tokens import (
 )
 from daimon.core.mcp_oauth.discovery import discover_authorization_server
 from daimon.core.mcp_oauth.flow import (
+    McpOAuthFlowError,
     McpOAuthTokenRefusedError,
     exchange_authorization_code,
     refresh_access_token,
@@ -92,10 +93,6 @@ def _pinned(handler: Handler, resolved: list[str] | None = None) -> Callable[[],
     return lambda: pinned_http_client(resolve=resolve, transport=httpx.MockTransport(handler))
 
 
-async def _no_wait(_seconds: float) -> None:
-    await asyncio.sleep(0.01)
-
-
 async def test_concurrent_refreshes_make_one_token_call_and_rotate(
     db_session: AsyncSession, db_committing_engine: AsyncEngine
 ) -> None:
@@ -106,27 +103,39 @@ async def test_concurrent_refreshes_make_one_token_call_and_rotate(
     fernet = make_fernet()
     row = await _seed(db_session, fernet, account_id=None, tenant_id=tenant.id)
     forms: list[dict[str, list[str]]] = []
+    waiting = 0
+    all_waiting = asyncio.Event()
+    stored = asyncio.Event()
 
     async def handler(req: httpx.Request) -> httpx.Response:
         forms.append(parse_qs(req.content.decode()))
-        await asyncio.sleep(0.2)  # hold the claim while the others arrive
+        await all_waiting.wait()
         return httpx.Response(
             200, json={"access_token": "new-at", "refresh_token": "rt-2", "expires_in": 3600}
         )
 
-    results = await asyncio.gather(
-        *(
-            refresh_connector_token(
-                factory,
-                tenant_id=tenant.id,
-                token_id=row.id,
-                fernet=fernet,
-                http_factory=_pinned(handler),
-                sleep=_no_wait,
-            )
-            for _ in range(4)
+    async def sleep(_seconds: float) -> None:
+        nonlocal waiting
+        waiting += 1
+        if waiting == 3:
+            all_waiting.set()
+        await stored.wait()
+
+    async def refresh() -> ConnectorTokenRow:
+        result = await refresh_connector_token(
+            factory,
+            tenant_id=tenant.id,
+            token_id=row.id,
+            fernet=fernet,
+            http_factory=_pinned(handler),
+            sleep=sleep,
         )
-    )
+        stored.set()
+        return result
+
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        refreshes = [tasks.create_task(refresh()) for _ in range(4)]
+    results = [task.result() for task in refreshes]
     assert len(forms) == 1, "concurrent refreshes must spend the refresh token once"
     assert forms[0]["refresh_token"] == ["rt-1"] and forms[0]["scope"] == ["read"], (
         "the refresh asks for the stored scope with the stored refresh token"
@@ -137,6 +146,134 @@ async def test_concurrent_refreshes_make_one_token_call_and_rotate(
     rotated = results[0].refresh_token_encrypted
     assert rotated is not None and decrypt_token(fernet, rotated) == "rt-2", "rotation is stored"
     assert results[0].refresh_started_at is None, "the claim is released after the write"
+
+
+@pytest.mark.parametrize("failed_response", ["refused", "already_expired"])
+async def test_waiter_requires_a_fresh_token_after_the_claim_clears(
+    db_session: AsyncSession, db_committing_engine: AsyncEngine, failed_response: str
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    tenant = await make_tenant(db_session)
+    fernet = make_fernet()
+    row = await _seed(
+        db_session, fernet, account_id=None, tenant_id=tenant.id, expires_in=timedelta(seconds=-5)
+    )
+    now = row.updated_at + timedelta(seconds=1)
+    requesting = asyncio.Event()
+    waiter_polled = asyncio.Event()
+    holder_done = asyncio.Event()
+
+    def clock() -> datetime:
+        return now + timedelta(seconds=int(waiter_polled.is_set()))
+
+    async def handler(_req: httpx.Request) -> httpx.Response:
+        requesting.set()
+        await waiter_polled.wait()
+        if failed_response == "refused":
+            return httpx.Response(400, json={"error": "temporarily_unavailable"})
+        return httpx.Response(
+            200, json={"access_token": "already-expired", "refresh_token": "rt-2", "expires_in": 0}
+        )
+
+    async def sleep(_seconds: float) -> None:
+        waiter_polled.set()
+        await holder_done.wait()
+
+    async def unexpected_request(_req: httpx.Request) -> httpx.Response:
+        pytest.fail("the waiter made its own token request")
+
+    async def hold_claim() -> None:
+        try:
+            await refresh_connector_token(
+                sessions,
+                tenant_id=tenant.id,
+                token_id=row.id,
+                fernet=fernet,
+                clock=clock,
+                http_factory=_pinned(handler),
+            )
+        except McpOAuthTokenRefusedError:
+            assert failed_response == "refused"
+        finally:
+            holder_done.set()
+
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        tasks.create_task(hold_claim())
+        await requesting.wait()
+        with pytest.raises(McpOAuthFlowError, match="another refresh.*failed"):
+            await refresh_connector_token(
+                sessions,
+                tenant_id=tenant.id,
+                token_id=row.id,
+                fernet=fernet,
+                clock=clock,
+                http_factory=_pinned(unexpected_request),
+                sleep=sleep,
+            )
+
+
+async def test_cancelled_refresh_commits_the_rotated_token_before_exiting(
+    db_session: AsyncSession, db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    tenant = await make_tenant(db_session)
+    fernet = make_fernet()
+    row = await _seed(db_session, fernet, account_id=None, tenant_id=tenant.id)
+    updated = asyncio.Event()
+    allow_commit = asyncio.Event()
+
+    async def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json={"access_token": "new-at", "refresh_token": "rt-2", "expires_in": 3600}
+        )
+
+    update = store.update_refreshed_token
+
+    async def update_then_pause(session: AsyncSession, **kwargs: Any) -> ConnectorTokenRow | None:
+        result = await update(session, **kwargs)
+        updated.set()
+        await allow_commit.wait()
+        return result
+
+    monkeypatch.setattr(store, "update_refreshed_token", update_then_pause)
+
+    async def read() -> ConnectorTokenRow:
+        async with sessions() as session:
+            token = await store.get_connector_token_by_id(
+                session, tenant_id=tenant.id, token_id=row.id
+            )
+            assert token is not None
+            return token
+
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        holder = tasks.create_task(
+            refresh_connector_token(
+                sessions,
+                tenant_id=tenant.id,
+                token_id=row.id,
+                fernet=fernet,
+                http_factory=_pinned(handler),
+            )
+        )
+        await updated.wait()
+        holder.cancel()
+        await asyncio.sleep(0)
+        holder.cancel()
+        await asyncio.sleep(0)
+        try:
+            before_commit = await read()
+            assert before_commit.access_token_encrypted == row.access_token_encrypted
+            assert not holder.done(), "cancellation must wait for the commit"
+        finally:
+            allow_commit.set()
+        with pytest.raises(asyncio.CancelledError):
+            await holder
+
+    written = await read()
+    assert decrypt_token(fernet, written.access_token_encrypted) == "new-at"
+    assert written.refresh_token_encrypted is not None
+    assert decrypt_token(fernet, written.refresh_token_encrypted) == "rt-2"
+    assert written.refresh_started_at is None
 
 
 async def test_a_widened_scope_is_refused_and_nothing_is_stored(

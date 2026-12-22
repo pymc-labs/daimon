@@ -292,31 +292,48 @@ async def refresh_connector_token(
         with preserving(session_factory):
             await _release(session_factory, claim, clock=clock)
         raise
-    assert claim.refresh_token_encrypted is not None  # checked on the row it claimed
     now = clock()
-    async with session_factory() as session, session.begin():
-        written = await store.update_refreshed_token(
-            session,
-            tenant_id=tenant_id,
-            token_id=token_id,
-            read_at=claim.updated_at,
-            access_token_encrypted=encrypt_token(fernet, tokens.access_token),
-            refresh_token_encrypted=(
-                encrypt_token(fernet, tokens.refresh_token)
-                if tokens.refresh_token
-                else claim.refresh_token_encrypted
-            ),
-            scope=tokens.scope or claim.scope,
-            expires_at=_expiry(tokens, now),
-            now=now,
-        )
-        if written is None:  # a reconnect or disconnect landed meanwhile; it wins
-            written = await store.get_connector_token_by_id(
-                session, tenant_id=tenant_id, token_id=token_id
+
+    async def persist() -> ConnectorTokenRow:
+        assert claim.refresh_token_encrypted is not None  # checked on the row it claimed
+        async with session_factory() as session, session.begin():
+            written = await store.update_refreshed_token(
+                session,
+                tenant_id=tenant_id,
+                token_id=token_id,
+                read_at=claim.updated_at,
+                access_token_encrypted=encrypt_token(fernet, tokens.access_token),
+                refresh_token_encrypted=(
+                    encrypt_token(fernet, tokens.refresh_token)
+                    if tokens.refresh_token
+                    else claim.refresh_token_encrypted
+                ),
+                scope=tokens.scope or claim.scope,
+                expires_at=_expiry(tokens, now),
+                now=now,
             )
-    if written is None:
-        raise ConnectorReconnectRequiredError("the connector grant was removed")
-    return written
+            if written is None:  # a reconnect or disconnect landed meanwhile; it wins
+                written = await store.get_connector_token_by_id(
+                    session, tenant_id=tenant_id, token_id=token_id
+                )
+        if written is None:
+            raise ConnectorReconnectRequiredError("the connector grant was removed")
+        return written
+
+    # The provider may already have invalidated the old refresh token.
+    # Keep persistence alive through commit even if the caller is cancelled.
+    persistence = asyncio.create_task(persist())
+    try:
+        return await asyncio.shield(persistence)
+    except asyncio.CancelledError as cancelled:
+        while not persistence.done():
+            try:
+                await asyncio.wait((persistence,))
+            except asyncio.CancelledError:
+                continue
+        if persistence.cancelled():
+            raise
+        raise cancelled from persistence.exception()
 
 
 async def _release(
@@ -375,7 +392,8 @@ async def _await_other_refresh(
     sleep: Sleep,
     wait_s: float,
 ) -> ConnectorTokenRow:
-    """Wait for the refresher holding the claim, then use its row."""
+    """Wait for the claim holder to store a fresh access token."""
+    initial_access_token = row.access_token_encrypted
     deadline = clock() + dt.timedelta(seconds=wait_s)
     while clock() < deadline:
         async with session_factory() as session:
@@ -384,8 +402,12 @@ async def _await_other_refresh(
             )
         if current is None:
             raise ConnectorReconnectRequiredError("the connector grant was removed")
-        if current.refresh_started_at is None and current.updated_at != row.updated_at:
-            return current
+        if current.refresh_started_at is None:
+            if current.access_token_encrypted != initial_access_token and (
+                current.expires_at is None or current.expires_at > clock()
+            ):
+                return current
+            raise McpOAuthFlowError("another refresh of this connector failed")
         await sleep(_WAIT_STEP_S)
     raise McpOAuthFlowError("another refresh of this connector is still running")
 
