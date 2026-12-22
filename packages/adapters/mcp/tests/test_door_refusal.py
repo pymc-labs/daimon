@@ -33,14 +33,14 @@ from starlette.applications import Starlette
 from starlette.routing import Mount, Route
 
 
-def _settings(*, mixed: bool = False, with_signer: bool = False) -> Settings:
+def _settings(*, mixed: bool = False, with_signer: bool = False, eligible: bool = True) -> Settings:
     door = {
         "name": "orchard-ledger",
         "url": "https://orchard.example/mcp",
         "issuer": "daimon",
         "audience": "orchard-ledger",
         "workspaces": ["discord:1"],
-        "agents": ["example-agent"],
+        "agents": ["example-agent"] if eligible else [],
         "channel_scoped": False,
         "door": {"tools": [["summary", "read"]]},
     }
@@ -196,6 +196,30 @@ async def test_only_the_exact_reserved_post_reaches_the_reader(
         if mixed:
             assert await answer("POST", prefix + "/mcp-identity/billing", {}) == (401, b"", None)
     assert effects == []
+
+
+async def test_an_ineligible_receiver_reads_nothing(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """It is declared and the app can sign, but no agent may use it."""
+    app = create_mcp_app(
+        settings=_settings(with_signer=True, eligible=False),
+        sessionmaker=sessionmaker,
+        auth=StaticTokenVerifier(tokens={}),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://app.example"
+    ) as client:
+        for method, expected in (
+            ("POST", (503, None)),
+            ("GET", (405, "POST")),
+            ("DELETE", (405, "POST")),
+        ):
+            response = await client.request(
+                method, "/mcp-identity/orchard-ledger", headers={"authorization": "Bearer stale"}
+            )
+            assert (response.status_code, response.headers.get("allow")) == expected, method
+            assert response.content == b""
 
 
 async def test_standalone_handler_refuses_a_typed_door_before_verification(

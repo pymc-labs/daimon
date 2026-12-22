@@ -354,9 +354,10 @@ async def wire(tmp_path):
             assert request.headers["Content-Type"] == "application/json"
             assert request.headers["Accept-Encoding"] == "identity"
             assert request.headers["Accept"] == "application/json, text/event-stream"
-            assert request.headers["MCP-Protocol-Version"] == "2025-06-18"
             assert "x-private" not in request.headers
             envelope = await request.json()
+            version = envelope.get("params", {}).get("protocolVersion", "2025-06-18")
+            assert request.headers["MCP-Protocol-Version"] == version
             identity = await observed.receiver.token(
                 request.headers["Authorization"], envelope["method"]
             )

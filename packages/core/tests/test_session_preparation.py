@@ -28,6 +28,7 @@ from anthropic.types.beta import (
     BetaManagedAgentsAgent,
     BetaManagedAgentsAnthropicSkill,
     BetaManagedAgentsCustomSkill,
+    BetaManagedAgentsMCPServerURLDefinition,
 )
 from anthropic.types.beta.beta_managed_agents_custom_tool import BetaManagedAgentsCustomTool
 from anthropic.types.beta.beta_managed_agents_custom_tool_input_schema import (
@@ -42,7 +43,7 @@ from daimon.adapters.mcp.tools._ctx import _admission_recheck
 from daimon.adapters.mcp.tools.agent_chat import _continue_turn_impl
 from daimon.core._models import TenantLedger, UsageEvent
 from daimon.core.access_policy import TenantAccessPolicy
-from daimon.core.config import McpSettings
+from daimon.core.config import McpIdentitySettings, McpSettings
 from daimon.core.credential_env import assemble_env_bytes
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.service import set_workspace_feature
@@ -57,7 +58,7 @@ from daimon.core.session_preparation import (
     SessionOps,
     prepare_session_for_turn,
 )
-from daimon.core.session_snapshot import hash_env_bytes, hash_tools
+from daimon.core.session_snapshot import hash_env_bytes, hash_mcp_servers, hash_tools
 from daimon.core.skills.unresolved import SkillUnavailable
 from daimon.core.stores import usage_events
 from daimon.core.stores.access_policy import lock_access_policy, set_access_policy
@@ -5844,7 +5845,6 @@ async def test_fresh_personal_creation_records_verified_mount(committing_session
     from daimon.core.session_snapshot import (
         fingerprint_identity,
         fingerprint_mutable,
-        hash_mcp_servers,
     )
     from daimon.core.stores import watches
     from daimon.core.stores.mcp_tokens import get_mcp_token
@@ -5906,7 +5906,7 @@ async def test_receiver_overrides_preserve_all_ordinary_inputs(
     committing_sessionmaker, monkeypatch, overrides
 ):
     from daimon.core.platform_system import SHIPPED_PASSAGES
-    from daimon.core.session_snapshot import hash_mcp_servers, session_mcp_url
+    from daimon.core.session_snapshot import session_mcp_url
     from daimon.core.turn.prepare import create_ma_session
 
     requests = []
@@ -5991,9 +5991,14 @@ async def test_receiver_overrides_preserve_all_ordinary_inputs(
         await deps.anthropic.close()
 
 
+@pytest.mark.parametrize(
+    "case", ["unchanged", "changed-registration", "unregistered", "own-server"]
+)
 async def test_receiver_snapshot_survives_real_preparation_refresh(
-    committing_sessionmaker, monkeypatch
+    committing_sessionmaker, monkeypatch, case
 ):
+    """An ordinary tool change keeps each installed receiver that is still registered as
+    it was, and never adds one or lets it stand in for a server the agent now has."""
     deps, create, transport, vaults, _ = await _receiver_creation_world(
         committing_sessionmaker, monkeypatch
     )
@@ -6002,13 +6007,34 @@ async def test_receiver_snapshot_survives_real_preparation_refresh(
         mount = fresh.snapshot.door_mount
         assert mount is not None
         admitted = create.args[1]
+        installed = transport.state.sessions[fresh.ma_session_id].agent
+        kept = {"unchanged": ["reports", "totals"], "unregistered": []}.get(case, ["totals"])
+        servers = []
+        if case == "changed-registration":
+            doors = [door.model_dump() for door in deps.settings.mcp_identity.doors]
+            assert doors[0]["name"] == "reports"
+            doors[0]["issuer"] = "other"
+            identity = McpIdentitySettings.model_validate({"servers": doors})
+            deps = replace(
+                deps, settings=deps.settings.model_copy(update={"mcp_identity": identity})
+            )
+        elif case == "unregistered":
+            deps = replace(deps, settings=None)
+        elif case == "own-server":
+            servers = [
+                BetaManagedAgentsMCPServerURLDefinition(
+                    type="url", name="reports", url="https://own.example/mcp"
+                )
+            ]
         extra_tool = BetaManagedAgentsCustomTool(
             type="custom",
             name="lookup",
             description="Look up an item",
             input_schema=BetaManagedAgentsCustomToolInputSchema(type="object"),
         )
-        agent = admitted.agent.model_copy(update={"tools": [*admitted.agent.tools, extra_tool]})
+        agent = admitted.agent.model_copy(
+            update={"tools": [*admitted.agent.tools, extra_tool], "mcp_servers": servers}
+        )
         _register(transport.state, agent)
         result = await prepare_session_for_turn(
             deps,
@@ -6023,11 +6049,20 @@ async def test_receiver_snapshot_survives_real_preparation_refresh(
             now=lambda: _NOW,
         )
         assert isinstance(result, PreparedTurn) and result.mapping_id == fresh.mapping_id
-        assert result.continuity.applied == ("tools",)
+        assert result.continuity.applied == (("tools", "mcp_servers") if servers else ("tools",))
         assert transport.creates == 1 and not vaults.archived
         (update,) = transport.updates
-        assert [tool["name"] for tool in update["agent"]["tools"]] == ["ordinary", "lookup"]
-        assert update["agent"]["mcp_servers"] == []
+        tools = update["agent"]["tools"]
+        assert [tool["name"] for tool in tools[:2]] == ["ordinary", "lookup"]
+        assert tools[2:] == [
+            tool.model_dump(mode="json")
+            for tool in installed.tools
+            if tool.type == "mcp_toolset" and tool.mcp_server_name in kept
+        ]
+        assert update["agent"]["mcp_servers"] == [
+            server.model_dump(mode="json")
+            for server in (*servers, *(s for s in installed.mcp_servers if s.name in kept))
+        ]
         assert "vault_ids" not in update
         async with committing_sessionmaker() as db:
             row = await get_thread_session_by_id(db, id=fresh.mapping_id)
@@ -6036,6 +6071,7 @@ async def test_receiver_snapshot_survives_real_preparation_refresh(
         assert row.effective_config.chat_session_id == fresh.snapshot.chat_session_id
         assert row.effective_config.vault_id == "vlt_0"
         assert row.effective_config.tools_sha256 == hash_tools(agent.tools)
+        assert row.effective_config.mcp_servers_sha256 == hash_mcp_servers(servers)
     finally:
         await deps.anthropic.close()
 

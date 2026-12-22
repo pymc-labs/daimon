@@ -17,21 +17,25 @@ from daimon.core.config import McpIdentitySettings
 from daimon.core.mcp_identity import encode_seed, generate_signing_key
 from daimon.core.scope import ResolvedConfig
 from daimon.core.session_snapshot import hash_mcp_servers, hash_tools
-from daimon.core.stores import audience_facts, discord_raw_facts, mux_state, turn_origins
+from daimon.core.stores import audience_facts, discord_raw_facts
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.domain import Role
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_sessions import get_thread_session_by_id
+from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.admission import AdmissionGrant
-from daimon.core.turn.binding import prepared_persistence
 from daimon.core.turn.prepare import bind_session
+from daimon.core.turn.run import run_prepared_turn
+from daimon.core.turn_origin import turn_origin
 from daimon.core.workspace_transfer import PreparedReplacement
 from daimon.testing.db import db_committing_engine as db_committing_engine
 from daimon.testing.db import db_committing_pool as db_committing_pool
 from daimon.testing.db import statements
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.ma_sessions import session_turn_sse
 from daimon.testing.membership import FixtureMembershipResolver
+from daimon.testing.turn_fakes import RecordingLifecycle
 from daimon_door import Door, MemorySpentIds
 from mux.testing.drivers.anthropic.ma import NotHandled
 from pydantic import SecretStr
@@ -57,6 +61,13 @@ from packages.core.tests.test_signed_evidence import (
     THREAD,
     _install,
     _publication,
+)
+from packages.core.tests.turn.conftest import (
+    make_agent_message,
+    make_end_turn,
+    make_mcp_tool_use,
+    make_requires_action,
+    make_status_idle,
 )
 
 
@@ -125,67 +136,6 @@ async def _admitted_room(sessions, transport, *, attended):
     return room, admission
 
 
-async def _bind_mention(deps, prepared, tenant_id):
-    admission = prepared.admission
-    persistence = await prepared_persistence(
-        deps,
-        admission,
-        tenant_id=tenant_id,
-        platform="discord",
-        thread_id=THREAD,
-        session_id=prepared.ma_session_id,
-        mapping_id=prepared.mapping_id,
-    )
-    async with deps.sessionmaker.begin() as db:
-        now = await mux_state.database_clock(db)
-        origin = await turn_origins.create_origin(
-            db,
-            tenant_id=tenant_id,
-            account_id=admission.account_id,
-            platform="discord",
-            parent_channel_id=GENERAL,
-            thread_id=THREAD,
-            responder_ma_agent_id=admission.agent.id,
-            responder_name=admission.agent.name,
-            configuration_target_ma_agent_id=None,
-            configuration_target_name=None,
-            role=Role.USER,
-            now=now,
-            expires_at=now + timedelta(minutes=2),
-            sender_foreign=False,
-            shared_channel=False,
-            public_thread=True,
-            platform_message_id=MESSAGE,
-            direct_mention_message_id=MESSAGE,
-            direct_mention_user_id=ASKER,
-            mention_check=lambda: True,
-        )
-        lease = await mux_state.acquire_lease(
-            db,
-            persistence.slot,
-            holder="reader-worker",
-            turn_id="reader-turn",
-            clock=mux_state.database_clock,
-            ttl=timedelta(seconds=150),
-        )
-        grant = prepared.snapshot.chat_session_id
-        assert grant is not None
-        bound = await turn_origins.bind_origin_session(
-            db,
-            origin_id=origin.id,
-            chat_session_id=grant,
-            human_invocation=True,
-            memory_read_only=admission.memory_read_only,
-            attended=True,
-            lease=lease,
-            direct_mention_message_id=MESSAGE,
-            direct_mention_user_id=ASKER,
-            mention_check=lambda: True,
-        )
-        assert bound == (grant, lease.holder, lease.fence)
-    return lease
-
-
 class World:
     """One Discord room, the simulated provider and Discord, and what the provider was sent."""
 
@@ -197,6 +147,8 @@ class World:
         self.credentials = []
         self.refuse_receivers = False
         self.discovered = []
+        self.reads = []
+        self.cards = []
         self.key = generate_signing_key()
         self.monkeypatch = monkeypatch
         self.wire = wire
@@ -224,6 +176,7 @@ class World:
         self.deps = replace(
             _deps(self.sessions, self.transport),
             settings=settings,
+            tool_safety=ToolSafetyPolicy(enabled=True),
             mcp=settings.mcp,
             public_url=str(settings.mcp.public_url),
             membership_resolver=FixtureMembershipResolver(ASKER),
@@ -262,7 +215,13 @@ class World:
         raise NotHandled
 
     async def _provider_connects(self, request):
-        """Managed Agents lists a new session's tools before Daimon has stored the session."""
+        """Managed Agents lists a new session's tools before Daimon has stored the session,
+        and makes an approved call while the turn is running."""
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            for event in json.loads(request.content)["events"]:
+                if event["type"] == "user.tool_confirmation" and event["result"] == "allow":
+                    await asyncio.create_task(self._read(), context=Context())
+            return
         if (request.method, request.url.path) != ("POST", "/v1/sessions"):
             return
         if not isinstance(json.loads(request.content)["agent"], dict) or self.refuse_receivers:
@@ -310,6 +269,91 @@ class World:
                     json=body,
                 )
                 self.discovered.append((method, response.status_code, response.content))
+
+    async def _read(self):
+        (credential,) = self.credentials
+        self.wire.replies.append(relay._json_reply(relay.PRIVATE_RESULT))
+        async with self.http() as http:
+            response = await http.post(
+                credential["mcp_server_url"],
+                headers={"authorization": f"Bearer {credential['token']}"},
+                json=relay.CALL
+                | {"params": relay.CALL["params"] | {"_meta": {"progressToken": 2}}},
+            )
+        self.reads.append((response.status_code, response.content))
+
+    async def ask(self, prepared):
+        """Run the mention's turn. The agent calls the read, and the provider pauses on it."""
+        admission = prepared.admission
+        call = f"sevt_read_{len(self.reads)}"
+        self.transport.state.stream_scripts[prepared.ma_session_id] = [
+            session_turn_sse(
+                make_mcp_tool_use(
+                    event_id=call,
+                    name="read",
+                    mcp_server_name="tools",
+                    input=relay.CALL["params"]["arguments"],
+                ),
+                make_status_idle(
+                    event_id=f"{call}_pause", stop_reason=make_requires_action(event_ids=[call])
+                ),
+                make_agent_message(event_id=f"{call}_answer", text="There are 28."),
+                make_status_idle(event_id=f"{call}_end", stop_reason=make_end_turn()),
+            )
+        ]
+        sent = len(self.transport.state.sent_batches)
+
+        async def card(prompt):
+            self.cards.append(prompt)
+            raise AssertionError("the read asked a person")
+
+        async def same_question():
+            return "How many are there?"
+
+        mention = {"direct_mention_message_id": MESSAGE, "mention_check": lambda: True}
+        async with turn_origin(
+            self.sessions,
+            tenant_id=self.room.tenant_id,
+            account_id=admission.account_id,
+            platform="discord",
+            parent_channel_id=GENERAL,
+            thread_id=THREAD,
+            responder_ma_agent_id=admission.agent.id,
+            responder_name=admission.agent.name,
+            role=Role.USER,
+            sender_foreign=False,
+            shared_channel=False,
+            public_thread=True,
+            platform_message_id=MESSAGE,
+            direct_mention_user_id=ASKER,
+            **mention,
+        ):
+            outcome = await run_prepared_turn(
+                self.deps,
+                prepared,
+                tenant_id=self.room.tenant_id,
+                platform="discord",
+                thread_id=THREAD,
+                external_user_id=ASKER,
+                user_message="How many are there?",
+                lifecycle=RecordingLifecycle(),
+                cancel=asyncio.Event(),
+                reseed_user_message=same_question,
+                recovery_lifecycle=lambda _: RecordingLifecycle(),
+                confirm_write=card,
+                attended=True,
+                **mention,
+            )
+        assert outcome.state.error is None and not outcome.recovered
+        answers = [
+            (event["tool_use_id"], event["result"])
+            for _, batch in self.transport.state.sent_batches[sent:]
+            for event in batch
+            if event["type"] == "user.tool_confirmation"
+        ]
+        assert answers == [(call, "allow")]
+        assert self.reads.pop() == (200, relay.PROJECTED)
+        assert not self.reads and not self.cards
 
     async def bind(self, admission=None, *, deps=None, **options):
         admission = admission or self.admission
@@ -405,7 +449,15 @@ async def test_a_session_without_the_receiver_is_created_as_before(world, case):
         refused, _ = world.creates
         assert refused["vault_ids"] == ["vlt_1", "vlt_0"]
         assert [event["stage"] for event in fallback] == ["create"]
-        assert world.vaults.archived == ["vlt_1"] and len(world.credentials) == 1
+        assert world.vaults.archived == ["vlt_1"]
+        (credential,) = world.credentials
+        async with world.http() as http:
+            response = await http.post(
+                credential["mcp_server_url"],
+                headers={"authorization": f"Bearer {credential['token']}"},
+                json=relay.LIST,
+            )
+        assert (response.status_code, response.content) == (401, b"")
     else:
         assert len(world.creates) == 1 and not fallback
         assert not world.credentials and list(world.vaults.names) == ["vlt_0"]
@@ -430,6 +482,8 @@ async def test_a_mention_opens_a_session_that_can_read(world, replaces):
         )
         _register(world.transport.state, agent)
         admission = replace(admission, agent=agent)
+        # The read is answered the same way with tool safety off, which is its default.
+        world.deps = replace(world.deps, tool_safety=ToolSafetyPolicy())
 
     async def transfer(**_):
         return PreparedReplacement(
@@ -476,33 +530,34 @@ async def test_a_mention_opens_a_session_that_can_read(world, replaces):
     )
     assert world.discord.bot_reads == 0
 
-    lease = await _bind_mention(world.deps, prepared, world.room.tenant_id)
-    try:
-        world.wire.replies.append(relay._json_reply(relay.PRIVATE_RESULT))
-        with capture_logs() as logs:
-            async with world.http() as http:
-                response = await http.post(
-                    credential["mcp_server_url"],
-                    headers={"authorization": f"Bearer {credential['token']}"},
-                    json=relay.CALL
-                    | {"params": relay.CALL["params"] | {"_meta": {"progressToken": 2}}},
-                )
-        assert (response.status_code, response.content) == (200, relay.PROJECTED)
-        assert world.wire.posts == ["/mcp"] * 4
-        envelope, identity, call = world.wire.calls[-1]
-        assert call is not None
-        assert envelope["params"]["arguments"] == relay.CALL["params"]["arguments"]
-        assert list(envelope["params"]["_meta"]) == ["daimon/audience"]
-        expected = [("tools", relay._digest(identity.token_id))]
-        assert relay._read_events(logs, "door.read_signed") == expected
-        assert relay._read_events(logs, "door.read_released") == expected
-        assert world.discord.bot_reads == 1
-        assert not relay._events(logs, "mcp_identity.relay_refused")
-        assert credential["token"] not in repr(logs)
-    finally:
-        async with world.sessions.begin() as db:
-            await mux_state.release_lease(db, lease)
+    with capture_logs() as logs:
+        await world.ask(prepared)
+    assert world.wire.posts == ["/mcp"] * 4
+    envelope, identity, call = world.wire.calls[-1]
+    assert call is not None
+    assert envelope["params"]["arguments"] == relay.CALL["params"]["arguments"]
+    assert list(envelope["params"]["_meta"]) == ["daimon/audience"]
+    expected = [("tools", relay._digest(identity.token_id))]
+    assert relay._read_events(logs, "door.read_signed") == expected
+    assert relay._read_events(logs, "door.read_released") == expected
+    assert world.discord.bot_reads == 1
+    assert not relay._events(logs, "mcp_identity.relay_refused")
+    assert credential["token"] not in repr(logs)
 
-    again = await world.bind(admission)
+    # An unrelated tool is added to the agent; the session is updated and still reads.
+    pair = created["agent"]["tools"][-1]
+    lookup = admission.agent.tools[0].model_copy(update={"name": "lookup"})
+    agent = admission.agent.model_copy(update={"tools": [*admission.agent.tools, lookup]})
+    _register(world.transport.state, agent)
+    again = await world.bind(replace(admission, agent=agent))
+    row = await world.stored(again)
     assert again.reused and again.mapping_id == prepared.mapping_id
+    (update,) = world.transport.updates
+    assert [tool.get("name") for tool in update["agent"]["tools"][:-1]] == ["ordinary", "lookup"]
+    assert update["agent"]["tools"][-1] == pair
+    assert update["agent"]["mcp_servers"] == created["agent"]["mcp_servers"]
+    assert row.effective_config.door_mount == mount
+    assert row.effective_config.tools_sha256 == hash_tools(agent.tools)
+    assert row.effective_config.mcp_servers_sha256 == hash_mcp_servers(())
+    await world.ask(again)
     assert len(world.creates) == 1 and len(world.credentials) == 1

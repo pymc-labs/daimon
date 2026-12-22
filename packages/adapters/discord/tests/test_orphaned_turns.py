@@ -10,7 +10,6 @@ live in the store tests.
 from __future__ import annotations
 
 import asyncio
-import functools
 import json
 import re
 import uuid
@@ -39,13 +38,11 @@ from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.scope import DeploymentDefault
 from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores.domain import TurnCardIntentRow
-from daimon.core.stores.thread_session_lineage import MAX_LINEAGE_DEPTH, mark_retired
+from daimon.core.stores.thread_session_lineage import mark_retired
 from daimon.core.stores.thread_sessions import (
     get_thread_session_by_id,
     list_orphaned_turns,
-    mark_dead,
     mark_turn_active,
-    transfer_active_turn,
 )
 from daimon.core.stores.turn_card_intents import (
     create_turn_card_intent,
@@ -1079,14 +1076,12 @@ async def test_two_workers_close_an_orphan_card_once(
     [
         ("ordinary", False),
         ("ordinary", True),
-        ("current", False),
-        ("current-retired", True),
-        ("transferred", True),
-        ("adopted", False),
-        ("adopted-unreadable", True),
-        ("fresh-start", True),
-        ("too-long", False),
-        ("unreadable", False),
+        ("other-thread", True),
+        ("other-tenant", False),
+        ("own", False),
+        ("retired", True),
+        ("other-account", False),
+        ("unreadable", True),
     ],
 )
 async def test_restart_delivers_a_completed_current_turn_in_the_existing_card(
@@ -1096,73 +1091,55 @@ async def test_restart_delivers_a_completed_current_turn_in_the_existing_card(
     case: str,
     card: bool,
 ) -> None:
-    """An answer comes back unless a signed receiver is found behind its session."""
+    """An answer comes back unless a session of its thread had a signed receiver."""
     from daimon.testing.turn_router import turn_events
     from mux.testing.drivers.anthropic.ma import MARouter, list_response
 
     now = datetime.now(UTC)
     tenant = await make_tenant(db_session)
+    account_id = uuid.uuid4()
     signed = SessionSnapshot.model_validate(receiver_snapshot)
-    session = functools.partial(
-        new_thread_session,
-        db_session,
-        tenant_id=tenant.id,
-        account_id=uuid.uuid4(),
-        thread_id="555",
-    )
-    previous = None
-    adopted = case.startswith("adopted")
-    own = case.startswith("current")
-    if case != "ordinary" and not own:
-        previous = await session(
-            ma_session_id="sesn_previous",
+    if case not in ("ordinary", "own"):
+        elsewhere = await make_tenant(db_session) if case == "other-tenant" else tenant
+        earlier = await new_thread_session(
+            db_session,
+            tenant_id=elsewhere.id,
+            account_id=uuid.uuid4() if case == "other-account" else account_id,
+            thread_id="556" if case == "other-thread" else "555",
+            ma_session_id="sesn_earlier",
             effective_config=signed,
             created_at=now - timedelta(seconds=3),
         )
-        if case == "fresh-start":
-            await mark_retired(db_session, id=previous.id)
-        else:
-            await mark_dead(db_session, id=previous.id)
-    if case.endswith("unreadable"):
+        if case == "retired":
+            await mark_retired(db_session, id=earlier.id)
+    if case == "unreadable":
         await db_session.execute(
             text(
                 "UPDATE thread_sessions SET effective_config = "
                 "jsonb_set(effective_config, '{schema_version}', '2')"
             )
         )
-    if case == "too-long":
-        for step in range(MAX_LINEAGE_DEPTH - 1):
-            assert previous is not None
-            previous = await session(
-                ma_session_id=f"sesn_{step}",
-                predecessor_id=previous.id,
-                created_at=now - timedelta(seconds=2),
-            )
-            await mark_dead(db_session, id=previous.id)
-
-    current = await session(
+    current = await new_thread_session(
+        db_session,
+        tenant_id=tenant.id,
+        account_id=account_id,
+        thread_id="555",
         ma_session_id="sesn_completed",
-        effective_config=signed if own else None,
-        predecessor_id=previous.id if previous is not None and not adopted else None,
-        transfer_kind="history" if case == "transferred" else None,
+        # An ordinary session's stored JSON may spell out that it has no receiver.
+        effective_config=signed
+        if case == "own"
+        else signed.model_copy(update={"door_mount": None}),
         created_at=now - timedelta(seconds=1),
     )
-    if case == "current-retired":
-        await mark_retired(db_session, id=current.id)
-    if adopted:
-        # A turn whose session died goes on in one another turn had already opened.
-        assert previous is not None
-        await mark_turn_active(
-            db_session,
-            id=previous.id,
-            active_turn_message_id="777",
-            now=now - timedelta(seconds=2),
+    if case != "own":
+        await db_session.execute(
+            text(
+                "UPDATE thread_sessions SET effective_config = "
+                "effective_config || '{\"door_mount\": null}' WHERE id = :id"
+            ),
+            {"id": current.id},
         )
-        assert await transfer_active_turn(
-            db_session, from_id=previous.id, to_id=current.id, expected_message_id="777"
-        )
-    else:
-        await mark_turn_active(db_session, id=current.id, active_turn_message_id="777", now=now)
+    await mark_turn_active(db_session, id=current.id, active_turn_message_id="777", now=now)
     await db_session.commit()
 
     router = MARouter()
@@ -1175,7 +1152,7 @@ async def test_restart_delivers_a_completed_current_turn_in_the_existing_card(
             "content": [{"type": "text", "text": "question"}],
         }
     ]
-    ordinary = not own and case not in ("transferred", "adopted")
+    ordinary = case in ("ordinary", "other-thread", "other-tenant")
     answer = "Recovered current answer" if ordinary else "private answer " * 2000
     events.extend(turn_events(agent_text=answer, now=now))
     router.add("GET", r"/v1/sessions/sesn_completed/events", lambda _r, _m: list_response(events))
@@ -1193,6 +1170,8 @@ async def test_restart_delivers_a_completed_current_turn_in_the_existing_card(
         thread = _reachable_thread(card=card)
         bot.get_channel = MagicMock(return_value=thread)
         await bot._retire_orphaned_turns()
+    thread.send.assert_not_called()
+    assert await list_orphaned_turns(db_session, platform="discord") == []
     message = thread.fetch_message.return_value
     message.edit.assert_awaited_once()
     kwargs = message.edit.await_args.kwargs
@@ -1204,14 +1183,14 @@ async def test_restart_delivers_a_completed_current_turn_in_the_existing_card(
         assert "Daimon restarted before this request finished." in words
         assert "private answer" not in words
         assert interrupts.sent == [("sesn_completed", "user.interrupt")]
-    elif card:
+        return
+    assert interrupts.sent == []
+    if card:
         assert kwargs["content"] is None and kwargs["embeds"] == []
         assert component_text(kwargs["view"].to_components()) == ["Recovered current answer"]
     else:
         assert kwargs["content"] == "Recovered current answer"
         assert kwargs["embeds"] == [] and kwargs["view"] is None
-    thread.send.assert_not_called()
-    assert await list_orphaned_turns(db_session, platform="discord") == []
 
 
 async def test_recovery_leaves_another_workers_live_turn_and_card_alone(

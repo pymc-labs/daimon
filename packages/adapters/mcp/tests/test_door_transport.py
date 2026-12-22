@@ -992,15 +992,16 @@ async def test_bad_discovery_stops_before_signing(body, monkeypatch):
     ) == BufferedDoorReply(400)
 
 
-def _capture(sent: list[httpx.Request]) -> httpx.MockTransport:
+def _capture(sent: list[httpx.Request], version: str = "2025-06-18") -> httpx.MockTransport:
     def respond(request: httpx.Request) -> httpx.Response:
         sent.append(request)
         envelope = json.loads(request.content)
         if "id" not in envelope:
             return httpx.Response(202)
-        result = {"initialize": INIT_RESULT, "tools/list": {"tools": []}}.get(
-            envelope["method"], {}
-        )
+        result = {
+            "initialize": INIT_RESULT | {"protocolVersion": version},
+            "tools/list": {"tools": []},
+        }.get(envelope["method"], {})
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": envelope["id"], "result": result})
 
     return httpx.MockTransport(respond)
@@ -1063,17 +1064,32 @@ async def test_caller_metadata_on_a_call_is_replaced_by_the_signed_audience(meta
 
 
 @pytest.mark.parametrize("header", ["2025-06-18", "2099-01-01"])
-async def test_unknown_initialize_version_asks_for_the_newest_supported(header):
+async def test_unknown_initialize_version_is_settled_on_one_both_sides_support(header):
+    """Daimon asks for its newest version, and the client goes on with the receiver's."""
     sent: list[httpx.Request] = []
-    async with _mounted_sender(_capture(sent), document=None) as (client, _):
-        await client.post(
+    async with _mounted_sender(_capture(sent, "2025-03-26"), document=None) as (client, _):
+        response = await client.post(
             PATH,
             json=INIT | {"params": INIT_PARAMS | {"protocolVersion": "2099-01-01"}},
             headers={"MCP-Protocol-Version": header},
         )
-    (request,) = sent
-    assert json.loads(request.content) == INIT
-    assert request.headers["mcp-protocol-version"] == "2025-06-18"
+        assert response.status_code == 200
+        agreed = response.json()["result"]["protocolVersion"]
+        assert agreed == "2025-03-26"
+        listed = await client.post(PATH, content=LIST, headers={"MCP-Protocol-Version": agreed})
+    assert (listed.status_code, listed.json()["result"]) == (200, {"tools": []})
+    first, second = sent
+    assert json.loads(first.content) == INIT
+    assert first.headers["mcp-protocol-version"] == INIT_PARAMS["protocolVersion"] == "2025-11-25"
+    assert second.headers["mcp-protocol-version"] == "2025-03-26"
+
+
+async def test_an_initialize_answer_in_an_unsupported_version_is_refused():
+    sent: list[httpx.Request] = []
+    async with _mounted_sender(_capture(sent, "2099-01-01"), document=None) as (client, _):
+        response = await client.post(PATH, json=INIT)
+    assert (response.status_code, response.content) == (502, b"")
+    assert len(sent) == 1
 
 
 @pytest.mark.parametrize(
@@ -1350,7 +1366,8 @@ async def test_only_protocol_fields_reach_the_receiver(expected):
 
     def respond(request):
         seen.append(json.loads(request.content))
-        assert request.headers["mcp-protocol-version"] == "2025-06-18"
+        version = "2025-11-25" if expected == INIT else "2025-06-18"
+        assert request.headers["mcp-protocol-version"] == version
         if "id" not in expected:
             return httpx.Response(204)
         result = INIT_RESULT if expected == INIT else {}
