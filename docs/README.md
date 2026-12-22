@@ -26,6 +26,8 @@ Daimon is a governance layer for enterprise agent workflows. Define who can use 
 
 [Import people and routines](imports.md) from another system or [connect a context provider](context.md).
 
+[Move a workspace to a signed tool server](switch-day.md).
+
 ## Reference
 
 - [Configuration](https://pymc-labs.github.io/daimon/configuration/)

@@ -33,8 +33,8 @@ from daimon.adapters.cli.commands.cutover.swap_report import (
     read_swap_report,
 )
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
-from daimon.core._models import LongJobRecord, ThreadLease
-from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core._models import AgentToolRuleRecord, LongJobRecord, ThreadLease
+from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.authz import Subject
 from daimon.core.config import (
@@ -94,9 +94,10 @@ from mux.testing.drivers.anthropic.ma import (
 from mux.testing.drivers.anthropic.ma_models import ma_agent
 from mux.testing.isolated_sdk import build_async_openai
 from pydantic import ValidationError
-from sqlalchemy import Connection, event, insert, inspect, text
+from sqlalchemy import Connection, event, insert, text
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.orm import Session, attributes
 from typer.testing import CliRunner
 
 SOURCE = "https://source.example/mcp"
@@ -710,11 +711,15 @@ async def test_named_swap_worlds(
         )
 
 
+_HYPOTHESIS_PROFILE = settings.default
+assert _HYPOTHESIS_PROFILE is not None
+
+
 @pytest.mark.fresh_schema
 # Each example is about a dozen real writes and two reports (~0.12 s): a quarter of the
 # profile's examples (25 under `ci`, 500 under `full`) keeps this test near 3 s under `ci`.
 @settings(
-    max_examples=settings.default.max_examples // 4,
+    max_examples=_HYPOTHESIS_PROFILE.max_examples // 4,
     suppress_health_check=[HealthCheck.function_scoped_fixture],
 )
 @given(
@@ -849,7 +854,9 @@ async def test_report_uses_writer_validation_for_a_room_sealed_after_saving(
     tenant = await make_tenant(db_session)
     await _save(db_session, tenant, Saved("source/send_note", "deny", room="sealed"))
     await set_access_policy(
-        db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(sealed_channel_ids=("sealed",))
+        db_session,
+        tenant_id=tenant.id,
+        policy=TenantAccessPolicy(channel_rules={"sealed": ChannelRule(readers="inside")}),
     )
     await db_session.commit()
 
@@ -910,7 +917,7 @@ async def test_report_refuses_an_invalid_agent_inventory(
         )
         if defect == "duplicate-id":
             yield agent
-        updates = {
+        updates: dict[str, dict[str, object]] = {
             "untagged": {"metadata": {}},
             "other-workspace": {"metadata": tenant_metadata(uuid.uuid4(), "agent-one")},
             "archived": {"archived_at": agent.created_at},
@@ -1009,11 +1016,15 @@ async def test_report_does_not_flush_pending_edits_in_shadow_mode(
         {"tenant": tenant.id},
     )
     await db_session.commit()
-    loaded = []
+    loaded: list[AgentToolRuleRecord] = []
+
+    def remember_rule(_session: Session, row: AgentToolRuleRecord) -> None:
+        loaded.append(row)
+
     event.listen(
         db_session.sync_session,
         "loaded_as_persistent",
-        lambda _, row: loaded.append(row),
+        remember_rule,
         once=True,
     )
     assert (
@@ -1027,7 +1038,7 @@ async def test_report_does_not_flush_pending_edits_in_shadow_mode(
     )
     (pending,) = loaded
     pending.rule = "deny"
-    history = inspect(pending).attrs.rule.history
+    history = attributes.get_history(pending, "rule")
     engine = (await db_session.connection()).engine
 
     with statements(engine) as sent:
@@ -1036,7 +1047,7 @@ async def test_report_does_not_flush_pending_edits_in_shadow_mode(
     assert_read_only(sent)
     assert any(sql.startswith("SAVEPOINT ") for sql in sent), "exercise the shadow policy read"
     assert pending in db_session.dirty
-    assert inspect(pending).attrs.rule.history == history
+    assert attributes.get_history(pending, "rule") == history
     assert [row.rule for row in report.saved_rules] == ["ask"]
 
 
@@ -1060,9 +1071,13 @@ async def test_unrelated_workspace_can_commit_while_the_report_reads(
         nonlocal committed
         if not committed and sql.lstrip().startswith("SELECT"):
             committed = True
-            connection.connection.dbapi_connection.run_async(
-                lambda _: asyncio.wait_for(commit_other_workspace(), timeout=2)
-            )
+            raw = connection.connection.dbapi_connection
+            assert raw is not None
+
+            async def commit_with_timeout(_driver: object) -> None:
+                await asyncio.wait_for(commit_other_workspace(), timeout=2)
+
+            raw.run_async(commit_with_timeout)
 
     event.listen(engine.sync_engine, "after_cursor_execute", after_read)
     try:
@@ -1222,11 +1237,11 @@ PREVIEWS = {
     "foreign-alias": (0, TOTAL_ONE),
     "unbound-alias": (0, TOTAL_ONE),
     "unknown-qualified": (1, "prompt alias/missing_note needs review"),
-    "unclaimed": (0, f"effective saved deny/chat in room {ROOM}"),
-    "unclaimed-wide": (0, f"effective saved deny/chat in room {ROOM}"),
-    "unclaimed-other": (0, "effective saved ask/chat in room side"),
-    "unclaimed-empty": (0, "effective saved deny/chat in Space north for agent-one"),
-    "standin-deny": (0, "effective saved deny/chat in workspace for agent-one"),
+    "unclaimed": (1, f"effective saved deny/chat in room {ROOM}"),
+    "unclaimed-wide": (1, f"effective saved deny/chat in room {ROOM}"),
+    "unclaimed-other": (1, "effective saved ask/chat in room side"),
+    "unclaimed-empty": (1, "effective saved deny/chat in Space north for agent-one"),
+    "standin-deny": (1, "effective saved deny/chat in workspace for agent-one"),
     "standin-north": (0, "effective saved deny/chat in Space north for agent-two"),
     "standin-unknown": (1, "calling agent needs review in workspace"),
     "unknown-slash": (1, "prompt [unrecognized reference] needs review. Undeclared tool."),
@@ -1244,14 +1259,14 @@ PREVIEWS = {
     "dangling": (1, "Rule source/send_note refers to an unknown Space"),
     "keyless": (1, "destination cannot serve an agent Daimon holds itself"),
     "operator": (1, "Operator deny source/send_note -> destination/post_note uncovered"),
-    "covered": (0, "Operator deny source/send_note -> destination/post_note covered"),
+    "covered": (1, "Operator deny source/send_note -> destination/post_note covered"),
     "server-gap": (1, "Operator deny source -> destination uncovered"),
     "alias-deny": (0, "Operator deny alias/send_note -> destination/post_note covered"),
     "effect": (1, "Operator write source/send_note -> destination/post_note uncovered"),
     "operator-gone": (1, "Operator deny source/erase_note has no declared successor"),
     "target-deny": (1, "operator deny destination/post_note"),
     "rule-alias": (0, "effective saved deny/chat"),
-    "wildcard": (0, "effective saved deny/chat"),
+    "wildcard": (1, "effective saved deny/chat"),
     "inherited": (0, "effective saved deny/chat"),
     "sibling": (0, "effective saved deny/chat"),
     "other-room": (0, "effective saved ask/chat"),
@@ -1776,7 +1791,11 @@ async def _preview_spaces(session: AsyncSession, tenant: TenantRow, case: str) -
 
 async def _attach(session: AsyncSession, tenant: TenantRow) -> None:
     """One Space that attaches the receiver, so that agents can be served at all."""
-    space = {"member_roles": [ROLE], "mcp_servers": {"destination": {}}, "rooms": []}
+    space: dict[str, object] = {
+        "member_roles": [ROLE],
+        "mcp_servers": {"destination": {}},
+        "rooms": [],
+    }
     policy = TenantAccessPolicy.model_validate({"spaces": {"north": space}})
     await set_access_policy(session, tenant_id=tenant.id, policy=policy)
     await put_named_spaces(session, tenant_id=tenant.id, rooms={"north": []})
@@ -1990,7 +2009,7 @@ async def test_swap_preview(
 
     declaration = _receiver(tenant).model_dump(mode="json")
     allowed = ["agent-one"]
-    if case in LOCAL or case in {"web", "registered-missing"}:
+    if case in LOCAL - {"archived-owner"} or case in {"web", "registered-missing"}:
         allowed.append("local")
     if case in {"room", "prepared-pin", "changed-default", "foreign-alias", "different"}:
         allowed.append("agent-two")
@@ -2081,6 +2100,16 @@ async def test_swap_preview(
     assert closed == [True]
     assert result.exit_code == code, (result.output, result.exception)
     assert message in result.stdout, result.output
+    if case in {
+        "unclaimed",
+        "unclaimed-wide",
+        "unclaimed-other",
+        "unclaimed-empty",
+        "standin-deny",
+        "covered",
+        "wildcard",
+    }:
+        assert "It could use none of the reads of destination" in result.stdout
     assert "private-marker" not in result.output
     assert CANARY not in result.output
     assert "https://" not in result.output

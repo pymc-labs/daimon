@@ -48,7 +48,9 @@ def _places(spaces: SpacePlan) -> list[tuple[str | None, str]]:
         for space in spaces.named
         if space.spec.name in routing.named and not space.spec.rooms
     ]
-    found = [(None, name) for name in (WORKSPACE, *sorted(routing.named))]
+    found: list[tuple[str | None, str]] = [
+        (None, name) for name in (WORKSPACE, *sorted(routing.named))
+    ]
     rooms = {place.room for place in spaces.placements if place.room is not None}
     for room in (*sorted(rooms), _OTHER_ROOMS):
         if room in routing.pinned:
@@ -62,6 +64,10 @@ def _places(spaces: SpacePlan) -> list[tuple[str | None, str]]:
 def _named(room: str | None, space: str) -> str:
     where = "private chats" if room is None else room if room == _OTHER_ROOMS else f"room {room}"
     return f"{where} in {'the workspace' if space == WORKSPACE else f'Space {space}'}"
+
+
+def _held(rules: dict[str, ResolvedAgentToolRule], tool: str) -> ResolvedAgentToolRule | None:
+    return stricter_agent_tool_rule(rules.get(tool), rules.get("*"))
 
 
 def compare_reach(
@@ -107,12 +113,9 @@ def compare_reach(
                 place, spaces.routing, rules=rows, server_url=report.destination_url
             )
 
-            def held(tool: str) -> ResolvedAgentToolRule | None:
-                return stricter_agent_tool_rule(after.get(tool), after.get("*"))
-
             if space in attaching:
                 readable |= any(
-                    (rule := held(tool)) is None or rule.rule == "allow" for tool in reads
+                    (rule := _held(after, tool)) is None or rule.rule == "allow" for tool in reads
                 )
             for key, url, new in sorted(carried, key=str):
                 before = resolve_call(
@@ -129,7 +132,7 @@ def compare_reach(
                     continue
                 if operator_denied_key(policy, server_name=door.name, tool_name=new) is not None:
                     continue
-                now = held(new)
+                now = _held(after, new)
                 if stricter_agent_tool_rule(now, before) != now:
                     result = f"{now.rule}/{now.scope}" if now is not None else "unrestricted"
                     lost[

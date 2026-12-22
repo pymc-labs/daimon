@@ -28,13 +28,14 @@ VALUES = {
 
 SWAP = 'daimon cutover swap-server --from "$SOURCE" --to "$RECEIVER" --names "$NAMES"'
 STEPS = {
+    "registration": 'daimon mcp identity-check-tools "$RECEIVER" "$TOOLS"',
+    "convert": "daimon spaces convert ",
+    "report-only": 'daimon features set spaces shadow --tenant "$TENANT"',
+    "check-policy": "daimon spaces check ",
     "announce": None,
     "stop": None,
     "backup": None,
     "exports": None,
-    "registration": 'daimon mcp identity-check-tools "$RECEIVER" "$TOOLS"',
-    "convert": "daimon spaces convert ",
-    "check-policy": "daimon spaces check ",
     "apply-policy": "daimon spaces apply ",
     "enable-spaces": "daimon features set spaces on ",
     "preview": f"{SWAP} --dry-run",
@@ -42,10 +43,9 @@ STEPS = {
     "scan": "daimon cutover reword scan ",
     "reword": "daimon cutover reword install ",
     "import-links": "daimon cutover links import ",
-    "install": None,
     "start": None,
-    "finish-reword": 'daimon cutover reword install --tenant "$TENANT" --run "$RUN"',
     "check": None,
+    "finish-reword": 'daimon cutover reword install --tenant "$TENANT" --run "$RUN"',
     "retire": None,
     "undo": 'daimon cutover swap-server --restore "$COPY"',
 }
@@ -82,7 +82,7 @@ def _parse(line: str) -> click.Context:
 
 def test_switch_day_commands_resolve_with_their_arguments() -> None:
     lines = [line for commands in _commands().values() for line in commands]
-    assert len(lines) == 12
+    assert len(lines) == 13
     for line in lines:
         assert not any("$" in str(value) for value in _parse(line).params.values()), line
 
