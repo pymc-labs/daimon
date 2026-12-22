@@ -291,7 +291,7 @@ class _DecisionBatch:
 async def _retire_unsent(
     callbacks: Sequence[Callable[[], Awaitable[None]]], *, session_id: str
 ) -> None:
-    """Make approved cards truthful when their allow never reached MA."""
+    """Retire any outstanding approvals when their allow never reached MA."""
     results = await asyncio.gather(*(callback() for callback in callbacks), return_exceptions=True)
     for error in results:
         if isinstance(error, BaseException):
@@ -410,7 +410,7 @@ async def _decide_or_refuse_on_cancel(
                     tuple(
                         result.retire_unsent
                         for result in answered.values()
-                        if result.allow and result.retire_unsent is not None
+                        if result.retire_unsent is not None
                     ),
                     session_id=session_id,
                 ),
@@ -445,7 +445,7 @@ async def _decide_or_refuse_on_cancel(
                 tuple(
                     result.retire_unsent
                     for result in answered.values()
-                    if result.allow and result.retire_unsent is not None
+                    if result.retire_unsent is not None
                 ),
                 frozenset(id_ for id_, r in answered.items() if r.allow and r.on_card),
             )

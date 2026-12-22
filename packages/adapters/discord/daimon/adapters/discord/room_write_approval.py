@@ -102,53 +102,69 @@ def _units(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 
 
-def _field_parts(label: str, value: Quote) -> list[str]:
-    field = f"{label}\n{_literal(value)}"
-    if _units(field) <= _PAGE_UNITS:
-        return [field]
-
-    # Reserve the label, fences and direction marks in every chunk. Split a
-    # long line only between Unicode characters, preserving every space.
-    capacity = _PAGE_UNITS - _units(f"{label}\n{_literal(Quote(('',)))}")
+def _field_parts(label: str, value: Quote, first_budget: int) -> list[str]:
+    # Account for the repeated label, fence and direction marks in each piece.
+    overhead = _units(f"{label}\n{_literal(Quote(('',)))}")
+    capacity = _PAGE_UNITS - overhead
     if capacity < 2:
         raise _Unshowable
+    # Leave room for the gutter, an opening quote and a visible character.
+    remaining = first_budget - overhead
+    if remaining < 5:
+        remaining = capacity
     parts: list[str] = []
     rows: list[str] = []
-    remaining = capacity
+
+    def flush() -> None:
+        nonlocal remaining
+        parts.append(f"{label}\n{_literal(Quote(tuple(rows)))}")
+        rows.clear()
+        remaining = capacity
+
     for row in value.rows:
+        if rows:
+            if remaining < 5:
+                flush()
+            else:
+                remaining -= 3  # LF and the two direction marks for another row.
         start = 0
-        if rows and _units(row) + 3 > remaining:
-            parts.append(f"{label}\n{_literal(Quote(tuple(rows)))}")
-            rows, remaining = [], capacity
         for index, character in enumerate(row):
             width = 2 if ord(character) > 0xFFFF else 1
             if width > remaining:
-                parts.append(f"{label}\n{_literal(Quote((row[start:index],)))}")
-                start, remaining = index, capacity
+                rows.append(row[start:index])
+                flush()
+                start = index
             remaining -= width
         rows.append(row[start:])
-        remaining -= 3  # LF and the two direction marks for another row.
     if rows:
-        parts.append(f"{label}\n{_literal(Quote(tuple(rows)))}")
+        flush()
     return parts
 
 
 def _pages(card: Card) -> list[str]:
-    parts = [f"**{discord.utils.escape_markdown(_words(card.title))}**"]
-    for line in card.lines:
-        label = discord.utils.escape_markdown(_words(line.label))
-        parts.extend(_field_parts(label, line.value))
-    if card.warning:
-        parts.append(card.warning)
-    pages = [""]
-    for part in parts:
+    title = f"**{discord.utils.escape_markdown(_words(card.title))}**"
+    pages = [title]
+
+    def append(part: str) -> None:
         if _units(part) > _PAGE_UNITS:
             raise _Unshowable
-        joined = "\n".join(filter(None, (pages[-1], part)))
+        joined = f"{pages[-1]}\n{part}"
         if _units(joined) <= _PAGE_UNITS:
             pages[-1] = joined
         else:
             pages.append(part)
+
+    for line in card.lines:
+        label = discord.utils.escape_markdown(_words(line.label))
+        field = f"{label}\n{_literal(line.value)}"
+        remaining = _PAGE_UNITS - _units(pages[-1]) - 1
+        if _units(field) > _PAGE_UNITS or (pages == [title] and _units(field) > remaining):
+            for part in _field_parts(label, line.value, remaining):
+                append(part)
+        else:
+            append(field)
+    if card.warning:
+        append(card.warning)
     if len(pages) > _MAX_PAGES:
         raise _Unshowable
     return pages
@@ -413,7 +429,7 @@ class RoomWriteApprovals:
         timer: asyncio.Timeout | None = None
         deadline: float | None = None
 
-        async def retire_unsent() -> None:
+        async def close_unsent() -> WriteProofRow | None:
             closed = None
             try:
                 closed = await _close_unanswered(
@@ -422,6 +438,10 @@ class RoomWriteApprovals:
             finally:
                 if message is not None:
                     await _show_notice(message, posted_page, row.id, closed, server, card)
+            return closed
+
+        async def retire_unsent() -> None:
+            await close_unsent()
 
         try:
             try:
@@ -511,11 +531,12 @@ class RoomWriteApprovals:
                     raise
                 log.info("door.approval_card_interrupted", error_type=type(error).__name__)
 
-            if receive.cancel():
-                self._waiters.pop(row.id, None)
+            self._waiters.pop(row.id, None)
+            receive.cancel()
+            notice_row: WriteProofRow | None = current
             if stopped.is_set() or current.status == "pending":
                 allowed = False
-                closed = await _close_unanswered(
+                notice_row = await _close_unanswered(
                     sessions,
                     row,
                     stop=stopped.is_set(),
@@ -526,12 +547,11 @@ class RoomWriteApprovals:
                     confirmation_failed=press_started,
                     clock=db_clock,
                 )
-                current = closed or current
             if message is not None:
-                await _show_notice(message, posted_page, row.id, current, server, card)
+                await _show_notice(message, posted_page, row.id, notice_row, server, card)
             if allowed and stopped.is_set():
-                await retire_unsent()
-                return _DENIED
+                allowed = False
+                notice_row = await close_unsent()
         except asyncio.CancelledError:
             # The driver cannot retire an allow it has not received yet. This
             # also covers a Press commit whose acknowledgement was interrupted.
@@ -548,18 +568,24 @@ class RoomWriteApprovals:
                 cleanup.result()
             raise
         finally:
+            self._waiters.pop(row.id, None)
             receive.cancel()
             stop_task.cancel()
-            self._waiters.pop(row.id, None)
             self._running.remove(row.id)
 
         if allowed:
             return ToolConfirmationResult(allow=True, on_card=True, retire_unsent=retire_unsent)
-        if current.status not in ("denied", "expired"):
+        if notice_row is None:
+            if press_started and stopped.is_set():
+                return ToolConfirmationResult(
+                    allow=False, deny_message=REFUSE_WRITE_NEEDS_PERSON, retire_unsent=retire_unsent
+                )
+            return _DENIED
+        if notice_row.status not in ("denied", "expired"):
             return _DENIED
         return ToolConfirmationResult(
             allow=False,
             deny_message=not_approved_message(
-                f"{row.server}/{row.tool}", expired=current.status == "expired"
+                f"{row.server}/{row.tool}", expired=notice_row.status == "expired"
             ),
         )

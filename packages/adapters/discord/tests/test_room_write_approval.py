@@ -116,7 +116,11 @@ async def card_case(db_committing_engine, db_clean, request):
                         "question": "Save this change?",
                         "button": "Save change",
                         "done": "Change saved",
-                        "fields": [["person.name", "Name"], ["person.n", "Number"]],
+                        "fields": [
+                            ["person.name", "Name"],
+                            ["person.n", "Number"],
+                            ["person.note", "Note"],
+                        ],
                         "private": False,
                     }
                 },
@@ -143,13 +147,13 @@ async def card_case(db_committing_engine, db_clean, request):
         sessions, principal.tenant_id, run_id(principal.tenant_id, "11", "33", "22", "66"), subject
     )
     if mode := getattr(request, "param", None):
-        args = (
-            {"name": "a ``` b", "n": 1}
-            if mode == "fence"
-            else {"name": "a" * 2500, "n": "b" * 2500}
-            if mode == "multipart"
-            else {"name": "a" * 7999 + "𐐀", "n": "b" * 3800}
-        )
+        args = {
+            "fence": {"name": "a ``` b", "n": 1},
+            "multipart": {"name": "a" * 2500, "n": "b" * 2500},
+            "largest": {"name": "a" * 7999 + "𐐀", "n": "b" * 3800},
+            "single_long": {"name": "a" * 3500},
+            "three_long": {"name": "a" * 3450, "n": "b" * 3450, "note": "c" * 3450},
+        }[mode]
         issue = replace(case.issue(), arguments={"person": args})
         row = (await case.commit(issue)).row
         assert row is not None
@@ -171,6 +175,7 @@ class RunningCard:
         self.cards = RoomWriteApprovals(timeout_at=self.timeout_at)
         self.timer = None
         self.invalidate_on = None
+        self.after_press = None
         self.stopped = asyncio.Event()
         self.now: datetime = at(1)
         self.db_available = True
@@ -187,6 +192,8 @@ class RunningCard:
             event = build(only(LIVE, {self.issued.row.id: proofs.Unavailable.INVALIDATED}))
         self.events.append(event)
         result = await self.case.commit(event, clock=fixed_clock(self.now))
+        if isinstance(event, proofs.Press) and self.after_press is not None:
+            self.after_press()
         if isinstance(event, proofs.EnableAck):
             self.ack.set()
         return result
@@ -461,6 +468,19 @@ async def test_failed_card_cannot_approve(card_case, failure):
     async def early_press(view):
         await card.press(_buttons(view)[0])
 
+    async def press_during_cleanup(view):
+        if _buttons(view):
+            return
+        enabled = _buttons(card.transport.edits[0])
+        for user in (55, 56):
+            click = await card.press(enabled[0], user=user)
+            reply = click.response.send_message.await_args.kwargs
+            assert reply["ephemeral"] is True
+            assert "This request has ended. Ask again." in _text(reply["view"])
+
+    if failure in ("enable_authority", "press_authority"):
+        card.transport.before_edit = press_during_cleanup
+
     if failure == "send":
         card.transport.before_send = refuse
     elif failure == "edit":
@@ -488,6 +508,32 @@ async def test_failed_card_cannot_approve(card_case, failure):
     if failure != "send":
         assert "Nothing changed." in _text(card.transport.edits[-1])
         assert not _buttons(card.transport.edits[-1])
+
+
+async def test_stop_after_press_with_database_down_keeps_a_retirement_callback(card_case):
+    card = RunningCard(card_case)
+
+    def stop_after_commit():
+        card.stopped.set()
+        card.db_available = False
+
+    card.after_press = stop_after_commit
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        running = tasks.create_task(card.run())
+        await card.ack.wait()
+        await card.press(_buttons(card.transport.edits[0])[0])
+
+    result = running.result()
+    assert not result.allow and result.deny_message == REFUSE_WRITE_NEEDS_PERSON
+    assert "This request has ended. Ask again." in _text(card.transport.edits[-1])
+    assert not any("Approved." in _text(view) for view in card.transport.edits)
+    assert (await card.stored()).status == "approved"
+
+    card.db_available = True
+    assert result.retire_unsent is not None
+    await result.retire_unsent()
+    assert (await card.stored()).status == "retired"
+    assert "Nothing changed." in _text(card.transport.edits[-1])
 
 
 @pytest.mark.parametrize("during", ["enable", "approved"])
@@ -536,8 +582,17 @@ async def test_second_send_failure_keeps_first_page(card_case):
     assert "b" * 2500 not in _text(card.transport.edits[-1])
 
 
-@pytest.mark.parametrize("card_case", ["largest"], indirect=True)
-async def test_long_field_preserves_every_character_in_discord_limits(card_case):
+@pytest.mark.parametrize(
+    ("card_case", "values"),
+    [
+        ("largest", ("a" * 7999 + "𐐀", "b" * 3800)),
+        ("single_long", ("a" * 3500,)),
+        ("three_long", ("a" * 3450, "b" * 3450, "c" * 3450)),
+    ],
+    indirect=["card_case"],
+    ids=["unicode_and_size_limit", "single_3500", "three_3450"],
+)
+async def test_long_field_preserves_every_character_in_discord_limits(card_case, values):
     card = RunningCard(card_case)
 
     async def press(view):
@@ -546,15 +601,24 @@ async def test_long_field_preserves_every_character_in_discord_limits(card_case)
     card.transport.before_enable_ack = press
     async with asyncio.timeout(4):
         assert (await card.run()).allow
-    expected = "a" * 7999 + "𐐀"
-    copied = "".join(
+    assert "Name" in _text(card.transport.sent[0])
+    assert '┃ "' + "a" * 100 in _text(card.transport.sent[0])
+    fragments = [
         text.split("\u2069")[0]
         for view in card.transport.sent
         for text in _text(view).split("\u2068")[1:]
-        if text.startswith(('┃ "a', "a", "𐐀"))
-    )
-    assert copied == '┃ "' + expected + '"'
-    assert len(card.transport.sent) >= 4
+    ]
+    for value in values:
+        letter = value[0]
+        copied = "".join(
+            fragment
+            for fragment in fragments
+            if fragment.startswith(
+                ('┃ "' + letter, letter, "𐐀") if letter == "a" else ('┃ "' + letter, letter)
+            )
+        )
+        assert copied == '┃ "' + value + '"'
+    assert 2 <= len(card.transport.sent) <= 6
 
 
 @pytest.mark.parametrize("state", ["done", "unknown_retirement"])
