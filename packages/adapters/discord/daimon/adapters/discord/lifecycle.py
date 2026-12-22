@@ -1507,7 +1507,8 @@ class DiscordTurnLifecycle(OutputGate):
         if self.ended:
             return None
         await self.on_output_refused()
-        return await self._discard_card()
+        message = await self._discard_card()
+        return None if message is None else str(message.id)
 
     async def on_terminal_success(self, state: TurnState) -> None:
         self._discord_mark = None  # only the terminal sends and edits close the window
@@ -1970,8 +1971,10 @@ class DiscordTurnLifecycle(OutputGate):
             self._progress_resumes_at = self._clock() + _DEBOUNCE_S
             log.info("turn.progress_deferred", reason="audience_unconfirmed")
 
-    async def _discard_card(self) -> str | None:
-        """Delete the card this turn posted, if any, and forget it. Best effort."""
+    async def _discard_card(self) -> discord.Message | None:
+        """Delete the card this turn posted, if any, and forget it. Best effort.
+
+        Return the message once it is confirmed gone."""
         message = self._message_ref
         if message is None or self._delete is None or self._thread_stopped():
             return None
@@ -1989,7 +1992,7 @@ class DiscordTurnLifecycle(OutputGate):
             self._card_discard_failed = True
             log.info("turn.embed_discard_failed", exc_info=True)
         self._message_ref = None
-        return None if self._card_discard_failed else str(message.id)
+        return None if self._card_discard_failed else message
 
     async def _delete_card(self) -> None:
         """Delete the finished card once the answer is posted below it. Best effort."""

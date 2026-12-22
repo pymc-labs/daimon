@@ -1930,8 +1930,9 @@ async def test_headless_role_gated_target_refuses_an_owner_without_the_role(
     created: list[dict[str, Any]] = []
     sent: list[dict[str, Any]] = []
     client = _build_client([], session_create_capture=created, send_capture=sent)
+    reason = "membership_unavailable" if facts == "unreadable" else "invoker_not_allowed"
     try:
-        with pytest.raises(AdmissionDenied, match="invoker_not_allowed"):
+        with pytest.raises(AdmissionDenied, match=reason):
             await run_turn(
                 anthropic=client,
                 agent_id="agent_x",
