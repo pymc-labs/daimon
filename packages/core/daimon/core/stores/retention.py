@@ -101,7 +101,15 @@ async def _delete_batch(
     query = select(ctid).select_from(model).where(condition)
     if cursor is not None and cursor.after is not None:
         query = query.where(order >= cursor.after)
-    statement = delete(model).where(ctid.in_(query.order_by(order).limit(limit))).returning(order)
+    # Python can't evaluate this condition, so SQLAlchemy would also fetch the primary key to
+    # refresh loaded rows. On a cached statement that has not returned a row yet, it then reads
+    # the key in the place of `order`.
+    statement = (
+        delete(model)
+        .where(ctid.in_(query.order_by(order).limit(limit)))
+        .returning(order)
+        .execution_options(synchronize_session=False)
+    )
     gone = list((await session.execute(statement)).scalars())
     if cursor is not None and gone:
         cursor.after = max(gone)

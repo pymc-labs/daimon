@@ -310,7 +310,10 @@ async def delete_stale_unowned_uploads(
         stale = stale.where(FileUpload.created_at >= cursor.after)
     oldest = stale.order_by(FileUpload.created_at).limit(limit)
     result = await session.execute(
-        delete(FileUpload).where(FileUpload.id.in_(oldest)).returning(FileUpload.created_at)
+        delete(FileUpload)
+        .where(FileUpload.id.in_(oldest))
+        .returning(FileUpload.created_at)
+        .execution_options(synchronize_session=False)  # As in `retention._delete_batch`.
     )
     gone = list(result.scalars())
     if cursor is not None and gone:
