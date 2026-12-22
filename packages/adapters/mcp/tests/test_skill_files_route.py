@@ -65,6 +65,11 @@ def _token(tenant: str = "t1", *, secret: str = _SECRET, age: timedelta = timede
     return mint_skill_files_token(secret, scope, _SKILL, now=datetime.now(UTC) - age)
 
 
+def _tampered(token: str) -> str:
+    """Change one signature character that always carries six bits, unlike the last."""
+    return token[:-10] + ("A" if token[-10] != "A" else "B") + token[-9:]
+
+
 async def test_a_valid_link_serves_the_skills_files_at_their_paths(
     reads: list[tuple[Scope, str, str]],
 ) -> None:
@@ -83,7 +88,7 @@ async def test_a_valid_link_serves_the_skills_files_at_their_paths(
     [
         pytest.param(lambda: _token(age=timedelta(minutes=16)), id="expired"),
         pytest.param(lambda: _token(secret="x" * 32), id="signed with another secret"),
-        pytest.param(lambda: _token()[:-2] + "xx", id="tampered"),
+        pytest.param(lambda: _tampered(_token()), id="tampered"),
         pytest.param(lambda: "not-a-token", id="garbage"),
         pytest.param(lambda: _token("t2"), id="another tenant's skill"),
     ],
