@@ -1741,7 +1741,8 @@ async def test_the_receiver_alone_is_told_the_address_and_settings(
         assert document.caller.person.email == ADDRESS
         assert [space.settings for space in document.place.spaces] == [NORTH]
     shown = "".join(traceback.format_exception(raised.value)) if raised else ""
-    for private in (ADDRESS, "f-1", "another-only", "south-only"):
+    # Quoted: the hex of a random id can hold a bare f-1.
+    for private in (ADDRESS, "'f-1'", '"f-1"', "another-only", "south-only"):
         assert private not in repr(logs) + caplog.text + shown + content.decode()
 
 
