@@ -1514,9 +1514,12 @@ def _execution_deadline(facts: ExecutionFacts) -> float:
     )
 
 
-async def _stamped_execution_in(db: AsyncSession, pin: ReadPin) -> ExecutionFacts:
-    facts = await _compare_execution(db, pin.execution)
-    await _confirm_stamp(db, facts=facts, expected=pin.stamp)
+async def stamped_execution_in(
+    db: AsyncSession, pin: ExecutionPin, stamp: ReadStamp
+) -> ExecutionFacts:
+    """Compare the original acquisition and author with the current executing turn."""
+    facts = await _compare_execution(db, pin)
+    await _confirm_stamp(db, facts=facts, expected=stamp)
     return facts
 
 
@@ -1566,7 +1569,7 @@ async def run_proof_transaction[T](
         if tx is None or tx.original.db is not db or bound is None:
             raise ExecutionRefused("changed")
         tx.check_operation("closed")
-        facts = await _stamped_execution_in(db, pin)
+        facts = await stamped_execution_in(db, pin.execution, pin.stamp)
         sampled = asyncio.get_running_loop().time()
         now = await mux_state.database_clock(db)
         if now >= facts.origin.expires_at or facts.lease.expires_at - now <= LEASE_MARGIN:
@@ -1611,7 +1614,7 @@ async def run_proof_transaction[T](
             async with tx.snapshot() as snapshot:
                 candidate = await observe(snapshot, first)
             tx.check_operation("closed")
-            fresh = await _stamped_execution_in(db, pin)
+            fresh = await stamped_execution_in(db, pin.execution, pin.stamp)
             authority, cutoff = await confirm(db, fresh, candidate, reference, records)
             tx.check_operation("closed")
             if not finite_number(cutoff):
