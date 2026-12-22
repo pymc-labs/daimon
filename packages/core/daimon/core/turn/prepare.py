@@ -483,7 +483,7 @@ def private_routine_receiver(admission: Admission, thread_id: str) -> bool:
     )
 
 
-def _private_receiver_listing(admission: Admission, thread_id: str) -> bool:
+def private_receiver_listing(admission: Admission, thread_id: str) -> bool:
     grant = admission.grant
     return (
         grant is not None
@@ -560,7 +560,7 @@ def _door_request(
         and grant.tenant_id == tenant_id
         and private_thread
         and grant.subject.platform_user_id
-        and _private_receiver_listing(admission, private_thread)
+        and private_receiver_listing(admission, private_thread)
     ):
         if relay is not None:
             from daimon.core.door_selection import routine_read_receivers
@@ -2087,7 +2087,7 @@ async def bind_session_impl(
             if deps.settings is not None
             and (
                 is_direct_mention_admission(current, thread_id=thread_id)
-                or _private_receiver_listing(current, thread_id)
+                or private_receiver_listing(current, thread_id)
             )
             else ()
         )

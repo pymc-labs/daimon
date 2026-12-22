@@ -73,12 +73,16 @@ from daimon.core.turn.state import ToolUseBlock, TurnState
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
-    from anthropic.types.beta import BetaManagedAgentsSession
-    from daimon.core.config import Settings
+    from anthropic.types.beta import (
+        BetaManagedAgentsMCPServerURLDefinition,
+        BetaManagedAgentsSession,
+    )
+    from daimon.core.config import DoorServer, Settings
     from daimon.core.door_execution import ExecutionPin
+    from daimon.core.door_registration import DoorRegistration
     from daimon.core.door_selection import DoorChoice
     from daimon.core.place_decision import Restriction
-    from daimon.core.session_snapshot import DeclaredReceiver, DoorMount, SessionSnapshot
+    from daimon.core.session_snapshot import DeclaredReceiver, DoorMount, MaTool, SessionSnapshot
     from daimon.core.stores.domain import ReadStamp, TurnOriginRow
     from daimon_door import ToolKind
     from mux.state.lease import Lease
@@ -436,6 +440,42 @@ def _unseen_refusal(call: ToolCall) -> ToolConfirmationResult:
 
 
 _DOOR_ACCESS = ToolConfirmationResult(allow=False, deny_message="You can't use this tool here.")
+
+
+def installed_read_pause(
+    call: ToolCall,
+    slot: DeclaredReceiver,
+    registration: DoorRegistration,
+    declaration: DoorServer | None,
+    *,
+    servers: Sequence[BetaManagedAgentsMCPServerURLDefinition],
+    tools: Sequence[MaTool],
+    policy: ToolSafetyPolicy,
+) -> ToolConfirmationResult:
+    """Filter the provider pause for a bound receiver. The relay authorizes the read."""
+    from daimon.core.door_selection import installed_door_choice, operator_permits_door_read
+
+    if (
+        declaration is None
+        or call.server_name != slot.name
+        or registration.name != slot.name
+        or registration.digest != slot.digest
+        or registration.local_url != slot.local_url
+        or slot.channel_scoped is not False
+    ):
+        return _DOOR_ACCESS
+    choice = installed_door_choice(
+        registration, declaration, servers=servers, tools=tools, tool_name=call.tool_name
+    )
+    if (
+        choice is None
+        or call.tool_name not in choice.reads
+        or not operator_permits_door_read(
+            policy, server=slot.name, tool=call.tool_name, arguments=call.input
+        )
+    ):
+        return _DOOR_ACCESS
+    return ToolConfirmationResult(allow=True)
 
 
 def door_pause(
