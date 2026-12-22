@@ -36,9 +36,13 @@ def artifact_viewing_router(runtime: WebRuntime) -> APIRouter:
         prefix="/api/artifacts/{artifact_id}", dependencies=[Depends(artifacts_here)]
     )
 
-    async def load(db: AsyncSession, caller: WebCaller, artifact_id: uuid.UUID) -> ArtifactRow:
-        artifact = await artifact_store.get(db, artifact_id)
-        if artifact is None or artifact.tenant_id != caller.person.tenant_id:
+    async def load(
+        db: AsyncSession, caller: WebCaller, artifact_id: uuid.UUID, *, for_update: bool = False
+    ) -> ArtifactRow:
+        artifact = await artifact_store.get(
+            db, artifact_id, tenant_id=caller.person.tenant_id, for_update=for_update
+        )
+        if artifact is None:
             raise HTTPException(status_code=404, detail=_NOT_FOUND)
         return artifact
 
@@ -97,7 +101,7 @@ def artifact_viewing_router(runtime: WebRuntime) -> APIRouter:
         except ArtifactError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         async with runtime.pages_db.begin() as db:
-            artifact = await load(db, caller, artifact_id)
+            artifact = await load(db, caller, artifact_id, for_update=True)
             if not await manages(db, caller, artifact):
                 raise HTTPException(status_code=403, detail="Only those who manage a page set it.")
             if artifact.data != "off" or artifact.ask:

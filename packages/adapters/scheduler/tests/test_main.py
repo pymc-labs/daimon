@@ -3374,6 +3374,7 @@ async def _fire_with_fake_turn(
     final: str = "Weekly summary: all green.",
     reports_problem: bool = False,
     agent_post_tool: str = "send_message",
+    turn_refusal: Exception | None = None,
 ) -> tuple[RoutineRow, dict[str, object]]:
     from daimon.core.stores.direct_messages import set_dm_enabled
     from daimon.core.turn.state import ToolUseBlock, TurnState
@@ -3410,6 +3411,8 @@ async def _fire_with_fake_turn(
 
     async def fake_run_turn(**kwargs: object) -> object:
         seen.update(kwargs)
+        if turn_refusal is not None:
+            raise turn_refusal
         blocks: list[ToolUseBlock] = []
         if agent_posts_to is not None:
             blocks.append(
@@ -3482,6 +3485,30 @@ async def _fire_with_fake_turn(
         after = await get_routine(s, row.id, tenant_id=tenant.id)
     assert after is not None
     return after, seen
+
+
+async def test_claude_channel_routine_records_membership_refusal_without_alerting(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from daimon.core.turn.errors import AdmissionDenied
+    from structlog.testing import capture_logs
+
+    rest = _SentDms()
+    with capture_logs() as logs:
+        after, seen = await _fire_with_fake_turn(
+            db_session,
+            db_session_factory,
+            monkeypatch,
+            destination=("channel", "234"),
+            agent_posts_to=None,
+            send_dm=rest,
+            turn_refusal=AdmissionDenied(reason="membership_unavailable"),
+        )
+    assert seen and after.last_error is not None and "Try again in a minute." in after.last_error
+    assert after.enabled and after.delivery_status is None and not rest.sent
+    assert not any(log["event"] == "routine.fire_failed" for log in logs)
 
 
 async def test_fire_without_destination_is_unchanged(
@@ -4963,7 +4990,7 @@ async def _role_gated_fire(
     fetch: Callable[..., Awaitable[object]] | None,
     *,
     send_dm: _SentDms | None = None,
-    gated_name: str = "daimon",
+    gated_name: str | None = "daimon",
     ran_agent_name: str = "daimon",
     fires: int = 1,
 ) -> tuple[RoutineRow, dict[str, object]]:
@@ -4976,7 +5003,11 @@ async def _role_gated_fire(
         monkeypatch,
         destination=None,
         agent_posts_to=None,
-        policy=TenantAccessPolicy(agent_rules={gated_name: AgentRule(invoker_role_ids=("123",))}),
+        policy=(
+            TenantAccessPolicy(agent_rules={gated_name: AgentRule(invoker_role_ids=("123",))})
+            if gated_name is not None
+            else TenantAccessPolicy(invoker_role_ids=("123",))
+        ),
         membership_resolver=CachedMembershipResolver(fetch) if fetch is not None else None,  # type: ignore[arg-type]
         send_dm=send_dm,
         ran_agent_name=ran_agent_name,
@@ -5214,15 +5245,19 @@ async def test_routine_refuses_a_non_member_without_pausing(
     assert not rest.sent
 
 
-async def test_routine_role_gated_agent_retries_when_membership_is_unreadable(
+@pytest.mark.parametrize("gated_name", ["daimon", None], ids=["agent-role", "workspace-role"])
+async def test_routine_role_gate_retries_when_membership_is_unreadable(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
+    gated_name: str | None,
 ) -> None:
     async def fetch(*_args: object) -> object:
         raise RuntimeError("discord down")
 
-    after, seen = await _role_gated_fire(db_session, db_session_factory, monkeypatch, fetch)
+    after, seen = await _role_gated_fire(
+        db_session, db_session_factory, monkeypatch, fetch, gated_name=gated_name
+    )
     assert not seen
     assert after.last_error == "membership_unavailable"
 

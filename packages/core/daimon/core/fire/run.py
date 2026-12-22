@@ -41,7 +41,7 @@ from daimon.core.fire.admit import (
     ran_agent_refusal,
 )
 from daimon.core.fire.failure import record_fire_error, report_failure
-from daimon.core.fire.store import FireGuardStore, FireResult, FireStatus, FireStore
+from daimon.core.fire.store import Fence, FireGuardStore, FireResult, FireStatus, FireStore
 from daimon.core.fire.subject import Subject
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.headless_runner import run_turn
@@ -508,13 +508,7 @@ async def _fire_dm(
             tenant_id=str(subject.tenant_id),
             reason=error.reason,
         )
-        async with sm() as s, s.begin():
-            await store.refuse(
-                s,
-                error.reason,
-                error=refusal_text(error) if isinstance(error, AdmissionDenied) else None,
-                fence="destination",
-            )
+        await _refuse_turn(sm, store, error, fence="destination")
         return
     run_text = split_run_text(reply.text)
     payload = (
@@ -555,6 +549,23 @@ async def _record_refusal(
             )
     if lapsed_on is not None:
         await _tell_lapsed_owner(deps, subject, store, lapsed_on)
+
+
+async def _refuse_turn(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    store: FireStore,
+    error: AdmissionDenied | DirectMessageAccessRevoked,
+    *,
+    fence: Fence = "claim",
+) -> None:
+    async with sessionmaker.begin() as session:
+        await store.refuse(
+            session,
+            error.reason,
+            error=refusal_text(error) if isinstance(error, AdmissionDenied) else None,
+            tell=error.reason != "membership_unavailable",
+            fence=fence,
+        )
 
 
 async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
@@ -731,47 +742,51 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
     # Passed only when held, so an ordinary fire's call stays what it was.
     held_fire: dict[str, Any] = {} if fire_hold is None else {"hold": fire_hold}
 
-    result = await deps.run_turn(
-        anthropic=client,
-        agent_id=resolved_agent_id,
-        environment_id=resolved_env_id,
-        trigger_message=trigger_message,
-        on_state=final_state.append,
-        on_session=output_sessions.append,
-        mcp_settings=settings.mcp,
-        repo_memory=get_repo_memory_settings(settings),
-        account_id=account_id,
-        usage_record_factory=usage_record_factory,
-        tenant_id=subject.tenant_id,
-        agent_uuid=agent_uuid,
-        session_factory=sm,
-        fernet=fernet,
-        github_fallback_pat=github_fallback_pat,
-        github_app_id=github_app_id,
-        github_app_private_key=github_app_private_key,
-        agent_github_app=settings.github_app,
-        github_mcp_router=settings.github.mcp_router,
-        tool_safety=settings.tool_safety,
-        budget_channel_id=subject.channel_id,
-        # Stamped like a turn in the destination, so an isolated or sealed
-        # channel's routine transcript reads only from inside it.
-        origin_place=verdict.origin_place,
-        # Built-in sandbox tools only under an admin's opt-in for the routine or
-        # its agent, and only while the run matches what that opt-in pinned.
-        sandbox=await store.sandbox(settings, platform=platform),
-        # The owner's personal memory, read-only, only for a routine whose
-        # result goes to nobody else; decided again from the facts each fire.
-        personal_memory=mounts_personal_memory(subject),
-        feature_settings=settings,
-        platform=platform,
-        runs_as_user=subject.created_by_user_id,
-        membership_resolver=deps.membership_resolver,
-        routine_id=subject.id,
-        # Where this run posts, fixed now: a later edit moves no claim its relay calls
-        # sign (`daimon.core.mcp_identity.routine_destination_key`).
-        routine_destination=routine_destination_key(subject),
-        **held_fire,
-    )
+    try:
+        result = await deps.run_turn(
+            anthropic=client,
+            agent_id=resolved_agent_id,
+            environment_id=resolved_env_id,
+            trigger_message=trigger_message,
+            on_state=final_state.append,
+            on_session=output_sessions.append,
+            mcp_settings=settings.mcp,
+            repo_memory=get_repo_memory_settings(settings),
+            account_id=account_id,
+            usage_record_factory=usage_record_factory,
+            tenant_id=subject.tenant_id,
+            agent_uuid=agent_uuid,
+            session_factory=sm,
+            fernet=fernet,
+            github_fallback_pat=github_fallback_pat,
+            github_app_id=github_app_id,
+            github_app_private_key=github_app_private_key,
+            agent_github_app=settings.github_app,
+            github_mcp_router=settings.github.mcp_router,
+            tool_safety=settings.tool_safety,
+            budget_channel_id=subject.channel_id,
+            # Stamped like a turn in the destination, so an isolated or sealed
+            # channel's routine transcript reads only from inside it.
+            origin_place=verdict.origin_place,
+            # Built-in sandbox tools only under an admin's opt-in for the routine or
+            # its agent, and only while the run matches what that opt-in pinned.
+            sandbox=await store.sandbox(settings, platform=platform),
+            # The owner's personal memory, read-only, only for a routine whose
+            # result goes to nobody else; decided again from the facts each fire.
+            personal_memory=mounts_personal_memory(subject),
+            feature_settings=settings,
+            platform=platform,
+            runs_as_user=subject.created_by_user_id,
+            membership_resolver=deps.membership_resolver,
+            routine_id=subject.id,
+            # Where this run posts, fixed now: a later edit moves no claim its relay calls
+            # sign (`daimon.core.mcp_identity.routine_destination_key`).
+            routine_destination=routine_destination_key(subject),
+            **held_fire,
+        )
+    except AdmissionDenied as error:
+        await _refuse_turn(sm, store, error)
+        return
 
     await _record_run(
         sm,
@@ -911,8 +926,7 @@ async def _fire_native(
             tenant_id=str(subject.tenant_id),
             reason=error.reason,
         )
-        async with sm() as s, s.begin():
-            await store.refuse(s, error.reason, error=refusal_text(error))
+        await _refuse_turn(sm, store, error)
         return
     ran = admission.agent
     if checks_ran_agent(admitted) and (
@@ -952,9 +966,7 @@ async def _fire_native(
             prompt=prompt,
         )
     except AdmissionDenied as error:
-        # An unattended rule refused the turn before its first message.
-        async with sm() as s, s.begin():
-            await store.refuse(s, error.reason, error=refusal_text(error))
+        await _refuse_turn(sm, store, error)
         return
 
     async def files(text: str) -> str:

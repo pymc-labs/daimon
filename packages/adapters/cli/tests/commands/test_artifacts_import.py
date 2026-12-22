@@ -258,3 +258,11 @@ async def test_a_lock_takes_the_bundles_iso_time_and_a_writer_a_reader_owns(oper
         page = await artifact_pages.get_by_slug(db, tenant_id=tenant, slug="feed")
     assert page is not None and page.lock is not None, page
     assert page.lock.until == soon, "the bundle's own form, microseconds and all"
+
+    unlocked = await asyncio.to_thread(
+        CliRunner().invoke, app, ["artifacts", "unlock", "feed", "--tenant", str(tenant)]
+    )
+    assert unlocked.exit_code == 0, unlocked.output
+    async with operator.factory() as db:
+        page = await artifact_pages.get_by_slug(db, tenant_id=tenant, slug="feed")
+    assert page is not None and page.lock is None and page.expires_at == soon

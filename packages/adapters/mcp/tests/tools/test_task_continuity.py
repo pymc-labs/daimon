@@ -17,10 +17,12 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools.task_continuity import (
     _hand_off_task_impl,  # pyright: ignore[reportPrivateUsage]
+    _refusal_text,  # pyright: ignore[reportPrivateUsage]
     _start_fresh_task_impl,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
+from daimon.core.continuity.handoff import HandoffRefused
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_MANAGED,
     MA_METADATA_KEY_NAME,
@@ -363,6 +365,13 @@ async def test_handoff_confirmation_omits_the_raw_channel_id(
 
     assert result.confirmation.startswith("research-bot is taking over from your next message.")
     assert parent not in result.confirmation, "the raw channel id stays out of person-facing copy"
+
+
+def test_handoff_membership_refusal_tells_the_agent_the_caller_can_retry() -> None:
+    refusal = HandoffRefused(reason="membership_unavailable", destination_name="research-bot")
+    text = _refusal_text(refusal, channel="this channel", admin="an admin")
+    assert "Try again in a minute." in text
+    assert "Do not retry" not in text
 
 
 async def test_handoff_unreachable_refusal_renders_the_channel_as_a_mention(

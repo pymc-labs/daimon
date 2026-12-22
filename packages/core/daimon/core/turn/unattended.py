@@ -52,7 +52,7 @@ from daimon.core.mcp_tool_annotations import (
     session_relay_token,
     tenant_relay_catalogues,
 )
-from daimon.core.membership_subject import resolve_subject
+from daimon.core.membership_subject import membership_refusal, resolve_subject
 from daimon.core.mux_backend import resource_scope
 from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.tool_safety import (
@@ -276,6 +276,9 @@ def owner_principal_check(
                 user_id=owner_user_id,
                 require_fresh=True,
             )
+            refusal = membership_refusal(subject)
+            if refusal == "membership_unavailable":
+                raise AdmissionDenied(reason=refusal)
             held = (now, subject)
         ok = holds_agent_roles(policy, agent.names, held[1])
         if not ok:

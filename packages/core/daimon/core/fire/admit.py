@@ -13,14 +13,14 @@ from dataclasses import dataclass
 
 import httpx
 import structlog
-from daimon.core.access_policy import TenantAccessPolicy, agent_invoker_roles
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Action, AgentRef, Place, Surface, authorize, build_subject
 from daimon.core.authz import Subject as Invoker
 from daimon.core.bot_access import BOT_ACCESS_UNAVAILABLE, bot_access_blocked, bot_access_wait_on
 from daimon.core.config import Settings
 from daimon.core.fire.subject import Subject
 from daimon.core.membership import MembershipResolver
-from daimon.core.membership_subject import resolve_subject
+from daimon.core.membership_subject import membership_refusal, resolve_subject
 from daimon.core.outside_access import KEEP_GITHUB, GithubAccess
 from daimon.core.permissions import any_agent_rules, any_own_readers
 from daimon.core.routine_delivery import (
@@ -261,16 +261,8 @@ async def admit_place(facts: Subject, reads: AdmitReads) -> Verdict:
         error: str | None = (
             None
             if allowed and (not membership_required or invoker.verified_membership is True)
-            else "invoker_not_allowed"
+            else membership_refusal(invoker, principal_platform=platform)
         )
-        if (
-            error is not None
-            and membership_required
-            and invoker.verified_membership is None
-            and agent_invoker_roles(policy, (facts.agent_name,))
-        ):
-            # The platform could not say: retry next fire, tell nobody.
-            error = "membership_unavailable"
         if facts.destination_kind == "dm" and keeps_routine_inside(policy, facts):
             error = RESTRICTED_SOURCE_ERROR
         # A pinned agent runs only straight into one of its pinned channels. Isolation

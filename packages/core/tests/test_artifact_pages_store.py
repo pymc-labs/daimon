@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -15,6 +16,7 @@ from daimon.core.artifact_pages.keys import page_event_key
 from daimon.core.artifact_pages.model import ArtifactError
 from daimon.core.config import ArtifactPagesSettings
 from daimon.core.continuity.page_events import sign_page_event
+from daimon.core.purge import purge_account
 from daimon.core.stores import artifact_pages as store
 from daimon.core.stores import watches, web_people
 from daimon.core.stores.domain import (
@@ -26,8 +28,8 @@ from daimon.core.stores.domain import (
     TenantRow,
 )
 from daimon.testing.factories import make_account, make_tenant, make_web_person
-from sqlalchemy import func, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import func, select, text, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .artifact_support import page_watch, watch_owner
 
@@ -347,7 +349,8 @@ async def test_a_locked_page_only_shrinks_and_tools_lose_it(
         db_session, locked, PageChange(people=()), role="owner", account_id=owner.id, now=NOW
     )
     assert shrunk.people == () and shrunk.lock == lock, "removing people is allowed"
-    await store.scrub_account(db_session, account_id=guest.id)
+    locked_ids = await store.lock_account_pages(db_session, account_id=guest.id)
+    await store.erase_account_pages(db_session, account_id=guest.id, locked_ids=locked_ids)
     db_session.expire_all()
     kept = await store.get(db_session, page.id)
     assert kept is not None and kept.lock is not None, kept
@@ -422,8 +425,10 @@ async def test_erasure_deletes_owned_pages_and_scrubs_the_rest(
     )  # fmt: skip
     assert await store.count_owned(db_session, account_id=gone.id) == 1
     assert await store.count_mentions(db_session, account_id=gone.id) == 4
-    assert await store.delete_owned(db_session, account_id=gone.id) == 1
-    assert await store.scrub_account(db_session, account_id=gone.id) == 4
+    locked_ids = await store.lock_account_pages(db_session, account_id=gone.id)
+    assert await store.erase_account_pages(
+        db_session, account_id=gone.id, locked_ids=locked_ids
+    ) == (1, 4)
     assert await store.get(db_session, theirs.id) is None
     db_session.expire_all()
     kept = await store.get(db_session, page.id)
@@ -479,6 +484,93 @@ async def test_expired_pages_go_after_the_grace_period(
     later = expiry + store.PURGE_AFTER + timedelta(seconds=1)
     assert await store.purge_expired(db_session, now=later) == 1
     assert await store.get(db_session, page.id) is None
+
+
+async def test_account_erasure_locks_shared_and_owned_pages_in_id_order(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    tenant: TenantRow,
+) -> None:
+    owner, gone = [await make_account(db_session, tenant=tenant) for _ in range(2)]
+    pages = [
+        await _publish(
+            db_session, tenant.id, owner.id, slug=slug, change=PageChange(editors=(gone.id,))
+        )
+        for slug in ("first", "second")
+    ]
+    shared, owned = sorted(pages, key=lambda page: page.id)
+    await store.transfer(db_session, owned, to_account_id=gone.id, role="owner", now=NOW)
+    await db_session.commit()
+
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks, db_session.begin():
+        assert await store.get(db_session, shared.id, for_update=True) is not None
+        erasure = tasks.create_task(
+            purge_account(
+                sm=committing_sessionmaker,
+                account_id=gone.id,
+                doors=(),
+                confirmation=None,
+            )
+        )
+        while not erasure.done() and not await db_session.scalar(
+            text(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted "
+                "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+            )
+        ):
+            pass
+        assert not erasure.done(), "erasure must wait for the lower page ID"
+        assert (
+            await db_session.scalar(
+                select(Artifact.id).where(Artifact.id == owned.id).with_for_update(nowait=True)
+            )
+            == owned.id
+        ), "erasure must leave the higher page ID free while it waits"
+
+    assert erasure.result().db.artifacts == erasure.result().db.artifact_mentions == 1
+    assert await store.get(db_session, owned.id) is None
+    kept = await store.get(db_session, shared.id)
+    assert kept is not None and gone.id not in kept.editors
+
+
+async def test_page_renewed_while_expiry_purge_waits_survives(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    tenant: TenantRow,
+) -> None:
+    owner = await make_account(db_session, tenant=tenant)
+    page = await _publish(db_session, tenant.id, owner.id, change=_PUBLIC)
+    await db_session.commit()
+    assert page.expires_at is not None
+    now = page.expires_at + store.PURGE_AFTER + timedelta(days=1)
+    renewed_until = now + timedelta(days=7)
+
+    async def purge() -> int:
+        async with committing_sessionmaker.begin() as db:
+            return await store.purge_expired(db, now=now)
+
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks, db_session.begin():
+        await store.update_settings(
+            db_session,
+            page,
+            PageChange(expires_at=renewed_until),
+            account_id=owner.id,
+            role="owner",
+            now=now,
+        )
+        sweep = tasks.create_task(purge())
+        while not sweep.done() and not await db_session.scalar(
+            text(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted "
+                "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+            )
+        ):
+            pass
+        assert not sweep.done(), "the purge must wait for the renewal to commit"
+
+    assert sweep.result() == 0
+    saved = await store.get(db_session, page.id)
+    assert saved is not None and saved.expires_at == renewed_until
 
 
 async def _put(

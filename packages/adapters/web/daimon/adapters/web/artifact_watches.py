@@ -35,12 +35,13 @@ def artifact_watches_router(runtime: WebRuntime) -> APIRouter:
     ) -> tuple[WatchRow, bool]:
         """The page's watch and whether the caller owns it; a refusal unless they own it
         or manage the page, with the page still theirs to see."""
-        artifact = await artifact_store.get(db, artifact_id)
+        artifact = await artifact_store.get(
+            db, artifact_id, tenant_id=caller.person.tenant_id, for_update=True
+        )
         watch = await watches_store.get_watch(db, watch_id)
         if (
             artifact is None
             or watch is None
-            or artifact.tenant_id != caller.person.tenant_id
             or watch.page_id != artifact.id
             or not await page_on(runtime, db, artifact)
         ):

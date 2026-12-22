@@ -83,6 +83,7 @@ __all__ = [
     "list_due_wake_threads",
     "poll_wakes_once",
     "release_wake",
+    "retry_admission_denial",
     "run_wake_poller",
     "settle_wake",
     "skip_thread_wakes",
@@ -101,9 +102,8 @@ WAKE_RUN_LEASE: Final[timedelta] = timedelta(minutes=5)
 #: How often a running turn renews its lease; a few missed renewals still hold it.
 WAKE_RENEW_INTERVAL: Final[timedelta] = timedelta(minutes=1)
 
-#: Claims per row before it settles `attempts_exhausted`. Only claims that were
-#: lost to a crash count (a release refunds its claim), so a row that keeps
-#: killing its process stops eventually while a busy thread can wait forever.
+#: Claims per row. Crashes and bounded retries spend a claim. A busy thread
+#: or provider refunds its claim so the wake can keep waiting.
 WAKE_MAX_ATTEMPTS: Final[int] = 5
 
 #: How far a released wake is pushed back — long enough for the turn that
@@ -405,14 +405,29 @@ async def release_wake(
 
 
 def is_transient_denial(denied: AdmissionDenied) -> bool:
-    """True when a refusal clears by itself: the provider key is busy or cooling.
-
-    Such a wake is offered again like a busy thread, not settled as skipped.
-    """
-    return denied.reason == "backend_unsupported" and denied.cause in (
-        "provider_busy",
-        "provider_cooling",
+    """Whether a retry can clear this refusal."""
+    return denied.reason == "membership_unavailable" or (
+        denied.reason == "backend_unsupported"
+        and denied.cause in ("provider_busy", "provider_cooling")
     )
+
+
+async def retry_admission_denial(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    claim: WakeClaim,
+    row: TaskContinuationRow,
+    denied: AdmissionDenied,
+    *,
+    now: Callable[[], datetime],
+) -> bool:
+    """Release a retryable refusal, or let the caller settle an exhausted wake."""
+    if denied.send_attempted or not is_transient_denial(denied):
+        return False
+    refund = denied.reason != "membership_unavailable"
+    if not refund and claim.attempts >= WAKE_MAX_ATTEMPTS:
+        return False
+    await release_wake(sessionmaker, claim, retry_at=busy_retry_at(row, now=now()), refund=refund)
+    return True
 
 
 def busy_retry_at(

@@ -147,8 +147,8 @@ from daimon.core.memory_resource import (
 )
 from daimon.core.provider_purge import ProviderSessionDeleter, delete_provider_sessions
 from daimon.core.stores import accounts as accounts_store
+from daimon.core.stores import artifact_pages, erasure_capture, erasure_work
 from daimon.core.stores import dm_access as dm_access_store
-from daimon.core.stores import erasure_capture, erasure_work
 from daimon.core.stores import github_issued_tokens as github_issued_tokens_store
 from daimon.core.stores import github_links as github_links_store
 from daimon.core.stores import github_router_sessions as github_router_sessions_store
@@ -549,6 +549,8 @@ async def _purge_account_transaction(
     )
     locked = (*locked_platform, *locked_cli)
 
+    # Page deletion and event delivery both take page locks before watch locks.
+    locked_pages = await artifact_pages.lock_account_pages(session, account_id=account_id)
     # Audit erasure takes account U. A newly joined principal needs its earlier mux fence.
     watches_count = await watches_store.delete_for_account(session, account_id=account_id)
     await security_audit_store.erase_account_for_privacy(session, account_id=account_id)
@@ -657,7 +659,15 @@ async def _purge_account_transaction(
     )
     # What the principal passes left: account-keyed rows in every discovered tenant,
     # plus rows keyed by the platform users this pass erased.
+    if await artifact_pages.account_pages_changed(
+        session, account_id=account_id, locked_ids=locked_pages
+    ):
+        raise ErasureMembershipChanged
+    deleted_pages, scrubbed_mentions = await artifact_pages.erase_account_pages(
+        session, account_id=account_id, locked_ids=locked_pages
+    )
     counts = {e.key: await e.account(session, subject) for e in ERASABLE if e.account}
+    counts.update(artifacts=deleted_pages, artifact_mentions=scrubbed_mentions)
     # An admin's account id stays in the DM settings they set; the settings are the workspace's.
     await dm_access_store.clear_setter(session, setter=str(account_id))
     await github_issued_tokens_store.erase_requester_identity(session, account_id=account_id)

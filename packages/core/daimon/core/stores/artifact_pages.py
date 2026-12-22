@@ -135,16 +135,15 @@ def _row(session: AsyncSession, orm: Artifact) -> ArtifactRow:
     )
 
 
+def _for_update(query: Select[tuple[Artifact]]) -> Select[tuple[Artifact]]:
+    return query.with_for_update().execution_options(populate_existing=True)
+
+
 async def _locked(session: AsyncSession, artifact_id: uuid.UUID) -> Artifact:
-    orm = await session.scalar(select(Artifact).where(Artifact.id == artifact_id).with_for_update())
+    orm = await session.scalar(_for_update(select(Artifact).where(Artifact.id == artifact_id)))
     if orm is None:
         raise ArtifactError("not_found", "No such artifact.")
     return orm
-
-
-async def lock(session: AsyncSession, artifact: ArtifactRow) -> None:
-    """Hold the page's row until the transaction ends, so a cap counted under it holds."""
-    await _locked(session, artifact.id)
 
 
 async def _require_members(
@@ -318,9 +317,7 @@ async def publish(
     check_slug(slug)
     title = check_title(title)
     orm = await session.scalar(
-        select(Artifact)
-        .where(Artifact.tenant_id == tenant_id, Artifact.slug == slug)
-        .with_for_update()
+        _for_update(select(Artifact).where(Artifact.tenant_id == tenant_id, Artifact.slug == slug))
     )
     if orm is None:
         settings = access.apply_change(PageSettings(), change, owner_account_id=account_id)
@@ -387,24 +384,38 @@ async def publish(
     return _row(session, orm)
 
 
-async def get(session: AsyncSession, artifact_id: uuid.UUID) -> ArtifactRow | None:
-    orm = await session.get(Artifact, artifact_id)
+async def _get_page(
+    session: AsyncSession, query: Select[tuple[Artifact]], *, for_update: bool
+) -> ArtifactRow | None:
+    orm = await session.scalar(_for_update(query) if for_update else query)
     return None if orm is None else _row(session, orm)
 
 
-async def get_by_public_id(session: AsyncSession, public_id: str) -> ArtifactRow | None:
-    orm = await session.scalar(select(Artifact).where(Artifact.public_id == public_id))
-    return None if orm is None else _row(session, orm)
+async def get(
+    session: AsyncSession,
+    artifact_id: uuid.UUID,
+    *,
+    tenant_id: uuid.UUID | None = None,
+    for_update: bool = False,
+) -> ArtifactRow | None:
+    query = select(Artifact).where(Artifact.id == artifact_id)
+    if tenant_id is not None:
+        query = query.where(Artifact.tenant_id == tenant_id)
+    return await _get_page(session, query, for_update=for_update)
+
+
+async def get_by_public_id(
+    session: AsyncSession, public_id: str, *, for_update: bool = False
+) -> ArtifactRow | None:
+    query = select(Artifact).where(Artifact.public_id == public_id)
+    return await _get_page(session, query, for_update=for_update)
 
 
 async def get_by_slug(
     session: AsyncSession, *, tenant_id: uuid.UUID, slug: str, for_update: bool = False
 ) -> ArtifactRow | None:
     query = select(Artifact).where(Artifact.tenant_id == tenant_id, Artifact.slug == slug)
-    if for_update:
-        query = query.with_for_update().execution_options(populate_existing=True)
-    orm = await session.scalar(query)
-    return None if orm is None else _row(session, orm)
+    return await _get_page(session, query, for_update=for_update)
 
 
 async def find_imported(session: AsyncSession, *, address: str) -> tuple[str, str] | None:
@@ -548,13 +559,17 @@ async def set_lock(
     return _row(session, orm)
 
 
-async def _delete_rows(session: AsyncSession, ids: list[uuid.UUID], *, now: datetime) -> int:
-    """Lock pages in ID order, then delete their watches and queued turns."""
-    rows = list(
-        await session.scalars(
-            select(Artifact).where(Artifact.id.in_(ids)).order_by(Artifact.id).with_for_update()
-        )
+async def _locked_pages(session: AsyncSession, where: ColumnElement[bool]) -> list[Artifact]:
+    # Match the order of every operation that takes more than one page lock.
+    return list(
+        await session.scalars(_for_update(select(Artifact).where(where).order_by(Artifact.id)))
     )
+
+
+async def _delete_rows(session: AsyncSession, rows: list[Artifact], *, now: datetime) -> int:
+    """Delete already locked pages and their watches' queued turns."""
+    if not rows:
+        return 0
     for orm in rows:
         for watch in await watches.page_watches(session, tenant_id=orm.tenant_id, page_id=orm.id):
             await watches.delete_watch(session, watch.id, now=now)
@@ -567,7 +582,8 @@ async def delete_artifact(
 ) -> None:
     if not access.can_delete(role):
         raise ArtifactError("forbidden", access.ASK_OWNER)
-    await _delete_rows(session, [artifact.id], now=now)
+    rows = await _locked_pages(session, Artifact.id == artifact.id)
+    await _delete_rows(session, rows, now=now)
 
 
 def _versions(artifact_id: uuid.UUID) -> Select[tuple[ArtifactVersion]]:
@@ -660,10 +676,8 @@ async def published_in(
 
 async def purge_expired(session: AsyncSession, *, now: datetime) -> int:
     """Delete pages expired more than `PURGE_AFTER` ago, with their watches' queued turns."""
-    ids = list(
-        await session.scalars(select(Artifact.id).where(Artifact.expires_at < now - PURGE_AFTER))
-    )
-    return await _delete_rows(session, ids, now=now)
+    rows = await _locked_pages(session, Artifact.expires_at < now - PURGE_AFTER)
+    return await _delete_rows(session, rows, now=now)
 
 
 async def ask_stats(session: AsyncSession, artifact_id: uuid.UUID, *, now: datetime) -> AskStats:
@@ -1044,14 +1058,6 @@ async def count_owned(session: AsyncSession, *, account_id: uuid.UUID) -> int:
     )
 
 
-async def delete_owned(session: AsyncSession, *, account_id: uuid.UUID) -> int:
-    """Erasure: the account's pages go, with their watches' queued turns."""
-    ids = list(
-        await session.scalars(select(Artifact.id).where(Artifact.owner_account_id == account_id))
-    )
-    return await _delete_rows(session, ids, now=datetime.now(UTC))
-
-
 def _note_of(account_id: uuid.UUID) -> ColumnElement[bool]:
     return (ArtifactDocument.collection == documents.NOTES_COLLECTION) & (
         ArtifactDocument.doc_id == str(account_id)
@@ -1074,20 +1080,66 @@ async def count_mentions(session: AsyncSession, *, account_id: uuid.UUID) -> int
     return pages + docs
 
 
-async def scrub_account(session: AsyncSession, *, account_id: uuid.UUID) -> int:
-    """Erasure: the account leaves other people's pages (people, editors, lock readers), its
-    notes go, and its name and email leave the documents and events it wrote, which stay with
-    the page."""
-    notes = await session.execute(delete(ArtifactDocument).where(_note_of(account_id)))
-    for orm in await session.scalars(select(Artifact).where(Artifact.lock.is_not(None))):
+def _lock_lists(account_id: uuid.UUID) -> ColumnElement[bool]:
+    return Artifact.lock.contains({"readers": [{"account_id": str(account_id)}]})
+
+
+def _account_pages(account_id: uuid.UUID) -> ColumnElement[bool]:
+    listed, wrote = _mentions(account_id)
+    return or_(
+        Artifact.owner_account_id == account_id,
+        listed,
+        _lock_lists(account_id),
+        Artifact.id.in_(select(ArtifactDocument.artifact_id).where(wrote)),
+        Artifact.id.in_(
+            select(ArtifactVersion.artifact_id).where(
+                ArtifactVersion.published_by_account_id == account_id
+            )
+        ),
+    )
+
+
+async def lock_account_pages(session: AsyncSession, *, account_id: uuid.UUID) -> list[uuid.UUID]:
+    """Lock owned and shared pages together before erasure starts removing watches."""
+    return [page.id for page in await _locked_pages(session, _account_pages(account_id))]
+
+
+async def account_pages_changed(
+    session: AsyncSession, *, account_id: uuid.UUID, locked_ids: list[uuid.UUID]
+) -> bool:
+    """A newly affected page needs another pass so it can be locked in order."""
+    new_pages = select(Artifact.id).where(
+        _account_pages(account_id), Artifact.id.not_in(locked_ids)
+    )
+    return bool(await session.scalar(select(new_pages.exists())))
+
+
+async def erase_account_pages(
+    session: AsyncSession, *, account_id: uuid.UUID, locked_ids: list[uuid.UUID]
+) -> tuple[int, int]:
+    """Delete owned pages and scrub the account from the other pages already locked."""
+    if not locked_ids:
+        return 0, 0
+    owned = list(
+        await session.scalars(
+            select(Artifact)
+            .where(Artifact.id.in_(locked_ids), Artifact.owner_account_id == account_id)
+            .order_by(Artifact.id)
+        )
+    )
+    deleted = await _delete_rows(session, owned, now=datetime.now(UTC))
+
+    on_page = ArtifactDocument.artifact_id.in_(locked_ids)
+    notes = await session.execute(delete(ArtifactDocument).where(on_page, _note_of(account_id)))
+    on_artifact = Artifact.id.in_(locked_ids)
+    for orm in await session.scalars(select(Artifact).where(on_artifact, _lock_lists(account_id))):
         lock = PageLock.model_validate(orm.lock)
         kept = tuple(r for r in lock.readers if r.account_id != account_id)
-        if len(kept) < len(lock.readers):
-            orm.lock = lock.model_copy(update={"readers": kept}).model_dump(mode="json")
+        orm.lock = lock.model_copy(update={"readers": kept}).model_dump(mode="json")
     listed, wrote = _mentions(account_id)
     pages = await session.execute(
         update(Artifact)
-        .where(listed)
+        .where(on_artifact, listed)
         .values(
             people=func.array_remove(Artifact.people, account_id),
             editors=func.array_remove(Artifact.editors, account_id),
@@ -1096,7 +1148,7 @@ async def scrub_account(session: AsyncSession, *, account_id: uuid.UUID) -> int:
     theirs = ArtifactDocument.updated_by_account_id == account_id
     docs = await session.execute(
         update(ArtifactDocument)
-        .where(wrote)
+        .where(on_page, wrote)
         .values(
             updated_by=case((theirs, null()), else_=ArtifactDocument.updated_by),
             updated_by_account_id=case(
@@ -1115,7 +1167,7 @@ async def scrub_account(session: AsyncSession, *, account_id: uuid.UUID) -> int:
             ),
         )
     )
-    return _count(notes) + _count(pages) + _count(docs)
+    return deleted, _count(notes) + _count(pages) + _count(docs)
 
 
 async def woken_by_outside_page(

@@ -252,6 +252,27 @@ async def test_terminal_waits_for_missing_card_replacement_across_handover(
     assert card.get("view") is None
 
 
+async def test_recovery_keeps_an_unconfirmed_first_card_post_attempt() -> None:
+    send = AsyncMock(side_effect=TimeoutError)
+    edit = AsyncMock()
+    initial = DiscordTurnLifecycle(send=send, edit=edit, agent_name="test", model_id="m")
+    with pytest.raises(TimeoutError):
+        await initial.post_initial()
+    assert initial.first_post_attempted and initial.card_message_id is None
+
+    replacement = DiscordTurnLifecycle(
+        send=send,
+        edit=edit,
+        agent_name="test",
+        model_id="m",
+        adopt_message_ref=initial.release_message_ref(),
+        adopt_pending_progress=initial,
+    )
+    assert replacement.first_post_attempted and replacement.card_message_id is None
+    assert await replacement.discard_for_retry() is None
+    send.assert_awaited_once()
+
+
 @pytest.mark.parametrize("extra_render", [False, True])
 @pytest.mark.parametrize(
     "ending", ["answer", "long_answer", "stopped", "failure", "external", "recovered"]

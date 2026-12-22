@@ -9,14 +9,31 @@ way an operator would in between, and asks `reauthorize` -- the check
 from __future__ import annotations
 
 from pathlib import Path
-from uuid import UUID
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+from uuid import UUID, uuid4
 
+import httpx
 import pytest
+from daimon.core import membership_subject, native_admins
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.authz import Surface, build_agent_ref, build_subject, build_turn_place
+from daimon.core.channel_audience import ChannelAudience
+from daimon.core.discord_membership import DiscordRestMembershipResolver
+from daimon.core.scope import ResolvedConfig
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role
-from daimon.core.turn.admission import AdmissionDenied, reauthorize
-from daimon.testing.builders import admit_chat
+from daimon.core.turn import admission as turn_admission
+from daimon.core.turn import outcomes
+from daimon.core.turn.admission import Admission, AdmissionDenied, AdmissionGrant, reauthorize
+from daimon.core.turn.notices import (
+    RefusalNouns,
+    admission_refusal_lines,
+    render_termination_notice,
+)
+from daimon.core.turn.termination import termination_reason
+from daimon.testing.builders import admit_chat, plain_turn_deps
+from daimon.testing.ma_models import ma_agent, ma_environment
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .test_admission import (
@@ -289,6 +306,100 @@ async def test_role_removed_after_admission_refuses_reauthorization(
     resolver.invalidate(tenant.id, tenant.external_id, "member-1")
     with pytest.raises(AdmissionDenied, match="invoker_not_allowed"):
         await reauthorize(deps, admission)
+
+
+@pytest.mark.parametrize("checkpoint", ["admission", "reauthorization"])
+@pytest.mark.parametrize("lookup", ["timeout", "unverified_404", "unknown_member"])
+async def test_discord_membership_refusal_at_both_checks(
+    monkeypatch: pytest.MonkeyPatch,
+    checkpoint: str,
+    lookup: str,
+) -> None:
+    tenant = SimpleNamespace(id=uuid4(), external_id="789", platform="discord", archived_at=None)
+    user_id, channel_id, account_id = "456", "321", uuid4()
+    # Stub storage I/O and Discord transport. Both turn gates and the membership
+    # resolver run their actual decision code without credentials or a database.
+    monkeypatch.setattr(membership_subject, "get_tenant", AsyncMock(return_value=tenant))
+    monkeypatch.setattr(native_admins, "is_daimon_admin", AsyncMock(return_value=False))
+    monkeypatch.setattr(outcomes, "_write", AsyncMock())
+    monkeypatch.setattr(turn_admission, "audience_mode", AsyncMock(return_value="off"))
+    monkeypatch.setattr(turn_admission, "find_platform_principal", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        turn_admission,
+        "load_access_policy",
+        AsyncMock(return_value=TenantAccessPolicy(invoker_role_ids=("123",))),
+    )
+    monkeypatch.setattr(
+        turn_admission,
+        "channel_has_outsiders",
+        AsyncMock(return_value=ChannelAudience(False, False, False, "none")),
+    )
+    requested: list[str] = []
+
+    def discord(request: httpx.Request) -> httpx.Response:
+        requested.append(request.url.path)
+        if lookup == "timeout":
+            raise httpx.ReadTimeout("Discord did not answer", request=request)
+        code = 10007 if lookup == "unknown_member" else 10004
+        return httpx.Response(404, json={"code": code})
+
+    deps = plain_turn_deps(
+        MagicMock(),
+        MagicMock(return_value=AsyncMock()),
+        membership_resolver=DiscordRestMembershipResolver(
+            "test-token", transport=httpx.MockTransport(discord)
+        ),
+    )
+    with pytest.raises(AdmissionDenied) as refused:
+        if checkpoint == "admission":
+            await admit_chat(
+                deps,
+                tenant.id,
+                external_user_id=user_id,
+                channel_id=channel_id,
+                personless_account_id=account_id,
+                now=_NOW,
+            )
+        else:
+            place = build_turn_place(channel_id=channel_id, thread_id=None)
+            grant = AdmissionGrant(
+                tenant_id=tenant.id,
+                subject=build_subject(
+                    is_admin=False,
+                    platform_user_id=user_id,
+                    role_ids=("123",),
+                    verified_membership=True,
+                ),
+                surface=Surface.CHANNEL,
+                turn_place=place,
+                agent=build_agent_ref("daimon", {}),
+                run_place=place,
+                channel_id=channel_id,
+                thread_id=None,
+                is_dm=False,
+                platform="discord",
+            )
+            await reauthorize(
+                deps,
+                Admission(
+                    account_id=account_id,
+                    agent=ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id),
+                    environment=ma_environment(id="env_1", name="default", tenant_id=tenant.id),
+                    config=ResolvedConfig(),
+                    grant=grant,
+                ),
+            )
+
+    error = refused.value
+    assert requested == [f"/api/v10/guilds/{tenant.external_id}/members/{user_id}"]
+    absent = lookup == "unknown_member"
+    assert error.reason == ("invoker_not_allowed" if absent else "membership_unavailable")
+    _, next_step = admission_refusal_lines(error.reason, RefusalNouns.for_platform("discord"))
+    assert next_step == ("Ask an admin to add you." if absent else "Try again in a minute.")
+    if not absent:
+        notice = render_termination_notice(termination_reason(error), error=error)
+        assert notice is not None
+        assert notice.next_step == next_step
 
 
 async def test_concurrent_role_admissions_do_not_need_nested_pool_connections(
