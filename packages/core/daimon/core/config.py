@@ -4240,6 +4240,14 @@ class Settings(BaseSettings):
     )
 
 
+def serves_discord_guild(settings: Settings, guild_id: int) -> bool:
+    """Whether this deployment serves the guild. Non-production serves only configured ones."""
+    name = settings.environment.name
+    if not isinstance(name, str) or not name:  # pyright: ignore[reportUnnecessaryIsInstance]
+        return True
+    return settings.discord is not None and guild_id in settings.discord.command_guild_ids
+
+
 def load_settings(*, _env_file: str | None = ".env") -> Settings:
     """Construct a `Settings` from the live process env + optional `.env` file.
 

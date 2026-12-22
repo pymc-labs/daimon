@@ -93,6 +93,7 @@ class GuildSnapshot:
 
 @dataclass(frozen=True)
 class ValidatedScan:
+    snapshot: GuildSnapshot
     scan_facts: ScanFacts
     bot_user_id: str
 
@@ -777,6 +778,6 @@ def validate_rest_payloads(
             for field in ("id", "user_id"):
                 if field in row:
                     _canonical_id(row[field])
-        return ValidatedScan(ScanFacts(categories, preview), bot_user_id)
+        return ValidatedScan(snapshot, ScanFacts(categories, preview), bot_user_id)
     except ReadFailed as error:
         return ValidationError(error.reason)

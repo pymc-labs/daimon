@@ -128,6 +128,14 @@ def assert_live_queries(statements, *, members):
         assert table not in sql, table
 
 
+def scan_failures(logs):
+    return [
+        (entry["outcome"], entry["reason"])
+        for entry in logs
+        if entry["event"] == "discord.admission.scan_failed"
+    ]
+
+
 @contextmanager
 def evidence_clock(engine, *, outer=3, snapshot=3):
     def install(connection, cursor, statement, parameters, context, many):

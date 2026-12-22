@@ -520,6 +520,22 @@ def project_door_reply(
     return public
 
 
+def door_bearer(request: Request) -> str | None:
+    authorization = request.headers.getlist("authorization")
+    if len(authorization) != 1:
+        return None
+    (header,) = authorization
+    token = header[7:]
+    if (
+        header[:7].lower() != "bearer "
+        or not token
+        or "," in token
+        or any(char.isspace() for char in token)
+    ):
+        return None
+    return token
+
+
 def canonical_door_path(request: Request, name: str) -> bool:
     return _canonical_path(request, f"{RELAY_PATH}/{name}")
 

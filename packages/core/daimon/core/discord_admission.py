@@ -11,19 +11,20 @@ from uuid import UUID
 import httpx
 import structlog
 from daimon.core.access_policy import TenantAccessPolicy
-from daimon.core.config import Settings
+from daimon.core.audience_facts import is_client_name
+from daimon.core.config import Settings, serves_discord_guild
 from daimon.core.discord_rest import (
     DiscordRestReader,
     GuildSnapshot,
     ReadFailed,
+    ValidatedScan,
     ValidationError,
     raw_facts_of,
     rooms_from_snapshot,
-    snapshot_from_payloads,
     validate_rest_payloads,
 )
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.signed_contents import ScanFacts, is_canonical_id
+from daimon.core.signed_contents import ROOM_TYPES, ScanFacts, is_canonical_id
 from daimon.core.stores.audience_facts import FACTS_WAIT_S, StoredRoom
 from daimon.core.stores.discord_raw_facts import RawFacts
 from daimon_door import strict_json
@@ -106,9 +107,8 @@ class _Reader(DiscordRestReader):
             pages = await self._member_pages(guild_id, get)
             after = await structure()
 
-        def checked(structure: tuple[object, ...]) -> tuple[GuildSnapshot, ScanFacts]:
+        def checked(structure: tuple[object, ...]) -> ValidatedScan:
             guild, channels, threads = structure
-            now = datetime.now(UTC)
             valid = validate_rest_payloads(
                 guild_id,
                 guild=guild,
@@ -116,42 +116,35 @@ class _Reader(DiscordRestReader):
                 threads=threads,
                 member_pages=pages,
                 bot_user_id=bot_id,
-                now=now,
+                now=datetime.now(UTC),
             )
             if isinstance(valid, ValidationError):
                 raise ReadFailed(valid.reason)
-            snapshot = snapshot_from_payloads(
-                guild_id,
-                guild=guild,
-                channels=channels,
-                threads=threads,
-                member_pages=pages,
-                now=now,
-            )
-            return snapshot, valid.scan_facts
+            return valid
 
         def agreed() -> LiveGuild:
-            snapshot, facts = checked(after)
-            if not _same_permissions(checked(before), (snapshot, facts)):
+            last = checked(after)
+            if not _same_permissions(checked(before), last):
                 raise ReadFailed("structure_changed")
-            return LiveGuild(snapshot, raw_facts_of(snapshot), facts, bot_id, ready_by)
+            snapshot = last.snapshot
+            return LiveGuild(snapshot, raw_facts_of(snapshot), last.scan_facts, bot_id, ready_by)
 
         return await asyncio.to_thread(agreed)
 
 
-def _same_permissions(
-    first: tuple[GuildSnapshot, ScanFacts], last: tuple[GuildSnapshot, ScanFacts]
-) -> bool:
-    """Whether two structure reads state the same permissions. Names and activity may differ,
-    and channels may come and go: the decision reads `last`, which lacks one that went."""
+def _same_permissions(first: ValidatedScan, last: ValidatedScan) -> bool:
+    """Whether two structure reads state the same permissions. Activity and ordinary names may
+    differ, and channels may come and go: the decision reads `last`, which lacks one that went.
+    """
 
-    def permissions(read: tuple[GuildSnapshot, ScanFacts]) -> tuple[object, dict[str, object]]:
-        guild, facts = read
+    def permissions(read: ValidatedScan) -> tuple[object, dict[str, object]]:
+        guild, facts = read.snapshot, read.scan_facts
         return (guild.owner_id, guild.role_permissions, facts.preview_features), {
             room.id: (
                 room.type,
                 room.parent_id,
                 facts.categories.get(room.id),
+                room.type in ROOM_TYPES and is_client_name(room.name),
                 frozenset(room.overwrites),
             )
             for room in guild.channels
@@ -175,6 +168,7 @@ class DiscordAdmission:
     Discord's cooldowns and each server's running scan."""
 
     def __init__(self, settings: Settings) -> None:
+        self._settings = settings
         self._reader = _Reader(settings.discord.bot_token) if settings.discord else None
         self._scans: dict[str, _Scan] = {}
 
@@ -184,40 +178,51 @@ class DiscordAdmission:
         if derive_tenant_uuid(platform="discord", workspace_id=guild_id) != tenant_id:
             return "denied"
         if self._reader is None:
-            return "unavailable"
-        # A request that joins a running scan can miss a change made seconds before it asked.
+            return _failed(guild_id, "unavailable", "no_bot_token")
+        if not serves_discord_guild(self._settings, int(guild_id)):
+            return _failed(guild_id, "denied", "server_not_allowed")
+        # A request that joins a running scan can miss a change made seconds before it asked,
+        # and it ends with that scan.
         scan = self._scans.get(guild_id)
         if scan is None:
-            scan = _Scan(asyncio.create_task(_run(self._reader, guild_id)))
+            scan = _Scan(asyncio.create_task(self._scan(self._reader, guild_id)))
             self._scans[guild_id] = scan
         scan.waiting += 1
         try:
             async with asyncio.timeout_at(ready_by):
                 result = await asyncio.shield(scan.task)
         except TimeoutError:
-            if scan.waiting == 1:  # nobody is left to wait for the scan, so it ends here
-                return _failed(guild_id, "unavailable", "deadline")
             return "unavailable"
         finally:
             scan.waiting -= 1
             if not scan.waiting:
-                del self._scans[guild_id]
+                self._forget(guild_id, scan.task)
                 scan.task.cancel()
         return result if isinstance(result, str) else replace(result, ready_by=ready_by)
 
+    def _forget(self, guild_id: str, task: object) -> None:
+        """Let nobody else join a scan that is over."""
+        scan = self._scans.get(guild_id)
+        if scan is not None and scan.task is task:
+            del self._scans[guild_id]
 
-async def _run(reader: _Reader, guild_id: str) -> LiveGuild | DiscordFailure:
-    ready_by = asyncio.get_running_loop().time() + FACTS_WAIT_S
-    try:
-        async with asyncio.timeout_at(ready_by):
-            return await reader.scan(guild_id, ready_by)
-    except ReadFailed as failed:
-        outcome = "denied" if isinstance(failed, _ScopeDenied) else "unavailable"
-        return _failed(guild_id, outcome, failed.reason)
-    except httpx.HTTPError as failed:
-        return _failed(guild_id, "unavailable", type(failed).__name__)
-    except TimeoutError:
-        return _failed(guild_id, "unavailable", "deadline")
+    async def _scan(self, reader: _Reader, guild_id: str) -> LiveGuild | DiscordFailure:
+        ready_by = asyncio.get_running_loop().time() + FACTS_WAIT_S
+        try:
+            async with asyncio.timeout_at(ready_by):
+                return await reader.scan(guild_id, ready_by)
+        except ReadFailed as failed:
+            outcome = "denied" if isinstance(failed, _ScopeDenied) else "unavailable"
+            return _failed(guild_id, outcome, failed.reason)
+        except httpx.HTTPError as failed:
+            return _failed(guild_id, "unavailable", type(failed).__name__)
+        except TimeoutError:
+            return _failed(guild_id, "unavailable", "deadline")
+        except asyncio.CancelledError:
+            _failed(guild_id, "unavailable", "abandoned")
+            raise
+        finally:
+            self._forget(guild_id, asyncio.current_task())
 
 
 def _failed(guild_id: str, outcome: DiscordFailure, reason: str) -> DiscordFailure:

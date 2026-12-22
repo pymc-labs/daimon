@@ -181,6 +181,14 @@ async def test_live_discord_room_factory(read_setup):
         refused = await http.post(PATH, json=CALL)
         assert (refused.status_code, refused.content) == (401, b"")
         assert setup.discord.bot_reads == 0 and not setup.script.requests
+
+        settings.environment.name = "staging"
+        setup.queue()
+        response = await http.post(PATH, headers=headers, json=CALL)
+        assert (response.status_code, response.content) == (200, GENERIC)
+        assert setup.discord.bot_reads == 0, "a lane bot reads only its configured servers"
+
+        settings.environment.name = ""
         setup.queue()
         response = await http.post(PATH, headers=headers, json=CALL)
     assert (response.status_code, response.content) == (200, GENERIC)

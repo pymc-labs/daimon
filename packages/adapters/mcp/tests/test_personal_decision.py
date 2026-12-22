@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import importlib
 import importlib.util
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -41,9 +43,15 @@ from pydantic import SecretStr
 from sqlalchemy import event, text
 from sqlalchemy.exc import ArgumentError, DBAPIError, DisconnectionError
 from starlette.responses import Response
+from structlog.testing import capture_logs
 
 from packages.core.tests import test_personal_access as private
-from packages.core.tests.discord_admission import DiscordAPI, assert_live_queries, evidence_clock
+from packages.core.tests.discord_admission import (
+    DiscordAPI,
+    assert_live_queries,
+    evidence_clock,
+    scan_failures,
+)
 from packages.core.tests.stores import test_discord_signed_evidence as proof
 from packages.core.tests.stores.test_discord_signed_evidence import _at, _clock
 from packages.core.tests.test_config import _personal_receiver, _personal_registration_settings
@@ -742,6 +750,34 @@ async def test_personal_release_binding(build, monkeypatch, change):
         assert len(hub.calls) == 1
 
 
+@asynccontextmanager
+async def _live_decision(room, request, discord, entrance, asked=None):
+    """`decide_personal` over the real provider client and Discord reader."""
+    from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
+
+    router = MARouter()
+    router.add_agent_list(*request.agents)
+
+    def provider(http_request):
+        if asked is not None:
+            asked.append(http_request.url.path)
+        return router.dispatch(http_request)
+
+    async with build_fake_anthropic(provider) as client:
+        yield partial(
+            _api().decide_personal,
+            room.sessions,
+            settings=request.settings,
+            discord=discord.reader,
+            client=client,
+            deployment=request.deployment_default,
+            entrance=entrance,
+            token="synthetic-hub-access",
+            target=request.registration,
+            admitted=_call(),
+        )
+
+
 @pytest.mark.parametrize(
     ("case", "reason"),
     [
@@ -773,7 +809,6 @@ async def test_live_discord_private_admission(
     from daimon.core.channel_visibility import DISCORD_MANAGE_GUILD, DISCORD_VIEW_CHANNEL
     from daimon.core.scope import DeploymentDefault
     from daimon.testing.db import statements
-    from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 
     from packages.adapters.discord.tests.audience_fakes import rest_member
     from packages.core.tests.test_signed_evidence import BOT, NONVIEWER, TEAM
@@ -810,8 +845,6 @@ async def test_live_discord_private_admission(
     discord = DiscordAPI(monkeypatch, request.settings, room.raw)
     if case == "manage-guild":
         discord.server.roles[int(TEAM)] |= DISCORD_MANAGE_GUILD
-    router = MARouter()
-    router.add_agent_list(*request.agents)
     engine = room.sessions.kw["bind"]
     pool = engine.sync_engine.pool
     baseline = pool.checkedout()
@@ -854,21 +887,7 @@ async def test_live_discord_private_admission(
             "UPDATE discord_audience_state SET fresh_until=NULL WHERE tenant_id=:tenant"
         )
 
-    async with build_fake_anthropic(router.dispatch) as client:
-
-        async def decide():
-            return await api.decide_personal(
-                room.sessions,
-                settings=request.settings,
-                discord=discord.reader,
-                client=client,
-                deployment=request.deployment_default,
-                entrance=Hub(room, identity),
-                token="synthetic-hub-access",
-                target=request.registration,
-                admitted=_call(),
-            )
-
+    async with _live_decision(room, request, discord, Hub(room, identity)) as decide:
         with statements(engine) as sql:
             if reason is None:
                 decision = await decide()
@@ -959,13 +978,55 @@ async def test_live_discord_local_change_after_snapshot(
     assert discord.server.reads["members"] == 1
 
 
-async def test_live_discord_personal_requires_the_member_load_before_reading(build):
+async def test_live_discord_personal_requires_the_member_load_before_reading(
+    certified_room, pinned_identity, monkeypatch
+):
     """A person must be in the stored member list; without a loaded one, nobody is."""
-    case = await build("hub")
-    await case.room.write("DELETE FROM workspace_member_syncs WHERE tenant_id=:tenant")
-    await _refused(case, "membership")
-    assert case.seen == []
-    assert case.discord.bot_reads == 0
+    room = certified_room
+    request = private._request(pinned_identity)
+    discord = DiscordAPI(monkeypatch, request.settings, room.raw)
+    await room.write("DELETE FROM workspace_member_syncs WHERE tenant_id=:tenant")
+    asked = []
+    hub = Hub(room, pinned_identity)
+    async with _live_decision(room, request, discord, hub, asked) as decide:
+        with pytest.raises(_api().PersonalRefused) as refused:
+            await decide()
+    assert refused.value.reason == "membership"
+    assert asked == [] and discord.bot_reads == 0
+
+
+async def test_live_discord_personal_late_scan_is_logged_once(
+    certified_room, pinned_identity, monkeypatch
+):
+    room = certified_room
+    request = private._request(pinned_identity)
+    discord = DiscordAPI(monkeypatch, request.settings, room.raw)
+    now = 100.0
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
+
+    class SlowHub(Hub):
+        async def authenticate(self, resource, token):
+            nonlocal now
+            now += 1
+            return await super().authenticate(resource, token)
+
+    scans = []
+
+    async def hang(http_request):
+        nonlocal now
+        now = 120.0
+        scans.append(asyncio.current_task())
+        await asyncio.Event().wait()
+
+    discord.server.hooks["members"] = hang
+    hub = SlowHub(room, pinned_identity)
+    async with _live_decision(room, request, discord, hub) as decide:
+        with capture_logs() as logs:
+            with pytest.raises(_api().PersonalRefused) as refused:
+                await decide()
+            await asyncio.wait(scans)
+    assert refused.value.reason == "unavailable"
+    assert scan_failures(logs) == [("unavailable", "abandoned")]
 
 
 async def test_live_discord_personal_factory(
@@ -995,12 +1056,20 @@ async def test_live_discord_personal_factory(
             auth=StaticTokenVerifier(tokens={}),
             anthropic=client,
         )
-        decision = await app.state.decide_personal(
+        decide = partial(
+            app.state.decide_personal,
             entrance=Hub(room, pinned_identity),
             token="synthetic-hub-access",
             target=request.registration,
             admitted=_call(),
         )
+        settings.environment.name = "staging"
+        with pytest.raises(_api().PersonalRefused) as refused:
+            await decide()
+        assert refused.value.reason == "membership"
+        assert discord.bot_reads == 0, "a lane bot reads only its configured servers"
+        settings.environment.name = ""
+        decision = await decide()
     assert decision.reads == ("summary",)
     assert discord.server.reads == {"guild": 2, "channels": 2, "threads": 2, "members": 1}
 
