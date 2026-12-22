@@ -588,6 +588,8 @@ class WebTurns:
                     for m in earlier
                     if m.seq < message.seq and m.content
                 ]
+                if not previous:
+                    return f"{controls}\n\n{prefix}{said(message)}"
                 history = render_previous_session(
                     bounded_turns(previous, admission.dm_history),
                     from_agent_name=admission.agent.name,

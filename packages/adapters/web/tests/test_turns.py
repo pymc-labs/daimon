@@ -255,6 +255,8 @@ async def test_an_existing_web_chat_switches_memory_access_once_and_replays_its_
         if event["type"] == "user.message"
     ]
     assert len(prompts) == 4
+    assert "<previous_session" not in prompts[0], "a new chat has no earlier text to send"
+    assert "<previous_session" in prompts[1]
     assert "remember the first question" in prompts[1] and AGENT_TEXT in prompts[1]
     assert all("remember the first question" not in prompt for prompt in prompts[2:])
 
