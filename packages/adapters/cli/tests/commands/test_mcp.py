@@ -957,8 +957,11 @@ def test_reviewed_cards_survive_entry_and_comparison(
     assert check.stdout == _expected_differences(cards='["change_record"]')
     words["private"] = "withheld"
     reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
+    refusal = (
+        'The card for "change_record" is refused at "private": Input should be a valid boolean.'
+    )
     bad = _invoke_registration(runner, "identity-entry", reviewed_file, registration_env)
-    _assert_registration_refusal(bad, 2, "Invalid cards. Check the write names and card words.")
+    _assert_registration_refusal(bad, 2, refusal)
 
 
 @pytest.mark.parametrize(

@@ -1,7 +1,9 @@
 """A receiver supplies the words. Only the recorded values can fill them."""
 
+import re
 from dataclasses import replace
 from itertools import product
+from typing import get_args
 from uuid import uuid4
 
 import pytest
@@ -51,8 +53,8 @@ _SERVER = {
     "workspaces": ["discord:400"],
 }
 _TOOLS = [["find", "read"], ["change", "write"], ["remove", "needs_a_person"]]
-_FACTS = Facts(Requester("requester", "Robin Liu"), "pending", 100)
-_REQUESTER = Line("Requester", Quote(("│ Robin Liu",)))
+_FACTS = Facts(Requester("requester", "Sample Person"), "pending", 100)
+_REQUESTER = Line("Requester", Quote(("┃ Sample Person",)))
 
 
 def _server(**changes: object) -> DoorServer:
@@ -64,7 +66,7 @@ def _render(data: object, facts: Facts = _FACTS, **changes: object) -> Card | Re
     return render_write_face(
         server=_server(**changes),
         tool="change",
-        arguments=prepare_arguments("sample", "change", data),
+        arguments=prepare_arguments("sample", "change", data).ordered,
         facts=facts,
     )
 
@@ -73,8 +75,18 @@ def _q(text: str) -> Quote:
     return Quote((f"│ {text}",))
 
 
+def _v(text: str) -> Quote:
+    return Quote((f"┃ {text}",))
+
+
+def _seen(card: Card) -> str:
+    """The text a person reads, without the fields that keep its parts apart."""
+    parts = [part for line in card.lines for part in (line.label, line.value)]
+    return "\n".join("\n".join(p.rows) if isinstance(p, Quote) else p for p in parts)
+
+
 def _lines(*pairs: tuple[str, str]) -> tuple[Line, ...]:
-    return tuple(Line(_q(label), _q(value)) for label, value in pairs)
+    return tuple(Line(_q(label), _v(value)) for label, value in pairs)
 
 
 def test_reviewed_words_round_trip_and_bind_the_registration() -> None:
@@ -100,11 +112,11 @@ def test_reviewed_words_round_trip_and_bind_the_registration() -> None:
     assert registration_digest(read) == "ZBxeVTE3puIWpS2jw1ZK7V5AhwhoqRmMPJYrX6LvvjU"
 
 
-_WORDING = "invalid card words"
-_OWN = "card words belong to Daimon"
-_PATH = "invalid card path"
-_NUMBER = "only list labels use {n}, exactly once"
-_SAME = "card labels must differ"
+_WORDING = "use only Latin letters"
+_CANCEL = "reads like Daimon's own Cancel"
+_PATH = "must name one argument"
+_NUMBER = "needs {n} once"
+_SAME = "must differ in its letters"
 
 
 @pytest.mark.parametrize(
@@ -112,38 +124,33 @@ _SAME = "card labels must differ"
     [
         ({"private": "false"}, "valid boolean"),
         ({"extra": True}, "not permitted"),
-        ({"question": "Save this"}, "one question"),
-        ({"question": "One. Two?"}, "one question"),
+        ({"question": "Save this"}, "must end with ?"),
         ({"question": "Save? Really?"}, _WORDING),
         ({"question": "x" * 254 + "?"}, "at most 254"),
         ({"button": "x" * 79}, "at most 78"),
         ({"button": " "}, _WORDING),
         ({"button": "<@123>"}, _WORDING),
         ({"button": "\u0421ancel"}, _WORDING),
-        ({"button": "Cancel"}, _OWN),
-        ({"button": "CanceI"}, _OWN),
-        ({"button": "Cancelled"}, _OWN),
-        ({"button": "Undo this"}, _OWN),
-        ({"button": "Yes, cáncel this"}, _OWN),
+        *(({"button": text}, _CANCEL) for text in ("Cancel", "CanceI.", "Cance1", "cáncel")),
         ({"done": "x" * 255}, "at most 254"),
         ({"done": "a\nb"}, _WORDING),
-        ({"done": "You can’t undo this change."}, _OWN),
-        ({"question": "Save, which cannot be undone?"}, _OWN),
         ({"fields": [["name"]]}, "Field required"),
         ({"fields": [["name", "x" * 101]]}, "at most 100"),
         ({"fields": [["x" * 257, "Name"]]}, "at most 256"),
         ({"fields": [["name", "a\u202eb"]]}, _WORDING),
-        ({"fields": [["name", "REQUESTER"]]}, _OWN),
-        ({"fields": [["people[]", "Requester{n}"]]}, _OWN),
+        ({"fields": [["name", "REQUESTER"]]}, _SAME),
+        ({"fields": [["people[]", "Reque{n}ster"]]}, _SAME),
         ({"fields": [["name", "Name {n}"]]}, _NUMBER),
         ({"fields": [["tags[]", "Tag"]]}, _NUMBER),
         ({"fields": [["tags[]", "Tag {n} of {n}"]]}, _NUMBER),
         ({"fields": [["a[].x", "Value"], ["a[].y", "Other {n}"]]}, _NUMBER),
-        ({"fields": [["name", "A"], ["name", "B"]]}, _SAME),
+        ({"fields": [["name", "A"], ["name", "B"]]}, "one label"),
         ({"fields": [["now[]", "Now {n}"], ["now", "Now"]]}, _SAME),
         ({"fields": [["tags[]", "Tag {n}"], ["other", "Tag 1"]]}, _SAME),
+        ({"fields": [["tags[]", "Tag {n}"], ["other", "Tag I"]]}, _SAME),
         ({"fields": [["a[]", "Set {n} 1"], ["b[].c[]", "Set {n}"]]}, _SAME),
         ({"fields": [["a", "Now"], ["b", "now."]]}, _SAME),
+        ({"fields": [["a", "Al"], ["b", "AI"]]}, _SAME),
         ({"fields": [["a", "12"]]}, _SAME),
         *(
             ({"fields": [[path, "Name {n}"]]}, _PATH)
@@ -151,16 +158,47 @@ _SAME = "card labels must differ"
         ),
     ],
 )
-def test_ambiguous_or_misleading_words_fail_at_load(change: dict[str, object], reason: str) -> None:
+def test_misleading_words_fail_at_load(change: dict[str, object], reason: str) -> None:
     assert _server().door.cards
-    with pytest.raises(ValidationError, match=reason):
+    with pytest.raises(ValidationError, match=re.escape(reason)):
         _server(cards={"change": _WORDS | change})
 
 
-@pytest.mark.parametrize("cards", [{"find": _WORDS}, {"absent": _WORDS}, {"change": {}}, []])
-def test_a_card_belongs_to_a_declared_write(cards: object) -> None:
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"question": "Publish the U.S. report?"},
+        {"question": "This cannot be undone. Remove it?"},
+        {"button": "Cancel event"},
+        {"button": "Undo this"},
+        {"done": "You can undo this. The event was cancelled."},
+        {"fields": [["name", "Ticket requester"], ["other", "Requested by"]]},
+    ],
+)
+def test_honest_words_load(change: dict[str, object]) -> None:
+    assert _server(cards={"change": _WORDS | change}).door.public_card("change")
+
+
+@pytest.mark.parametrize(
+    ("cards", "refusal"),
+    [
+        ({"find": _WORDS}, 'The cards are refused: "find" is not a declared write.'),
+        ({"absent": _WORDS}, 'The cards are refused: "absent" is not a declared write.'),
+        ([], "The cards are refused: Input should be a valid dictionary."),
+        (
+            {"change": _WORDS | {"button": "x" * 79}},
+            'The card for "change" is refused at "button": String should have at most 78 characters.',
+        ),
+        (
+            {"change": _WORDS | {"button": "Cancel"}},
+            'The card for "change" is refused: '
+            'the button "Cancel" reads like Daimon\'s own Cancel.',
+        ),
+    ],
+)
+def test_a_refusal_names_the_write_and_the_rule(cards: object, refusal: str) -> None:
     entry = {**_SERVER, "door": {"tools": _TOOLS, "cards": cards}}
-    with pytest.raises(ValidationError, match="invalid door cards"):
+    with pytest.raises(ValidationError, match=re.escape(f"Value error, {refusal}")):
         McpIdentitySettings.model_validate({"servers": [entry]})
 
 
@@ -203,19 +241,20 @@ def test_different_arguments_never_share_a_card() -> None:
     values = (absent, None, "a", "[]", [], ["a"], ["a", "a"], ["a\na"], [None])
     items = [record(value=value, active=active) for value in values for active in (absent, 1)]
     lists = (absent, [], *([one] for one in items), *(list(pair) for pair in product(items, items)))
-    tags = (absent, [], ["a"], ["1", 1, 1.0], ["null", None])
+    texts = (["a", "b"], ['a"\nTag 2\n"b'], ["1"], [1], [1.0], ["null", None])
+    tags = (absent, [], *texts)
     names = (absent, "", " ", "{}", '"', '"\n"', 0, -0.0, False)
     requests = [
         *(record(items=item, tags=tag) for item in lists for tag in tags),
         *(record(name=name, tags=tag) for name in names[1:] for tag in tags),
     ]
     server = _server()
-    seen: dict[Card, str] = {}
+    seen: dict[str, str] = {}
     for request in requests:
-        arguments = prepare_arguments("sample", "change", request)
+        arguments = prepare_arguments("sample", "change", request).ordered
         card = render_write_face(server=server, tool="change", arguments=arguments, facts=_FACTS)
-        assert isinstance(card, Card), arguments.ordered
-        assert seen.setdefault(card, arguments.ordered) == arguments.ordered
+        assert isinstance(card, Card), arguments
+        assert seen.setdefault(_seen(card), arguments) == arguments
     assert len(seen) == len(requests)
 
 
@@ -227,7 +266,7 @@ def test_values_are_literal_and_only_a_supplied_account_appears() -> None:
     }
     card = _render(data)
     assert isinstance(card, Card)
-    literal = ('│ "<@123>', "│ ", "│ **Cancel**", "│ Requester", '│ ""')
+    literal = ('┃ "<@123>', "┃ ", "┃ **Cancel**", "┃ Requester", '┃ ""')
     assert card.lines == (
         Line(_q("Name"), Quote(literal)),
         *_lines(("Account", '"me@example.org"'), ("Tag", "[]")),
@@ -237,7 +276,7 @@ def test_values_are_literal_and_only_a_supplied_account_appears() -> None:
     for value in ("", " ", "null", "שלום", "2026-01-15T10:00:00Z", "x" * 8000):
         face = _render({"name": value})
         assert isinstance(face, Card)
-        assert face.lines == (Line(_q("Name"), _q(f'"{value}"')), _REQUESTER)
+        assert face.lines == (Line(_q("Name"), _v(f'"{value}"')), _REQUESTER)
 
 
 @pytest.mark.parametrize(
@@ -257,7 +296,10 @@ def test_values_are_literal_and_only_a_supplied_account_appears() -> None:
         {"tags": ["x" * 6000, "y" * 6000]},
         {"tags": ["😀" * 6000]},
         {"tags": ["v"] * 1000},
-        *({"tags": [text]} for text in ("aא", "\u0301a", "a\u2800b", "e" + "\u0301" * 4, "a\tb")),
+        *(
+            {"tags": [text]}
+            for text in ("aא", "\u0301a", "a\u2800b", "e\u0301", "x" + "\u0301" * 4, "a\tb")
+        ),
     ],
 )
 def test_a_value_that_cannot_be_shown_refuses_the_whole_card(extra: dict[str, object]) -> None:
@@ -272,14 +314,13 @@ def test_a_write_without_a_public_card_has_no_face() -> None:
 
 def test_record_and_requester_must_be_displayable() -> None:
     server = _server()
-    args = prepare_arguments("sample", "change", {"name": "x"})
-    for bad in (replace(args, ordered="{}"), replace(args, op="x"), replace(args, comparison=b"")):
+    for bad in ('{"name": "x"}', '{"name":"x","name":"y"}', "{", "[]", '"x"', '{"name":"\ud800"}'):
         result = render_write_face(server=server, tool="change", arguments=bad, facts=_FACTS)
         assert result == Refusal()
-    for name in ("דנה Levi", "علی\u200cرضا", "@robin", "Robin 👩\u200d💻"):
+    for name in ("שלום Sample", "نمونه\u200cها", "@sample", "Sample 👩\u200d💻"):
         face = _render({}, replace(_FACTS, requester=Requester("requester", name)))
         assert isinstance(face, Card)
-        assert face.lines == (Line("Requester", _q(name)),)
+        assert face.lines == (Line("Requester", _v(name)),)
     for name in ("", " ", "\u200b\u3164", "A\u202e", "A\nB", "A (me@example.org)"):
         assert _render({}, replace(_FACTS, requester=Requester("requester", name))) == Refusal()
 
@@ -298,8 +339,25 @@ def test_status_is_distinct_from_success() -> None:
     for status, notice in states.items():
         face = _render({}, replace(_FACTS, status=status, finished_at=90))
         assert isinstance(face, Card) and face.decision == notice and not face.buttons
+        assert face.lines == (_REQUESTER,)
     assert _render({}, replace(_FACTS, status="done")) == Refusal()
     assert _render({}, replace(_FACTS, expires_at=0)) == Refusal()
+
+
+def test_a_card_that_was_offered_still_shows_everything_afterwards() -> None:
+    cards = {"change": _WORDS | {"done": "x" * 88}}
+    statuses = get_args(WriteProofStatus.__value__)
+    offered = set[bool]()
+    for size in range(5880, 5940, 6):
+        data = {"name": "x" * size, "change": {"before": "y" * size}}
+        faces = [
+            _render(data, replace(_FACTS, status=status, finished_at=90), cards=cards)
+            for status in statuses
+        ]
+        shown = {face.lines if isinstance(face, Card) else None for face in faces}
+        assert len(shown) == 1, "every state shows the same values, or none was offered"
+        offered.add(shown != {None})
+    assert offered == {True, False}
 
 
 def test_first_post_uses_the_stored_request_and_current_registration() -> None:
@@ -319,10 +377,12 @@ def test_first_post_uses_the_stored_request_and_current_registration() -> None:
     assert result == ThreadApproval("thread", card)
     assert render_stored_approval(original, server=server, facts=_FACTS) == Refusal()
     partial = row.card.model_copy(update={"message_ids": ("1",)})
-    changed = [
-        evidence.model_copy(update={"declaration": evidence.declaration.model_copy(update=update)})
-        for update in ({"cannot_undo": True}, {"kind": "needs_a_person"})
-    ]
+    for changed in (
+        {"cannot_undo": ["change"]},
+        {"tools": [["change", "needs_a_person"]]},
+        {"cards": {"change": _WORDS | {"button": "Save"}}},
+    ):
+        assert render_stored_approval(row, server=_server(**changed), facts=_FACTS) == Refusal()
     for update in (
         {"arguments": row.arguments + " "},
         {"arguments": "{"},
@@ -330,7 +390,6 @@ def test_first_post_uses_the_stored_request_and_current_registration() -> None:
         {"status": "approved"},
         {"server": "other"},
         {"card": partial},
-        *({"evidence": item} for item in changed),
     ):
         invalid = row.model_copy(update=update)
         assert render_stored_approval(invalid, server=server, facts=_FACTS) == Refusal()
