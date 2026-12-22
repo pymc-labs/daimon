@@ -194,8 +194,13 @@ def _projections(queries: dict[str, str]) -> str:
 
 
 _PROJECTIONS = _projections(_SETS)
+# Admission takes everybody else's membership from Discord itself.
 _ADMISSION_PROJECTIONS = _projections(
-    {**_LOCAL_SETS, **dict.fromkeys(_DISCORD_SETS, "SELECT '[]'::jsonb")}
+    {
+        **_LOCAL_SETS,
+        **dict.fromkeys(_DISCORD_SETS, "SELECT '[]'::jsonb"),
+        "mirror": _LOCAL_SETS["mirror"] + " AND platform_user_id = :user_id",
+    }
 )
 
 _SCALARS = """

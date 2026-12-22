@@ -865,7 +865,7 @@ async def test_read_uses_the_original_invocation_before_waiting(
 
     setup.discord.server.hooks["members"] = replace_origin
     setup.queue()
-    await _refused(setup, api, "invalid")
+    await _refused(setup, api, "changed")
     setup.queue()
     next_dispatch = await setup.read(api)
     assert next_dispatch.pin.stamp.message_id == successor_message
@@ -1449,7 +1449,7 @@ async def test_live_discord_reparented_thread_requires_actual_parent(read_setup)
     ],
 )
 async def test_live_discord_validates_the_actual_audience(api, read_setup, fault, reason):
-    from .test_signed_evidence import BOT, NONVIEWER, SECOND_BOT, TEAM, VR
+    from .test_signed_evidence import ASKER, BOT, NONVIEWER, SECOND_BOT, TEAM, VR
 
     setup = read_setup
     discord = setup.discord
@@ -1470,7 +1470,7 @@ async def test_live_discord_validates_the_actual_audience(api, read_setup, fault
     elif fault == "duplicate":
         discord.member(OTHER)["roles"].append(TEAM)
     elif fault == "asker":
-        discord.member(OTHER)["roles"].remove(TEAM)
+        discord.member(ASKER)["roles"].remove(TEAM)
     elif fault == "absent-thread":
         server.threads.clear()
     elif fault == "parent":

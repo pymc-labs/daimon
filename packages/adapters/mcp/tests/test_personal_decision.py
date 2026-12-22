@@ -750,7 +750,7 @@ async def test_personal_release_binding(build, monkeypatch, change):
         ("leave", None),
         ("role", None),
         ("asker-left", "membership"),
-        ("asker-role", "membership"),
+        ("asker-role", "connection"),
         ("relink", "membership"),
         ("coded", "membership"),
         ("uncoded", "unavailable"),
@@ -782,7 +782,12 @@ async def test_live_discord_private_admission(
     room = certified_room
     identity = pinned_identity
     request = private._request(identity)
-    if case in ("clear", "history", "excluded-parent", "excluded-thread"):
+    if case not in (
+        "empty-internal",
+        "marked-without-internal",
+        "stored-admin",
+        "manage-guild",
+    ):
         excluded = {
             "excluded-parent": (GENERAL,),
             "excluded-thread": (THREAD,),

@@ -1184,7 +1184,7 @@ async def calculate_personal_evidence(
             raise
         return "invalid"
     if isinstance(publication, EvidenceRefused):
-        if prepared.live is not None and publication.reason in ("audience_changed", "not_internal"):
+        if prepared.live is not None and publication.reason == "not_internal":
             return "membership"
         return _refusal(publication)
     if publication.pending:
