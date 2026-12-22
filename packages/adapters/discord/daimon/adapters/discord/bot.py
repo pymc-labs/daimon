@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import aiohttp
 import anthropic as _anthropic
@@ -28,7 +28,7 @@ from daimon.adapters.discord.attachments import (
     video_attachments,
     workspace_files,
 )
-from daimon.adapters.discord.audience_sync import AudienceSync, watch_gateway
+from daimon.adapters.discord.audience_sync import AUDIENCE_EVENTS, AudienceSync, watch_gateway
 from daimon.adapters.discord.budget_notice import discord_budget_alerter, with_budget_notifier
 from daimon.adapters.discord.button_message import ButtonMessage
 from daimon.adapters.discord.card import card_edit, card_view, notice_card
@@ -164,7 +164,7 @@ from daimon.core.defaults.provisioning import provision_tenant, reconcile_tenant
 from daimon.core.defaults.report import compose_failure_reason
 from daimon.core.direct_messages import sealed_among
 from daimon.core.discord_card import card_message_body
-from daimon.core.discord_rest import reader_from_settings
+from daimon.core.discord_rest import ReadFailed, reader_from_settings, timeout_from_payload
 from daimon.core.errors import DaimonError, TurnError, UserFacingError
 from daimon.core.evals.eval_tenant import is_eval_tenant
 from daimon.core.features.snapshot import FeaturePlace, may_turn_on, place_feature
@@ -190,6 +190,7 @@ from daimon.core.posted_controls.lifecycle import drain_card_edits
 from daimon.core.routine_delivery import resolve_routine_identity, run_delivery_poller
 from daimon.core.selfhosted_models import open_side_calls
 from daimon.core.stores.agent_posts import get_post
+from daimon.core.stores.discord_admission_kv import mark_material_change
 from daimon.core.stores.discord_message_admissions import (
     MessageClaim,
     claim_message,
@@ -5522,8 +5523,63 @@ class DaimonBot(commands.Bot):
             self._spawn(self._member_sync.reload_all([guild]))
 
     def _audience_event(self, event: str, guild_id: int, data: Mapping[str, Any]) -> None:
-        if self._allows_guild(guild_id):
-            self._audience_sync.gateway_event(event, guild_id, data, self.get_guild(guild_id))
+        if not self._allows_guild(guild_id):
+            return
+        material = event in AUDIENCE_EVENTS
+        if event in {"GUILD_MEMBER_ADD", "GUILD_MEMBER_UPDATE", "GUILD_MEMBER_REMOVE"}:
+            # Raw events cover members whose updates the SDK never dispatches.
+            known: OrderedDict[tuple[int, str], tuple[frozenset[str], datetime | None]] = (
+                self.__dict__.setdefault("_admission_members", OrderedDict())
+            )
+            # The audience epoch advances on disconnect, when raw updates can be lost.
+            epoch = getattr(self._audience_sync, "_epoch", None)
+            if self.__dict__.setdefault("_admission_epoch", epoch) != epoch:
+                self.__dict__["_admission_epoch"] = epoch
+                known.clear()
+            user: object = data.get("user")
+            user_id = cast("dict[str, object]", user).get("id") if isinstance(user, dict) else None
+            if isinstance(user_id, str):
+                key = guild_id, user_id
+                previous = known.pop(key, None)
+                raw_roles: object = data.get("roles")
+                roles = cast("list[object]", raw_roles) if isinstance(raw_roles, list) else None
+                if (
+                    event != "GUILD_MEMBER_REMOVE"
+                    and roles is not None
+                    and all(isinstance(role, str) and role.isdecimal() for role in roles)
+                ):
+                    try:
+                        until = timeout_from_payload(dict(data))
+                        if until is None or until.utcoffset() is not None:
+                            current = frozenset(cast("list[str]", roles)), until
+                            known[key] = current
+                            if len(known) > 10_000:
+                                known.popitem(last=False)
+                            if previous is not None and event == "GUILD_MEMBER_UPDATE":
+                                now = datetime.now(UTC)
+                                old_roles, old_until = previous
+                                old_timeout = old_until if old_until and old_until > now else None
+                                timeout = until if until and until > now else None
+                                material = old_roles != current[0] or old_timeout != timeout
+                    except ReadFailed:
+                        pass  # An unreadable member update is not proven cosmetic.
+
+        sessions = self.runtime.sessionmaker
+        if material and sessions is not None:  # pyright: ignore[reportUnnecessaryComparison]
+            tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(guild_id))
+
+            async def invalidate() -> None:
+                try:
+                    await mark_material_change(sessions, tenant_id)
+                except Exception as error:
+                    log.warning(
+                        "discord.admission.invalidation_failed",
+                        guild_id=guild_id,
+                        err_type=type(error).__name__,
+                    )
+
+            self._spawn(invalidate())
+        self._audience_sync.gateway_event(event, guild_id, data, self.get_guild(guild_id))
 
     def _start_audience_renewal(self) -> None:
         if self._audience_renewal is not None and not self._audience_renewal.done():

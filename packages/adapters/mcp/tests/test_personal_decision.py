@@ -1002,9 +1002,12 @@ async def test_live_discord_personal_requires_the_member_load_before_reading(
 async def test_live_discord_personal_late_scan_is_logged_once(
     certified_room, pinned_identity, monkeypatch
 ):
+    from daimon.core.discord_admission import DiscordAdmission
+
     room = certified_room
     request = private._request(pinned_identity)
     discord = DiscordAPI(monkeypatch, request.settings, room.raw)
+    discord.reader = DiscordAdmission(request.settings, room.sessions)
     now = 100.0
     monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
 
@@ -1030,7 +1033,7 @@ async def test_live_discord_personal_late_scan_is_logged_once(
                 await decide()
             await asyncio.wait(scans)
     assert refused.value.reason == "unavailable"
-    assert scan_failures(logs) == [("unavailable", "abandoned")]
+    assert scan_failures(logs) == [("unavailable", "deadline")]
 
 
 async def test_live_discord_personal_factory(

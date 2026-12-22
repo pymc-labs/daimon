@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from asyncio import sleep
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 import structlog
@@ -16,6 +18,7 @@ from daimon.core.config import Settings, serves_discord_guild
 from daimon.core.discord_rest import (
     DiscordRestReader,
     GuildSnapshot,
+    RateLimited,
     ReadFailed,
     ValidatedScan,
     ValidationError,
@@ -26,8 +29,16 @@ from daimon.core.discord_rest import (
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.signed_contents import ROOM_TYPES, ScanFacts, is_canonical_id
 from daimon.core.stores.audience_facts import FACTS_WAIT_S, StoredRoom
+from daimon.core.stores.discord_admission_kv import (
+    DbNow,
+    DiscordAdmissionStore,
+    SerializedGuildObservation,
+    StoredAdmissionRow,
+    database_now,
+)
 from daimon.core.stores.discord_raw_facts import RawFacts
 from daimon_door import strict_json
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
@@ -82,7 +93,13 @@ class _Reader(DiscordRestReader):
             raise ReadFailed(f"http_{status}")
         return body
 
-    async def scan(self, guild_id: str, ready_by: float) -> LiveGuild:
+    async def scan(
+        self,
+        guild_id: str,
+        ready_by: float,
+        *,
+        before_channels: Callable[[], Awaitable[None]] | None = None,
+    ) -> LiveGuild:
         """The server's structure, its member list once, then the structure again.
 
         With the structure unchanged at both ends, each person's access was true when that
@@ -90,13 +107,28 @@ class _Reader(DiscordRestReader):
         async with self.client() as http:
 
             async def get(route: str, path: str, params: dict[str, str] | None = None) -> object:
-                return await self._get(http, route, path, params, deadline=ready_by)
+                return await self._get(
+                    http,
+                    route,
+                    path,
+                    params,
+                    deadline=ready_by,
+                    before_send=before_channels if route == f"channels:{guild_id}" else None,
+                    abort_on_429=before_channels is not None,
+                )
 
             async def structure() -> tuple[object, ...]:
                 try:
                     async with asyncio.TaskGroup() as group:
                         reads = self._structure(guild_id, get, group)
                 except ExceptionGroup as failed:
+                    # A firm refusal takes precedence over a temporary failure in a sibling.
+                    if before_channels is not None:
+                        for error in failed.exceptions:
+                            if isinstance(error, httpx.HTTPError):
+                                continue
+                            if not isinstance(error, ReadFailed) or error.reason not in _FALLBACK:
+                                raise error from None
                     raise failed.exceptions[0] from None
                 return tuple(read.result() for read in reads)
 
@@ -168,10 +200,21 @@ class DiscordAdmission:
     """Reads servers as the configured bot. One per application, so that its requests share
     Discord's cooldowns and each server's running scan."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        sessionmaker: async_sessionmaker[AsyncSession] | None = None,
+        *,
+        db_now: DbNow = database_now,
+    ) -> None:
         self._settings = settings
         self._reader = _Reader(settings.discord.bot_token) if settings.discord else None
         self._scans: dict[str, _Scan] = {}
+        self._shared = (
+            _SharedAdmission(self._reader, DiscordAdmissionStore(sessionmaker, db_now))
+            if self._reader is not None and sessionmaker is not None
+            else None
+        )
 
     async def read(
         self, *, tenant_id: UUID, guild_id: str, ready_by: float
@@ -182,6 +225,8 @@ class DiscordAdmission:
             return _failed(guild_id, "unavailable", "no_bot_token")
         if not serves_discord_guild(self._settings, int(guild_id)):
             return _failed(guild_id, "denied", "server_not_allowed")
+        if self._shared is not None:
+            return await self._shared.read(tenant_id, guild_id, ready_by)
         # A request that joins a running scan can miss a change made seconds before it asked,
         # and it ends with that scan.
         scan = self._scans.get(guild_id)
@@ -229,3 +274,199 @@ class DiscordAdmission:
 def _failed(guild_id: str, outcome: DiscordFailure, reason: str) -> DiscordFailure:
     log.warning("discord.admission.scan_failed", guild_id=guild_id, outcome=outcome, reason=reason)
     return outcome
+
+
+_SCAN_S = 8.0
+_POLL_S = 0.25
+_CLAIM_TTL = timedelta(seconds=10)
+_FRESH = timedelta(seconds=20)
+_WINDOW = timedelta(seconds=60)
+_MAX_SENDS = 6
+_FALLBACK = frozenset({"rate_limited", "attempts_exhausted", "deadline", "httpx"})
+
+
+def _trim_sends(row: StoredAdmissionRow, now: datetime) -> None:
+    row.send_timestamps = [sent for sent in row.send_timestamps if now - sent < _WINDOW]
+
+
+def _snapshot(
+    row: StoredAdmissionRow, now: datetime, age: timedelta
+) -> SerializedGuildObservation | None:
+    at = row.snapshot_at
+    if (
+        at is None
+        or now - at > age
+        or (row.invalidated_at is not None and at <= row.invalidated_at)
+    ):
+        return None
+    return row.observation
+
+
+def _restore(observation: SerializedGuildObservation, ready_by: float) -> LiveGuild:
+    snapshot = observation.snapshot
+    return LiveGuild(
+        snapshot,
+        raw_facts_of(snapshot),
+        ScanFacts(observation.categories, observation.preview_features),
+        observation.bot_user_id,
+        ready_by,
+    )
+
+
+@dataclass(slots=True)
+class _Coordinator:
+    task: asyncio.Task[LiveGuild | None]
+    waiters: dict[object, float]
+
+
+@dataclass(frozen=True)
+class _Claim:
+    id: str
+    started_at: datetime
+    deadline: float
+
+
+class _SharedAdmission:
+    def __init__(self, reader: _Reader, store: DiscordAdmissionStore) -> None:
+        self._reader = reader
+        self._store = store
+        self._coordinators: dict[UUID, _Coordinator] = {}
+
+    async def read(
+        self, tenant_id: UUID, guild_id: str, ready_by: float
+    ) -> LiveGuild | DiscordFailure:
+        waiter = object()
+        shared = self._coordinators.get(tenant_id)
+        if shared is None:
+            waiters = {waiter: ready_by}
+
+            async def observe() -> LiveGuild | None:
+                cached = await self._run(tenant_id, guild_id, waiters)
+                return None if cached is None else _restore(cached, ready_by)
+
+            task = asyncio.create_task(observe())
+            shared = self._coordinators[tenant_id] = _Coordinator(task, waiters)
+        else:
+            shared.waiters[waiter] = ready_by
+        try:
+            async with asyncio.timeout_at(ready_by):
+                result = await asyncio.shield(shared.task)
+        except TimeoutError:
+            try:
+                async with self._store.lock(tenant_id) as (row, now):
+                    cached = _snapshot(row, now, _WINDOW)
+                result = None if cached is None else _restore(cached, ready_by)
+            except Exception as error:
+                return _failed(guild_id, "unavailable", type(error).__name__)
+        finally:
+            del shared.waiters[waiter]
+        return "unavailable" if result is None else replace(result, ready_by=ready_by)
+
+    async def _run(
+        self, tenant_id: UUID, guild_id: str, waiters: dict[object, float]
+    ) -> SerializedGuildObservation | None:
+        loop = asyncio.get_running_loop()
+        try:
+            while waiters:
+                claim = None
+                look_started = loop.time()
+                async with self._store.lock(tenant_id) as (row, now):
+                    fresh = _snapshot(row, now, _FRESH)
+                    if fresh is not None:
+                        return fresh
+                    remaining = max(waiters.values(), default=0.0) - loop.time()
+                    if remaining <= 0:
+                        return _snapshot(row, now, _WINDOW)
+                    _trim_sends(row, now)
+                    active = (
+                        row.claim_id is not None
+                        and row.claim_expires_at is not None
+                        and row.claim_expires_at > now
+                    )
+                    if not active:
+                        if (
+                            row.next_allowed_start_at is not None
+                            and now < row.next_allowed_start_at
+                        ) or len(row.send_timestamps) + 2 > _MAX_SENDS:
+                            return _snapshot(row, now, _WINDOW)
+                        claim = _Claim(str(uuid4()), now, look_started + _SCAN_S)
+                        row.claim_id = claim.id
+                        row.claim_expires_at = now + _CLAIM_TTL
+                        row.last_started_at = now
+                if claim is not None:
+                    return await self._scan(tenant_id, guild_id, claim)
+                await sleep(min(_POLL_S, remaining))
+            return None
+        except Exception as error:
+            _failed(guild_id, "unavailable", type(error).__name__)
+            return None
+        finally:
+            del self._coordinators[tenant_id]
+
+    async def _reserve_send(self, tenant_id: UUID, claim: str, deadline: float) -> None:
+        async with self._store.lock(tenant_id) as (row, now):
+            if row.claim_id != claim or row.claim_expires_at is None or row.claim_expires_at <= now:
+                raise ReadFailed("claim_lost")
+            if asyncio.get_running_loop().time() >= deadline:
+                raise ReadFailed("deadline")
+            _trim_sends(row, now)
+            if len(row.send_timestamps) < _MAX_SENDS:
+                row.send_timestamps = [*row.send_timestamps, now]
+                return
+        raise RateLimited()
+
+    async def _scan(
+        self, tenant_id: UUID, guild_id: str, claim: _Claim
+    ) -> SerializedGuildObservation | None:
+        async def reserve() -> None:
+            await self._reserve_send(tenant_id, claim.id, claim.deadline)
+
+        observation = None
+        failure = None
+        retry_after = 0.0
+        try:
+            async with asyncio.timeout_at(claim.deadline):
+                live = await self._reader.scan(guild_id, claim.deadline, before_channels=reserve)
+            observation = SerializedGuildObservation(
+                live.snapshot,
+                dict(live.scan.categories),
+                live.scan.preview_features,
+                live.bot_user_id,
+            )
+        except ReadFailed as error:
+            failure = error.reason
+            if isinstance(error, RateLimited):
+                retry_after = error.retry_after
+        except httpx.HTTPError:
+            failure = "httpx"
+        except TimeoutError:
+            failure = "deadline"
+        except Exception as error:
+            # A failed reservation can come from PostgreSQL, as well as a lost claim.
+            # Try to settle the claim even when the reservation's transaction failed.
+            failure = type(error).__name__
+
+        if failure is not None:
+            _failed(guild_id, "unavailable", failure)
+        async with self._store.lock(tenant_id) as (row, now):
+            if row.claim_id != claim.id:
+                return _snapshot(row, now, _FRESH)
+            row.claim_id = None
+            row.claim_expires_at = None
+            if observation is not None:
+                if row.invalidated_at is not None and row.invalidated_at >= claim.started_at:
+                    return None
+                row.observation = observation
+                row.snapshot_at = claim.started_at
+                row.snapshot_claim_id = claim.id
+                row.next_allowed_start_at = None
+                return observation
+            row.next_allowed_start_at = claim.started_at + _FRESH
+            if failure in _FALLBACK:
+                if retry_after:
+                    row.next_allowed_start_at = max(
+                        row.next_allowed_start_at, now + timedelta(seconds=retry_after)
+                    )
+                return _snapshot(row, now, _WINDOW)
+            row.clear_snapshot()
+            return None

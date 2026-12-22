@@ -22,6 +22,7 @@ here or cancelled).
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -71,6 +72,12 @@ class ReadFailed(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+class RateLimited(ReadFailed):
+    def __init__(self, retry_after: float = 0.0) -> None:
+        super().__init__("rate_limited")
+        self.retry_after = retry_after
 
 
 @dataclass(frozen=True)
@@ -225,13 +232,19 @@ class DiscordRestReader:
         params: dict[str, str] | None,
         *,
         deadline: float,
+        before_send: Callable[[], Awaitable[None]] | None = None,
+        abort_on_429: bool = False,
     ) -> object:
         for _attempt in range(self._attempts):
             # Checked again after every wake: another read may have met a 429 meanwhile.
             while (wait := self.limits.until(route) - self._now()) > 0:
+                if abort_on_429:
+                    raise RateLimited(wait)
                 if self._now() + wait > deadline:
                     raise ReadFailed("rate_limited")
                 await asyncio.sleep(wait)
+            if before_send is not None:
+                await before_send()
             try:
                 response = await http.get(path, params=params)
             except httpx.TransportError:
@@ -239,7 +252,9 @@ class DiscordRestReader:
                 continue
             self._note_bucket(route, response)
             if response.status_code == 429:
-                self._note_429(route, response)
+                retry_after = self._note_429(route, response)
+                if abort_on_429:
+                    raise RateLimited(retry_after)
                 continue
             if response.status_code >= 500:
                 await self._backoff(deadline)
@@ -267,7 +282,7 @@ class DiscordRestReader:
             if reset is not None:
                 self._cool(route, reset, is_global=False)
 
-    def _note_429(self, route: str, response: httpx.Response) -> None:
+    def _note_429(self, route: str, response: httpx.Response) -> float:
         body: dict[str, Any] = {}
         try:
             parsed = response.json()
@@ -284,13 +299,15 @@ class DiscordRestReader:
         )
         if body == {} and response.headers.get("X-RateLimit-Scope") is None:
             is_global = True  # not Discord's API answering: hold every route back
-        self._cool(route, self._retry_backoff_s if retry_after is None else retry_after, is_global)
+        delay = self._retry_backoff_s if retry_after is None else retry_after
+        self._cool(route, delay, is_global)
         log.warning(
             "discord.audience.rate_limited",
             route=route.split(":", 1)[0],
             is_global=is_global,
             retry_after=retry_after,
         )
+        return delay
 
     def _cool(self, route: str, seconds: float, is_global: bool) -> None:
         until = self._now() + seconds
@@ -319,7 +336,7 @@ def _seconds(value: object) -> float | None:
         seconds = float(cast("str | float", value))
     except (TypeError, ValueError):
         return None
-    return seconds if seconds >= 0 else None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
 
 
 # --- payloads to the room rule's inputs -------------------------------------------------
