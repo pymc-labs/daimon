@@ -635,6 +635,7 @@ async def decide_read(
                         decision = replace(prior, phase="release", deadline=deadline)
 
                     _check_deadline(loop.time(), ready_by, decision.deadline)
+                    locked.limit_commit(decision.deadline)
                     if prior is not None:
                         revision, release = prior.released
                         recorded = await record_door_release_in(

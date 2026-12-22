@@ -12,7 +12,7 @@ from contextlib import (
 )
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from functools import wraps
+from functools import partial, wraps
 from types import TracebackType
 from typing import TYPE_CHECKING, Concatenate, Literal, Never, Protocol, cast
 from uuid import UUID
@@ -151,6 +151,7 @@ class LockedExecution:
     facts: ExecutionFacts
     snapshot: Callable[[], AbstractAsyncContextManager[AsyncSession]]
     recheck: Callable[[], Awaitable[ExecutionFacts]]
+    limit_commit: Callable[[float], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -589,21 +590,41 @@ class _GuardedTransaction(_OwnedTransaction):
         self._require_xid(result.scalar_one())
 
 
-async def _begin(db: AsyncSession, conn: AsyncConnection, statement: str) -> _GuardedTransaction:
+async def _begin(
+    db: AsyncSession,
+    conn: AsyncConnection,
+    access: Literal["READ WRITE", "READ ONLY"],
+) -> _GuardedTransaction:
+    read_only = access == "READ ONLY"
+    isolation = "REPEATABLE READ" if read_only else "READ COMMITTED"
+    await conn.execution_options(isolation_level=isolation, postgresql_readonly=read_only)
     tx = await db.begin()
     if db.get_transaction() is not tx or not tx.is_active or db.in_nested_transaction():
         raise ExecutionRefused("invalid")
-    await db.execute(text(statement))
+
+    # The driver starts the transaction with its required characteristics.
+    # Its first statement establishes the snapshot and identifies that same
+    # transaction. Keep the isolation visible in database statement traces.
+    result = await db.execute(
+        text(
+            f"/* {isolation} */ SELECT pg_catalog.pg_current_xact_id()::text, "
+            "pg_catalog.current_setting('transaction_isolation'), "
+            "pg_catalog.current_setting('transaction_read_only')"
+        )
+    )
     root = conn.get_transaction()
     if root is None:
         raise ExecutionRefused("unavailable")
     owned = _OwnedTransaction(db, conn, tx, root)
     owned.check()
-    xid = await conn.scalar(text("SELECT pg_catalog.pg_current_xact_id()::text"))
-    owned.check()
+    xid, actual_isolation, actual_access = result.one()
     if not isinstance(xid, str) or not xid:
         raise ExecutionRefused("unavailable")
-    return _GuardedTransaction(db, conn, tx, root, xid)
+    if actual_isolation != isolation.lower() or actual_access != ("on" if read_only else "off"):
+        raise ExecutionRefused("invalid")
+    guarded = _GuardedTransaction(db, conn, tx, root, xid)
+    await guarded.verify()
+    return guarded
 
 
 def _remaining(deadline: float) -> float:
@@ -925,6 +946,8 @@ class _ProtectedTransaction:
     state: Literal["unused", "entered", "closed", "failed", "retired"] = "unused"
     active_snapshot: _GuardedTransaction | None = None
     operation_phase: Literal["unused", "entered", "closed"] | None = None
+    commit_check: Callable[[], None] | None = None
+    cancellation: _OwnedTransaction | None = None
 
     def refuse_use(self) -> Never:
         if self.state != "retired":
@@ -986,7 +1009,7 @@ class _ProtectedTransaction:
     def guard_connections(self) -> None:
         snapshot = self.snapshot_side.sync
 
-        def guard(target: object, *_args: object) -> None:
+        def guard(name: str, target: object, *_args: object) -> None:
             try:
                 self.require_live_owner()
                 if target is snapshot or target is self.inner.sync_session:
@@ -994,17 +1017,28 @@ class _ProtectedTransaction:
                     if self.snapshot_side.ending is not None:
                         self.refuse_use()
                     if self.active_snapshot is None:
-                        # B is executing its initial SET TRANSACTION or
-                        # obtaining its first PostgreSQL transaction ID.
+                        # B is obtaining its first PostgreSQL transaction ID.
                         await_only(self.original.verify())
                         self.require_phase("entered")
                     else:
                         await_only(self.verify_operation("entered"))
                 elif self.operation_phase is not None:
                     await_only(self.verify_operation(self.operation_phase))
-                elif self.original.session_tx.is_active and self.original.connection_tx.is_active:
-                    # The release-only cancellation read starts a new,
-                    # deliberately unprotected transaction after A commits.
+                elif name == "commit" and self.commit_check is not None:
+                    # SQLAlchemy has prepared the session. Its root must still
+                    # own the original PostgreSQL transaction after the flush.
+                    self.require_snapshot()
+                    if target is not self.original.checked_root():
+                        self.refuse_use()
+                    await_only(self.original.verify_driver())
+                    self.require_snapshot()
+                    self.commit_check()
+                elif name == "before_cursor_execute" and self.cancellation is not None:
+                    self.require_snapshot()
+                    if target is not self.original.conn.sync_connection:
+                        self.refuse_use()
+                    self.cancellation.check()
+                else:
                     await_only(self.verify_live())
             except BaseException:
                 if self.state != "retired":
@@ -1019,8 +1053,9 @@ class _ProtectedTransaction:
                 (side.sync, "commit"),
                 (side.db.sync_session, "before_commit"),
             ):
-                event.listen(target, name, guard)
-                self.attempt.permit.callback(event.remove, target, name, guard)
+                listener = partial(guard, name)
+                event.listen(target, name, listener)
+                self.attempt.permit.callback(event.remove, target, name, listener)
 
     def require_snapshot(self) -> None:
         self.require_phase("closed")
@@ -1032,24 +1067,13 @@ class _ProtectedTransaction:
         await self.verify_operation("closed")
         check_time()
 
-        # ORM flushes can still run before the physical commit. At the
-        # connection event the session is prepared, so check the root and
-        # PostgreSQL directly without requiring an active session transaction.
-        root = self.original.checked_root()
-
-        def before_commit(connection: Connection) -> None:
-            self.require_snapshot()
-            if connection is not root:
-                self.refuse_use()
-            await_only(self.original.verify_driver())
-            self.require_snapshot()
-            check_time()
-
-        event.listen(root, "commit", before_commit)
+        # The connection commit event runs after any ORM flush. Keep the
+        # deadline check installed only for the owner's physical commit.
+        self.commit_check = check_time
         try:
             await self.commit()
         finally:
-            event.remove(root, "commit", before_commit)
+            self.commit_check = None
 
     async def commit(self) -> None:
         try:
@@ -1073,11 +1097,7 @@ class _ProtectedTransaction:
             await self.verify_operation("unused")
             self.state = "entered"
             with _execution_errors():
-                tx = await _begin(
-                    self.inner,
-                    self.snapshot_side.conn,
-                    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
-                )
+                tx = await _begin(self.inner, self.snapshot_side.conn, "READ ONLY")
             self.require_phase("entered")
             self.active_snapshot = tx
             await self.verify_operation("entered")
@@ -1157,9 +1177,7 @@ async def _reserved_body[T](
                     return side.db
 
                 outer, inner = session_for(a), session_for(b)
-                original = await _begin(
-                    outer, a.conn, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE"
-                )
+                original = await _begin(outer, a.conn, "READ WRITE")
             transaction = _ProtectedTransaction(attempt, original, inner, b)
             try:
                 context = await prepare(transaction)
@@ -1605,7 +1623,16 @@ async def _execution_body(
             await transaction.verify_live()
             return fresh
 
-        locked = LockedExecution(outer, facts, transaction.snapshot, recheck)
+        commit_deadline = deadline
+
+        def limit_commit(bound: float) -> None:
+            nonlocal commit_deadline
+            transaction.require_snapshot()
+            if not finite_number(bound):
+                transaction.refuse_use()
+            commit_deadline = min(commit_deadline, bound)
+
+        locked = LockedExecution(outer, facts, transaction.snapshot, recheck, limit_commit)
         yield locked
         transaction.require_snapshot()
         with _execution_errors():
@@ -1615,14 +1642,26 @@ async def _execution_body(
             def check_time() -> None:
                 if not _remaining(deadline):
                     raise ExecutionRefused("unavailable")
-                if not _remaining(execution_deadline):
+                if not _remaining(min(execution_deadline, commit_deadline)):
                     raise ExecutionRefused("expired")
 
             await transaction.finish(check_time)
             if phase == "release":
-                await locked.outer.begin()
-                await locked.outer.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
-                await _require_not_cancelled(locked.outer, pin=pin)
+                # Only this transaction may read cancellation after A commits.
+                session_tx = await outer.begin()
+                connection = await outer.connection()
+                root = connection.get_transaction()
+                if connection is not original.conn or root is None:
+                    transaction.refuse_use()
+                cancellation = _OwnedTransaction(outer, connection, session_tx, root)
+                cancellation.check()
+                transaction.cancellation = cancellation
+                try:
+                    await outer.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
+                    await _require_not_cancelled(outer, pin=pin)
+                    cancellation.check()
+                finally:
+                    transaction.cancellation = None
     if loop.time() >= execution_deadline:
         raise ExecutionRefused("expired")
 
