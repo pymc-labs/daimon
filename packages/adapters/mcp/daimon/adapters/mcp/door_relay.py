@@ -25,7 +25,7 @@ from daimon.adapters.mcp.door_transport import (
     public_door_answer,
 )
 from daimon.core.anthropic_guard import AnthropicDisabled, require_anthropic
-from daimon.core.config import Settings
+from daimon.core.config import DoorServer, Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import is_database_io_failure, sqlstate
 from daimon.core.door_decision import ReadDecision, ReadRefusalReason, ReadRefused, decide_read
@@ -198,8 +198,7 @@ async def _confirm_discovery(
     client: AsyncAnthropic,
     resolver: ResolverCache,
     facts: DoorTokenFacts,
-    previous_agent: tuple[str, str] | None = None,
-) -> tuple[tuple[str, str], float] | Literal["access", "unavailable"]:
+) -> float | Literal["access", "unavailable"]:
     authority = facts.authority
     try:
         require_anthropic(client)
@@ -225,17 +224,12 @@ async def _confirm_discovery(
     if saved is None:
         return "access"
     try:
-        agent = (saved.id, saved.name)
-        if (
-            not saved_agent_matches(
-                saved,
-                tenant_id=authority.tenant_id,
-                ma_agent_id=agent[0],
-                agent_name=authority.relay.agent_name,
-            )
-            or derive_agent_uuid(tenant_id=authority.tenant_id, ma_agent_id=agent[0])
-            != authority.agent_id
-            or (previous_agent is not None and agent != previous_agent)
+        agent_id = derive_agent_uuid(tenant_id=authority.tenant_id, ma_agent_id=saved.id)
+        if agent_id != authority.agent_id or not saved_agent_matches(
+            saved,
+            tenant_id=authority.tenant_id,
+            ma_agent_id=saved.id,
+            agent_name=authority.relay.agent_name,
         ):
             return "access"
         agent_arrays(saved)
@@ -252,7 +246,7 @@ async def _confirm_discovery(
         if not is_database_io_failure(error):
             raise
         return "unavailable"
-    return "access" if deadline is None else (agent, deadline)
+    return "access" if deadline is None else deadline
 
 
 def _call_inputs(admitted: DoorRequest) -> tuple[str, dict[str, JsonValue]] | None:
@@ -297,10 +291,14 @@ def build_door_handler(
     client: AsyncAnthropic,
     resolver: ResolverCache,
     sessions: Sessions,
+    parse_request: Callable[
+        [Request, DoorServer], Awaitable[DoorRequest | BufferedDoorReply]
+    ] = parse_door_request,
+    monotonic: Callable[[], float] = lambda: asyncio.get_running_loop().time(),
+    utc_now: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> Callable[[Request], Awaitable[Response]]:
     async def handle_door_request(request: Request) -> Response:
-        loop = asyncio.get_running_loop()
-        request_deadline = loop.time() + 70.0
+        request_deadline = monotonic() + 70.0
         timeout = asyncio.timeout_at(request_deadline)
         server = None
         try:
@@ -335,7 +333,7 @@ def build_door_handler(
                 token = _bearer(request)
                 if token is None:
                     return _refuse(401, "no_bearer", server)
-                admitted = await parse_door_request(request, declaration)
+                admitted = await parse_request(request, declaration)
                 if isinstance(admitted, BufferedDoorReply):
                     reason = {400: "malformed_request", 413: "request_too_large"}.get(
                         admitted.status, "receiver_not_ready"
@@ -346,15 +344,12 @@ def build_door_handler(
                 (workspace,) = declaration.workspaces
                 document: Document | None = None
                 dispatch = None
-                discovery_facts = None
-                first_agent = None
-                call = None
                 if admitted.body["method"] == "tools/call":
                     call = _call_inputs(admitted)
                     if call is None or not call[0] or call[0] != call[0].strip():
                         return _refuse(400, "malformed_request", server)
                     tool_name, arguments = call
-                    if expiry := _expiry_reason(loop.time(), request_deadline):
+                    if expiry := _expiry_reason(monotonic(), request_deadline):
                         return _refuse(503, expiry, server)
                     try:
                         dispatch = await decide_read(
@@ -398,17 +393,17 @@ def build_door_handler(
                     )
                     if isinstance(confirmed, str):
                         return _read_refusal(confirmed, admitted, server)
-                    first_agent, authority_deadline = confirmed
+                    authority_deadline = confirmed
 
                 sign_by = min(request_deadline, authority_deadline)
-                if expiry := _expiry_reason(loop.time(), request_deadline, authority_deadline):
+                if expiry := _expiry_reason(monotonic(), request_deadline, authority_deadline):
                     return _refuse(503, expiry, server)
                 buffered = await buffer_door_reply(
                     admitted,
                     declaration,
                     signer,
                     workspace,
-                    datetime.now(UTC),
+                    utc_now(),
                     document,
                     sign_by=sign_by,
                 )
@@ -418,7 +413,7 @@ def build_door_handler(
                             return _read_refusal("access", admitted, server)
                         if buffered.status == 503:
                             expiry = _expiry_reason(
-                                loop.time(), request_deadline, authority_deadline
+                                monotonic(), request_deadline, authority_deadline
                             )
                             return _refuse(503, expiry or "receiver_not_ready", server)
                         reason = {400: "malformed_request", 413: "request_too_large"}.get(
@@ -432,41 +427,7 @@ def build_door_handler(
                             return _refuse(502, "invalid_response", server)
                         call_id_digest = buffered.call_id_digest
 
-                    if expiry := _expiry_reason(loop.time(), request_deadline):
-                        return _refuse(503, expiry, server)
-                    if dispatch is not None:
-                        assert call is not None
-                        tool_name, arguments = call
-                        try:
-                            release = await decide_read(
-                                sessions,
-                                settings=settings,
-                                client=client,
-                                token=token,
-                                registration=registration,
-                                tool_name=tool_name,
-                                arguments=arguments,
-                                previous=dispatch,
-                            )
-                        except ReadRefused as refusal:
-                            return _read_refusal(refusal.reason, admitted, server)
-                        authority_deadline = release.deadline
-                    else:
-                        assert discovery_facts is not None and first_agent is not None
-                        confirmed = await _confirm_discovery(
-                            sessions,
-                            settings=settings,
-                            client=client,
-                            resolver=resolver,
-                            facts=discovery_facts,
-                            previous_agent=first_agent,
-                        )
-                        if isinstance(confirmed, str):
-                            return _read_refusal(confirmed, admitted, server)
-                        _, final_deadline = confirmed
-                        authority_deadline = min(authority_deadline, final_deadline)
-
-                    if expiry := _expiry_reason(loop.time(), request_deadline, authority_deadline):
+                    if expiry := _expiry_reason(monotonic(), request_deadline):
                         return _refuse(503, expiry, server)
                     try:
                         answer = public_door_answer(admitted, buffered)
@@ -484,7 +445,7 @@ def build_door_handler(
                 finally:
                     del buffered
 
-                if expiry := _expiry_reason(loop.time(), request_deadline, authority_deadline):
+                if expiry := _expiry_reason(monotonic(), request_deadline):
                     return _refuse(503, expiry, server)
                 if call_id_digest is not None:
                     log.info("door.read_released", server=server, call_id_digest=call_id_digest)
