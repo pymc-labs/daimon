@@ -1876,7 +1876,15 @@ async def run(
     except RuntimeError as error:
         routine_error = error
 
+    hard_exit: asyncio.TimerHandle | None = None
+
+    def cancel_hard_exit() -> None:
+        if hard_exit is not None:
+            hard_exit.cancel()
+
     async with contextlib.AsyncExitStack() as stack:
+        # Runs last, so the timer covers every other shutdown step.
+        stack.callback(cancel_hard_exit)
         engine = _engine_override or build_engine(
             str(settings.database.url),
             pool_size=settings.database.pool_size,
@@ -1926,7 +1934,8 @@ async def run(
             stop_event.set()
 
         def on_lock_loss() -> None:
-            event_loop.call_later(OWNER_HARD_EXIT_S, os._exit, 1)
+            nonlocal hard_exit
+            hard_exit = event_loop.call_later(OWNER_HARD_EXIT_S, os._exit, 1)
             if args.once or routine_error is not None:
                 log.error("scheduler.erasure_lock_lost")
             on_signal()

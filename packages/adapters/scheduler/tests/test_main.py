@@ -6440,6 +6440,17 @@ async def test_lost_lock_stops_receiver_dispatch(receiver_startup, monkeypatch, 
             startup.handlers[signal.SIGTERM]()
         return _RECEIVER_PREVIEW
 
+    loop = asyncio.get_running_loop()
+    call_later = loop.call_later
+    hard_exits = []
+
+    def observe_hard_exit(delay, callback, *args, **kwargs):
+        handle = call_later(delay, callback, *args, **kwargs)
+        if callback is os._exit:
+            hard_exits.append(handle)
+        return handle
+
+    monkeypatch.setattr(loop, "call_later", observe_hard_exit)
     monkeypatch.setattr(scheduler_main, "_acquire_advisory_lock", acquire_and_observe)
     monkeypatch.setattr(erasure_fanout, "_exchange", exchange)
     try:
@@ -6447,6 +6458,9 @@ async def test_lost_lock_stops_receiver_dispatch(receiver_startup, monkeypatch, 
             code = await startup.run(*(["--once"] if not limited else []))
         assert posts == [_RECEIVER_REQUEST], "the old scheduler must not send a second POST"
         assert code == 1 and len(ownership) == 1 and ownership[0].closed
+        assert len(hard_exits) == 1 and hard_exits[0].cancelled(), (
+            "a finished shutdown must not leave a timer that ends the process"
+        )
         assert [entry for entry in logs if entry["event"] == "scheduler.erasure_lock_lost"] == [
             {"event": "scheduler.erasure_lock_lost", "log_level": "error"},
         ]
