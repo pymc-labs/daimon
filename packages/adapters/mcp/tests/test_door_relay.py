@@ -73,7 +73,6 @@ from packages.core.tests.test_door_decision import (
     NORTH,
     SECRET,
     SESSION_PATH,
-    _expected_storage,
     _open_north,
 )
 from packages.core.tests.test_door_decision import read_setup as read_setup
@@ -863,7 +862,7 @@ async def test_discovery_works_before_the_session_exists(discovery, wire):
     assert not any(
         name in query.lower()
         for query in sql
-        for name in ("turn_origins", "thread_sessions", "thread_leases", "door_release")
+        for name in ("turn_origins", "thread_sessions", "thread_leases")
     )
     assert [request.path for request in discovery.script.requests] == [
         "/v1/agents",
@@ -1087,65 +1086,6 @@ async def test_a_malformed_session_call_reaches_nobody(
         )
         assert response.status_code == 200
         assert response.json()["result"]["isError"] is True
-
-
-@pytest.mark.parametrize("proof", ["receiver-token", "session"])
-async def test_an_answer_recorded_during_the_read_stops_it(signed_call, read_setup, wire, proof):
-    """A second read of one message: the turn's row records the first while this one is decided."""
-    setup, options = read_setup, {}
-    authority = setup.issued.facts.authority
-    if proof == "session":
-        async with setup.sessions.begin() as db:
-            _, jti, expires_at = await mint_chat_mcp_token(
-                db,
-                account_id=authority.account_id,
-                agent_id=authority.agent_id,
-                secret=SECRET.encode(),
-                now=_at(1),
-                chat_session_id=authority.relay.grant,
-            )
-        credential = SessionCredential(
-            tenant_id=authority.tenant_id,
-            account_id=authority.account_id,
-            agent_id=authority.agent_id,
-            grant=authority.relay.grant,
-            hold=None,
-            jti=jti,
-            expires_at=expires_at,
-            asker_user_id=ASKER,
-        )
-        options = {"path": RELAY, "credential": credential}
-    revision, evidence = await _expected_storage(setup)
-
-    async def record(request):
-        if request.url.path == SESSION_PATH:
-            await setup.change_origin(
-                door_release_revision=revision, door_release_evidence=evidence
-            )
-
-    setup.interleave = record
-    setup.queue()
-    response = await signed_call.request(CALL, **options)
-    assert response.status_code == 200
-    if proof == "session":
-        assert response.json() == {
-            "jsonrpc": "2.0",
-            "id": CALL["id"],
-            "result": {
-                "isError": True,
-                "content": [{"type": "text", "text": json.loads(MENTION)["error"]["message"]}],
-            },
-        }
-    else:
-        assert response.content == MENTION
-    assert not wire.posts and not wire.signatures
-
-    setup.interleave = None
-    await setup.change_origin(door_release_revision=None, door_release_evidence=None)
-    setup.queue()
-    wire.replies.append(_json_reply(RESULT))
-    response = await signed_call.request(CALL, **options)
-    assert (response.status_code, response.content) == (200, RESULT)
 
 
 def _validation_error():

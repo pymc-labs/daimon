@@ -53,14 +53,11 @@ test_live_discord_next_request_sees_changed_permissions = (
 test_live_discord_validates_the_actual_audience = (
     receiver.test_live_discord_validates_the_actual_audience
 )
-test_read_checks_disposition_before_provider_and_under_lock = (
-    receiver.test_read_checks_disposition_before_provider_and_under_lock
-)
 test_read_compares_the_original_mapping_after_provider_retrieval = (
     receiver.test_read_compares_the_original_mapping_after_provider_retrieval
 )
-test_read_dispatch_and_release_keep_the_original_request = (
-    receiver.test_read_dispatch_and_release_keep_the_original_request
+test_read_dispatch_keeps_the_original_request = (
+    receiver.test_read_dispatch_keeps_the_original_request
 )
 test_read_rechecks_ordinary_connections_and_operator_permission = (
     receiver.test_read_rechecks_ordinary_connections_and_operator_permission
@@ -125,7 +122,7 @@ async def test_both_proofs_give_the_same_decision(api, read_setup):
     by_token = await _dispatch_with(setup, api, setup.mounted.token)
     by_session = await _dispatch(setup, api)
     assert by_session.document_bytes == by_token.document_bytes == _document_bytes(setup)
-    for field in ("pin", "operation", "arguments_json", "history", "released", "registration"):
+    for field in ("pin", "operation", "arguments_json", "history", "registration"):
         assert getattr(by_session, field) == getattr(by_token, field), field
     # One identity: person, agent, session row, grant, hold and seals.
     assert by_session.facts.authority == by_token.facts.authority

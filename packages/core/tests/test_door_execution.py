@@ -27,7 +27,6 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.call_place import CallPlace
 from daimon.core.config import Settings
 from daimon.core.door_registration import eligible_door_registrations
-from daimon.core.door_release import DoorRelease, ReleasedReceiver
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import DoorAuthority, DoorTokenFacts, mint_door_mcp_token
 from daimon.core.mcp_identity import RelayBinding
@@ -2766,24 +2765,7 @@ async def test_stop_revocation_refuses_with_live_execution(
         revision, evidence, withheld = None, None, None
         if populated:
             revision, withheld = 7, True
-            evidence = DoorRelease(
-                v=1,
-                thread_type=11,
-                category_id="10",
-                viewer_ids=("7",),
-                policy_digest="0123456789abcdef" * 4,
-                receivers=(
-                    ReleasedReceiver(
-                        name="receiver-a",
-                        registration_digest=run.authority.registration.digest,
-                        space_name="example",
-                        operation_agent="agent-a",
-                        tool_key="receiver-a/summary",
-                        rooms=("discord:1:11",),
-                        open_threads=("discord:1:12",),
-                    ),
-                ),
-            ).model_dump(mode="json")
+            evidence = _WITHHELD_RELEASE_EVIDENCE
             await run.set_origin(
                 door_release_revision=revision,
                 door_release_evidence=evidence,

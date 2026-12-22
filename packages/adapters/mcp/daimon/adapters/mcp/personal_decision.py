@@ -1,4 +1,4 @@
-"""Authorize one personal request before exchange or before release."""
+"""Authorize one personal request before exchange."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ from daimon.core.anthropic_guard import AnthropicDisabled
 from daimon.core.config import DoorServer, Settings
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.defaults.ma_index import list_agents_by_tenants
-from daimon.core.discord_admission import DiscordAdmission, LiveGuild
+from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.door_approval import Decision
 from daimon.core.door_execution import (
     ExecutionRefused,
@@ -53,7 +53,6 @@ from daimon.core.personal_access import (
     PersonalEvidenceRequest,
     PersonalScope,
     personal_read_document,
-    personal_scope_covers,
 )
 from daimon.core.scope import DeploymentDefault
 from daimon.core.signed_evidence import (
@@ -121,12 +120,6 @@ class PersonalDecision:
     @property
     def document(self) -> Document | None:
         return None if self.audience is None else read_document(self.audience)
-
-
-@dataclass(frozen=True, slots=True, repr=False)
-class PersonalRelease:
-    original: PersonalDecision
-    deadline: float
 
 
 def _normalize(admitted: DoorRequest) -> tuple[DoorRequest, bytes]:
@@ -265,9 +258,8 @@ async def _observe(
     token: str,
     target: PersonalRegistration,
     admitted: DoorRequest,
-    previous: PersonalDecision | None,
     ready_by: float,
-) -> PersonalDecision | PersonalRelease:
+) -> PersonalDecision:
     request, body = _normalize(admitted)
     protocol = request.protocol
     tool: str | None = None
@@ -282,13 +274,6 @@ async def _observe(
 
     pinned: _Binding | None = None
     credential_end: float | None = None
-    if previous is not None:
-        if (previous.protocol, previous.body) != (protocol, body):
-            raise PersonalRefused("changed")
-        pinned = previous.binding
-        credential_end = previous.credential_deadline
-        _require_live(credential_end)
-
     while True:
         limit = ready_by if credential_end is None else min(ready_by, credential_end)
         _require_live(limit)
@@ -316,14 +301,11 @@ async def _observe(
         if declaration is None:
             raise PersonalRefused("connection")
         server = declaration.model_copy(deep=True)
-        live: LiveGuild | None = None
-        if previous is None:
-            observed = await discord.read(
-                tenant_id=identity.tenant_id, guild_id=identity.workspace_id, ready_by=limit
-            )
-            if isinstance(observed, str):
-                raise PersonalRefused("membership" if observed == "denied" else "unavailable")
-            live = observed
+        observed = await discord.read(
+            tenant_id=identity.tenant_id, guild_id=identity.workspace_id, ready_by=limit
+        )
+        if isinstance(observed, str):
+            raise PersonalRefused("membership" if observed == "denied" else "unavailable")
         evidence_request = PersonalEvidenceRequest(
             identity,
             target,
@@ -332,10 +314,10 @@ async def _observe(
             deployment,
             tool,
             arguments,
-            live,
+            observed,
         )
         _require_live(limit)
-        outcome: PersonalDecision | PersonalRelease | None = None
+        outcome: PersonalDecision | None = None
         async with locked_personal_read(
             sessions,
             tenant_id=identity.tenant_id,
@@ -367,24 +349,17 @@ async def _observe(
                 credential_end = min(credential_end, confirmed_end)
                 reads, audience = _admit(result, server, tool, request)
                 deadline = min(limit, credential_end, result.deadline)
-                if previous is None:
-                    outcome = PersonalDecision(
-                        binding,
-                        protocol,
-                        body,
-                        server,
-                        result.scope,
-                        reads,
-                        audience,
-                        credential_end,
-                        deadline,
-                    )
-                else:
-                    if not personal_scope_covers(previous.scope, result.scope):
-                        raise PersonalRefused("changed")
-                    if not set(previous.reads).issubset(reads):
-                        raise PersonalRefused("changed")
-                    outcome = PersonalRelease(previous, deadline)
+                outcome = PersonalDecision(
+                    binding,
+                    protocol,
+                    body,
+                    server,
+                    result.scope,
+                    reads,
+                    audience,
+                    credential_end,
+                    deadline,
+                )
                 _require_live(deadline)
             elif result != "synchronizing":
                 if result == "connection":
@@ -416,8 +391,7 @@ async def decide_personal(
     token: str,
     target: PersonalRegistration,
     admitted: DoorRequest,
-    previous: PersonalDecision | None = None,
-) -> PersonalDecision | PersonalRelease:
+) -> PersonalDecision:
     started = asyncio.get_running_loop().time()
     ready_by = started + FACTS_WAIT_S
     try:
@@ -434,28 +408,22 @@ async def decide_personal(
                 token,
                 target,
                 admitted,
-                previous,
                 ready_by,
             )
     except PersonalRefused:
-        if previous is None:
-            raise
+        raise
     except PersonalIdentityChanged as error:
-        if previous is None:
-            if isinstance(entrance, PersonalAccountVerifier):
-                raise PersonalRefused(error.failure) from None
-            raise PersonalRefused("membership") from None
+        if isinstance(entrance, PersonalAccountVerifier):
+            raise PersonalRefused(error.failure) from None
+        raise PersonalRefused("membership") from None
     except ExecutionRefused as error:
-        if previous is None:
-            if error.reason == "changed":
-                raise PersonalRefused("membership") from None
-            if error.reason == "expired":
-                raise PersonalRefused("invalid") from None
-            raise PersonalRefused("unavailable") from None
+        if error.reason == "changed":
+            raise PersonalRefused("membership") from None
+        if error.reason == "expired":
+            raise PersonalRefused("invalid") from None
+        raise PersonalRefused("unavailable") from None
     except Exception as error:
         operational = (AnthropicDisabled, AnthropicError, MuxError, httpx.HTTPError)
         if not isinstance(error, operational) and not is_database_io_failure(error):
             raise
-        if previous is None:
-            raise PersonalRefused("unavailable") from None
-    raise PersonalRefused("changed")
+        raise PersonalRefused("unavailable") from None
