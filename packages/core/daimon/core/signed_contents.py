@@ -32,7 +32,6 @@ THREAD_PARENT_TYPES: Final[Mapping[int, frozenset[int]]] = MappingProxyType(
 
 _ID = re.compile(r"[1-9][0-9]*")
 _PREVIEW_FEATURES = frozenset({"DISCOVERABLE", "PREVIEW_ENABLED"})
-_SCAN_FACT_KEYS = frozenset({"v", "categories", "preview_features"})
 
 
 @dataclass(frozen=True, slots=True)

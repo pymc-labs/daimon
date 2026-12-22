@@ -7,6 +7,7 @@ import ssl
 from collections.abc import Awaitable, Callable
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import fields, replace
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -1905,7 +1906,6 @@ def test_personal_bot_checks_are_total(room_key, parent, bot, expected):
     ("case", "expected"),
     [
         ("valid", None),
-        ("read-only", "invalid"),
         ("clock-regression", "invalid"),
         ("expired", "unavailable"),
         ("nonfinite-deadline", "unavailable"),
@@ -1934,16 +1934,72 @@ async def test_personal_confirmation_checks_the_live_window(
         candidate = replace(candidate, deadline=float("inf"))
     elif case == "unbound-bot":
         candidate = replace(candidate, proof=replace(candidate.proof, bot_user_id="x"))
-    if case == "read-only":
-        async with room.snapshot() as outer:
-            result = await personal_access.confirm_personal_evidence(outer, candidate=candidate)
-    else:
-        async with room.outer(2 if case == "clock-regression" else 5) as outer:
-            result = await personal_access.confirm_personal_evidence(outer, candidate=candidate)
+    async with room.outer(2 if case == "clock-regression" else 5) as outer:
+        result = await personal_access.confirm_personal_evidence(outer, candidate=candidate)
     if expected is None:
         assert _confirmed(result).deadline == candidate.deadline
     else:
         assert result == expected
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["repeatable read, read only", "read committed, read only", "repeatable read, read write"],
+)
+async def test_personal_confirmation_requires_a_writable_read_committed_transaction(
+    certified_room, pinned_identity, mode
+):
+    room = certified_room
+    candidate = _candidate(await _observe(room, _request(pinned_identity, room=room)))
+    async with room.sessions.begin() as outer:
+        await outer.execute(text(f"SET TRANSACTION ISOLATION LEVEL {mode}"))
+        await _clock(outer, 5)
+        assert (
+            await personal_access.confirm_personal_evidence(outer, candidate=candidate) == "invalid"
+        )
+
+
+_INVALID_MONOTONIC = (
+    pytest.param(float("nan"), id="nan"),
+    pytest.param(float("inf"), id="positive-infinity"),
+    pytest.param(float("-inf"), id="negative-infinity"),
+    pytest.param(-1, id="negative"),
+    pytest.param(True, id="bool"),
+)
+
+
+@pytest.mark.parametrize("clock", _INVALID_MONOTONIC)
+async def test_personal_snapshot_rejects_an_invalid_clock_sample(
+    certified_room, pinned_identity, monkeypatch, clock
+):
+    room = certified_room
+    request = _request(pinned_identity, live=room.live(ready_by=120.0))
+    load_policy = AsyncMock(wraps=signed_evidence.load_access_policy_and_revision)
+    monkeypatch.setattr(signed_evidence, "load_access_policy_and_revision", load_policy)
+    monkeypatch.setattr(signed_evidence, "_monotonic", lambda: clock)
+
+    assert await _observe(room, request) == "unavailable"
+    load_policy.assert_not_awaited()
+
+
+@pytest.mark.parametrize("clock", _INVALID_MONOTONIC)
+async def test_personal_deadline_rejects_an_invalid_clock_sample(
+    certified_room, pinned_identity, monkeypatch, clock
+):
+    room = certified_room
+    request = _request(pinned_identity, live=room.live(ready_by=120.0))
+    monkeypatch.setattr(signed_evidence, "_monotonic", lambda: 100.0)
+    real_deadline = personal_access.evidence_deadline
+
+    def deadline(**window):
+        with monkeypatch.context() as patch:
+            patch.setattr(signed_evidence, "_monotonic", lambda: clock)
+            return real_deadline(**window)
+
+    checked_deadline = Mock(side_effect=deadline)
+    monkeypatch.setattr(personal_access, "evidence_deadline", checked_deadline)
+    assert await _observe(room, request) == "unavailable"
+    checked_deadline.assert_called_once()
 
 
 @pytest.mark.parametrize(

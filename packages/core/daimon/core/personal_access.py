@@ -1357,15 +1357,6 @@ def _compare_observations(
         return "unavailable"
     if before.local_agents != after.local_agents:
         return "unavailable"
-    if (
-        before.raw_guild != after.raw_guild
-        or before.raw_roles != after.raw_roles
-        or before.raw_members != after.raw_members
-        or before.raw_channels != after.raw_channels
-        or before.raw_overwrites != after.raw_overwrites
-        or before.ordinary != after.ordinary
-    ):
-        return "invalid"
     return None
 
 

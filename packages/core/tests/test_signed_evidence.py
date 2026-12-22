@@ -76,7 +76,9 @@ from daimon.testing.db import statements
 from daimon.testing.factories import make_account, make_tenant
 from daimon_door import Document, Person
 from sqlalchemy import event, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 from .stores.test_discord_raw_facts import CATEGORY, FACTS, GENERAL, GUILD, SMALL, TEAM, THREAD, VR
 from .test_place_decision import _rule, _switch
@@ -1691,6 +1693,51 @@ async def test_cancelled_evidence_releases_the_snapshot(certified_room, monkeypa
                 await asyncio.gather(task, return_exceptions=True)
     assert len(used) == 1 and not used[0].in_transaction()
     await room.candidate()
+
+
+async def test_live_evidence_rejects_corrupt_policy_without_logging(certified_room):
+    room = certified_room
+    await room.write(
+        "UPDATE tenant_access_policies SET policy=CAST(:policy AS jsonb) WHERE tenant_id=:tenant",
+        policy=json.dumps({"spaces": "not a map"}),
+    )
+
+    with capture_logs() as logs:
+        assert await room.read() == EvidenceRefused("invalid")
+    assert logs == []
+
+
+async def test_live_evidence_propagates_database_errors(certified_room, monkeypatch):
+    room = certified_room
+
+    async def broken_sql(session, **_):
+        await session.execute(text("SELECT * FROM example_missing_relation"))
+
+    monkeypatch.setattr(signed_evidence, "load_access_policy_and_revision", broken_sql)
+    with capture_logs() as logs, pytest.raises(DBAPIError, match="example_missing_relation"):
+        await room.read()
+    assert logs == []
+
+
+async def test_live_evidence_expires_while_calculating_rooms(certified_room, monkeypatch):
+    room = certified_room
+    live = _live_guild(room.raw, ready_by=120.0)
+    now = 100.0
+    original_rooms = type(live).rooms
+
+    def rooms(observation, policy, checked_at):
+        nonlocal now
+        result = original_rooms(observation, policy, checked_at)
+        now = live.ready_by
+        return result
+
+    monkeypatch.setattr(signed_evidence, "_monotonic", lambda: now)
+    monkeypatch.setattr(type(live), "rooms", rooms)
+    async with room.snapshot() as reader:
+        assert await signed_evidence_in(
+            reader, caller=room.caller, operation=OPERATION, live=live
+        ) == EvidenceRefused("unavailable")
+    assert now == live.ready_by
 
 
 async def test_no_duplicate_reads_or_secondary_placement(
