@@ -217,7 +217,8 @@ async def test_only_the_asker_can_answer_once(card_case, answer_index, state, no
     assert not _buttons(card.transport.edits[-1])
     assert result.result().allow is (state == "approved")
     if state == "denied":
-        assert result.result().deny_message == REFUSE_WRITE_NEEDS_PERSON
+        reason = result.result().deny_message
+        assert reason is not None and reason.startswith("The user denied ")
         assert (
             await card.case.commit(card.case.claim(), seconds=2)
         ).outcome is not proofs.Outcome.CLAIMED
@@ -242,7 +243,11 @@ async def test_turn_ends_with_the_stored_notice(card_case, end):
 
     card.transport.before_enable_ack = end_on_enable
     result = await card.run()
-    assert not result.allow and result.deny_message == REFUSE_WRITE_NEEDS_PERSON
+    assert not result.allow and result.deny_message is not None
+    if end == "stop":
+        assert result.deny_message == REFUSE_WRITE_NEEDS_PERSON
+    else:
+        assert result.deny_message.startswith("Nobody approved ")
     assert not any(isinstance(event, proofs.Press) for event in card.events)
     assert (await card.stored()).status == ("retired" if end == "stop" else "expired")
     notice = "This approval is no longer available." if end == "stop" else "Expired"
@@ -312,15 +317,14 @@ async def test_restarted_process_answers_privately_without_touching_the_row(card
 
 
 @pytest.mark.parametrize("card_case", ["fence"], indirect=True)
-async def test_unshowable_card_counts_until_expiry(card_case):
+async def test_unshowable_card_does_not_block_the_next_request(card_case):
     card = RunningCard(card_case)
     result = await card.run()
     assert not result.allow and result.deny_message == REFUSE_WRITE_NEEDS_PERSON
     assert not card.transport.sent and not card.events
-    assert await card.stored() == card.issued.row
+    assert (await card.stored()).status == "retired"
 
     for index in range(MAX_OPEN_PER_ORIGIN - 1):
         await card.case.issue_row(f"other-{index}", seconds=40)
     next_ask = card.case.issue("next")
-    assert (await card.case.commit(next_ask, seconds=1)).outcome is proofs.Outcome.REFUSED
-    assert (await card.case.commit(next_ask, seconds=20)).outcome is proofs.Outcome.ISSUED
+    assert (await card.case.commit(next_ask, seconds=1)).outcome is proofs.Outcome.ISSUED

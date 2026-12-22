@@ -21,6 +21,7 @@ from daimon.core.posted_controls.lifecycle import edit_card_within
 from daimon.core.stores import write_proofs as proofs
 from daimon.core.stores.domain import WriteProofRow
 from daimon.core.stores.mux_state import Clock, database_clock
+from daimon.core.turn.approvals import not_approved_message
 from daimon.core.turn.posture import ToolConfirmationResult
 
 import discord
@@ -329,8 +330,8 @@ class RoomWriteApprovals:
         allowed = False
         press_started = False
         try:
-            # An unshowable card, or an uncertain first send, leaves the committed
-            # pending row counting against this request until expiry.
+            # An unshowable card, or an uncertain first send, retires the committed
+            # row below, so it does not block this person's next request.
             pages = _pages(approval.card)
             disabled = _view(
                 pages[-1], notice=approval.card.decision, card=approval.card, proof=row.id
@@ -403,7 +404,7 @@ class RoomWriteApprovals:
             if receive.cancelled():
                 self._waiters.pop(row.id, None)
             try:
-                if stopped.is_set() or (current.status == "pending" and message is not None):
+                if stopped.is_set() or current.status == "pending":
                     allowed = False
                     closed = await _close_unanswered(
                         sessions,
@@ -427,7 +428,14 @@ class RoomWriteApprovals:
                     self._running.remove(row.id)
                     await asyncio.gather(stop_task, return_exceptions=True)
         if not allowed or message is None:
-            return _DENIED
+            if current.status not in ("denied", "expired"):
+                return _DENIED
+            return ToolConfirmationResult(
+                allow=False,
+                deny_message=not_approved_message(
+                    f"{row.server}/{row.tool}", expired=current.status == "expired"
+                ),
+            )
 
         visible_message = message
         visible_card = approval.card
