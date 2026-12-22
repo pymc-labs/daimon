@@ -24,6 +24,7 @@ from daimon.testing.factories import make_ledger_entry, make_tenant, make_tenant
 from daimon.testing.ma import MARouter
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
+from daimon.testing.stopped_clock import stopped_clock
 from daimon.testing.turn_fakes import deps_for
 from daimon.testing.turn_router import turn_events
 from mux.testing.drivers.anthropic.ma import (
@@ -402,13 +403,19 @@ async def test_a_burst_waits_for_quiet_then_answers_once(real_dm, monkeypatch):
 
 async def test_an_approval_reply_goes_straight_through(real_dm, monkeypatch):
     await _known_conversation(real_dm, monkeypatch, 5.0)
-    started = asyncio.get_running_loop().time()
     question, approval = _typed("check this", 301), _typed("yes", 302)
-    first = asyncio.create_task(real_dm.cog.on_message(question))
-    await asyncio.sleep(0.1)
-    await real_dm.cog.on_message(approval)
-    await first
-    assert asyncio.get_running_loop().time() - started < 4.0, "the window did not run its length"
+    marked = asyncio.Event()
+
+    async def mark(_emoji):
+        marked.set()
+
+    question.add_reaction.side_effect = mark
+    with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
+        async with asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(real_dm.cog.on_message(question))
+            await clock.finish(marked.wait())
+            await clock.finish(real_dm.cog.on_message(approval))
+            await clock.finish(first)  # The approval closes the window at once.
     prompts = model_prompts(real_dm.provider)
     assert len(prompts) == 3, "the approval is its own turn"
     assert prompts[1].endswith("check this") and prompts[2].endswith("yes")
@@ -416,10 +423,9 @@ async def test_an_approval_reply_goes_straight_through(real_dm, monkeypatch):
 
 async def test_a_lone_approval_reply_is_never_held(real_dm, monkeypatch):
     await _known_conversation(real_dm, monkeypatch, 5.0)
-    started = asyncio.get_running_loop().time()
     approval = _typed("yes", 401)
-    await real_dm.cog.on_message(approval)
-    assert asyncio.get_running_loop().time() - started < 4.0
+    with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
+        await clock.finish(real_dm.cog.on_message(approval))
     approval.add_reaction.assert_not_awaited()
     assert model_prompts(real_dm.provider)[-1].endswith("yes")
 

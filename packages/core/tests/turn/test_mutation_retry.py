@@ -35,6 +35,7 @@ from daimon.core.turn.io import (
 from daimon.core.turn.persistence import MutationRetry, TurnPersistence, UncertainSend
 from daimon.core.turn.posture import BillingExempt
 from daimon.testing.factories import make_tenant
+from daimon.testing.stopped_clock import stopped_clock
 from daimon.testing.turn_fakes import RecordingLifecycle
 from mux.contracts.ids import ChannelRef, ResourceRef, Scope, ThreadRef
 from mux.contracts.resources import ProviderBinding
@@ -355,7 +356,7 @@ async def test_the_lease_wait_deadline_bounds_retries_by_default(
 
 
 async def test_cancellation_during_the_backoff_wait_stops_without_another_send(
-    stores: Callable[[], PostgresStateStore],
+    stores: Callable[[], PostgresStateStore], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = stores()
     cancel = asyncio.Event()
@@ -363,19 +364,26 @@ async def test_cancellation_during_the_backoff_wait_stops_without_another_send(
     transport.queue(rate_limited({"retry-after": "10"}))
     persistence = context(store, retry=MutationRetry(policy=FAST, cancel=cancel))
 
-    async def cancel_after_the_first_attempt() -> None:
-        # Once the refusal is recorded the sender is in its 10 s backoff.
-        while (await statuses(store))[:1] != ["failed"]:
-            await asyncio.sleep(0.01)
-        cancel.set()
+    backing_off = asyncio.Event()
+    wait = persistence._wait_to_retry
 
-    started = time.monotonic()
+    async def observe_backoff(delay: float, *, honour_cancel: bool) -> bool:
+        backing_off.set()
+        return await wait(delay, honour_cancel=honour_cancel)
+
+    monkeypatch.setattr(persistence, "_wait_to_retry", observe_backoff)
+
     async with transport.client() as client:
-        canceller = asyncio.create_task(cancel_after_the_first_attempt())
-        with pytest.raises(anthropic.RateLimitError) as caught:
-            await send(persistence, client)
-        await canceller
-    assert time.monotonic() - started < 2.0
+        with stopped_clock("time.monotonic") as clock:
+
+            async def cancel_during_backoff() -> None:
+                await backing_off.wait()
+                cancel.set()
+
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(cancel_during_backoff())
+                with pytest.raises(anthropic.RateLimitError) as caught:
+                    await clock.finish(send(persistence, client))
     transport.assert_consumed()
     assert len(transport.requests) == 1
     assert "retry abandoned: cancelled" in notes(caught.value)

@@ -11,7 +11,7 @@ import pytest
 import pytest_asyncio
 from daimon.core.db import build_session_factory
 from daimon.core.stores import tenant_ledger
-from daimon.testing.db import build_test_engine
+from daimon.testing.db import build_test_engine, wipe_schema
 from daimon.testing.db import db_clean as db_clean
 from daimon.testing.db import db_engine as db_engine
 from daimon.testing.db import db_schema as db_schema
@@ -50,21 +50,24 @@ async def schema_engine(
     # Seed a Tenant — the routine row's tenant_id FK points at it.
     # Seed a positive balance so the admission gate (is_over_balance)
     # does not block scheduled fires — these e2e tests exercise the fire path, not the gate.
-    async with sm() as s, s.begin():
-        tenant = await make_tenant(s, platform="discord", workspace_id="e2e-guild-a")
-        tenant_id = tenant.id
-        await tenant_ledger.insert_entry(
-            s,
-            tenant_id=tenant_id,
-            delta_usd=Decimal("100"),
-            reason="test-seed",
-            idempotency_key=f"test-seed:{tenant_id}",
-        )
-
     try:
+        async with sm() as s, s.begin():
+            tenant = await make_tenant(s, platform="discord", workspace_id="e2e-guild-a")
+            tenant_id = tenant.id
+            await tenant_ledger.insert_entry(
+                s,
+                tenant_id=tenant_id,
+                delta_usd=Decimal("100"),
+                reason="test-seed",
+                idempotency_key=f"test-seed:{tenant_id}",
+            )
         yield engine, sm, tenant_id
     finally:
-        await engine.dispose()
+        try:
+            assert engine.pool.checkedout() == 0, "scheduler test left a connection checked out"
+            await wipe_schema(engine, db_schema, lock_timeout="30s")
+        finally:
+            await engine.dispose()
 
 
 @pytest.fixture(autouse=True)

@@ -26,6 +26,7 @@ from daimon.core.errors import TurnError
 from daimon.core.stores.domain import Role
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.testing.factories import make_account, make_dm_conversation, make_tenant
+from daimon.testing.stopped_clock import stopped_clock
 from pydantic import SecretStr
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -443,15 +444,18 @@ async def test_a_burst_of_dms_is_one_turn_after_the_quiet_gap(
 async def test_an_approval_reply_in_a_burst_is_its_own_turn_without_waiting(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    runtime, _client, reply = await _burst_setup(db_session_factory, monkeypatch, 5.0)
-    started = asyncio.get_running_loop().time()
-    first = asyncio.create_task(
-        dm_module.handle_direct_message(runtime, _dm("install it", "2.1"), team_id=_TEAM)
-    )
-    await asyncio.sleep(0.1)
-    await dm_module.handle_direct_message(runtime, _dm("yes", "2.2"), team_id=_TEAM)
-    await first
-    assert asyncio.get_running_loop().time() - started < 4.0
+    runtime, client, reply = await _burst_setup(db_session_factory, monkeypatch, 5.0)
+
+    async def send_burst() -> None:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(
+                dm_module.handle_direct_message(runtime, _dm("install it", "2.1"), team_id=_TEAM)
+            )
+            async with _first_held_at_its_mark(client):
+                await dm_module.handle_direct_message(runtime, _dm("yes", "2.2"), team_id=_TEAM)
+
+    with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
+        await clock.finish(send_burst())  # The approval closes the window at once.
     assert [call.kwargs["text"] for call in reply.await_args_list] == ["install it", "yes"]
 
 
@@ -459,9 +463,10 @@ async def test_a_lone_approval_reply_is_never_held(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runtime, client, reply = await _burst_setup(db_session_factory, monkeypatch, 5.0)
-    started = asyncio.get_running_loop().time()
-    await dm_module.handle_direct_message(runtime, _dm("yes", "3.1"), team_id=_TEAM)
-    assert asyncio.get_running_loop().time() - started < 4.0
+    with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
+        await clock.finish(
+            dm_module.handle_direct_message(runtime, _dm("yes", "3.1"), team_id=_TEAM)
+        )
     reply.assert_awaited_once()
     client.reactions_add.assert_not_awaited()
 

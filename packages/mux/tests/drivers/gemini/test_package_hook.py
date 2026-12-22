@@ -2,8 +2,9 @@
 
 import json
 import os
+import shlex
+import shutil
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
@@ -17,13 +18,14 @@ ALLOW = {"decision": "allow"}
 INSTALLED = ["apt-get update -qq", "apt-get install -y -qq gh", "python3 -m pip install -q duckdb"]
 
 
-def stub_managers(tmp_path: Path, *, failing: str = "", slow: float = 0) -> None:
+def stub_managers(tmp_path: Path, *, failing: str = "", held: bool = False) -> None:
     """Stub apt-get, pip and npm to log their calls; `failing` exits 1 with an error line."""
     bin_ = tmp_path / "bin"
     bin_.mkdir(exist_ok=True)
     for name in ("apt-get", "python3", "npm"):
         fail = f'echo "E: {name} could not fetch" >&2; exit 1' if name == failing else "exit 0"
-        (bin_ / name).write_text(f'#!/bin/sh\nsleep {slow}\necho "{name} $*" >>"$CALLS"\n{fail}\n')
+        gate = 'while [ ! -f "$TMPDIR/release-install" ]; do sleep 0.02; done\n' if held else ""
+        (bin_ / name).write_text(f'#!/bin/sh\n{gate}echo "{name} $*" >>"$CALLS"\n{fail}\n')
     (bin_ / "sudo").write_text('#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n')
     for stub in bin_.iterdir():
         stub.chmod(0o755)
@@ -96,11 +98,24 @@ def test_hook_when_install_is_slow_then_denies_within_the_wait_and_installs_on(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The install outlives the gated call in a detached worker; a later call sees it done."""
-    stub_managers(tmp_path, slow=1.5)
-    started = time.monotonic()
-    first = run_hook(tmp_path, monkeypatch, wait=1)
-    assert time.monotonic() - started < 4, "the hook returns at its wait, not the install's end"
-    assert first["decision"] == "deny" and "still installing" in first["reason"], "says why"
+    stub_managers(tmp_path, held=True)
+    real_sleep = shutil.which("sleep")
+    assert real_sleep is not None
+    clock = tmp_path / "bin" / "sleep"
+    clock.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = 1 ]; then echo tick >>"$TMPDIR/hook-ticks"; exit 0; fi\n'
+        f'exec {shlex.quote(real_sleep)} "$@"\n'
+    )
+    clock.chmod(0o755)
+    try:
+        first = run_hook(tmp_path, monkeypatch, wait=1)
+        assert first["decision"] == "deny" and "still installing" in first["reason"], "says why"
+        assert (tmp_path / "hook-ticks").read_text().splitlines() == ["tick"]
+        assert calls(tmp_path) == [], "the hook returns while the installer is still held"
+    finally:
+        (tmp_path / "release-install").touch()
+        clock.unlink()
     assert run_hook(tmp_path, monkeypatch) == ALLOW, "the background install finishes"
     assert calls(tmp_path) == INSTALLED, "the install ran once, not once per tool call"
 

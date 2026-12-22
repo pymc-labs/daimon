@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import re
-import time
 import uuid
 import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable
@@ -212,16 +211,17 @@ async def test_a_rate_limited_fetch_does_not_wait_out_retry_after() -> None:
             payload={"ok": False, "error": "ratelimited"},
             repeat=True,
         )
-        started = time.monotonic()
-        xml = await build_channel_context_xml(
-            client,
-            channel=_CHANNEL,
-            trigger_ts=_TRIGGER,
-            user_query="q",
-            read_policy=_read_policy(),
-        )
+        with stopped_clock() as clock:
+            xml = await clock.finish(
+                build_channel_context_xml(
+                    client,
+                    channel=_CHANNEL,
+                    trigger_ts=_TRIGGER,
+                    user_query="q",
+                    read_policy=_read_policy(),
+                )
+            )  # The 429 returns without waiting for Retry-After.
         requests = _history_requests(mock)
-    assert time.monotonic() - started < 5, "a 429 must not hold the turn for Retry-After"
     assert len(requests) == 1, "a rate-limited fetch is not retried"
     assert _envelope(xml).attrib["status"] == "unavailable"
 

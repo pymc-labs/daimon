@@ -20,13 +20,13 @@ import datetime as dt
 import os
 import sys
 import uuid
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable
 from decimal import Decimal
+from functools import partial
 from typing import Any
 
 import httpx
 import pytest
-import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaEnvironment, BetaManagedAgentsAgent
 from anthropic.types.beta.sessions import BetaManagedAgentsSessionEvent
@@ -81,13 +81,14 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, a
 
 
 @pytest.fixture(autouse=True)
-def reset_structlog() -> Iterator[None]:
-    """`scheduler_run` configures structlog for the whole process; restore the
-    defaults so a later debug-level `capture_logs` in the same worker still sees
-    its events."""
-    yield
-    structlog.reset_defaults()
-    structlog.contextvars.clear_contextvars()
+def isolate_scheduler_process_setup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the live scheduler path while leaving the pytest worker's hooks alone."""
+    monkeypatch.setattr(scheduler_main, "configure_logging", lambda _level: None)
+    monkeypatch.setattr(scheduler_main, "init_sentry", lambda **_kwargs: None)
+    monkeypatch.setattr(scheduler_main, "mark_shutting_down", lambda: None)
+    monkeypatch.setattr(
+        scheduler_main, "load_settings", partial(scheduler_main.load_settings, _env_file=None)
+    )
 
 
 @pytest.fixture

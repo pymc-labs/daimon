@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import time
 from contextlib import suppress
 from pathlib import Path
 
@@ -319,9 +318,11 @@ def test_startup_sweep_kills_each_orphan_uid_and_checks_exit(tmp_path, monkeypat
 
 
 async def test_cancel_does_not_wait_for_slow_initial_cleanup(tmp_path, monkeypatch):
+    from daimon.testing.stopped_clock import stopped_clock
     from daimon_harness.runtime import TurnContext
 
-    monkeypatch.setattr("daimon_harness.service.CANCEL_JOIN_TIMEOUT", 0.02)
+    join_budget_s = 0.02
+    monkeypatch.setattr("daimon_harness.service.CANCEL_JOIN_TIMEOUT", join_budget_s)
     entered, release = asyncio.Event(), asyncio.Event()
     original = TurnContext.stop_workers
 
@@ -343,15 +344,29 @@ async def test_cancel_does_not_wait_for_slow_initial_cleanup(tmp_path, monkeypat
     ):
         try:
             await client.post("/v0/turns", json=turn())
-            await asyncio.wait_for(entered.wait(), timeout=2)
-            before = time.monotonic()
-            response = await client.post(
-                "/v0/turns/turn-1/cancel", params={"session_id": "session-1"}
-            )
+            await asyncio.wait_for(entered.wait(), timeout=30)
+            waiting = asyncio.Event()
+            wait = asyncio.wait
+
+            async def observe_join(tasks, *, timeout=None, return_when=asyncio.ALL_COMPLETED):
+                if tasks == {supervisor.tasks["turn-1"]}:
+                    assert timeout == join_budget_s
+                    waiting.set()
+                return await wait(tasks, timeout=timeout, return_when=return_when)
+
+            with stopped_clock() as clock, monkeypatch.context() as patch:
+                patch.setattr(asyncio, "wait", observe_join)
+                async with asyncio.TaskGroup() as tasks:
+                    request = tasks.create_task(
+                        client.post("/v0/turns/turn-1/cancel", params={"session_id": "session-1"})
+                    )
+                    await clock.finish(waiting.wait())
+                    await clock.advance(join_budget_s + 0.001)
+                    response = await clock.finish(request)
             assert response.status_code == 503
             assert response.json()["detail"]["kind"] == "workers_active"
             assert response.json()["detail"]["retryable"]
-            assert time.monotonic() - before < 0.75
+            assert not release.is_set(), "the response arrived while cleanup was still held"
             assert not supervisor.submissions.locked()
             assert not await supervisor.io(supervisor.journal.ended, "turn-1")
         finally:

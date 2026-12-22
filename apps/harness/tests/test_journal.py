@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from pathlib import Path
+from threading import Event
 
 import httpx
 import pytest
@@ -207,12 +208,23 @@ def test_polling_indexes_and_wal_durability(tmp_path: Path) -> None:
 async def test_slow_sqlite_does_not_block_event_loop(tmp_path: Path) -> None:
     app = create_app(home=tmp_path, token="test", adapter=FakeModelAdapter())
     supervisor = app.state.supervisor
-    waiting = asyncio.create_task(supervisor.io(time.sleep, 0.15))
-    started = time.perf_counter()
-    await asyncio.sleep(0.01)
-    assert time.perf_counter() - started < 0.1
-    await waiting
-    await supervisor.close()
+    entered, release = asyncio.Event(), Event()
+    loop = asyncio.get_running_loop()
+
+    def blocked_io() -> None:
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(30), "the event loop did not run while I/O was blocked"
+
+    try:
+        async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
+            waiting = tasks.create_task(supervisor.io(blocked_io))
+            try:
+                await entered.wait()
+                assert not waiting.done(), "the event loop ran while I/O was still blocked"
+            finally:
+                release.set()
+    finally:
+        await supervisor.close()
 
 
 async def test_cancelled_tool_side_effects_reach_next_turn_history(tmp_path: Path) -> None:
