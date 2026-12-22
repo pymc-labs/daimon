@@ -634,6 +634,7 @@ async def signed_write_evidence_in(
     registration: DoorRegistration,
     agent_name: str,
     policy: ToolSafetyPolicy,
+    live: LiveGuild | None = None,
 ) -> EvidenceCandidate | EvidenceRefused:
     """Calculate the evidence for asking a person about a write. It never permits the write."""
     refused = EvidenceRefused("policy_denied")
@@ -651,7 +652,7 @@ async def signed_write_evidence_in(
         caller=caller,
         operation=operation,
         expected_viewers=None,
-        live=None,
+        live=live,
         refuse_ask=False,
     )
     if isinstance(result, EvidenceCandidate) and (

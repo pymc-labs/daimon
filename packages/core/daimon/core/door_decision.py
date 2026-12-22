@@ -30,6 +30,7 @@ from daimon.core.door_comparison import (
     effective_session_matches,
     installed_read_present,
     installed_slot,
+    installed_write_present,
     memory_access_permitted,
     ordinary_connections_clear,
     read_document_for,
@@ -298,13 +299,15 @@ def _require_installation(
         raise ReadRefused("access")
 
 
-async def _fetch_provider_records(
+async def fetch_provider_records(
     client: AsyncAnthropic,
     pin: ReadPin,
     declaration: DoorServer,
     registration: DoorRegistration,
     tool_name: str,
     original: ExecutionFacts,
+    *,
+    write: bool = False,
 ) -> tuple[BetaManagedAgentsAgent, BetaManagedAgentsSession]:
     execution = pin.execution
     if execution.ma_agent_id.startswith(DAIMON_ID_PREFIXES):
@@ -337,7 +340,8 @@ async def _fetch_provider_records(
     except (AnthropicDisabled, AnthropicError, ProviderError, TimeoutError):
         raise ReadRefused("unavailable") from None
 
-    if not installed_read_present(session, declaration, registration, tool_name):
+    installed = installed_write_present if write else installed_read_present
+    if not installed(session, declaration, registration, tool_name):
         raise ReadRefused("access")
     if not effective_session_matches(session, original):
         raise ReadRefused("changed")
@@ -597,7 +601,7 @@ async def decide_read(
                     raise ReadRefused("access")
                 installed = address
                 choice = replace(choice, registration=installed)
-            saved, session = await _fetch_provider_records(
+            saved, session = await fetch_provider_records(
                 client, pin, declaration, installed, tool_name, original
             )
 
