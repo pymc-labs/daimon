@@ -87,12 +87,13 @@ class DiscordAdmissionStore:
         deadline: float,
     ) -> bool:
         """Check the invalidation time on the caller's lock-holding transaction."""
-        # Serialize with invalidation until the decision transaction ends. Scan claims,
-        # send reservations and publication hold the write lock only for database work.
-        query = (
-            select(HubOAuthKv.value["invalidated_at"].as_string().cast(DateTime(timezone=True)))
-            .where(HubOAuthKv.collection == COLLECTION, HubOAuthKv.key == str(tenant_id))
-            .with_for_update(read=True)
+        # READ COMMITTED sees invalidations committed before this statement without
+        # waiting for a scan or holding up subsequent gateway invalidations.
+        query = select(
+            HubOAuthKv.value["invalidated_at"].as_string().cast(DateTime(timezone=True))
+        ).where(
+            HubOAuthKv.collection == COLLECTION,
+            HubOAuthKv.key == str(tenant_id),
         )
         try:
             async with asyncio.timeout_at(deadline):
@@ -103,7 +104,6 @@ class DiscordAdmissionStore:
                 now = await self._now(session)
         except TimeoutError:
             return False
-        # Sample after the row lock so time spent waiting counts toward the age limit.
         return (invalidated_at is None or invalidated_at < snapshot_at) and (
             now - snapshot_at <= max_age
         )

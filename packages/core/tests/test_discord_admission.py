@@ -404,7 +404,7 @@ async def test_polling_fallback_requires_the_parent(
             candidate = await _live_evidence(room, known)
             assert isinstance(candidate, EvidenceCandidate)
             async with room.outer() as session:
-                # The scan is still waiting for Discord, so it cannot hold this row lock.
+                # The scan is still waiting for Discord when the fallback is confirmed.
                 confirmed = await confirm_signed_evidence(session, candidate=candidate)
                 assert isinstance(confirmed, SignedEvidence)
             assert len(sends[f"/api/v10/guilds/{GUILD}/channels"]) == 3
@@ -413,8 +413,33 @@ async def test_polling_fallback_requires_the_parent(
         assert isinstance(await scanning, LiveGuild)
 
 
-async def test_confirmation_obeys_its_deadline_under_admission_row_contention(
-    shared_discord, committing_sessionmaker, monkeypatch
+async def test_open_confirmation_does_not_block_invalidation(
+    shared_discord, committing_sessionmaker
+):
+    discord, readers, _, _ = shared_discord
+    room = await _install(committing_sessionmaker, 0, _publication())
+    live = await discord.observe(reader=readers())
+    assert isinstance(live, LiveGuild)
+    candidate = await _live_evidence(room, live)
+    assert isinstance(candidate, EvidenceCandidate)
+
+    async with room.outer() as first:
+        assert isinstance(await confirm_signed_evidence(first, candidate=candidate), SignedEvidence)
+        # Fail immediately if the decision holds a conflicting lock before trying the gateway path.
+        async with committing_sessionmaker.begin() as writer:
+            row = select(HubOAuthKv.key).where(
+                HubOAuthKv.collection == COLLECTION, HubOAuthKv.key == str(room.tenant_id)
+            )
+            assert await writer.scalar(row.with_for_update(nowait=True)) == str(room.tenant_id)
+        await mark_material_change(committing_sessionmaker, room.tenant_id)
+        async with room.outer() as second:
+            assert await confirm_signed_evidence(second, candidate=candidate) == EvidenceRefused(
+                "unavailable"
+            )
+
+
+async def test_confirmation_reads_while_a_scan_holds_the_admission_row(
+    shared_discord, committing_sessionmaker
 ):
     discord, readers, _, _ = shared_discord
     reader = readers()
@@ -424,41 +449,24 @@ async def test_confirmation_obeys_its_deadline_under_admission_row_contention(
     candidate = await _live_evidence(room, live)
     assert isinstance(candidate, EvidenceCandidate)
 
-    loop = asyncio.get_running_loop()
-    now = loop.time()
-    monkeypatch.setattr(loop, "time", lambda: now)
-    selecting = asyncio.Event()
     engine = committing_sessionmaker.kw["bind"].sync_engine
+    selects = []
 
     def before_execute(conn, cursor, statement, params, context, many):
-        if "hub_oauth_kv" in statement and "FOR SHARE" in statement:
-            selecting.set()
+        if "hub_oauth_kv" in statement:
+            assert "FOR SHARE" not in statement and "FOR UPDATE" not in statement
+            selects.append(statement)
 
-    async def confirm():
-        async with room.outer() as session:
-            result = await confirm_signed_evidence(session, candidate=candidate)
-            await session.rollback()
-            return result
-
-    lock_row = (
-        select(HubOAuthKv.key)
-        .where(HubOAuthKv.collection == COLLECTION, HubOAuthKv.key == str(room.tenant_id))
-        .with_for_update()
-    )
-    async with (
-        asyncio.timeout(7),
-        committing_sessionmaker.begin() as writer,
-        asyncio.TaskGroup() as tasks,
-    ):
-        assert await writer.scalar(lock_row) == str(room.tenant_id)
+    async with reader._shared._store.lock(room.tenant_id):
         event.listen(engine, "before_cursor_execute", before_execute)
         try:
-            confirmation = tasks.create_task(confirm())
-            await selecting.wait()
-            now += 6
-            assert await confirmation == EvidenceRefused("unavailable")
+            async with room.outer() as session:
+                assert isinstance(
+                    await confirm_signed_evidence(session, candidate=candidate), SignedEvidence
+                )
         finally:
             event.remove(engine, "before_cursor_execute", before_execute)
+    assert len(selects) == 1
 
 
 async def test_unstored_live_observation_keeps_its_local_deadline(
