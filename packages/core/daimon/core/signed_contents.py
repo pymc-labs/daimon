@@ -119,21 +119,6 @@ def _validate_scan_facts(facts: ScanFacts, *, raw: RawFacts) -> None:
             raise ValueError("unresolved thread parent")
 
 
-def decode_scan_facts(value: object, *, raw: RawFacts) -> ScanFacts:
-    if not isinstance(value, dict):
-        raise ValueError("expected a stored scan object")
-    stored = cast(dict[object, object], value)
-    if stored.keys() != _SCAN_FACT_KEYS or type(stored["v"]) is not int or stored["v"] != 3:
-        raise ValueError("unsupported stored scan object")
-
-    categories, features = stored["categories"], stored["preview_features"]
-    if not isinstance(categories, dict) or not isinstance(features, list):
-        raise ValueError("invalid stored scan shape")
-    facts = ScanFacts(cast(dict[str, str], categories), tuple(cast(list[str], features)))
-    _validate_scan_facts(facts, raw=raw)
-    return facts
-
-
 def _validated_bits(bits: int) -> int:
     if type(bits) is not int or not 0 <= bits < 1 << 63:
         raise ValueError("expected permission bits representable in the raw store")

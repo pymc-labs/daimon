@@ -6,15 +6,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Final
 
-from daimon.core.stores import discord_signed_evidence as certification
-from daimon.core.stores.discord_signed_evidence import (
-    ProofConfirmation,
-    ProofReadRefusal,
-    StoredProof,
-)
 from daimon.core.stores.identity import PersonalIdentity
 from daimon_door import JsonValue, strict_json
-from sqlalchemy import Text, bindparam, text
+from sqlalchemy import text
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -267,15 +261,6 @@ _CONFIRM_ADMISSION = text(f"""
     WHERE current_setting('transaction_isolation') = 'read committed'
       AND current_setting('transaction_read_only') = 'off'
 """)
-_CONFIRM_PERSONAL = text(f"""
-    {certification.PROOF_CONFIRMATION_CLOCK_SQL},
-    {_PROJECTIONS}
-    SELECT {certification.PROOF_CONFIRMATION_COLUMNS_SQL},
-        {certification.CONFIRMATION_OWNER_COLUMNS_SQL},
-        {_DIGESTS}, {_SCALARS}
-    {certification.PROOF_CONFIRMATION_FROM_SQL}
-    CROSS JOIN authority
-""").bindparams(bindparam("scan_facts_json", type_=Text()))
 
 
 def _identity_parameters(identity: PersonalIdentity) -> dict[str, object]:
@@ -387,32 +372,3 @@ def _source_rows(row: RowMapping) -> PersonalSourceRows:
         strict_json(row["responder_row"]),
         strict_json(row["source_raw_overwrites"]),
     )
-
-
-async def confirm_personal_proof_in(
-    session: AsyncSession, *, proof: StoredProof, identity: PersonalIdentity
-) -> tuple[ProofConfirmation, PersonalObservation] | ProofReadRefusal:
-    owner = await certification.observe_confirmation_owner(session, proof.holder_owner_key)
-    if refusal := owner.refusal():
-        return refusal
-    private = _identity_parameters(identity)
-    private.update(certification.owner_lock_parameters(proof.holder_owner_key))
-    params, sampled_at = certification.start_proof_confirmation(proof)
-    row = (await session.execute(_CONFIRM_PERSONAL, params | private)).mappings().one_or_none()
-    if row is None:
-        return ProofReadRefusal.INVALID
-    if refusal := certification.ConfirmationOwner.from_row(row).refusal():
-        return refusal
-    confirmation = certification.proof_confirmation_result(
-        proof=proof,
-        sampled_at=sampled_at,
-        checked_at=row["checked_at"],
-        fresh_until=row["fresh_until"],
-        same_proof=row["same_proof"],
-        same_acquisition=row["same_acquisition"],
-        current_generation=row["current_generation"],
-        current_time_ok=row["current_time_ok"],
-    )
-    if isinstance(confirmation, ProofReadRefusal):
-        return confirmation
-    return confirmation, _comparison(row)
