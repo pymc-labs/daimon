@@ -53,7 +53,7 @@ from structlog.testing import capture_logs
 from packages.core.tests.conftest import origin_clock as origin_clock
 from packages.core.tests.test_door_decision import AGENT_PATH, SECRET, SESSION_PATH
 from packages.core.tests.test_door_decision import read_setup as read_setup
-from packages.core.tests.test_signed_evidence import AGENT, _at
+from packages.core.tests.test_signed_evidence import AGENT, GENERAL, _at
 from packages.core.tests.test_signed_evidence import certified_room as certified_room
 from packages.core.tests.test_signed_evidence import sessions as sessions
 
@@ -152,9 +152,69 @@ def _settings(url="https://receiver.example/mcp", *, ca=None, **changes):
     )
 
 
+async def test_live_discord_room_factory(read_setup):
+    from daimon.adapters.mcp.server import create_mcp_app
+    from daimon.core.mcp_identity import encode_seed
+
+    setup = read_setup
+    settings = setup.request["settings"]
+    settings.mcp_identity.signing_key = SecretStr(encode_seed(generate_signing_key()))
+    shared = []
+
+    async def also_personal(request):
+        """The personal entry point reads through the same reader: it joins this scan."""
+        reader = app.state.decide_personal.keywords["discord"]
+        setup.discord.server.hooks.clear()
+        shared.append(asyncio.create_task(setup.discord.observe(reader=reader)))
+        await asyncio.sleep(0)
+        return httpx.Response(403, json={"code": 50013})
+
+    setup.discord.server.hooks["members"] = also_personal
+    app = create_mcp_app(
+        settings=settings, sessionmaker=setup.sessions, anthropic=setup.request["client"]
+    )
+    headers = {"authorization": f"Bearer {setup.issued.token}"}
+
+    async def post(target):
+        transport = httpx.ASGITransport(app=target)
+        async with httpx.AsyncClient(transport=transport, base_url="https://app.example") as http:
+            return await http.post(PATH, headers=headers, json=CALL)
+
+    assert (await post(app)).status_code == 503, "the public route stays closed"
+    assert setup.discord.bot_reads == 0 and not setup.script.requests
+
+    room = Starlette(
+        routes=[Route("/mcp-identity/{name:path}", app.state.signed_room, methods=["POST"])]
+    )
+    settings.environment.name = "staging"
+    setup.queue()
+    response = await post(room)
+    assert (response.status_code, response.content) == (200, GENERIC)
+    assert setup.discord.bot_reads == 0, "a lane bot reads only its configured servers"
+
+    settings.environment.name = ""
+    setup.queue()
+    response = await post(room)
+    assert (response.status_code, response.content) == (200, GENERIC)
+    assert await asyncio.gather(*shared) == ["denied"]
+    assert setup.discord.bot_reads == 1
+    assert setup.discord.server.reads == {"guild": 1, "channels": 1, "threads": 1, "members": 1}
+    assert await setup.stored() == (None, None)
+
+
 class Entry:
-    def __init__(self, settings, signer, *, provider=None, sessions=None, token="rejected-bearer"):
+    def __init__(
+        self,
+        settings,
+        signer,
+        *,
+        discord=None,
+        provider=None,
+        sessions=None,
+        token="rejected-bearer",
+    ):
         self.settings = settings
+        self.discord = discord
         self.signer = signer
         self.provider = provider
         self.sessions = sessions
@@ -177,6 +237,7 @@ class Entry:
     ):
         handler = door_relay.build_door_handler(
             settings=self.settings,
+            discord=self.discord,
             signer=self.signer,
             client=self.provider,
             resolver=self.resolver,
@@ -474,6 +535,7 @@ async def signed_call(read_setup, wire):
     return Entry(
         settings,
         wire.signer_for(declaration),
+        discord=setup.discord.reader,
         provider=setup.request["client"],
         sessions=setup.sessions,
         token=setup.issued.token,
@@ -1424,12 +1486,7 @@ async def test_signed_read_maps_every_decision_refusal(
     elif reason == "invocation":
         await read_setup.change_origin(direct_mention_message_id=None)
     elif reason == "uncategorized":
-        from packages.core.tests.test_signed_evidence import CATEGORY, SCAN_FACTS, SMALL
-
-        room = read_setup.room
-        await room.republish(
-            room.raw, room.rows, scan_facts=replace(SCAN_FACTS, categories={SMALL: CATEGORY})
-        )
+        read_setup.discord.channel(GENERAL)["parent_id"] = None
         read_setup.queue()
     elif reason == "incapable":
         await read_setup.change_mapping(
@@ -1817,7 +1874,7 @@ async def test_door_handler_bounds_the_entire_request(
     timeout_at = asyncio.timeout_at
     render = JSONResponse.render
     dispatch_start = {
-        "authority": 99.0,
+        "authority": 98.0,  # its 20-second budget ends before the request's
         "sender": 101.0,
         "signing-handoff": 101.0,
     }.get(case, 100.0)

@@ -17,7 +17,7 @@ from uuid import UUID
 import aiohttp
 import discord
 import pytest
-from daimon.adapters.discord import audience_rest, signed_events
+from daimon.adapters.discord import signed_events
 from daimon.adapters.discord.member_sync import tenant_of
 from daimon.adapters.discord.signed_events import (
     CertifiedProjection,
@@ -33,7 +33,7 @@ from daimon.adapters.discord.signed_events import (
     install_signed_observer,
     signed_hook_current,
 )
-from daimon.core import signed_contents
+from daimon.core import discord_rest, signed_contents
 from daimon.core.signed_contents import ScanFacts
 from discord.gateway import DiscordWebSocket, KeepAliveHandler
 from hypothesis import given
@@ -528,7 +528,6 @@ async def test_discard_sink_counts_without_retaining_or_classifying(monkeypatch)
         pytest.fail("the receipt path attempted classification or validation")
 
     monkeypatch.setattr(signed_events, "classify_frame", unexpected)
-    monkeypatch.setattr(audience_rest, "validate_rest_payloads", unexpected)
     monkeypatch.setattr(discord.utils, "_from_json", unexpected)
     before = asyncio.all_tasks()
     handle = SignedObservationHandle()
@@ -540,8 +539,15 @@ async def test_discard_sink_counts_without_retaining_or_classifying(monkeypatch)
     clock = datetime(2026, 5, 1, tzinfo=UTC)
     tenant = UUID(int=1)
     ticket = ScanTicket(1, 1, tenant, ReadyAllocation(tenant, 2, clock, 0, 0, 3, "3"))
-    snapshot = audience_rest.GuildSnapshot("1", "2", {}, (), (), 1)
-    parsed = audience_rest.ParsedScan("1", {}, [], {}, [], snapshot, clock)
+    snapshot = discord_rest.GuildSnapshot("1", "2", {}, (), (), 1)
+
+    class Unread(dict):
+        get = __getitem__ = __iter__ = __contains__ = unexpected
+
+    guild = Unread()
+    held = weakref.ref(guild)
+    parsed = discord_rest.ParsedScan("1", guild, [], {}, [], snapshot, clock)
+    del guild
     handle.gateway_changed(GatewayState(frozenset({1}), True, "3", True, True, True, 1))
     handle.invalidate(tenant, "example")
     handle.writers_changed(tenant, WriterState(0, 0, 0, False, 0, 0, False, 0, False, 0))
@@ -549,6 +555,8 @@ async def test_discard_sink_counts_without_retaining_or_classifying(monkeypatch)
     handle.mirror_finished(tenant, ok=True, is_reload=False)
     assert handle.take_ready_allocation(1, tenant) is None
     handle.parsed(ticket, parsed)
+    del parsed
+    assert held() is None, "discard neither reads nor retains the payloads"
     handle.abandon(ticket)
     handle.published(tenant, ticket, 4, True, ((), (), ()), {}, snapshot)
     handle.stop()
@@ -10046,14 +10054,14 @@ def test_classifier_matches_signed_normalization_rules():
     assert {0, 5, 15, 16} == signed_contents.SIGNED_ROOM_TYPES
     assert (
         signed_events._THREAD_PARENTS
-        == audience_rest.THREAD_PARENT_TYPES
+        == discord_rest.THREAD_PARENT_TYPES
         == {
             10: {5},
             11: {0, 15, 16},
             12: {0},
         }
     )
-    assert signed_events._COSMETIC_FLAGS == audience_rest.COSMETIC_CHANNEL_FLAGS == 32786
+    assert signed_events._COSMETIC_FLAGS == discord_rest.COSMETIC_CHANNEL_FLAGS == 32786
 
 
 @pytest.mark.parametrize(

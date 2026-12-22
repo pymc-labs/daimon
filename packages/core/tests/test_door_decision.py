@@ -19,6 +19,7 @@ import httpx
 import pytest
 from daimon.core._models import McpToken, ThreadLease, ThreadSession, TurnOrigin
 from daimon.core.config import Settings
+from daimon.core.discord_admission import DiscordAdmission, LiveGuild
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_metadata_keys import (
@@ -60,7 +61,12 @@ from sqlalchemy.pool import NullPool
 from structlog.testing import capture_logs
 
 from .conftest import OriginClock
-from .stores.test_discord_signed_evidence import EVIDENCE_CLOCK
+from .discord_admission import (
+    DiscordAPI,
+    assert_live_queries,
+    evidence_clock,
+    scan_failures,
+)
 from .test_db_transient import ServerError, database_failures, propagation_cases, unreadable_failure
 from .test_door_selection import REVISE
 from .test_place_decision import _connecting
@@ -176,7 +182,7 @@ class ReadSetup:
     script: ScriptedTransport
     saved: dict
     effective: dict
-    evidence_times: SimpleNamespace
+    discord: DiscordAPI
     checkouts: set
     interleave: object = None
 
@@ -242,7 +248,7 @@ class ReadSetup:
 
 
 @pytest.fixture
-async def read_setup(request, certified_room, origin_clock):
+async def read_setup(request, certified_room, origin_clock, monkeypatch):
     """An installed receiver. A parameter adds a paused write, with tool safety on or off."""
     safety = getattr(request, "param", None)
     writes = () if safety is None else ("revise",)
@@ -469,7 +475,7 @@ async def read_setup(request, certified_room, origin_clock):
             },
         )
         script = ScriptedTransport()
-        evidence_times = SimpleNamespace(b=3, a=3)
+        discord = DiscordAPI(monkeypatch, settings, room.raw)
         checkouts = set()
 
         async def provider(request):
@@ -496,6 +502,7 @@ async def read_setup(request, certified_room, origin_clock):
                 lease,
                 dict(
                     settings=settings,
+                    discord=discord.reader,
                     client=client,
                     token=issued.token,
                     registration=registration,
@@ -505,7 +512,7 @@ async def read_setup(request, certified_room, origin_clock):
                 script,
                 saved.model_dump(mode="json"),
                 effective.model_dump(mode="json", exclude_unset=True),
-                evidence_times,
+                discord,
                 checkouts,
             )
 
@@ -515,26 +522,15 @@ async def read_setup(request, certified_room, origin_clock):
             def checked_in(connection, record):
                 checkouts.discard(record)
 
-            def install_clock(connection, cursor, statement, parameters, context, many):
-                if statement == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY":
-                    seconds = evidence_times.b
-                elif statement == "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE":
-                    seconds = evidence_times.a
-                else:
-                    return
-                connection.execute(EVIDENCE_CLOCK, {"now": _at(seconds).isoformat()})
-
-            engine = setup.engine.sync_engine
-            pool = engine.pool
+            pool = setup.engine.sync_engine.pool
             event.listen(pool, "checkout", checked_out)
             event.listen(pool, "checkin", checked_in)
-            event.listen(engine, "after_cursor_execute", install_clock)
             try:
-                yield setup
+                with evidence_clock(setup.engine.sync_engine):
+                    yield setup
                 assert not checkouts, "all decision connections must return to the pool"
                 script.assert_consumed()
             finally:
-                event.remove(engine, "after_cursor_execute", install_clock)
                 event.remove(pool, "checkout", checked_out)
                 event.remove(pool, "checkin", checked_in)
 
@@ -705,6 +701,7 @@ async def test_read_decision_cannot_be_changed_through_its_inputs(api, read_setu
     room = setup.room
     raw = replace(room.raw, channels=(*room.raw.channels, Channel("92", 12, SMALL)))
     await room.republish(raw, _ordinary(raw))
+    setup.discord.load(raw)
     other = await _dispatch(setup, api)
     assert other.document_bytes != dispatch.document_bytes
     lookalike = SimpleNamespace(
@@ -768,6 +765,7 @@ async def test_read_rejects_non_json_arguments(api, arguments):
         await api.decide_read(
             None,
             settings=None,
+            discord=None,
             client=None,
             token="",
             registration=None,
@@ -867,11 +865,8 @@ async def test_read_distinguishes_initial_rejection_from_withdrawal(
 async def test_read_uses_the_original_invocation_before_waiting(
     api,
     read_setup,
-    monkeypatch,
     successor,
 ):
-    from .test_signed_evidence import _ordinary
-
     setup = read_setup
     if not successor:
         await setup.change_origin(direct_mention_message_id=None)
@@ -879,25 +874,20 @@ async def test_read_uses_the_original_invocation_before_waiting(
         assert not setup.script.requests
         return
 
-    room = setup.room
-    generation = await room.publish(room.raw, _ordinary(room.raw))
     successor_message = "740000000000000002"
-    intervals = []
 
-    async def publish_and_replace(interval):
-        intervals.append(interval)
+    async def replace_origin(request):
         assert not setup.checkouts
+        setup.discord.server.hooks.clear()
         await setup.change_origin(
             platform_message_id=successor_message,
             direct_mention_message_id=successor_message,
         )
-        await room.certify(room.raw, room.rows, generation)
 
-    monkeypatch.setattr(api, "sleep", publish_and_replace)
+    setup.discord.server.hooks["members"] = replace_origin
     setup.queue()
+    await _refused(setup, api, "changed")
     setup.queue()
-    await _refused(setup, api, "invalid")
-    assert intervals == [0.5]
     next_dispatch = await setup.read(api)
     assert next_dispatch.pin.stamp.message_id == successor_message
 
@@ -1241,6 +1231,7 @@ async def test_read_requires_current_admission_seals_and_memory(api, read_setup,
             },
         )
         await room.republish(admin, _ordinary(admin))
+        setup.discord.load(admin)
         await _stored_change(room, invoker_user_ids=[OTHER])
     dispatch = await _dispatch(setup, api)
     session = copy.deepcopy(setup.effective)
@@ -1267,39 +1258,32 @@ async def test_read_requires_current_admission_seals_and_memory(api, read_setup,
         ("private", "access"),
         ("noninternal", "access"),
         ("space", "access"),
-        ("mirror", "access"),
-        ("missing-owner", "unavailable"),
-        ("expired-proof", "unavailable"),
+        ("missing-token", "unavailable"),
+        ("missing-bot", "unavailable"),
         ("restricted", "access"),
         ("bad-policy", "invalid"),
     ],
 )
 async def test_read_translates_strict_evidence_refusals(api, read_setup, monkeypatch, case, reason):
-    from .test_signed_evidence import SCAN_FACTS, _channel, _policy, _set_tool, _stored_change
+    from .test_signed_evidence import _policy, _set_tool, _stored_change
 
     setup = read_setup
     room = setup.room
     await _dispatch(setup, api)
     if case == "uncategorized":
-        await room.republish(
-            room.raw, room.rows, scan_facts=replace(SCAN_FACTS, categories={SMALL: CATEGORY})
-        )
+        setup.discord.channel(GENERAL)["parent_id"] = None
     elif case == "private":
-        await room.republish(_channel(room.raw, THREAD, type=12), room.rows)
+        setup.discord.server.threads[0]["type"] = 12
     elif case == "noninternal":
         await _stored_change(room, internal_role_ids=[], team_role_ids=[])
     elif case == "space":
         async with room.sessions.begin() as writer:
             await _policy(writer, room.tenant_id, attached=())
-    elif case == "mirror":
-        await room.write(
-            "DELETE FROM workspace_members WHERE tenant_id=:tenant AND platform_user_id=:asker",
-            asker=OTHER,
-        )
-    elif case == "missing-owner":
-        await room.gateway.rollback()
-    elif case == "expired-proof":
-        setup.evidence_times.a = 22
+    elif case == "missing-token":
+        setup.request["settings"].discord = None
+        setup.request["discord"] = DiscordAdmission(setup.request["settings"])
+    elif case == "missing-bot":
+        setup.discord.bot = {"id": "999", "bot": True}
     elif case == "restricted":
         await _set_tool(room, "tools/read", "deny")
     else:
@@ -1314,44 +1298,268 @@ async def test_read_translates_strict_evidence_refusals(api, read_setup, monkeyp
     assert await setup.stored() == (None, None)
 
 
-async def test_read_recalculates_a_replaced_proof(api, read_setup, monkeypatch):
-    from daimon.core.signed_evidence import EvidenceCandidate
+async def test_live_discord_without_certification(api, read_setup):
+    setup = read_setup
+    await setup.room.gateway.rollback()
+    await setup.room.write("DELETE FROM discord_signed_evidence WHERE tenant_id=:tenant")
+    await setup.room.write(
+        "UPDATE discord_audience_state SET fresh_until=NULL WHERE tenant_id=:tenant"
+    )
+
+    paths = []
+
+    async def outside_reservation(request):
+        assert not setup.checkouts, request.url.path
+        paths.append(request.url.path.removeprefix("/api/v10"))
+
+    setup.discord.before = outside_reservation
+    with statements(setup.engine) as sql:
+        dispatch = await _dispatch(setup, api)
+    assert dispatch.document_bytes == _document_bytes(setup)
+    assert dispatch.history == History((ROOM_KEY,), (), (THREAD_KEY,))
+    server = f"/guilds/{GUILD}"
+    structure = [server, f"{server}/channels", f"{server}/threads/active"]
+    assert paths[0] == "/users/@me"
+    assert sorted(paths[1:4]) == structure
+    assert paths[4] == f"{server}/members"
+    assert sorted(paths[5:]) == structure
+    assert_live_queries(sql, members=False)
+    assert await setup.stored() == (None, None)
+
+
+async def _live_evidence(setup, caller=None):
+    from daimon.core.signed_evidence import signed_evidence_in
+
+    live = await setup.discord.observe()
+    assert isinstance(live, LiveGuild), live
+    async with setup.room.snapshot() as reader:
+        return await signed_evidence_in(
+            reader, caller=caller or setup.room.caller, operation=OPERATION, live=live
+        )
+
+
+async def test_live_discord_next_request_sees_changed_permissions(api, read_setup):
+    from .test_signed_evidence import TEAM
 
     setup = read_setup
-    room = setup.room
-    collect = api.signed_evidence_in
-    collected, published = asyncio.Event(), asyncio.Event()
-    intervals = []
-    generations = []
-
-    async def pause_after_collection(db, **kwargs):
-        candidate = await collect(db, **kwargs)
-        assert isinstance(candidate, EvidenceCandidate)
-        generations.append(candidate.facts.generation)
-        if len(generations) == 1:
-            collected.set()
-            await published.wait()
-        return candidate
-
-    async def replace_proof():
-        await collected.wait()
-        await room.republish(room.raw, room.rows)
-        published.set()
-
-    async def poll(interval):
-        assert not setup.checkouts
-        intervals.append(interval)
-        setup.queue()
-
-    monkeypatch.setattr(api, "signed_evidence_in", pause_after_collection)
-    monkeypatch.setattr(api, "sleep", poll)
+    first = await _dispatch(setup, api)
+    assert first.document_bytes == _document_bytes(setup)
+    setup.discord.server.roles[int(TEAM)] = 0
     setup.queue()
-    async with asyncio.TaskGroup() as group:
-        group.create_task(replace_proof())
-        dispatch = await setup.read(api)
-    assert intervals == [0.5], "the replaced proof requires a new calculation before success"
-    assert generations == [room.generation, room.generation + 1]
+    await _refused(setup, api, "access")
+    assert setup.discord.bot_reads == 2
+    assert setup.discord.server.reads["members"] == 2
+    assert first.document_bytes == _document_bytes(setup)
+
+
+@pytest.mark.parametrize("change", ["join", "leave", "role", "stored-list-cleared"])
+async def test_live_discord_does_not_read_the_stored_member_list(api, read_setup, change):
+    from daimon.core.stores.workspace_members import clear_members
+
+    from packages.adapters.discord.tests.audience_fakes import rest_member
+
+    from .test_signed_evidence import NONVIEWER
+
+    setup = read_setup
+    server = setup.discord.server
+    server.roles[710000000000000009] = 0
+    if change == "join":
+        server.members.append(rest_member(750000000000000003, 710000000000000009))
+    elif change == "leave":
+        server.members.remove(setup.discord.member(NONVIEWER))
+    elif change == "role":
+        setup.discord.member(NONVIEWER)["roles"] = ["710000000000000009"]
+    else:
+        async with setup.sessions.begin() as writer:
+            await clear_members(writer, tenant_id=setup.room.tenant_id)
+    with statements(setup.engine) as sql:
+        dispatch = await _dispatch(setup, api)
     assert dispatch.document_bytes == _document_bytes(setup)
+    assert "workspace_member" not in "\n".join(sql)
+    assert setup.discord.server.reads["members"] == 1
+
+
+async def test_live_discord_last_member_page_is_required(api, read_setup):
+    from packages.adapters.discord.tests.audience_fakes import rest_member
+
+    setup = read_setup
+    server = setup.discord.server
+    server.members.extend(
+        rest_member(800000000000000000 + index, bot=True)
+        for index in range(1000 - len(server.members))
+    )
+    cursors = []
+
+    async def page(request):
+        cursor = request.url.params["after"]
+        cursors.append(cursor)
+        if cursor != "0":
+            return httpx.Response(403, content=b"upstream unavailable")
+        return None
+
+    server.hooks["members"] = page
+    setup.queue()
+    await _refused(setup, api, "unavailable")
+    assert cursors == ["0", server.members[-1]["user"]["id"]]
+
+
+async def test_live_discord_cancellation_releases_the_request(api, read_setup):
+    setup = read_setup
+    owner = asyncio.current_task()
+    assert owner is not None
+
+    async def cancel(request):
+        assert not setup.checkouts
+        owner.cancel()
+        await asyncio.sleep(0)
+
+    setup.discord.server.hooks["members"] = cancel
+    setup.queue()
+    with pytest.raises(asyncio.CancelledError):
+        await setup.read(api)
+    assert not setup.checkouts
+    assert setup.discord.server.reads == {"guild": 1, "channels": 1, "threads": 1, "members": 1}
+    assert await setup.stored() == (None, None)
+
+
+async def test_live_discord_admin_requires_current_guild_permissions(api, read_setup):
+    from daimon.core.channel_visibility import DISCORD_MANAGE_GUILD
+
+    from .test_signed_evidence import TEAM, _stored_change
+
+    setup = read_setup
+    await setup.change_origin(role=Role.ADMIN)
+    await _stored_change(setup.room, invoker_user_ids=[OTHER])
+    setup.discord.server.roles[int(TEAM)] |= DISCORD_MANAGE_GUILD
+    dispatch = await _dispatch(setup, api)
+    assert dispatch.document_bytes == _document_bytes(setup)
+    setup.discord.server.roles[int(TEAM)] &= ~DISCORD_MANAGE_GUILD
+    setup.queue()
+    await _refused(setup, api, "access")
+
+
+async def test_live_discord_reparented_thread_requires_actual_parent(read_setup):
+    from daimon.core.signed_evidence import EvidenceCandidate, EvidenceRefused
+
+    setup = read_setup
+    discord = setup.discord
+    discord.channel(SMALL)["permission_overwrites"] = []
+    (thread,) = discord.server.threads
+    assert thread["id"] == THREAD
+    thread["parent_id"] = SMALL
+
+    actual = await _live_evidence(setup, replace(setup.room.caller, room_id=SMALL))
+    assert isinstance(actual, EvidenceCandidate), actual
+    assert actual.facts.parent_id == SMALL
+    assert await _live_evidence(setup) == EvidenceRefused("not_public")
+
+
+async def test_live_discord_asker_must_see_the_room(read_setup):
+    from daimon.core.signed_evidence import EvidenceCandidate, EvidenceRefused
+
+    from .test_signed_evidence import ASKER, TEAM, VR
+
+    setup = read_setup
+    assert isinstance(await _live_evidence(setup), EvidenceCandidate)
+    setup.discord.channel(GENERAL)["permission_overwrites"].append(
+        {"id": ASKER, "type": 1, "allow": "0", "deny": str(VR)}
+    )
+    assert TEAM in setup.discord.member(ASKER)["roles"], "still a member of the Space"
+    assert await _live_evidence(setup) == EvidenceRefused("not_internal")
+
+
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("features", "unavailable"),
+        ("flags", "unavailable"),
+        ("duplicate", "unavailable"),
+        ("absent-thread", "access"),
+        ("parent", "access"),
+        ("outsider", "access"),
+        ("bot", "access"),
+        ("wrong-bot", "access"),
+        ("bits", "unavailable"),
+        ("category", "uncategorized"),
+        ("preview", "access"),
+    ],
+)
+async def test_live_discord_validates_the_actual_audience(api, read_setup, fault, reason):
+    from .test_signed_evidence import BOT, NONVIEWER, SECOND_BOT, TEAM, VR
+
+    setup = read_setup
+    discord = setup.discord
+    server = discord.server
+    if fault in ("features", "preview"):
+
+        async def guild(request):
+            body = server.payload("guild", {})
+            if fault == "features":
+                del body["features"]
+            else:
+                body["features"] = ["PREVIEW_ENABLED"]
+            return httpx.Response(200, json=body)
+
+        server.hooks["guild"] = guild
+    elif fault == "flags":
+        discord.channel(GENERAL)["flags"] = 1 << 17
+    elif fault == "duplicate":
+        discord.member(OTHER)["roles"].append(TEAM)
+    elif fault == "absent-thread":
+        server.threads.clear()
+    elif fault == "parent":
+        server.threads[0]["parent_id"] = SMALL
+    elif fault == "outsider":
+        discord.channel(GENERAL)["permission_overwrites"].append(
+            {"id": NONVIEWER, "type": 1, "allow": str(VR), "deny": "0"}
+        )
+    elif fault == "bot":
+        discord.channel(GENERAL)["permission_overwrites"].append(
+            {"id": BOT, "type": 1, "allow": "0", "deny": str(VR)}
+        )
+    elif fault == "wrong-bot":
+        discord.bot["id"] = SECOND_BOT
+    elif fault == "bits":
+        server.roles[int(TEAM)] = 1 << 63
+    else:
+        discord.channel(GENERAL)["parent_id"] = None
+    setup.queue()
+    with statements(setup.engine) as sql:
+        await _refused(setup, api, reason)
+    assert discord.bot_reads == 1
+    assert "discord_signed_evidence" not in "\n".join(sql)
+    assert await setup.stored() == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "reason"),
+    [
+        (403, 50001, "access"),
+        (403, 50013, "access"),
+        (404, 10003, "access"),
+        (404, 10004, "access"),
+        (404, 10007, "access"),
+        (403, None, "unavailable"),
+        (404, None, "unavailable"),
+        (403, "50001", "unavailable"),
+        (403, 10003, "unavailable"),
+        (404, 50013, "unavailable"),
+        (401, 50001, "unavailable"),
+        (404, 10003.0, "unavailable"),
+    ],
+)
+async def test_live_discord_denial_requires_status_and_code(api, read_setup, status, code, reason):
+    setup = read_setup
+
+    async def denied(request):
+        body = {} if code is None else {"code": code}
+        return httpx.Response(status, json=body)
+
+    setup.discord.server.hooks["channels"] = denied
+    setup.queue()
+    await _refused(setup, api, reason)
+    assert setup.discord.server.reads["channels"] == 1
+    assert await setup.stored() == (None, None)
 
 
 @pytest.mark.parametrize("denied", [False, True], ids=["readiness-budget", "already-denied"])
@@ -1360,6 +1568,7 @@ async def test_read_wait_preserves_the_original_budget_and_pin(
 ):
     setup = read_setup
     room = setup.room
+    dispatch = await _dispatch(setup, api)
     await room.publish(room.raw, room.rows)
     loop = asyncio.get_running_loop()
     now = 100.0
@@ -1388,12 +1597,12 @@ async def test_read_wait_preserves_the_original_budget_and_pin(
                 "tool_safety": settings.tool_safety.model_validate({"denied": ["tools/read"]}),
             }
         )
-        await _refused(setup, api, "access", settings=settings)
+        await _refused(setup, api, "access", previous=dispatch, settings=settings)
         assert not intervals
         assert now == 109.5
     else:
         setup.queue()
-        await _refused(setup, api, "unavailable")
+        await _refused(setup, api, "unavailable", previous=dispatch)
         assert intervals == [0.5]
         assert now == 119.5
 
@@ -1437,6 +1646,7 @@ async def test_read_release_preserves_the_original_history_ceiling(
     elif case == "grow":
         raw = replace(room.raw, channels=(*room.raw.channels, Channel(hidden_thread, 12, SMALL)))
         await room.republish(raw, _ordinary(raw))
+        setup.discord.load(raw)
         dispatch = await _dispatch(setup, api)
         assert dispatch.history.closed_threads == (f"discord:{GUILD}:{hidden_thread}",)
         raw = _channel(room.raw, SMALL, overwrites=())
@@ -1452,6 +1662,7 @@ async def test_read_release_preserves_the_original_history_ceiling(
         raw = _channel(room.raw, SMALL, overwrites=())
         raw = replace(raw, channels=(*raw.channels, Channel(source_thread, 11, SMALL)))
         await room.republish(raw, _ordinary(raw))
+        setup.discord.load(raw)
         dispatch = await _dispatch(setup, api)
         assert f"discord:{GUILD}:{SMALL}" in dispatch.history.rooms
         assert f"discord:{GUILD}:{source_thread}" in dispatch.history.open_threads
@@ -1544,7 +1755,6 @@ async def test_read_release_requires_identical_document_bytes(api, read_setup, m
         ("at-cleanup-expiry", 119.0),
         ("readiness", 120.0),
         ("credential", 100.000001),
-        ("evidence", 118.0),
         ("origin", 111.0),
         ("lease", 109.0),
         ("fresh-release", 169.0),
@@ -1625,7 +1835,7 @@ async def _read_at_limit(api, read_setup, monkeypatch, limit, expected):
     dispatch = await _dispatch(setup, api) if release_phase else None
     outer = None
     if limit == "fresh-release":
-        assert dispatch.deadline == 119.0
+        assert dispatch.deadline == 120.0
         now = 150.0
     if limit == "readiness":
 
@@ -1635,16 +1845,6 @@ async def _read_at_limit(api, read_setup, monkeypatch, limit, expected):
                 now = 102.0
 
         setup.interleave = take_one_second
-    elif limit == "evidence":
-        setup.evidence_times.a = 5
-        confirm = api.confirm_signed_evidence
-
-        async def advance_confirmation(db, **kwargs):
-            nonlocal now
-            now = 101.0
-            return await confirm(db, **kwargs)
-
-        monkeypatch.setattr(api, "confirm_signed_evidence", advance_confirmation)
     elif limit in {"write-equality", "commit-equality"}:
         write = api.record_door_release_in
         commit = AsyncSession.commit
@@ -2158,3 +2358,366 @@ async def test_read_propagates_failure_and_task_cancellation(
         assert failure.value is error
     assert not setup.checkouts
     assert await setup.stored() == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("owner", "unavailable"),
+        ("role", "unavailable"),
+        ("overwrite", "unavailable"),
+        ("category", "unavailable"),
+        ("channel-type", "unavailable"),
+        ("preview", "unavailable"),
+        ("parent-gone", "access"),
+        ("thread-moved", "unavailable"),
+        ("client-name-lost", "unavailable"),
+        ("client-name-gained", "unavailable"),
+        ("thread-gone", "access"),
+        ("malformed-before", "unavailable"),
+        ("malformed-after", "unavailable"),
+        ("coded", "access"),
+        ("uncoded", "unavailable"),
+        ("channel-added", None),
+        ("channel-gone", None),
+        ("unrelated", None),
+    ],
+)
+async def test_live_discord_structure_changes_during_the_member_read(
+    api, read_setup, change, reason
+):
+    """A permission change ends where the read would be allowed, so only the disagreement
+    with the first structure read can refuse it."""
+    from daimon.core.channel_visibility import DISCORD_MANAGE_GUILD
+
+    from packages.adapters.discord.tests.audience_fakes import rest_member
+
+    from .test_signed_evidence import BOT, TEAM, VR
+
+    setup = read_setup
+    discord = setup.discord
+    server = discord.server
+    general, small = discord.channel(GENERAL), discord.channel(SMALL)
+    (thread,) = server.threads
+
+    async def preview(request):
+        body = server.payload("guild", {}) | {"features": ["PREVIEW_ENABLED"]}
+        return httpx.Response(200, json=body)
+
+    async def refused(request):
+        body = {"code": 50001} if change == "coded" else {"message": "offline"}
+        return httpx.Response(403, json=body)
+
+    async def join(request):
+        server.members.append(rest_member(750000000000000003))
+
+    async def alter(request):
+        if change == "owner":
+            server.owner_id = int(OWNER)
+        elif change == "role":
+            server.roles[int(TEAM)] &= ~DISCORD_MANAGE_GUILD
+        elif change == "overwrite":
+            general["permission_overwrites"].pop()
+        elif change == "category":
+            general["parent_id"] = CATEGORY
+        elif change == "channel-type":
+            small["type"] = 0
+        elif change == "preview":
+            del server.hooks["guild"]
+        elif change == "channel-added":
+            server.channels.append(small)
+        elif change == "channel-gone":
+            server.channels.remove(small)
+        elif change == "parent-gone":
+            server.channels.remove(general)
+            server.threads.clear()
+        elif change == "thread-moved":
+            thread["parent_id"] = GENERAL
+        elif change == "client-name-lost":
+            general["name"] = "support"
+        elif change == "client-name-gained":
+            general["name"] = "client-support"
+        elif change == "thread-gone":
+            server.threads.clear()
+        elif change == "malformed-before":
+            del general["flags"]
+        elif change == "malformed-after":
+            general["flags"] = 1 << 17
+        elif change in ("coded", "uncoded"):
+            server.hooks["channels"] = refused
+        else:
+            general.update(name="renamed", topic="new", last_message_id="99")
+            thread.update(name="client-notes", last_message_id="99", message_count=200)
+            server.threads[:] = [thread, thread | {"id": "750000000000000002"}]
+            assert len(small["permission_overwrites"]) > 1
+            small["permission_overwrites"].reverse()
+            server.hooks["guild"] = join
+
+    if change == "owner":
+        server.owner_id = int(OTHER)
+    elif change == "role":
+        server.roles[int(TEAM)] |= DISCORD_MANAGE_GUILD
+    elif change == "overwrite":
+        general["permission_overwrites"].append(
+            {"id": BOT, "type": 1, "allow": "0", "deny": str(VR)}
+        )
+    elif change == "category":
+        general["parent_id"] = None
+    elif change == "channel-type":
+        small["type"] = 5
+    elif change == "preview":
+        server.hooks["guild"] = preview
+    elif change == "channel-added":
+        server.channels.remove(small)
+    elif change == "thread-moved":
+        thread["parent_id"] = SMALL
+    elif change == "client-name-lost":
+        general["name"] = "client-support"
+    elif change == "malformed-before":
+        general["flags"] = 1 << 17
+    elif change == "unrelated":
+        server.threads.append(thread | {"id": "750000000000000001"})
+    server.hooks["members"] = alter
+
+    setup.queue()
+    if reason is None:
+        assert (await setup.read(api)).document is not None
+    else:
+        await _refused(setup, api, reason)
+    assert server.reads["channels"] == 2
+    assert server.reads["members"] == 1
+    assert await setup.stored() == (None, None)
+
+
+@pytest.mark.parametrize("excluded", [GENERAL, THREAD], ids=["parent", "thread"])
+async def test_live_discord_excluded_destination(read_setup, excluded):
+    from daimon.core.signed_evidence import EvidenceRefused
+
+    from .test_signed_evidence import _policy, _stored_change
+
+    setup = read_setup
+    if excluded == GENERAL:
+        async with setup.sessions.begin() as writer:
+            await _policy(writer, setup.room.tenant_id, (SMALL,), excluded_room_ids=[GENERAL])
+    else:
+        await _stored_change(setup.room, excluded_room_ids=[THREAD])
+    assert await _live_evidence(setup) == EvidenceRefused("policy_denied")
+
+
+async def test_live_discord_bot_must_read_a_parent_outside_history(read_setup):
+    from daimon.core.channel_visibility import DISCORD_VIEW_CHANNEL
+    from daimon.core.signed_evidence import EvidenceCandidate, EvidenceRefused
+
+    from .test_signed_evidence import BOT, VR
+
+    setup = read_setup
+    overwrites = setup.discord.channel(GENERAL)["permission_overwrites"]
+    overwrites.append(
+        {
+            "id": OTHER,
+            "type": 1,
+            "allow": str(DISCORD_VIEW_CHANNEL),
+            "deny": str(VR ^ DISCORD_VIEW_CHANNEL),
+        }
+    )
+    allowed = await _live_evidence(setup)
+    assert isinstance(allowed, EvidenceCandidate), allowed
+    assert ROOM_KEY not in allowed.facts.history.rooms
+    overwrites.append({"id": BOT, "type": 1, "allow": "0", "deny": str(VR)})
+    assert await _live_evidence(setup) == EvidenceRefused("policy_denied")
+
+
+def _held_member_read(discord):
+    entered, release, scans = asyncio.Event(), asyncio.Event(), []
+
+    async def hold(request):
+        scans.append(asyncio.current_task())
+        entered.set()
+        await release.wait()
+
+    discord.server.hooks["members"] = hold
+    return entered, release, scans
+
+
+async def test_live_discord_concurrent_requests_share_one_scan(read_setup):
+    discord = read_setup.discord
+    now = asyncio.get_running_loop().time()
+    entered, release, _ = _held_member_read(discord)
+    first = asyncio.create_task(discord.observe())
+    waiting = []
+    try:
+        async with asyncio.timeout(3):
+            await entered.wait()
+            waiting = [asyncio.create_task(discord.observe(ready_by=now + 4 + n)) for n in range(5)]
+            assert await discord.observe(ready_by=now) == "unavailable"
+            first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
+            release.set()
+            results = await asyncio.gather(*waiting)
+    finally:
+        for task in (first, *waiting):
+            task.cancel()
+        await asyncio.gather(first, *waiting, return_exceptions=True)
+
+    assert first.cancelled()
+    assert all(isinstance(result, LiveGuild) for result in results)
+    assert [result.ready_by for result in results] == [now + 4 + n for n in range(5)]
+    assert discord.server.reads == {"guild": 2, "channels": 2, "threads": 2, "members": 1}
+
+    assert isinstance(await discord.observe(), LiveGuild)
+    assert discord.server.reads["members"] == 2, "a finished scan is not kept"
+
+
+@pytest.mark.parametrize("failed", [False, True], ids=["complete", "failed"])
+async def test_live_discord_finished_scan_is_not_joined(read_setup, failed):
+    """A request that arrives between a scan's end and its waiters' wake-up reads again."""
+    discord = read_setup.discord
+    entered, release, scans = _held_member_read(discord)
+    first = asyncio.create_task(discord.observe())
+    late = []
+
+    def arrive(scan):
+        discord.server.hooks.clear()
+        loop = asyncio.get_running_loop()  # Python 3.12 takes `eager_start` only with it
+        late.append(asyncio.Task(discord.observe(), loop=loop, eager_start=True))
+
+    async with asyncio.timeout(3):
+        await entered.wait()
+        scans[0].add_done_callback(arrive)
+        if failed:
+
+            async def refuse(request):
+                return httpx.Response(403, json={"code": 50013})
+
+            discord.server.hooks["channels"] = refuse
+        release.set()
+        result = await first
+        assert (result == "denied") if failed else isinstance(result, LiveGuild)
+        assert isinstance(await late[0], LiveGuild)
+    assert discord.server.reads["members"] == 2
+
+
+async def test_live_discord_late_scan_is_logged_once(api, read_setup, monkeypatch):
+    setup = read_setup
+    now = 100.0
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
+
+    async def provider(request):
+        nonlocal now
+        now += 1
+
+    scans = []
+
+    async def hang(request):
+        nonlocal now
+        now = 120.0
+        scans.append(asyncio.current_task())
+        await asyncio.Event().wait()
+
+    setup.interleave = provider
+    setup.discord.server.hooks["members"] = hang
+    setup.queue()
+    with capture_logs() as logs:
+        await _refused(setup, api, "unavailable")
+        await asyncio.wait(scans)
+    assert scan_failures(logs) == [("unavailable", "abandoned")]
+
+
+async def test_live_discord_last_request_leaving_stops_the_scan(read_setup):
+    discord = read_setup.discord
+    entered, release, scans = _held_member_read(discord)
+    waiting = [asyncio.create_task(discord.observe()) for _ in range(2)]
+    async with asyncio.timeout(3):
+        await entered.wait()
+        with capture_logs() as logs:
+            for task in waiting:
+                task.cancel()
+            await asyncio.wait([*waiting, *scans])
+    assert scans[0].cancelled()
+    assert discord.server.reads == {"guild": 1, "channels": 1, "threads": 1, "members": 1}
+    assert scan_failures(logs) == [("unavailable", "abandoned")]
+
+    release.set()
+    assert isinstance(await discord.observe(), LiveGuild)
+
+
+async def test_live_discord_request_after_an_abandoned_scan_starts_its_own(read_setup):
+    discord = read_setup.discord
+    entered, release, _ = _held_member_read(discord)
+
+    async def again():
+        assert await discord.observe(ready_by=0) == "unavailable"
+        return await discord.observe()  # asked before the abandoned scan has ended
+
+    async with asyncio.timeout(3):
+        with capture_logs() as logs:
+            first = asyncio.create_task(again())
+            await entered.wait()
+        second = asyncio.create_task(discord.observe())
+        await asyncio.sleep(0)
+        release.set()
+        results = await asyncio.gather(first, second)
+    assert all(isinstance(result, LiveGuild) for result in results)
+    assert discord.server.reads["members"] == 1, "the second request joined the new scan"
+    assert scan_failures(logs) == [("unavailable", "abandoned")]
+
+
+@pytest.mark.parametrize(
+    ("case", "outcome", "reason"),
+    [
+        ("coded", "denied", "http_403"),
+        ("changed", "unavailable", "structure_changed"),
+        ("uncoded", "unavailable", "http_403"),
+        ("complete", None, None),
+    ],
+)
+async def test_live_discord_failed_scan_is_logged_once(read_setup, case, outcome, reason):
+    discord = read_setup.discord
+
+    async def alter(request):
+        if case == "coded":
+            return httpx.Response(403, json={"code": 50013, "message": "private body"})
+        if case == "uncoded":
+            return httpx.Response(403, json={"message": "private body"})
+        if case == "changed":
+            discord.server.owner_id = int(OTHER)
+
+    discord.server.hooks["members"] = alter
+    with capture_logs() as logs:
+        results = await asyncio.gather(*(discord.observe() for _ in range(2)))
+    if outcome is None:
+        assert all(isinstance(result, LiveGuild) for result in results)
+        assert logs == []
+    else:
+        assert results == [outcome] * 2
+        assert logs == [
+            {
+                "event": "discord.admission.scan_failed",
+                "log_level": "warning",
+                "guild_id": GUILD,
+                "outcome": outcome,
+                "reason": reason,
+            }
+        ]
+
+
+async def test_live_discord_rate_limit_is_kept_for_its_server_only(read_setup, monkeypatch):
+    discord = read_setup.discord
+    other = discord.another_server()
+    now = 100.0
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
+
+    async def limited(request):
+        body = {"retry_after": 30, "global": False}
+        return httpx.Response(429, json=body, headers={"X-RateLimit-Scope": "user"})
+
+    discord.server.hooks["members"] = limited
+    assert await discord.observe(ready_by=now + 10) == "unavailable"
+    discord.server.hooks.clear()
+    assert await discord.observe(ready_by=now + 10) == "unavailable"
+    assert discord.server.reads["members"] == 1
+    result = await discord.observe(str(other.guild_id), ready_by=now + 10)
+    assert isinstance(result, LiveGuild)
+    assert result.raw.guild_id == str(other.guild_id)
+    now += 30
+    assert isinstance(await discord.observe(ready_by=now + 10), LiveGuild)

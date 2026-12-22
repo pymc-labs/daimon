@@ -15,17 +15,16 @@ from functools import partial
 from secrets import randbits
 
 import pytest
-from daimon.adapters.discord import audience_rest
 from daimon.adapters.discord import signed_proof as proof
 from daimon.adapters.discord import signed_worker as worker
-from daimon.adapters.discord.audience_raw import raw_facts_of
-from daimon.adapters.discord.audience_rest import rooms_from_snapshot
 from daimon.adapters.discord.member_sync import tenant_of
 from daimon.adapters.discord.signed_events import CertifiedProjection
+from daimon.core import discord_rest
 from daimon.core import signed_evidence as evidence_reader
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.call_place import CallPlace
 from daimon.core.db import read_only_snapshot
+from daimon.core.discord_rest import raw_facts_of, rooms_from_snapshot
 from daimon.core.member_reloads import MemberState
 from daimon.core.place_decision import Operation
 from daimon.core.signed_contents import ScanFacts
@@ -3093,7 +3092,7 @@ def _parser_validation_codes():
     Follows module functions reachable from `validate_rest_payloads`, expands each
     helper's field name into its `*_missing` reason and fails on any reason it cannot
     read, so a new parser code cannot be left out of the safe causes unnoticed."""
-    tree = ast.parse(inspect.getsource(audience_rest))
+    tree = ast.parse(inspect.getsource(discord_rest))
     functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
     raised = set()
     returned = []
@@ -3373,7 +3372,7 @@ async def test_ticketless_untracked_publication_does_not_expand_writer_scope(ins
     first = await _fresh(case)
     other = 4999
     tenant = tenant_of(other)
-    snapshot = audience_rest.GuildSnapshot(str(other), "2", {}, (), (), 0)
+    snapshot = discord_rest.GuildSnapshot(str(other), "2", {}, (), (), 0)
     issued = case.handle.issued
     case.handle.published(tenant, None, 1, False, ROLES, {}, snapshot)
     assert case.handle.issued == issued + 1

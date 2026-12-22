@@ -29,6 +29,7 @@ from daimon.core.anthropic_guard import AnthropicDisabled, require_anthropic
 from daimon.core.config import DoorServer, Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import is_database_io_failure, sqlstate
+from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.door_decision import ReadDecision, ReadRefusalReason, ReadRefused, decide_read
 from daimon.core.door_execution import Sessions
 from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
@@ -272,6 +273,7 @@ def _correlates(buffered: BufferedDoorReply, dispatch: ReadDecision) -> bool:
 def build_door_handler(
     *,
     settings: Settings,
+    discord: DiscordAdmission,
     signer: IdentitySigner,
     client: AsyncAnthropic,
     resolver: ResolverCache,
@@ -340,6 +342,7 @@ def build_door_handler(
                         dispatch = await decide_read(
                             sessions,
                             settings=settings,
+                            discord=discord,
                             client=client,
                             token=token,
                             registration=registration,

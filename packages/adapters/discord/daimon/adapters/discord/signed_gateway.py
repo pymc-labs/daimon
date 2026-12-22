@@ -35,9 +35,9 @@ from .signed_worker import (
 if TYPE_CHECKING:
     from uuid import UUID
 
+    from daimon.core.discord_rest import GuildSnapshot, ParsedScan
     from daimon.core.stores.audience_facts import StoredRoom
 
-    from .audience_rest import GuildSnapshot, ParsedScan
     from .signed_worker import Roles, Seconds, WorkerConfig
 
 _log = structlog.get_logger(__name__)

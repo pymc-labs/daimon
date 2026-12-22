@@ -22,14 +22,14 @@ here or cancelled).
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, cast
 
 import httpx
 import structlog
-from daimon.adapters.discord.signed_events import guard_observation
 from daimon.core.audience_facts import (
     AudienceChannel,
     AudienceMember,
@@ -46,6 +46,7 @@ from daimon.core.signed_contents import (
     preview_features,
 )
 from daimon.core.stores.audience_facts import StoredRoom, stored_rooms
+from daimon.core.stores.discord_raw_facts import Channel, Member, Overwrite, RawFacts
 from pydantic import SecretStr
 
 log = structlog.get_logger(__name__)
@@ -92,6 +93,7 @@ class GuildSnapshot:
 
 @dataclass(frozen=True)
 class ValidatedScan:
+    snapshot: GuildSnapshot
     scan_facts: ScanFacts
     bot_user_id: str
 
@@ -155,26 +157,26 @@ class DiscordRestReader:
     def _now(self) -> float:
         return self._monotonic() if self._monotonic else asyncio.get_running_loop().time()
 
+    def client(self) -> httpx.AsyncClient:
+        headers = {
+            "Authorization": f"Bot {self._token.get_secret_value()}",
+            "User-Agent": "DiscordBot (https://github.com/pymc-labs/daimon, 1)",
+        }
+        return httpx.AsyncClient(
+            base_url=self._api,
+            headers=headers,
+            transport=self._transport,
+            timeout=self._request_timeout_s,
+        )
+
     async def read(
         self, guild_id: int, *, now: datetime, on_parsed: Callable[[ParsedScan], None] | None = None
     ) -> GuildSnapshot:
         """The server in full, or `ReadFailed`. `now` decides who is timed out."""
         deadline = self._now() + self._scan_deadline_s
-        headers = {
-            "Authorization": f"Bot {self._token.get_secret_value()}",
-            "User-Agent": "DiscordBot (https://github.com/pymc-labs/daimon, 1)",
-        }
         gid = str(guild_id)
         try:
-            async with (
-                asyncio.timeout(self._scan_deadline_s),
-                httpx.AsyncClient(
-                    base_url=self._api,
-                    headers=headers,
-                    transport=self._transport,
-                    timeout=self._request_timeout_s,
-                ) as http,
-            ):
+            async with asyncio.timeout(self._scan_deadline_s), self.client() as http:
 
                 async def get(
                     route: str, path: str, params: dict[str, str] | None = None
@@ -182,11 +184,7 @@ class DiscordRestReader:
                     return await self._get(http, route, path, params, deadline=deadline)
 
                 async with asyncio.TaskGroup() as group:
-                    guild = group.create_task(get(f"guild:{gid}", f"/guilds/{gid}"))
-                    channels = group.create_task(get(f"channels:{gid}", f"/guilds/{gid}/channels"))
-                    threads = group.create_task(
-                        get(f"threads:{gid}", f"/guilds/{gid}/threads/active")
-                    )
+                    guild, channels, threads = self._structure(gid, get, group)
                     pages = group.create_task(self._member_pages(gid, get))
         except TimeoutError:
             raise ReadFailed("deadline") from None
@@ -206,9 +204,9 @@ class DiscordRestReader:
             now=now,
         )
         if on_parsed is not None:
-            guard_observation(
-                None,
-                lambda: on_parsed(
+            # An optional observer's failure or cancellation must not affect the read.
+            with suppress(Exception, asyncio.CancelledError):
+                on_parsed(
                     ParsedScan(
                         gid,
                         guild.result(),
@@ -218,9 +216,18 @@ class DiscordRestReader:
                         snapshot,
                         now,
                     )
-                ),
-            )
+                )
         return snapshot
+
+    def _structure(
+        self, gid: str, get: Callable[..., Coroutine[Any, Any, object]], group: asyncio.TaskGroup
+    ) -> tuple[asyncio.Task[object], asyncio.Task[object], asyncio.Task[object]]:
+        """The server with its roles, its channels and its active threads."""
+        return (
+            group.create_task(get(f"guild:{gid}", f"/guilds/{gid}")),
+            group.create_task(get(f"channels:{gid}", f"/guilds/{gid}/channels")),
+            group.create_task(get(f"threads:{gid}", f"/guilds/{gid}/threads/active")),
+        )
 
     async def _member_pages(self, gid: str, get: Callable[..., Awaitable[object]]) -> list[object]:
         """Every member page, to the first short one. A full last page needs one more
@@ -266,13 +273,16 @@ class DiscordRestReader:
             if response.status_code >= 500:
                 await self._backoff(deadline)
                 continue
-            if response.status_code != 200:
-                raise ReadFailed(f"http_{response.status_code}")
-            try:
-                return response.json()
-            except ValueError:
-                raise ReadFailed("not_json") from None
+            return self._payload(response)
         raise ReadFailed("attempts_exhausted")
+
+    def _payload(self, response: httpx.Response) -> object:
+        if response.status_code != 200:
+            raise ReadFailed(f"http_{response.status_code}")
+        try:
+            return response.json()
+        except ValueError:
+            raise ReadFailed("not_json") from None
 
     async def _backoff(self, deadline: float) -> None:
         if self._now() + self._retry_backoff_s > deadline:
@@ -431,6 +441,32 @@ def rooms_from_snapshot(
         team_room_ids=team_room_ids,
     )
     return stored_rooms(facts, snapshot.channels)
+
+
+def raw_facts_of(snapshot: GuildSnapshot) -> RawFacts:
+    """The whole set one read states."""
+    return RawFacts(
+        guild_id=snapshot.guild_id,
+        owner_id=snapshot.owner_id,
+        roles=dict(snapshot.role_permissions),
+        channels=tuple(raw_channel(c) for c in snapshot.channels),
+        members=tuple(
+            Member(m.user_id, tuple(sorted(m.role_ids)), m.is_bot, snapshot.timeouts.get(m.user_id))
+            for m in snapshot.members
+        ),
+    )
+
+
+def raw_channel(channel: AudienceChannel) -> Channel:
+    return Channel(
+        channel.id,
+        channel.type,
+        channel.parent_id,
+        channel.name,
+        tuple(
+            Overwrite(1 if o.type == 1 else 0, o.id, o.allow, o.deny) for o in channel.overwrites
+        ),
+    )
 
 
 def channel_from_payload(raw: object) -> AudienceChannel:
@@ -616,6 +652,20 @@ def validate_rest_payloads(
         channel_rows = [_dict(row, "channel") for row in _list(channels, "channels")]
         thread_body = _dict(threads, "threads")
         thread_rows = [_dict(row, "thread") for row in _list(thread_body.get("threads"), "threads")]
+        listed = [str(row.get("id")) for row in (*channel_rows, *thread_rows)]
+        if len(set(listed)) != len(listed):
+            raise ReadFailed("channel_duplicate")
+        # Leave out a kind of channel Daimon doesn't know, and a thread Discord lists from a
+        # channel the bot can't see. A place that isn't in the scan can't be read from.
+        channel_rows = [
+            row for row in channel_rows if _int(row.get("type"), "channel_type") in ROOM_TYPES | {4}
+        ]
+        visible = {_snowflake(row.get("id"), "channel_id") for row in channel_rows}
+        thread_rows = [
+            row
+            for row in thread_rows
+            if _snowflake(row.get("parent_id"), "thread_parent") in visible
+        ]
         # Preflight the values whose ordinary conversion can raise outside ReadFailed.
         for role in roles:
             _canonical_id(_snowflake(role.get("id"), "role_id"))
@@ -652,8 +702,8 @@ def validate_rest_payloads(
         snapshot = snapshot_from_payloads(
             guild_id,
             guild=guild,
-            channels=channels,
-            threads=threads,
+            channels=channel_rows,
+            threads={"threads": thread_rows},
             member_pages=member_pages,
             now=now,
         )
@@ -675,8 +725,6 @@ def validate_rest_payloads(
             raise ReadFailed("guild_features_invalid") from exc
 
         channel_types = {room.id: room.type for room in snapshot.channels}
-        if len(channel_types) != len(snapshot.channels):
-            raise ReadFailed("channel_duplicate")
         categories: dict[str, str] = {}
         for row in (*channel_rows, *thread_rows):
             _canonical_id(row["id"])
@@ -691,8 +739,6 @@ def validate_rest_payloads(
             if "permissions" in row:
                 raise ReadFailed("permission_shape")
         for row, room in zip(channel_rows, snapshot.channels, strict=False):
-            if room.type not in ROOM_TYPES and room.type != 4:
-                raise ReadFailed("channel_type")
             targets: set[tuple[int, str]] = set()
             for overwrite, raw in zip(room.overwrites, row["permission_overwrites"], strict=True):
                 target = (overwrite.type, _canonical_id(overwrite.id))
@@ -742,6 +788,6 @@ def validate_rest_payloads(
             for field in ("id", "user_id"):
                 if field in row:
                     _canonical_id(row[field])
-        return ValidatedScan(ScanFacts(categories, preview), bot_user_id)
+        return ValidatedScan(snapshot, ScanFacts(categories, preview), bot_user_id)
     except ReadFailed as error:
         return ValidationError(error.reason)

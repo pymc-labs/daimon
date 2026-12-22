@@ -25,6 +25,7 @@ from daimon.core.call_place import CallPlace
 from daimon.core.config import DoorServer, Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import database_failure_fields, is_database_io_failure
+from daimon.core.discord_admission import DiscordAdmission, LiveGuild
 from daimon.core.door_comparison import (
     effective_session_matches,
     installed_read_present,
@@ -335,6 +336,7 @@ async def _read_snapshot(
     original: ExecutionFacts,
     operation: Operation,
     expected_viewers: frozenset[str] | None,
+    live: LiveGuild | None,
 ) -> tuple[EvidenceCandidate | EvidenceRefused, DoorConnections]:
     await _require_empty_release(db, pin)
     if (
@@ -344,7 +346,11 @@ async def _read_snapshot(
     ):
         raise ReadRefused("changed")
     candidate = await signed_evidence_in(
-        db, caller=caller, operation=operation, expected_viewers=expected_viewers
+        db,
+        caller=caller,
+        operation=operation,
+        expected_viewers=expected_viewers,
+        live=live,
     )
     execution = pin.execution
     connections = await door_connections(
@@ -437,6 +443,7 @@ async def decide_read(
     sessions: Sessions,
     *,
     settings: Settings,
+    discord: DiscordAdmission,
     client: AsyncAnthropic,
     token: str,
     registration: DoorRegistration,
@@ -528,6 +535,22 @@ async def decide_read(
                 client, pin, declaration, registration, tool_name, original
             )
 
+            live: LiveGuild | None = None
+            if prior is None:
+                workspaces = declaration.workspaces
+                if workspaces is None or len(workspaces) != 1:
+                    raise ReadRefused("access")
+                (workspace,) = workspaces
+                platform, separator, guild_id = workspace.partition(":")
+                if platform != "discord" or not separator:
+                    raise ReadRefused("access")
+                observed = await discord.read(
+                    tenant_id=execution.tenant_id, guild_id=guild_id, ready_by=ready_by
+                )
+                if isinstance(observed, str):
+                    raise ReadRefused("access" if observed == "denied" else "unavailable")
+                live = observed
+
             decision = None
             async with (
                 _database_io(),
@@ -543,6 +566,7 @@ async def decide_read(
                         original=original,
                         operation=operation,
                         expected_viewers=expected_viewers,
+                        live=live,
                     ),
                 ) as (locked, (candidate, connections)),
             ):
