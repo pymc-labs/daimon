@@ -237,8 +237,8 @@ def test_dispatch_shares_its_loop_with_no_other_step() -> None:
 
 def test_contract_flags_a_named_unguarded_callback() -> None:
     source = _main_source().replace(
-        "                    compute_sweep=lambda: _sweep_compute(compute),\n",
-        "                    compute_sweep=extra_loop,\n",
+        "compute_sweep=lambda: _sweep_compute(compute),",
+        "compute_sweep=extra_loop,",
         1,
     )
     source = source.replace(
@@ -262,9 +262,9 @@ def test_contract_flags_an_attribute_call_in_tick() -> None:
 
 def test_contract_flags_a_new_unguarded_step() -> None:
     source = _main_source()
-    marker = "            await _sweep_github_app_tokens(sm, fernet=push_resync_fernet)\n"
+    marker = "\n                    await _sweep_github_app_tokens(sm, fernet=push_resync_fernet)\n"
     assert marker in source
-    added = source.replace(marker, marker + "            await _sweep_new_thing(sm)\n", 1)
+    added = source.replace(marker, marker + "                    await _sweep_new_thing(sm)\n", 1)
     added += "\n\nasync def _sweep_new_thing(sm: object) -> None:\n    return None\n"
     assert unguarded_steps(added) == {"_sweep_new_thing"}
 

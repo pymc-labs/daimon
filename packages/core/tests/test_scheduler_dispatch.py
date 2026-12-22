@@ -175,6 +175,7 @@ async def test_capacity_remains_bounded_across_ticks_and_shutdown_joins_fires(
     pending = await seed(db_session, due=NOW - timedelta(minutes=1))
     dispatcher = RoutineDispatcher(1, clock=lambda: NOW)
     started, release = asyncio.Event(), asyncio.Event()
+    cleanup_started, cleanup_finished = asyncio.Event(), asyncio.Event()
     fired = []
 
     async def fire(row: RoutineRow) -> None:
@@ -183,7 +184,12 @@ async def test_capacity_remains_bounded_across_ticks_and_shutdown_joins_fires(
         assert observation is not None
         observation.session_id = "ses_running"  # its agent may have its input now
         started.set()
-        await release.wait()
+        try:
+            await asyncio.Future()
+        finally:
+            cleanup_started.set()
+            await release.wait()
+            cleanup_finished.set()
 
     async def tick() -> None:
         await _run_one_tick(
@@ -202,7 +208,19 @@ async def test_capacity_remains_bounded_across_ticks_and_shutdown_joins_fires(
         async with db_session_factory() as session:
             row = await get_routine(session, waiting.id, tenant_id=waiting.tenant_id)
         assert row is not None and row.last_fired_at == NOW
-        await dispatcher.close()
+        async with asyncio.TaskGroup() as joins:
+            joins.create_task(dispatcher.close())
+            await cleanup_started.wait()
+            closing_again = asyncio.Event()
+
+            async def close_again() -> None:
+                closing_again.set()
+                await dispatcher.close()
+
+            joins.create_task(close_again())
+            await closing_again.wait()
+            release.set()
+        assert cleanup_finished.is_set(), "joining twice must not interrupt provider cleanup"
         assert not dispatcher.in_flight_ids
         async with db_session_factory() as session:
             stopped = await get_routine(session, running.id, tenant_id=running.tenant_id)

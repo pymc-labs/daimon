@@ -5832,6 +5832,141 @@ def _forbid_receiver_calls(*_args, **_kwargs):
     pytest.fail("this startup must not reach that operation")
 
 
+@pytest.mark.parametrize("limited", [False, True])
+async def test_receiver_active_lock_probe_runs_with_empty_queue(
+    receiver_startup, monkeypatch, limited
+):
+    startup = receiver_startup(missing="jwt" if limited else None, interval=3600)
+    erasure_done, tick_blocked = asyncio.Event(), asyncio.Event()
+    probe_started, tick_cancelled = asyncio.Event(), asyncio.Event()
+    real_sweep = scheduler_main.sweep_erasure
+
+    async def sweep(*args, **kwargs):
+        result = await real_sweep(*args, **kwargs)
+        assert result
+        erasure_done.set()
+        return result
+
+    async def tick(**_kwargs):
+        tick_blocked.set()
+        try:
+            await asyncio.Future()
+        finally:
+            tick_cancelled.set()
+
+    watch = scheduler_main._SchedulerLock.watch
+
+    async def install_probe(lock):
+        await watch(lock)
+        raw = lock.raw
+        original = type(raw).fetchval
+
+        async def fetchval(driver, query, *args, **kwargs):
+            if driver is not raw or query != "SELECT 1":
+                return await original(driver, query, *args, **kwargs)
+            await erasure_done.wait()
+            if not limited:
+                await tick_blocked.wait()
+            probe_started.set()
+            raise TimeoutError
+
+        monkeypatch.setattr(type(raw), "fetchval", fetchval)
+
+    monkeypatch.setattr(scheduler_main, "sweep_erasure", sweep)
+    monkeypatch.setattr(scheduler_main, "_run_one_tick_step", tick)
+    monkeypatch.setattr(scheduler_main._SchedulerLock, "watch", install_probe)
+    monkeypatch.setattr(scheduler_main, "OWNER_PROBE_INTERVAL_S", 0)
+
+    run = asyncio.create_task(startup.run())
+    try:
+        await erasure_done.wait()
+        if not limited:
+            await tick_blocked.wait()
+        await asyncio.wait_for(probe_started.wait(), timeout=2)
+        assert await run == 1
+    finally:
+        if not run.done():
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+    assert tick_cancelled.is_set() is not limited
+
+
+async def test_receiver_signal_during_queued_probe_skips_next_claim(receiver_startup, monkeypatch):
+    startup = receiver_startup(interval=3600)
+    pending = asyncio.Event()
+    dispatched = []
+    real_probe = scheduler_main._SchedulerLock.probe
+
+    async def probe(owner):
+        pending.set()
+        await real_probe(owner)
+
+    async def tick(**_kwargs):
+        dispatched.append(True)
+
+    async def run_two_ticks(*, tick, **_kwargs):
+        await tick()
+        assert len(dispatched) == 1
+        async with owner._use_connection, asyncio.TaskGroup() as tasks:
+            tasks.create_task(tick())
+            await pending.wait()
+            startup.handlers[signal.SIGTERM]()
+            # Release the session while shutdown is already signalled.
+            owner._use_connection.release()
+            await owner._use_connection.acquire()
+
+    watch = scheduler_main._SchedulerLock.watch
+
+    async def capture(lock):
+        nonlocal owner
+        await watch(lock)
+        owner = lock
+
+    owner = None
+    monkeypatch.setattr(scheduler_main._SchedulerLock, "watch", capture)
+    monkeypatch.setattr(scheduler_main._SchedulerLock, "probe", probe)
+    monkeypatch.setattr(scheduler_main, "_run_loops", run_two_ticks)
+    monkeypatch.setattr(scheduler_main, "_run_one_tick_step", tick)
+    assert await startup.run() == 0
+    assert dispatched == [True]
+
+
+async def test_receiver_once_cancels_claim_on_lock_termination(receiver_startup, monkeypatch):
+    startup = receiver_startup()
+    started, cancelled = asyncio.Event(), asyncio.Event()
+    backend = None
+
+    watch = scheduler_main._SchedulerLock.watch
+
+    async def capture(lock):
+        nonlocal backend
+        await watch(lock)
+        backend = lock.raw.get_server_pid()
+
+    async def tick(**_kwargs):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(scheduler_main._SchedulerLock, "watch", capture)
+    monkeypatch.setattr(scheduler_main, "_run_one_tick_step", tick)
+    monkeypatch.setattr(scheduler_main, "_send_held_owner_notices", _forbid_receiver_calls)
+    run = asyncio.create_task(startup.run("--once"))
+    try:
+        await started.wait()
+        assert backend is not None
+        async with startup.engine.connect() as control:
+            assert await control.scalar(text("SELECT pg_terminate_backend(:pid)"), {"pid": backend})
+        assert await asyncio.wait_for(asyncio.shield(run), timeout=2) == 1
+        assert cancelled.is_set()
+    finally:
+        if not run.done():
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+
+
 async def test_receiver_pass_runs_once_without_a_provider_key(receiver_startup, monkeypatch):
     startup = receiver_startup()
     work = await _receiver_work(startup)
@@ -6300,6 +6435,7 @@ async def test_lost_lock_stops_receiver_dispatch(receiver_startup, monkeypatch, 
                         text("SELECT pg_terminate_backend(:pid, 500)"),
                         {"pid": backend},
                     )
+                await asyncio.Future()  # confirmed loss must cancel the in-flight exchange
         else:
             startup.handlers[signal.SIGTERM]()
         return _RECEIVER_PREVIEW
@@ -6314,7 +6450,9 @@ async def test_lost_lock_stops_receiver_dispatch(receiver_startup, monkeypatch, 
         assert [entry for entry in logs if entry["event"] == "scheduler.erasure_lock_lost"] == [
             {"event": "scheduler.erasure_lock_lost", "log_level": "error"},
         ]
-        assert (await _receiver_state(startup, first)).op == "erase"
+        assert (await _receiver_state(startup, first)).op == (
+            "preview" if loss == "terminated" else "erase"
+        )
         assert await _receiver_state(startup, second) == second
     finally:
         if replacement is not None:
@@ -6333,7 +6471,7 @@ async def test_receiver_lock_loss_skips_new_chat_claims(receiver_startup, monkey
         waited.append(True)
         await actual_wait(chats)
 
-    async def no_ownership(_connection, _key):
+    async def no_ownership(_connection, _key, **_kwargs):
         return False
 
     monkeypatch.setattr(scheduler_main, "_holds_scheduler_lock", no_ownership)

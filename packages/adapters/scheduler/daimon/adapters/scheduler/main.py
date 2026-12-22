@@ -1638,18 +1638,57 @@ async def _workflows_once(engine: workflows.WorkflowEngine) -> None:
     await workflows.run_once(engine)
 
 
-async def _wait_for_lock_loss(
-    lost: asyncio.Event, stop_event: asyncio.Event, require_live: Callable[[], object] | None
-) -> None:
-    while not lost.is_set():
-        if require_live is None or stop_event.is_set():
-            await lost.wait()
-        else:
-            require_live()
-            with contextlib.suppress(TimeoutError):
-                async with asyncio.timeout(OWNER_PROBE_INTERVAL_S):
-                    await lost.wait()
+async def _wait_for_lock_loss(lost: asyncio.Event) -> None:
+    await lost.wait()
     raise _SchedulerLockLost("session_lost")
+
+
+async def _probe_lock_until_stopped(
+    probe: Callable[[], Awaitable[None]], stop_event: asyncio.Event
+) -> None:
+    while not stop_event.is_set():
+        try:
+            async with asyncio.timeout(OWNER_PROBE_INTERVAL_S):
+                await stop_event.wait()
+        except TimeoutError:
+            if not stop_event.is_set():
+                await probe()
+
+
+@contextlib.asynccontextmanager
+async def _watch_lock_loss(
+    lost: asyncio.Event | None,
+    stop_event: asyncio.Event,
+    probe: Callable[[], Awaitable[None]] | None,
+) -> AsyncIterator[None]:
+    if lost is None:
+        yield
+        return
+    if lost.is_set():
+        raise _SchedulerLockLost("session_lost")
+
+    try:
+        async with asyncio.TaskGroup() as watchers:
+            waiter = watchers.create_task(_wait_for_lock_loss(lost))
+            monitor = (
+                watchers.create_task(_probe_lock_until_stopped(probe, stop_event))
+                if probe is not None
+                else None
+            )
+            yield
+            if lost.is_set():
+                raise _SchedulerLockLost("session_lost")
+            waiter.cancel()
+            if monitor is not None:
+                monitor.cancel()
+    except BaseExceptionGroup as error:
+        _, remaining = error.split(_SchedulerLockLost)
+        if remaining is None:
+            raise _SchedulerLockLost("session_lost") from None
+        # Keep the error that the watched pass would have raised on its own.
+        if len(error.exceptions) == 1:
+            raise error.exceptions[0] from None
+        raise
 
 
 async def _run_loops(
@@ -1669,7 +1708,7 @@ async def _run_loops(
     catalog_sweep: Callable[[], Awaitable[None]] | None = None,
     staged_loops: Sequence[Callable[[], Awaitable[None]]] = (),
     lock_loss_event: asyncio.Event | None = None,
-    require_live_lock: Callable[[], object] | None = None,
+    probe_lock: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
     """Run routine dispatch, housekeeping and upstream sweeps on separate loops until stopped.
 
@@ -1699,28 +1738,18 @@ async def _run_loops(
     `workflow_loops` runs until `stop_event` on its own intervals. Each of `staged_loops`
     (`staged.LOOPS`) runs on its own loop and is cancelled on stop.
     """
-    if lock_loss_event is not None and lock_loss_event.is_set():
-        raise _SchedulerLockLost("session_lost")
-
-    async with asyncio.TaskGroup() as loops:
-        loss_waiter = (
-            loops.create_task(_wait_for_lock_loss(lock_loss_event, stop_event, require_live_lock))
-            if lock_loss_event is not None
-            else None
-        )
+    async with (
+        _watch_lock_loss(lock_loss_event, stop_event, probe_lock),
+        asyncio.TaskGroup() as loops,
+    ):
         # Not cancelled on stop: each ends after the pass in flight.
-        foreground: list[asyncio.Task[None]] = []
         for step, event in (
             (housekeeping, "scheduler.housekeeping_completed"),
             (github_sessions, "scheduler.github_sessions_completed"),
         ):
-            foreground.append(
-                loops.create_task(
-                    _repeat_until_stopped(
-                        _tick_progress(step, event=event),
-                        interval_s=interval_s,
-                        stop_event=stop_event,
-                    )
+            loops.create_task(
+                _repeat_until_stopped(
+                    _tick_progress(step, event=event), interval_s=interval_s, stop_event=stop_event
                 )
             )
         background = [
@@ -1786,12 +1815,6 @@ async def _run_loops(
         )
         for task in background:
             task.cancel()
-        if loss_waiter is not None:
-            # Keep watching while the final passes and cancellation cleanup finish.
-            await asyncio.wait([*foreground, *background])
-            if lock_loss_event is not None and lock_loss_event.is_set():
-                raise _SchedulerLockLost("session_lost")
-            loss_waiter.cancel()
 
 
 async def run(
@@ -1879,6 +1902,7 @@ async def run(
             log.warning("scheduler.lock.not_acquired", key=key)
             return 1
         stop_event = asyncio.Event()
+        stop_routines: Callable[[], None] | None = None
         event_loop = asyncio.get_running_loop()
 
         def on_signal() -> None:
@@ -1889,9 +1913,9 @@ async def run(
             event_loop.call_later(OWNER_HARD_EXIT_S, os._exit, 1)
             if args.once or routine_error is not None:
                 log.error("scheduler.erasure_lock_lost")
-                on_signal()
-            else:
-                mark_shutting_down()
+            on_signal()
+            if stop_routines is not None:
+                stop_routines()
 
         lock_session = _SchedulerLock(lock_conn, key, on_lost=on_lock_loss)
         stack.push_async_callback(lock_session.release)
@@ -1949,15 +1973,19 @@ async def run(
                 ),
                 detail=str(routine_error),
             )
-            if args.once:
-                erasure_complete = await _sweep_erasure()
-                return 0 if erasure_complete and not lock_session.lost.is_set() else 1
+            try:
+                async with _watch_lock_loss(lock_session.lost, stop_event, lock_session.probe):
+                    if args.once:
+                        erasure_complete = await _sweep_erasure()
+                        return 0 if erasure_complete else 1
 
-            await _repeat_until_stopped(
-                erasure_sweep,
-                interval_s=scheduler_settings.tick_interval_s,
-                stop_event=stop_event,
-            )
+                    await _repeat_until_stopped(
+                        erasure_sweep,
+                        interval_s=scheduler_settings.tick_interval_s,
+                        stop_event=stop_event,
+                    )
+            except _SchedulerLockLost:
+                return 1
             return int(lock_session.lost.is_set())
 
         client = (
@@ -2043,6 +2071,12 @@ async def run(
         )
         dispatcher = RoutineDispatcher(scheduler_settings.max_concurrent_fires)
         dispatch_resources.push_async_callback(dispatcher.close)
+
+        def stop_routine_dispatch() -> None:
+            dm_turn_deps.running_turns.begin_shutdown()
+            dispatcher.begin_shutdown()
+
+        stop_routines = stop_routine_dispatch
         compute = ComputeSessions(sm, settings.compute, compute_provider_for(settings.compute))
         long_jobs = LongJobExecutor(
             sm,
@@ -2117,82 +2151,90 @@ async def run(
 
         if args.once:
             try:
-                await _check_lock_session()
+                async with _watch_lock_loss(lock_session.lost, stop_event, lock_session.probe):
+                    await _check_lock_session()
+                    if stop_event.is_set():
+                        return int(lock_session.lost.is_set())
+                    await _run_one_tick_step(
+                        now=datetime.now(UTC),
+                        sm=sm,
+                        fire=fire,
+                        max_age=timedelta(seconds=scheduler_settings.max_age_s),
+                        max_concurrent_fires=scheduler_settings.max_concurrent_fires,
+                        dispatch_timeout_s=scheduler_settings.dispatch_timeout_s,
+                        wait_for_completion=True,
+                        notify_owner=notify_owner,
+                    )
+                    await _send_held_owner_notices(sm, held_dm)
+                    await _sweep_long_jobs(long_jobs)
+                    await _sweep_compute(compute)
+                    await _poll_compute_tasks(compute)
+                    await _drain_pending_usage(
+                        sm,
+                        markup=settings.billing.markup,
+                        openai_project=settings.channel_openai_project,
+                    )
+                    await _sweep_pending_files(client, sm, legacy_anthropic)
+                    await _sweep_privacy_deletes(client, sm, settings, legacy_anthropic)
+                    await _usage_sweep_once(
+                        enabled=scheduler_settings.usage_sweep_enabled,
+                        sweep=lambda: _sweep_headless_usage(
+                            client,
+                            sm,
+                            markup=settings.billing.markup,
+                            legacy_anthropic=legacy_anthropic,
+                        ),
+                    )
+                    await _sweep_wizard_sessions(sm)
+                    await _sweep_secret_shares(sm)
+                    await _sweep_slack_event_dedup(sm)
+                    await _sweep_retired_turn_card_intents(sm)
+                    approval_recovery_complete = await _sweep_write_proofs(sm)
+                    await _sweep_pending_carry_overs(sm)
+                    await _sweep_hub_oauth_kv(sm)
+                    await _sweep_mcp_tokens(sm)
+                    await _sweep_lead_intake(sm)
+                    await _sweep_github_connect_flows(sm)
+                    await _sweep_routine_outputs(sm)
+                    await _sweep_github_issued_tokens(sm)
+                    await _sweep_retention(sm, settings)
+                    await _sweep_selfhosted_catalogs(sm)
+                    for loop in staged.LOOPS:
+                        await staged.run_staged_loop(loop, sm, settings)
+                    await _archive_idle_relay_vaults(client, sm)
+                    await _sweep_github_app_tokens(sm, fernet=push_resync_fernet)
+                    await _refresh_github_app_sessions(
+                        client, sm, settings=settings, fernet=push_resync_fernet
+                    )
+                    await _close_github_app_sessions(client, sm, fernet=push_resync_fernet)
+                    await _settle_promo_credit(sm)
+                    await _drain_github_push_resync(
+                        engine=engine,
+                        sm=sm,
+                        client=client,
+                        settings=settings,
+                        fernet=push_resync_fernet,
+                    )
+                    await _drain_github_installation_reconciliations(sm=sm, settings=settings)
+                    await _workflows_once(workflow_engine)
+                    erasure_complete = await _sweep_erasure()
+                    # Last: a long turn must not hold back a sweep, and the providers are started.
+                    if not stop_event.is_set():
+                        await _reattach_agent_chats(agent_chats, wait=True)
+                    return (
+                        0
+                        if approval_recovery_complete
+                        and erasure_complete
+                        and not lock_session.lost.is_set()
+                        else 1
+                    )
             except _SchedulerLockLost:
                 return 1
-            await _run_one_tick_step(
-                now=datetime.now(UTC),
-                sm=sm,
-                fire=fire,
-                max_age=timedelta(seconds=scheduler_settings.max_age_s),
-                max_concurrent_fires=scheduler_settings.max_concurrent_fires,
-                dispatch_timeout_s=scheduler_settings.dispatch_timeout_s,
-                wait_for_completion=True,
-                notify_owner=notify_owner,
-            )
-            await _send_held_owner_notices(sm, held_dm)
-            await _sweep_long_jobs(long_jobs)
-            await _sweep_compute(compute)
-            await _poll_compute_tasks(compute)
-            await _drain_pending_usage(
-                sm,
-                markup=settings.billing.markup,
-                openai_project=settings.channel_openai_project,
-            )
-            await _sweep_pending_files(client, sm, legacy_anthropic)
-            await _sweep_privacy_deletes(client, sm, settings, legacy_anthropic)
-            await _usage_sweep_once(
-                enabled=scheduler_settings.usage_sweep_enabled,
-                sweep=lambda: _sweep_headless_usage(
-                    client, sm, markup=settings.billing.markup, legacy_anthropic=legacy_anthropic
-                ),
-            )
-            await _sweep_wizard_sessions(sm)
-            await _sweep_secret_shares(sm)
-            await _sweep_slack_event_dedup(sm)
-            await _sweep_retired_turn_card_intents(sm)
-            approval_recovery_complete = await _sweep_write_proofs(sm)
-            await _sweep_pending_carry_overs(sm)
-            await _sweep_hub_oauth_kv(sm)
-            await _sweep_mcp_tokens(sm)
-            await _sweep_lead_intake(sm)
-            await _sweep_github_connect_flows(sm)
-            await _sweep_routine_outputs(sm)
-            await _sweep_github_issued_tokens(sm)
-            await _sweep_retention(sm, settings)
-            await _sweep_selfhosted_catalogs(sm)
-            for loop in staged.LOOPS:
-                await staged.run_staged_loop(loop, sm, settings)
-            await _archive_idle_relay_vaults(client, sm)
-            await _sweep_github_app_tokens(sm, fernet=push_resync_fernet)
-            await _refresh_github_app_sessions(
-                client, sm, settings=settings, fernet=push_resync_fernet
-            )
-            await _close_github_app_sessions(client, sm, fernet=push_resync_fernet)
-            await _settle_promo_credit(sm)
-            await _drain_github_push_resync(
-                engine=engine,
-                sm=sm,
-                client=client,
-                settings=settings,
-                fernet=push_resync_fernet,
-            )
-            await _drain_github_installation_reconciliations(sm=sm, settings=settings)
-            await _workflows_once(workflow_engine)
-            erasure_complete = await _sweep_erasure()
-            # Last: a long turn must not hold back a sweep, and the providers are started.
-            if not stop_event.is_set():
-                await _reattach_agent_chats(agent_chats, wait=True)
-            return (
-                0
-                if approval_recovery_complete
-                and erasure_complete
-                and not lock_session.lost.is_set()
-                else 1
-            )
 
         async def tick() -> None:
             await _check_lock_session()
+            if stop_event.is_set():
+                return
             await _run_one_tick_step(
                 now=datetime.now(UTC),
                 sm=sm,
@@ -2268,7 +2310,7 @@ async def run(
         ):
             if not scheduler_settings.usage_sweep_enabled:
                 log.warning("scheduler.usage_sweep.disabled")
-            with contextlib.suppress(_SchedulerLockLost):
+            try:
                 await _run_loops(
                     tick=tick,
                     housekeeping=housekeeping,
@@ -2283,7 +2325,7 @@ async def run(
                     interval_s=scheduler_settings.tick_interval_s,
                     stop_event=stop_event,
                     lock_loss_event=lock_session.lost,
-                    require_live_lock=lock_session.require_live,
+                    probe_lock=lock_session.probe,
                     workflow_loops=lambda: _workflow_loops(
                         workflow_engine, stop_event=stop_event, db=engine
                     ),
@@ -2292,6 +2334,11 @@ async def run(
                         for loop in staged.LOOPS
                     ],
                 )
+            except _SchedulerLockLost:
+                return 1
+            finally:
+                if lock_session.lost.is_set():
+                    await dispatcher.close()
 
     return int(lock_session.lost.is_set())
 

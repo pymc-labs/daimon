@@ -3580,10 +3580,11 @@ def test_every_scheduler_step_is_classified_and_each_agent_lane_names_an_existin
 
 
 def test_a_new_step_fails_until_it_says_whether_it_runs_an_agent() -> None:
-    marker = "            await _sweep_long_jobs(long_jobs)\n"
-    source = _main_source()
-    assert source.count(marker) == 2, "the --once sequence and housekeeping"
-    added = source.replace(marker, marker + "            await _drive_new_worker(sm)\n")
+    added = _main_source()
+    for indent in (" " * 12, " " * 20):
+        marker = f"\n{indent}await _sweep_long_jobs(long_jobs)\n"
+        assert added.count(marker) == 1, "the --once sequence and housekeeping"
+        added = added.replace(marker, marker + f"{indent}await _drive_new_worker(sm)\n")
     added += (
         "\n\n@scheduler_step\nasync def _drive_new_worker(sm: object) -> None:\n    return None\n"
     )

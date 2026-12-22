@@ -53,11 +53,14 @@ from anthropic.types.beta.sessions.beta_managed_agents_unknown_error import (
 )
 from daimon.adapters.scheduler import main as scheduler_main
 from daimon.adapters.scheduler.main import run as scheduler_run
+from daimon.core.agent_chat_turns import AgentChats
 from daimon.core.config import Settings
 from daimon.core.stores import tenant_ledger
-from daimon.core.stores.routines import create_routine, get_routine
+from daimon.core.stores.domain import RoutineRow
+from daimon.core.stores.routines import INTERRUPTED_ERROR, create_routine, get_routine
 from daimon.core.turn import driver as turn_driver
 from daimon.core.turn.io import MuxTurnIO, TurnIO
+from daimon.core.turn.outcomes import current_outcome
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -384,6 +387,42 @@ async def test_advisory_lock_blocks_second_run(
     _set_required_env(monkeypatch)
     monkeypatch.setenv("DAIMON_SCHEDULER__TICK_INTERVAL_S", "3600")
 
+    monkeypatch.setenv("DAIMON_SCHEDULER__MAX_CONCURRENT_FIRES", "1")
+    due = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=5)
+    async with sm.begin() as s:
+        rows = [
+            await create_routine(
+                s,
+                created_by_user_id="u1",
+                agent_id="agent_x",
+                agent_name="daimon",
+                cron_expr="0 0 1 1 *",
+                timezone_="UTC",
+                trigger_message="takes over once",
+                next_fire_at=due,
+                tenant_id=tenant_id,
+            )
+            for _ in range(2)
+        ]
+
+    started, draining, finish_drain = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    fired: list[uuid.UUID] = []
+
+    async def fire(row: RoutineRow) -> None:
+        fired.append(row.id)
+        observation = current_outcome.get()
+        assert observation is not None
+        observation.session_id = "ses_running"
+        started.set()
+        await asyncio.Future()
+
+    async def build_fire(**_kwargs: object) -> Callable[[RoutineRow], Awaitable[None]]:
+        return fire
+
+    async def drain_chats(_chats: AgentChats) -> None:
+        draining.set()
+        await finish_drain.wait()
+
     ticked = asyncio.Event()
     entered = {name: asyncio.Event() for name in ("housekeeping", "erasure")}
     ended: set[str] = set()
@@ -431,65 +470,67 @@ async def test_advisory_lock_blocks_second_run(
         with monkeypatch.context() as first:
             first.setattr(scheduler_main, "_send_held_owner_notices", parked("housekeeping"))
             first.setattr(scheduler_main, "sweep_erasure", parked("erasure"))
+            first.setattr(scheduler_main, "_build_fire", build_fire)
+            first.setattr(AgentChats, "wait", drain_chats)
             owner = runs.create_task(run())
             try:
                 await ticked.wait()
                 for barrier in entered.values():
                     await barrier.wait()
 
-                async with sm() as s, s.begin():
-                    row = await create_routine(
-                        s,
-                        created_by_user_id="u1",
-                        agent_id="agent_x",
-                        agent_name="daimon",
-                        cron_expr="* * * * *",
-                        timezone_="UTC",
-                        trigger_message="takes over once",
-                        next_fire_at=dt.datetime.now(dt.UTC) - dt.timedelta(seconds=5),
-                        tenant_id=tenant_id,
-                    )
+                await started.wait()
+                assert len(fired) == 1
+                running = next(row for row in rows if row.id == fired[0])
+                queued = next(row for row in rows if row.id != fired[0])
 
                 assert await run("--once") == 1
-                _assert_ran_on_configured_path(turn_io_spy, fires=0)
                 async with sm() as s:
-                    before = await get_routine(s, row.id, tenant_id=tenant_id)
-                assert before is not None and before.last_fired_at is None
+                    observed = await get_routine(s, queued.id, tenant_id=tenant_id)
+                    assert observed is not None and observed.last_fired_at is not None
+                assert len(fired) == 1, "the owner has one running and one queued fire"
 
                 assert backend is not None
                 async with engine.connect() as control:
                     assert await control.scalar(
                         text("SELECT pg_terminate_backend(:pid)"), {"pid": backend}
                     )
-                assert await owner == 1
+                await draining.wait()
+                assert not owner.done()
                 assert ended == set(entered)
-                assert len(acquired) == 2 and acquired[1] is None
-                assert acquired[0] is not None and acquired[0].closed
+                async with sm() as s:
+                    interrupted = await get_routine(s, running.id, tenant_id=tenant_id)
+                    returned = await get_routine(s, queued.id, tenant_id=tenant_id)
+                assert interrupted is not None and interrupted.last_error == INTERRUPTED_ERROR
+                assert returned is not None and returned.next_fire_at == due
+
+                child = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "-c",
+                    "import asyncio, runpy, sys; "
+                    "run = runpy.run_path(sys.argv[1])['_run_replacement']; "
+                    "sys.exit(asyncio.run(run(*sys.argv[2:])))",
+                    __file__,
+                    db_schema,
+                    str(tenant_id),
+                )
+                try:
+                    assert await asyncio.wait_for(child.wait(), timeout=hang_timeout_s) == 0
+                finally:
+                    if child.returncode is None:
+                        child.kill()
+                        await child.wait()
+
+                async with sm() as s:
+                    after = await get_routine(s, queued.id, tenant_id=tenant_id)
+                assert after is not None and after.last_fired_at is not None
+                assert after.last_error is None and after.last_result_tail == "took over"
+                assert not owner.done() and fired == [running.id]
             finally:
-                owner.cancel()
-
-    child = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-c",
-        "import asyncio, runpy, sys; "
-        "run = runpy.run_path(sys.argv[1])['_run_replacement']; "
-        "sys.exit(asyncio.run(run(*sys.argv[2:])))",
-        __file__,
-        db_schema,
-        str(tenant_id),
-    )
-    try:
-        assert await asyncio.wait_for(child.wait(), timeout=hang_timeout_s) == 0
-    finally:
-        if child.returncode is None:
-            child.kill()
-            await child.wait()
-
+                finish_drain.set()
+            assert await owner == 1
+            assert len(acquired) == 2 and acquired[1] is None
+            assert acquired[0] is not None and acquired[0].closed
     _assert_ran_on_configured_path(turn_io_spy, fires=0)
-    async with sm() as s:
-        after = await get_routine(s, row.id, tenant_id=tenant_id)
-    assert after is not None and after.last_fired_at is not None and after.last_error is None
-    assert after.last_result_tail == "took over"
 
 
 def _build_archived_agent_factory(
