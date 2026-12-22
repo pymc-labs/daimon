@@ -1536,7 +1536,9 @@ async def test_read_wait_preserves_the_original_budget_and_pin(
 
     def timer(delay, callback, *args, **kwargs):
         nonlocal now
-        if delay == 0.5:
+        # asyncio.sleep schedules its wake-up with this callback; asyncio.wait
+        # (the pool's disposal wait) schedules a waiter release at the same delay.
+        if delay == 0.5 and getattr(callback, "__name__", "") == "_set_result_unless_cancelled":
             assert not setup.checkouts
             intervals.append(delay)
             now += 10.0
