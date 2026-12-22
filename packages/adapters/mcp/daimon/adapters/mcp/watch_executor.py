@@ -15,6 +15,7 @@ from daimon.core.config import load_settings
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.loader import parse_deployment_default
 from daimon.core.github_credentials import build_multifernet
+from daimon.core.ops_events import drain_ops_events
 from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.types import Lifespan
@@ -61,6 +62,7 @@ def create_watch_executor_app() -> Starlette:
         try:
             yield
         finally:
+            await drain_ops_events()
             await client.close()
             await engine.dispose()
 

@@ -1,13 +1,18 @@
 """Role defaults and timeout behavior against PostgreSQL."""
 
 import asyncio
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from secrets import randbits
 
+import httpx
 import pytest
+from anthropic import AsyncAnthropic
 from daimon.core import db
 from daimon.core.db_transient import sqlstate
+from daimon.core.defaults._reconcile import _reconcile_core, reconcile_lock_key
 from daimon.testing.db import DatabasePreflight
 from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError
@@ -180,3 +185,68 @@ async def test_provider_lock_respects_existing_timeout(
             await session.execute(text("SET statement_timeout = '25ms'"))
         await db.allow_provider_lock_wait(session)
         assert await session.scalar(text("SHOW statement_timeout")) == "25ms"
+
+
+async def test_defaults_apply_holds_lock_past_app_idle_limit(
+    db_preflight: DatabasePreflight, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setitem(db._ROLE_TIMEOUTS["app"], "idle_in_transaction_session_timeout", "100")
+    tenant_id = uuid.uuid4()
+    apply_key = {"key": reconcile_lock_key(tenant_id)}
+    try_apply_lock = text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))")
+    timer_lock = text("SELECT pg_advisory_xact_lock(:key)")
+    timer_key = {"key": randbits(63)}
+    checked_lock = False
+
+    async with _engine(db_preflight) as app, _engine(db_preflight, "migrate") as probe:
+
+        async def provider(request: httpx.Request) -> httpx.Response:
+            nonlocal checked_lock
+            assert request.method == "GET"
+            if not checked_lock:
+                # Start a second idle transaction after the provider request starts.
+                # PostgreSQL releasing its lock tells us the idle budget has elapsed.
+                async with app.connect() as timer, probe.begin() as contender:
+                    await timer.execute(timer_lock, timer_key)
+                    await contender.execute(timer_lock, timer_key)
+                    await timer.invalidate()
+                    assert await contender.scalar(try_apply_lock, apply_key) is False
+                checked_lock = True
+            return httpx.Response(200, json={"data": [], "next_page": None})
+
+        async with (
+            asyncio.timeout(3),
+            AsyncAnthropic(
+                api_key="test",
+                max_retries=0,
+                http_client=httpx.AsyncClient(transport=httpx.MockTransport(provider)),
+            ) as client,
+        ):
+            report = await _reconcile_core(
+                client,
+                async_sessionmaker(app, expire_on_commit=False),
+                tmp_path,
+                tenant_id=tenant_id,
+                account_id=None,
+                dry_run=False,
+                run_preflight=False,
+                public_url=None,
+                door_names=frozenset(),
+            )
+        assert checked_lock
+        assert not report.is_failure()
+        async with probe.begin() as contender:
+            assert await contender.scalar(try_apply_lock, apply_key) is True
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_provider_transaction_idle_respects_caller_timeout(
+    db_preflight: DatabasePreflight, enabled: bool
+) -> None:
+    async with (
+        _engine(db_preflight, enabled=enabled) as engine,
+        async_sessionmaker(engine).begin() as session,
+    ):
+        await session.execute(text("SET LOCAL idle_in_transaction_session_timeout = '2s'"))
+        await db.allow_provider_transaction_idle(session)
+        assert await session.scalar(text("SHOW idle_in_transaction_session_timeout")) == "2s"
