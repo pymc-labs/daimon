@@ -177,12 +177,14 @@ def _classify_turn(
             not place.reach
             or not (origin.platform_channel_id and origin.platform_channel_id.strip())
             or origin.platform_channel_id != origin.parent_channel_id
+            or place.public_thread
             or place.held is not None
         ):
             return _UNVERIFIED_DM
     else:
         if (
             place.kind != "channel"
+            or place.reach
             or not (place.room_id and place.room_id.strip())
             or place.room_id.startswith((DM_SCOPE_PREFIX, CHANNEL_SCOPE_PREFIX))
             or not origin.thread_id.strip()

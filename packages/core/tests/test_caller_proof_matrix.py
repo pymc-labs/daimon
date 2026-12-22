@@ -254,11 +254,13 @@ def test_live_credential_must_name_a_local_asker(evidence, change):
         _with_origin(LIVE_DM, own_dm_reach=False),
         _with_origin(LIVE_DM, platform_channel_id=None),
         _with_origin(LIVE_DM, platform_channel_id=ROOM),
+        _with_origin(LIVE_DM, public_thread=True),
         replace(LIVE_DM, held=ROOM),
     ],
 )
-def test_live_dm_requires_its_real_unheld_private_channel(evidence):
-    _refused(evidence, REFUSE_UNVERIFIED_PRIVATE_CHAT)
+@pytest.mark.parametrize("tool", [COMPANY, GOOGLE])
+def test_live_dm_requires_its_real_unheld_private_channel(evidence, tool):
+    _refused(evidence, REFUSE_UNVERIFIED_PRIVATE_CHAT, tool=tool)
 
 
 @pytest.mark.parametrize(
@@ -267,6 +269,8 @@ def test_live_dm_requires_its_real_unheld_private_channel(evidence):
         _with_origin(LIVE_ROOM, parent_channel_id=""),
         _with_origin(LIVE_ROOM, thread_id=""),
         _with_origin(LIVE_ROOM, public_thread=False),
+        _with_origin(LIVE_ROOM, own_dm_reach=True),
+        _with_origin(LIVE_CHANNEL, own_dm_reach=True),
         replace(LIVE_ROOM, held="211"),
     ],
 )
