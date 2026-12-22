@@ -143,20 +143,12 @@ async def _fetch_known_channels(  # pyright: ignore[reportUnusedFunction]  # use
 ) -> list[discord.abc.GuildChannel]:
     """The server's channels by REST, leaving out any type discord.py does not know.
 
-    `Guild.fetch_channels` raises `InvalidData` for one unknown type, which would fail the
-    whole call. On that error the raw list is read again and built with the library's own
-    factory, skipping the unknown. A skipped channel is never listed and has no cached
+    Build the raw list with the library's own factory, skipping unknown types in the
+    same response. A skipped channel is never listed and has no cached
     permission, so a read or search of it is resolved one by one and refused as not found
     (`_resolve_channel`). Only the count and the types are logged, never a name.
 
-    A copy of `daimon.adapters.discord.audience_sync._fetch_known_channels`: the adapters
-    may not import each other and `daimon-core` does not depend on discord.py. Keep the
-    two in step.
     """
-    try:
-        return list(await guild.fetch_channels())
-    except discord.InvalidData:
-        pass
     raw: list[Any] = await guild._state.http.get_all_guild_channels(guild.id)  # pyright: ignore[reportPrivateUsage]
     channels: list[discord.abc.GuildChannel] = []
     skipped: list[int] = []
@@ -166,10 +158,11 @@ async def _fetch_known_channels(  # pyright: ignore[reportUnusedFunction]  # use
             skipped.append(data["type"])
             continue
         channels.append(factory(guild=guild, state=guild._state, data=data))  # pyright: ignore[reportPrivateUsage]
-    log.warning(
-        "discord.channel_type_skipped",
-        guild_id=str(guild.id),
-        count=len(skipped),
-        types=sorted(set(skipped)),
-    )
+    if skipped:
+        log.warning(
+            "discord.channel_type_skipped",
+            guild_id=str(guild.id),
+            count=len(skipped),
+            types=sorted(set(skipped)),
+        )
     return channels

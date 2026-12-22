@@ -829,7 +829,7 @@ def create_mcp_app(
 
                 # Both decisions share one Discord reader. The middleware below serves the
                 # room handler; the personal one is reachable by no route.
-                discord = DiscordAdmission(effective_settings)
+                discord = DiscordAdmission(effective_settings, effective_sessionmaker)
                 app.state.signed_room = signed_room = build_door_handler(
                     settings=effective_settings,
                     discord=discord,

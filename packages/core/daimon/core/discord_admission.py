@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from asyncio import sleep
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 import structlog
@@ -16,6 +18,7 @@ from daimon.core.config import Settings, serves_discord_guild
 from daimon.core.discord_rest import (
     DiscordRestReader,
     GuildSnapshot,
+    RateLimited,
     ReadFailed,
     ValidatedScan,
     ValidationError,
@@ -25,9 +28,16 @@ from daimon.core.discord_rest import (
 )
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.signed_contents import ROOM_TYPES, ScanFacts, is_canonical_id
-from daimon.core.stores.audience_facts import FACTS_WAIT_S, StoredRoom
+from daimon.core.stores.audience_facts import StoredRoom
+from daimon.core.stores.discord_admission_kv import (
+    DbNow,
+    DiscordAdmissionStore,
+    SerializedGuildObservation,
+    StoredAdmissionRow,
+)
 from daimon.core.stores.discord_raw_facts import RawFacts
 from daimon_door import strict_json
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
@@ -82,7 +92,13 @@ class _Reader(DiscordRestReader):
             raise ReadFailed(f"http_{status}")
         return body
 
-    async def scan(self, guild_id: str, ready_by: float) -> LiveGuild:
+    async def scan(
+        self,
+        guild_id: str,
+        ready_by: float,
+        *,
+        before_channels: Callable[[], Awaitable[None]],
+    ) -> LiveGuild:
         """The server's structure, its member list once, then the structure again.
 
         With the structure unchanged at both ends, each person's access was true when that
@@ -90,13 +106,27 @@ class _Reader(DiscordRestReader):
         async with self.client() as http:
 
             async def get(route: str, path: str, params: dict[str, str] | None = None) -> object:
-                return await self._get(http, route, path, params, deadline=ready_by)
+                return await self._get(
+                    http,
+                    route,
+                    path,
+                    params,
+                    deadline=ready_by,
+                    before_send=before_channels if route == f"channels:{guild_id}" else None,
+                    abort_on_429=True,
+                )
 
             async def structure() -> tuple[object, ...]:
                 try:
                     async with asyncio.TaskGroup() as group:
                         reads = self._structure(guild_id, get, group)
                 except ExceptionGroup as failed:
+                    # A firm refusal takes precedence over a temporary failure in a sibling.
+                    for error in failed.exceptions:
+                        if isinstance(error, httpx.HTTPError):
+                            continue
+                        if not isinstance(error, ReadFailed) or error.reason not in _FALLBACK:
+                            raise error from None
                     raise failed.exceptions[0] from None
                 return tuple(read.result() for read in reads)
 
@@ -158,74 +188,350 @@ def _same_permissions(first: ValidatedScan, last: ValidatedScan) -> bool:
     )
 
 
-@dataclass(slots=True)
-class _Scan:
-    task: asyncio.Task[LiveGuild | DiscordFailure]
-    waiting: int = 0
-
-
 class DiscordAdmission:
     """Reads servers as the configured bot. One per application, so that its requests share
     Discord's cooldowns and each server's running scan."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        sessionmaker: async_sessionmaker[AsyncSession],
+        *,
+        db_now: DbNow | None = None,
+    ) -> None:
         self._settings = settings
         self._reader = _Reader(settings.discord.bot_token) if settings.discord else None
-        self._scans: dict[str, _Scan] = {}
+        self._shared = (
+            _SharedAdmission(self._reader, DiscordAdmissionStore(sessionmaker, db_now))
+            if self._reader is not None
+            else None
+        )
 
     async def read(
         self, *, tenant_id: UUID, guild_id: str, ready_by: float
     ) -> LiveGuild | DiscordFailure:
+        return await self._read(tenant_id, guild_id, ready_by, ())
+
+    async def read_for_room(
+        self, *, tenant_id: UUID, guild_id: str, parent_id: str, thread_id: str, ready_by: float
+    ) -> LiveGuild | DiscordFailure:
+        """Refresh a cached scan that predates the requested room or thread."""
+        return await self._read(tenant_id, guild_id, ready_by, (parent_id, thread_id))
+
+    async def _read(
+        self, tenant_id: UUID, guild_id: str, ready_by: float, room_ids: tuple[str, ...]
+    ) -> LiveGuild | DiscordFailure:
         if derive_tenant_uuid(platform="discord", workspace_id=guild_id) != tenant_id:
             return "denied"
-        if self._reader is None:
+        if self._shared is None:
             return _failed(guild_id, "unavailable", "no_bot_token")
         if not serves_discord_guild(self._settings, int(guild_id)):
             return _failed(guild_id, "denied", "server_not_allowed")
-        # A request that joins a running scan can miss a change made seconds before it asked,
-        # and it ends with that scan.
-        scan = self._scans.get(guild_id)
-        if scan is None:
-            scan = _Scan(asyncio.create_task(self._scan(self._reader, guild_id)))
-            self._scans[guild_id] = scan
-        scan.waiting += 1
-        try:
-            async with asyncio.timeout_at(ready_by):
-                result = await asyncio.shield(scan.task)
-        except TimeoutError:
-            return "unavailable"
-        finally:
-            scan.waiting -= 1
-            if not scan.waiting:
-                self._forget(guild_id, scan.task)
-                scan.task.cancel()
-        return result if isinstance(result, str) else replace(result, ready_by=ready_by)
-
-    def _forget(self, guild_id: str, task: object) -> None:
-        """Let nobody else join a scan that is over."""
-        scan = self._scans.get(guild_id)
-        if scan is not None and scan.task is task:
-            del self._scans[guild_id]
-
-    async def _scan(self, reader: _Reader, guild_id: str) -> LiveGuild | DiscordFailure:
-        ready_by = asyncio.get_running_loop().time() + FACTS_WAIT_S
-        try:
-            async with asyncio.timeout_at(ready_by):
-                return await reader.scan(guild_id, ready_by)
-        except ReadFailed as failed:
-            outcome = "bot_refused" if isinstance(failed, _ScopeDenied) else "unavailable"
-            return _failed(guild_id, outcome, failed.reason)
-        except httpx.HTTPError as failed:
-            return _failed(guild_id, "unavailable", type(failed).__name__)
-        except TimeoutError:
-            return _failed(guild_id, "unavailable", "deadline")
-        except asyncio.CancelledError:
-            _failed(guild_id, "unavailable", "abandoned")
-            raise
-        finally:
-            self._forget(guild_id, asyncio.current_task())
+        return await self._shared.read(tenant_id, guild_id, ready_by, room_ids)
 
 
 def _failed(guild_id: str, outcome: DiscordFailure, reason: str) -> DiscordFailure:
     log.warning("discord.admission.scan_failed", guild_id=guild_id, outcome=outcome, reason=reason)
     return outcome
+
+
+_SCAN_S = 8.0
+_POLL_S = 0.25
+_SEND_MARGIN_S = 1.0
+_CLAIM_TTL = timedelta(seconds=10)
+_FRESH = timedelta(seconds=20)
+_WINDOW = timedelta(seconds=60)
+_MAX_SENDS = 6
+_ROOM_SEND_LIMIT = 8
+_FALLBACK = frozenset({"rate_limited", "attempts_exhausted", "deadline", "httpx"})
+
+
+def _trim_sends(row: StoredAdmissionRow, now: datetime) -> None:
+    # A reservation can precede request dispatch by up to the write budget.
+    window = _WINDOW + timedelta(seconds=_SEND_MARGIN_S)
+    row.send_timestamps = [sent for sent in row.send_timestamps if now - sent < window]
+
+
+def _snapshot(
+    row: StoredAdmissionRow, now: datetime, age: timedelta
+) -> SerializedGuildObservation | None:
+    at = row.snapshot_at
+    if (
+        at is None
+        or now - at > age
+        or (row.invalidated_at is not None and at <= row.invalidated_at)
+    ):
+        return None
+    return row.observation
+
+
+def _restore(observation: SerializedGuildObservation, ready_by: float) -> LiveGuild:
+    snapshot = observation.snapshot
+    return LiveGuild(
+        snapshot,
+        raw_facts_of(snapshot),
+        ScanFacts(observation.categories, observation.preview_features),
+        observation.bot_user_id,
+        ready_by,
+    )
+
+
+@dataclass(slots=True)
+class _Waiter:
+    ready_by: float
+    room_ids: tuple[str, ...]
+    budget_blocked: bool = False
+
+
+def _requested_rooms(waiters: dict[object, _Waiter]) -> set[str]:
+    return {room for waiter in waiters.values() for room in waiter.room_ids}
+
+
+def _budget_fallback(
+    row: StoredAdmissionRow, now: datetime, waiters: dict[object, _Waiter]
+) -> SerializedGuildObservation | None:
+    observation = _snapshot(row, now, _WINDOW)
+    if observation is not None and _requested_rooms(waiters):
+        known = {channel.id for channel in observation.snapshot.channels}
+        if _snapshot(row, now, _FRESH) is not None:
+            known.update(row.missing_room_ids)
+        for waiter in waiters.values():
+            waiter.budget_blocked = not known.issuperset(waiter.room_ids)
+    return observation
+
+
+@dataclass(slots=True)
+class _Coordinator:
+    task: asyncio.Task[LiveGuild | DiscordFailure | None]
+    waiters: dict[object, _Waiter]
+
+
+@dataclass(frozen=True)
+class _Claim:
+    id: str
+    started_at: datetime
+    deadline: float
+    send_limit: int
+
+
+class _SendBudgetReached(RateLimited):
+    """The shared channel request limit was reached during a scan."""
+
+
+class _SharedAdmission:
+    def __init__(self, reader: _Reader, store: DiscordAdmissionStore) -> None:
+        self._reader = reader
+        self._store = store
+        self._coordinators: dict[UUID, _Coordinator] = {}
+
+    async def read(
+        self, tenant_id: UUID, guild_id: str, ready_by: float, room_ids: tuple[str, ...]
+    ) -> LiveGuild | DiscordFailure:
+        if asyncio.get_running_loop().time() >= ready_by:
+            return "unavailable"
+        waiter = object()
+        request = _Waiter(ready_by, room_ids)
+        shared = self._coordinators.get(tenant_id)
+        if shared is None:
+            waiters = {waiter: request}
+
+            async def observe() -> LiveGuild | DiscordFailure | None:
+                cached = await self._run(tenant_id, guild_id, waiters)
+                return (
+                    _restore(cached, ready_by)
+                    if isinstance(cached, SerializedGuildObservation)
+                    else cached
+                )
+
+            task = asyncio.create_task(observe())
+            shared = self._coordinators[tenant_id] = _Coordinator(task, waiters)
+        else:
+            shared.waiters[waiter] = request
+        try:
+            async with asyncio.timeout_at(ready_by):
+                result = await asyncio.shield(shared.task)
+        except TimeoutError:
+            return "unavailable"
+        finally:
+            del shared.waiters[waiter]
+        if request.budget_blocked:
+            return "unavailable"
+        if isinstance(result, LiveGuild):
+            return replace(result, ready_by=ready_by)
+        return "unavailable" if result is None else result
+
+    def _forget(self, tenant_id: UUID) -> None:
+        shared = self._coordinators.get(tenant_id)
+        if shared is not None and shared.task is asyncio.current_task():
+            del self._coordinators[tenant_id]
+
+    async def _run(
+        self, tenant_id: UUID, guild_id: str, waiters: dict[object, _Waiter]
+    ) -> SerializedGuildObservation | DiscordFailure | None:
+        loop = asyncio.get_running_loop()
+        observed_claim = None
+        missed_snapshot = None
+        try:
+            while waiters:
+                claim = None
+                ready_by = max(waiter.ready_by for waiter in waiters.values())
+                async with self._store.lock(tenant_id, deadline=ready_by) as (row, now):
+                    if observed_claim is not None:
+                        refused_until = row.bot_refused_claims.get(observed_claim)
+                        if refused_until is not None and now < refused_until:
+                            return "bot_refused"
+                    fresh = _snapshot(row, now, _FRESH)
+                    send_limit = _MAX_SENDS
+                    if fresh is not None:
+                        # If a replacement published while we waited, it already checked
+                        # Discord on behalf of this request, even if the room is still missing.
+                        replaced = (
+                            observed_claim is not None and row.snapshot_claim_id != missed_snapshot
+                        )
+                        rooms = _requested_rooms(waiters)
+                        if replaced:
+                            row.remember_missing_rooms(rooms)
+                        if (
+                            replaced
+                            or not rooms
+                            or rooms.difference(row.missing_room_ids)
+                            <= {channel.id for channel in fresh.snapshot.channels}
+                        ):
+                            # A new caller can have different room requirements while this
+                            # cache hit commits its transaction.
+                            self._forget(tenant_id)
+                            return fresh
+                        missed_snapshot = row.snapshot_claim_id
+                        send_limit = _ROOM_SEND_LIMIT
+                    latest = max((waiter.ready_by for waiter in waiters.values()), default=0.0)
+                    remaining = latest - loop.time()
+                    if remaining <= 0:
+                        return None
+                    _trim_sends(row, now)
+                    active = (
+                        row.claim_id is not None
+                        and row.claim_expires_at is not None
+                        and row.claim_expires_at > now
+                    )
+                    if active:
+                        if remaining <= _POLL_S:
+                            stale = _snapshot(row, now, _WINDOW)
+                            if stale is not None:
+                                return stale
+                        observed_claim = row.claim_id
+                    else:
+                        if (
+                            row.next_allowed_start_at is not None
+                            and now < row.next_allowed_start_at
+                        ) or len(row.send_timestamps) + 2 > send_limit:
+                            self._forget(tenant_id)
+                            return _budget_fallback(row, now, waiters)
+                        scan_by = loop.time() + _SCAN_S
+                        if send_limit == _ROOM_SEND_LIMIT:
+                            scan_by = min(scan_by, latest)
+                        claim = _Claim(str(uuid4()), now, scan_by, send_limit)
+                        row.claim_id = claim.id
+                        row.claim_expires_at = now + _CLAIM_TTL
+                        row.last_started_at = now
+                if claim is not None:
+                    return await self._scan(tenant_id, guild_id, claim, waiters)
+                await sleep(min(_POLL_S, remaining))
+            return None
+        except Exception as error:
+            _failed(guild_id, "unavailable", type(error).__name__)
+            return None
+        finally:
+            self._forget(tenant_id)
+
+    async def _reserve_send(self, tenant_id: UUID, claim: _Claim) -> None:
+        loop = asyncio.get_running_loop()
+        send_by = min(claim.deadline, loop.time() + _SEND_MARGIN_S)
+        try:
+            async with self._store.lock(tenant_id, deadline=send_by) as (row, now):
+                if (
+                    row.claim_id != claim.id
+                    or row.claim_expires_at is None
+                    or row.claim_expires_at <= now
+                ):
+                    raise ReadFailed("claim_lost")
+                _trim_sends(row, now)
+                allowed = len(row.send_timestamps) < claim.send_limit
+                if allowed:
+                    row.send_timestamps = [*row.send_timestamps, now]
+        except TimeoutError:
+            raise ReadFailed("reservation_database_timeout") from None
+        if not allowed:
+            raise _SendBudgetReached()
+        if loop.time() >= send_by:
+            raise ReadFailed("deadline")
+
+    async def _scan(
+        self, tenant_id: UUID, guild_id: str, claim: _Claim, waiters: dict[object, _Waiter]
+    ) -> SerializedGuildObservation | DiscordFailure | None:
+        async def reserve() -> None:
+            await self._reserve_send(tenant_id, claim)
+
+        observation = None
+        failure = None
+        outcome: DiscordFailure = "unavailable"
+        retry_after = 0.0
+        budget_reached = False
+        try:
+            async with asyncio.timeout_at(claim.deadline):
+                live = await self._reader.scan(guild_id, claim.deadline, before_channels=reserve)
+            observation = SerializedGuildObservation(
+                live.snapshot,
+                dict(live.scan.categories),
+                live.scan.preview_features,
+                live.bot_user_id,
+            )
+        except ReadFailed as error:
+            failure = error.reason
+            budget_reached = isinstance(error, _SendBudgetReached)
+            if isinstance(error, _ScopeDenied):
+                outcome = "bot_refused"
+            if isinstance(error, RateLimited):
+                retry_after = error.retry_after
+        except httpx.HTTPError:
+            failure = "httpx"
+        except TimeoutError:
+            failure = "deadline"
+        except Exception as error:
+            # A failed reservation can come from PostgreSQL, as well as a lost claim.
+            # Try to settle the claim even when the reservation's transaction failed.
+            failure = type(error).__name__
+
+        if failure is not None:
+            _failed(guild_id, outcome, failure)
+        async with self._store.lock(tenant_id) as (row, now):
+            if row.claim_id != claim.id:
+                return _snapshot(row, now, _FRESH)
+            row.claim_id = None
+            row.claim_expires_at = None
+            row.bot_refused_claims = {
+                claim_id: until for claim_id, until in row.bot_refused_claims.items() if until > now
+            }
+            if observation is not None:
+                if row.invalidated_at is not None and row.invalidated_at >= claim.started_at:
+                    return None
+                row.observation = observation
+                row.missing_room_ids = []
+                row.remember_missing_rooms(_requested_rooms(waiters))
+                row.snapshot_at = claim.started_at
+                row.snapshot_claim_id = claim.id
+                row.next_allowed_start_at = None
+                return observation
+            row.next_allowed_start_at = claim.started_at + _FRESH
+            if failure in _FALLBACK:
+                if retry_after:
+                    row.next_allowed_start_at = max(
+                        row.next_allowed_start_at, now + timedelta(seconds=retry_after)
+                    )
+                if budget_reached:
+                    self._forget(tenant_id)
+                    return _budget_fallback(row, now, waiters)
+                return _snapshot(row, now, _WINDOW)
+            row.clear_snapshot()
+            if outcome == "bot_refused":
+                row.bot_refused_claims = row.bot_refused_claims | {claim.id: now + _WINDOW}
+            return outcome

@@ -33,6 +33,7 @@ from daimon.core.mcp_rpc import INITIALIZE_BODY, PROTOCOL_VERSION
 from daimon.core.signed_contents import ScanFacts
 from daimon.core.stores import mcp_tokens, mux_state
 from daimon.core.stores.agent_owners import set_owner
+from daimon.core.stores.discord_admission_kv import mark_material_change
 from daimon.core.stores.domain import PersonalKeyOwner
 from daimon.core.stores.identity import personal_key_owner
 from daimon.core.stores.mux_erasure import lock_for_erasure, mark_erased
@@ -147,7 +148,7 @@ def build(certified_room, pinned_identity, monkeypatch):
         identity = pinned_identity
         request = private._request(identity)
         settings = request.settings
-        discord = DiscordAPI(monkeypatch, settings, room.raw)
+        discord = DiscordAPI(monkeypatch, settings, room.raw, room.sessions)
         settings.mcp.jwt_secret = SecretStr(_SECRET.decode())
         entrance = PersonalAccountVerifier(
             secret=_SECRET,
@@ -635,6 +636,7 @@ async def test_personal_release_refuses_a_reparented_thread(build):
     changed = replace(raw, channels=channels)
     await case.room.republish(changed, _ordinary(changed))
     case.discord.load(changed)
+    await mark_material_change(case.room.sessions, case.room.tenant_id)
     fresh = await case.decide()
     assert first.scope.history == fresh.scope.history
     assert first.scope.thread_parents != fresh.scope.thread_parents
@@ -655,6 +657,7 @@ async def test_personal_release_accepts_healthy_proof_renewal(build):
     more = replace(raw, channels=(*raw.channels, Channel("95", 0)))
     await case.room.republish(more, _ordinary(more), confirmed=3)
     case.discord.load(more)
+    await mark_material_change(case.room.sessions, case.room.tenant_id)
     fresh = await case.decide()
     assert private._history_key("95") in fresh.scope.history.rooms
     assert private._history_key("95") not in first.scope.history.rooms
@@ -846,7 +849,7 @@ async def test_live_discord_private_admission(
     if case in ("stored-admin", "manage-guild"):
         request = replace(request, deployment_default=DeploymentDefault())
         await room.write("UPDATE accounts SET role='admin' WHERE id=:id", id=identity.account_id)
-    discord = DiscordAPI(monkeypatch, request.settings, room.raw)
+    discord = DiscordAPI(monkeypatch, request.settings, room.raw, room.sessions)
     if case == "manage-guild":
         discord.server.roles[int(TEAM)] |= DISCORD_MANAGE_GUILD
     engine = room.sessions.kw["bind"]
@@ -943,7 +946,7 @@ async def test_live_discord_local_change_after_snapshot(
     room = certified_room
     identity = pinned_identity
     request = private._request(identity)
-    discord = DiscordAPI(monkeypatch, request.settings, room.raw)
+    discord = DiscordAPI(monkeypatch, request.settings, room.raw, room.sessions)
     live = await discord.observe()
     assert isinstance(live, LiveGuild), live
     candidate = private._candidate(await private._observe(room, replace(request, live=live)))
@@ -988,7 +991,7 @@ async def test_live_discord_personal_requires_the_member_load_before_reading(
     """A person must be in the stored member list; without a loaded one, nobody is."""
     room = certified_room
     request = private._request(pinned_identity)
-    discord = DiscordAPI(monkeypatch, request.settings, room.raw)
+    discord = DiscordAPI(monkeypatch, request.settings, room.raw, room.sessions)
     await room.write("DELETE FROM workspace_member_syncs WHERE tenant_id=:tenant")
     asked = []
     hub = Hub(room, pinned_identity)
@@ -1004,7 +1007,7 @@ async def test_live_discord_personal_late_scan_is_logged_once(
 ):
     room = certified_room
     request = private._request(pinned_identity)
-    discord = DiscordAPI(monkeypatch, request.settings, room.raw)
+    discord = DiscordAPI(monkeypatch, request.settings, room.raw, room.sessions)
     now = 100.0
     monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
 
@@ -1030,7 +1033,7 @@ async def test_live_discord_personal_late_scan_is_logged_once(
                 await decide()
             await asyncio.wait(scans)
     assert refused.value.reason == "unavailable"
-    assert scan_failures(logs) == [("unavailable", "abandoned")]
+    assert scan_failures(logs) == [("unavailable", "deadline")]
 
 
 async def test_live_discord_personal_factory(
@@ -1050,7 +1053,7 @@ async def test_live_discord_personal_factory(
     (tmp_path / "config.yaml").write_text("agent_name: example-agent\n")
     settings.hub.jwt_signing_key = SecretStr("a key used only in offline tests")
     settings.crypto.keys = [SecretStr(Fernet.generate_key().decode())]
-    discord = DiscordAPI(monkeypatch, settings, room.raw)
+    discord = DiscordAPI(monkeypatch, settings, room.raw, room.sessions)
     router = MARouter()
     router.add_agent_list(*request.agents)
     async with build_fake_anthropic(router.dispatch) as client:

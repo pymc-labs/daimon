@@ -197,7 +197,7 @@ class World:
         self.room, self.admission = await _admitted_room(
             self.sessions, self.transport, attended=attended, management=management
         )
-        self.discord = DiscordAPI(self.monkeypatch, settings, self.room.raw)
+        self.discord = DiscordAPI(self.monkeypatch, settings, self.room.raw, self.sessions)
         self.deps = replace(
             _deps(self.sessions, self.transport),
             settings=settings,

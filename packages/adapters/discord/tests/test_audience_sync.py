@@ -2163,6 +2163,8 @@ def _bot(
     *, allowed: bool = True, ready: bool = True, members_intent: bool = True
 ) -> types.SimpleNamespace:
     """The few attributes the audience handlers of DaimonBot read."""
+    from daimon.adapters.discord.admission_events import AdmissionEvents, AdmissionInvalidations
+
     DaimonBot = _bot_class()
     guild = types.SimpleNamespace(id=1, members=[], channels=[], owner_id=7)
     bot = types.SimpleNamespace(
@@ -2170,6 +2172,9 @@ def _bot(
         guilds=[guild],
         user=None,
         _allows_guild=MagicMock(return_value=allowed),
+        _admission_events=AdmissionEvents(),
+        _admission_invalidations=AdmissionInvalidations(),
+        _invalidate_admission=AsyncMock(),
         _audience_sync=_Recorder(),
         _member_sync=_Recorder(),
         _audience_renewal=None,
@@ -2200,8 +2205,13 @@ async def test_a_disconnect_keeps_the_renewal_loop_and_marks_every_server_unknow
     bot._audience_renewal = asyncio.create_task(asyncio.Event().wait())
     renewal = bot._audience_renewal
 
+    event = "GUILD_MEMBER_UPDATE"
+    payload = {"user": {"id": "42"}, "roles": []}
+    assert bot._admission_events.is_material(event, 1, payload)
+    assert not bot._admission_events.is_material(event, 1, payload)
     try:
         await asyncio.wait_for(DaimonBot.on_disconnect(bot), 5)
+        assert bot._admission_events.is_material(event, 1, payload)
         assert not renewal.done() and not renewal.cancelling(), "the loop lives for the process"
         assert bot._audience_sync.calls == [("disconnected", ([bot.guild],))]
     finally:
@@ -2425,6 +2435,7 @@ async def test_a_built_bot_watches_the_raw_gateway_events() -> None:
         settings=mock_settings(), anthropic=AsyncMock(), sessionmaker=MagicMock()
     )
     bot = _bot_class()(runtime=runtime, intents=discord.Intents.default())
+    bot._invalidate_admission = AsyncMock()
     bot._audience_sync = recorder = _Recorder()
     bot._allows_guild = MagicMock(return_value=True)
     data = {"guild_id": str(fake.GUILD), "role_id": "60"}
@@ -3077,3 +3088,54 @@ async def test_settle_yields_to_a_finished_reconciles_removal(
     while not task.done():
         await asyncio.sleep(0)
     await audience.settle()
+
+
+async def test_admission_invalidation_retries_a_failed_write(monkeypatch):
+    from daimon.adapters.discord import bot as bot_module
+
+    invalidate = AsyncMock(side_effect=[RuntimeError("busy"), RuntimeError("busy"), None])
+    pause = AsyncMock()
+    monkeypatch.setattr(bot_module, "mark_material_change", invalidate)
+    await bot_module.DaimonBot._invalidate_admission(_bot(), 1, pause=pause)
+    assert invalidate.await_count == 3
+    assert pause.await_count == 2
+
+
+async def test_disconnect_limits_and_coalesces_admission_invalidations() -> None:
+    DaimonBot = _bot_class()
+    bot = _bot()
+    bot.guilds = [types.SimpleNamespace(id=guild_id) for guild_id in range(12)]
+    entered = asyncio.Queue()
+    allow = asyncio.Event()
+    seen = []
+    second_disconnect = asyncio.Event()
+    disconnects = 0
+    active = 0
+    peak = 0
+
+    async def invalidate(guild_id):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        seen.append(guild_id)
+        entered.put_nowait(guild_id)
+        await allow.wait()
+        active -= 1
+
+    async def disconnected(guilds):
+        nonlocal disconnects
+        disconnects += 1
+        if disconnects == 2:
+            second_disconnect.set()
+
+    bot._audience_sync.disconnected = disconnected
+    bot._invalidate_admission = invalidate
+    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+        tasks.create_task(DaimonBot.on_disconnect(bot))
+        for _ in range(4):
+            await entered.get()
+        tasks.create_task(DaimonBot.on_disconnect(bot))
+        await second_disconnect.wait()
+        assert peak == 4
+        allow.set()
+    assert sorted(seen) == [0, 0, 1, 1, 2, 2, 3, 3, *range(4, 12)]

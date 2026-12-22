@@ -20,10 +20,10 @@ from .test_signed_evidence import BOT, GUILD
 
 
 class DiscordAPI:
-    def __init__(self, monkeypatch, settings, raw):
+    def __init__(self, monkeypatch, settings, raw, sessions):
         self.token = SecretStr(f"example-{uuid4().hex}")
         settings.discord = DiscordSettings(bot_token=self.token)
-        self.reader = DiscordAdmission(settings)
+        self.reader = DiscordAdmission(settings, sessions)
         self.server = RestServer(int(GUILD))
         self.api = RestDiscord(self.server)
         self.bot = {"id": BOT, "bot": True}
