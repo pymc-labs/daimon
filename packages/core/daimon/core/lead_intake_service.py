@@ -710,6 +710,8 @@ class IntakeService:
                 if str(exc) != "intake_not_found":
                     raise
                 advanced = None  # erased or expired since it was listed
+            except FailedForNow:
+                raise
             except skip as exc:
                 log.info("lead_intake.resume_refused", code=failure_code(exc))
                 advanced = None

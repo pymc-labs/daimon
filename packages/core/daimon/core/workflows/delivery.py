@@ -36,7 +36,13 @@ from anthropic import AsyncAnthropic
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Action, Place, Subject, Surface, authorize
 from daimon.core.config import DirectMessagePolicy, Settings, env_admits
-from daimon.core.delivery import FILES_FAILED, DeliveryOutcome, job_payload, note_words
+from daimon.core.delivery import (
+    CREATOR_ACCESS_UNAVAILABLE,
+    FILES_FAILED,
+    DeliveryOutcome,
+    job_payload,
+    note_words,
+)
 from daimon.core.errors import UserFacingError
 from daimon.core.fire.subject import Subject as Facts
 from daimon.core.media.filenames import sanitize_title
@@ -1016,7 +1022,9 @@ async def speaker_refusal(
             user_id=speaker,
             require_fresh=True,
         )
-        if subject.verified_membership is not True or not authorize(
+        if subject.verified_membership is None:
+            return CREATOR_ACCESS_UNAVAILABLE
+        if not subject.verified_membership or not authorize(
             policy, subject=subject, action=Action.ACT_FOR_CREATOR, surface=Surface.WORKFLOW
         ):
             return "invoker_not_allowed"

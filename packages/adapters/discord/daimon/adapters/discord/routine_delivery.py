@@ -53,6 +53,7 @@ from daimon.core.outbound.opt_out import untag_opted_out
 from daimon.core.output_delivery import DeliverableFile
 from daimon.core.permissions import any_agent_rules, any_own_readers
 from daimon.core.routine_delivery import (
+    ROUTINE_CREATOR_ACCESS_UNAVAILABLE,
     DeliveryOutcome,
     clear_creator,
     delivery_target,
@@ -174,12 +175,9 @@ async def creator_may_post(channel: object, permission_source: object, user_id: 
     try:
         member = guild.get_member(user_id) or await guild.fetch_member(user_id)
     except discord.HTTPException as exc:
-        if (
-            exc.status == 404
-            and classify_discord_member_404(exc.status, {"code": exc.code}) != "not_member"
-        ):
-            return None
-        return False
+        if classify_discord_member_404(exc.status, {"code": exc.code}) == "not_member":
+            return False
+        return None
     perms = permission_source.permissions_for(member)
     is_thread = isinstance(channel, discord.Thread)
     is_private_thread = is_thread and channel.type is discord.ChannelType.private_thread
@@ -190,10 +188,7 @@ async def creator_may_post(channel: object, permission_source: object, user_id: 
             await channel.fetch_member(user_id)
             is_thread_member = True
         except discord.HTTPException as exc:
-            if (
-                exc.status == 404
-                and classify_discord_member_404(exc.status, {"code": exc.code}) != "not_member"
-            ):
+            if classify_discord_member_404(exc.status, {"code": exc.code}) != "not_member":
                 return None
     return discord_creator_may_post(
         administrator=member.guild_permissions.administrator,
@@ -259,6 +254,10 @@ def make_discord_poster(
     )
 
     def refusal(job: DeliveryJob, reason: str) -> DeliveryOutcome:
+        if reason == ROUTINE_CREATOR_ACCESS_UNAVAILABLE:
+            return DeliveryOutcome(
+                status="skipped", note="The owner's access could not be checked."
+            )
         private_reasons = {
             "invoker_not_allowed": "The owner is no longer a verified, allowed server member.",
             "access_policy_unreadable": "The server access settings could not be read.",
@@ -585,9 +584,7 @@ def make_discord_poster(
             else False
         )
         if may_post is None:
-            return DeliveryOutcome(
-                status="skipped", note="The owner's access could not be checked."
-            )
+            return refusal(job, ROUTINE_CREATOR_ACCESS_UNAVAILABLE)
         if not may_post:
             # A routine posts on its creator's behalf: never somewhere they
             # could not post themselves. Their own DM is still fine.

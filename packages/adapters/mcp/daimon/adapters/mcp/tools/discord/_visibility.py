@@ -200,6 +200,8 @@ async def _is_thread_member(thread: discord.Thread, user_id: int) -> bool:
     try:
         await thread.fetch_member(user_id)
     except discord.NotFound as exc:
+        if exc.status == 404 and exc.code == 10003:  # The thread was deleted.
+            return False
         if classify_discord_member_404(exc.status, {"code": exc.code}) == "not_member":
             return False
         raise ToolFailedForNow(

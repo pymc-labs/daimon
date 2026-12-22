@@ -276,6 +276,21 @@ async def test_polls_recheck_live_owner_before_every_read_and_cancel_revoked_wak
         ).status == "cancelled"
 
 
+async def test_watch_backs_off_when_membership_resolver_cannot_check(runtime_watch):
+    runtime, watch, _ = runtime_watch
+    runtime.membership_resolver.resolve.return_value = Membership()
+    with patch("daimon.adapters.mcp.watch_polling._read_thread_impl", AsyncMock()) as source:
+        assert not await run_poll(runtime, watch.id, await lease(runtime, watch))
+        source.assert_not_called()
+    async with runtime.session_factory() as db:
+        current = await watches.get_watch(db, watch.id)
+        assert current is not None and current.status == "active"
+        assert current.lease_owner is None
+        assert current.consecutive_errors == 1
+        assert current.backoff_until == current.next_check_at
+        assert await watches.list_evidence(db, watch.id) == []
+
+
 async def test_revocation_during_source_read_discards_result(runtime_watch):
     runtime, watch, _ = runtime_watch
 

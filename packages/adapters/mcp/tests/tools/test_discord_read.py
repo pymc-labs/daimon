@@ -1089,7 +1089,8 @@ async def test_list_threads_merges_active_and_archived(
 
 @pytest.mark.parametrize("whole_server", [True, False])
 @pytest.mark.parametrize(
-    "payload", [{"code": 10007}, {"code": 10004}, {"code": 10013}, "<html>gone</html>"]
+    "payload",
+    [{"code": 10007}, {"code": 10003}, {"code": 10004}, {"code": 10013}, "<html>gone</html>"],
 )
 async def test_list_threads_private_thread_membership_check(
     monkeypatch: pytest.MonkeyPatch,
@@ -1134,7 +1135,7 @@ async def test_list_threads_private_thread_membership_check(
             )
         return await _list_threads_impl(_runtime_with_discord_token(), _auth(), channel_id="222")
 
-    if payload != {"code": 10007}:
+    if payload not in ({"code": 10007}, {"code": 10003}):
         with pytest.raises(ToolFailedForNow, match="Try again"):
             await list_threads()
         return

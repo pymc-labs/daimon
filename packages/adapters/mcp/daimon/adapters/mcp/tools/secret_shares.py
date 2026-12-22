@@ -121,14 +121,14 @@ async def share_secret_with_impl(
         try:
             guild = await client.fetch_guild(int(_require_guild_id(auth)))
         except discord.NotFound as exc:
-            raise ToolFailedForNow("Daimon couldn't check Discord membership. Try again.") from exc
+            raise ToolFailedForNow("Daimon couldn't check membership. Try again.") from exc
         try:
             member = await guild.fetch_member(int(recipient))
             card_to = await guild.fetch_member(int(asker)) if held else member
         except discord.NotFound as exc:
             if classify_discord_member_404(exc.status, {"code": exc.code}) == "not_member":
                 raise ToolError(words.NOT_A_PERSON) from None
-            raise ToolFailedForNow("Daimon couldn't check Discord membership. Try again.") from exc
+            raise ToolFailedForNow("Daimon couldn't check membership. Try again.") from exc
         if member.bot:
             raise ToolError(words.NOT_A_PERSON)
 

@@ -22,6 +22,7 @@ from cryptography.fernet import MultiFernet
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import AgentRef, Place
 from daimon.core.config import Settings
+from daimon.core.delivery import CREATOR_ACCESS_UNAVAILABLE
 from daimon.core.discord_membership import DiscordRestMembershipResolver, discord_client
 from daimon.core.lead_intake import IntakeConfig, authorize_intake_actor
 from daimon.core.lead_intake_access import (
@@ -44,6 +45,7 @@ from daimon.core.lead_intake_service import (
     RESEARCH_PAGE,
     RESEARCH_PAGES,
     AuthorizeRead,
+    FailedForNow,
     IntakeAccess,
     IntakeService,
 )
@@ -479,9 +481,12 @@ async def workflow_intake(
             )
 
         async def facts(now: _Live) -> Membership:
-            return await resolver.resolve(
+            member = await resolver.resolve(
                 tenant_id, now.config.guild_id, now.run.user_id, require_fresh=True
             )
+            if member.is_member is None:
+                raise FailedForNow("membership_unavailable")
+            return member
 
         def posting(now: _Live) -> MayPost:
             async def may_post(
@@ -497,6 +502,8 @@ async def workflow_intake(
                     speaker=now.run.user_id,
                     is_admin=False,
                 ):
+                    if refusal == CREATOR_ACCESS_UNAVAILABLE:
+                        raise FailedForNow("membership_unavailable")
                     raise PermissionError(refusal)
                 gate = await workflow_delivery_gate(
                     sessions,
@@ -639,6 +646,8 @@ def lead_intake_handlers(
                 attempt=work.step,
             ) as found:
                 yield found
+        except FailedForNow as exc:
+            raise ToolFailed("Could not check membership. Try again.", transient=True) from exc
         except (PermissionError, LeadReadDenied) as exc:
             # Refused before anything happened: a write refused mid-step waits instead.
             words, step = _REFUSAL_WORDS.get(str(exc), _REFUSAL_WORDS[WORKFLOW_REFUSED])

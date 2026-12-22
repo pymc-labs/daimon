@@ -385,7 +385,9 @@ async def authorize_source(
         user_id=watch.owner_external_id,
         require_fresh=True,
     )
-    if subject.verified_membership is not True:
+    if subject.verified_membership is None:
+        raise ToolFailedForNow("Daimon couldn't check the watch owner's membership. Try again.")
+    if not subject.verified_membership:
         raise PollAccessRevoked("Watch membership revoked")
     agent = await retrieve_agent(
         runtime.client,

@@ -21,6 +21,7 @@ from daimon.core.lead_intake_access import (
     authorize_lead_read,
     read_target,
 )
+from daimon.core.lead_intake_service import FailedForNow
 from daimon.core.membership import MembershipResolver
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.lead_intake import IntakeStore
@@ -60,12 +61,12 @@ class GatewayNativeLeadPermissions:
                     try:
                         await channel.fetch_member(self.member.id)
                         member_of = True
-                    except discord.NotFound as exc:
-                        if (
-                            classify_discord_member_404(exc.status, {"code": exc.code})
-                            != "not_member"
-                        ):
+                    except discord.HTTPException as exc:
+                        if exc.status == 403 or (exc.status == 404 and exc.code == 10003):
                             raise
+                        outcome = classify_discord_member_404(exc.status, {"code": exc.code})
+                        if outcome != "not_member":
+                            raise FailedForNow("membership_unavailable") from exc
                         member_of = False
                 return NativeChannel(
                     id=str(channel.id),
@@ -133,7 +134,14 @@ async def discord_lead_reads(
     async with sessionmaker() as session:
         policy = await load_access_policy(session, tenant_id=tenant_id)
     facts = await resolver.resolve(tenant_id, config.guild_id, user_id, require_fresh=True)
-    member = await guild.fetch_member(int(user_id))
+    if facts.is_member is None:
+        raise FailedForNow("membership_unavailable")
+    try:
+        member = await guild.fetch_member(int(user_id))
+    except discord.HTTPException as exc:
+        if classify_discord_member_404(exc.status, {"code": exc.code}) == "not_member":
+            raise
+        raise FailedForNow("membership_unavailable") from exc
     origin_place = None
     origin_ids: frozenset[str] = frozenset()
     if isinstance(origin, discord.Thread):

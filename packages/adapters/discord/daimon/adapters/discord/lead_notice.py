@@ -61,7 +61,7 @@ def discord_lead_notifier(
             if (
                 exc.code in _UNREACHABLE
                 or exc.status == 403
-                or (exc.status == 404 and exc.code == 10003)  # Unknown Channel
+                or (exc.status == 404 and exc.code in (10003, 10004))  # Gone channel or server
                 or classify_discord_member_404(exc.status, {"code": exc.code}) == "not_member"
             ):
                 log.info("lead_intake.notice_refused", err_type=type(exc).__name__)

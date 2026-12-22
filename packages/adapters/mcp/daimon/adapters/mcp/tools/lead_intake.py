@@ -145,12 +145,12 @@ class McpNativeLeadPermissions:
                         try:
                             await thread.fetch_member(self.member.id)
                             joined = True
-                        except discord.NotFound as exc:
-                            if (
-                                classify_discord_member_404(exc.status, {"code": exc.code})
-                                != "not_member"
-                            ):
+                        except discord.HTTPException as exc:
+                            if exc.status == 403 or (exc.status == 404 and exc.code == 10003):
                                 raise
+                            outcome = classify_discord_member_404(exc.status, {"code": exc.code})
+                            if outcome != "not_member":
+                                raise ToolFailedForNow("membership_unavailable") from exc
                             joined = False
                     return joined
 
@@ -161,6 +161,8 @@ class McpNativeLeadPermissions:
                         self.client, channel, self.member, str(self.member.id), in_thread=in_thread
                     )
                     thread_view = None
+                except FailedForNow:
+                    raise
                 except ToolError as exc:
                     thread_view = str(exc)
                 return NativeChannel(
@@ -182,6 +184,8 @@ class McpNativeLeadPermissions:
                     send_refusal=_refusal(lambda: _check_send_permission(channel, self.member)),
                     create_thread_refusal=None,
                 )
+        except FailedForNow:
+            raise
         except (discord.Forbidden, discord.NotFound, ToolError, ValueError):
             return None
         if not isinstance(channel, discord.abc.GuildChannel):
@@ -286,6 +290,8 @@ class IntakeSession:
             for record in records:
                 try:
                     await check(read_target(record))
+                except FailedForNow:
+                    raise
                 except (LeadReadDenied, ToolError):
                     continue
                 shown.append(record)
@@ -514,6 +520,8 @@ async def service(
         if resolver is None:
             raise ToolFailedForNow("membership_unavailable")
         facts = await resolver.resolve(auth.tenant_id, config.guild_id, user_id, require_fresh=True)
+        if facts.is_member is None:
+            raise ToolFailedForNow("membership_unavailable")
         active = False
         row = None
         step: WorkflowStep | None = None
@@ -994,6 +1002,8 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 assert step is not None and mail and intake.step is not None
                 try:
                     found = await intake.service.read_source(own)
+                except FailedForNow:
+                    raise
                 except ToolError as refused:
                     # Refused, or a check that failed for now: either way no mail was read,
                     # so the step ends; only a rule's refusal asks for an admin.

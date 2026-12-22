@@ -703,7 +703,8 @@ async def test_search_thread_hit_survives_visibility_filter(
 
 @pytest.mark.parametrize("listed", [True, False])
 @pytest.mark.parametrize(
-    "payload", [{"code": 10007}, {"code": 10004}, {"code": 10013}, "<html>gone</html>"]
+    "payload",
+    [{"code": 10007}, {"code": 10003}, {"code": 10004}, {"code": 10013}, "<html>gone</html>"],
 )
 async def test_search_private_thread_hit_dropped_for_non_member(
     monkeypatch: pytest.MonkeyPatch,
@@ -720,7 +721,14 @@ async def test_search_private_thread_hit_dropped_for_non_member(
             # total_results=30 > consumed groups: the pre-fix code emitted a
             # pagination hint here that revealed hidden matches exist.
             return _search_response(
-                messages=[[_search_hit_payload(message_id="m1", channel_id="900")]],
+                messages=[
+                    [_search_hit_payload(message_id="m1", channel_id="900")],
+                    *(
+                        [[_search_hit_payload(message_id="m2", channel_id="222")]]
+                        if payload == {"code": 10003}
+                        else []
+                    ),
+                ],
                 total_results=30,
                 threads=[
                     _thread_payload(thread_id="900", parent_id="222", thread_type=12),
@@ -738,11 +746,14 @@ async def test_search_private_thread_hit_dropped_for_non_member(
         raise AssertionError(f"unexpected route {route.method} {route.path}")
 
     patch_discord_http(monkeypatch, handler)
-    if payload != {"code": 10007}:
+    if payload not in ({"code": 10007}, {"code": 10003}):
         with pytest.raises(ToolFailedForNow, match="Try again"):
             await _search_messages_impl(_runtime_with_discord_token(), _auth(), content="x")
         return
     result = await _search_messages_impl(_runtime_with_discord_token(), _auth(), content="x")
+    if payload == {"code": 10003}:
+        assert [row.id for row in result.rows] == ["m2"]
+        return
     assert len(result.rows) == 0, "private-thread hit must be silently dropped for non-member"
     assert result.total_results == 0, (
         "unscoped search must not reveal the count of matches in channels the caller cannot view"

@@ -1235,6 +1235,28 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
         assert refused and "refused Daimon's sign-in" in text and "connect" in text, text
 
 
+@pytest.mark.parametrize("body", [{"code": 10004}, {"code": 10013}, "<html>gone</html>"])
+async def test_gateway_lead_thread_membership_failure_is_retryable(
+    monkeypatch: pytest.MonkeyPatch, body: dict[str, int] | str
+) -> None:
+    from daimon.adapters.discord.lead_access import GatewayNativeLeadPermissions
+    from daimon.core.lead_intake_service import FailedForNow
+
+    request = discord.http.HTTPClient.request
+
+    async def unavailable(client, route, **kwargs):
+        if route.path == "/channels/{channel_id}/thread-members/{user_id}":
+            raise discord.NotFound(MagicMock(status=404, reason="gone"), body)
+        return await request(client, route, **kwargs)
+
+    monkeypatch.setattr(discord.http.HTTPClient, "request", unavailable)
+    async with rest_client("parity") as client:
+        guild = await client.fetch_guild(int(GUILD))
+        member = await guild.fetch_member(int(BOTH))
+        with pytest.raises(FailedForNow, match="membership_unavailable"):
+            await GatewayNativeLeadPermissions(guild, member).channel(PRIVATE)
+
+
 async def test_core_rest_facts_match_the_discord_tools_for_every_member_and_place() -> None:
     """A workflow run's Discord facts (core, over REST) are the chat path's (discord.py), for
     every member of the parity server and every channel and thread there, refusals included."""
@@ -1323,9 +1345,51 @@ async def test_a_research_step_gets_only_its_leads_domain_and_stores_only_lines(
         ),
         A_ONLY,
     )
+    lead.progress.discord_thread_id = PRIVATE
+    await world.store.save(lead)
     inputs = {"leads": [{"lead": str(lead.id)}]}
     async with _running_step(world, flow_id, owner, "research", inputs) as (run, item, attempt):
         step, mine = str(attempt.id), str(lead.id)
+        http_request = httpx.AsyncHTTPTransport.handle_async_request
+
+        async def unknown_server(transport, request):
+            if f"/guilds/{GUILD}/members/" in request.url.path:
+                return httpx.Response(404, json={"code": 10004}, request=request)
+            return await http_request(transport, request)
+
+        sdk_request = discord.http.HTTPClient.request
+
+        async def unknown_thread(client, route, **kwargs):
+            if route.path == "/channels/{channel_id}/thread-members/{user_id}":
+                raise discord.NotFound(MagicMock(status=404), {"code": 10013})
+            return await sdk_request(client, route, **kwargs)
+
+        for target, name, unavailable in (
+            (httpx.AsyncHTTPTransport, "handle_async_request", unknown_server),
+            (discord.http.HTTPClient, "request", unknown_thread),
+        ):
+            with monkeypatch.context() as patched:
+                patched.setattr(target, name, unavailable)
+                for tool, extra in (
+                    ("lead_intake_research_subject", {}),
+                    ("lead_intake_set_research", {"lines": ["Research draft."]}),
+                ):
+                    refused, said = await world.mcp("research", tool, step=step, lead=mine, **extra)
+                    assert refused and "again shortly" in said and "step has ended" not in said, (
+                        said
+                    )
+                    async with sessions() as session:
+                        assert (
+                            await step_tools.recorded(
+                                session,
+                                run_id=run.id,
+                                key=runs.key_of(item.step),
+                                attempt_id=attempt.id,
+                            )
+                            is None
+                        )
+            assert (await world.store.get(lead.id)).research_state is None
+
         refused, text = await world.mcp(
             "research", "lead_intake_research_subject", step=step, lead=mine
         )

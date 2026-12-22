@@ -74,7 +74,7 @@ async def test_a_card_with_a_button_reaches_one_person_or_is_refused() -> None:
 @pytest.mark.parametrize(
     ("payload", "outcome"),
     [
-        ({"code": 10004}, "retry"),
+        ({"code": 10004}, "refused"),
         ("<html>gone</html>", "retry"),
         ({"code": 10007}, "refused"),
         ({"code": 10013}, "refused"),

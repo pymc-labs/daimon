@@ -56,6 +56,7 @@ from daimon.core.lead_intake_service import (
     AuthorizeRead,
     DealWaiting,
     EffectRequest,
+    FailedForNow,
     IntakeAccess,
     IntakeService,
     SubmitRefused,
@@ -1515,6 +1516,20 @@ async def test_only_a_mail_joins_an_earlier_lead_and_a_gone_thread_goes_to_a_per
     checked = IntakeService(
         store, ports, no_thread, authorize_read=reads_live_threads, provenance=run
     )
+
+    async def thread_unverified(access: IntakeAccess) -> None:
+        if access.thread_id:
+            raise FailedForNow("membership_unavailable")
+
+    retrying = IntakeService(
+        store, ports, thread_unverified, authorize_read=reads_live_threads, provenance=run
+    )
+    with pytest.raises(FailedForNow, match="membership_unavailable"):
+        await retrying.resume(third.id)
+    kept = await store.get(third.id)
+    assert kept.status == "pending" and kept.submission.follow_up_of == first.id
+    assert read_target(kept).thread_id == first.progress.discord_thread_id
+
     third = await checked.resume(third.id)
     assert (third.status, third.error_code) == ("review", "earlier_thread_unreachable")
     assert read_target(await store.get(third.id)).thread_id is None, "its owners can read it"

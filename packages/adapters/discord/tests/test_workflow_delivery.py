@@ -51,6 +51,7 @@ async def _all_delivered(
     inputs: Callable[[World], Awaitable[dict[str, Any]]] | None = None,
     worlds: list[World] | None = None,
     creator_post_access: bool | None = True,
+    guild_membership: bool | None = True,
 ) -> tuple[DiscordMessageCapture, ...]:
     """Every message the run sent, as `_delivered` runs it; `worlds` collects the world."""
     harness = DiscordSurfaceHarness(evidence_id="wf", session_id="s", root_turn_id="r")
@@ -90,7 +91,7 @@ async def _all_delivered(
         return creator_post_access if user_id == 103 else False
 
     async def membership(tenant_id: object, guild_id: object, user_id: object) -> Membership:
-        return Membership(is_member=True)
+        return Membership(is_member=guild_membership)
 
     async def no_dm(guild_id: int, user_id: int) -> discord.abc.Messageable:
         raise AssertionError("these posts go to the home thread")
@@ -389,6 +390,21 @@ async def test_workflow_reports_failed_check_separately_from_a_posting_refusal(
     )
     assert list(outcome) == [(status, note)]
     assert message in note_words(note)
+
+
+@pytest.mark.parametrize(
+    ("membership", "status", "note"),
+    [(False, "refused", "invoker_not_allowed"), (None, "failed", "creator_access_unavailable")],
+)
+async def test_workflow_withholds_a_post_when_guild_membership_is_unverified(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, membership, status, note
+) -> None:
+    nodes = {"f": {"kind": "finish", "deliver": {"to": "home", "message": "Hi"}}}
+    assert await _all_delivered(db_session, nodes, monkeypatch, guild_membership=membership) == ()
+    outcome = await db_session.execute(
+        text("SELECT status, note FROM workflow_deliveries WHERE kind = 'finish'")
+    )
+    assert list(outcome) == [(status, note)]
 
 
 async def _in_channel(
