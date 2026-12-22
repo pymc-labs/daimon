@@ -573,8 +573,12 @@ async def decide_read(
                 platform, separator, guild_id = workspace.partition(":")
                 if platform != "discord" or not separator:
                     raise ReadRefused("access")
-                observed = await discord.read(
-                    tenant_id=execution.tenant_id, guild_id=guild_id, ready_by=ready_by
+                observed = await discord.read_for_room(
+                    tenant_id=execution.tenant_id,
+                    guild_id=guild_id,
+                    parent_id=execution.parent_id,
+                    thread_id=execution.thread_id,
+                    ready_by=ready_by,
                 )
                 if isinstance(observed, str):
                     raise ReadRefused("unavailable" if observed == "unavailable" else "access")

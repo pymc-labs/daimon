@@ -1553,6 +1553,30 @@ async def test_live_discord_admin_requires_current_guild_permissions(api, read_s
     await _refused(setup, api, "access")
 
 
+@pytest.mark.parametrize(
+    ("primed", "created", "sends"),
+    [(True, True, 4), (True, False, 4), (False, False, 2)],
+)
+async def test_live_discord_rescans_once_for_a_thread_missing_from_cache(
+    api, read_setup, primed, created, sends
+):
+    setup = read_setup
+    discord = setup.discord
+    (thread,) = discord.server.threads
+    discord.server.threads.clear()
+    if primed:
+        assert isinstance(await discord.observe(), LiveGuild)
+    if created:
+        discord.server.threads.append(thread)
+    setup.queue()
+    if created:
+        decision = await setup.read(api)
+        assert THREAD_KEY in decision.history.open_threads
+    else:
+        await _refused(setup, api, "access")
+    assert discord.server.reads["channels"] == sends
+
+
 async def test_live_discord_reparented_thread_requires_actual_parent(read_setup):
     from daimon.core.signed_evidence import EvidenceCandidate, EvidenceRefused
 

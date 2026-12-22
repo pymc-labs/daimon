@@ -188,17 +188,11 @@ async def test_bot_refusal_reaches_another_readers_waiter(shared_discord, monkey
 
 
 async def test_store_samples_time_after_waiting_for_a_row_lock(committing_sessionmaker):
-    from sqlalchemy import event
+    from sqlalchemy import event, func
 
-    old = datetime(2026, 1, 1, tzinfo=UTC)
-    now = old
     locking = asyncio.Event()
     tenant_id = derive_tenant_uuid(platform="discord", workspace_id=GUILD)
-
-    async def clock(session):
-        return now
-
-    store = discord_admission_kv.DiscordAdmissionStore(committing_sessionmaker, clock)
+    store = discord_admission_kv.DiscordAdmissionStore(committing_sessionmaker)
     engine = committing_sessionmaker.kw["bind"].sync_engine
 
     def before_execute(conn, cursor, statement, params, context, many):
@@ -211,15 +205,54 @@ async def test_store_samples_time_after_waiting_for_a_row_lock(committing_sessio
 
     async with store.lock(tenant_id):
         pass
-    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks, store.lock(tenant_id):
+    statement = select(HubOAuthKv).where(HubOAuthKv.collection == COLLECTION).with_for_update()
+    async with (
+        asyncio.timeout(3),
+        asyncio.TaskGroup() as tasks,
+        committing_sessionmaker.begin() as writer,
+    ):
+        await writer.execute(statement)
         event.listen(engine, "before_cursor_execute", before_execute)
         try:
             read = tasks.create_task(read_time())
             await locking.wait()
-            now += timedelta(seconds=3)
+            while_locked = (await writer.execute(select(func.clock_timestamp()))).scalar_one()
         finally:
             event.remove(engine, "before_cursor_execute", before_execute)
-    assert read.result() == old + timedelta(seconds=3)
+    assert read.result() >= while_locked
+
+
+async def test_reservation_database_timeout_never_serves_stale_snapshot(
+    shared_discord, monkeypatch
+):
+    discord, readers, advance, sends = shared_discord
+    first, second = readers(), readers()
+    assert isinstance(await discord.observe(reader=first), LiveGuild)
+    advance(25)
+
+    store = second._shared._store
+    real_clock = store._now
+    entered = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    monkeypatch.setattr(loop, "time", lambda: now)
+    calls = 0
+
+    async def reserve_clock(session):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            entered.set()
+            await asyncio.Event().wait()
+        return await real_clock(session)
+
+    monkeypatch.setattr(store, "_now", reserve_clock)
+    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+        refreshed = tasks.create_task(discord.observe(reader=second))
+        await entered.wait()
+        now += 0.3
+        assert await refreshed == "unavailable"
+    assert len(sends[f"/api/v10/guilds/{GUILD}/channels"]) == 2
 
 
 async def test_expired_caller_does_not_acquire_the_store(shared_discord, monkeypatch):
@@ -266,15 +299,23 @@ async def test_stalled_settlement_releases_the_coordinator(shared_discord, monke
     assert isinstance(await discord.observe(reader=reader), LiveGuild)
 
 
-async def test_gateway_outage_invalidates_and_forgets_member_state(shared_discord):
+@pytest.mark.parametrize("event", ["outage", "removed", "quick_rejoin"])
+async def test_gateway_outage_invalidates_and_forgets_member_state(
+    shared_discord, monkeypatch, event
+):
+    from contextlib import nullcontext
     from unittest.mock import AsyncMock
 
-    from daimon.adapters.discord.admission_events import AdmissionEvents
-    from daimon.adapters.discord.bot import DaimonBot
+    from daimon.adapters.discord import bot as bot_module
+    from daimon.adapters.discord.admission_events import AdmissionEvents, AdmissionInvalidations
+
+    DaimonBot = bot_module.DaimonBot
+    archive = AsyncMock()
+    monkeypatch.setattr(bot_module, "set_provision_status", archive)
 
     discord, readers, advance, _ = shared_discord
     first, second = readers(), readers()
-    guild = SimpleNamespace(id=int(GUILD))
+    guild = SimpleNamespace(id=int(GUILD), name="Example")
     tenant_id = derive_tenant_uuid(platform="discord", workspace_id=GUILD)
     store = first._shared._store
     spawned = []
@@ -287,12 +328,16 @@ async def test_gateway_outage_invalidates_and_forgets_member_state(shared_discor
         _allows_guild=lambda guild_id: True,
         runtime=SimpleNamespace(sessionmaker=store._sessions),
         _admission_events=AdmissionEvents(),
+        _admission_invalidations=AdmissionInvalidations(),
         _invalidate_admission=invalidate,
         _audience_sync=SimpleNamespace(
             disconnected=AsyncMock(), mark_unknown=AsyncMock(), gateway_event=lambda *args: None
         ),
         _spawn=lambda coroutine: spawned.append(asyncio.create_task(coroutine)),
-        get_guild=lambda guild_id: guild,
+        get_guild=lambda guild_id: guild if event == "quick_rejoin" else None,
+        _provision_joined_guild=AsyncMock(return_value=None),
+        _guild_lifecycle_lock_for=lambda guild_id: nullcontext(),
+        _member_sync=SimpleNamespace(removed=AsyncMock()),
         membership_resolver=SimpleNamespace(invalidate_guild=lambda guild_id: None),
         is_ready=lambda: False,
     )
@@ -310,14 +355,21 @@ async def test_gateway_outage_invalidates_and_forgets_member_state(shared_discor
     assert not host._admission_events.is_material("GUILD_MEMBER_UPDATE", guild.id, payload)
     assert isinstance(await discord.observe(reader=first), LiveGuild)
     advance(5)
-    await DaimonBot.on_guild_unavailable(host, guild)
+    if event == "outage":
+        await DaimonBot.on_guild_unavailable(host, guild)
+    else:
+        await DaimonBot.on_guild_remove(host, guild)
+        assert archive.await_count == int(event == "removed")
     async with store.lock(tenant_id) as (row, _):
         assert row.observation is None
     discord.member(ASKER)["roles"] = [TEAM]
     advance(5)
     assert isinstance(await discord.observe(reader=first), LiveGuild)
     advance(5)
-    await DaimonBot.on_guild_available(host, guild)
+    if event == "outage":
+        await DaimonBot.on_guild_available(host, guild)
+    else:
+        await DaimonBot.on_guild_join(host, guild)
     async with store.lock(tenant_id) as (row, _):
         assert row.observation is None
     advance(1)
@@ -524,7 +576,7 @@ _TIMED_OUT_UNTIL = "2099-01-01T00:00:00+00:00"
 
 async def _gateway(schema, change):
     """Run the gateway side against the same schema with its own process and pool."""
-    from daimon.adapters.discord.admission_events import AdmissionEvents
+    from daimon.adapters.discord.admission_events import AdmissionEvents, AdmissionInvalidations
     from daimon.adapters.discord.audience_sync import watch_gateway
     from daimon.adapters.discord.bot import DaimonBot
     from daimon.testing.db import build_test_engine
@@ -543,6 +595,7 @@ async def _gateway(schema, change):
     host = SimpleNamespace(
         _allows_guild=lambda guild_id: True,
         _admission_events=AdmissionEvents(),
+        _admission_invalidations=AdmissionInvalidations(),
         runtime=SimpleNamespace(sessionmaker=async_sessionmaker(engine)),
         _spawn=spawn,
         get_guild=lambda guild_id: None,  # The member is absent from the SDK cache.
