@@ -28,6 +28,7 @@ from daimon.core.agent_skill_files import (
 )
 from daimon.core.agent_target import ChangeRecorder
 from daimon.core.anthropic_guard import anthropic_configured
+from daimon.core.db import allow_provider_lock_wait
 from daimon.core.defaults.ma_index import list_skills_lenient
 from daimon.core.defaults.metadata import tenant_scoped_display_title
 from daimon.core.mux_compat import create_skill, publish_skill_version
@@ -87,6 +88,7 @@ async def skill_lock(
     # pass; the process lock orders them first, the advisory lock orders other processes.
     local = _LOCKS.get(key) or _LOCKS.setdefault(key, asyncio.Lock())
     async with local, deps.session_factory() as session, session.begin():
+        await allow_provider_lock_wait(session)
         await session.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key}
         )

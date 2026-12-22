@@ -47,6 +47,7 @@ from pydantic import (
     PrivateAttr,
     SecretStr,
     StrictBool,
+    TypeAdapter,
     ValidationError,
     ValidationInfo,
     field_validator,
@@ -56,6 +57,12 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 if TYPE_CHECKING:
     from daimon.core.specs import SettingsFeature
+
+
+def load_database_role_timeouts() -> bool:
+    """Read the deployment toggle for entrypoints without full app settings."""
+    value = os.environ.get("DAIMON_DATABASE__APPLY_ROLE_TIMEOUTS", "false")
+    return TypeAdapter(bool, config=ConfigDict(hide_input_in_errors=True)).validate_python(value)
 
 
 class DatabaseSettings(BaseModel):
@@ -71,6 +78,14 @@ class DatabaseSettings(BaseModel):
             "Postgres connection string for the test suite. Points at a "
             "dedicated database (e.g. daimon_test) so test runs never touch "
             "development data. Unset in production."
+        ),
+    )
+    apply_role_timeouts: bool = Field(
+        default=False,
+        description=(
+            "Enable PostgreSQL keepalives to drop dead connections, a 15-minute idle "
+            "transaction limit to release abandoned locks, and a 60-second app statement "
+            "limit to stop stalled SQL and lock waits."
         ),
     )
     pool_size: int = Field(

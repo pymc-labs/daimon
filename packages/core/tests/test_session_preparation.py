@@ -2155,6 +2155,46 @@ async def test_the_missing_skill_message_holds_through_the_replacement_backoff(
     assert live is not None and live.ma_session_id == first.ma_session_id
 
 
+async def test_preparation_statement_timeout_is_retryable_without_creating_a_session(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    db_schema: str,
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    engine = create_async_engine(
+        os.environ["DAIMON_DATABASE__TEST_URL"],
+        connect_args={"server_settings": {"search_path": f"{db_schema},public"}},
+    )
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute", retval=True)
+    def slow_fence(conn, cursor, statement, params, context, executemany):
+        if "pg_try_advisory_xact_lock(" in statement:
+            # The preparation fence itself is nonblocking. Simulate a slow
+            # server at that statement and let PostgreSQL cancel it.
+            conn.exec_driver_sql("SET LOCAL statement_timeout = '20ms'")
+            statement += " FROM pg_sleep(0.08)"
+        return statement, params
+
+    transport = _Transport()
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        with pytest.raises(SessionBusyError) as busy:
+            await _prepare(
+                _deps(sessions, transport),
+                _admission(account=account),
+                tenant=tenant,
+                account=account,
+                now=datetime.now(UTC),
+            )
+        assert busy.value.pending_reasons == ("session_unavailable",)
+        assert transport.creates == 0
+        assert await _count_live_rows(db_session_factory, tenant=tenant, account=account) == 0
+    finally:
+        await engine.dispose()
+
+
 async def test_two_concurrent_preparations_for_one_caller_create_exactly_one_session(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],

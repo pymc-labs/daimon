@@ -13,6 +13,7 @@ import signal
 import tempfile
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AsyncExitStack
 from dataclasses import replace
 from pathlib import Path
 from typing import Annotated
@@ -25,6 +26,7 @@ from daimon.adapters.cli.runtime import CliRuntime, build_runtime
 from daimon.adapters.cli.tenant import TenantSelector, discover_tenant, resolve_tenant_override
 from daimon.core.artifacts.s3 import build_artifact_store
 from daimon.core.config import load_settings
+from daimon.core.db import build_engine
 from daimon.core.errors import DaimonError
 from daimon.core.evals.access import Share, Subject
 from daimon.core.evals.bundle import DirSource, open_path, to_zip
@@ -485,7 +487,8 @@ def worker(reap_every_s: Annotated[float, typer.Option(min=1)] = 600) -> None:
 
 
 async def _work(reap_every_s: float) -> None:
-    async with build_runtime(load_settings()) as rt:
+    async with AsyncExitStack() as stack:
+        rt = await stack.enter_async_context(build_runtime(load_settings()))
         settings, evals = rt.settings, rt.settings.evals
         if evals.sandbox_image is None or evals.world_url is None or evals.environment_id is None \
                 or evals.environment_key is None:  # fmt: skip
@@ -513,10 +516,23 @@ async def _work(reap_every_s: float) -> None:
         deps = build_turn_deps(settings, rt.anthropic, rt.sessionmaker, billing_config=None,
                                deployment_default=rt.deployment_default,
                                resolver_cache=rt.resolver_cache)  # fmt: skip
-        turns = EvalTurns(deps, world, pods)
+        lock_engine = build_engine(
+            str(settings.database.url),
+            pool_size=settings.database.pool_size,
+            max_overflow=settings.database.max_overflow,
+            pool_timeout=settings.database.pool_timeout,
+            role="advisory_lock",
+            apply_role_timeouts=settings.database.apply_role_timeouts,
+        )
+        stack.push_async_callback(lock_engine.dispose)
+        turns = EvalTurns(deps, world, pods, lock_engine=lock_engine)
         keys = tuple(k.get_secret_value() for k in settings.crypto.keys)
         # Logins are encrypted: without keys there are none, so no target can run.
-        relay = TargetRelay(rt.sessionmaker, build_multifernet(keys)) if keys else None
+        relay = (
+            TargetRelay(rt.sessionmaker, build_multifernet(keys), lock_engine=lock_engine)
+            if keys
+            else None
+        )
         rate = float(evals.sandbox_rate_usd_per_hour)
         presses = CredentialPresses(rt.sessionmaker)
         cli = CliTurns(

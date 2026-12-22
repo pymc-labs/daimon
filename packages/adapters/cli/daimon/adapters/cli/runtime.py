@@ -215,6 +215,8 @@ async def build_runtime(
             pool_size=settings.database.pool_size,
             max_overflow=settings.database.max_overflow,
             pool_timeout=settings.database.pool_timeout,
+            role="app",
+            apply_role_timeouts=settings.database.apply_role_timeouts,
         )
     sessionmaker = build_session_factory(
         engine,

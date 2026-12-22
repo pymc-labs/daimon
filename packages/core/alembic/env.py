@@ -7,6 +7,8 @@ import os
 
 from alembic import context
 from daimon.core._models import Base
+from daimon.core.config import load_database_role_timeouts
+from daimon.core.db import database_connection_options
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
@@ -51,10 +53,15 @@ async def run_migrations_online() -> None:
         poolclass=pool.NullPool,
         # Migrations re-encrypt agent keys; keep bound values out of SQL errors.
         hide_parameters=True,
+        **database_connection_options(
+            role="migrate", apply_role_timeouts=load_database_role_timeouts()
+        ),
     )
-    async with connectable.connect() as connection:
-        await connection.run_sync(do_run_migrations)
-    await connectable.dispose()
+    try:
+        async with connectable.connect() as connection:
+            await connection.run_sync(do_run_migrations)
+    finally:
+        await connectable.dispose()
 
 
 if context.is_offline_mode():

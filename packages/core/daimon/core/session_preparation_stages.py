@@ -36,6 +36,7 @@ from daimon.core.credential_env import (
     github_repo_map_sha256,
     github_repo_script_sha256,
 )
+from daimon.core.db_transient import sqlstate
 from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
 from daimon.core.features.session_identity import DEFAULT_IDENTITY, SessionIdentity
 from daimon.core.github_app_session import effective_repo_plan
@@ -70,6 +71,7 @@ from daimon.core.stores.thread_sessions import record_snapshot
 from daimon.core.stores.worker_ownership import owner_is_alive
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn_hold import TurnHold
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
@@ -175,7 +177,17 @@ async def lock_preparation(
     Postgres (`hashtextextended`), never with Python's salted `hash()`.
     """
     key = f"{LOCK_NAMESPACE}:{tenant_id}:{platform}:{thread_id}:{account_id}"
-    await try_fence_or_busy(session, key)
+    try:
+        await try_fence_or_busy(session, key)
+    except DBAPIError as error:
+        if sqlstate(error) != "57014":
+            raise
+        from daimon.core.turn.errors import SessionBusyError
+
+        raise SessionBusyError(
+            pending_reasons=("session_unavailable",),
+            retry_after=dt.datetime.now(dt.UTC) + dt.timedelta(seconds=1),
+        ) from error
 
 
 async def turn_is_active(

@@ -242,7 +242,8 @@ class EvalTurns:
     def __init__(self, deps: TurnDeps, world: FakeWorld, pods: PodSettings,
                  mcp: McpService | None = None, gemini: GeminiArms | None = None,
                  harness: HarnessArms | None = None,
-                 openai: OpenAIArms | None = None) -> None:  # fmt: skip
+                 openai: OpenAIArms | None = None, *,
+                 lock_engine: AsyncEngine | None = None) -> None:  # fmt: skip
         self.context = CaseContext()
         self.deps = replace(deps, context_providers=ContextProviders(provider=self.context))
         self.gemini = gemini or GeminiArms(deps.sessionmaker)
@@ -254,6 +255,7 @@ class EvalTurns:
                            if url is not None and secret is not None else None)  # fmt: skip
         self._items: dict[uuid.UUID, _Item] = {}
         self._environment = asyncio.Lock()
+        self._lock_engine = lock_engine
         self._lock: AsyncConnection | None = None
         #: A shared item's pod did not stop: the lock stays held until a later sweep stops it.
         self._stuck = False
@@ -376,8 +378,9 @@ class EvalTurns:
                 await release_environment(self._lock)
                 self._lock = None
             if self._lock is None:
-                self._lock = await environment_lock(_engine(self.deps), self.pods.environment_id,
-                                                    cancel)  # fmt: skip
+                self._lock = await environment_lock(
+                    self._lock_engine or _engine(self.deps), self.pods.environment_id, cancel
+                )
             await self.pods.runtime.stop_environment(self.pods.environment_id)
             self._stuck = False
         except BaseException:

@@ -34,6 +34,7 @@ from anthropic.types.beta.vaults.beta_managed_agents_environment_variable_auth_r
     BetaManagedAgentsEnvironmentVariableAuthResponse,
 )
 from daimon.core.connector_relay import relay_url as connector_url
+from daimon.core.db import allow_provider_lock_wait
 from daimon.core.lead_intake_execution import (
     EXECUTION_METADATA_KEYS,
     WorkflowExecution,
@@ -189,6 +190,7 @@ async def _lock_vault_namespace(
     ``hash()`` (PYTHONHASHSEED-salted, unstable across processes).
     """
     lock_key = f"{LOCK_NAMESPACE}:{account_id}:{agent_id}"
+    await allow_provider_lock_wait(session)
     await session.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
         {"key": lock_key},

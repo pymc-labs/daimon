@@ -26,6 +26,7 @@ from daimon.core.config import get_repo_memory_settings
 from daimon.core.connector_relay import relay_key
 from daimon.core.constants import DEFAULT_AGENT_MODEL
 from daimon.core.credential_env import ENV_REQUIREMENT_PREFIX
+from daimon.core.db import allow_provider_lock_wait
 from daimon.core.errors import DaimonError
 from daimon.core.finer_drops import FINER_DROPS, kept_environment, sandbox_losses
 from daimon.core.host_web_fetch import WEB_FETCH_TOOL
@@ -2776,6 +2777,7 @@ async def materialize_root_counterpart(
     body = json.dumps([request.scope.tenant_id, request.scope.account_id, plan.project, catalog_id])
     key = int.from_bytes(hashlib.sha256(body.encode()).digest()[:8], signed=True)
     async with request.deps.sessionmaker() as session, session.begin():
+        await allow_provider_lock_wait(session)
         await session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
         try:
             return await resources.entry(catalog_id)

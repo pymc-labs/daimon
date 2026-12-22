@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Literal, TypedDict
 
 import structlog
 from daimon.core.config import load_crypto_settings
@@ -20,6 +21,62 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+DatabaseRole = Literal["app", "advisory_lock", "migrate"]
+
+_KEEPALIVES = {
+    "tcp_keepalives_idle": "30",
+    "tcp_keepalives_interval": "10",
+    "tcp_keepalives_count": "3",
+}
+_PROVIDER_LOCK_TIMEOUT_MS = "900000"
+_ROLE_TIMEOUTS: dict[DatabaseRole, dict[str, str]] = {
+    "app": {
+        "idle_in_transaction_session_timeout": _PROVIDER_LOCK_TIMEOUT_MS,
+        "statement_timeout": "60000",
+    },
+    "advisory_lock": {
+        "idle_in_transaction_session_timeout": _PROVIDER_LOCK_TIMEOUT_MS,
+        "lock_timeout": "0",
+        "statement_timeout": "0",
+    },
+    "migrate": {
+        "idle_in_transaction_session_timeout": "0",
+        "lock_timeout": "0",
+        "statement_timeout": "0",
+    },
+}
+_APP_TIMEOUT_POLICY = "daimon_app_timeout_policy"
+
+
+class _ConnectionOptions(TypedDict, total=False):
+    connect_args: dict[str, dict[str, str]]
+
+
+def database_connection_options(
+    *, role: DatabaseRole, apply_role_timeouts: bool
+) -> _ConnectionOptions:
+    """Share asyncpg startup settings with Alembic's separate engine."""
+    if not apply_role_timeouts:
+        return {}
+    return {"connect_args": {"server_settings": _KEEPALIVES | _ROLE_TIMEOUTS[role]}}
+
+
+async def allow_provider_lock_wait(session: AsyncSession) -> None:
+    """Give a transaction waiting on a provider-backed lock its longer budget."""
+    if not session.get_bind().get_execution_options().get(_APP_TIMEOUT_POLICY):
+        return
+    # Our role default comes from asyncpg's startup packet (source=client).
+    # SET LOCAL is source=session, so a caller's own timeout takes precedence.
+    await session.execute(
+        text("""
+            SELECT set_config('statement_timeout', :timeout, true)
+            FROM pg_settings
+            WHERE name = 'statement_timeout' AND source = 'client'
+              AND current_setting('statement_timeout') <> '0'
+        """),
+        {"timeout": _PROVIDER_LOCK_TIMEOUT_MS},
+    )
+
 
 def build_engine(
     url: str,
@@ -28,6 +85,8 @@ def build_engine(
     pool_size: int = 5,
     max_overflow: int = 10,
     pool_timeout: float = 30.0,
+    role: DatabaseRole = "app",
+    apply_role_timeouts: bool = False,
 ) -> AsyncEngine:
     """Build an `AsyncEngine` for the given DSN.
 
@@ -53,7 +112,7 @@ def build_engine(
         )
     # hide_parameters keeps bound values (agent keys, tokens) out of the
     # SQL text that database errors carry into logs and error reports.
-    return create_async_engine(
+    engine = create_async_engine(
         url,
         echo=echo,
         pool_pre_ping=True,
@@ -62,7 +121,16 @@ def build_engine(
         pool_size=pool_size,
         max_overflow=max_overflow,
         pool_timeout=pool_timeout,
+        **database_connection_options(role=role, apply_role_timeouts=apply_role_timeouts),
     )
+    if apply_role_timeouts:
+        if role == "app":
+            engine.update_execution_options(**{_APP_TIMEOUT_POLICY: True})
+        elif role == "advisory_lock":
+            # Session-level locks outlive transactions. Leave the connection
+            # outside a transaction between probes even if one forgets to commit.
+            engine.update_execution_options(isolation_level="AUTOCOMMIT")
+    return engine
 
 
 def build_session_factory(

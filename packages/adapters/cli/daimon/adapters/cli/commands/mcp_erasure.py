@@ -46,6 +46,8 @@ async def _database() -> AsyncIterator[tuple[Settings, async_sessionmaker[AsyncS
         pool_size=settings.database.pool_size,
         max_overflow=settings.database.max_overflow,
         pool_timeout=settings.database.pool_timeout,
+        role="app",
+        apply_role_timeouts=settings.database.apply_role_timeouts,
     )
     try:
         yield settings, async_sessionmaker(engine, expire_on_commit=False)

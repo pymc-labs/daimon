@@ -23,7 +23,7 @@ from daimon.adapters.cli.runtime import CliRuntime, build_runtime
 from daimon.adapters.cli.tenant import TenantSelector
 from daimon.core.anthropic_guard import anthropic_key_configured
 from daimon.core.channel_backend import record_born_backend
-from daimon.core.config import DatabaseSettings, Settings
+from daimon.core.config import DatabaseSettings, Settings, load_database_role_timeouts
 from daimon.core.db import build_engine
 from daimon.core.defaults.apply import apply_defaults
 from daimon.core.defaults.loader import parse_deployment_default
@@ -420,7 +420,11 @@ def selfhosted_init_command(
 
     async def run() -> _Outcome:
         try:
-            engine = build_engine(database_url)
+            engine = build_engine(
+                database_url,
+                role="app",
+                apply_role_timeouts=load_database_role_timeouts(),
+            )
         except Exception:
             # URL/dialect errors can contain isolated password fragments that
             # credential redactors cannot identify without the original DSN.

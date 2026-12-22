@@ -116,7 +116,7 @@ def _plain(text: str) -> str:
 @pytest.fixture
 def cli_db(db_nullpool_engine, db_clean, monkeypatch):
     sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
-    monkeypatch.setattr(selfhosted, "build_engine", lambda url: db_nullpool_engine)
+    monkeypatch.setattr(selfhosted, "build_engine", lambda url, **kwargs: db_nullpool_engine)
     return sessions
 
 

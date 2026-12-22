@@ -102,6 +102,9 @@ def test_only_network_errors_can_retry_during_database_io(
     ("error", "retryable"),
     [
         (OperationalError(None, None, ServerError("08P01")), False),
+        (OperationalError(None, None, ServerError("55P03")), True),
+        (OperationalError(None, None, ServerError("57014")), True),
+        (OperationalError(None, None, ServerError("25P03")), True),
         (OperationalError(None, None, ServerError("53300")), True),
         (OperationalError(None, None, OSError()), True),
         (PoolTimeoutError(), True),

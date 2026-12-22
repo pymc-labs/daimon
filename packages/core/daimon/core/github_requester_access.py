@@ -10,6 +10,7 @@ from typing import Literal
 
 import httpx
 from cryptography.fernet import MultiFernet
+from daimon.core.db import allow_provider_lock_wait
 from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.stores.github_links import (
     bump_link_generation,
@@ -203,6 +204,7 @@ async def _linked_permissions_once(
         async with sessionmaker.begin() as session:
             # A transaction-scoped advisory lock serializes refreshes across workers.
             # Unlike FOR UPDATE, it never locks the token row during the GitHub call.
+            await allow_provider_lock_wait(session)
             await session.execute(
                 text(
                     "SELECT pg_advisory_xact_lock("

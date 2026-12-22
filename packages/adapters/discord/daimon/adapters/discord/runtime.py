@@ -254,6 +254,8 @@ async def build_runtime(
         pool_size=settings.database.pool_size,
         max_overflow=settings.database.max_overflow,
         pool_timeout=settings.database.pool_timeout,
+        role="app",
+        apply_role_timeouts=settings.database.apply_role_timeouts,
     )
     sessionmaker = build_session_factory(
         engine,
@@ -291,7 +293,13 @@ async def build_runtime(
         # Keep ownership outside the turn pool's preparation/mutation budget.
         # This pool opens one connection; its unused overflow satisfies the
         # shared builder's minimum capacity contract.
-        owner_engine = build_engine(str(settings.database.url), pool_size=1, max_overflow=3)
+        owner_engine = build_engine(
+            str(settings.database.url),
+            pool_size=1,
+            max_overflow=3,
+            role="advisory_lock",
+            apply_role_timeouts=settings.database.apply_role_timeouts,
+        )
         try:
             turn_deps.start_context_providers()
             async with hold_worker_owner(
