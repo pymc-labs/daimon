@@ -2317,6 +2317,7 @@ async def test_read_propagates_failure_and_task_cancellation(
         ("role", "unavailable"),
         ("overwrite", "unavailable"),
         ("category", "unavailable"),
+        ("channel-type", "unavailable"),
         ("preview", "unavailable"),
         ("channel-added", "unavailable"),
         ("parent-gone", "unavailable"),
@@ -2366,6 +2367,8 @@ async def test_live_discord_structure_changes_during_the_member_read(
             general["permission_overwrites"].pop()
         elif change == "category":
             general["parent_id"] = CATEGORY
+        elif change == "channel-type":
+            small["type"] = 0
         elif change == "preview":
             del server.hooks["guild"]
         elif change == "channel-added":
@@ -2387,6 +2390,8 @@ async def test_live_discord_structure_changes_during_the_member_read(
             general.update(name="renamed", topic="new", last_message_id="99")
             thread.update(name="renamed", last_message_id="99", message_count=200)
             server.threads[:] = [thread, thread | {"id": "750000000000000002"}]
+            assert len(small["permission_overwrites"]) > 1
+            small["permission_overwrites"].reverse()
             server.hooks["guild"] = join
 
     if change == "owner":
@@ -2399,6 +2404,8 @@ async def test_live_discord_structure_changes_during_the_member_read(
         )
     elif change == "category":
         general["parent_id"] = None
+    elif change == "channel-type":
+        small["type"] = 5
     elif change == "preview":
         server.hooks["guild"] = preview
     elif change == "channel-added":

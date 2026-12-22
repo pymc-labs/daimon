@@ -203,7 +203,7 @@ class DiscordRestReader:
             now=now,
         )
         if on_parsed is not None:
-            # The optional observer must not affect the read, even by cancelling itself.
+            # An optional observer's failure or cancellation must not affect the read.
             with suppress(Exception, asyncio.CancelledError):
                 on_parsed(
                     ParsedScan(

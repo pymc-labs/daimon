@@ -100,7 +100,7 @@ class _Reader(DiscordRestReader):
             pages = await self._member_pages(guild_id, get)
             after = await structure()
 
-        def observed(structure: tuple[object, ...]) -> LiveGuild:
+        def checked(structure: tuple[object, ...]) -> tuple[GuildSnapshot, ScanFacts]:
             guild, channels, threads = structure
             now = datetime.now(UTC)
             valid = validate_rest_payloads(
@@ -122,29 +122,31 @@ class _Reader(DiscordRestReader):
                 member_pages=pages,
                 now=now,
             )
-            return LiveGuild(snapshot, raw_facts_of(snapshot), valid.scan_facts, bot_id, ready_by)
+            return snapshot, valid.scan_facts
 
         def agreed() -> LiveGuild:
-            first, last = observed(before), observed(after)
-            if not _same_permissions(first, last):
+            snapshot, facts = checked(after)
+            if not _same_permissions(checked(before), (snapshot, facts)):
                 raise ReadFailed("structure_changed")
-            return last
+            return LiveGuild(snapshot, raw_facts_of(snapshot), facts, bot_id, ready_by)
 
         return await asyncio.to_thread(agreed)
 
 
-def _same_permissions(first: LiveGuild, last: LiveGuild) -> bool:
+def _same_permissions(
+    first: tuple[GuildSnapshot, ScanFacts], last: tuple[GuildSnapshot, ScanFacts]
+) -> bool:
     """Whether two structure reads state the same permissions. Names and activity may differ,
     and threads may open or close: the decision reads `last`, which lacks a closed thread."""
 
-    def permissions(live: LiveGuild) -> tuple[object, dict[str, object]]:
+    def permissions(read: tuple[GuildSnapshot, ScanFacts]) -> tuple[object, dict[str, object]]:
+        guild, facts = read
         rooms: dict[str, object] = {}
         threads: dict[str, object] = {}
-        for room in live.snapshot.channels:
+        for room in guild.channels:
             kind = threads if room.type in THREAD_PARENT_TYPES else rooms
             kind[room.id] = (room.type, room.parent_id, frozenset(room.overwrites))
-        guild = live.snapshot
-        return (guild.owner_id, guild.role_permissions, live.scan, rooms), threads
+        return (guild.owner_id, guild.role_permissions, facts, rooms), threads
 
     fixed, threads = permissions(first)
     last_fixed, last_threads = permissions(last)
