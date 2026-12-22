@@ -613,7 +613,7 @@ def _door_request(
         or admission.source_shared
         or admission.relay_scoped
         or admission.routine_sandbox_tools
-        or admission.config.thread_binding_kind is not None
+        or admission.config.thread_binding_kind not in (None, "handoff")
         or admission.config.responder_ma_agent_id != admission.agent.id
         or admission.agent.id.startswith(DAIMON_ID_PREFIXES)
         or not isinstance(cast(object, admission.account_id), uuid.UUID)

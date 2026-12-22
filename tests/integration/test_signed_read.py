@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from aiohttp import web
+from daimon.adapters.mcp import door_relay
 from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.connector_relay import session_credential
 from daimon.adapters.mcp.server import create_mcp_app
@@ -34,11 +35,12 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.mcp_identity import RECEIVER_SESSION_CLAIM, encode_seed, generate_signing_key
 from daimon.core.mux_backend import resource_scope
+from daimon.core.native_admins import AdminCaller
 from daimon.core.ops_catalog import fingerprint_of
 from daimon.core.ops_events import drain_ops_events
 from daimon.core.routine_service import RoutineCaller, RoutineEnv, run_now
 from daimon.core.scheduler import RoutineDispatcher, run_one_tick
-from daimon.core.scope import DeploymentDefault, ResolvedConfig
+from daimon.core.scope import ChannelScopeRef, DeploymentDefault, ResolvedConfig
 from daimon.core.session_seal import SEAL_CLAIM
 from daimon.core.session_snapshot import (
     fingerprint_identity,
@@ -56,21 +58,27 @@ from daimon.core.stores.lead_intake import read_routine_execution
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.ops_events import list_issue_events
 from daimon.core.stores.routines import create_routine, get_routine
+from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_sessions import (
+    clear_active_turn,
     get_live_thread_session,
     get_thread_session_by_id,
+    mark_turn_active,
     record_snapshot,
 )
 from daimon.core.stores.turn_origins import bind_origin_session
+from daimon.core.thread_handoff import switch_thread_on_request
 from daimon.core.tool_safety import ToolSafetyPolicy
-from daimon.core.turn.admission import AdmissionGrant
+from daimon.core.turn.admission import AdmissionGrant, is_direct_mention_admission
+from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn_hold import TurnHold
 from daimon.core.turn_origin import turn_origin
 from daimon.core.workspace_transfer import PreparedReplacement
 from daimon.testing.builders import (
+    admit_chat,
     new_routine_execution,
     set_routine_enabled,
     set_turn_attendance,
@@ -491,7 +499,7 @@ class World:
                 await bind_origin_session(db, origin_id=origin.id, chat_session_id=grant)
             yield
 
-    async def ask(self, prepared, *, refused=False, own_connector=False):
+    async def ask(self, prepared, *, refused=False, own_connector=False, message_id=MESSAGE):
         """Run the mention's turn. The agent calls the read, and the provider pauses on it."""
         admission = prepared.admission
         call = f"sevt_read_{len(self.transport.state.sent_batches)}"
@@ -522,7 +530,7 @@ class World:
         async def same_question():
             return "How many are there?"
 
-        mention = {"direct_mention_message_id": MESSAGE, "mention_check": lambda: True}
+        mention = {"direct_mention_message_id": message_id, "mention_check": lambda: True}
         async with turn_origin(
             self.sessions,
             tenant_id=self.room.tenant_id,
@@ -536,7 +544,7 @@ class World:
             sender_foreign=False,
             shared_channel=False,
             public_thread=True,
-            platform_message_id=MESSAGE,
+            platform_message_id=message_id,
             direct_mention_user_id=ASKER,
             **mention,
         ):
@@ -685,6 +693,130 @@ async def test_a_session_without_the_receiver_is_created_as_before(world, case):
         assert len(world.creates) == 1 and not fallback
         assert not world.credentials and list(world.vaults.names) == ["vlt_0"]
     assert not world.discovered and not world.wire.posts
+
+
+async def test_setup_room_does_not_get_a_receiver_or_read_stamp(world):
+    await world.start(management=True, legacy=False)
+    admission = replace(
+        world.admission,
+        config=world.admission.config.model_copy(update={"thread_binding_kind": "setup"}),
+    )
+    prepared = await world.bind(admission)
+    assert not prepared.snapshot.declared_receivers
+    assert not is_direct_mention_admission(prepared.admission, thread_id=THREAD)
+
+
+@pytest.mark.parametrize("in_flight", [False, True], ids=["idle", "active"])
+async def test_a_switched_thread_reads_as_each_new_responder(world, in_flight):
+    await world.start(management=True, legacy=False, agents=("reader", "research"), dm=True)
+    tenant_id = world.room.tenant_id
+    original = world.admission.agent
+    other = ma_agent(
+        id="agent_research",
+        name="research",
+        tenant_id=tenant_id,
+        tools=original.tools,
+        mcp_servers=original.mcp_servers,
+    )
+    _register(world.transport.state, other)
+    async with world.sessions.begin() as db:
+        tenant = await get_tenant(db, tenant_id)
+        assert tenant is not None
+        await make_tenant_config(
+            db, tenant=tenant, agent_name=original.name, environment_name="default"
+        )
+        await make_ledger_entry(db, tenant=tenant, delta_usd=Decimal("100"))
+        await set_fields(
+            db,
+            tenant_id=tenant_id,
+            scope=ChannelScopeRef(tenant_id=tenant_id, channel_id=SMALL),
+            agent_name=other.name,
+        )
+
+    evidence = []
+    decide = door_relay.decide_read
+
+    async def record_decision(*args, **kwargs):
+        decision = await decide(*args, **kwargs)
+        execution = decision.pin.execution
+        evidence.append((decision.operation.agent, execution.agent_name, execution.ma_session_id))
+        return decision
+
+    world.monkeypatch.setattr(door_relay, "decide_read", record_decision)
+
+    async def mention():
+        return await admit_chat(
+            world.deps,
+            tenant_id,
+            external_user_id=ASKER,
+            channel_id=GENERAL,
+            thread_id=THREAD,
+            now=datetime.now(UTC),
+            role=Role.USER,
+            role_ids=(TEAM,),
+            verified_membership=True,
+            public_thread=True,
+        )
+
+    async def switch(agent):
+        result = await switch_thread_on_request(
+            world.deps.anthropic,
+            world.sessions,
+            tenant_id=tenant_id,
+            platform="discord",
+            parent_channel_id=GENERAL,
+            thread_id=THREAD,
+            ma_agent_id=agent.id,
+            caller=AdminCaller(platform_user_id=ASKER, is_server_admin=True),
+            default=world.deps.deployment_default,
+            channel="#general",
+            now=datetime.now(UTC),
+        )
+        assert result.switched and result.destination_name == agent.name, result.text
+
+    async def ask_as(prepared, agent, message_id=MESSAGE):
+        assert prepared.snapshot.ma_agent_id == agent.id
+        evidence.clear()
+        await world.ask(prepared, message_id=message_id)
+        assert evidence == [(agent.id, agent.name, prepared.ma_session_id)]
+
+    first = await world.bind(await mention())
+
+    async def switch_during_turn():
+        await switch(other)
+        admission = await mention()
+        assert admission.agent.id == other.id
+        with pytest.raises(SessionBusyError) as busy:
+            await world.bind(admission)
+        assert busy.value.pending_reasons == ("agent_identity",)
+        assert len(world.creates) == 1
+
+    if in_flight:
+        world.while_running = switch_during_turn
+        # Discord writes this marker around the runner that World.ask drives directly.
+        async with world.sessions.begin() as db:
+            await mark_turn_active(
+                db, id=first.mapping_id, active_turn_message_id=MESSAGE, now=datetime.now(UTC)
+            )
+        try:
+            await ask_as(first, original)
+        finally:
+            world.while_running = None
+            async with world.sessions.begin() as db:
+                await clear_active_turn(db, id=first.mapping_id)
+    else:
+        await ask_as(first, original)
+        await switch(other)
+    second = await world.bind(await mention())
+    assert second.admission.config.thread_binding_kind == "handoff"
+    assert (await world.stored(second)).predecessor_id == first.mapping_id
+    await ask_as(second, other, str(int(MESSAGE) + 1))
+
+    await switch(original)
+    returned = await world.bind(await mention())
+    assert (await world.stored(returned)).predecessor_id == second.mapping_id
+    await ask_as(returned, original, str(int(MESSAGE) + 2))
+    assert len({first.ma_session_id, second.ma_session_id, returned.ma_session_id}) == 3
 
 
 @pytest.mark.parametrize("replaces", [False, True], ids=["first", "replacement"])
