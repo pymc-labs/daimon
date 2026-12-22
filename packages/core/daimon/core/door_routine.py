@@ -450,6 +450,7 @@ async def _decide_room_routine_read(
                 account_id=str(credential.account_id),
                 authorization_id="room-routine-read",
             ),
+            records=None,
         )
     except ScopeViolation:
         raise ReadRefused("access") from None
