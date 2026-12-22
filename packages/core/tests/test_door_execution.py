@@ -13,9 +13,10 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
-from daimon.core import session_fence_retry
+from daimon.core import door_execution, session_fence_retry
 from daimon.core._models import (
     ErasedPrincipal,
+    LeadIntakeExecution,
     MuxOperation,
     PlatformPrincipal,
     Tenant,
@@ -42,6 +43,7 @@ from daimon.core.stores import (
     turn_origins,
 )
 from daimon.core.stores.domain import ReadStamp, Role
+from daimon.core.stores.routines import create_routine
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.builders import new_thread_session
 from daimon.testing.db import build_test_engine
@@ -59,7 +61,7 @@ from sqlalchemy.pool import StaticPool
 from sqlalchemy.util import await_only
 from structlog.testing import capture_logs
 
-from .conftest import OriginClock, wait_for_origin_lock
+from .conftest import OriginClock, OriginClockFactory, wait_for_origin_lock
 
 INSTANT = datetime(2026, 12, 1, tzinfo=UTC)
 TTL = timedelta(seconds=90)
@@ -301,6 +303,122 @@ def running_execution(origin_clock):
             )
 
     return seed
+
+
+async def test_owner_dm_stamp_pins_one_read(origin_clock: OriginClockFactory) -> None:
+    api = door_execution
+    execution_id, other_execution_id = uuid4(), uuid4()
+    routine_origin_id = uuid4()
+    scope_id, grant = f"dm:{execution_id}", str(uuid4())
+    async with origin_clock(INSTANT) as clock:
+        async with clock.sessions.begin() as db:
+            tenant = await make_tenant(db, platform="discord", workspace_id="1")
+            account = await make_account(db, tenant=tenant)
+            await make_platform_principal(
+                db, platform="discord", external_id="7", tenant=tenant, account=account
+            )
+            routine_ids: list[UUID] = []
+            for identity in (execution_id, other_execution_id):
+                routine = await create_routine(
+                    db,
+                    tenant_id=tenant.id,
+                    created_by_user_id="7",
+                    agent_id="agent-1",
+                    agent_name="agent-a",
+                    cron_expr="0 * * * *",
+                    timezone_="UTC",
+                    trigger_message="Summarize",
+                    destination_kind="dm",
+                )
+                routine_ids.append(routine.id)
+                db.add(
+                    LeadIntakeExecution(
+                        tenant_id=tenant.id,
+                        id=identity,
+                        routine_id=routine.id,
+                        expires_at=datetime.now(UTC) + TTL,
+                    )
+                )
+            routine_id, other_routine_id = routine_ids
+            slot = Slot(
+                thread=ThreadRef(
+                    channel=ChannelRef(
+                        tenant_id=str(tenant.id), platform="discord", channel_id=scope_id
+                    ),
+                    thread_id=scope_id,
+                ),
+                account_id=str(account.id),
+            )
+            lease = await mux_state.acquire_lease(
+                db, slot, holder="worker-1", turn_id="turn-1", clock=clock.read, ttl=TTL
+            )
+            for attended in (True, False):
+                origin = await turn_origins.create_origin(
+                    db,
+                    origin_id=None if attended else routine_origin_id,
+                    tenant_id=tenant.id,
+                    account_id=account.id,
+                    platform="discord",
+                    parent_channel_id=scope_id,
+                    thread_id=scope_id,
+                    responder_ma_agent_id="agent-1",
+                    responder_name="agent-a",
+                    configuration_target_ma_agent_id=None,
+                    configuration_target_name=None,
+                    role=Role.USER,
+                    now=clock.now(),
+                    expires_at=clock.now() + TTL,
+                    sender_foreign=False,
+                    shared_channel=False,
+                    attended=attended,
+                    own_dm_reach=True,
+                    platform_message_id="live-message" if attended else None,
+                )
+                stamp = await turn_origins.bind_origin_session(
+                    db,
+                    origin_id=origin.id,
+                    chat_session_id=grant,
+                    attended=attended,
+                    human_invocation=attended,
+                    lease=lease,
+                    private_owner_id="7",
+                )
+                assert stamp == (None if attended else (grant, lease.holder, lease.fence))
+                if attended:
+                    live_pin = api.PrivateReadPin(
+                        origin.id, grant, lease, (routine_id, execution_id)
+                    )
+                    with pytest.raises(api.ExecutionRefused, match="^changed$"):
+                        await api.read_private_stamp(db, pin=live_pin)
+
+        pin = api.PrivateReadPin(routine_origin_id, grant, lease, (routine_id, execution_id))
+        async with clock.sessions() as db:
+            stamp = await turn_origins.read_stamp_in(
+                db, origin_id=routine_origin_id, grant=grant, lease=lease
+            )
+            assert (await api.read_private_stamp(db, pin=pin)).id == routine_origin_id
+            assert stamp is None
+            for claim in ((other_routine_id, other_execution_id), (other_routine_id, execution_id)):
+                with pytest.raises(api.ExecutionRefused, match="^changed$"):
+                    await api.read_private_stamp(db, pin=replace(pin, routine_execution=claim))
+
+        async with clock.sessions.begin() as db:
+            await mux_state.begin_operation(
+                db,
+                resource_scope(
+                    tenant_id=str(tenant.id),
+                    account_id=str(account.id),
+                    authorization_id="admitted-turn",
+                ),
+                key=f"{lease.turn_id}:cancel:0",
+                request_digest="cancel",
+                operation_id="stop",
+                now=clock.now(),
+                slot=slot,
+            )
+        async with clock.sessions() as db:
+            with pytest.raises(api.ExecutionRefused, match="^cancelled$"):
+                await api.read_private_stamp(db, pin=pin)
 
 
 async def _snapshot(locked):

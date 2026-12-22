@@ -57,6 +57,7 @@ from daimon.core.stores.identity import (
     lock_platform_principal,
     valid_personal_key_owner,
 )
+from daimon.core.stores.lead_intake import execution_is_active
 from daimon.core.stores.mcp_tokens import lock_personal_cli_key
 from daimon.core.stores.mux_erasure import fence_writers
 from daimon.core.stores.thread_sessions import lock_execution_tenant, read_execution_mapping
@@ -126,6 +127,43 @@ class ExecutionPin:
 class ReadPin:
     execution: ExecutionPin
     stamp: ReadStamp
+
+
+@dataclass(frozen=True)
+class PrivateReadPin:
+    origin_id: UUID
+    grant: str
+    lease: Lease
+    routine_execution: tuple[UUID, UUID]
+
+
+async def read_private_stamp(session: AsyncSession, *, pin: PrivateReadPin) -> TurnOriginRow:
+    slot = pin.lease.slot
+    routine_id, execution_id = pin.routine_execution
+    if (
+        slot.account_id is None
+        or slot.thread.channel.platform != "discord"
+        or slot.thread.thread_id != f"dm:{execution_id}"
+    ):
+        raise ExecutionRefused("changed")
+    await _require_not_cancelled(session, pin=pin.lease)
+    tenant_id = UUID(slot.tenant_id)
+    origin = await read_execution_origin(
+        session, tenant_id=tenant_id, account_id=UUID(slot.account_id), grant=pin.grant, lock="none"
+    )
+    active = await mux_state.current_lease(session, slot, lock=False, expected=pin.lease)
+    if (
+        isinstance(origin, str)
+        or isinstance(active, str)
+        or origin.id != pin.origin_id
+        or origin.thread_id != slot.thread.thread_id
+        or origin.attended
+        or origin.human_invocation is not False
+        or (origin.lease_holder, origin.lease_fence) != (active[0].holder, active[0].fence)
+        or not await execution_is_active(session, tenant_id, routine_id, execution_id)
+    ):
+        raise ExecutionRefused("changed")
+    return origin
 
 
 @dataclass(frozen=True)
@@ -482,11 +520,13 @@ async def _confirm_stamp(
         raise ExecutionRefused("changed")
 
 
-async def _require_not_cancelled(session: AsyncSession, *, pin: ExecutionPin) -> None:
+async def _require_not_cancelled(session: AsyncSession, *, pin: ExecutionPin | Lease) -> None:
     with _execution_errors():
         scope = resource_scope(
-            tenant_id=str(pin.tenant_id),
-            account_id=str(pin.account_id),
+            tenant_id=str(pin.tenant_id) if isinstance(pin, ExecutionPin) else pin.slot.tenant_id,
+            account_id=str(
+                pin.account_id if isinstance(pin, ExecutionPin) else pin.slot.account_id
+            ),
             authorization_id="admitted-turn",
         )
         key = f"{pin.turn_id}:cancel:0"
