@@ -631,7 +631,7 @@ def _nested_guild(row: Mapping[str, object], guild_id: str) -> None:
 def _unknown_flags(channel: Mapping[str, object]) -> bool:
     """Whether a channel has a flag Daimon doesn't know. A masked one is refused later."""
     flags = channel.get("flags")
-    if type(flags) is not int or flags < 0 or flags & (1 << 17):
+    if type(flags) is not int or flags & (1 << 17):
         return False
     return flags & ~COSMETIC_CHANNEL_FLAGS != 0
 
