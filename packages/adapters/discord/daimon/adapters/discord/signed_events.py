@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
@@ -136,6 +136,7 @@ class SignedObservationHandle:
         self.gateway_at = 0.0
         self.socket_epoch = 0
         self.sink = DiscardSignedSink() if sink is None else sink
+        self._admission_scans: dict[asyncio.Event, int] = {}
         self.ready: dict[UUID, ReadyAllocation] = {}
         self.writers: dict[UUID, WriterState] = {}
         self.gateway_state: GatewayState | None = None
@@ -152,11 +153,38 @@ class SignedObservationHandle:
         self, kind: str, guild_id: int | None, tenant_id: UUID | None, payload: object
     ) -> None:
         self.issued += 1
+        if kind in {"ownership_probe_failed", "ownership_discarding", "stop"}:
+            for crossed in self._admission_scans:
+                crossed.set()
         if not self.sink.offer(SignedNotice(self.issued, kind, guild_id, tenant_id, payload)):
             self.lost_through = self.issued
 
+    @contextmanager
+    def watch_admission(self, guild_id: int) -> Iterator[asyncio.Event]:
+        """Observe changes only while the caller collects one REST scan."""
+        crossed = asyncio.Event()
+        self._admission_scans[crossed] = guild_id
+        try:
+            yield crossed
+        finally:
+            del self._admission_scans[crossed]
+
     def frame(self, data: str) -> None:
         self._offer("frame", None, None, data)
+        if not self._admission_scans:
+            return
+        try:
+            effects = classify_frame(data, {})
+        except Exception:
+            for crossed in self._admission_scans:
+                crossed.set()
+            return
+        for effect in effects:
+            if effect.decision == "no":
+                continue
+            for crossed, guild_id in self._admission_scans.items():
+                if effect.guild_id is None or effect.guild_id == guild_id:
+                    crossed.set()
 
     def ownership_probe_failed(self) -> None:
         self._offer("ownership_probe_failed", None, None, None)

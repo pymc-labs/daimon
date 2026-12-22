@@ -479,6 +479,8 @@ async def decide_read(
     identified = (prior.pin, prior.execution()) if prior is not None else None
     expected_viewers = frozenset(prior.released[1].viewer_ids) if prior is not None else None
     operation = None
+    live: LiveGuild | None = None
+    provider_records: tuple[BetaManagedAgentsAgent, BetaManagedAgentsSession] | None = None
     async with _readiness(ready_by):
         while True:
             _check_deadline(loop.time(), ready_by, ready_by)
@@ -533,12 +535,13 @@ async def decide_read(
                 raise ReadRefused("access")
             _require_installation(settings, original_facts, original)
 
-            saved, session = await _fetch_provider_records(
-                client, pin, declaration, registration, tool_name, original
-            )
+            if provider_records is None or prior is not None:
+                provider_records = await _fetch_provider_records(
+                    client, pin, declaration, registration, tool_name, original
+                )
+            saved, session = provider_records
 
-            live = None
-            if prior is None:
+            if prior is None and live is None:
                 workspaces = declaration.workspaces
                 if workspaces is None or len(workspaces) != 1:
                     raise ReadRefused("access")

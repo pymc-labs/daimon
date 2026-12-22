@@ -498,6 +498,8 @@ async def evidence_publication_in(
 ) -> EvidencePublication | EvidenceRefused:
     live = base.live
     if live is not None:
+        if not base.policy.internal_role_ids:
+            return EvidenceRefused("unavailable")
         checked_at = base.snapshot.checked_at
         if live.raw.guild_id != base.guild_id:
             return EvidenceRefused("invalid")

@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
-from functools import cache
-from importlib.metadata import PackageNotFoundError, distribution
-from typing import Literal, cast
+from typing import Literal
 from uuid import UUID
 
 from daimon.core.access_policy import TenantAccessPolicy
@@ -36,11 +36,19 @@ type DiscordReader = Callable[
 ]
 
 
-@cache
-def _reader() -> DiscordReader:
-    package = distribution("daimon-adapter-discord")
-    (entry,) = package.entry_points.select(group="daimon.admission", name="discord")
-    return cast(DiscordReader, entry.load())
+_current_reader: ContextVar[DiscordReader | None] = ContextVar(
+    "discord_admission_reader", default=None
+)
+
+
+@contextmanager
+def using_discord_reader(reader: DiscordReader) -> Iterator[None]:
+    """Supply the application's reader for this request and its child tasks."""
+    token = _current_reader.set(reader)
+    try:
+        yield
+    finally:
+        _current_reader.reset(token)
 
 
 async def read_discord(
@@ -60,9 +68,8 @@ async def read_discord(
         return "unavailable"
     if asyncio.get_running_loop().time() >= ready_by:
         return "unavailable"
-    try:
-        reader = _reader()
-    except (PackageNotFoundError, ImportError, AttributeError, ValueError):
+    reader = _current_reader.get()
+    if reader is None:
         return "unavailable"
     result = await reader(discord.bot_token, guild_id, ready_by)
     if isinstance(result, str):
