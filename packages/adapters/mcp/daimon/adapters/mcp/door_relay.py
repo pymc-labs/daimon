@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from traceback import walk_tb
-from typing import Literal, assert_never, cast
+from typing import Final, Literal, assert_never, cast
 from uuid import UUID
 
 import structlog
@@ -46,6 +46,7 @@ from daimon.core.door_execution import Sessions
 from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
 from daimon.core.door_routine import PrivateReadDecision
 from daimon.core.door_selection import (
+    PRIVATE_DRAFT,
     agent_arrays,
     door_declaration,
     listed_reads,
@@ -84,6 +85,10 @@ __all__ = ["SessionRequest", "build_door_handler", "receiver_tool_error", "serve
 log = structlog.get_logger(__name__)
 
 _CONTRADICTORY_DATA = (ValidationError, UnflushedReadState, MultipleResultsFound)
+_DRAFT_UNCERTAIN = "Gmail may have saved this draft. Check your Drafts folder before asking again."
+#: JSON-RPC: invalid request, method not found, invalid params.
+_REFUSED_BEFORE_RUNNING: Final = frozenset({-32600, -32601, -32602})
+_DRAFT_STOPPED = "This run was stopped before saving your draft."
 _CALL_FAILED = "I couldn’t use this data server. Please try again."
 # Only these resolver operations perform local database I/O.
 _LOCAL_AGENT_READS = (
@@ -411,6 +416,7 @@ def build_door_handler(
                     sessions,
                     declaration=declaration,
                     credential=credential,
+                    registration=request.registration,
                     policy=settings.tool_safety,
                 )
                 if reads:
@@ -429,6 +435,7 @@ def build_door_handler(
                         now,
                         None,
                         sign_by=min(deadline, monotonic() + lifetime),
+                        listed_names=reads,
                     )
                     answer = public_door_answer(admitted, reply)
                     if answer is None or "result" not in answer:
@@ -450,6 +457,11 @@ def build_door_handler(
             return await list_for_session(request, request_deadline)
         timeout = asyncio.timeout_at(request_deadline)
         server = None
+        draft_exchange_started = False
+
+        def mark_write_exchange() -> None:
+            nonlocal draft_exchange_started
+            draft_exchange_started = True
 
         def refuse(status: int, reason: str) -> Response:
             if isinstance(request, SessionRequest) and request.body["method"] == "tools/call":
@@ -457,7 +469,10 @@ def build_door_handler(
                     200,
                     reason,
                     server,
-                    response=receiver_tool_error(request.body["id"], _CALL_FAILED),
+                    response=receiver_tool_error(
+                        request.body["id"],
+                        _DRAFT_UNCERTAIN if draft_exchange_started else _CALL_FAILED,
+                    ),
                 )
             return _refuse(status, reason, server)
 
@@ -480,9 +495,11 @@ def build_door_handler(
                 if by_session and request.body["method"] == "tools/call":
                     params = request.body.get("params")
                     tool = params.get("name") if isinstance(params, dict) else None
-                    if isinstance(tool, str) and dict(declaration.door.tools).get(tool) in (
-                        "write",
-                        "needs_a_person",
+                    # A Gmail draft needs no card: the read path decides it for a private chat.
+                    if (
+                        isinstance(tool, str)
+                        and tool != PRIVATE_DRAFT
+                        and dict(declaration.door.tools).get(tool) in ("write", "needs_a_person")
                     ):
                         # The write transport owns the request deadline and classifies
                         # timeouts after the first send as an unknown outcome.
@@ -557,7 +574,11 @@ def build_door_handler(
                             admitted,
                             server,
                             by_session=by_session,
-                            detail=refusal.message,
+                            detail=(
+                                _DRAFT_STOPPED
+                                if tool_name == PRIVATE_DRAFT and refusal.reason == "cancelled"
+                                else refusal.message
+                            ),
                         )
                     document = dispatch.document
                     if not _matches_dispatch(admitted, dispatch):
@@ -595,6 +616,9 @@ def build_door_handler(
                 sign_by = min(request_deadline, authority_deadline)
                 if expiry := _expiry_reason(monotonic(), request_deadline, authority_deadline):
                     return refuse(503, expiry)
+                signed_arguments = (
+                    dispatch.signed_arguments if isinstance(dispatch, PrivateReadDecision) else None
+                )
                 buffered = await buffer_door_reply(
                     admitted,
                     declaration,
@@ -603,6 +627,8 @@ def build_door_handler(
                     utc_now(),
                     document,
                     sign_by=sign_by,
+                    signed_arguments=signed_arguments,
+                    on_write_exchange=mark_write_exchange,
                 )
                 try:
                     if buffered.status not in (200, 202, 204):
@@ -630,10 +656,22 @@ def build_door_handler(
                         answer = public_door_answer(admitted, buffered)
                     except (ValueError, RecursionError):
                         return refuse(502, "invalid_response")
-                    if by_session and answer is not None and "error" in answer:
-                        return refuse(502, "exchange_failed")
                     try:
-                        if answer is None:
+                        if by_session and answer is not None and "error" in answer:
+                            error = answer["error"]
+                            code = error.get("code") if isinstance(error, dict) else None
+                            message = error.get("message") if isinstance(error, dict) else None
+                            # Only a request refused before it ran is a definite answer. After
+                            # any other error the draft may exist.
+                            if (
+                                not draft_exchange_started
+                                or code not in _REFUSED_BEFORE_RUNNING
+                                or not isinstance(message, str)
+                                or not message.strip()
+                            ):
+                                return refuse(502, "exchange_failed")
+                            response = receiver_tool_error(admitted.body["id"], message)
+                        elif answer is None:
                             response = Response(status_code=buffered.status)
                         else:
                             response = JSONResponse(answer, status_code=buffered.status)
@@ -669,7 +707,11 @@ def build_door_handler(
                     if expiry := _expiry_reason(monotonic(), request_deadline, authority_deadline):
                         return refuse(503, expiry)
                 if call_id_digest is not None:
-                    log.info("door.read_released", server=server, call_id_digest=call_id_digest)
+                    log.info(
+                        "door.write_released" if draft_exchange_started else "door.read_released",
+                        server=server,
+                        call_id_digest=call_id_digest,
+                    )
                 return response
         except TimeoutError:
             if not timeout.expired():

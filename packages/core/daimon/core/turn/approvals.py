@@ -451,9 +451,15 @@ def installed_read_pause(
     servers: Sequence[BetaManagedAgentsMCPServerURLDefinition],
     tools: Sequence[MaTool],
     policy: ToolSafetyPolicy,
+    private_draft: bool = False,
 ) -> ToolConfirmationResult:
-    """Filter the provider pause for a bound receiver. The relay authorizes the read."""
-    from daimon.core.door_selection import installed_door_choice, operator_permits_door_read
+    """Filter the provider pause for a bound receiver. The relay authorizes the call."""
+    from daimon.core.door_selection import (
+        PRIVATE_DRAFT,
+        installed_door_choice,
+        operator_permits_door_read,
+        private_draft_permitted,
+    )
 
     if (
         declaration is None
@@ -467,12 +473,18 @@ def installed_read_pause(
     choice = installed_door_choice(
         registration, declaration, servers=servers, tools=tools, tool_name=call.tool_name
     )
-    if (
-        choice is None
-        or call.tool_name not in choice.reads
-        or not operator_permits_door_read(
-            policy, server=slot.name, tool=call.tool_name, arguments=call.input
-        )
+    if choice is None:
+        return _DOOR_ACCESS
+    if call.tool_name == PRIVATE_DRAFT:
+        if (
+            private_draft
+            and PRIVATE_DRAFT in choice.writes
+            and private_draft_permitted(policy, server=slot.name)
+        ):
+            return ToolConfirmationResult(allow=True)
+        return _DOOR_ACCESS
+    if call.tool_name not in choice.reads or not operator_permits_door_read(
+        policy, server=slot.name, tool=call.tool_name, arguments=call.input
     ):
         return _DOOR_ACCESS
     return ToolConfirmationResult(allow=True)

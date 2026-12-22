@@ -7501,6 +7501,12 @@ async def test_turn_uses_executing_door(
         "changed",
         "stop",
         "outside-own-chat",
+        "draft",
+        "draft-routine",
+        "draft-operator-denied",
+        "draft-operator-ask",
+        "draft-space-ask",
+        "draft-space-deny",
     ],
 )
 async def test_private_receiver_provider_pause(
@@ -7509,22 +7515,25 @@ async def test_private_receiver_provider_pause(
     case: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from daimon.core._models import Space
     from daimon.core.authz import Surface
     from daimon.core.door_registration import eligible_door_registrations
     from daimon.core.door_selection import declared_door_choice, door_declaration, door_pair
     from daimon.core.mcp_identity import DmRoutineRelay
     from daimon.core.session_snapshot import DeclaredReceiver, snapshot_from_created_session
-    from daimon.core.stores.domain import SessionPlace
+    from daimon.core.stores.domain import Role, SessionPlace
+    from daimon.core.stores.spaces import named_space_id, workspace_space_id
     from daimon.core.stores.thread_sessions import create_thread_session
     from daimon.core.tool_safety import ToolSafetyPolicy
     from daimon.core.turn.posture import ToolConfirmationResult
+    from daimon.core.turn_origin import turn_origin
     from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
 
     from .. import test_place_decision as places
     from .conftest import make_mcp_tool_use, make_requires_action
 
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
-    routine = case == "routine"
+    routine = case in ("routine", "draft-routine")
     author = places.ASKER
     thread = f"dm:{author}"
     session_id = "sess_private"
@@ -7534,8 +7543,30 @@ async def test_private_receiver_provider_pause(
         await make_platform_principal(
             db, tenant=tenant, account=account, platform="discord", external_id=author
         )
-        settings = places._receiver_settings(writes=("revise",))
+        await places._switch(db, tenant.id, "on")
+        settings = places._receiver_settings(writes=("revise", "google_mail_draft"))
         (registration,) = eligible_door_registrations(settings)
+        if case in ("draft", "draft-space-ask", "draft-space-deny"):
+            db.add(
+                Space(
+                    id=workspace_space_id(tenant.id),
+                    tenant_id=tenant.id,
+                    kind="workspace",
+                    label="workspace",
+                )
+            )
+            await places._name_spaces(db, tenant.id)
+            await places._facts(db, tenant.id, at=datetime.now(UTC))
+        if case.startswith("draft-space"):
+            db.add(
+                places._rule(
+                    tenant.id,
+                    named_space_id(tenant.id, "north"),
+                    "reports/google_mail_draft",
+                    case.rsplit("-", 1)[-1],
+                    url=registration.local_url,
+                )
+            )
         registration = registration.for_session(str(settings.mcp.public_url))
         declaration = door_declaration(settings, registration)
         assert declaration is not None
@@ -7546,7 +7577,9 @@ async def test_private_receiver_provider_pause(
             channel_scoped=False,
         )
         tool = {"write": "revise", "unlisted": "totals"}.get(case, "summary")
-        selected = frozenset({"summary", "revise"} if case == "write" else {"summary"})
+        if case.startswith("draft"):
+            tool = "google_mail_draft"
+        selected = frozenset({"summary", tool}) if case != "unlisted" else frozenset({"summary"})
         server, toolset = door_pair(
             declared_door_choice(registration, declaration).subset(selected)
         )
@@ -7674,7 +7707,8 @@ async def test_private_receiver_provider_pause(
             settings=settings,
             public_url=str(settings.mcp.public_url),
             tool_safety=ToolSafetyPolicy(
-                denied=("reports/summary",) if case == "operator-denied" else ()
+                denied=(f"reports/{tool}",) if case.endswith("operator-denied") else (),
+                effects={f"reports/{tool}": "write"} if case == "draft-operator-ask" else {},
             ),
         )
         prepared = dataclasses.replace(
@@ -7689,16 +7723,33 @@ async def test_private_receiver_provider_pause(
             ),
             snapshot=snapshot,
         )
-        result = await run_prepared(
-            deps,
-            prepared,
+        async with turn_origin(
+            sessions,
             tenant_id=tenant.id,
+            account_id=account.id,
+            platform="discord",
+            parent_channel_id=thread,
             thread_id=thread,
-            external_user_id=author,
+            responder_ma_agent_id=agent.id,
+            responder_name=agent.name,
+            role=Role.USER,
+            sender_foreign=False,
+            shared_channel=False,
+            platform_channel_id=thread,
+            platform_message_id=None if routine else "740000000000000001",
+            own_dm_reach=True,
             attended=not routine,
-            origin="routine" if routine else "chat",
-            cancel=cancel,
-        )
+        ):
+            result = await run_prepared(
+                deps,
+                prepared,
+                tenant_id=tenant.id,
+                thread_id=thread,
+                external_user_id=author,
+                attended=not routine,
+                origin="routine" if routine else "chat",
+                cancel=cancel,
+            )
 
     decisions = [
         (event["tool_use_id"], event["result"], event.get("deny_message"))
@@ -7712,7 +7763,7 @@ async def test_private_receiver_provider_pause(
         assert cancel.is_set()
         assert [(item.allow, item.deny_message) for item in observed] == [(False, refusal)]
         assert all(verdict == "deny" for _, verdict, _ in decisions)
-    elif case in ("routine", "chat"):
+    elif case in ("routine", "chat", "draft"):
         assert decisions == [("tu_read", "allow", None)]
     else:
         assert decisions == [("tu_read", "deny", refusal)]

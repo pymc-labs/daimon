@@ -1,0 +1,1 @@
+- **Gmail drafts in private Discord chats.** Ask Daimon to save an unsent draft in your company Gmail. Open Drafts in Gmail to review and send it.

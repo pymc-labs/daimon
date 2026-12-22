@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from uuid import UUID
 
 import structlog
@@ -21,7 +21,7 @@ from daimon.core.discord_admission import DiscordAdmission, LiveGuild
 from daimon.core.door_document import document_person, member_space
 from daimon.core.mcp_auth import SessionCredential
 from daimon.core.personal_access import private_history
-from daimon.core.place_decision import calculate_place_in, room_maps
+from daimon.core.place_decision import PlaceCalculation, calculate_place_in, room_maps
 from daimon.core.signed_contents import is_canonical_id
 from daimon.core.signed_evidence import (
     EvidenceRefused,
@@ -34,7 +34,17 @@ from daimon.core.stores.access_policy import AccessPolicyUnreadable
 from daimon.core.stores.external_ids import PersonalEmailUnreadable
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.stores.spaces import named_space_id
-from daimon_door import Document, History, LiveCaller, Person, Placed, Read, Space, UnattendedCaller
+from daimon_door import (
+    Document,
+    GateOff,
+    History,
+    LiveCaller,
+    Person,
+    Placed,
+    Read,
+    Space,
+    UnattendedCaller,
+)
 from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -54,6 +64,7 @@ class PrivateReadScope:
     history: History
     live: LiveGuild
     asker_platform_admin: bool = False
+    calculation: PlaceCalculation | None = field(default=None, repr=False)
 
 
 async def live_private_turn_evidence(
@@ -88,6 +99,7 @@ async def private_read_scope(
     guild_id: str,
     server: str,
     ready_by: float,
+    check_draft_rules: bool = False,
 ) -> PrivateReadScope | CallerRefused:
     """Resolve the member Spaces and history of a classified private caller."""
     place = proof.call_place
@@ -185,6 +197,7 @@ async def private_read_scope(
         history[0],
         live,
         asker_platform_admin=asker_platform_admin,
+        calculation=calculation if check_draft_rules else None,
     )
 
 
@@ -200,7 +213,10 @@ async def private_document_person(
         return Person(str(account_id))
 
 
-def private_read_document(scope: PrivateReadScope) -> Document:
+_READ = Read()
+
+
+def private_read_document(scope: PrivateReadScope, operation: Read | GateOff = _READ) -> Document:
     """Describe a private caller's read to the attached data server."""
     caller = (
         UnattendedCaller("routine", scope.person)
@@ -210,7 +226,7 @@ def private_read_document(scope: PrivateReadScope) -> Document:
     return Document(
         scope.server,
         caller,
-        Read(),
+        operation,
         Placed(
             "private",
             None,
@@ -219,7 +235,7 @@ def private_read_document(scope: PrivateReadScope) -> Document:
             scope.spaces,
             scope.history,
             all_readers_internal=False,
-            private_coverage="checked",
+            private_coverage="checked" if isinstance(operation, Read) else None,
         ),
     )
 

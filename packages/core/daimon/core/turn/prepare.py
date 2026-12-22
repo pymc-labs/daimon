@@ -378,7 +378,7 @@ class FreshSession:
 
 
 type ReceiverOffer = Callable[
-    [Admission, SessionSnapshot | None], Awaitable[tuple[tuple[str, str, str], ...]]
+    [Admission, SessionSnapshot | None, str | None], Awaitable[tuple[tuple[str, str, str], ...]]
 ]
 
 
@@ -1366,7 +1366,7 @@ async def create_fresh_session(
     records about where that work came from. A first session for a thread
     passes none of them.
     """
-    offered = await receiver_offer(admission, None) if receiver_offer is not None else ()
+    offered = await receiver_offer(admission, None, None) if receiver_offer is not None else ()
     grant = admission.grant
     forwarded = (
         door_candidates
@@ -2099,29 +2099,57 @@ async def bind_session_impl(
         )
 
         async def receiver_offer(
-            admission: Admission, recorded: SessionSnapshot | None
+            admission: Admission, recorded: SessionSnapshot | None, session_id: str | None
         ) -> tuple[tuple[str, str, str], ...]:
-            from daimon.core.door_comparison import recorded_door_registration
-            from daimon.core.door_selection import placed_doors
+            from daimon.core.door_comparison import (
+                installed_write_present,
+                recorded_door_registration,
+            )
+            from daimon.core.door_selection import PRIVATE_DRAFT, door_declaration, placed_doors
+            from daimon.core.session_ports_compat import retrieve_session_record, session_scope
+            from daimon_door import digest
 
+            receiver_settings = settings
             if (
-                settings is None
+                receiver_settings is None
                 or admission.account_id != session_account_id
                 or admission.origin_thread_id != thread_id
             ):
                 return ()
             own_servers = {server.name for server in admission.agent.mcp_servers}
             servers_hash = hash_mcp_servers(admission.agent.mcp_servers)
-            remaining = tuple(item for item in candidates if item.name not in own_servers)
-            if recorded is not None:
-                remaining = tuple(
-                    item
-                    for item in remaining
-                    if (item.name, item.digest, servers_hash) not in recorded.receiver_offered
-                    and recorded_door_registration(settings, recorded, item) is None
-                )
+            # A matching registration could already have been offered with reads alone.
+            draft_hash = digest(f"{servers_hash}\n{PRIVATE_DRAFT}")
+            history = recorded.receiver_offered if recorded is not None else ()
+            installed = {
+                item.name: recorded_door_registration(receiver_settings, recorded, item)
+                for item in candidates
+                if recorded is not None
+            }
+
+            def untried(item: DoorRegistration) -> bool:
+                ordinary_offer = (item.name, item.digest, servers_hash)
+                draft_offer = (item.name, item.digest, draft_hash)
+                if installed.get(item.name) is not None:
+                    declaration = door_declaration(receiver_settings, item)
+                    return (
+                        session_id is not None
+                        and private_receiver_listing(admission, thread_id)
+                        and admission.dm_routine_relay is None
+                        and declaration is not None
+                        and dict(declaration.door.tools).get(PRIVATE_DRAFT) == "write"
+                        and draft_offer not in history
+                    )
+                return ordinary_offer not in history and draft_offer not in history
+
             request = _door_request(
-                deps, admission, tenant_id=tenant_id, platform=platform, candidates=remaining
+                deps,
+                admission,
+                tenant_id=tenant_id,
+                platform=platform,
+                candidates=tuple(
+                    item for item in candidates if item.name not in own_servers and untried(item)
+                ),
             )
             if request is None:
                 return ()
@@ -2132,10 +2160,36 @@ async def bind_session_impl(
                 policy=deps.tool_safety,
                 clock=now,
             )
-            return tuple(
-                (choice.registration.name, choice.registration.digest, servers_hash)
-                for choice in choices
-            )
+            offers: list[tuple[str, str, str]] = []
+            native = None
+            for choice in choices:
+                item = choice.registration
+                bound = installed.get(item.name)
+                draft = PRIVATE_DRAFT in choice.writes
+                if bound is not None:
+                    if not draft:
+                        continue
+                    assert session_id is not None
+                    declaration = door_declaration(receiver_settings, item)
+                    assert declaration is not None
+                    if native is None:
+                        try:
+                            native = await retrieve_session_record(
+                                deps.anthropic.with_options(max_retries=0),
+                                session_id,
+                                scope=session_scope(
+                                    tenant_id=tenant_id,
+                                    account_id=session_account_id,
+                                    call_site="receiver_offer",
+                                ),
+                            )
+                        except (anthropic_pkg.AnthropicError, TimeoutError):
+                            # Missing inspection evidence cannot justify replacing a working chat.
+                            return ()
+                    if installed_write_present(native, declaration, bound, PRIVATE_DRAFT):
+                        continue
+                offers.append((item.name, item.digest, draft_hash if draft else servers_hash))
+            return tuple(offers)
 
         # `SessionOps` is built here rather than at import time so that
         # `create_session` and the store helpers resolve from this module's

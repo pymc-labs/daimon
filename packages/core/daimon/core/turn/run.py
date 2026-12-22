@@ -2207,6 +2207,7 @@ async def run_prepared_turn_impl(
 
         origin_id = current_origin_id.get()
         pause_pin: tuple[ExecutionPin, ReadStamp] | None = None
+        private_pause_stamped = False
 
         async def effective_session() -> BetaManagedAgentsSession:
             from daimon.core.session_ports_compat import retrieve_session_record
@@ -2247,8 +2248,13 @@ async def run_prepared_turn_impl(
             if admission.private_dm_id is not None or (
                 admission.grant is not None and admission.grant.is_dm
             ):
+                from daimon.core.call_place import CallPlace
                 from daimon.core.door_registration import eligible_door_registrations
-                from daimon.core.door_selection import door_declaration
+                from daimon.core.door_selection import (
+                    PRIVATE_DRAFT,
+                    door_declaration,
+                    private_draft_place_permits,
+                )
 
                 settings = deps.settings
                 if (
@@ -2269,6 +2275,30 @@ async def run_prepared_turn_impl(
                 )
                 if registration is None:
                     return denied
+                draft_allowed = False
+                if call.tool_name == PRIVATE_DRAFT:
+                    owner = READ_BINDING_OWNER.get()
+                    if (
+                        not private_pause_stamped
+                        or owner is None
+                        or owner is not current_execution_flags.get()
+                        or current_execution_origin_id.get() != origin_id
+                    ):
+                        return denied
+                    caller = CallPlace(
+                        tenant_id,
+                        "turn",
+                        "discord",
+                        "dm",
+                        admission.account_id,
+                        external_user_id,
+                        None,
+                        thread_id,
+                        attended=True,
+                    )
+                    draft_allowed = await private_draft_place_permits(
+                        deps.sessionmaker, caller, registration, agent_id=admission.agent.id
+                    )
                 if snapshot.declared_receivers and settings.mcp.public_url is not None:
                     registration = registration.for_session(str(settings.mcp.public_url))
                 try:
@@ -2286,6 +2316,7 @@ async def run_prepared_turn_impl(
                     servers=live.agent.mcp_servers,
                     tools=live.agent.tools,
                     policy=deps.tool_safety,
+                    private_draft=draft_allowed,
                 )
             owner = READ_BINDING_OWNER.get()
             active = (
@@ -2319,7 +2350,7 @@ async def run_prepared_turn_impl(
 
         @contextlib.asynccontextmanager
         async def origin_grant(lease: Lease | None = None) -> AsyncIterator[None]:
-            nonlocal pause_pin
+            nonlocal pause_pin, private_pause_stamped
             flags = ExecutionFlags(
                 hold=admission.hold,
                 slack_turn_context_id=admission.slack_turn_context_id,
@@ -2497,6 +2528,7 @@ async def run_prepared_turn_impl(
                         yield
                         return
 
+                    private_pause_stamped = private_user_id is not None and human
                     token = READ_BINDING_OWNER.set(flags)
                     try:
                         if attempt_cancel.is_set() or cancel.is_set():
@@ -2563,6 +2595,7 @@ async def run_prepared_turn_impl(
                             watcher.cancel()
                 finally:
                     pause_pin = None
+                    private_pause_stamped = False
                     if not cleanup_started:
                         await complete(
                             unbind() if stamped_binding is None else finish_stamped_binding()
