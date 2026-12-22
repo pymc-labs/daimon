@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import timedelta
+from math import isfinite
 from uuid import UUID
 
 import structlog
@@ -46,6 +47,7 @@ from daimon.core.door_write_face import (
     Requester,
     ThreadApproval,
     render_stored_approval,
+    render_write_face,
 )
 from daimon.core.mcp_auth import SessionCredential, confirm_door_token_in, session_door_facts
 from daimon.core.place_decision import Operation
@@ -123,7 +125,7 @@ def _session_write_execution(
         or origin.helper_of is not None
         or origin.own_dm_reach
         or credential.hold is not None
-        or credential.session_kind == "private"
+        or credential.session_kind != "room"
         or (credential.tenant_id, credential.account_id, credential.agent_id, credential.grant)
         != (p.tenant_id, p.account_id, p.agent_id, p.grant)
     ):
@@ -212,6 +214,26 @@ def _subject(
     )
 
 
+def _showable_facts(
+    name: KnownName,
+    *,
+    author_id: str,
+    server: DoorServer,
+    tool: str,
+    arguments: ExactArguments,
+    expires_at: int,
+) -> Facts | None:
+    for label in (name.display_name, name.handle):
+        if label:
+            facts = Facts(Requester(author_id, label), "pending", expires_at)
+            face = render_write_face(
+                server=server, tool=tool, arguments=arguments.ordered, facts=facts
+            )
+            if not isinstance(face, Refusal):
+                return facts
+    return None
+
+
 async def issue_approval(
     sessions: Sessions,
     *,
@@ -224,18 +246,25 @@ async def issue_approval(
     origin_id: UUID,
     registration: DoorRegistration,
     call: ToolCall,
-    turn_deadline: datetime,
+    turn_ends_at: float,
+    requester: KnownName | None = None,
 ) -> IssuedApproval | Refusal:
     """Return a first card only after the pending row's commit is acknowledged.
 
     Pass the base receiver registration, as for a signed read. The proof
     records the shared relay address from the session's installed binding.
+    Pass the turn's end on the event loop clock and the asker's current name.
     """
+    loop = asyncio.get_running_loop()
+    if not isfinite(turn_ends_at):
+        return _refuse("invalid")
+    now = loop.time()
+    if turn_ends_at <= now:
+        return _refuse("expired")
+    deadline = min(now + FACTS_WAIT_S, turn_ends_at)
     try:
-        async with asyncio.timeout(FACTS_WAIT_S) as readiness:
-            deadline = readiness.when()
-            assert deadline is not None
-            return await _issue(
+        async with asyncio.timeout_at(deadline):
+            result = await _issue(
                 sessions,
                 settings=settings,
                 discord=discord,
@@ -246,13 +275,17 @@ async def issue_approval(
                 origin_id=origin_id,
                 registration=registration,
                 call=call,
-                turn_deadline=turn_deadline,
+                turn_ends_at=turn_ends_at,
+                requester=requester,
                 deadline=deadline,
             )
+            if isinstance(result, IssuedApproval) and turn_ends_at <= loop.time():
+                raise ExecutionRefused("expired")
+            return result
     except (ExecutionRefused, ReadRefused, AdmissionDenied, _RoomRefused) as refused:
-        return _refuse(refused.reason)
+        return _refuse("expired" if turn_ends_at <= loop.time() else refused.reason)
     except TimeoutError:
-        return _refuse("unavailable")
+        return _refuse("expired" if turn_ends_at <= loop.time() else "unavailable")
     except (UnflushedReadState, MultipleResultsFound, ValueError):
         return _refuse("invalid")
     except Exception as error:
@@ -273,7 +306,8 @@ async def _issue(
     origin_id: UUID,
     registration: DoorRegistration,
     call: ToolCall,
-    turn_deadline: datetime,
+    turn_ends_at: float,
+    requester: KnownName | None,
     deadline: float,
 ) -> IssuedApproval | Refusal:
     tool = call.tool_name
@@ -291,8 +325,7 @@ async def _issue(
         return _refuse("policy_denied")
     guild_id = workspace.removeprefix("discord:")
     arguments = prepare_arguments(registration.name, tool, call.input)
-    if turn_deadline.utcoffset() != timedelta(0):
-        return _refuse("invalid")
+    loop = asyncio.get_running_loop()
 
     async with read_only_snapshot(sessions) as db:
         pin, original = await identify_read(db, facts=credential)
@@ -316,17 +349,45 @@ async def _issue(
             session_key=p.mapping_id,
             seal_ids=frozenset(seals),
         )
-        if facts is None or not unheld_installation(facts.authority, original.origin, snapshot):
+        if (
+            facts is None
+            or not same_installation(original.mapping, original.mapping)
+            or not unheld_installation(facts.authority, original.origin, snapshot)
+        ):
             raise ExecutionRefused("changed")
-        names = await get_user_names(
-            db, tenant_id=p.tenant_id, platform="discord", user_ids=(pin.stamp.author_id,)
+
+        author_id = pin.stamp.author_id
+        expires_at = int(execution.recovery_deadline.timestamp())
+        display = _showable_facts(
+            requester or KnownName(),
+            author_id=author_id,
+            server=server,
+            tool=tool,
+            arguments=arguments,
+            expires_at=expires_at,
         )
+        if display is None:
+            names = await get_user_names(
+                db, tenant_id=p.tenant_id, platform="discord", user_ids=(author_id,)
+            )
+            display = _showable_facts(
+                names.get(author_id, KnownName()),
+                author_id=author_id,
+                server=server,
+                tool=tool,
+                arguments=arguments,
+                expires_at=expires_at,
+            )
+    if display is None:
+        return _refuse("card_unshowable")
 
     subject = _subject(pin, execution, installed, server, guild_id, tool, arguments)
     choice = declared_door_choice(installed, server)
     saved, provider_session = await fetch_provider_records(
         client, pin, server, installed, tool, original, write=True
     )
+    if turn_ends_at <= loop.time():
+        raise ExecutionRefused("expired")
     live = await discord.read_for_room(
         tenant_id=p.tenant_id,
         guild_id=guild_id,
@@ -334,20 +395,31 @@ async def _issue(
         thread_id=p.thread_id,
         ready_by=deadline,
     )
+    if turn_ends_at <= loop.time():
+        raise ExecutionRefused("expired")
     if isinstance(live, str):
         return _refuse(live)
 
-    # The shorter turn deadline only limits the life of this approval. A later
-    # claim reconstructs the subject using the committed origin's expiry.
     async with read_only_snapshot(sessions) as db:
         now = await mux_state.database_clock(db)
-    timeout = min(
-        timedelta(seconds=policy.confirmation_timeout_s),
-        turn_deadline - now,
-        execution.recovery_deadline - now,
-    )
-    if timeout <= timedelta(0):
-        return _refuse("expired")
+
+    def build(compare: write_proofs.CompareAuthority) -> write_proofs.Issue:
+        # Retries can extend row expiry past turn end. Only the running turn can take a press.
+        timeout = min(
+            timedelta(seconds=min(policy.confirmation_timeout_s, turn_ends_at - loop.time())),
+            execution.recovery_deadline - now,
+            credential.expires_at - now,
+        )
+        if timeout <= timedelta(0):
+            raise ExecutionRefused("expired")
+        return write_proofs.Issue(
+            subject,
+            call.tool_use_id,
+            Decision.ASK,
+            timeout,
+            arguments.ordered.encode(),
+            compare=compare,
+        )
 
     operation = Operation(p.ma_agent_id, registration.name, registration.local_url, tool)
 
@@ -387,7 +459,7 @@ async def _issue(
         records: Mapping[UUID, write_proofs.Subject],
     ) -> tuple[write_proofs.LockedAuthority, float]:
         credential_deadline = await confirm_door_token_in(db, settings=settings, facts=facts)
-        if credential_deadline is None:
+        if credential_deadline is None or turn_ends_at <= loop.time():
             raise ExecutionRefused("expired")
         evidence = await confirm_signed_evidence(db, candidate=candidate)
         if isinstance(evidence, EvidenceRefused):
@@ -412,7 +484,7 @@ async def _issue(
         authority = write_proofs.Live(current.origin.expires_at, current.lease.expires_at)
         matching = {key: authority for key, stored in records.items() if stored == subject}
         return write_proofs.LockedAuthority(authority, matching), min(
-            credential_deadline, evidence.deadline
+            credential_deadline, evidence.deadline, turn_ends_at
         )
 
     result = await run_proof_transaction(
@@ -421,14 +493,7 @@ async def _issue(
         owner=owner,
         run=run_id(p.tenant_id, guild_id, p.parent_id, p.thread_id, p.message_id),
         deadline=deadline,
-        build=lambda compare: write_proofs.Issue(
-            subject,
-            call.tool_use_id,
-            Decision.ASK,
-            timeout,
-            arguments.ordered.encode(),
-            compare=compare,
-        ),
+        build=build,
         observe=observe,
         confirm=confirm,
     )
@@ -438,20 +503,9 @@ async def _issue(
     if row is None or result.outcome is not write_proofs.Outcome.ISSUED:
         return _refuse("store_refused")
 
-    # A timeout or render failure after commit can leave a pending row without
-    # a visible card. It fails closed and counts against this request until expiry.
-    requester = names.get(pin.stamp.author_id, KnownName())
-    for name in (requester.display_name, requester.handle):
-        if name:
-            approval = render_stored_approval(
-                row,
-                server=server,
-                facts=Facts(
-                    Requester(pin.stamp.author_id, name),
-                    row.status,
-                    int(row.expires_at.timestamp()),
-                ),
-            )
-            if isinstance(approval, ThreadApproval):
-                return IssuedApproval(row, approval)
-    return _refuse("card_unshowable")
+    # A lost commit acknowledgement can leave a pending row counting against the request
+    # until it expires.
+    approval = render_stored_approval(row, server=server, facts=display)
+    if isinstance(approval, Refusal):
+        return _refuse("card_unshowable")
+    return IssuedApproval(row, approval)
