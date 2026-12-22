@@ -1,8 +1,6 @@
 """Pending ordinary provider usage settles exactly once when its cost is known."""
 
 import asyncio
-import contextlib
-from collections.abc import Awaitable, Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
@@ -11,6 +9,7 @@ import pytest
 from daimon.core import usage_outbox_drain
 from daimon.core.stores import mux_state, thread_sessions, usage_events
 from daimon.core.usage_outbox_drain import drain_pending_usage
+from daimon.testing.stopped_clock import stopped_clock
 from sqlalchemy import text
 
 from .native_usage_support import pending_usage, seed_binding
@@ -134,27 +133,6 @@ _MEASURED = {"completeness": "measured", "input_tokens": 1000, "output_tokens": 
 _MEASURED |= {"input_cached_tokens": 0, "input_cache_write_tokens": 0}
 
 
-@contextlib.contextmanager
-def _stopped_loop_clock() -> Iterator[Callable[[float], Awaitable[None]]]:
-    """Stop the event loop's clock, so a busy machine runs no timeout out.
-
-    Yields what a stalled read awaits to let `seconds` pass: a budget that long cuts it
-    off there. A read nothing cuts off returns, so the test fails instead of hanging.
-    """
-    loop = asyncio.get_running_loop()
-    now = loop.time()
-
-    async def pass_time(seconds: float) -> None:
-        nonlocal now
-        now += seconds
-        for _ in range(10):  # let the loop fire what is now due
-            await asyncio.sleep(0)
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(loop, "time", lambda: now)
-        yield pass_time
-
-
 async def _reread(
     sm,
     monkeypatch,
@@ -174,7 +152,7 @@ async def _reread(
     async def reconcile_turn(self, scope, session, turn_id):
         read.append(turn_id)
         if stall:
-            await pass_time(PASS_BUDGET_S)
+            await clock.advance(PASS_BUDGET_S)
         return (pending.model_copy(update=measured),)
 
     monkeypatch.setattr(openai_deployment, "usage_transport", lambda *_, **__: object())
@@ -191,7 +169,7 @@ async def _reread(
         row = (await mux_state.pending_outbox(db))[0]
     pending = row.observation
     measured = _MEASURED | {"revision": 2, "final": final}
-    with _stopped_loop_clock() as pass_time:
+    with stopped_clock() as clock:
         reads = await DurableRereads().run(sm, markup=Decimal(1), now=datetime.now(UTC))
     return reads, read
 
@@ -334,7 +312,7 @@ async def test_a_reread_cut_off_by_the_pass_budget_backs_off_and_the_next_row_is
     async def reconcile_turn(self, scope, session, turn_id):
         first.append(session.id)
         if session.id == first[0]:  # the first row read is the slow one
-            await pass_time(PASS_BUDGET_S)
+            await clock.advance(PASS_BUDGET_S)
         return (pending.model_copy(update=measured | {"session": session}),)
 
     monkeypatch.setattr(openai_deployment, "usage_transport", lambda *_, **__: object())
@@ -346,7 +324,7 @@ async def test_a_reread_cut_off_by_the_pass_budget_backs_off_and_the_next_row_is
         pending = (await mux_state.pending_outbox(db))[0].observation
     measured = _MEASURED | {"revision": 2, "final": True}
     rereads, now = DurableRereads(), datetime.now(UTC)
-    with _stopped_loop_clock() as pass_time:
+    with stopped_clock() as clock:
         assert await rereads.run(sm, markup=Decimal(1), now=now) == 1, "the slow read is cut off"
         assert await _debited(sm) == 0, "nothing was read through"
         later = now + timedelta(seconds=1)
@@ -414,7 +392,6 @@ async def test_a_binding_that_ever_had_another_profile_stays_pending(sm):
 
 
 async def test_concurrent_drains_apply_a_row_once(sm):
-    import asyncio
 
     await pending_usage(sm)
     results = await asyncio.gather(*(drain_pending_usage(sm, markup=Decimal(1)) for _ in range(4)))

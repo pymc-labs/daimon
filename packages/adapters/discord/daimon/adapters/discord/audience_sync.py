@@ -562,7 +562,11 @@ class AudienceSync:
             tasks += self._raw_writers.values()
             if not tasks:
                 return
-            await asyncio.gather(*tasks, return_exceptions=True)
+            # Not gather: on finished tasks it never yields, so a slot is never freed.
+            done, _ = await asyncio.wait(tasks)
+            for task in done:
+                if not task.cancelled():
+                    task.exception()  # retrieved: settling does not report failures
 
     async def run(self, guilds: Callable[[], Iterable[discord.Guild]]) -> None:
         """Tick at once, then every `RENEW_EVERY_S`, until cancelled. Started by the

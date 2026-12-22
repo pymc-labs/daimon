@@ -738,3 +738,19 @@ async def test_recovered_cleanup_records_release_contexts(tmp_path: Path) -> Non
         assert len(refs) == 3 and all(ref() is None for ref in refs)
     finally:
         await supervisor.close()
+
+
+@pytest.mark.timeout(5)
+async def test_join_verifiers_yields_to_a_finished_verifiers_removal(tmp_path: Path) -> None:
+    from daimon_harness.runtime import TurnContext, discard_event
+    from mux.drivers.selfhosted.wire import TurnRequest
+
+    context = TurnContext(TurnRequest.model_validate(turn()), tmp_path, discard_event)
+    task = asyncio.create_task(asyncio.sleep(0))
+    context.verifiers.add(task)
+    task.add_done_callback(context.verifiers.discard)
+    while not task.done():
+        await asyncio.sleep(0)
+    assert task in context.verifiers, "its removal is still queued"
+    await context.join_verifiers()
+    assert not context.verifiers
