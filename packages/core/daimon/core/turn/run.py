@@ -3262,6 +3262,14 @@ async def run_prepared_turn_impl(
                     SEND_CLAIM.reset(notice_claiming)
                 await cancel_and_drain(mirror_task)
         except Exception as exc:
+            if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
+                if (observation := current_outcome.get()) is not None:
+                    observation.finish(error=exc)
+                await first_attempt.on_terminal_failure(
+                    replace(state, termination=TerminationReason.ADMISSION_DENIED), exc
+                )
+                await first_attempt.flush_held_failure()
+                raise
             if (observation := current_outcome.get()) is not None:
                 observation.finish(error=exc, reason=TerminationReason.RECOVERY_FAILED)
             await first_attempt.flush_held_failure(TerminationReason.RECOVERY_FAILED)

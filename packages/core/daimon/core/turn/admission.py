@@ -1431,7 +1431,11 @@ async def _admit_gates(
             )
             and subject.verified_membership is not True
         ):
-            raise AdmissionDenied(reason="invoker_not_allowed")
+            raise AdmissionDenied(
+                reason="membership_unavailable"
+                if subject.verified_membership is None
+                else "invoker_not_allowed"
+            )
         if hold is not None:
             subject = replace(subject, is_admin=False, client=client)
         turn_place = build_turn_place(
@@ -3086,7 +3090,11 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
             or bool(agent_invoker_roles(policy, grant.agent.names)),
         )
         if subject.verified_membership is not True:
-            raise AdmissionDenied(reason="invoker_not_allowed")
+            raise AdmissionDenied(
+                reason="membership_unavailable"
+                if subject.verified_membership is None and grant.platform in ("discord", "web")
+                else "invoker_not_allowed"
+            )
         if grant.hold is not None:
             subject = replace(subject, is_admin=False, client=grant.hold.client)
         grant = replace(grant, subject=subject)

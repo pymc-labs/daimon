@@ -150,7 +150,9 @@ _DROPPED_NOTICE = "Your message wasn't sent. Please send it again."
 _EMPTY_NOTICE = "Send a text message to continue this conversation."
 _SEEN_REACTION = "👀"
 
-PrivateAnswerStart = Literal["started", "busy", "dm_failed", "refused", "failed"]
+PrivateAnswerStart = Literal[
+    "started", "busy", "dm_failed", "refused", "membership_unavailable", "failed"
+]
 """How a Private answer press went: the turn ran, the DM was busy, the DM could not be
 opened, access refused it, or it failed."""
 
@@ -398,6 +400,8 @@ class DirectMessageCog(commands.Cog):
                 agent_name=name,
             )
         except (DaimonError, MAResolverMissError, anthropic.APIError) as exc:
+            if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
+                return _Eligibility(unknown=True)
             if (isinstance(exc, AdmissionDenied) and exc.reason in _ACCESS_DENIALS) or isinstance(
                 exc,
                 (
@@ -463,7 +467,7 @@ class DirectMessageCog(commands.Cog):
             return None
         if unknown:
             await message.channel.send(
-                "Server membership is temporarily unavailable. Please retry.",
+                admission_refusal_message("membership_unavailable", self.bot.runtime.settings),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return None
@@ -544,7 +548,9 @@ class DirectMessageCog(commands.Cog):
                     return
                 if found.unknown:
                     await message.channel.send(
-                        "Server membership is temporarily unavailable. Please retry."
+                        admission_refusal_message(
+                            "membership_unavailable", self.bot.runtime.settings
+                        )
                     )
                     return
                 if found.admission is None:
@@ -748,7 +754,9 @@ class DirectMessageCog(commands.Cog):
                     found = await self._eligible(tenant, request)
                 admission = found.admission
                 if found.unknown:
-                    text = "Server membership is temporarily unavailable. Please retry."
+                    text = admission_refusal_message(
+                        "membership_unavailable", self.bot.runtime.settings
+                    )
                 elif tenant is not None and found.agents:
                     choices = [_Choice(tenant, None, name) for name in found.agents]
                     await self._offer(request, choices, expected_scope_id=current.scope_id)
@@ -828,6 +836,8 @@ class DirectMessageCog(commands.Cog):
                         policy = await load_dm_access_policy(session, tenant_id=tenant.id)
                     # The same access a DM turn checks, so a start is never a silent turn.
                     subject = await self._subject(tenant.id, user.id)
+                    if subject.verified_membership is None:
+                        return "membership_unavailable"
                     if subject.verified_membership is not True or not authorize(
                         policy, subject=subject, action=Action.START_TURN
                     ):
@@ -855,6 +865,8 @@ class DirectMessageCog(commands.Cog):
                     )
                 except AdmissionDenied as exc:
                     self._suppress(request, exc.reason)
+                    if exc.reason == "membership_unavailable":
+                        return exc.reason
                     return "refused"
                 except _DM_FAILURES as exc:
                     log.warning(
@@ -1774,6 +1786,14 @@ class DirectMessageCog(commands.Cog):
             if reply is not None:
                 self._deliver_files(message, reply, cards[-1] if cards else None)
         except _DM_FAILURES as exc:
+            if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
+                if not (cards and cards[-1].ended):
+                    with contextlib.suppress(discord.HTTPException):
+                        await message.channel.send(
+                            view=notice_card(_error_text(exc, "", settings=runtime.settings)),
+                            allowed_mentions=discord.AllowedMentions.none(),
+                        )
+                return
             log_anthropic_overload(
                 exc,
                 tenant_id=conversation.tenant_id,

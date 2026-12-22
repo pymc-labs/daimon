@@ -1471,10 +1471,12 @@ async def test_recovered_turn_never_shows_the_user_a_failure(
     )
 
 
-async def test_a_failed_recovery_tells_the_caller_recovery_failed(
+@pytest.mark.parametrize("membership_unavailable", [False, True])
+async def test_recovery_reports_why_it_could_not_continue(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
+    membership_unavailable: bool,
 ) -> None:
     """When replacing the dead session raises, the held failure is replayed as
     `recovery_failed`, not the first attempt's upstream error: that one would
@@ -1491,8 +1493,16 @@ async def test_a_failed_recovery_tells_the_caller_recovery_failed(
     )
     await db_session.commit()
 
+    from daimon.core.turn.errors import AdmissionDenied
+
+    error = (
+        AdmissionDenied(reason="membership_unavailable")
+        if membership_unavailable
+        else RuntimeError("replacement failed")
+    )
+
     async def _replacement_fails(*_args: object, **_kwargs: object) -> NoReturn:
-        raise RuntimeError("replacement failed")
+        raise error
 
     monkeypatch.setattr(run_module, "_replace_dead_session", _replacement_fails)
     router = _router(session_bodies=[], dead_session_ids={"sess_old"})
@@ -1510,7 +1520,7 @@ async def test_a_failed_recovery_tells_the_caller_recovery_failed(
     )
     caller_lifecycle = RecordingLifecycle()
 
-    with pytest.raises(RuntimeError, match="replacement failed"):
+    with pytest.raises(type(error)):
         await run_prepared(
             deps,
             prepared,
@@ -1520,9 +1530,12 @@ async def test_a_failed_recovery_tells_the_caller_recovery_failed(
         )
 
     assert len(caller_lifecycle.terminal_failures) == 1
-    assert caller_lifecycle.terminal_failures[0][0].termination is (
-        TerminationReason.RECOVERY_FAILED
-    )
+    state, shown_error = caller_lifecycle.terminal_failures[0]
+    if membership_unavailable:
+        assert state.termination is TerminationReason.ADMISSION_DENIED
+        assert shown_error is error
+    else:
+        assert state.termination is TerminationReason.RECOVERY_FAILED
 
 
 async def test_unrecovered_failure_is_still_delivered_to_the_caller(

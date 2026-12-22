@@ -343,12 +343,25 @@ async def test_generic_notice_does_not_skip_later_eligible_discovery(
     )
 
 
-async def test_unknown_prevents_assuming_only_verified_candidate(db_session_factory, monkeypatch):
+@pytest.mark.parametrize("checkpoint", ["discovery", "admission"])
+async def test_unknown_prevents_assuming_only_verified_candidate(
+    db_session_factory, monkeypatch, checkpoint
+):
     cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch, count=2)
-    fetch.side_effect = [Membership(is_member=True), Membership(is_member=None)]
+    if checkpoint == "discovery":
+        fetch.side_effect = [Membership(is_member=True), Membership(is_member=None)]
+    else:
+        admit = module.admit_cold_dm
+
+        async def unverified(deps, **kwargs):
+            if kwargs["tenant_id"] == tenants[1].id:
+                raise AdmissionDenied(reason="membership_unavailable")
+            return await admit(deps, **kwargs)
+
+        monkeypatch.setattr(module, "admit_cold_dm", unverified)
     msg = message()
     await cog.on_message(msg)
-    assert "retry" in msg.channel.send.await_args.args[0]
+    assert "Try again in a minute." in msg.channel.send.await_args.args[0]
     reply.assert_not_awaited()
     assert await conversation(db_session_factory) is None
 

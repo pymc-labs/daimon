@@ -22,8 +22,9 @@ from daimon.core.turn.notices import (
 _OUT_OF_CREDIT = frozenset(
     {"balance_depleted", "cap_exceeded", "channel_budget_exceeded", "allowance_exhausted"}
 )
-# Spending stops that name the model or provider: the same words as chat.
-_SHARED_COPY = frozenset({"provider_daily_cap_reached", "provider_daily_ceiling_reached"})
+_SHARED_COPY = frozenset(
+    {"provider_daily_cap_reached", "provider_daily_ceiling_reached", "membership_unavailable"}
+)
 
 
 def _refusal(

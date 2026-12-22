@@ -272,6 +272,10 @@ _REFUSALS: dict[str, tuple[Callable[[], BaseException | None], TerminationReason
         lambda: AdmissionDenied(reason="invoker_not_allowed"),
         TerminationReason.ADMISSION_DENIED,
     ),
+    "membership_unavailable": (
+        lambda: AdmissionDenied(reason="membership_unavailable"),
+        TerminationReason.ADMISSION_DENIED,
+    ),
     "missing_config": (
         lambda: MissingTurnConfigError(
             missing=("agent",), agent_name_tier=None, environment_name_tier=None

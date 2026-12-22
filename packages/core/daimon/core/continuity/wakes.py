@@ -405,13 +405,13 @@ async def release_wake(
 
 
 def is_transient_denial(denied: AdmissionDenied) -> bool:
-    """True when a refusal clears by itself: the provider key is busy or cooling.
+    """True when a refusal clears by itself, including an unavailable membership check.
 
     Such a wake is offered again like a busy thread, not settled as skipped.
     """
-    return denied.reason == "backend_unsupported" and denied.cause in (
-        "provider_busy",
-        "provider_cooling",
+    return denied.reason == "membership_unavailable" or (
+        denied.reason == "backend_unsupported"
+        and denied.cause in ("provider_busy", "provider_cooling")
     )
 
 

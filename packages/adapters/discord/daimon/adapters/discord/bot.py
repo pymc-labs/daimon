@@ -4147,6 +4147,11 @@ class DaimonBot(commands.Bot):
             discord.HTTPException,
             SQLAlchemyError,
         ) as exc:
+            if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
+                await self._render_turn_error(
+                    message, tenant_id, guild_id, rid, exc, surface=surface
+                )
+                return
             log_anthropic_overload(
                 exc,
                 tenant_id=tenant_id,
@@ -4281,8 +4286,11 @@ class DaimonBot(commands.Bot):
                 log.info("turn.error_not_posted", reason="thread_stopped", thread_id=thread.id)
                 return
         try:
-            _capture_turn_error(exc, rid=rid, tenant_id=tenant_id, guild_id=guild_id)
-            error_text = render_error(exc, request_id=rid)
+            if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
+                error_text = admission_refusal_message(exc.reason, self.runtime.settings)
+            else:
+                _capture_turn_error(exc, rid=rid, tenant_id=tenant_id, guild_id=guild_id)
+                error_text = render_error(exc, request_id=rid)
             if surface is not None and surface.end_card is not None:
                 try:
                     await surface.end_card(error_text)
@@ -6045,9 +6053,9 @@ class DaimonBot(commands.Bot):
                     user_id=str(message.author.id),
                 )
                 await self._signal_protected_channel(message)
-            elif err.reason == "invoker_not_allowed":
+            elif err.reason in ("invoker_not_allowed", "membership_unavailable"):
                 log.info(
-                    "turn.skipped.invoker_not_allowed",
+                    f"turn.skipped.{err.reason}",
                     guild_id=guild_id,
                     user_id=str(message.author.id),
                 )

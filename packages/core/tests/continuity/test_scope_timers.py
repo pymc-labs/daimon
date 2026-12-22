@@ -168,14 +168,21 @@ async def test_a_refused_dm_timer_settles_skipped_and_never_retries(
     )
 
 
-@pytest.mark.parametrize("cause", ["provider_busy", "provider_cooling"])
-async def test_a_timer_refused_by_a_busy_or_cooling_provider_is_offered_again(
-    db_session_factory: async_sessionmaker[AsyncSession], cause: str
+@pytest.mark.parametrize(
+    "error",
+    [
+        AdmissionDenied(reason="backend_unsupported", cause="provider_busy"),
+        AdmissionDenied(reason="backend_unsupported", cause="provider_cooling"),
+        AdmissionDenied(reason="membership_unavailable"),
+    ],
+)
+async def test_a_timer_with_a_temporary_refusal_is_offered_again(
+    db_session_factory: async_sessionmaker[AsyncSession], error: AdmissionDenied
 ) -> None:
     row = await _seed(db_session_factory)
 
     async def run(_row: TaskContinuationRow, _seed: str) -> None:
-        raise AdmissionDenied(reason="backend_unsupported", cause=cause)  # pyright: ignore[reportArgumentType]
+        raise error
 
     await dispatch_scope_timer(db_session_factory, row, run_timer=run)
 

@@ -534,10 +534,8 @@ async def run_wizard_submit_turn_observed(
             if err.reason == "writers_none":
                 # No post into a protected channel, not even a refusal.
                 _log.info("wizard_submit.skipped.channel_protected", short_id=row.id)
-            elif err.reason == "invoker_not_allowed":
-                _log.info(
-                    "wizard_submit.skipped.invoker_not_allowed", user_id=str(interaction.user.id)
-                )
+            elif err.reason in ("invoker_not_allowed", "membership_unavailable"):
+                _log.info(f"wizard_submit.skipped.{err.reason}", user_id=str(interaction.user.id))
             elif err.reason == "runs_elsewhere":
                 _log.info("wizard_submit.skipped.agent_pinned_elsewhere", short_id=row.id)
             elif err.reason == "own_agents_only":

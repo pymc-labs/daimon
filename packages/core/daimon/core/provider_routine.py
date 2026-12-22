@@ -30,6 +30,7 @@ from daimon.core.turn.ceiling import turn_deadline
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.lifecycle import TurnLifecycle
+from daimon.core.turn.notices import RefusalNouns, admission_refusal_text
 from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.run import run_prepared_turn, turn_output_runtime
 from daimon.core.turn.state import TurnState, extract_final_response
@@ -65,6 +66,8 @@ _PERSON_FACING: frozenset[str] = frozenset(
 
 def refusal_text(error: AdmissionDenied) -> str | None:
     """What a refused routine shows its owner: a person-facing detail, else None (its reason)."""
+    if error.reason == "membership_unavailable":
+        return admission_refusal_text(error.reason, RefusalNouns.for_caller(None))
     return error.detail if error.detail in _PERSON_FACING else None
 
 

@@ -24,6 +24,7 @@ AdmissionDenialReason = Literal[
     # The person's own spend allowance is used up (or a visitor has none).
     "allowance_exhausted",
     "invoker_not_allowed",
+    "membership_unavailable",
     "writers_none",
     "runs_elsewhere",
     "own_agents_only",

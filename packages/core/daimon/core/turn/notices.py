@@ -13,7 +13,7 @@ from daimon.core.errors import TurnError
 from daimon.core.github_app_session import GitHubTokenMintUnavailable
 from daimon.core.platform_words import Place, words_for
 from daimon.core.stores.domain import CHAT_PLATFORMS, ChatPlatform
-from daimon.core.turn.errors import AdmissionDenialReason, BackendRefusalCause
+from daimon.core.turn.errors import AdmissionDenialReason, AdmissionDenied, BackendRefusalCause
 from daimon.core.turn.state import ToolUseBlock, TurnState
 from daimon.core.turn.status_lines import format_duration
 from daimon.core.turn.termination import TerminationReason
@@ -224,6 +224,9 @@ _REFUSALS: dict[AdmissionDenialReason, _Copy] = {
     "allowance_exhausted": _Copy("You've used your Daimon credit.", "Ask an admin to add more."),
     "invoker_not_allowed": _Copy(
         "Daimon can't accept your request here.", "Ask an admin to add you."
+    ),
+    "membership_unavailable": _Copy(
+        "Server membership is temporarily unavailable.", "Try again in a minute."
     ),
     "runs_elsewhere": _COPY[TerminationReason.ADMISSION_AGENT_PINNED_ELSEWHERE],
     "own_agents_only": _COPY[TerminationReason.ADMISSION_CHANNEL_ISOLATED],
@@ -588,6 +591,11 @@ def render_termination_notice(
         )
     elif quota is not None:
         copy = _Copy(*quota)
+    elif any(
+        isinstance(cause, AdmissionDenied) and cause.reason == "membership_unavailable"
+        for cause in _error_chain(failure)
+    ):
+        copy = _REFUSALS["membership_unavailable"]
     elif any(
         isinstance(cause, ProviderError) and cause.native_code == "gemini_no_tools_loop"
         for cause in _error_chain(failure)

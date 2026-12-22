@@ -496,6 +496,7 @@ async def _fire_dm(
                 s,
                 error.reason,
                 error=refusal_text(error) if isinstance(error, AdmissionDenied) else None,
+                tell=error.reason != "membership_unavailable",
                 fence="destination",
             )
         return
@@ -895,7 +896,12 @@ async def _fire_native(
             reason=error.reason,
         )
         async with sm() as s, s.begin():
-            await store.refuse(s, error.reason, error=refusal_text(error))
+            await store.refuse(
+                s,
+                error.reason,
+                error=refusal_text(error),
+                tell=error.reason != "membership_unavailable",
+            )
         return
     ran = admission.agent
     if checks_ran_agent(admitted) and (
@@ -937,7 +943,12 @@ async def _fire_native(
     except AdmissionDenied as error:
         # An unattended rule refused the turn before its first message.
         async with sm() as s, s.begin():
-            await store.refuse(s, error.reason, error=refusal_text(error))
+            await store.refuse(
+                s,
+                error.reason,
+                error=refusal_text(error),
+                tell=error.reason != "membership_unavailable",
+            )
         return
 
     async def files(text: str) -> str:
