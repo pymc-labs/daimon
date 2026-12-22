@@ -746,6 +746,54 @@ def test_generated_pair_requires_exact_paused_read() -> None:
         checked_door_arrays(servers=[{**SERVER, "url": "invalid address"}], tools=[])
 
 
+def test_installed_choice_returns_only_the_ordered_enabled_reads() -> None:
+    from daimon.core import door_selection
+    from daimon.core.door_selection import DoorChoice
+
+    settings = _settings(
+        reports={
+            "door": {
+                "tools": [
+                    ["summary", "read"],
+                    ["submit", "write"],
+                    ["totals", "read"],
+                    ["detail", "read"],
+                ]
+            }
+        }
+    )
+    (registration,) = eligible_door_registrations(settings)
+    (declaration,) = settings.mcp_identity.doors
+    first = deepcopy(TOOLSET["configs"][0])
+    last = {**first, "name": "detail"}
+    installed = {**TOOLSET, "configs": [first, last]}
+
+    def inspect_pair(tool, *, servers=(SERVER,), tools=(installed,)):
+        checked_servers, checked_tools = door_selection.checked_door_arrays(
+            servers=servers, tools=tools
+        )
+        return door_selection.installed_door_choice(
+            registration,
+            declaration,
+            servers=checked_servers,
+            tools=checked_tools,
+            tool_name=tool,
+        )
+
+    expected = DoorChoice(registration, ("summary", "detail"))
+    assert inspect_pair("summary") == expected
+    assert inspect_pair("detail") == expected
+    assert inspect_pair("totals") is None
+    assert inspect_pair("submit") is None
+    assert inspect_pair("summary", servers=(SERVER, SERVER)) is None
+    assert inspect_pair("summary", tools=(installed, installed)) is None
+    assert inspect_pair("summary", tools=({**installed, "configs": [last, first]},)) is None
+    with_write = {**installed, "configs": [first, {**last, "name": "submit"}]}
+    disabled = {**installed, "configs": [{**first, "enabled": False}, last]}
+    assert inspect_pair("summary", tools=(with_write,)) is None
+    assert inspect_pair("summary", tools=(disabled,)) is None
+
+
 def _selection_inputs(*, settings=None, native_id="ag_test"):
     from daimon.core.door_selection import DoorChoice, DoorRequest
 

@@ -385,6 +385,9 @@ async def test_successful_recovery_archives_nothing(
         rows = await _recovery_rows(sessionmaker, tenant.id, "thread-recovery-ok")
 
     assert not replacement.adopted and replacement.ma_session_id == "sess_1"
+    fresh = next(r for r in rows if r.ma_session_id == replacement.ma_session_id)
+    assert replacement.snapshot is not None
+    assert replacement.snapshot.model_dump(mode="json") == fresh.effective_config
     assert sorted(r.ma_session_id for r in rows) == ["sess_1", "sess_old"]
     assert upstream.archived == []
     places = {r.ma_session_id: (r.origin_platform, r.public_thread) for r in rows}

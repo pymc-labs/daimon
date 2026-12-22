@@ -1019,6 +1019,7 @@ async def _receiver_place(
     case: str,
     *,
     attached: tuple[str, ...] | Mapping[str, object] = ("tools",),
+    at: datetime = NOW,
 ) -> CallPlace:
     team, other = "710000000000000001", "710000000000000004"
     thread_id = "720000000000000004"
@@ -1065,10 +1066,10 @@ async def _receiver_place(
             s, tenant_id=world.tenant_id, rooms={"north": tuple(north["rooms"]), "south": ()}
         )
         generation = await audience_facts.publish_facts(
-            s, tenant_id=world.tenant_id, rooms={}, now=NOW, fresh_until=NOW + timedelta(minutes=3)
+            s, tenant_id=world.tenant_id, rooms={}, now=at, fresh_until=at + timedelta(minutes=3)
         )
         await raw_facts.replace_raw_facts(
-            s, tenant_id=world.tenant_id, facts=facts, generation=generation, now=NOW
+            s, tenant_id=world.tenant_id, facts=facts, generation=generation, now=at
         )
     in_thread = case != "ordinary_room"
     return dataclasses.replace(
