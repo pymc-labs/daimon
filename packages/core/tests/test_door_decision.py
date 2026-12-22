@@ -60,6 +60,7 @@ from sqlalchemy.pool import NullPool
 from structlog.testing import capture_logs
 
 from .conftest import OriginClock
+from .stores.test_discord_signed_evidence import EVIDENCE_CLOCK
 from .test_db_transient import ServerError, database_failures, propagation_cases, unreadable_failure
 from .test_place_decision import _connecting
 from .test_signed_evidence import (
@@ -75,7 +76,6 @@ from .test_signed_evidence import (
     THREAD,
     CertifiedRoom,
     _at,
-    _clock,
     inject_certificate_failure,
 )
 from .test_signed_evidence import certified_room as certified_room
@@ -241,7 +241,7 @@ class ReadSetup:
 
 
 @pytest.fixture
-async def read_setup(api, certified_room, origin_clock, monkeypatch):
+async def read_setup(certified_room, origin_clock):
     room = certified_room
     account_id = room.caller.person
     settings = Settings.model_validate(
@@ -507,27 +507,26 @@ async def read_setup(api, certified_room, origin_clock, monkeypatch):
             def checked_in(connection, record):
                 checkouts.discard(record)
 
-            pool = setup.engine.sync_engine.pool
+            def install_clock(connection, cursor, statement, parameters, context, many):
+                if statement == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY":
+                    seconds = evidence_times.b
+                elif statement == "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE":
+                    seconds = evidence_times.a
+                else:
+                    return
+                connection.execute(EVIDENCE_CLOCK, {"now": _at(seconds).isoformat()})
+
+            engine = setup.engine.sync_engine
+            pool = engine.pool
             event.listen(pool, "checkout", checked_out)
             event.listen(pool, "checkin", checked_in)
+            event.listen(engine, "after_cursor_execute", install_clock)
             try:
-                real_collect = api.signed_evidence_in
-                real_confirm = api.confirm_signed_evidence
-
-                async def collect(db, **kwargs):
-                    await _clock(db, evidence_times.b)
-                    return await real_collect(db, **kwargs)
-
-                async def confirm(db, **kwargs):
-                    await _clock(db, evidence_times.a)
-                    return await real_confirm(db, **kwargs)
-
-                monkeypatch.setattr(api, "signed_evidence_in", collect)
-                monkeypatch.setattr(api, "confirm_signed_evidence", confirm)
                 yield setup
                 assert not checkouts, "all decision connections must return to the pool"
                 script.assert_consumed()
             finally:
+                event.remove(engine, "after_cursor_execute", install_clock)
                 event.remove(pool, "checkout", checked_out)
                 event.remove(pool, "checkin", checked_in)
 
