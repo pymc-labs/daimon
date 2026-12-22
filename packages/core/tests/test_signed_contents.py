@@ -183,7 +183,6 @@ async def test_fixed_vector_matches_scan_and_readback(
     assert canonical == expected, "the encoded bytes are part of the proof contract"
     assert len(canonical) == size
     assert sha256(canonical).hexdigest() == digest, "the proof records the fixed digest"
-    assert contents.encode_scan_facts(facts) == stored_object, "stored evidence has its own shape"
 
     tenant = await make_tenant(db_session, workspace_id="10")
     generation = await publish_facts(
@@ -298,9 +297,6 @@ def test_scan_facts_are_owned_and_immutable(snapshot):
     original = contents.signed_contents(raw, {}, bot_user_id="11", scan_facts=facts)
     categories.clear()
     features.clear()
-    detached = contents.encode_scan_facts(facts)
-    detached["categories"].clear()
-    detached["preview_features"].clear()
     with pytest.raises(TypeError):
         facts.categories["20"] = "101"
     assert facts == contents.ScanFacts({"20": "100"}, ("DISCOVERABLE",))
@@ -387,8 +383,9 @@ def test_scan_facts_codec_rejects_unsorted_application_features(snapshot):
     reversed_features = ("PREVIEW_ENABLED", "DISCOVERABLE")
     bad = replace(_scan_facts(), preview_features=reversed_features)
     assert bad.preview_features == reversed_features, "construction preserves the observed order"
+    stored_object = {**json.loads(_VECTORS[0].values[0]), "preview_features": [*reversed_features]}
     with pytest.raises(ValueError):
-        contents.encode_scan_facts(bad)
+        contents.decode_scan_facts(stored_object, raw=raw)
     with pytest.raises(ValueError):
         contents.signed_contents(raw, {}, bot_user_id="11", scan_facts=bad)
     assert contents.preview_features(list(reversed_features)) == (

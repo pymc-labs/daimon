@@ -49,6 +49,13 @@ from sqlalchemy import event, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 NOW = datetime(2026, 12, 19, tzinfo=UTC)
+REVISE: dict[str, object] = {
+    "question": "Revise this record?",
+    "button": "Revise",
+    "done": "Record updated.",
+    "private": False,
+    "fields": [["name", "Name"]],
+}
 TENANT, ACCOUNT, AGENT = (uuid.UUID(int=index) for index in (1, 2, 3))
 CALLER = CallPlace(
     TENANT,
@@ -800,7 +807,7 @@ def test_installed_choice_returns_only_the_ordered_enabled_reads() -> None:
 
 
 @pytest.mark.parametrize("kind", ["write", "needs_a_person"])
-async def test_time_entry_installation_requires_the_exact_generated_pair(db_session, kind):
+async def test_public_write_requires_the_exact_generated_pair(db_session, kind):
     from daimon.core.door_selection import (
         checked_door_arrays,
         door_pair,
@@ -813,19 +820,21 @@ async def test_time_entry_installation_requires_the_exact_generated_pair(db_sess
             "door": {
                 "tools": [
                     ["summary", "read"],
-                    ["toggl_log", kind],
+                    ["revise", kind],
                     ["submit", "write"],
-                ]
+                    ["hide", "needs_a_person"],
+                ],
+                "cards": {"revise": REVISE, "hide": REVISE | {"private": True}},
             }
         }
     )
     (registration,) = eligible_door_registrations(settings)
     (declaration,) = settings.mcp_identity.doors
     read = {"name": "summary", "enabled": True, "permission_policy": {"type": "always_ask"}}
-    write = {**read, "name": "toggl_log"}
+    write = {**read, "name": "revise"}
     mixed = {**TOOLSET, "configs": [read, write]}
 
-    def installed(raw, name="toggl_log"):
+    def installed(raw, name="revise"):
         servers, tools = checked_door_arrays(servers=[SERVER], tools=[raw])
         return installed_door_choice(
             registration, declaration, servers=servers, tools=tools, tool_name=name
@@ -834,7 +843,9 @@ async def test_time_entry_installation_requires_the_exact_generated_pair(db_sess
     choice = installed(mixed)
     assert choice is not None, "the current installation contains an explicitly paused write"
     assert choice.reads == ("summary",)
-    assert choice.writes == ("toggl_log",)
+    assert choice.writes == ("revise",)
+    hidden = {**write, "name": "hide"}
+    assert installed({**mixed, "configs": [read, hidden]}, "hide") is None
     assert installed(mixed, "summary") == choice
     assert installed(TOOLSET) is None
     assert installed(mixed, "submit") is None
@@ -848,9 +859,9 @@ async def test_time_entry_installation_requires_the_exact_generated_pair(db_sess
     assert installed({**mixed, "default_config": enabled}) is None
 
     only = installed({**mixed, "configs": [write]})
-    assert only is not None and only.reads == () and only.writes == ("toggl_log",)
+    assert only is not None and only.reads == () and only.writes == ("revise",)
     server, toolset = door_pair(only)
-    assert door_pair_present(only, servers=[server], tools=[toolset], tool_name="toggl_log")
+    assert door_pair_present(only, servers=[server], tools=[toolset], tool_name="revise")
     assert not door_pair_present(only, servers=[server], tools=[toolset], tool_name="summary")
 
     await _selection_account(db_session)
@@ -861,8 +872,8 @@ async def test_time_entry_installation_requires_the_exact_generated_pair(db_sess
     for invalid in (
         replace(choice, writes=("submit",)),
         replace(choice, writes=("summary",)),
-        replace(choice, writes=("toggl_log", "toggl_log")),
-        replace(choice, reads=("toggl_log",)),
+        replace(choice, writes=("revise", "revise")),
+        replace(choice, reads=("revise",)),
         replace(choice, reads=(), writes=()),
         only,
         replace(choice, registration=replace(registration, digest="stale")),
@@ -885,7 +896,8 @@ async def test_time_entry_installation_requires_the_exact_generated_pair(db_sess
         ({"rule": "allow"}, True),
         ({"effects": {"reports": "read"}, "unattended_writes": ("*",)}, True),
         ({"rule": "deny"}, False),
-        ({"denied": ("reports/toggl_log",)}, False),
+        ({"denied": ("reports/revise",)}, False),
+        ({"private": True}, False),
         ({"tool": "submit"}, False),
         ({"tool": "summary"}, False),
         ({"tool": "undeclared"}, False),
@@ -899,14 +911,18 @@ def test_a_write_may_only_ever_be_asked(change, expected, enabled) -> None:
     from daimon.core.door_selection import write_may_be_asked
     from daimon.core.place_decision import Restriction
 
-    tools = [["summary", "read"], ["toggl_log", change.get("kind", "write")], ["submit", "write"]]
+    tools = [["summary", "read"], ["revise", change.get("kind", "write")], ["submit", "write"]]
+    cards = {"revise": REVISE | {"private": change.get("private", False)}}
     settings = _settings(
-        reports={"door": {"tools": tools}, "channel_scoped": change.get("scoped", False)}
+        reports={
+            "door": {"tools": tools, "cards": cards},
+            "channel_scoped": change.get("scoped", False),
+        }
     )
     (declaration,) = settings.mcp_identity.doors
     caller = replace(CALLER, **{k: v for k, v in change.items() if k in ("held", "attended")})
     options = {k: v for k, v in change.items() if k in ("effects", "denied", "unattended_writes")}
-    tool = change.get("tool", "toggl_log")
+    tool = change.get("tool", "revise")
     rule = change.get("rule")
     assert (
         write_may_be_asked(

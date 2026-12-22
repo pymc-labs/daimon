@@ -23,6 +23,9 @@ _MAX_VALUE_CHARS = 8_000
 # Allow escaped Unicode in raw JSON, and bound the whole encoded tree separately.
 _MAX_INPUT_BYTES = 128 * 1024
 _MAX_RENDERED_CHARS = 6 * _MAX_VALUE_CHARS
+#: One visible emoji. Only here may a person's text hold a hidden selector or joiner.
+_PICTURE = r"\p{Extended_Pictographic}[\uFE0F\p{Emoji_Modifier}]?"
+_EMOJI = regex.compile(rf"[0-9#*]\uFE0F\u20E3|{_PICTURE}(?:\u200D{_PICTURE})*")
 _HIDDEN_UNICODE = regex.compile(r"[\p{Default_Ignorable_Code_Point}\p{Cs}]")
 
 
@@ -49,10 +52,11 @@ def _pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 
 def _quoted(value: str, *, key: bool = False) -> str:
+    rest = _EMOJI.sub("", value)
     if (
         len(value) > _MAX_VALUE_CHARS
-        or _HIDDEN_UNICODE.search(value)
-        or any((key or char not in "\n\t") and is_control_or_format(char) for char in value)
+        or _HIDDEN_UNICODE.search(rest)
+        or any((key or char not in "\n\t") and is_control_or_format(char) for char in rest)
     ):
         raise ValueError("unsafe argument text")
     if key and (is_approval_secret_name(value) or any(char in value for char in "[]")):

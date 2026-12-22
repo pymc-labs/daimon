@@ -11,19 +11,11 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
-import aiohttp
-import discord
 import pytest
 from asyncpg import CannotConnectNowError  # pyright: ignore[reportMissingTypeStubs]
-from daimon.adapters.discord import bot as bot_module
 from daimon.adapters.discord import runtime as runtime_module
-from daimon.adapters.discord import signed_gateway as gateway_module
-from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.runtime import hold_worker_owner
-from daimon.adapters.discord.signed_events import GatewayState, SignedObservationHandle
-from daimon.adapters.discord.signed_gateway import SignedGateway
-from daimon.adapters.discord.signed_worker import WorkerConfig
-from daimon.core.config import Settings
+from daimon.core.config import McpSettings, Settings
 from daimon.core.stores.discord_message_admissions import claim_message
 from daimon.core.stores.thread_sessions import (
     list_orphaned_turns,
@@ -34,14 +26,14 @@ from daimon.core.stores.worker_ownership import owner_is_alive
 from daimon.testing.builders import new_thread_session
 from daimon.testing.db import build_test_engine, wipe_schema
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
+from daimon.testing.discord_builders import discord_runtime
 from daimon.testing.factories import make_tenant
-from discord.gateway import DiscordWebSocket, KeepAliveHandler
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker
 
 from .harness import make_bot
-from .signed_support import Clock, controlled_waits, private_gateway_key
+from .shared_fakes import controlled_waits
 
 
 @pytest.fixture
@@ -341,62 +333,9 @@ def worker_settings(
     )
 
 
-@pytest.mark.parametrize("construction_error", [None, RuntimeError, asyncio.CancelledError])
 @pytest.mark.usefixtures("db_clean")
-async def test_runtime_tolerates_observer_construction_failure(
-    worker_settings,
-    monkeypatch: pytest.MonkeyPatch,
-    construction_error,
-) -> None:
-    if construction_error:
-
-        def broken_observer(self, config, **kwargs):
-            raise construction_error("optional observer")
-
-        monkeypatch.setattr(SignedGateway, "__init__", broken_observer)
+async def test_runtime_owner_leaves_the_turn_pool_capacity_available(worker_settings) -> None:
     async with runtime_module.build_runtime(worker_settings) as runtime:
-        observer = runtime.signed_observer
-        if construction_error:
-            assert observer is None, "optional construction failed without affecting runtime"
-        else:
-            assert isinstance(observer, SignedGateway), "runtime uses the production producer"
-            assert observer.issued == 1, "the runtime observer received initial owner acquisition"
-            assert observer._config.owner_key == observer._verified_owner_key == runtime.owner_key
-            assert observer._config.allow_plaintext
-            assert observer._config.url == str(worker_settings.database.url)
-        bot = DaimonBot(runtime=runtime, intents=discord.Intents.default())
-        assert bot.runtime.signed_observer is observer, "the bot kept the same observer"
-        if observer is not None:
-            assert bot._audience_sync._signed_observer is observer
-            assert bot._member_sync._signed_observer is observer
-            assert bot._connection._update_references is observer._state_wrapper, (
-                "the SDK state callback is the observer's wrapper"
-            )
-            transport = AsyncMock(spec=aiohttp.ClientWebSocketResponse)
-            transport.receive.return_value = aiohttp.WSMessage(
-                aiohttp.WSMsgType.TEXT, '{"op":10,"d":{"heartbeat_interval":45000}}', ""
-            )
-            await bot._async_setup_hook()
-            monkeypatch.setattr(bot.http, "ws_connect", AsyncMock(return_value=transport))
-            monkeypatch.setattr(KeepAliveHandler, "start", lambda self: None)
-            socket = await DiscordWebSocket.from_client(bot, initial=True)
-            assert socket.log_receive is observer._receive_wrapper, (
-                "the SDK socket callback is the observer's wrapper"
-            )
-            assert socket.received_message is observer._received_message_wrapper
-
-            original_callback = None
-
-            def fail_install(bot, _observer):
-                nonlocal original_callback
-                original_callback = bot._connection._update_references
-                raise RuntimeError("observer installation failed")
-
-            monkeypatch.setattr(bot_module, "install_signed_observer", fail_install)
-            fallback_bot = DaimonBot(runtime=runtime, intents=discord.Intents.default())
-            assert fallback_bot._connection._update_references == original_callback, (
-                "an installation exception preserves the original state callback"
-            )
         engine = runtime.sessionmaker.kw["bind"]
         # The context-provider warmup borrows a turn-pool connection at startup;
         # stop it so only a misplaced owner connection could still be checked out.
@@ -404,160 +343,86 @@ async def test_runtime_tolerates_observer_construction_failure(
         assert engine.pool.checkedout() == 0, "the owner connection must not consume a turn slot"
         async with runtime.sessionmaker() as session:
             assert await owner_is_alive(session, runtime.owner_key)
-    if observer is not None:
-        assert observer._retired(), "runtime exit permanently retires the producer"
-        assert observer.stopped, "acknowledged owner unlock permits final stop"
-        assert observer._loop is None and observer._timer is None
 
 
-@pytest.fixture
-def controlled_worker(monkeypatch):
-    class Worker:
-        started = failed = exited = False
-
-        def __init__(self, _config, inbox, *, runner):
-            self.inbox = inbox
-            self.stop = MagicMock(wraps=inbox.stop)
-
-        def start(self):
-            self.started = self.inbox.started = True
-
-    monkeypatch.setattr(gateway_module, "SignedWorker", Worker)
-
-
-@pytest.mark.parametrize(
-    "outcome",
-    [
-        "unlocked",
-        "false_unlock",
-        "unlock_error",
-        "lost_commit",
-        "discard_error",
-        "close_error",
-        "retained_locks",
-    ],
-)
-async def test_owner_teardown_requires_unlock_acknowledgement(
-    worker_settings,
-    db_nullpool_engine,
-    db_schema,
-    monkeypatch,
-    owner_probe,
-    controlled_worker,
-    outcome,
+@pytest.mark.parametrize("fault", [None, "unlock", "commit", "close"])
+async def test_owner_teardown_frees_the_owner_key_even_when_a_step_fails(
+    db_nullpool_engine, owner_key, owner_probe, monkeypatch, fault
 ):
-    gateway_key = await private_gateway_key(db_nullpool_engine, db_schema, monkeypatch)
-    monkeypatch.setattr(
-        runtime_module, "GatewayLease", partial(runtime_module.GatewayLease, lock_key=gateway_key)
-    )
-    phases = []
     connection = None
-    scalar, commit = AsyncConnection.scalar, AsyncConnection.commit
-    close, discard = AsyncConnection.close, AsyncConnection.invalidate
-    discarding = False
+    unlocking = False
+    execute, commit, close = (
+        AsyncConnection.execute,
+        AsyncConnection.commit,
+        AsyncConnection.close,
+    )
 
-    async def unlock(actual, statement, params=None, **kwargs):
-        nonlocal discarding
+    async def execute_owner(actual, statement, *args, **kwargs):
+        nonlocal unlocking
         if actual is connection and "pg_advisory_unlock" in str(statement):
-            assert observer._retired() and not observer.stopped, "retire before owner unlock"
-            phases.append("unlock")
-            if outcome in {"unlock_error", "discard_error", "retained_locks"}:
-                discarding = True
+            unlocking = True
+            if fault == "unlock":
                 raise OSError("owner unlock failed")
-            if outcome == "false_unlock":
-                return False
-        return await scalar(actual, statement, params, **kwargs)
+        return await execute(actual, statement, *args, **kwargs)
 
-    async def acknowledge(actual):
-        if actual is connection and phases == ["unlock"]:
-            assert not observer.stopped, "unlock alone does not permit a stop"
-            await commit(actual)
-            phases.append("commit")
-            if outcome == "lost_commit":
-                raise OSError("owner commit acknowledgement lost")
-            return
+    async def commit_owner(actual):
+        if actual is connection and unlocking and fault == "commit":
+            raise OSError("owner commit failed")
         await commit(actual)
 
     async def close_owner(actual):
-        if actual is connection:
-            phases.append("close")
-            if outcome in {"unlocked", "close_error"}:
-                assert observer.stopped, "the owner unlock and commit permitted stop before close"
-            if outcome == "close_error" and not discarding:
-                raise OSError("owner close failed")
-            if outcome in {"retained_locks", "discard_error"}:
-                return
+        nonlocal fault
+        if actual is connection and fault == "close":
+            fault = None
+            raise OSError("owner close failed")
         await close(actual)
 
-    async def discard_owner(actual, *args, **kwargs):
-        nonlocal discarding
-        if actual is connection:
-            discarding = True
-            phases.append("discard")
-            if outcome == "retained_locks":
-                return
-            if outcome == "discard_error":
-                raise OSError("owner discard failed")
-        await discard(actual, *args, **kwargs)
-
-    monkeypatch.setattr(AsyncConnection, "scalar", unlock)
-    monkeypatch.setattr(AsyncConnection, "commit", acknowledge)
+    monkeypatch.setattr(AsyncConnection, "execute", execute_owner)
+    monkeypatch.setattr(AsyncConnection, "commit", commit_owner)
     monkeypatch.setattr(AsyncConnection, "close", close_owner)
-    monkeypatch.setattr(AsyncConnection, "invalidate", discard_owner)
-    try:
-        async with runtime_module.build_runtime(worker_settings) as runtime:
-            lease, observer = runtime.gateway_lease, runtime.signed_observer
-            assert lease is not None and isinstance(observer, SignedGateway)
-            await asyncio.wait_for(lease.acquire(runtime.ownership_lost), 5)
-            bot = make_bot(runtime)
-            observer.start(state=bot._signed_state)
-            assert observer._inbox.started and observer._timer is not None, "teardown starts live"
-            await owner_probe()
-            connection = lease._connection()
-            assert connection is not None, "teardown acts on the actual owner backend"
-
-        acknowledged = outcome in {"unlocked", "close_error"}
-        assert observer.stopped is acknowledged and observer._inbox.stopped is acknowledged
-        assert observer._worker.stop.call_count == int(acknowledged), (
-            "only acknowledged owner unlock permits the stop request"
-        )
-        assert observer._retired() and observer._loop is None and observer._timer is None, (
-            "runtime always detaches scheduling after retiring the producer"
-        )
-        if outcome == "retained_locks":
-            async with db_nullpool_engine.connect() as control:
-                assert await control.scalar(
-                    text("""SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory'
-                           AND granted AND pid = (SELECT pid FROM pg_locks WHERE locktype = 'advisory'
-                               AND granted AND objsubid = 1
-                               AND classid::bigint = (CAST(:owner AS bigint) >> 32)
-                               AND objid::bigint = (CAST(:owner AS bigint) & 4294967295))
-                           AND objsubid = 1
-                           AND classid::bigint = (CAST(:gateway AS bigint) >> 32)
-                           AND objid::bigint = (CAST(:gateway AS bigint) & 4294967295))"""),
-                    {"owner": runtime.owner_key, "gateway": gateway_key},
-                ), "successful local cleanup does not stand in for loss of the server lock pair"
-    finally:
-        if connection is not None and not connection.closed:
-            await discard(connection)
-            await close(connection)
-        if connection is not None:
-            observer.stop()
+    lost = asyncio.Event()
+    async with hold_worker_owner(
+        db_nullpool_engine, owner_key=owner_key, ownership_lost=lost
+    ) as lease:
+        await owner_probe()
+        await _assert_owner_lock(db_nullpool_engine, owner_key)
+        connection = lease._connection()
+        assert connection is not None, "teardown acts on the actual owner backend"
+    assert unlocking and connection.closed, "teardown reached the unlock and let the backend go"
+    assert not lost.is_set(), "a failed teardown step is not a lost owner"
+    async with db_nullpool_engine.connect() as control:
+        assert await control.scalar(
+            text("SELECT pg_try_advisory_lock(:key)"), {"key": owner_key}
+        ), "a successor can take the owner key at once"
 
 
-async def test_runtime_ends_scheduling_without_stopping_uncertain_worker(
-    worker_settings, db_nullpool_engine, db_schema, monkeypatch, owner_probe, controlled_worker
-):
+async def test_a_lease_lost_on_reconnect_drains_closes_the_client_and_exits(
+    db_nullpool_engine: AsyncEngine, owner_key: int, owner_probe, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another process took the gateway while this one had no database: it drains, closes its
+    Discord client and ends with status 1."""
     from daimon.adapters.discord import __main__ as entry
 
-    gateway_key = await private_gateway_key(db_nullpool_engine, db_schema, monkeypatch)
-    monkeypatch.setattr(
-        runtime_module, "GatewayLease", partial(runtime_module.GatewayLease, lock_key=gateway_key)
+    engine, gateway_key = db_nullpool_engine, owner_key + (1 << 30)
+    settings = MagicMock()
+    settings.mcp = McpSettings()
+    settings.discord.max_concurrent_turns_per_tenant = 3
+    settings.discord.thread_open_notice_after_s = 3.0
+    bot = make_bot(
+        discord_runtime(
+            settings=settings,
+            anthropic=AsyncMock(),
+            sessionmaker=async_sessionmaker(engine),
+            owner_key=owner_key,
+        )
     )
-    phases = []
-    exit_process = MagicMock()
+    exits = []
     deadline = MagicMock()
     schedule_exit = MagicMock(return_value=deadline)
+
+    def exit_process(status: int) -> None:
+        exits.append((status, bot.draining, bot.is_closed()))
+
     monkeypatch.setattr(entry, "os", SimpleNamespace(_exit=exit_process))
     monkeypatch.setattr(
         entry,
@@ -569,99 +434,29 @@ async def test_runtime_ends_scheduling_without_stopping_uncertain_worker(
             )
         ),
     )
-    observer = None
-    before_entry_retirement = []
-    retire = entry._retire_signed
-    disposed = []
-    dispose = AsyncEngine.dispose
-
-    def record_retirement(bot):
-        before_entry_retirement.append(bot.runtime.signed_observer._retired())
-        retire(bot)
-
-    async def record_disposal(engine, *args, **kwargs):
-        disposed.append((engine, observer._loop, observer._timer))
-        return await dispose(engine, *args, **kwargs)
-
-    monkeypatch.setattr(entry, "_retire_signed", record_retirement)
-    monkeypatch.setattr(AsyncEngine, "dispose", record_disposal)
-    try:
-        async with runtime_module.build_runtime(worker_settings) as runtime:
-            lease, observer = runtime.gateway_lease, runtime.signed_observer
-            assert lease is not None and isinstance(observer, SignedGateway)
-            await asyncio.wait_for(lease.acquire(runtime.ownership_lost), 5)
-            bot = make_bot(runtime)
-            observer.start(state=bot._signed_state)
-            assert observer._inbox.started and observer._timer is not None, "teardown starts live"
-            cleanup = []
-            deps = runtime.turn_deps
-
-            def watch_provider(provider, label):
-                close = type(provider).aclose
-
-                async def observed(actual, *args, **kwargs):
-                    if actual is provider:
-                        cleanup.append((label, observer._loop, observer._timer))
-                    return await close(actual, *args, **kwargs)
-
-                monkeypatch.setattr(type(provider), "aclose", observed)
-
-            watch_provider(deps.context_providers, "context")
-            watch_provider(deps.provider_clients, "clients")
-            ordinary_engine = runtime.sessionmaker.kw["bind"]
-            original_scalar = AsyncConnection.scalar
-
-            async def no_restoration(connection, statement, params=None, **kwargs):
-                if params and "acquired" in params:
-                    phases.append("lease refused")
-                    return False
-                return await original_scalar(connection, statement, params, **kwargs)
-
-            async def drain():
-                assert observer._retired(), "permanent loss retired before hard-exit drain entry"
-                assert not observer.stopped and not observer._inbox.stopped
-                phases.append("drain")
-
-            original_discard = observer.ownership_discarding
-
-            def record_discard():
-                phases.append("discard")
-                original_discard()
-
-            monkeypatch.setattr(AsyncConnection, "scalar", no_restoration)
-            monkeypatch.setattr(bot, "_drain_and_close", drain)
-            monkeypatch.setattr(observer, "ownership_discarding", record_discard)
-            watcher = asyncio.create_task(entry.drain_on_owner_loss(bot))
-            try:
-                await _terminate_owner(db_nullpool_engine, runtime.owner_key)
+    lost = bot.runtime.ownership_lost
+    async with hold_worker_owner(
+        engine, owner_key=owner_key, ownership_lost=lost, gateway_lock_key=gateway_key
+    ) as lease:
+        await asyncio.wait_for(lease.acquire(lost), 5)
+        watcher = asyncio.create_task(entry.drain_on_owner_loss(bot))
+        try:
+            await _terminate_owner(engine, owner_key)
+            async with engine.connect() as thief:
+                assert await thief.scalar(
+                    text("SELECT pg_try_advisory_lock(:key)"), {"key": gateway_key}
+                ), "another process takes the gateway"
+                await thief.commit()
+                assert not bot.draining and not bot.is_closed()
                 (await owner_probe()).set()
                 await asyncio.wait_for(watcher, 5)
-            finally:
-                if not watcher.done():
-                    watcher.cancel()
-                    await asyncio.gather(watcher, return_exceptions=True)
-            assert phases == ["discard", "lease refused", "drain"]
-            schedule_exit.assert_called_once_with(entry.OWNER_HARD_EXIT_S, exit_process, 1)
-            deadline.cancel.assert_called_once()
-            exit_process.assert_called_once_with(1)
-            assert lease._connection() is None, "no owner connection is available at teardown"
-            assert observer._verified_owner_key is None, (
-                "the failed revalidation cannot restore ownership"
-            )
-            assert observer._loop is not None, "runtime has not yet detached scheduling"
-        assert observer._loop is None and observer._timer is None
-        assert not observer.stopped and not observer._inbox.stopped
-        observer._worker.stop.assert_not_called()
-        assert before_entry_retirement == [True], (
-            "the owner guard retired before the independently scheduled entrypoint ran"
-        )
-        assert cleanup == [("context", None, None), ("clients", None, None)]
-        assert len(disposed) >= 2
-        assert disposed[-1] == (ordinary_engine, None, None)
-        assert all(loop is None and timer is None for _, loop, timer in disposed[-2:])
-    finally:
-        if observer is not None:
-            observer.stop()
+        finally:
+            if not watcher.done():
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+    assert exits == [(1, True, True)], "status 1, once, after the drain closed the client"
+    schedule_exit.assert_called_once_with(entry.OWNER_HARD_EXIT_S, exit_process, 1)
+    deadline.cancel.assert_called_once()
 
 
 async def test_connection_loss_cannot_reclaim_live_pending_message(
@@ -757,106 +552,11 @@ async def _terminate_owner(engine, owner_key):
         ), "the actual owner backend has shut down"
 
 
-@pytest.mark.parametrize(
-    "observer_error, production",
-    [(None, False), (RuntimeError, False), (asyncio.CancelledError, False), (None, True)],
-    ids=["record", "raised", "cancelled", "production"],
-)
-async def test_owner_observation_follows_probe_discard_and_verified_restore(
-    db_nullpool_engine,
-    owner_key,
-    owner_probe,
-    monkeypatch,
-    observer_error,
-    production,
-    controlled_worker,
-):
-    engine = db_nullpool_engine
-    recovered, lost = asyncio.Event(), asyncio.Event()
-    stages = []
-    original_scalar = AsyncConnection.scalar
-
-    class Sink:
-        def offer(self, notice):
-            stages.append(notice.kind)
-            if stages.count("ownership_restored") == 2:
-                recovered.set()
-            if observer_error:
-                raise observer_error("optional observer")
-            return True
-
-    async def verify(self, statement, params=None, **kwargs):
-        result = await original_scalar(self, statement, params, **kwargs)
-        if params and "acquired" in params:
-            assert result is True, "the verified replacement still holds its own acquisition"
-            stages.append("verified")
-        return result
-
-    monkeypatch.setattr(AsyncConnection, "scalar", verify)
-    observer = (
-        SignedGateway(WorkerConfig("", (), False, owner_key), clock=Clock())
-        if production
-        else SignedObservationHandle(sink=Sink())
-    )
-    reports = []
-    if production:
-        original_offer = observer._offer
-
-        def observe(kind, guild, tenant, payload):
-            if kind == "report":
-                reports.append((payload.verified_owner_key, stages[-1]))
-            else:
-                stages.append(kind)
-            original_offer(kind, guild, tenant, payload)
-
-        monkeypatch.setattr(observer, "_offer", observe)
-    async with hold_worker_owner(
-        engine,
-        owner_key=owner_key,
-        ownership_lost=lost,
-        gateway_lock_key=owner_key + (1 << 30),
-        signed_observer=observer,
-    ) as lease:
-        await asyncio.wait_for(lease.acquire(lost), 5)
-        if production:
-            observer.start(
-                state=lambda: GatewayState(frozenset(), True, None, False, True, False, 0)
-            )
-        await _terminate_owner(engine, owner_key)
-        (await owner_probe()).set()
-        if production:
-            await owner_probe()  # a new probe is armed only after verified recovery
-        else:
-            await asyncio.wait_for(recovered.wait(), timeout=3)
-        assert not lost.is_set(), "observer failure does not stop the owner"
-    assert stages == [
-        "ownership_restored",
-        "ownership_probe_failed",
-        "ownership_discarding",
-        "verified",
-        "ownership_restored",
-        "ownership_discarding",
-    ] + (["stop"] if production else []), (
-        "owner notices follow the actual recovery and cleanup boundaries"
-    )
-    if production:
-        assert reports == [
-            (owner_key, "ownership_restored"),
-            (None, "ownership_probe_failed"),
-            (None, "ownership_discarding"),
-            (owner_key, "ownership_restored"),
-            (None, "ownership_discarding"),
-        ], "active reports carry ownership evidence from the verified callback sequence"
-    else:
-        assert observer.issued == 5 and observer.lost_through == (5 if observer_error else 0)
-
-
 async def test_owner_retries_reconnect_error_but_stops_on_lease_mismatch(
     db_nullpool_engine, owner_key, owner_probe, monkeypatch
 ):
     engine = db_nullpool_engine
     lost = asyncio.Event()
-    observer = SignedObservationHandle()
     original_scalar = AsyncConnection.scalar
     failures = iter([SQLAlchemyError("temporary"), TimeoutError("temporary")])
     verification_attempts = []
@@ -879,7 +579,6 @@ async def test_owner_retries_reconnect_error_but_stops_on_lease_mismatch(
         owner_key=owner_key,
         ownership_lost=lost,
         gateway_lock_key=owner_key + (1 << 30),
-        signed_observer=observer,
     ) as lease:
         await lease.acquire(lost)
         await _terminate_owner(engine, owner_key)
@@ -888,4 +587,3 @@ async def test_owner_retries_reconnect_error_but_stops_on_lease_mismatch(
         (await owner_probe(1)).set()
         await asyncio.wait_for(lost.wait(), timeout=3)
     assert verification_attempts == ["verify", "verify", "verify"], "mismatch ends verification"
-    assert observer.issued == 3, "there is no restoration after a mismatch"

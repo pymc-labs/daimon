@@ -68,6 +68,7 @@ from .discord_admission import (
     scan_failures,
 )
 from .test_db_transient import ServerError, database_failures, propagation_cases, unreadable_failure
+from .test_door_selection import REVISE
 from .test_place_decision import _connecting
 from .test_signed_evidence import (
     AGENT,
@@ -250,7 +251,7 @@ class ReadSetup:
 async def read_setup(request, certified_room, origin_clock, monkeypatch):
     """An installed receiver. A parameter adds a paused write, with tool safety on or off."""
     safety = getattr(request, "param", None)
-    writes = () if safety is None else ("toggl_log",)
+    writes = () if safety is None else ("revise",)
     room = certified_room
     account_id = room.caller.person
     settings = Settings.model_validate(
@@ -273,7 +274,8 @@ async def read_setup(request, certified_room, origin_clock, monkeypatch):
                                 ["read", "read"],
                                 ["summary", "read"],
                                 *([name, "write"] for name in writes),
-                            ]
+                            ],
+                            "cards": {tool: REVISE for tool in writes},
                         },
                     }
                 ]
@@ -650,7 +652,7 @@ async def test_read_dispatch_and_release_keep_the_original_request(api, read_set
 )
 async def test_an_installed_write_is_never_dispatched(api, read_setup):
     setup = read_setup
-    await _refused(setup, api, "access", tool_name="toggl_log")
+    await _refused(setup, api, "access", tool_name="revise")
     assert not setup.script.requests, "refused before the installation is read"
     dispatch = await _dispatch(setup, api)
     assert dispatch.operation == OPERATION, "the read beside it still works"
@@ -2590,7 +2592,7 @@ async def test_live_discord_finished_scan_is_not_joined(read_setup, failed):
             discord.server.hooks["channels"] = refuse
         release.set()
         result = await first
-        assert (result == "denied") if failed else isinstance(result, LiveGuild)
+        assert (result == "bot_refused") if failed else isinstance(result, LiveGuild)
         assert isinstance(await late[0], LiveGuild)
     assert discord.server.reads["members"] == 2
 
@@ -2663,7 +2665,7 @@ async def test_live_discord_request_after_an_abandoned_scan_starts_its_own(read_
 @pytest.mark.parametrize(
     ("case", "outcome", "reason"),
     [
-        ("coded", "denied", "http_403"),
+        ("coded", "bot_refused", "http_403"),
         ("changed", "unavailable", "structure_changed"),
         ("uncoded", "unavailable", "http_403"),
         ("complete", None, None),

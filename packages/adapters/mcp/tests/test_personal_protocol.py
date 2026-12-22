@@ -339,9 +339,9 @@ async def test_personal_request_requires_its_exact_raw_path(
             (
                 b'{"jsonrpc":"2.0","id":9,"method":"ping","params":{"_meta":{"identity":"example"}}}',
             ),
-            400,
+            "2025-06-18",
             [82],
-            400,
+            "2025-06-18",
             [82],
             id="protocol-metadata",
         ),
@@ -843,12 +843,18 @@ _EXTRAS = {
             {"jsonrpc": "2.0", "id": "7", "method": "initialize", "params": _INIT},
             id="initialize",
         ),
+        pytest.param(
+            {"jsonrpc": "2.0", "id": 0, "method": "initialize"},
+            _INIT | {"protocolVersion": "2099-01-01"},
+            {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": _INIT},
+            id="unknown-version",
+        ),
         pytest.param(json.loads(PING), _EXTRAS, json.loads(PING), id="ping"),
         pytest.param(json.loads(ACK), _EXTRAS, json.loads(ACK), id="initialized"),
     ],
 )
 async def test_personal_handshake_forwards_only_protocol_fields(base, params, expected):
-    original = base | {"params": params}
+    original = base | {"params": params | {"_meta": {"daimon/audience": "client-only"}}}
     raw = json.dumps(original).encode()
     chunks = (raw[:12], raw[12:])
     request, reads = _request(chunks, raw_path=PATH.encode(), headers=(VERSION,))
@@ -876,10 +882,9 @@ async def test_personal_handshake_forwards_only_protocol_fields(base, params, ex
     "params",
     [
         {"identity": "example"},
-        _INIT | {"protocolVersion": "unsupported"},
+        _INIT | {"protocolVersion": 1},
         _INIT | {"capabilities": []},
         _INIT | {"clientInfo": {"name": "editor", "version": 1}},
-        _INIT | {"_meta": {}},
     ],
 )
 async def test_personal_initialize_requires_valid_parameters(params):

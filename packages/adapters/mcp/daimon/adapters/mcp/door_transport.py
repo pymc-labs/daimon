@@ -25,6 +25,8 @@ log = structlog.get_logger(__name__)
 _METHODS = frozenset(
     {"initialize", "notifications/initialized", "ping", "tools/list", "tools/call"}
 )
+_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
+_NEWEST_PROTOCOL = max(_PROTOCOLS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,7 +60,7 @@ class DoorRequest:
 
 
 def request_envelope(content: bytes) -> dict[str, JsonValue]:
-    """Refuse batches and caller-supplied signing metadata before dispatch."""
+    """Refuse batches and rebuild the request without caller metadata before dispatch."""
     return _request_body(strict_json(content.decode("utf-8")))
 
 
@@ -114,8 +116,10 @@ def _request_body(body: JsonValue) -> dict[str, JsonValue]:
     elif not isinstance(body.get("id"), int | str) or isinstance(body["id"], bool):
         raise ValueError("invalid request ID")
     params = body.get("params", {})
-    if not isinstance(params, dict) or "_meta" in params:
+    if not isinstance(params, dict):
         raise ValueError("invalid params")
+    # The caller's `_meta` is ignored, so it can never stand in for Daimon's signed audience.
+    params = {key: value for key, value in params.items() if key != "_meta"}
     outbound: dict[str, JsonValue] = {"jsonrpc": "2.0", "method": method}
     if "id" in body:
         outbound["id"] = body["id"]
@@ -124,7 +128,6 @@ def _request_body(body: JsonValue) -> dict[str, JsonValue]:
         client = params.get("clientInfo")
         if (
             not isinstance(version, str)
-            or not supported_door_protocol(version)
             or not isinstance(params.get("capabilities"), dict)
             or not isinstance(client, dict)
             or not isinstance(client.get("name"), str)
@@ -132,7 +135,8 @@ def _request_body(body: JsonValue) -> dict[str, JsonValue]:
         ):
             raise ValueError("invalid initialization")
         outbound["params"] = {
-            "protocolVersion": version,
+            # MCP: a server answers an unknown version with one it supports.
+            "protocolVersion": version if supported_door_protocol(version) else _NEWEST_PROTOCOL,
             "capabilities": {},
             "clientInfo": {"name": client["name"], "version": client["version"]},
         }
@@ -441,6 +445,8 @@ def _public_result(method: str, result: dict[str, JsonValue]) -> dict[str, JsonV
             _public_object(capabilities["tools"])
             public_capabilities["tools"] = {}
         public = _public_fields(result, "protocolVersion")
+        if public["protocolVersion"] not in _PROTOCOLS:
+            raise ValueError("invalid receiver response")
         public["capabilities"] = public_capabilities
         public["serverInfo"] = _public_fields(
             _public_object(result.get("serverInfo")), "name", "version"
@@ -536,18 +542,25 @@ def door_bearer(request: Request) -> str | None:
     return token
 
 
+def canonical_door_path(request: Request, name: str) -> bool:
+    return _canonical_path(request, f"{RELAY_PATH}/{name}")
+
+
 def canonical_door_post(request: Request, name: str) -> bool:
     return canonical_post(request, f"{RELAY_PATH}/{name}")
 
 
 def canonical_post(request: Request, path: str) -> bool:
+    return request.method == "POST" and _canonical_path(request, path)
+
+
+def _canonical_path(request: Request, path: str) -> bool:
     # ASGI routing establishes the mount. A proxy may have terminated TLS or removed
     # a path prefix before handing off the request.
     root = request.scope.get("root_path", "").rstrip("/")
     actual = request.scope["path"]
     return (
-        request.method == "POST"
-        and actual in (path, root + path)
+        actual in (path, root + path)
         and request.scope.get("raw_path") == actual.encode("utf-8")
         and not request.scope.get("query_string")
     )
@@ -563,7 +576,7 @@ async def parse_door_request(
 
 
 def supported_door_protocol(protocol: str) -> bool:
-    return protocol in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
+    return protocol in _PROTOCOLS
 
 
 async def parse_door_body(
@@ -578,7 +591,10 @@ async def parse_door_body(
         return BufferedDoorReply(400)
     protocol = request.headers.get("MCP-Protocol-Version", PROTOCOL_VERSION)
     if not supported_door_protocol(protocol):
-        return BufferedDoorReply(400)
+        # No version is agreed before `initialize`, so an unknown header is ignored there.
+        if body["method"] != "initialize":
+            return BufferedDoorReply(400)
+        protocol = PROTOCOL_VERSION
     return DoorRequest(body, protocol)
 
 
@@ -602,6 +618,12 @@ async def buffer_door_reply(
     protocol = admitted.protocol
     if not supported_door_protocol(protocol):
         return BufferedDoorReply(400)
+    if method == "initialize":
+        # The header names the version the body asks for.
+        params = body["params"]
+        assert isinstance(params, dict)
+        protocol = params["protocolVersion"]
+        assert isinstance(protocol, str)
     reads = frozenset(tool for tool, kind in server.door.tools if kind == "read")
     if method == "tools/call":
         params = body["params"]

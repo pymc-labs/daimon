@@ -472,7 +472,11 @@ async def test_personal_protocol_decisions(build, monkeypatch, method, variant):
     else:
         assert first.admitted == request
 
-    release = await case.decide(admitted=first.admitted, previous=first)
+    # Caller metadata is dropped, so it does not make the stored request a different one.
+    repeated = first.admitted
+    if method != "tools/list":  # A listing keeps whether it sent `params` at all.
+        repeated.body["params"] = repeated.body.get("params", {}) | {"_meta": {"progressToken": 2}}
+    release = await case.decide(admitted=repeated, previous=first)
     assert isinstance(release, api.PersonalRelease)
     assert release.original is first
     assert calculate.await_count == confirm.await_count == 2
@@ -788,7 +792,7 @@ async def _live_decision(room, request, discord, entrance, asked=None):
         ("asker-left", "membership"),
         ("asker-role", "connection"),
         ("relink", "membership"),
-        ("coded", "membership"),
+        ("coded", "unavailable"),
         ("uncoded", "unavailable"),
         ("history", "unavailable"),
         ("empty-internal", "membership"),
@@ -1132,7 +1136,6 @@ async def test_personal_sync_restarts_cleanly(build, monkeypatch, result):
         ("protocol", "unavailable"),
         ("body", "unavailable"),
         ("tuple", "unavailable"),
-        ("metadata", "unavailable"),
         ("challenge", "hub"),
         ("cli-user", "membership"),
         ("document", "unavailable"),
@@ -1206,8 +1209,6 @@ async def test_personal_dispatch_refusal(build, monkeypatch, fault, expected):
         options["admitted"] = DoorRequest({"jsonrpc": "2.0"}, PROTOCOL_VERSION)
     elif fault == "tuple":
         options["admitted"].body["params"]["arguments"]["items"] = (1, 2)
-    elif fault == "metadata":
-        options["admitted"].body["params"]["_meta"] = {}
     elif fault == "challenge":
         hub.failure = response
     elif fault == "cli-user":

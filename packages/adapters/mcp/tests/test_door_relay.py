@@ -175,28 +175,24 @@ async def test_live_discord_room_factory(read_setup):
     )
     headers = {"authorization": f"Bearer {setup.issued.token}"}
 
-    async def post(target):
-        transport = httpx.ASGITransport(app=target)
-        async with httpx.AsyncClient(transport=transport, base_url="https://app.example") as http:
-            return await http.post(PATH, headers=headers, json=CALL)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://app.example"
+    ) as http:
+        refused = await http.post(PATH, json=CALL)
+        assert (refused.status_code, refused.content) == (401, b"")
+        assert setup.discord.bot_reads == 0 and not setup.script.requests
 
-    assert (await post(app)).status_code == 503, "the public route stays closed"
-    assert setup.discord.bot_reads == 0 and not setup.script.requests
+        settings.environment.name = "staging"
+        setup.queue()
+        response = await http.post(PATH, headers=headers, json=CALL)
+        assert (response.status_code, response.content) == (200, GENERIC)
+        assert setup.discord.bot_reads == 0, "a lane bot reads only its configured servers"
 
-    room = Starlette(
-        routes=[Route("/mcp-identity/{name:path}", app.state.signed_room, methods=["POST"])]
-    )
-    settings.environment.name = "staging"
-    setup.queue()
-    response = await post(room)
+        settings.environment.name = ""
+        setup.queue()
+        response = await http.post(PATH, headers=headers, json=CALL)
     assert (response.status_code, response.content) == (200, GENERIC)
-    assert setup.discord.bot_reads == 0, "a lane bot reads only its configured servers"
-
-    settings.environment.name = ""
-    setup.queue()
-    response = await post(room)
-    assert (response.status_code, response.content) == (200, GENERIC)
-    assert await asyncio.gather(*shared) == ["denied"]
+    assert await asyncio.gather(*shared) == ["bot_refused"]
     assert setup.discord.bot_reads == 1
     assert setup.discord.server.reads == {"guild": 1, "channels": 1, "threads": 1, "members": 1}
     assert await setup.stored() == (None, None)
@@ -358,9 +354,10 @@ async def wire(tmp_path):
             assert request.headers["Content-Type"] == "application/json"
             assert request.headers["Accept-Encoding"] == "identity"
             assert request.headers["Accept"] == "application/json, text/event-stream"
-            assert request.headers["MCP-Protocol-Version"] == "2025-06-18"
             assert "x-private" not in request.headers
             envelope = await request.json()
+            version = envelope.get("params", {}).get("protocolVersion", "2025-06-18")
+            assert request.headers["MCP-Protocol-Version"] == version
             identity = await observed.receiver.token(
                 request.headers["Authorization"], envelope["method"]
             )
@@ -660,7 +657,7 @@ async def test_door_handler_admits_the_body_once(discovery, wire, name, valid_be
     [
         ("valid", 200, 3),
         ("protocol", 400, 2),
-        ("metadata", 400, 2),
+        ("metadata", 200, 2),
         ("malformed", 400, 2),
         ("declared-size", 413, 0),
         ("streamed-size", 413, 2),
@@ -690,6 +687,9 @@ async def test_admission_consumes_only_the_expected_body(
         headers["mcp-protocol-version"] = "unsupported"
     elif case == "metadata":
         body = LIST | {"params": {"_meta": {"daimon/audience": "caller-value"}}}
+        discovery.queue(cold=True)
+        # The simulated receiver refuses any `_meta` on a listing.
+        wire.replies.append(_json_reply(b'{"jsonrpc":"2.0","id":9,"result":{"tools":[]}}'))
     elif case == "malformed":
         body = CALL | {"params": {"name": 9}}
     elif case == "declared-size":
@@ -706,10 +706,10 @@ async def test_admission_consumes_only_the_expected_body(
         response = await endpoint.request(body, headers=headers, content=content)
     assert (response.status_code, response.content) == (
         status,
-        b'{"jsonrpc":"2.0","id":9,"result":{"tools":[]}}' if case == "valid" else b"",
+        b'{"jsonrpc":"2.0","id":9,"result":{"tools":[]}}' if status == 200 else b"",
     )
     assert len(endpoint.receives) == receives
-    assert len(wire.calls) == (1 if case == "valid" else 0)
+    assert len(wire.calls) == (1 if status == 200 else 0)
     assert not _read_events(logs, "door.read_signed")
     assert not _read_events(logs, "door.read_released")
     if status != 200:
@@ -1307,7 +1307,7 @@ async def test_discovery_classifies_database_only_failures_through_transaction_e
     "read_setup", [False, True], indirect=True, ids=["safety-off", "safety-on"]
 )
 async def test_installed_write_is_never_signed(signed_call, read_setup, wire):
-    write = CALL | {"params": {"name": "toggl_log", "arguments": {}}}
+    write = CALL | {"params": {"name": "revise", "arguments": {}}}
     with capture_logs() as logs:
         response = await signed_call.request(write)
     assert (response.status_code, response.content) == (200, GENERIC)

@@ -657,165 +657,41 @@ def test_signed_scan_leaves_out_places_it_cannot_use():
     )
 
 
-@pytest.mark.parametrize("observer_error", [None, RuntimeError, asyncio.CancelledError])
-async def test_on_parsed_preserves_ordinary_result_and_failures(observer_error):
+async def test_servers_read_at_once_keep_their_own_answers():
     servers = {gid: _payloads(fake.RestServer(gid)) for gid in (fake.GUILD, fake.GUILD + 1)}
-    calls, scans = [], {}
+    before = copy.deepcopy(servers)
+    calls = []
     reached, release = asyncio.Event(), asyncio.Event()
-
-    class DecodedResponse(httpx.Response):
-        def __init__(self, value):
-            super().__init__(200)
-            self.value = value
-
-        def json(self):
-            return self.value
 
     async def transport(request):
         _, _, _, guild_id, *suffix = request.url.path.strip("/").split("/")
-        gid = int(guild_id)
-        route = suffix[0] if suffix else "guild"
+        gid, route = int(guild_id), suffix[0] if suffix else "guild"
         calls.append((gid, route))
         if route == "guild" and gid == fake.GUILD:
             reached.set()
             await release.wait()
-        if route == "members":
-            assert request.url.params == httpx.QueryParams({"after": "0", "limit": "1000"})
-            return DecodedResponse(servers[gid]["member_pages"][0])
-        return DecodedResponse(servers[gid][route])
+        payload = servers[gid]
+        return httpx.Response(
+            200, json=payload["member_pages"][0] if route == "members" else payload[route]
+        )
 
-    def observe(scan):
-        scans[scan.guild_id] = scan
-        if observer_error is not None:
-            raise observer_error("optional observer")
-
-    clock = 2.0
-    second_now = NOW + timedelta(seconds=1)
-    reader = DiscordRestReader(
-        SecretStr("example"), transport=httpx.MockTransport(transport), monotonic=lambda: clock
-    )
-    reader.limits.global_until = 1.0
-    first = asyncio.create_task(reader.read(fake.GUILD, now=NOW, on_parsed=observe))
+    reader = DiscordRestReader(SecretStr("example"), transport=httpx.MockTransport(transport))
+    later = NOW + timedelta(seconds=1)
+    first = asyncio.create_task(reader.read(fake.GUILD, now=NOW))
     try:
         await asyncio.wait_for(reached.wait(), timeout=2)
-        second = await reader.read(fake.GUILD + 1, now=second_now, on_parsed=observe)
-        assert str(fake.GUILD) not in scans, "an incomplete simultaneous scan has no callback"
+        second = await reader.read(fake.GUILD + 1, now=later)
+        assert not first.done(), "a held server does not hold the next one"
     finally:
         release.set()
-        first_snapshot = await first
-    for snapshot, now in [(first_snapshot, NOW), (second, second_now)]:
-        scan = scans[snapshot.guild_id]
-        payloads = servers[int(snapshot.guild_id)]
-        assert scan.snapshot is snapshot and scan.now is now
-        assert scan.guild is payloads["guild"] and scan.channels is payloads["channels"]
-        assert (
-            scan.threads is payloads["threads"]
-            and scan.member_pages[0] is payloads["member_pages"][0]
-        )
-        before = copy.deepcopy(payloads)
-        expected = (
-            (ScanFacts({}, ()), "40")
-            if scan.guild_id == str(fake.GUILD)
-            else ValidationError("overwrite_role_unresolved")
-        )
-        assert (
-            _signed_result(
-                validate_rest_payloads(
-                    scan.guild_id,
-                    guild=scan.guild,
-                    channels=scan.channels,
-                    threads=scan.threads,
-                    member_pages=scan.member_pages,
-                    bot_user_id=str(fake.BOT),
-                    now=now,
-                )
-            )
-            == expected
-        ), "signed validation runs separately on the captured payload"
-        assert snapshot_from_payloads(scan.guild_id, now=now, **payloads) == snapshot, (
-            "signed validation preserves the ordinary result"
-        )
-        assert payloads == before, "signed validation leaves the captured input untouched"
+    for snapshot, gid, now in [
+        (await first, fake.GUILD, NOW),
+        (second, fake.GUILD + 1, later),
+    ]:
+        assert snapshot == snapshot_from_payloads(str(gid), now=now, **before[gid])
     assert sorted(calls) == [
-        (gid, route)
-        for gid in (fake.GUILD, fake.GUILD + 1)
-        for route in ("channels", "guild", "members", "threads")
-    ]
-    assert reader.limits.global_until == 1.0 and not reader.limits.routes
-    scans.clear()
-    del servers[fake.GUILD]["guild"]["owner_id"]
-    with pytest.raises(ReadFailed, match="owner_id_missing"):
-        await reader.read(fake.GUILD, now=NOW, on_parsed=observe)
-    reached.clear()
-    release.clear()
-    cancelled = asyncio.create_task(reader.read(fake.GUILD, now=NOW, on_parsed=observe))
-    await asyncio.wait_for(reached.wait(), timeout=2)
-    cancelled.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await cancelled
-    assert not scans, "failed and cancelled ordinary reads do not invoke the callback"
-
-
-@pytest.mark.parametrize("observer_error", [RuntimeError, asyncio.CancelledError])
-@pytest.mark.usefixtures("db_clean")
-async def test_audience_parsed_failure_records_loss_on_the_actual_observer(
-    db_committing_engine, monkeypatch, observer_error
-):
-    from daimon.adapters.discord.member_sync import tenant_of
-    from daimon.adapters.discord.signed_events import ReadyAllocation
-    from daimon.adapters.discord.signed_worker import Offered
-    from sqlalchemy.ext.asyncio import async_sessionmaker
-
-    from .signed_support import OWNER, ActiveHandle, Clock, Probe, connect
-    from .test_audience_sync import START, World, _setup, _status
-    from .test_audience_sync import Clock as OrdinaryClock
-
-    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
-    async with sessions() as session:
-        await _setup(session)
-    clock, world = OrdinaryClock(), World()
-    observer = ActiveHandle(OWNER, clock=Clock(), guilds=(fake.GUILD,))
-    client, _, _ = await connect(observer, bot_user_id=str(fake.BOT))
-    observer.ownership_restored()
-    inbox = observer.bind(asyncio.get_running_loop())
-    Probe().drain(inbox)
-    inbox.worker_at = 0.0
-    tenant = tenant_of(fake.GUILD)
-    allocation = ReadyAllocation(tenant, 1, START, 1, observer.socket_epoch, OWNER, str(fake.BOT))
-    assert inbox.put_ready(fake.GUILD, Offered(allocation, 0.0)), "the callback needs a real ticket"
-    audience = world.sync(sessions, clock, signed_observer=observer, reader={"retry_backoff_s": 0})
-    parsed, published = [], []
-    publish = audience._publish
-
-    def broken_callback(ticket, scan):
-        parsed.append((ticket, scan, observer.issued))
-        raise observer_error("optional observer")
-
-    async def record_publication(guild, tenant_id, snapshot, **kwargs):
-        published.append((snapshot, observer.lost_through))
-        return await publish(guild, tenant_id, snapshot, **kwargs)
-
-    monkeypatch.setattr(observer, "parsed", broken_callback)
-    monkeypatch.setattr(audience, "_publish", record_publication)
-    try:
-        assert await asyncio.wait_for(audience.reconcile(world.guild), 5), (
-            "ordinary publication succeeds"
-        )
-        assert len(parsed) == 1, "the reader invoked the ticketed production callback"
-        ((_, scan, issued),) = parsed
-        ((snapshot, loss),) = published
-        assert loss == issued + 1, (
-            "the actual handle recorded loss before the publication transaction"
-        )
-        assert scan.snapshot is snapshot, "the original reader result reaches the transaction"
-        assert world.server.reads["members"] == 1, "observer failure adds no requests"
-        status = await _status(sessions, clock)
-        assert status is not None and status.usable, (
-            "a separate transaction sees the ordinary publication"
-        )
-    finally:
-        observer.stop()
-        await client.close()
+        (gid, route) for gid in servers for route in ("channels", "guild", "members", "threads")
+    ], "each server is asked for each route once"
 
 
 @pytest.mark.parametrize(

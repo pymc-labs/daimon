@@ -17,13 +17,18 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.stores import audience_facts as facts_store
 from daimon.core.stores import workspace_members as members_store
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.tenants import set_provision_status
 from daimon.testing.factories import make_tenant
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    AsyncSessionTransaction,
+    async_sessionmaker,
+)
 
 from . import audience_fakes as fake
-from .signed_support import OWNER, ActiveHandle, Clock, drain, hold_exit
 
 _GUILD = 123456789012345678
 _OWNER, _MOD, _PLAIN, _BOT = 11, 22, 33, 44
@@ -59,93 +64,6 @@ async def _rows(factory: async_sessionmaker[AsyncSession]) -> dict[str, bool]:
         return {user_id: is_admin for user_id, is_admin in rows.tuples()}
 
 
-@pytest.mark.parametrize("outcome", ["normal", "timeout", "cancelled", "archived"])
-async def test_mirror_brackets_the_real_reload_and_each_member_write(
-    db_session, db_session_factory, monkeypatch, outcome
-):
-    from daimon.core.stores.tenants import set_provision_status
-
-    audience, sync, gate = await _with_room_facts(db_session, db_session_factory)
-    tenant = tenant_of(_GUILD)
-    observer = ActiveHandle(OWNER, clock=Clock(), guilds=(_GUILD,))
-    inbox = observer.bind(asyncio.get_running_loop())
-    drain(inbox)
-    monkeypatch.setattr(sync, "_signed_observer", observer)
-    guild = _guild()
-    request = audience.request_reconcile
-    begin = db_session_factory.begin
-    boundaries = []
-    calls = []
-
-    def active():
-        return observer.writers[tenant].mirror_active
-
-    def reconcile(actual):
-        calls.append((actual, active(), [n.kind for n in drain(inbox)]))
-        request(actual)
-
-    @asynccontextmanager
-    async def transaction():
-        async with begin() as session:
-            boundaries.append(("enter", active()))
-            yield session
-            boundaries.append(("exit", active()))
-
-    factory = MagicMock()
-    factory.begin = transaction
-    monkeypatch.setattr(sync, "_sessionmaker", factory)
-    monkeypatch.setattr(audience, "request_reconcile", reconcile)
-    if outcome == "archived":
-        await set_provision_status(db_session_factory, tenant_id=tenant, archive=True)
-    if outcome in {"timeout", "cancelled"}:
-        error = TimeoutError() if outcome == "timeout" else asyncio.CancelledError()
-        guild.chunk.side_effect = error
-
-    try:
-        if outcome in {"timeout", "cancelled"}:
-            with pytest.raises(type(error)) as caught:
-                await sync.reload(guild)
-            assert caught.value is error
-        else:
-            await sync.reload(guild)
-        assert calls == [(guild, 1, ["mirror_started"])], (
-            "reload entry precedes the actual reconcile request"
-        )
-        notices = drain(inbox)
-        ok = outcome == "normal"
-        assert [n.kind for n in notices] == ["mirror_finished"] + ([] if ok else ["invalidate"])
-        finished = notices[0].payload
-        assert (finished.state.mirror_active, finished.ok, finished.is_reload) == (0, ok, True)
-        if not ok:
-            assert notices[1].payload == "mirror_failed"
-        assert boundaries == (
-            [] if outcome in {"timeout", "cancelled"} else [("enter", 1), ("exit", 1)]
-        )
-        if not ok:
-            return
-
-        for operation, args in (
-            (sync.joined, (_member(guild, 55),)),
-            (sync.admins_changed, (guild, [guild.members[2]])),
-            (sync.left, (_GUILD, 55)),
-            (sync.removed, (_GUILD,)),
-        ):
-            boundaries.clear()
-            await operation(*args)
-            assert boundaries == [("enter", 1), ("exit", 1)]
-            pair = drain(inbox)
-            assert [n.kind for n in pair] == ["mirror_started", "mirror_finished"]
-            assert all(n.tenant_id == tenant for n in pair)
-            assert pair[0].payload.mirror_active == 1
-            assert pair[1].payload.state.mirror_active == 0
-            assert pair[1].payload.ok and not pair[1].payload.is_reload
-        assert observer.lost_through == 0
-    finally:
-        gate.set()
-        await asyncio.wait_for(audience.settle(), 5)
-        observer.stop()
-
-
 async def test_the_list_follows_reload_and_events(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -174,26 +92,17 @@ async def test_the_list_follows_reload_and_events(
     assert await _rows(db_session_factory) == {}
 
 
-async def test_a_server_without_an_install_is_not_listed(
+@pytest.mark.parametrize("archived", [False, True])
+async def test_a_server_without_a_live_install_is_not_listed(
+    db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    archived: bool,
 ) -> None:
-    observer = ActiveHandle(OWNER, clock=Clock(), guilds=(_GUILD,))
-    inbox = observer.bind(asyncio.get_running_loop())
-    drain(inbox)
-    sync = MemberSync(db_session_factory, signed_observer=observer)
-    try:
-        await sync.reload(_guild())
-        notices = drain(inbox)
-        assert [notice.kind for notice in notices] == [
-            "mirror_started",
-            "mirror_finished",
-            "invalidate",
-        ], "skipped replacement still finishes the mirror operation"
-        assert (notices[1].payload.ok, notices[1].payload.is_reload) == (False, True)
-        assert notices[2].payload == "mirror_failed"
-    finally:
-        observer.stop()
-
+    if archived:
+        await make_tenant(db_session, platform="discord", workspace_id=str(_GUILD))
+        await db_session.commit()
+        await set_provision_status(db_session_factory, tenant_id=tenant_of(_GUILD), archive=True)
+    await MemberSync(db_session_factory).reload(_guild())
     assert await _rows(db_session_factory) == {}
 
 
@@ -221,207 +130,90 @@ async def test_a_leave_and_a_demotion_during_a_reload_are_not_undone(
 
 
 @pytest.mark.usefixtures("db_clean")
+@pytest.mark.parametrize("failure", [None, "sql", "cancelled"])
 async def test_a_leave_landing_during_the_reload_write_is_written_again(
-    db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+    db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, failure: str | None
 ) -> None:
-    """A leave noted after the reload laid events over its read, while it writes, is
-    written once more after the reload commits."""
+    """A leave noted after the reload laid events over its read, while it writes, is written
+    once more after the reload commits. When that second write fails, the reload says so."""
     factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     async with factory.begin() as session:
         await make_tenant(session, platform="discord", workspace_id=str(_GUILD))
-    observer = ActiveHandle(OWNER, clock=Clock(), guilds=(_GUILD,))
-    inbox = observer.bind(asyncio.get_running_loop())
-    drain(inbox)
-    sync = MemberSync(
-        factory, clock=lambda: datetime(2026, 5, 1, tzinfo=UTC), signed_observer=observer
-    )
-    real = members_store.replace_members
-    real_apply = members_store.apply_changes
+    sync = MemberSync(factory, clock=lambda: datetime(2026, 5, 1, tzinfo=UTC))
+    error = {
+        "sql": OperationalError("UPDATE", {}, Exception("transaction failed")),
+        "cancelled": asyncio.CancelledError(),
+    }.get(failure or "")
     real_begin = factory.begin
-    overlay_entered, finish_overlay = asyncio.Event(), asyncio.Event()
-    overlay_session: AsyncSession | None = None
-    leaves: list[asyncio.Task[None]] = []
-
-    async def replace_with_a_leave(session: AsyncSession, **kwargs: Any) -> None:
-        assert observer.writers[tenant_of(_GUILD)].mirror_active == 1, (
-            "reload enters before writing"
-        )
-        leaves.append(asyncio.create_task(sync.left(_GUILD, _PLAIN)))
-        await asyncio.wait_for(leaves[-1], 5)
-        await real(session, **kwargs)
-
-    async def overlay_with_reload_active(session: AsyncSession, **kwargs: Any) -> None:
-        nonlocal overlay_session
-        overlay_session = session
-        await real_apply(session, **kwargs)
+    transactions: list[str] = []
 
     @asynccontextmanager
     async def begin():
+        name = ("reload", "leave", "late write")[len(transactions)]
+        transactions.append(name)
         async with real_begin() as session:
             yield session
-            if session is overlay_session:
-                overlay_entered.set()
-                await finish_overlay.wait()
+            if name == "reload":
+                # The list is written but not committed: the leave finds nothing to delete.
+                await asyncio.wait_for(asyncio.create_task(sync.left(_GUILD, _PLAIN)), 5)
+            elif name == "late write":
+                assert "33" in await _rows(factory), "the reload brought the leaver back"
+                if error is not None:
+                    raise error
 
-    monkeypatch.setattr(members_store, "replace_members", replace_with_a_leave)
-    monkeypatch.setattr(members_store, "apply_changes", overlay_with_reload_active)
     monkeypatch.setattr(factory, "begin", begin)
     reload = asyncio.create_task(sync.reload(_guild()))
-    barrier = asyncio.create_task(overlay_entered.wait())
-    try:
-        async with asyncio.timeout(5):
-            done, _ = await asyncio.wait({reload, barrier}, return_when=asyncio.FIRST_COMPLETED)
-            if reload in done:
-                await reload
-            assert overlay_entered.is_set(), "the late overlay reached transaction exit"
-            assert observer.writers[tenant_of(_GUILD)].mirror_active == 1, (
-                "reload spans the overlay commit"
-            )
-            assert "33" in await _rows(factory), "another transaction sees the pre-overlay list"
-            finish_overlay.set()
-            await reload
-        started, left, left_done, reload_done = drain(inbox)
-        assert [
-            started.payload.mirror_active,
-            left.payload.mirror_active,
-            left_done.payload.state.mirror_active,
-            reload_done.payload.state.mirror_active,
-        ] == [1, 2, 1, 0], "the two committed operations have independent activity"
-    finally:
-        finish_overlay.set()
-        barrier.cancel()
-        await asyncio.wait_for(asyncio.gather(reload, barrier, return_exceptions=True), 5)
-        observer.stop()
-
-    assert "33" not in await _rows(factory), "the leave stands after the reload"
+    (outcome,) = await asyncio.wait_for(asyncio.gather(reload, return_exceptions=True), 5)
+    assert transactions == ["reload", "leave", "late write"]
+    assert type(outcome) is type(error)
+    assert ("33" in await _rows(factory)) is (error is not None), "the leave stands once written"
 
 
 @pytest.mark.usefixtures("db_clean")
-@pytest.mark.parametrize(
-    "exit", ["normal", "sql", "timeout", "cancelled", "lost_ack", "commit_cancel"]
-)
-async def test_reload_overlay_completes_the_mirror_at_every_transaction_exit(
-    db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, exit: str
+async def test_a_reload_cancelled_while_its_late_write_commits_still_removes_the_leaver(
+    db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The reload-overlay family of the writer completion inventory: the late overlay's
-    transaction exits normally, with an SQL error, a timeout, a cancellation or a lost
-    commit acknowledgement, and the reload's mirror activity ends exactly once."""
+    """The commit already under way is not lost: the reload reports the cancel, and the
+    leave still lands."""
     factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     async with factory.begin() as session:
         await make_tenant(session, platform="discord", workspace_id=str(_GUILD))
-    tenant = tenant_of(_GUILD)
-    observer = ActiveHandle(OWNER, clock=Clock(), guilds=(_GUILD,))
-    inbox = observer.bind(asyncio.get_running_loop())
-    drain(inbox)
-    sync = MemberSync(
-        factory, clock=lambda: datetime(2026, 5, 1, tzinfo=UTC), signed_observer=observer
-    )
-    real, real_apply, real_begin = (
-        members_store.replace_members,
-        members_store.apply_changes,
-        factory.begin,
-    )
-    failure: BaseException | None = {
-        "sql": OperationalError("UPDATE", {}, Exception("transaction failed")),
-        "timeout": TimeoutError(),
-        "cancelled": asyncio.CancelledError(),
-        "lost_ack": OperationalError("COMMIT", {}, Exception("acknowledgement lost")),
-    }.get(exit)
-    overlay_session: AsyncSession | None = None
-    barrier: list[int] = []
-
-    async def replace_with_a_leave(session: AsyncSession, **kwargs: Any) -> None:
-        await asyncio.wait_for(asyncio.create_task(sync.left(_GUILD, _PLAIN)), 5)
-        await real(session, **kwargs)
-
-    async def overlay(session: AsyncSession, **kwargs: Any) -> None:
-        nonlocal overlay_session
-        overlay_session = session
-        await real_apply(session, **kwargs)
-        if exit == "cancelled":
-            barrier.append(observer.writers[tenant].mirror_active)
-            drain(inbox)
-            assert failure is not None
-            raise failure
+    sync = MemberSync(factory, clock=lambda: datetime(2026, 5, 1, tzinfo=UTC))
+    real_begin, real_exit = factory.begin, AsyncSessionTransaction.__aexit__
+    sessions: list[AsyncSession] = []
+    committing, release = asyncio.Event(), asyncio.Event()
+    exits: list[asyncio.Task[Any] | None] = []
 
     @asynccontextmanager
     async def begin():
-        chosen = False
         async with real_begin() as session:
+            sessions.append(session)
+            first = len(sessions) == 1
             yield session
-            if session is overlay_session:
-                chosen = True
-                barrier.append(observer.writers[tenant].mirror_active)
-                drain(inbox)
-                if failure is not None and exit != "lost_ack":
-                    raise failure
-        if chosen and failure is not None and exit == "lost_ack":
-            raise failure
+            if first:
+                await asyncio.wait_for(asyncio.create_task(sync.left(_GUILD, _PLAIN)), 5)
 
-    monkeypatch.setattr(members_store, "replace_members", replace_with_a_leave)
-    monkeypatch.setattr(members_store, "apply_changes", overlay)
+    async def held_exit(transaction: Any, exc_type: Any, exc: Any, traceback: Any) -> Any:
+        if len(sessions) == 3 and transaction.session is sessions[2] and exc_type is None:
+            exits.append(asyncio.current_task())
+            committing.set()
+            await release.wait()
+        return await real_exit(transaction, exc_type, exc, traceback)
+
     monkeypatch.setattr(factory, "begin", begin)
+    monkeypatch.setattr(AsyncSessionTransaction, "__aexit__", held_exit)
+    reload = asyncio.create_task(sync.reload(_guild()))
     try:
-        if exit == "commit_cancel":
-            completions = []
-            offer = inbox.offer
-
-            def observe(notice):
-                if notice.kind == "mirror_finished" and notice.payload.is_reload:
-                    completions.append(
-                        (
-                            notice.payload.state.mirror_active,
-                            notice.payload.ok,
-                            observer.lost_through,
-                        )
-                    )
-                return offer(notice)
-
-            monkeypatch.setattr(inbox, "offer", observe)
-            reload = asyncio.create_task(sync.reload(_guild()))
-            async with hold_exit(
-                monkeypatch, reload, lambda session: session is overlay_session
-            ) as committing:
-                assert barrier == [1] and observer.writers[tenant].mirror_active == 1
-                assert observer.lost_through == 0
-                assert "33" in await _rows(factory)
-                reload.cancel()
-                (outcome,) = await asyncio.wait_for(
-                    asyncio.gather(reload, return_exceptions=True), 5
-                )
-                assert isinstance(outcome, asyncio.CancelledError) and not committing.done()
-                assert len(completions) == 1 and completions[0][:2] == (0, False)
-                assert completions[0][2] > inbox.base_issued, (
-                    "an unresolved overlay exit loses continuity before mirror completion"
-                )
-                assert inbox.lost and not observer._eligible_for_service()
-                assert "33" in await _rows(factory)
-            assert "33" not in await _rows(factory), "the interrupted overlay actually committed"
-            assert observer.writers[tenant].mirror_active == 0
-            assert observer.lost_through > inbox.base_issued
-            return
-        reload = asyncio.create_task(sync.reload(_guild()))
+        await asyncio.wait_for(committing.wait(), 5)
+        assert "33" in await _rows(factory), "the reload brought the leaver back"
+        reload.cancel()
         (outcome,) = await asyncio.wait_for(asyncio.gather(reload, return_exceptions=True), 5)
-        assert barrier == [1], "only the reload is active at its overlay's transaction exit"
-        if failure is None:
-            assert outcome is None
-        else:
-            assert type(outcome) is type(failure), "the overlay's failure propagates"
-        notices = drain(inbox)
-        assert [n.kind for n in notices] == ["mirror_finished"] + (
-            ["invalidate"] if failure is not None else []
-        ), "the mirror finishes once, and a failed exit invalidates"
-        finished = notices[0].payload
-        assert (finished.state.mirror_active, finished.ok, finished.is_reload) == (
-            0,
-            failure is None,
-            True,
-        )
-        if failure is not None:
-            assert notices[1].payload == "mirror_failed"
-        assert observer.writers[tenant].mirror_active == 0
+        assert isinstance(outcome, asyncio.CancelledError)
+        assert "33" in await _rows(factory), "the late write is still not committed"
     finally:
-        observer.stop()
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*filter(None, exits), return_exceptions=True), 5)
+    assert "33" not in await _rows(factory), "the interrupted write committed"
 
 
 async def test_a_stuck_or_failing_server_leaves_the_rest_to_load(
