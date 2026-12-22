@@ -57,7 +57,7 @@ async def removed_agent(
 
         def archive_request(request: httpx.Request) -> httpx.Response:
             if (request.method, request.url.path) == ("GET", "/v1/agents"):
-                return list_response([])
+                return list_response([agent.model_dump(mode="json")])
             assert (request.method, request.url.path) == (
                 "POST",
                 "/v1/agents/agent_example/archive",

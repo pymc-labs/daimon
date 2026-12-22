@@ -20,21 +20,21 @@ import anthropic as anthropic_errors
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.core.agent_ownership import agent_name_lock, record_agent_creator
+from daimon.core.agent_ownership import (
+    agent_name_lock,
+    agent_records_in_transaction,
+    own_agent_names,
+    record_agent_creator,
+)
 from daimon.core.anthropic_guard import AnthropicDisabled
 from daimon.core.authz import Subject
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_environments import sealed_pick_refusal
 from daimon.core.defaults.ma_index import find_agents_by_daimon_tag, list_agents_by_tenant
-from daimon.core.defaults.metadata import (
-    LEGACY_BUILTIN_AGENT_NAME,
-    MA_METADATA_KEY_NAME,
-    is_renamed_seeded_record,
-)
 from daimon.core.defaults.owned import AgentNameTaken
 from daimon.core.defaults.reconcile_agents import reconcile_agent
 from daimon.core.defaults.report import Action, ResourceOutcome
-from daimon.core.errors import AgentNameCollision, DaimonError
+from daimon.core.errors import AgentNameCollision, DaimonError, UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_server_url import canonical_mcp_url
 from daimon.core.memory_resource import archive_memory_store_for_agent
@@ -49,9 +49,10 @@ from daimon.core.stores.access_policy import (
     PolicyBusyError,
     load_access_policy,
     lock_access_policy,
-    policy_write_transaction,
+    lock_policy_writes_exclusive_retrying,
     set_access_policy,
 )
+from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.stores.scoped_config_read import list_channels_picking_agent
 from daimon.core.stores.scoped_config_write import clear_agent_references
 from mux.contracts.ids import Scope
@@ -78,15 +79,14 @@ async def create_user_agent(
     Names are tenant-wide identity (reconcile dedup and the resolver key on
     tenant and name only), so any existing agent with the name refuses it,
     with `AgentNameCollision(taken_message)`; so does another agent's reader
-    variant name (`AgentNameReserved`). With a creator, the check and the
-    create run under the name lock, and the create never updates an agent that
-    took the name meanwhile, so nobody owns or rewrites someone else's agent.
+    variant name (`AgentNameReserved`). With a database, the check and create run
+    under the name lock. The create refuses a name another agent took meanwhile.
     `account_id` is the metadata stamp (the workspace account), not the owner.
     `managed=False`: a seeded-looking agent would be swept by the next defaults
     apply because it is not in the seeded spec list.
     """
     async with contextlib.AsyncExitStack() as stack:
-        if sessionmaker is not None and creator_account_id is not None:
+        if sessionmaker is not None:
             await stack.enter_async_context(
                 agent_name_lock(sessionmaker, tenant_id=tenant_id, name=spec.name)
             )
@@ -254,12 +254,9 @@ async def archive_memory_store_best_effort(
         )
 
 
-def _own_names(name: str, agent: BetaManagedAgentsAgent) -> tuple[str, ...]:
-    config_name = agent.metadata.get(MA_METADATA_KEY_NAME)
-    own = (name, agent.name, config_name)
-    if any(n and is_renamed_seeded_record(n, agent.metadata) for n in (agent.name, config_name)):
-        own = (*own, LEGACY_BUILTIN_AGENT_NAME)
-    return tuple(dict.fromkeys(n for n in own if n))
+class AgentArchiveChanged(UserFacingError):
+    def __init__(self) -> None:
+        super().__init__("The agent changed. Find it by its current name and try again.")
 
 
 async def archive_sealed_refusal(
@@ -276,7 +273,7 @@ async def archive_sealed_refusal(
     that picks it changes only from inside, so the archive is refused before any write.
     """
     channels = await list_channels_picking_agent(
-        session, tenant_id=tenant_id, agent_names=_own_names(name, agent)
+        session, tenant_id=tenant_id, agent_names=own_agent_names(name, agent)
     )
     return await sealed_pick_refusal(
         session,
@@ -298,18 +295,28 @@ async def archive_agent_and_cleanup(
     scope: Scope,
 ) -> None:
     """Archive an authorized agent and release its names before archiving memory."""
-    names = _own_names(name, agent)
-    async with agent_name_lock(sessionmaker, tenant_id=tenant_id, name=name, aliases=names):
-        active = await list_agents_by_tenant(client, tenant_id=tenant_id, records=sessionmaker)
+    names = own_agent_names(name, agent)
+    async with agent_name_lock(
+        sessionmaker, tenant_id=tenant_id, name=name, aliases=names
+    ) as session:
+        records = await agent_records_in_transaction(session)
+        active = await list_agents_by_tenant(client, tenant_id=tenant_id, records=records)
+        live = next((other for other in active if other.id == agent.id), None)
+        if live is None or not set(own_agent_names("", live)).issubset(names):
+            raise AgentArchiveChanged()
         used = {
-            alias for other in active if other.id != agent.id for alias in _own_names("", other)
+            alias
+            for other in active
+            if other.id != agent.id
+            for alias in own_agent_names("", other)
         }
-        await archive_agent(client, agent.id, scope=scope, records=sessionmaker)
+        await archive_agent(client, live.id, scope=scope, records=records)
         await _forget_archived_agent(
-            sessionmaker,
+            session,
             tenant_id=tenant_id,
             names=tuple(alias for alias in names if alias not in used),
-            agent=agent,
+            agent=live,
+            keep_avatars=frozenset(map(normalize_agent_name, used)),
         )
 
     # Memory bindings use the archived UUID and can be retired after name reuse.
@@ -323,22 +330,22 @@ async def archive_agent_and_cleanup(
 
 
 async def _forget_archived_agent(
-    sessionmaker: async_sessionmaker[AsyncSession],
+    session: AsyncSession,
     *,
     tenant_id: uuid.UUID,
     names: tuple[str, ...],
     agent: BetaManagedAgentsAgent,
+    keep_avatars: frozenset[str],
 ) -> None:
     if names:
         try:
-            async with policy_write_transaction(sessionmaker, tenant_id=tenant_id) as session:
+            async with session.begin_nested():
+                await lock_policy_writes_exclusive_retrying(session, tenant_id=tenant_id)
                 await lock_access_policy(session, tenant_id=tenant_id)
                 policy = await load_access_policy(session, tenant_id=tenant_id)
                 updated = without_agent_rules(policy, names)
                 if updated != policy:
                     await set_access_policy(session, tenant_id=tenant_id, policy=updated)
-                await _clear_references(session, tenant_id=tenant_id, names=names, agent=agent)
-            return
         except (AccessPolicyUnreadable, PolicyBusyError):
             _log.warning(
                 "agent_lifecycle.agent_rule_kept",
@@ -347,8 +354,9 @@ async def _forget_archived_agent(
                 ma_agent_id=agent.id,
                 exc_info=True,
             )
-    async with sessionmaker.begin() as session:
-        await _clear_references(session, tenant_id=tenant_id, names=names, agent=agent)
+    await _clear_references(
+        session, tenant_id=tenant_id, names=names, agent=agent, keep_avatars=keep_avatars
+    )
 
 
 async def _clear_references(
@@ -357,9 +365,15 @@ async def _clear_references(
     tenant_id: uuid.UUID,
     names: tuple[str, ...],
     agent: BetaManagedAgentsAgent,
+    keep_avatars: frozenset[str],
 ) -> None:
     for each in names:
-        await clear_agent_references(session, tenant_id=tenant_id, agent_name=each)
+        await clear_agent_references(
+            session,
+            tenant_id=tenant_id,
+            agent_name=each,
+            keep_avatar=normalize_agent_name(each) in keep_avatars,
+        )
     # No agents table to cascade from: drop the rows keyed by the agent's id.
     agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id)
     await connector_tokens.delete_connector_tokens_for_agent(session, agent_id=agent_uuid)

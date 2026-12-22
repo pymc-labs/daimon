@@ -171,6 +171,7 @@ async def clear_agent_references(
     *,
     tenant_id: uuid.UUID,
     agent_name: str,
+    keep_avatar: bool = False,
 ) -> int:
     """Clear every channel- and tenant-scope row in one tenant that names an agent.
 
@@ -191,7 +192,8 @@ async def clear_agent_references(
 
     Returns the number of scope rows cleared. The caller owns the transaction.
     """
-    await delete_avatar(session, tenant_id=tenant_id, agent_name=agent_name)
+    if not keep_avatar:
+        await delete_avatar(session, tenant_id=tenant_id, agent_name=agent_name)
     return await _clear_references(
         session, tenant_id=tenant_id, field="agent_name", value=agent_name
     )

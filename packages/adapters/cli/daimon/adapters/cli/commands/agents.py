@@ -44,6 +44,7 @@ from daimon.core.agent_convert import (
 from daimon.core.agent_fork import copy_agent
 from daimon.core.agent_identity import ensure_agent_face
 from daimon.core.agent_lifecycle import archive_agent_and_cleanup
+from daimon.core.agent_ownership import agent_name_lock
 from daimon.core.agent_rename import AgentRenamePlan, rename_user_agent
 from daimon.core.authz import Subject
 from daimon.core.config import load_settings, load_turn_settings
@@ -681,45 +682,48 @@ async def agents_create(
         await get_or_create_cli_principal(
             session, tenant_id=tenant_id, os_user=rt.settings.cli.local_user
         )
-    # Session closed. MA calls below.
-    # Tenant-scoped collision pre-check MUST precede reconcile_agent — reconcile
-    # silently UPDATEs an existing name instead of raising (name-as-identity).
-    # ANY match in this tenant blocks the create regardless of owner.
-    matches = await find_agents_by_daimon_tag(
-        rt.anthropic, tenant_id=tenant_id, name=spec.name, records=rt.sessionmaker
-    )
-    if matches:
-        raise StoreError(
-            f"agent {spec.name!r} already exists in this server — pick a different name, "
-            "or use 'daimon agents update' to modify it."
+    async with agent_name_lock(rt.sessionmaker, tenant_id=tenant_id, name=spec.name):
+        # Session closed. MA calls below.
+        # Tenant-scoped collision pre-check MUST precede reconcile_agent — reconcile
+        # silently UPDATEs an existing name instead of raising (name-as-identity).
+        # ANY match in this tenant blocks the create regardless of owner.
+        matches = await find_agents_by_daimon_tag(
+            rt.anthropic, tenant_id=tenant_id, name=spec.name, records=rt.sessionmaker
         )
-    await refuse_reader_name_in_tenant(
-        rt.anthropic, tenant_id=tenant_id, name=spec.name, records=rt.sessionmaker
-    )
-    public_url = str(rt.settings.mcp.public_url) if rt.settings.mcp.public_url is not None else None
-    door_names = rt.settings.mcp_identity.door_names
-    if adds_or_repoints_door(
-        (),
-        ((str(server["name"]), str(server["url"])) for server in spec.mcp_servers or []),
-        door_names,
-    ):
-        raise SpecError(DOOR_CONNECTION_REFUSAL)
-    # Route through reconcile_agent so the daimon-mcp server + its mcp_toolset are
-    # merged into the payload, credential guidance is applied, and spec_hash is
-    # stamped. managed=False keeps user-owned agents out of the defaults-apply sweep.
-    # account_id: use the guild account so the panel can edit CLI-created agents.
-    await reconcile_agent(
-        rt.anthropic,
-        spec,
-        tenant_id=tenant_id,
-        dry_run=False,
-        account_id=derive_guild_account_uuid(tenant_id),
-        public_url=public_url,
-        door_names=door_names,
-        managed=False,
-        references=rt.sessionmaker,
-        sessions=rt.sessionmaker,
-    )
+        if matches:
+            raise StoreError(
+                f"agent {spec.name!r} already exists in this server — pick a different name, "
+                "or use 'daimon agents update' to modify it."
+            )
+        await refuse_reader_name_in_tenant(
+            rt.anthropic, tenant_id=tenant_id, name=spec.name, records=rt.sessionmaker
+        )
+        public_url = (
+            str(rt.settings.mcp.public_url) if rt.settings.mcp.public_url is not None else None
+        )
+        door_names = rt.settings.mcp_identity.door_names
+        if adds_or_repoints_door(
+            (),
+            ((str(server["name"]), str(server["url"])) for server in spec.mcp_servers or []),
+            door_names,
+        ):
+            raise SpecError(DOOR_CONNECTION_REFUSAL)
+        # Route through reconcile_agent so the daimon-mcp server + its mcp_toolset are
+        # merged into the payload, credential guidance is applied, and spec_hash is
+        # stamped. managed=False keeps user-owned agents out of the defaults-apply sweep.
+        # account_id: use the guild account so the panel can edit CLI-created agents.
+        await reconcile_agent(
+            rt.anthropic,
+            spec,
+            tenant_id=tenant_id,
+            dry_run=False,
+            account_id=derive_guild_account_uuid(tenant_id),
+            public_url=public_url,
+            door_names=door_names,
+            managed=False,
+            references=rt.sessionmaker,
+            sessions=rt.sessionmaker,
+        )
     await ensure_agent_face(
         rt.sessionmaker,
         tenant_id=tenant_id,
@@ -1345,14 +1349,9 @@ async def agents_archive(
     yes: bool,
     selector: TenantSelector | None = None,
 ) -> None:
-    """Archive an agent, its memory store, its rule and every scope row that names it.
+    """Archive an agent and clear its unclaimed names under the name locks.
 
-    Same three-step shape as the MCP archive tool and the Slack panel delete:
-    archive the MA agent, archive its memory store best-effort, then drop its
-    rule and clear the scope rows if its name is still free.
-    Without the clear, a channel or tenant default naming this agent survives
-    the archive and turn resolution misses instead of falling through the
-    cascade.
+    Best-effort memory archival follows after the name locks are released.
     """
     async with rt.sessionmaker() as session, session.begin():
         override = await resolve_tenant_override(session, selector)
@@ -1495,31 +1494,36 @@ async def agents_fork(
         await get_or_create_cli_principal(
             session, tenant_id=tenant_id, os_user=rt.settings.cli.local_user
         )
-    # Session closed. MA calls below.
-    # Tenant-scoped collision pre-check on the destination name.
-    # ANY match in this tenant blocks the fork regardless of owner.
-    dst_matches = await find_agents_by_daimon_tag(
-        rt.anthropic, tenant_id=tenant_id, name=dst, records=rt.sessionmaker
-    )
-    if dst_matches:
-        raise StoreError(f"agent {dst!r} already exists in this server — pick a different name.")
-    source = await find_agent_by_daimon_tag(
-        rt.anthropic, tenant_id=tenant_id, name=src, records=rt.sessionmaker
-    )
-    if source is None:
-        raise StoreError(f"no agent named {src!r} in your account or system defaults.")
-    public_url = str(rt.settings.mcp.public_url) if rt.settings.mcp.public_url is not None else None
-    copy = await copy_agent(
-        rt.anthropic,
-        rt.sessionmaker,
-        tenant_id=tenant_id,
-        source=source,
-        new_name=dst,
-        public_url=public_url,
-        # The CLI is the deployment operator.
-        subject=Subject(is_admin=True, operator=True),
-        default_agent_name=rt.deployment_default.agent_name,
-    )
+    async with agent_name_lock(rt.sessionmaker, tenant_id=tenant_id, name=dst):
+        # Session closed. MA calls below.
+        # Tenant-scoped collision pre-check on the destination name.
+        # ANY match in this tenant blocks the fork regardless of owner.
+        dst_matches = await find_agents_by_daimon_tag(
+            rt.anthropic, tenant_id=tenant_id, name=dst, records=rt.sessionmaker
+        )
+        if dst_matches:
+            raise StoreError(
+                f"agent {dst!r} already exists in this server — pick a different name."
+            )
+        source = await find_agent_by_daimon_tag(
+            rt.anthropic, tenant_id=tenant_id, name=src, records=rt.sessionmaker
+        )
+        if source is None:
+            raise StoreError(f"no agent named {src!r} in your account or system defaults.")
+        public_url = (
+            str(rt.settings.mcp.public_url) if rt.settings.mcp.public_url is not None else None
+        )
+        copy = await copy_agent(
+            rt.anthropic,
+            rt.sessionmaker,
+            tenant_id=tenant_id,
+            source=source,
+            new_name=dst,
+            public_url=public_url,
+            # The CLI is the deployment operator.
+            subject=Subject(is_admin=True, operator=True),
+            default_agent_name=rt.deployment_default.agent_name,
+        )
     await ensure_agent_face(
         rt.sessionmaker,
         tenant_id=tenant_id,

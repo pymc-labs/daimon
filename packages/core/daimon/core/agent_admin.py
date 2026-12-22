@@ -18,6 +18,7 @@ from daimon.core.agent_editing import (
 )
 from daimon.core.agent_fork import AgentCopy, copy_agent
 from daimon.core.agent_lifecycle import (
+    AgentArchiveChanged,
     archive_agent_and_cleanup,
     archive_sealed_refusal,
 )
@@ -150,14 +151,17 @@ async def archive(
         )
     if refusal is not None:
         raise AgentEditError(refusal, kind="forbidden")
-    await archive_agent_and_cleanup(
-        deps.client,
-        deps.session_factory,
-        tenant_id=actor.tenant_id,
-        name=name,
-        agent=agent,
-        scope=actor.scope(),
-    )
+    try:
+        await archive_agent_and_cleanup(
+            deps.client,
+            deps.session_factory,
+            tenant_id=actor.tenant_id,
+            name=name,
+            agent=agent,
+            scope=actor.scope(),
+        )
+    except AgentArchiveChanged as exc:
+        raise AgentEditError(str(exc), kind="conflict") from exc
     if audited is not None:
         async with deps.session_factory() as session, session.begin():
             await audited(session, name)

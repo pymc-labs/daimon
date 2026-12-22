@@ -3981,7 +3981,9 @@ async def test_update_agent_impl_raises_clear_error_when_skills_exceed_org_cap(
 # block (panel parity — D-06b re-key closes that window).
 
 
-async def test_create_agent_impl_rejects_guild_stamped_name_collision() -> None:
+async def test_create_agent_impl_rejects_guild_stamped_name_collision(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
     """create_agent raises ToolError when a guild-stamped agent with the same name exists."""
     tenant_id = uuid.uuid4()
     account_id = uuid.uuid4()
@@ -4017,7 +4019,7 @@ async def test_create_agent_impl_rejects_guild_stamped_name_collision() -> None:
     spec = AgentSpec(name="demo", model="claude-opus-4-5")
     auth = auth_identity(account_id, tenant_id)
     with pytest.raises(ToolError, match="already exists"):
-        await _create_agent_impl(_runtime(client), auth, spec)
+        await _create_agent_impl(_runtime(client, session_factory=db_session_factory), auth, spec)
 
 
 async def test_fork_agent_impl_rejects_guild_stamped_name_collision(
@@ -4119,7 +4121,9 @@ async def test_fork_agent_impl_new_copy_if_taken_takes_the_next_free_name(
     assert result.name == "daimon-argon-3", "the result names the new copy"
 
 
-async def test_create_agent_rejects_name_held_by_other_owner() -> None:
+async def test_create_agent_rejects_name_held_by_other_owner(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
     """create_agent raises ToolError when any same-name agent exists in the tenant,
     regardless of owner. Inverted from the previous owner-scoped check — personal-stamped
     agents now also block (tenant-scoped name uniqueness matches the ma_index identity model).
@@ -4159,7 +4163,7 @@ async def test_create_agent_rejects_name_held_by_other_owner() -> None:
     spec = AgentSpec(name="demo", model="claude-opus-4-5")
     auth = auth_identity(account_id, tenant_id)
     with pytest.raises(ToolError, match="already exists"):
-        await _create_agent_impl(_runtime(client), auth, spec)
+        await _create_agent_impl(_runtime(client, session_factory=db_session_factory), auth, spec)
 
 
 async def test_fork_agent_rejects_new_name_held_by_other_owner(

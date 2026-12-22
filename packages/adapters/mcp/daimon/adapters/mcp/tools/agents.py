@@ -60,7 +60,11 @@ from daimon.core.admin_actions import DelegatedAction
 from daimon.core.agent_changes import change_model
 from daimon.core.agent_fork import copy_agent
 from daimon.core.agent_identity import queue_agent_face
-from daimon.core.agent_lifecycle import archive_agent_and_cleanup, archive_sealed_refusal
+from daimon.core.agent_lifecycle import (
+    AgentArchiveChanged,
+    archive_agent_and_cleanup,
+    archive_sealed_refusal,
+)
 from daimon.core.agent_mcp_credentials import agent_mcp_write_lock
 from daimon.core.agent_ownership import agent_name_lock, member_copies_lock
 from daimon.core.anthropic_guard import anthropic_configured
@@ -1561,14 +1565,17 @@ async def _archive_agent_impl(
         )
     if refusal is not None:
         raise ToolError(f"{refusal} Do not retry.")
-    await archive_agent_and_cleanup(
-        runtime.client,
-        runtime.session_factory,
-        tenant_id=auth.tenant_id,
-        name=name,
-        agent=agent,
-        scope=resource_scope(tenant_id=str(auth.tenant_id), account_id=str(auth.account_id)),
-    )
+    try:
+        await archive_agent_and_cleanup(
+            runtime.client,
+            runtime.session_factory,
+            tenant_id=auth.tenant_id,
+            name=name,
+            agent=agent,
+            scope=resource_scope(tenant_id=str(auth.tenant_id), account_id=str(auth.account_id)),
+        )
+    except AgentArchiveChanged as exc:
+        raise ToolError(str(exc)) from exc
 
 
 async def _capture_backend_source(

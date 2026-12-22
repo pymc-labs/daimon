@@ -556,12 +556,14 @@ async def test_archiving_an_agent_clears_its_shared_copies_through_the_delete_pa
         scope, f"root:{gone}:1:openai", agent(scope, "openai"), expected_revision=0
     )
 
-    await _forget_archived_agent(
-        sessions,
-        tenant_id=tenant,
-        names=("doomed",),
-        agent=ma_agent(id="ag_doomed", name="doomed", tenant_id=tenant),
-    )
+    async with sessions.begin() as session:
+        await _forget_archived_agent(
+            session,
+            tenant_id=tenant,
+            names=("doomed",),
+            keep_avatars=frozenset(),
+            agent=ma_agent(id="ag_doomed", name="doomed", tenant_id=tenant),
+        )
 
     assert await _rows(sessions, held) == (0, 0), "the archive flow removes the thread's copies"
     assert await _rows(sessions, other) == (1, 1), "another agent's shared copy stays"

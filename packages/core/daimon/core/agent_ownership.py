@@ -14,9 +14,17 @@ import uuid
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 
+import anyio
 import structlog
+from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.defaults.metadata import (
+    LEGACY_BUILTIN_AGENT_NAME,
+    MA_METADATA_KEY_NAME,
+    is_renamed_seeded_record,
+)
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import agent_owners, security_audit
+from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.stores.agent_owners import ForeignOwnerError as ForeignOwnerError
 from daimon.core.stores.agent_owners import InactiveOwnerError as InactiveOwnerError
 from daimon.core.stores.identity import find_platform_principal
@@ -30,7 +38,7 @@ async def lock_agent_names(
     session: AsyncSession, *, tenant_id: uuid.UUID, names: Sequence[str]
 ) -> None:
     """Hold the tenant's name locks in sorted order until the transaction ends."""
-    for name in sorted(set(names)):
+    for name in sorted({normalize_agent_name(name) for name in names}):
         await session.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
             {"key": f"agent_name:{tenant_id}:{name}"},
@@ -44,11 +52,42 @@ async def agent_name_lock(
     tenant_id: uuid.UUID,
     name: str,
     aliases: Sequence[str] = (),
-) -> AsyncIterator[None]:
+) -> AsyncIterator[AsyncSession]:
     """Serialize changes to an agent name and its aliases, until the block ends."""
-    async with sessionmaker() as session, session.begin():
-        await lock_agent_names(session, tenant_id=tenant_id, names=(name, *aliases))
-        yield
+    session = sessionmaker()
+    try:
+        transaction = await session.begin()
+        try:
+            await lock_agent_names(session, tenant_id=tenant_id, names=(name, *aliases))
+            yield session
+        except BaseException:
+            with anyio.CancelScope(shield=True):
+                await transaction.rollback()
+            raise
+        else:
+            await transaction.commit()
+    finally:
+        with anyio.CancelScope(shield=True):
+            await session.close()
+
+
+def own_agent_names(name: str, agent: BetaManagedAgentsAgent) -> tuple[str, ...]:
+    config_name = agent.metadata.get(MA_METADATA_KEY_NAME)
+    own = (name, agent.name, config_name)
+    if any(n and is_renamed_seeded_record(n, agent.metadata) for n in (agent.name, config_name)):
+        own = (*own, LEGACY_BUILTIN_AGENT_NAME)
+    return tuple(dict.fromkeys(n for n in own if n))
+
+
+async def agent_records_in_transaction(
+    session: AsyncSession,
+) -> async_sessionmaker[AsyncSession]:
+    """Give synchronous record operations savepoints on the caller's connection."""
+    return async_sessionmaker(
+        bind=await session.connection(),
+        join_transaction_mode="create_savepoint",
+        expire_on_commit=False,
+    )
 
 
 @asynccontextmanager

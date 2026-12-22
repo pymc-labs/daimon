@@ -815,13 +815,25 @@ async def test_rename_user_agent_when_undoing_then_still_holds_its_locks(
 ) -> None:
     await _tenant_with_routines(db_session, _OWN)
     state = FakeMAState()
-    _seed(state, _own_agent())
+    _seed(
+        state,
+        ma_agent(
+            id="ag_internal",
+            name="provider-name",
+            tenant_id=_TENANT,
+            metadata={MA_METADATA_KEY_NAME: _OWN},
+        ),
+        _seeded_default(),
+    )
     free: list[bool] = []
     real = agent_rename._move_back  # pyright: ignore[reportPrivateUsage]
     keys = [
         _reconcile.reconcile_lock_key(_TENANT),
         f"agent_name:{_TENANT}:{_OWN}",
         f"agent_name:{_TENANT}:default",
+        f"agent_name:{_TENANT}:provider-name",
+        f"agent_name:{_TENANT}:daimon",
+        f"agent_name:{_TENANT}:default-seeded-retired-20261121",
     ]
 
     async def probe(*args: object, **kwargs: object) -> None:
@@ -837,9 +849,11 @@ async def test_rename_user_agent_when_undoing_then_still_holds_its_locks(
     monkeypatch.setattr(agent_rename, "_move_back", probe)
 
     with pytest.raises(APIStatusError):
-        await _rename_own(db_session_factory, state, refuse_update="ag_internal")
+        await _rename_own(
+            db_session_factory, state, refuse_update="ag_internal", replace_seeded=True
+        )
 
-    assert free == [False, False, False], "apply, archive and create must wait for the undo"
+    assert free == [False] * len(keys), "apply, archive and create must wait for the undo"
 
 
 @pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "real"])
