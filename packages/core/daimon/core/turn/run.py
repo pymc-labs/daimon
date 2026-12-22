@@ -79,7 +79,7 @@ from daimon.core.session_fence_retry import retry_fences
 from daimon.core.session_mutation import SessionRetired, session_mutation_fence
 from daimon.core.session_preparation_gate import pool_headroom
 from daimon.core.session_preparation_stages import lock_preparation
-from daimon.core.session_snapshot import session_mcp_servers
+from daimon.core.session_snapshot import DoorSlot, SessionSnapshot, session_mcp_servers
 from daimon.core.stores.agent_notices import record_agent_notices, take_agent_notices
 from daimon.core.stores.domain import TaskContinuationRow, TransferKind
 from daimon.core.stores.gemini_runtime_state import complete
@@ -98,7 +98,7 @@ from daimon.core.stores.thread_sessions import (
 )
 from daimon.core.stores.turn_origins import bind_origin_session, revoke_origin_read_stamp
 from daimon.core.thread_models import MODEL_FALLBACK_NOTICE
-from daimon.core.tool_safety import daimon_endpoint, trusted_servers_for
+from daimon.core.tool_safety import ToolCall, daimon_endpoint, trusted_servers_for
 from daimon.core.turn import steering
 from daimon.core.turn.admission import (
     Admission,
@@ -119,6 +119,8 @@ from daimon.core.turn.approvals import (
     agent_rule_lookup,
     channel_for_tool_rules,
     chat_tool_confirmation,
+    decide_door_pause,
+    door_posture,
     skill_update_lookup,
     unattended_decider,
 )
@@ -164,6 +166,7 @@ from daimon.core.turn.posture import (
     BillingPosture,
     PolicyApproval,
     ToolConfirmation,
+    ToolConfirmationResult,
     UsageRecorder,
 )
 from daimon.core.turn.prepare import (
@@ -216,7 +219,13 @@ from daimon.core.turn.web_search_sources import (
     sources_block,
     sources_prefix,
 )
-from daimon.core.turn_origin import ExecutionFlags, current_origin_id, execution_origin
+from daimon.core.turn_origin import (
+    ExecutionFlags,
+    current_execution_flags,
+    current_execution_origin_id,
+    current_origin_id,
+    execution_origin,
+)
 from daimon.core.usage_billing import ObservationBilled, ObservationRecorder
 from daimon.core.usage_sweep import SETTLE_BUDGET_S, settle_session
 from mux.contracts.config import DEFAULT_BACKEND
@@ -228,7 +237,7 @@ from mux.drivers.anthropic import SESSION_READS_NAMESPACE, SessionReads
 from mux.errors import ScopeViolation, UnsupportedCapability
 from mux.profiles import MANAGED_AGENTS, get_profile
 from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
-from mux.state.lease import Lease
+from mux.state.lease import Lease, lease_instant
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -814,6 +823,8 @@ class _Replacement:
     """The admission as decided again for the replacement (`reauthorize`)."""
     skill_notice: str | None = None
     """The block naming the skills it loads instead (`CreatedSession.skill_notice`)."""
+    snapshot: SessionSnapshot | None = None
+    """The adopted mapping's configuration or the newly created session's snapshot."""
 
 
 _ORPHAN_ARCHIVE_TIMEOUT_S = 5.0
@@ -1039,6 +1050,7 @@ async def _replace_dead_session_locked(
                     transfer_kind=live.transfer_kind or "history",
                     previous_session=None,
                     adopted=True,
+                    snapshot=snapshot,
                     admission=admission,
                 )
 
@@ -1142,6 +1154,7 @@ async def _replace_dead_session_locked(
         transfer_kind=loss_transfer_kind,
         previous_session=previous_session,
         adopted=False,
+        snapshot=fresh.snapshot,
         admission=created.admission or admission,
         skill_notice=created.skill_notice,
     )
@@ -2140,18 +2153,86 @@ async def run_prepared_turn_impl(
         mapping_id: uuid.UUID | None,
         session_ref: ResourceRef | None = None,
         *,
+        snapshot: SessionSnapshot | None,
         attempt_cancel: asyncio.Event = cancel,
         allow_read_stamp: bool = True,
         confirmation: ToolConfirmation,
         backend: ManagedAgents | None = None,
         scope: Scope | None = None,
     ) -> AsyncIterator[ToolConfirmation]:
+        from daimon.core.door_execution import ExecutionPin
+        from daimon.core.stores.domain import ReadStamp
+        from daimon.core.stores.turn_origins import read_stamp_in
+
         origin_id = current_origin_id.get()
+        pause_pin: tuple[ExecutionPin, ReadStamp] | None = None
+
+        async def effective_session() -> BetaManagedAgentsSession:
+            from daimon.core.session_ports_compat import retrieve_session_record
+
+            admitted = persistence.scope
+            injected = backend or deps.backend
+            if injected is None:
+                return await retrieve_session_record(
+                    deps.anthropic.with_options(max_retries=0),
+                    session_id,
+                    scope=admitted,
+                )
+
+            ref = session_ref
+            if ref is None and deps.backend_session_ref is not None:
+                ref = deps.backend_session_ref(session_id, admitted)
+            if ref is None or (
+                ref.id != session_id
+                or ref.kind != "session"
+                or ref.provider != MANAGED_AGENTS.provider
+                or ref.tenant_id != admitted.tenant_id
+                or ref.account_id != admitted.account_id
+                or injected.capabilities().profile_id != MANAGED_AGENTS.profile_id
+            ):
+                raise ScopeViolation(session_id, "missing executing Managed Agents session")
+            reads = injected.extension(SessionReads, namespace=SESSION_READS_NAMESPACE, version=1)
+            return BetaManagedAgentsSession.model_validate(
+                await legacy_call(reads.read_native(admitted, ref))
+            )
+
+        async def decide_generated(call: ToolCall, slot: DoorSlot) -> ToolConfirmationResult:
+            assert snapshot is not None
+            owner = READ_BINDING_OWNER.get()
+            active = (
+                pause_pin
+                if owner is not None
+                and owner is current_execution_flags.get()
+                and current_execution_origin_id.get() == origin_id
+                and not attempt_cancel.is_set()
+                and not cancel.is_set()
+                else None
+            )
+            result = await decide_door_pause(
+                call,
+                slot,
+                sessions=deps.sessionmaker,
+                settings=deps.settings,
+                policy=deps.tool_safety,
+                snapshot=snapshot,
+                pin=active,
+                read_session=effective_session,
+                clock=now,
+            )
+            if result.allow and (
+                attempt_cancel.is_set() or cancel.is_set() or pause_pin is not active
+            ):
+                return ToolConfirmationResult(
+                    allow=False, deny_message="You can't use this tool here."
+                )
+            return result
+
         # Host built-ins follow `ENTRY_POINT_POLICY` when nobody attends; set below.
         host_builtins = [not unattended]
 
         @contextlib.asynccontextmanager
         async def origin_grant(lease: Lease | None = None) -> AsyncIterator[None]:
+            nonlocal pause_pin
             flags = ExecutionFlags(
                 hold=admission.hold,
                 slack_turn_context_id=admission.slack_turn_context_id,
@@ -2283,6 +2364,60 @@ async def run_prepared_turn_impl(
                             ),
                             mention_check=mention_check,
                         )
+                        if (
+                            stamped_binding is not None
+                            and expected_message_id is not None
+                            and lease is not None
+                            and mapping_id is not None
+                            and snapshot is not None
+                            and snapshot.door_mount is not None
+                            and snapshot.chat_session_id == stamped_binding[0]
+                            and admission.grant is not None
+                            and admission.hold is None
+                            and not admission.source_shared
+                            and not admission.relay_scoped
+                            and platform == "discord"
+                            and origin == "chat"
+                        ):
+                            stamp = await read_stamp_in(
+                                db,
+                                origin_id=origin_id,
+                                grant=stamped_binding[0],
+                                lease=lease,
+                            )
+                            if (
+                                stamp is not None
+                                and stamp.message_id == expected_message_id
+                                and stamp.author_id == external_user_id
+                                and (stamp.grant, stamp.holder, stamp.fence) == stamped_binding
+                            ):
+                                pause_pin = (
+                                    ExecutionPin(
+                                        tenant_id=tenant_id,
+                                        account_id=admission.account_id,
+                                        agent_id=derive_agent_uuid(
+                                            tenant_id=tenant_id,
+                                            ma_agent_id=admission.agent.id,
+                                        ),
+                                        agent_name=admission.agent.name,
+                                        mapping_id=mapping_id,
+                                        ma_session_id=session_id,
+                                        ma_agent_id=admission.agent.id,
+                                        grant=stamp.grant,
+                                        origin_id=origin_id,
+                                        message_id=stamp.message_id,
+                                        parent_id=admission.grant.channel_id,
+                                        thread_id=thread_id,
+                                        slot=lease.slot,
+                                        binding_id=persistence.binding.id,
+                                        generation=persistence.binding.generation,
+                                        holder=lease.holder,
+                                        fence=lease.fence,
+                                        turn_id=lease.turn_id,
+                                        acquired_at=lease_instant(lease.acquired_at),
+                                    ),
+                                    stamp,
+                                )
                         if stamped_binding is not None and (
                             attempt_cancel.is_set() or cancel.is_set()
                         ):
@@ -2312,6 +2447,7 @@ async def run_prepared_turn_impl(
                             if watcher is not None:
                                 watcher.cancel()
                 finally:
+                    pause_pin = None
                     if not cleanup_started:
                         await complete(
                             unbind() if stamped_binding is None else finish_stamped_binding()
@@ -2541,6 +2677,14 @@ async def run_prepared_turn_impl(
                     ),
                 )
                 active_persistence_cell[0] = persistence
+                if (
+                    snapshot is not None
+                    and snapshot.door_mount is not None
+                    and isinstance(posture, PolicyApproval)
+                ):
+                    posture = door_posture(
+                        posture, mount=snapshot.door_mount, decide=decide_generated
+                    )
                 with persistence.activate():
                     yield posture
 
@@ -2786,6 +2930,7 @@ async def run_prepared_turn_impl(
                 ma_session_id,
                 mapping_id,
                 prepared.session_ref,
+                snapshot=prepared.snapshot,
                 confirmation=tool_confirmation,
                 backend=prepared.backend,
                 scope=prepared._scope,  # pyright: ignore[reportPrivateUsage]
@@ -3027,6 +3172,7 @@ async def run_prepared_turn_impl(
                     recovery.admission or prepared.admission,
                     new_session_id,
                     new_mapping_id,
+                    snapshot=recovery.snapshot,
                     attempt_cancel=fresh_cancel,
                     allow_read_stamp=(
                         superseded is not None

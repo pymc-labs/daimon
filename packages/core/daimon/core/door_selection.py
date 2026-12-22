@@ -30,6 +30,7 @@ from daimon.core.mux_compat import list_credentials, retrieve_agent
 from daimon.core.place_decision import (
     Operation,
     Placed,
+    PlaceDecision,
     decide_operation,
     is_receiver_tool_restricted,
 )
@@ -141,17 +142,17 @@ def door_pair(
     )
 
 
-def door_pair_present(
+def _installed_pair(
     choice: DoorChoice,
     *,
     servers: Sequence[BetaManagedAgentsMCPServerURLDefinition],
     tools: Sequence[MaTool],
     tool_name: str,
-) -> bool:
+) -> DoorChoice | None:
     try:
         checked_servers, checked_tools = checked_door_arrays(servers=servers, tools=tools)
     except ValueError:
-        return False
+        return None
 
     name = choice.registration.name
     matching_servers = [server for server in checked_servers if server.name == name]
@@ -161,22 +162,52 @@ def door_pair_present(
         if isinstance(tool, BetaManagedAgentsMCPToolset) and tool.mcp_server_name == name
     ]
     if len(matching_servers) != 1 or len(matching_toolsets) != 1:
-        return False
+        return None
     (server,) = matching_servers
     (toolset,) = matching_toolsets
     selected = {config.name for config in toolset.configs}
     if tool_name not in selected or not selected.issubset(choice.reads):
-        return False
+        return None
 
-    expected_server, expected_toolset = door_pair(
-        DoorChoice(choice.registration, tuple(read for read in choice.reads if read in selected))
+    installed = DoorChoice(
+        choice.registration, tuple(read for read in choice.reads if read in selected)
     )
-    return (
-        server == expected_server
-        and toolset == expected_toolset
-        and _plain(server) == _plain(expected_server)
-        and _plain(toolset) == _plain(expected_toolset)
+    expected_server, expected_toolset = door_pair(installed)
+    if (
+        server != expected_server
+        or toolset != expected_toolset
+        or _plain(server) != _plain(expected_server)
+        or _plain(toolset) != _plain(expected_toolset)
+    ):
+        return None
+    return installed
+
+
+def installed_door_choice(
+    registration: DoorRegistration,
+    declaration: DoorServer,
+    *,
+    servers: Sequence[BetaManagedAgentsMCPServerURLDefinition],
+    tools: Sequence[MaTool],
+    tool_name: str,
+) -> DoorChoice | None:
+    """Recover the enabled subset from one exact generated server and toolset."""
+    if declaration.name != registration.name or declaration.channel_scoped is not False:
+        return None
+    reads = tuple(name for name, kind in declaration.door.tools if kind == "read")
+    return _installed_pair(
+        DoorChoice(registration, reads), servers=servers, tools=tools, tool_name=tool_name
     )
+
+
+def door_pair_present(
+    choice: DoorChoice,
+    *,
+    servers: Sequence[BetaManagedAgentsMCPServerURLDefinition],
+    tools: Sequence[MaTool],
+    tool_name: str,
+) -> bool:
+    return _installed_pair(choice, servers=servers, tools=tools, tool_name=tool_name) is not None
 
 
 async def door_connections(
@@ -282,16 +313,7 @@ async def placed_doors(
             Operation(agent.id, name, registration.local_url, listing=True),
             clock=clock,
         )
-        if (
-            not isinstance(decision, Placed)
-            or decision.classification != "space"
-            or decision.standing != "member"
-            or decision.all_readers_internal is not True
-            or len(decision.spaces) != 1
-        ):
-            continue
-        (space,) = decision.spaces
-        if space.name == spaces.WORKSPACE or name not in space.servers:
+        if not door_space_allows(decision, name):
             continue
         reads = tuple(
             tool
@@ -301,6 +323,19 @@ async def placed_doors(
         if reads:
             choices.append(DoorChoice(registration, reads))
     return tuple(choices)
+
+
+def door_space_allows(decision: PlaceDecision, server: str) -> TypeGuard[Placed]:
+    """The same positive placement is required for installation and for each call."""
+    return (
+        isinstance(decision, Placed)
+        and decision.classification == "space"
+        and decision.standing == "member"
+        and decision.all_readers_internal is True
+        and len(decision.spaces) == 1
+        and decision.spaces[0].name != spaces.WORKSPACE
+        and server in decision.spaces[0].servers
+    )
 
 
 def _nonblank(value: object) -> TypeGuard[str]:
