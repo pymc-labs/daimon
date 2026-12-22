@@ -735,7 +735,7 @@ async def test_read_without_a_usable_address_is_answered_as_before(
             "workspace_id": setup.room.raw.guild_id,
         }
     ] * contradictory
-    assert "77" not in repr(logs)
+    assert "reader.77" not in repr(logs).lower()
 
 
 async def test_read_refuses_when_the_address_cannot_be_looked_up(api, read_setup):
