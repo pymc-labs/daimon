@@ -420,10 +420,17 @@ def selfhosted_init_command(
 
     async def run() -> _Outcome:
         try:
+            apply_role_timeouts = load_database_role_timeouts()
+        except ValidationError:
+            raise typer.BadParameter(
+                "DAIMON_DATABASE__APPLY_ROLE_TIMEOUTS must be a boolean.",
+                param_hint="DAIMON_DATABASE__APPLY_ROLE_TIMEOUTS",
+            ) from None
+        try:
             engine = build_engine(
                 database_url,
                 role="app",
-                apply_role_timeouts=load_database_role_timeouts(),
+                apply_role_timeouts=apply_role_timeouts,
             )
         except Exception:
             # URL/dialect errors can contain isolated password fragments that

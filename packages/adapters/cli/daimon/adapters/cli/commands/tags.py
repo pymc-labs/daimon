@@ -72,7 +72,7 @@ def import_command(
     manifest = TagOptOutManifest.model_validate_json(export_file.read_bytes())
 
     async def run() -> tuple[int, int]:
-        async with build_runtime(load_settings()) as runtime:
+        async with build_runtime(load_settings(), role="migrate") as runtime:
             return await import_opt_outs(runtime.sessionmaker, tenant_id=tenant, manifest=manifest)
 
     new, already = asyncio.run(run())

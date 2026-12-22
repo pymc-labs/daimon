@@ -90,7 +90,7 @@ def import_command(
     guilds = {b.guild_id for b in bundles.values()}
 
     async def run() -> int:
-        async with build_runtime(load_settings()) as runtime:
+        async with build_runtime(load_settings(), role="migrate") as runtime:
             target = await _target(runtime, tenant, agent, guilds, slugs)
             now = datetime.now(UTC)
             reports: list[PageReport] = []

@@ -373,7 +373,7 @@ def tenants_delete_command(
     console = Console(highlight=False)
 
     async def _with_defaults() -> None:
-        async with build_runtime(settings) as rt:
+        async with build_runtime(settings, role="migrate") as rt:
             await tenants_delete(
                 rt=rt,
                 console=console,
@@ -618,7 +618,7 @@ def tenants_retire_command(
     console = Console(highlight=False)
 
     async def _run() -> None:
-        async with build_runtime(settings) as rt:
+        async with build_runtime(settings, role="migrate") as rt:
             await tenants_retire(
                 rt=rt,
                 console=console,

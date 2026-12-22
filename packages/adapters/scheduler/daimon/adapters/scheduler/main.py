@@ -2251,7 +2251,7 @@ async def run(
                     await _close_github_app_sessions(client, sm, fernet=push_resync_fernet)
                     await _settle_promo_credit(sm)
                     await _drain_github_push_resync(
-                        engine=engine,
+                        engine=lock_engine,
                         sm=sm,
                         client=client,
                         settings=settings,

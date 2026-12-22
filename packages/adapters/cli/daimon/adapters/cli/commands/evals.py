@@ -26,7 +26,7 @@ from daimon.adapters.cli.runtime import CliRuntime, build_runtime
 from daimon.adapters.cli.tenant import TenantSelector, discover_tenant, resolve_tenant_override
 from daimon.core.artifacts.s3 import build_artifact_store
 from daimon.core.config import load_settings
-from daimon.core.db import build_engine
+from daimon.core.db import DatabaseRole, build_engine
 from daimon.core.errors import DaimonError
 from daimon.core.evals.access import Share, Subject
 from daimon.core.evals.bundle import DirSource, open_path, to_zip
@@ -125,11 +125,13 @@ def _serve[S](
     ctx: typer.Context,
     make: Callable[[CliRuntime], S],
     work: Callable[[S, Subject], Awaitable[object]],
+    *,
+    role: DatabaseRole = "app",
 ) -> None:
     selector: TenantSelector | None = ctx.obj
 
     async def go() -> None:
-        async with build_runtime(load_settings()) as rt:
+        async with build_runtime(load_settings(), role=role) as rt:
             async with rt.sessionmaker() as session:
                 override = await resolve_tenant_override(session, selector)
                 tenant_id: uuid.UUID = await discover_tenant(session, override=override)
@@ -155,8 +157,13 @@ def _evals(rt: CliRuntime) -> EvalService:
     return eval_service(rt.sessionmaker, rt.settings, rt.anthropic)
 
 
-def _run(ctx: typer.Context, work: Callable[[EvalService, Subject], Awaitable[object]]) -> None:
-    _serve(ctx, _evals, work)
+def _run(
+    ctx: typer.Context,
+    work: Callable[[EvalService, Subject], Awaitable[object]],
+    *,
+    role: DatabaseRole = "app",
+) -> None:
+    _serve(ctx, _evals, work, role=role)
 
 
 @suites_app.command("list")
@@ -344,7 +351,7 @@ def runs_blind_export(
         key.write_text(json.dumps(to_document(await s.blind_key(a, run_id)), indent=2))
         return {"name": bundle.name, "size": bundle.size, "sha256": bundle.sha256}
 
-    _run(ctx, work)
+    _run(ctx, work, role="migrate")
 
 
 @runs_app.command("compare")
@@ -449,7 +456,7 @@ def bundle_export(
                 target.write(chunk)
         return {"name": bundle.name, "size": bundle.size, "sha256": bundle.sha256}
 
-    _run(ctx, work)
+    _run(ctx, work, role="migrate")
 
 
 @bundle_app.command("import")
@@ -477,7 +484,7 @@ def bundle_import(
     async def chunks() -> AsyncIterator[bytes]:
         yield data
 
-    _run(ctx, lambda s, a: s.import_bundle(a, chunks(), passphrase=passphrase))
+    _run(ctx, lambda s, a: s.import_bundle(a, chunks(), passphrase=passphrase), role="migrate")
 
 
 @evals_app.command("worker")

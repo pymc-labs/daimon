@@ -1588,7 +1588,7 @@ def spaces_check_command(
 
     async def run() -> None:
         nonlocal code
-        async with build_runtime(load_settings()) as rt:
+        async with build_runtime(load_settings(), role="migrate") as rt:
             code = await spaces_check(
                 sessions=rt.sessionmaker,
                 console=console,
@@ -1619,7 +1619,7 @@ def spaces_apply_command(
 
     async def run() -> None:
         settings = load_settings()
-        async with build_runtime(settings) as rt:
+        async with build_runtime(settings, role="migrate") as rt:
             await spaces_apply(
                 sessions=rt.sessionmaker,
                 console=console,
@@ -1647,7 +1647,7 @@ def spaces_export_command(
     console = Console(emoji=False, highlight=False, soft_wrap=True)
 
     async def run() -> None:
-        async with build_runtime(load_settings()) as rt:
+        async with build_runtime(load_settings(), role="migrate") as rt:
             text = await spaces_export(
                 sessions=rt.sessionmaker, selector=_selector(ctx, tenant, guild)
             )

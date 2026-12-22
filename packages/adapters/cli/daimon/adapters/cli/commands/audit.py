@@ -87,7 +87,11 @@ def audit_prune_command(tenant: uuid.UUID) -> None:
     cutoff = datetime.now(UTC) - timedelta(days=days)
 
     async def run() -> None:
-        async with build_runtime(settings) as rt, rt.sessionmaker() as session, session.begin():
+        async with (
+            build_runtime(settings, role="migrate") as rt,
+            rt.sessionmaker() as session,
+            session.begin(),
+        ):
             count = await prune_events(session, tenant_id=tenant, older_than=cutoff)
             posts = await prune_posts(session, tenant_id=tenant, older_than=cutoff)
         console.print(f"Removed {count} expired audit events and {posts} post records.")

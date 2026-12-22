@@ -195,7 +195,7 @@ async def _invoke_spaces(*args: str, env: Mapping[str, str] | None = None) -> Re
 def _spaces_runner(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Awaitable[Result]]:
     async def run(w: World, *args: str) -> Result:
         @asynccontextmanager
-        async def runtime(_settings: object):
+        async def runtime(_settings: object, *, role: str = "app"):
             yield SimpleNamespace(
                 sessionmaker=w.sessions,
                 deployment_default=SimpleNamespace(agent_name=DEFAULT_AGENT),

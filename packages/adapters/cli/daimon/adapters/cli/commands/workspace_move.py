@@ -66,7 +66,7 @@ def _run(command: Callable[[CliRuntime, Console], Awaitable[None]]) -> None:
     console = Console(highlight=False)
 
     async def _with_runtime() -> None:
-        async with build_runtime(settings) as rt:
+        async with build_runtime(settings, role="migrate") as rt:
             await command(rt, console)
 
     run_cli(_with_runtime(), console=console)

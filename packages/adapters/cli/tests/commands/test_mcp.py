@@ -653,7 +653,8 @@ def test_mcp_sweep_credentials_via_runner_dry_run(
     import contextlib
 
     @contextlib.asynccontextmanager
-    async def _fake_build_runtime(settings: Settings) -> AsyncIterator[CliRuntime]:  # type: ignore[override]
+    async def _fake_build_runtime(settings: Settings, *, role: str) -> AsyncIterator[CliRuntime]:  # type: ignore[override]
+        assert role == "migrate"
         rt = _make_sweep_rt(handler=handler)
         yield rt
 

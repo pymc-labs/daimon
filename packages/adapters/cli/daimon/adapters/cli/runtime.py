@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 from daimon.core.config import Settings
 from daimon.core.constants import MA_MAX_RETRIES
-from daimon.core.db import build_engine, build_session_factory
+from daimon.core.db import DatabaseRole, build_engine, build_session_factory
 from daimon.core.defaults.loader import parse_deployment_default
 from daimon.core.errors import DaimonError
 from daimon.core.legacy_workspace import open_legacy_client
@@ -205,7 +205,7 @@ class CliRuntime:
 
 @asynccontextmanager
 async def build_runtime(
-    settings: Settings, *, engine: AsyncEngine | None = None
+    settings: Settings, *, engine: AsyncEngine | None = None, role: DatabaseRole = "app"
 ) -> AsyncIterator[CliRuntime]:
     """The CLI runtime. A caller's own `engine` is used as given and left for it to dispose."""
     own_engine = engine is None
@@ -215,7 +215,7 @@ async def build_runtime(
             pool_size=settings.database.pool_size,
             max_overflow=settings.database.max_overflow,
             pool_timeout=settings.database.pool_timeout,
-            role="app",
+            role=role,
             apply_role_timeouts=settings.database.apply_role_timeouts,
         )
     sessionmaker = build_session_factory(

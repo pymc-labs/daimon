@@ -264,6 +264,17 @@ def test_init_refuses_a_default_model_the_harness_does_not_offer(cli_db, harness
     assert _stored(cli_db, tenant) == (None, []), "no record or row is written"
 
 
+def test_init_reports_an_invalid_database_timeout_from_dotenv(monkeypatch, harness, tmp_path):
+    toggle = "DAIMON_DATABASE__APPLY_ROLE_TIMEOUTS"
+    monkeypatch.delenv(toggle, raising=False)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text(f"{toggle}=invalid\n")
+    result = CliRunner().invoke(app, _args("--default-model", FLASH))
+    assert result.exit_code == 2 and toggle in _plain(result.output)
+    assert "--database-url" not in _plain(result.output)
+    assert harness.calls == []
+
+
 def test_init_refuses_an_unset_token_before_reaching_the_harness(monkeypatch, harness):
     monkeypatch.delenv(TOKEN_VAR)
     result = CliRunner().invoke(app, _args("--default-model", FLASH))

@@ -47,7 +47,6 @@ from pydantic import (
     PrivateAttr,
     SecretStr,
     StrictBool,
-    TypeAdapter,
     ValidationError,
     ValidationInfo,
     field_validator,
@@ -57,12 +56,6 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 if TYPE_CHECKING:
     from daimon.core.specs import SettingsFeature
-
-
-def load_database_role_timeouts() -> bool:
-    """Read the deployment toggle for entrypoints without full app settings."""
-    value = os.environ.get("DAIMON_DATABASE__APPLY_ROLE_TIMEOUTS", "false")
-    return TypeAdapter(bool, config=ConfigDict(hide_input_in_errors=True)).validate_python(value)
 
 
 class DatabaseSettings(BaseModel):
@@ -4450,6 +4443,27 @@ class ArtifactPagesEnvSettings(BaseSettings):
         extra="ignore",
         hide_input_in_errors=True,
     )
+
+
+class _DatabaseRoleSettings(BaseModel):
+    apply_role_timeouts: bool = False
+
+
+class _DatabaseRoleSettingsSource(BaseSettings):
+    """Database timeout toggle for entry points without full app settings."""
+
+    database: _DatabaseRoleSettings = Field(default_factory=_DatabaseRoleSettings)
+    model_config = SettingsConfigDict(
+        env_prefix="DAIMON_",
+        env_nested_delimiter="__",
+        env_file=".env",
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
+
+
+def load_database_role_timeouts() -> bool:
+    return _DatabaseRoleSettingsSource().database.apply_role_timeouts
 
 
 class _CryptoSettingsSource(BaseSettings):

@@ -298,7 +298,7 @@ def import_command(
 
     async def run() -> None:
         base = load_watches_settings().callback_base_url
-        async with build_runtime(load_settings()) as runtime:
+        async with build_runtime(load_settings(), role="migrate") as runtime:
             await check_targets(runtime)
             now = datetime.now(UTC)
             rows: list[WatchRow] = []
@@ -403,7 +403,7 @@ def go_live_command(
 
     async def run() -> tuple[Counter[str], Counter[str]]:
         watches: Counter[str] = Counter()
-        async with build_runtime(load_settings()) as runtime:
+        async with build_runtime(load_settings(), role="migrate") as runtime:
             await check_agent(runtime, tenant_id=tenant, agent_id=agent_id, agent_name=agent_name)
             async with runtime.sessionmaker() as db:
                 held = await list_unconfirmed_imports(db, tenant_id=tenant, agent_id=agent_id)
